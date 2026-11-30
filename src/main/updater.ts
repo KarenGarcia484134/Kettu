@@ -310,10 +310,13 @@ export class Updater {
     )
     this.mode = updateMode(this.platform, import.meta.env.MAIN_VITE_UPDATE_MODE)
     this.status = this.compose({
-      state: offReason(app.isPackaged, this.platform, process.env) ?? {
-        kind: 'idle',
-        checkedAt: null,
-      },
+      state:
+        import.meta.env.MAIN_VITE_DISABLE_UPDATES === '1'
+          ? { kind: 'off', reason: 'unsupported' }
+          : (offReason(app.isPackaged, this.platform, process.env) ?? {
+              kind: 'idle',
+              checkedAt: null,
+            }),
       mode: this.mode,
       readOnly: false,
       current,
