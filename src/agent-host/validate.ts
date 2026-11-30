@@ -56,6 +56,11 @@ import {
 } from '@shared/browser'
 import { isBotChannelReplyMode, parseBotChannelKey } from '@shared/plugin-bot-channels'
 import { isControlOutcome, isSurfaceAccessDecision } from '@shared/control'
+import {
+  COCKPIT_PLATFORMS,
+  isCockpitAccountId,
+  type CockpitPlatform,
+} from '@shared/cockpit-accounts'
 import { isComputerAppDecision } from '@shared/computer-use'
 import { FILE_READ_LIMIT } from '@shared/files'
 import { GENUI_KEY_PATTERN, GENUI_LIMITS, validateGenUiState } from '@shared/genui'
@@ -1301,6 +1306,20 @@ function optionalFlag(o: Fields, key: string): boolean | undefined {
   if (value !== undefined && typeof value !== 'boolean')
     throw invalidParams(`${key} must be a boolean`)
   return value
+}
+
+function cockpitPlatform(value: unknown): CockpitPlatform {
+  const platform = COCKPIT_PLATFORMS.find((platform) => platform === value)
+  if (platform === undefined)
+    throw invalidParams('platform must be codex, antigravity, claude or grok')
+  return platform
+}
+
+function cockpitAccountId(o: Fields): string {
+  const id = string(o, 'accountId', ID_CHARS)
+  if (!isCockpitAccountId(id))
+    throw invalidParams('accountId must be a valid Cockpit Tools account ID')
+  return id
 }
 
 function flag(o: Fields, key: string): boolean {
@@ -3807,6 +3826,37 @@ export function createValidators(platform: Platform): Validators {
     'media.authorize': (params) => {
       const o = fields(params)
       return { ...mediaFile(o), ...(o.sessionId === undefined ? {} : { sessionId: sessionId(o) }) }
+    },
+    'quosparr.read': (params) => {
+      const o = fields(params)
+      const refresh = optionalFlag(o, 'refresh')
+      const { provider } = o
+      if (
+        provider !== undefined &&
+        provider !== 'codex' &&
+        provider !== 'gemini' &&
+        provider !== 'grok' &&
+        provider !== 'claude'
+      ) {
+        throw invalidParams('provider must be codex, gemini, grok or claude')
+      }
+      return {
+        ...(refresh === undefined ? {} : { refresh }),
+        ...(provider === undefined ? {} : { provider }),
+      }
+    },
+    'cockpit.accounts.read': (params) => {
+      const o = fields(params)
+      const refresh = optionalFlag(o, 'refresh')
+      return {
+        ...(o.platform === undefined ? {} : { platform: cockpitPlatform(o.platform) }),
+        ...(o.accountId === undefined ? {} : { accountId: cockpitAccountId(o) }),
+        ...(refresh === undefined ? {} : { refresh }),
+      }
+    },
+    'cockpit.accounts.switch': (params) => {
+      const o = fields(params)
+      return { platform: cockpitPlatform(o.platform), accountId: cockpitAccountId(o) }
     },
     'usage.summary': (params) => {
       const o = fields(params)

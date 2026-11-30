@@ -166,6 +166,13 @@ import type {
   WorktreeInspection,
 } from './git'
 import type { PortConnectionState } from './port-rpc'
+import type { QuosparrReadParams, QuosparrReadResult } from './quosparr'
+import type {
+  CockpitAccountSwitchParams,
+  CockpitAccountSwitchResult,
+  CockpitAccountsReadParams,
+  CockpitAccountsSnapshot,
+} from './cockpit-accounts'
 import type { PathCompletion } from './remote/host-admin'
 import type { ReportOrigin } from './report'
 import type {
@@ -2547,6 +2554,12 @@ export interface HostContract {
     params: { projectPath: string; path: string; sessionId?: string }
     result: MediaAuthorization
   }
+  'quosparr.read': { params: QuosparrReadParams; result: QuosparrReadResult }
+  'cockpit.accounts.read': { params: CockpitAccountsReadParams; result: CockpitAccountsSnapshot }
+  'cockpit.accounts.switch': {
+    params: CockpitAccountSwitchParams
+    result: CockpitAccountSwitchResult
+  }
   // `dayStarts`: the periods to sum, local days or a day's hours, as n + 1 ascending boundaries.
   // `clock`: a range to sum by hour of the day as well.
   'usage.summary': {
@@ -3240,6 +3253,9 @@ export const HOST_METHODS = [
   'files.preview',
   'media.open',
   'media.authorize',
+  'quosparr.read',
+  'cockpit.accounts.read',
+  'cockpit.accounts.switch',
   'usage.summary',
   'usage.total',
   'usage.status',

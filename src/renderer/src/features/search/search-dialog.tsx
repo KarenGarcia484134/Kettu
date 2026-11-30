@@ -20,6 +20,7 @@ import {
   StarIcon,
   Store01Icon,
   TimeScheduleIcon,
+  UserMultiple02Icon,
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
@@ -47,6 +48,7 @@ import { useOtherHosts } from '@renderer/stores/hosts'
 import { revealMessage } from '@renderer/stores/reveal'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import {
+  openAccounts,
   openArtifact,
   openArtifacts,
   openBotEditor,
@@ -115,6 +117,9 @@ function runAction(action: SearchAction): void {
       break
     case 'openUsage':
       openUsage()
+      break
+    case 'openAccounts':
+      openAccounts()
       break
     case 'openArtifacts':
       openArtifacts()
@@ -406,6 +411,7 @@ const ACTION_ICON: Record<SearchAction, IconSvgElement> = {
   openProject: FolderOpenIcon,
   openOverview: KanbanIcon,
   openUsage: PieChartIcon,
+  openAccounts: UserMultiple02Icon,
   openArtifacts: DashboardSquare02Icon,
   openRoutines: TimeScheduleIcon,
   openMarketplace: Store01Icon,

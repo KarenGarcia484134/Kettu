@@ -1,20 +1,37 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SCHEMA_VERSION, UsageDb } from './db'
-import { priceFor } from './model'
+import { estimateRowCost, loadExternalPrices, priceFor, PRICES } from './model'
 
 const dirs: string[] = []
 
-function tempFile(): string {
+function tempDir(): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-usage-'))
   dirs.push(dir)
-  return path.join(dir, 'state', 'usage.db')
+  return dir
 }
 
+function tempFile(): string {
+  return path.join(tempDir(), 'state', 'usage.db')
+}
+
+function writePriceSnapshot(models: unknown[], lastSuccess = '2026-12-01'): string {
+  const dir = path.join(os.homedir(), '.quosparr')
+  mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'model-prices-v1.json')
+  writeFileSync(file, JSON.stringify({ schema: 1, status: { lastSuccess }, models }))
+  return file
+}
+
+beforeEach(() => {
+  vi.spyOn(os, 'homedir').mockReturnValue(tempDir())
+})
+
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
@@ -74,6 +91,250 @@ describe('priceFor variant matching', () => {
     expect(priceFor('gemini-3.7-flash-tiered')).toEqual(priceFor('gemini-3.7-flash'))
     expect(priceFor('gemini-3-flash-a')).toEqual(priceFor('gemini-3-flash-preview'))
     expect(priceFor('non-existent-model-xyz')).toBeNull()
+  })
+})
+
+describe('usage prices', () => {
+  it.each([
+    ['gemini-4-neon', { input: 3e-6, output: 15e-6, cacheRead: 1.5e-7, cacheWrite: 0 }, 18.15],
+    ['gpt-6.2-sol', { input: 2e-6, output: 1e-5, cacheRead: 1e-7, cacheWrite: 2.5e-6 }, 14.6],
+  ])('uses the bundled rates for %s', (model, price, cost) => {
+    expect(priceFor(model)).toEqual(price)
+    const estimated = estimateRowCost({
+      model,
+      input: 1_000_000,
+      output: 1_000_000,
+      reasoning: null,
+      cacheRead: 1_000_000,
+      cacheWrite: 1_000_000,
+      cacheWrite1h: 0,
+    })
+    expect(estimated.costUsd).toBeCloseTo(cost, 10)
+  })
+
+  it('preserves omitted cache rates, applies explicit zeros, and updates bundled aliases', () => {
+    const baseline = { ...PRICES }
+    const model = 'claude-opus-4-6'
+    const alias = `${model}@default`
+    writePriceSnapshot([
+      { providerID: 'openai', id: model, rate: { input: 1, output: 1, cache_read: -1 } },
+      { providerID: 'google', id: model, rate: { input: 1, output: 1, cache_write: '0' } },
+      { providerID: 'anthropic', id: model, rate: { input: 40, output: 200 } },
+      {
+        providerID: 'google-vertex-anthropic',
+        id: alias,
+        rate: { input: 1, output: 1, cache_read: 0, cache_write: 0 },
+      },
+      {
+        providerID: 'anthropic',
+        id: 'claude-opus-5-5',
+        rate: { input: 1, output: 2, cache_read: 0, cache_write: 0 },
+      },
+    ])
+    const db = UsageDb.open(tempFile(), () => {})
+    try {
+      const refreshed = { ...baseline.models[model], input: 4e-5, output: 2e-4 }
+      expect(priceFor(model)).toEqual(refreshed)
+      expect(priceFor(alias)).toEqual(refreshed)
+      expect(priceFor('claude-opus-5-5')).toMatchObject({ cacheRead: 0, cacheWrite: 0 })
+    } finally {
+      Object.assign(PRICES, baseline)
+      db.close()
+    }
+  })
+
+  it('rejects model keys with NUL or other ASCII controls without blocking open or refresh', () => {
+    const baseline = { ...PRICES }
+    const rate = { input: 4, output: 20 }
+    const log = vi.fn()
+    const model = 'external-control-test'
+    writePriceSnapshot([
+      { providerID: 'openai', id: model, rate },
+      { providerID: 'openai', id: `${model}\0second`, rate },
+      { providerID: 'openai', id: `\t${model}\x7f`, rate },
+    ])
+    let db: UsageDb | undefined
+    try {
+      db = UsageDb.open(tempFile(), log)
+      expect(db.open).toBe(true)
+      expect(priceFor(model)?.input).toBe(4e-6)
+      expect(priceFor(`${model}\0second`)).toBeNull()
+      expect(priceFor(`${model}\x7f`)).toBeNull()
+      const committed = { ...PRICES }
+
+      writePriceSnapshot([{ providerID: 'openai', id: `${model}\0invalid`, rate }])
+      expect(db.refreshPrices()).toBe(false)
+      expect(PRICES.models).toBe(committed.models)
+      expect(PRICES.asOf).toBe(committed.asOf)
+      expect(log).toHaveBeenCalledWith('warn', expect.any(String))
+    } finally {
+      Object.assign(PRICES, baseline)
+      db?.close()
+    }
+  })
+
+  it('falls back on startup and retains committed prices on refresh if SQLite cannot commit', () => {
+    const baseline = { ...PRICES }
+    const model = 'claude-opus-4-6'
+    const log = vi.fn()
+    const exec = DatabaseSync.prototype.exec
+    let failCommit = true
+    vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (this: DatabaseSync, sql) {
+      if (sql === 'COMMIT' && failCommit) {
+        failCommit = false
+        throw new Error('test price commit failure')
+      }
+      exec.call(this, sql)
+    })
+    writePriceSnapshot([{ providerID: 'anthropic', id: model, rate: { input: 4, output: 20 } }])
+    let db: UsageDb | undefined
+    try {
+      db = UsageDb.open(tempFile(), log)
+      expect(db.open).toBe(true)
+      expect(PRICES.models).toBe(baseline.models)
+      expect(PRICES.asOf).toBe(baseline.asOf)
+      db.write([
+        {
+          key: 'price-commit',
+          source: 'kettu',
+          agentId: 'claude-code',
+          sessionId: null,
+          project: null,
+          model: `${model}@default`,
+          at: 0,
+          input: 1_000_000,
+          output: 0,
+          reasoning: null,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+      ])
+      const cost = () => db!.totals(0, 900_000, { 'claude-code': 'kettu' })[0]?.cost
+      expect(cost()).toBeCloseTo(baseline.models[model]!.input * 1_000_000)
+
+      writePriceSnapshot([{ providerID: 'anthropic', id: model, rate: { input: 30, output: 200 } }])
+      expect(db.refreshPrices()).toBe(true)
+      expect(cost()).toBeCloseTo(30)
+      const committed = { ...PRICES }
+
+      failCommit = true
+      writePriceSnapshot(
+        [{ providerID: 'anthropic', id: model, rate: { input: 120, output: 600 } }],
+        '2026-12-02',
+      )
+      expect(db.refreshPrices()).toBe(false)
+      expect(cost()).toBeCloseTo(30)
+      expect(PRICES.models).toBe(committed.models)
+      expect(PRICES.asOf).toBe(committed.asOf)
+      expect(log).toHaveBeenCalledTimes(2)
+      expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('test price commit failure'))
+    } finally {
+      Object.assign(PRICES, baseline)
+      db?.close()
+    }
+  })
+
+  it('skips unchanged snapshots and checks the file again after it disappears', () => {
+    const file = writePriceSnapshot([
+      { providerID: 'openai', id: 'external-cache-test', rate: { input: 4, output: 20 } },
+    ])
+    const candidate = loadExternalPrices()
+    expect(candidate?.asOf).toBe('2026-12-01')
+    expect(loadExternalPrices()).toBeNull()
+
+    const backup = `${file}.backup`
+    renameSync(file, backup)
+    expect(loadExternalPrices()).toBeNull()
+    renameSync(backup, file)
+    expect(loadExternalPrices()).toEqual(candidate)
+
+    truncateSync(file, 20 * 1024 * 1024 + 1)
+    expect(() => loadExternalPrices()).toThrow('up to 20 MiB')
+    rmSync(file)
+    mkdirSync(file)
+    expect(() => loadExternalPrices()).toThrow('regular file')
+  })
+
+  it('reprices existing buckets when the local snapshot changes', () => {
+    const home = os.homedir()
+    const dir = path.join(home, '.quosparr')
+    const file = path.join(dir, 'model-prices-v1.json')
+    mkdirSync(dir)
+    const lastSuccess = '2026-12-01T08:25:03.706503-08:00'
+    const baseline = { ...PRICES }
+    const db = UsageDb.open(tempFile(), () => {})
+    const model = 'custom-snapshot-model'
+    const readTotal = () => db.totals(0, 1_800_000, { codex: 'log' })[0]!
+    try {
+      db.write([
+        {
+          key: 'codex:snapshot-model',
+          source: 'log',
+          agentId: 'codex',
+          sessionId: 's1',
+          project: '/repo',
+          model,
+          at: 900_000,
+          input: 1000,
+          output: 200,
+          reasoning: null,
+          cacheRead: 500,
+          cacheWrite: 100,
+          cacheWrite1h: 0,
+          turn: 0,
+        },
+      ])
+      expect(readTotal()).toMatchObject({ cost: null, unpricedTokens: 1800, cacheSaved: 0 })
+
+      writeFileSync(
+        file,
+        JSON.stringify({
+          schema: 1,
+          status: { lastSuccess },
+          models: [
+            { providerID: 'reseller', id: model, rate: { input: 9, output: 90 } },
+            { providerID: 'google-vertex', id: model, rate: { input: 8, output: 80 } },
+            {
+              providerID: 'google',
+              id: `google/${model}-20261201@default`,
+              rate: { input: 4, output: 20, cache_read: 0.4, cache_write: 5 },
+            },
+            { providerID: 'reseller', id: 'gpt-6-sol', rate: { input: 1, output: 1 } },
+            { providerID: 'reseller', id: 'custom-fallback-model', rate: { input: 3, output: 9 } },
+            { providerID: 'openai', id: 'custom-invalid-model', rate: { input: -1, output: 1 } },
+          ],
+        }),
+      )
+
+      expect(db.refreshPrices(home)).toBe(true)
+      expect(readTotal().cost).toBeCloseTo(0.0087, 10)
+      expect(readTotal().cacheSaved).toBeCloseTo(0.0018, 10)
+      expect(readTotal().unpricedTokens).toBe(0)
+      expect(priceFor(model)?.input).toBe(4e-6)
+      expect(priceFor('gpt-6-sol')?.input).toBe(2e-6)
+      expect(priceFor('custom-fallback-model')).toEqual({
+        input: 3e-6,
+        output: 9e-6,
+        cacheRead: 0,
+        cacheWrite: 0,
+      })
+      expect(priceFor('custom-invalid-model')).toBeNull()
+      expect(PRICES.asOf).toBe('2026-12-01')
+      expect(db.refreshPrices(home)).toBe(false)
+
+      writeFileSync(file, '{')
+      expect(db.refreshPrices(home)).toBe(false)
+      expect(readTotal().cost).toBeCloseTo(0.0087, 10)
+
+      writeFileSync(file, JSON.stringify({ schema: 1, status: { lastSuccess }, models: [] }))
+      expect(db.refreshPrices(home)).toBe(true)
+      expect(readTotal()).toMatchObject({ cost: null, unpricedTokens: 1800, cacheSaved: 0 })
+    } finally {
+      Object.assign(PRICES, baseline)
+      db.close()
+    }
   })
 })
 

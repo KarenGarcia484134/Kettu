@@ -1,5 +1,5 @@
 {
-  "asOf": "2026-10-25",
+  "asOf": "2026-11-30",
   "models": {
     "agnes-2.5-flash": {
       "input": 3e-8,
@@ -3066,6 +3066,24 @@
       "cacheRead": 2e-7,
       "cacheWrite": 0
     },
+    "gemini-4-carbon": {
+      "input": 0.000002,
+      "output": 0.00001,
+      "cacheRead": 1e-7,
+      "cacheWrite": 0
+    },
+    "gemini-4-hydrogen": {
+      "input": 0.0000015,
+      "output": 0.0000075,
+      "cacheRead": 7.5e-8,
+      "cacheWrite": 0
+    },
+    "gemini-4-neon": {
+      "input": 0.000003,
+      "output": 0.000015,
+      "cacheRead": 1.5e-7,
+      "cacheWrite": 0
+    },
     "gemini-exp-1114": {
       "input": 0,
       "output": 0,
@@ -4210,6 +4228,18 @@
       "cacheWrite": 0.0000025
     },
     "gpt-6.1-sol": {
+      "input": 0.000002,
+      "output": 0.00001,
+      "cacheRead": 1e-7,
+      "cacheWrite": 0.0000025
+    },
+    "gpt-6.2-astra": {
+      "input": 0.000008,
+      "output": 0.00004,
+      "cacheRead": 4e-7,
+      "cacheWrite": 0.00001
+    },
+    "gpt-6.2-sol": {
       "input": 0.000002,
       "output": 0.00001,
       "cacheRead": 1e-7,

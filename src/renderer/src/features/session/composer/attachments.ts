@@ -7,6 +7,8 @@
 import {
   ATTACHMENT_BYTES,
   ATTACHMENT_LIMIT,
+  IMAGE_BYTES,
+  MODEL_IMAGE_TYPES,
   PASTED_TEXT_CHARS,
   PROMPT_BYTES,
   promptShare,
@@ -134,8 +136,25 @@ async function addImage(
   file: File,
   hostId: string | null,
 ): Promise<void> {
+  let image: Awaited<ReturnType<typeof prepareImage>>
   try {
-    const image = await prepareImage(file)
+    image = await prepareImage(file)
+  } catch (error) {
+    // On mobile web browsers without OffscreenCanvas/Worker support, upload supported images raw.
+    if (
+      onWeb() &&
+      file.size <= IMAGE_BYTES &&
+      MODEL_IMAGE_TYPES.includes(file.type) &&
+      isHeld(draft, item.key)
+    ) {
+      await addBytes(draft, item, file.arrayBuffer(), file.type, hostId)
+      return
+    }
+    console.warn(`Could not attach ${item.name}`, error)
+    patchDraftAttachment(draft, item.key, { status: 'failed', error: errorMessage(error) })
+    return
+  }
+  try {
     if (!isHeld(draft, item.key)) return
     patchDraftAttachment(draft, item.key, {
       thumb: image.thumb,
@@ -149,7 +168,7 @@ async function addImage(
     })
     // Removed while it was being added: the host's record goes too.
     if (!isHeld(draft, item.key)) {
-      void host('attachments.remove', { id: attachment.id }).catch(() => {})
+      void on(hostId, 'attachments.remove', { id: attachment.id }).catch(() => {})
       return
     }
     patchDraftAttachment(draft, item.key, { status: 'ready', attachment })
@@ -221,13 +240,15 @@ async function addBytes(
   hostId: string | null,
 ): Promise<void> {
   try {
+    const data = await bytes
+    if (!isHeld(draft, item.key)) return
     const attachment = await on(hostId, 'attachments.add', {
-      source: { bytes: await bytes, mimeType, name: item.name },
+      source: { bytes: data, mimeType, name: item.name },
       thumb: null,
     })
     // Removed while it was being added: the host's record goes too.
     if (!isHeld(draft, item.key)) {
-      void host('attachments.remove', { id: attachment.id }).catch(() => {})
+      void on(hostId, 'attachments.remove', { id: attachment.id }).catch(() => {})
       return
     }
     patchDraftAttachment(draft, item.key, { status: 'ready', attachment })
@@ -272,22 +293,46 @@ export async function pickAttachments(
   folder: string | null,
   hostId: string | null,
 ): Promise<number> {
-  if (onWeb()) return attachFiles(draft, await chooseFiles(), null)
-  if (hostId !== null) return attachFiles(draft, await chooseFiles(), hostId)
+  if (onWeb() || hostId !== null) return attachFiles(draft, await chooseFiles(), hostId)
   return addAllGranted(draft, await window.kettu.attachments.pick(kind, folder))
 }
 
 // Read when called rather than from lib/platform, so this module loads without a window.
 const onWeb = (): boolean => window.kettu.client === 'web'
 
-/** The browser's own file picker, for the web client; opened while the click that asked lasts. */
+let cancelActivePicker: (() => void) | null = null
+
+/**
+ * The browser's own file picker, for the web client and remote hosts. Mounted in the DOM while
+ * active so mobile browsers never GC it during OS picker handoff. Opening a new picker cleans up
+ * any prior unsettled input (for mobile browsers that omit `cancel`), without using a fixed
+ * focus timeout that could drop slow file selections.
+ */
 export function chooseFiles(): Promise<File[]> {
+  cancelActivePicker?.()
   return new Promise((resolve) => {
     const input = document.createElement('input')
     input.type = 'file'
     input.multiple = true
-    input.addEventListener('change', () => resolve([...(input.files ?? [])]), { once: true })
-    input.addEventListener('cancel', () => resolve([]), { once: true })
+    input.style.position = 'fixed'
+    input.style.left = '-9999px'
+    input.style.opacity = '0'
+    input.style.pointerEvents = 'none'
+    document.body?.appendChild(input)
+
+    let settled = false
+    const done = (files: File[]): void => {
+      if (settled) return
+      settled = true
+      if (cancelActivePicker === cancel) cancelActivePicker = null
+      input.remove()
+      resolve(files)
+    }
+    const cancel = (): void => done([])
+    cancelActivePicker = cancel
+
+    input.addEventListener('change', () => done([...(input.files ?? [])]), { once: true })
+    input.addEventListener('cancel', cancel, { once: true })
     input.click()
   })
 }

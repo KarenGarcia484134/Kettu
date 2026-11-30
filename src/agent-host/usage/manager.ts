@@ -16,7 +16,7 @@ import {
 } from '@shared/usage'
 import type { LogFn } from '../storage'
 import type { SourceMap, SourceStats, UsageDbStatus } from './db'
-import { PRICES, type LogReader, type UsageRow } from './model'
+import { PRICES, reloadExternalPrices, type LogReader, type UsageRow } from './model'
 import type { ScanResult } from './protocol'
 import type { UsageStore } from './store'
 
@@ -84,6 +84,7 @@ export class UsageManager {
 
   /** Reads the stored figures, then scans once startup has settled and every interval after. */
   start(): void {
+    reloadExternalPrices(this.deps.home)
     const { store } = this.deps
     if (!store) {
       this.unavailable = true
@@ -157,8 +158,9 @@ export class UsageManager {
     }
   }
 
-  /** Reads what is new in the logs; one scan at a time, and nothing while the setting is off. */
+  /** Refreshes prices and reads what is new in the logs if computer usage is enabled. */
   async sync(): Promise<void> {
+    reloadExternalPrices(this.deps.home)
     const error = await this.scan()
     if (error) throw error
   }

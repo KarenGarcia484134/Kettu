@@ -1,6 +1,9 @@
 // What the usage database stores and what the log readers hand it: one row per request (a log
 // message) or per turn and model (Kettu's record), and a cursor per log file read.
 
+import { readFileSync, statSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import type { UsageSource } from '@shared/usage'
@@ -108,14 +111,174 @@ export interface ModelPrice {
   cacheWrite1h?: number
 }
 
-/** LiteLLM's chat models, cut by `tools/usage/update-prices.mjs` and keyed by `normalizeModel`. */
+/** Chat model prices keyed by `normalizeModel`. */
 export interface PriceList {
   /** The date the snapshot was taken. */
   asOf: string
   models: Record<string, ModelPrice>
 }
 
-export const PRICES: PriceList = prices
+function bundledPrices(): PriceList['models'] {
+  return Object.assign(Object.create(null) as PriceList['models'], prices.models)
+}
+
+export const BUNDLED_PRICES: PriceList = { asOf: prices.asOf, models: bundledPrices() }
+export const PRICES: PriceList = { ...BUNDLED_PRICES }
+
+const OFFICIAL_PROVIDERS = [
+  'openai',
+  'google',
+  'anthropic',
+  'xai',
+  'deepseek',
+  'moonshotai',
+  'zhipuai',
+  'minimax',
+  'google-vertex',
+  'google-vertex-anthropic',
+]
+
+type ExternalModel = {
+  providerID?: unknown
+  id?: unknown
+  rate?: { input?: unknown; output?: unknown; cache_read?: unknown; cache_write?: unknown }
+}
+
+function validRate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+const MAX_PRICE_FILE_SIZE = 20 * 1024 * 1024
+// eslint-disable-next-line no-control-regex
+const ASCII_CONTROL = /[\x00-\x1f\x7f]/
+let lastChecked: { filePath: string; mtimeMs: number; size: number } | null = null
+
+/** Reads a changed local Quosparr price snapshot without applying it. */
+export function loadExternalPrices(homeDir = os.homedir()): PriceList | null {
+  const filePath = path.join(homeDir, '.quosparr', 'model-prices-v1.json')
+  let stat
+  try {
+    stat = statSync(filePath, { throwIfNoEntry: false })
+  } catch (error) {
+    lastChecked = null
+    throw error
+  }
+  if (!stat) {
+    lastChecked = null
+    return null
+  }
+  const { mtimeMs, size } = stat
+  if (
+    lastChecked?.filePath === filePath &&
+    lastChecked.mtimeMs === mtimeMs &&
+    lastChecked.size === size
+  ) {
+    return null
+  }
+  lastChecked = { filePath, mtimeMs, size }
+  if (!stat.isFile() || size <= 0 || size > MAX_PRICE_FILE_SIZE) {
+    throw new Error('Quosparr model prices must be a nonempty regular file up to 20 MiB')
+  }
+
+  const snapshot: {
+    schema?: unknown
+    status?: { lastSuccess?: unknown }
+    models?: unknown
+  } | null = JSON.parse(readFileSync(filePath, 'utf8'))
+  const lastSuccess = snapshot?.status?.lastSuccess
+  if (
+    snapshot?.schema !== 1 ||
+    !Array.isArray(snapshot.models) ||
+    typeof lastSuccess !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(lastSuccess) ||
+    !Number.isFinite(Date.parse(lastSuccess))
+  ) {
+    throw new Error('Invalid Quosparr model price snapshot')
+  }
+
+  const asOf = lastSuccess.slice(0, 10)
+  const models = bundledPrices()
+  const ranks = new Map<string, number>()
+  let hasValidRate = false
+  for (const entry of snapshot.models as (ExternalModel | null)[]) {
+    if (
+      typeof entry?.providerID !== 'string' ||
+      !entry.providerID ||
+      typeof entry.id !== 'string' ||
+      ASCII_CONTROL.test(entry.id)
+    ) {
+      continue
+    }
+    const model = normalizeModel(entry.id.trim().replace(/@default$/i, ''))
+    const { input, output, cache_read, cache_write } = entry.rate ?? {}
+    if (
+      !model ||
+      !validRate(input) ||
+      !validRate(output) ||
+      (cache_read !== undefined && !validRate(cache_read)) ||
+      (cache_write !== undefined && !validRate(cache_write))
+    ) {
+      continue
+    }
+    hasValidRate = true
+    const official = OFFICIAL_PROVIDERS.indexOf(entry.providerID)
+    if (official === -1 && models[model]) continue
+    const rank = official === -1 ? OFFICIAL_PROVIDERS.length : official
+    if (rank >= (ranks.get(model) ?? Infinity)) continue
+    ranks.set(model, rank)
+    const existing = models[model]
+    const price = {
+      ...existing,
+      input: input / 1_000_000,
+      output: output / 1_000_000,
+      cacheRead: cache_read === undefined ? (existing?.cacheRead ?? 0) : cache_read / 1_000_000,
+      cacheWrite: cache_write === undefined ? (existing?.cacheWrite ?? 0) : cache_write / 1_000_000,
+    }
+    models[model] = price
+    const alias = `${model}@default`
+    if (models[alias]) models[alias] = price
+  }
+  if (!hasValidRate && snapshot.models.length > 0) {
+    throw new Error('The Quosparr model price snapshot has no valid model rates')
+  }
+
+  const entries = Object.entries(models)
+  if (
+    asOf === PRICES.asOf &&
+    entries.length === Object.keys(PRICES.models).length &&
+    entries.every(([model, price]) => {
+      const current = PRICES.models[model]
+      return (
+        current &&
+        price.input === current.input &&
+        price.output === current.output &&
+        price.cacheRead === current.cacheRead &&
+        price.cacheWrite === current.cacheWrite &&
+        price.cacheWrite1h === current.cacheWrite1h
+      )
+    })
+  ) {
+    return null
+  }
+  return { asOf, models }
+}
+
+export function commitPrices(next: PriceList): void {
+  PRICES.asOf = next.asOf
+  PRICES.models = next.models
+}
+
+/** Refreshes prices in the Agent Host, which has no usage database connection. */
+export function reloadExternalPrices(homeDir = os.homedir()): boolean {
+  try {
+    const next = loadExternalPrices(homeDir)
+    if (!next) return false
+    commitPrices(next)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const TRAILING_VARIANT = /-(?:extra-high|minimal|low|medium|high|xhigh|max|thinking|tiered|[a-z])$/
 

@@ -32,6 +32,8 @@ export function placeTitle(place: HistoryPlace): string {
       return t('history.places.overview')
     case 'usage':
       return t('history.places.usage')
+    case 'accounts':
+      return t('history.places.accounts')
     case 'routines':
       return t('history.places.routines')
     case 'routine':

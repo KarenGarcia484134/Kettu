@@ -791,6 +791,7 @@ const ENTRIES = {
   'appearance.sidebar-routines': sidebarPage('routines'),
   'appearance.sidebar-marketplace': sidebarPage('marketplace'),
   'appearance.sidebar-usage': sidebarPage('usage'),
+  'appearance.sidebar-accounts': sidebarPage('accounts'),
   'appearance.effort-control': {
     section: 'appearance',
     row: 'effort-control',

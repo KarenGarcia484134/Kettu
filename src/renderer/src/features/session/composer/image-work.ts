@@ -29,12 +29,23 @@ const pending = new Map<number, (result: ImageResult) => void>()
 /** Reads an image in a worker: its thumbnail, its size, and the bytes to send. */
 export function prepareImage(blob: Blob): Promise<PreparedImage> {
   if (!worker) {
-    worker = new ImageWorker()
-    worker.onmessage = (event: MessageEvent<ImageResult>) => {
+    const next = new ImageWorker()
+    const failAll = (detail: string): void => {
+      if (worker === next) worker = null
+      next.terminate()
+      for (const [jobId, settle] of pending) {
+        pending.delete(jobId)
+        settle({ id: jobId, error: 'unreadable', detail })
+      }
+    }
+    next.onmessage = (event: MessageEvent<ImageResult>) => {
       const settle = pending.get(event.data.id)
       pending.delete(event.data.id)
       settle?.(event.data)
     }
+    next.onerror = (event: ErrorEvent) => failAll(event.message || 'Image worker failed')
+    next.onmessageerror = () => failAll('Image worker message error')
+    worker = next
   }
   const id = nextId++
   return new Promise((resolve, reject) => {

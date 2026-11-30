@@ -4,6 +4,7 @@ import {
   PieChartIcon,
   Store01Icon,
   TimeScheduleIcon,
+  UserMultiple02Icon,
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { SIDEBAR_PAGES, type SettingsPatch, type SidebarPage } from '@shared/settings'
@@ -11,6 +12,7 @@ import { toast } from '@renderer/components/ui/toast'
 import { errorMessage } from '@renderer/lib/host'
 import { useSettingsStore } from '@renderer/stores/settings'
 import {
+  openAccounts,
   openArtifacts,
   openMarketplace,
   openOverview,
@@ -26,6 +28,7 @@ export const PAGE_ICON: Record<SidebarPage, IconSvgElement> = {
   routines: TimeScheduleIcon,
   marketplace: Store01Icon,
   usage: PieChartIcon,
+  accounts: UserMultiple02Icon,
 }
 
 export const OPEN_PAGE: Record<SidebarPage, () => void> = {
@@ -34,6 +37,7 @@ export const OPEN_PAGE: Record<SidebarPage, () => void> = {
   routines: openRoutines,
   marketplace: openMarketplace,
   usage: openUsage,
+  accounts: openAccounts,
 }
 
 /** The page's row in Settings › Appearance, as its catalog entry names it. */

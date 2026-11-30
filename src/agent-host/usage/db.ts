@@ -14,7 +14,15 @@ import type {
   UsageSummary,
 } from '@shared/usage'
 import { transaction } from '../sqlite'
-import { PRICES, type FileCursor, type UsageRow } from './model'
+import {
+  BUNDLED_PRICES,
+  commitPrices,
+  loadExternalPrices,
+  PRICES,
+  type FileCursor,
+  type PriceList,
+  type UsageRow,
+} from './model'
 import { buildTurnUsage, parseTurnEntryId } from './record'
 import { keepsNewer } from './rows'
 
@@ -152,7 +160,7 @@ const UPGRADE_3 = `
 `
 
 /** The price list the queries join, in a temporary table of this connection. */
-function fillPrices(db: DatabaseSync): void {
+function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS prices (
     model TEXT PRIMARY KEY,
     input REAL NOT NULL,
@@ -161,19 +169,22 @@ function fillPrices(db: DatabaseSync): void {
     cache_write REAL NOT NULL,
     cache_write_1h REAL
   )`)
-  const insert = db.prepare(`
-    INSERT OR REPLACE INTO prices (model, input, output, cache_read, cache_write, cache_write_1h)
-    VALUES (?, ?, ?, ?, ?, ?)`)
-  for (const [model, price] of Object.entries(PRICES.models)) {
-    insert.run(
-      model,
-      price.input,
-      price.output,
-      price.cacheRead,
-      price.cacheWrite,
-      price.cacheWrite1h ?? null,
-    )
-  }
+  transaction(db, () => {
+    db.exec('DELETE FROM temp.prices')
+    const insert = db.prepare(`
+      INSERT INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
+      VALUES (?, ?, ?, ?, ?, ?)`)
+    for (const [model, price] of Object.entries(models)) {
+      insert.run(
+        model,
+        price.input,
+        price.output,
+        price.cacheRead,
+        price.cacheWrite,
+        price.cacheWrite1h ?? null,
+      )
+    }
+  })
 }
 
 // SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
@@ -355,6 +366,7 @@ type Statements = ReturnType<typeof prepareAll>
 export class UsageDb {
   private db: DatabaseSync | null = null
   private sql: Statements | null = null
+  private appliedPrices = { ...PRICES }
   status: UsageDbStatus = 'ok'
 
   private constructor(
@@ -403,8 +415,18 @@ export class UsageDb {
         this.upgrade(db, version)
       }
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;')
-      fillPrices(db)
+      let next: PriceList
+      try {
+        next = loadExternalPrices() ?? this.appliedPrices
+        fillPrices(db, next.models)
+      } catch (error) {
+        this.log('warn', `Could not load external model prices: ${(error as Error).message}`)
+        next = BUNDLED_PRICES
+        fillPrices(db, next.models)
+      }
       this.sql = prepareAll(db)
+      commitPrices(next)
+      this.appliedPrices = next
       this.db = db
     } catch (error) {
       try {
@@ -465,6 +487,22 @@ export class UsageDb {
 
   private transaction(db: DatabaseSync, run: () => void): void {
     transaction(db, run)
+  }
+
+  refreshPrices(homeDir?: string): boolean {
+    const { db } = this
+    if (!db) return false
+    try {
+      const next = loadExternalPrices(homeDir)
+      if (!next) return false
+      fillPrices(db, next.models)
+      commitPrices(next)
+      this.appliedPrices = next
+      return true
+    } catch (error) {
+      this.log('warn', `Could not refresh external model prices: ${(error as Error).message}`)
+      return false
+    }
   }
 
   private bucket(sql: Statements, row: UsageRow, sign: 1 | -1): void {
@@ -658,10 +696,10 @@ export class UsageDb {
           clock: [...hours.values()],
           models,
           projects: [...projects.values()],
-          pricesAsOf: PRICES.asOf,
+          pricesAsOf: this.appliedPrices.asOf,
         }
       },
-      { days: [], clock: [], models: [], projects: [], pricesAsOf: PRICES.asOf },
+      { days: [], clock: [], models: [], projects: [], pricesAsOf: this.appliedPrices.asOf },
     )
   }
 

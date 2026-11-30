@@ -373,6 +373,7 @@
       "routines": "Routines",
       "marketplace": "Marketplace",
       "usage": "Usage",
+      "accounts": "Accounts",
       "description": "Listed in the sidebar. Hidden, it still opens from Search.",
       "keywords": "sidebar page show hide order reorder customize",
       "move": "Move {{name}}",

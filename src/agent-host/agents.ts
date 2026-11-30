@@ -444,6 +444,7 @@ export interface AgentManagerDeps extends DriverOverrides {
   /** Where the versions of the user's CLIs are asked and kept; one of its own by default. */
   cliVersions?: CliVersions
   timings?: Partial<AgentTimings>
+  readAntigravityLimits?(refresh: boolean): Promise<void>
   status(status: AgentStatus): void
   /** An added agent was removed from the settings, and its slot with it. */
   removed?(agentId: AgentId): void
@@ -4342,6 +4343,32 @@ export class AgentManager {
     return [...(this.slots.get(agentId)?.limits.values() ?? [])]
   }
 
+  setExternalLimits(agentId: AgentId, limits: PlanLimit[], planLabel: string | null): void {
+    const slot = this.slots.get(agentId)
+    if (!slot) return
+    if (
+      slot.signIn === 'required' ||
+      throughGateway(slot) ||
+      slot.account?.kind === 'api_key' ||
+      slot.signInMethod === slot.def.keySignIn?.method
+    ) {
+      if (slot.limits.size > 0) {
+        slot.limits.clear()
+        this.emit(slot)
+      }
+      return
+    }
+    slot.limits = new Map(limits.map((limit) => [limit.window, limit]))
+    slot.limitsReadAt = Date.now()
+    slot.limitsError = null
+    if (planLabel && slot.account?.label !== planLabel) {
+      slot.account = slot.account
+        ? { ...slot.account, label: planLabel }
+        : { kind: 'account', label: planLabel, email: null }
+    }
+    this.emit(slot)
+  }
+
   setLimit(agentId: AgentId, limit: PlanLimit): void {
     const slot = this.slots.get(agentId)
     if (!slot || throughGateway(slot)) return
@@ -4424,17 +4451,18 @@ export class AgentManager {
     if (slot.def.id === 'opencode') return this.refreshProviders(slot, options?.force === true)
     if (slot.def.id === 'deepseek') return this.refreshBalance(slot, options?.force === true)
     if (!this.hasLimits(agentId)) return
-    await this.detectAll()
+    const external = agentId === 'antigravity' && this.deps.readAntigravityLimits !== undefined
+    if (!external) await this.detectAll()
     const force = options?.force === true
     if (force) this.resetLimitsBackoff(slot)
     // A forced read is how a finished sign-in clears "required": the last failure must not stick.
-    if (!slot.runtime && slot.h.detection?.state !== 'available') return
-    if (!force && slot.signIn === 'required') return
+    if (!external && !slot.runtime && slot.h.detection?.state !== 'available') return
+    if (!external && !force && slot.signIn === 'required') return
     if (slot.limitsRun) return slot.limitsRun
     const now = Date.now()
     if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
     if (!force && now - slot.limitsReadAt < this.timings.limitsMs) return
-    slot.limitsRun = this.afterOpenings(slot)
+    slot.limitsRun = (external ? Promise.resolve() : this.afterOpenings(slot))
       .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
       .then(
         () => {
@@ -4508,6 +4536,7 @@ export class AgentManager {
     return (
       !!slot &&
       (slot.def.id === 'opencode' ||
+        (agentId === 'antigravity' && this.deps.readAntigravityLimits !== undefined) ||
         limitsReport(slot.def.id) !== null ||
         ['grok', 'mistral-vibe', 'copilot', 'qoder', 'qoder-cn', 'kilo', 'auggie'].includes(
           slot.def.id,
@@ -4530,6 +4559,9 @@ export class AgentManager {
 
   /** The limits from the connection when it reads them, else from the agent's report. */
   private async readLimits(slot: Slot, force = false): Promise<void> {
+    if (slot.id === 'antigravity' && this.deps.readAntigravityLimits) {
+      return this.deps.readAntigravityLimits(force)
+    }
     const stored = storedSignInReader(slot.def.id)
     if (stored) return this.readWithStoredSignIn(slot, stored)
     const runtime = await this.ensureReady(slot.id)
@@ -6163,7 +6195,12 @@ export class AgentManager {
       slot.def.id === 'antigravity' &&
       slot.signInMethod !== null &&
       !ANTIGRAVITY_PLAN_SIGN_INS.includes(slot.signInMethod)
-    const limitsReason = consoleSignIn ? 'console-managed' : slot.def.limitsReason
+    const reports = this.hasLimits(slot.id)
+    const limitsReason = consoleSignIn
+      ? 'console-managed'
+      : reports && slot.id === 'antigravity'
+        ? undefined
+        : slot.def.limitsReason
     const platform = this.deps.platform
     const display = this.display(slot)
     const init = slot.init
@@ -6490,7 +6527,7 @@ export class AgentManager {
         ...(capabilities?.additionalDirectories !== undefined
           ? { additionalDirectories: capabilities.additionalDirectories }
           : {}),
-        reports: this.hasLimits(slot.id),
+        reports,
         context: this.hasContext(slot.id),
         liveContext: this.driver(slot).reads?.context === true || slot.def.readsContext === true,
         ...(this.driver(slot).reads?.contextEstimates || slot.def.contextEstimates

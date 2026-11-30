@@ -53,6 +53,7 @@ type PageView =
       parentId?: string
     }
   | { kind: 'usage' } // the usage page, opened from the sidebar
+  | { kind: 'accounts' } // Cockpit Tools multi-platform accounts page, opened from the sidebar
   // The Overview page, opened from the sidebar: every task and session that has something to say.
   | { kind: 'overview' }
   // The Routines page, opened from the sidebar; with a null routine id, New routine, which an
@@ -960,6 +961,13 @@ export function openOverview(): void {
 export function openUsage(): void {
   useViewStore.setState((s) => ({
     main: { kind: 'usage' },
+    settings: { ...s.settings, open: false },
+  }))
+}
+
+export function openAccounts(): void {
+  useViewStore.setState((s) => ({
+    main: { kind: 'accounts' },
     settings: { ...s.settings, open: false },
   }))
 }

@@ -839,6 +839,49 @@ describe('createValidators', () => {
     })
   })
 
+  it('validates only the known fields for quosparr.read', () => {
+    const read = posix['quosparr.read']
+    const params = { refresh: true, provider: 'gemini' }
+    expect(read({})).toEqual({})
+    expect(read(params)).toEqual(params)
+    expect(read({ ...params, extra: 1 })).toEqual(params)
+    rejects(() => read(undefined))
+    rejects(() => read({ refresh: 'yes' }))
+    rejects(() => read({ provider: 'unknown' }))
+  })
+
+  it('validates Cockpit Tools account requests', () => {
+    const read = posix['cockpit.accounts.read']
+    const change = posix['cockpit.accounts.switch']
+    expect(read({})).toEqual({})
+    for (const platform of ['codex', 'antigravity', 'claude', 'grok']) {
+      const target = { platform, accountId: 'saved-account_1' }
+      expect(read({ ...target, refresh: true, extra: 1 })).toEqual({ ...target, refresh: true })
+      expect(change({ ...target, extra: 1 })).toEqual(target)
+    }
+    for (const accountId of [
+      '',
+      ' padded',
+      'padded ',
+      '.',
+      '..',
+      'a/b',
+      'a\\b',
+      'a:b',
+      'a\0b',
+      'a\u0085b',
+      null,
+    ]) {
+      rejects(() => read({ accountId }))
+      rejects(() => change({ platform: 'codex', accountId }))
+    }
+    rejects(() => read({ refresh: 'yes' }))
+    rejects(() => read({ platform: 'gemini' }))
+    rejects(() => change({ platform: 'gemini', accountId: 'account' }))
+    rejects(() => change({ platform: 'codex' }))
+    rejects(() => change({ accountId: 'account' }))
+  })
+
   it('takes refreshAccount flags only as booleans', () => {
     const refresh = posix['agents.refreshAccount']
     expect(refresh({ agentId: 'antigravity' })).toEqual({ agentId: 'antigravity' })

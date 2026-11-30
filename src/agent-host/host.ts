@@ -290,6 +290,8 @@ import { Projects } from './projects'
 import { claudeOutside, type OutsideReader } from './outside-sessions'
 import { claudeCacheTtl, type CacheTtlReader } from './prompt-cache'
 import { proxyFetch } from './proxy-fetch'
+import { Quosparr } from './quosparr'
+import { CockpitAccounts } from './cockpit-accounts'
 import { claudeModelRequests } from './model-requests/claude'
 import { clineModelRequests } from './model-requests/cline'
 import { antigravityModelRequests } from './model-requests/antigravity'
@@ -974,6 +976,8 @@ export class AgentHost {
   private lastActivityJson = ''
   private stopping: Promise<void> | null = null
   private readonly stopStorageWatch: () => void
+  private readonly quosparr: Quosparr
+  private readonly cockpitAccounts: CockpitAccounts
   private readonly catalog: readonly AgentDefinition[]
 
   private constructor(private readonly options: HostOptions) {
@@ -982,6 +986,11 @@ export class AgentHost {
     setLocale(options.settings.locale)
     this.diagnostics = new Diagnostics({ mirrorTraffic: options.mirrorTraffic ?? false })
     const log = this.diagnostics.log.bind(this.diagnostics)
+    this.quosparr = new Quosparr(
+      options.homeDir,
+      (limits, plan) => this.agents.setExternalLimits('antigravity', limits, plan),
+      log,
+    )
     this.env = new EnvironmentService({
       platform,
       nodeRuntime: options.nodeRuntime,
@@ -995,6 +1004,12 @@ export class AgentHost {
     this.env.setConfigFolders(configFolders(catalog, options.settings))
     this.execRunner = createExec(() => this.env.agentEnv() as NodeJS.ProcessEnv)
     const net = proxyFetch(() => this.env.agentEnv(), platform)
+    this.cockpitAccounts = new CockpitAccounts({
+      homeDir: options.homeDir,
+      fetchFn: net,
+      cliSwitchRunner: this.execRunner.exec,
+      log,
+    })
     this.pluginTransport = createHttpsTransport({
       env: () => this.env.agentEnv(),
       platform,
@@ -1841,6 +1856,7 @@ export class AgentHost {
       ...(options.protocols ? { protocols: options.protocols } : {}),
       ...(options.drivers ? { drivers: options.drivers } : {}),
       ...(options.agentTimings ? { timings: options.agentTimings } : {}),
+      readAntigravityLimits: (refresh) => this.quosparr.readLimits(refresh),
       status: (status) => {
         this.hub.broadcast({ type: 'agent.status', status })
         this.limitsNoticed(status)
@@ -2868,6 +2884,7 @@ export class AgentHost {
     void host.trees.stopLeftovers()
     host.agents.startLimitReads()
     host.agents.startSignInEndReads()
+    host.quosparr.start()
     void host.agents.removeAntigravityUsageServer()
     const agentsDetected = host.agents.detectAll()
     void agentsDetected.then(() => {
@@ -5443,6 +5460,7 @@ export class AgentHost {
       this.activityTimer = null
     }
     this.stopping ??= (async () => {
+      this.quosparr.stop()
       this.autofix.beginShutdown()
       await this.routines.shutdown()
       await this.bots.dispose()
@@ -6497,6 +6515,9 @@ export class AgentHost {
         await this.assertOpenFolder(root)
         return this.media.authorize(root, path, sessionId ?? null)
       },
+      'quosparr.read': (params) => this.quosparr.read(params),
+      'cockpit.accounts.read': (params) => this.cockpitAccounts.read(params),
+      'cockpit.accounts.switch': (params) => this.cockpitAccounts.switch(params),
       'usage.summary': ({ dayStarts, from, to, scope, clock }) =>
         this.usage.summary(dayStarts, from, to, scope, clock),
       'usage.total': ({ from, to }) => this.usage.total(from, to),

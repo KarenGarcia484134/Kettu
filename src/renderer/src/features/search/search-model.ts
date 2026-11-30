@@ -23,6 +23,7 @@ export type SearchAction =
   | 'openProject'
   | 'openOverview'
   | 'openUsage'
+  | 'openAccounts'
   | 'openArtifacts'
   | 'openRoutines'
   | 'openMarketplace'
@@ -37,6 +38,7 @@ export const SEARCH_ACTIONS: readonly SearchAction[] = [
   'openProject',
   'openOverview',
   'openUsage',
+  'openAccounts',
   'openArtifacts',
   'openRoutines',
   'openMarketplace',

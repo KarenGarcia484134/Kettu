@@ -29,6 +29,7 @@ import { useSessionFolder } from '@renderer/lib/session-folder'
 
 const OverviewPage = lazy(() => import('@renderer/features/overview/overview-page'))
 const UsagePage = lazy(() => import('@renderer/features/usage/usage-page'))
+const CockpitAccountsPage = lazy(() => import('@renderer/features/cockpit-accounts/accounts-page'))
 const RoutinesPage = lazy(() => import('@renderer/features/routines/routines-page'))
 const RoutinePage = lazy(() => import('@renderer/features/routines/routine-page'))
 const BotWorkbench = lazy(() => import('@renderer/features/bots/bot-workbench'))
@@ -142,6 +143,15 @@ export function MainArea() {
       <PageSheet>
         <Suspense fallback={null}>
           <UsagePage />
+        </Suspense>
+      </PageSheet>
+    )
+  }
+  if (main.kind === 'accounts') {
+    return (
+      <PageSheet>
+        <Suspense fallback={null}>
+          <CockpitAccountsPage />
         </Suspense>
       </PageSheet>
     )

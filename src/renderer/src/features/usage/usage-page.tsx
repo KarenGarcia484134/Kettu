@@ -85,6 +85,7 @@ import {
   type TrendUnit,
 } from './model'
 import { PlanLimits } from './plan-limits'
+import { QuosparrTab } from '@renderer/features/quosparr/quosparr-tab'
 import { usageAgentName } from './series'
 import { TimeOfDay } from './time-of-day'
 import { TrendCard } from './trend'
@@ -113,9 +114,49 @@ export default function UsagePage() {
   )
 }
 
+type UsageTab = 'usage' | 'quosparr'
+const TAB_KEY = 'kettu.usage.tab'
+
+function readSavedTab(): UsageTab {
+  try {
+    return localStorage.getItem(TAB_KEY) === 'quosparr' ? 'quosparr' : 'usage'
+  } catch {
+    return 'usage'
+  }
+}
+
+function UsageTabSwitch({ tab, onChange }: { tab: UsageTab; onChange: (next: UsageTab) => void }) {
+  const { t } = useTranslation('usage')
+  const label = currentLocale() === 'zh-CN' ? '实时配额' : 'Quosparr'
+  return (
+    <span className="app-region-no-drag">
+      <SegmentedControl<UsageTab>
+        aria-label={t('page.title')}
+        variant="tray"
+        size="md"
+        value={tab}
+        onChange={onChange}
+        options={[
+          { value: 'usage', label: t('page.title') },
+          { value: 'quosparr', label },
+        ]}
+      />
+    </span>
+  )
+}
+
 function Page() {
   const { t } = useTranslation('usage')
   const { useUsageStore: useStatusStore } = useHostScope()
+  const [tab, setTab] = useState<UsageTab>(readSavedTab)
+  const switchTab = (next: UsageTab): void => {
+    setTab(next)
+    try {
+      localStorage.setItem(TAB_KEY, next)
+    } catch {
+      // Ignore storage errors in restricted contexts.
+    }
+  }
   const unavailable = useStatusStore((s) => s.status?.unavailable ?? false)
   const importing = useStatusStore((s) => (s.status?.scanning?.bytes ?? 0) >= IMPORT_SHOWN)
   const fromComputer = useStatusStore((s) => !!s.status?.fromComputer)
@@ -130,15 +171,32 @@ function Page() {
     return () => usagePageShown(false)
   }, [])
 
+  const tabSwitch = <UsageTabSwitch tab={tab} onChange={switchTab} />
+
+  if (tab === 'quosparr') {
+    return (
+      <div className="k-u">
+        <h1 className="sr-only">{t('page.title')}</h1>
+        <Head page={null} used={NO_DAYS} bare tabSwitch={tabSwitch} />
+        <div className="k-u__content">
+          {away && <WindowHostAway read />}
+          <AwayContent away={away}>
+            <QuosparrTab away={away} />
+          </AwayContent>
+        </div>
+      </div>
+    )
+  }
+
   const empty = !!page && page.summary.first === null && !narrowed
   let body: ReactNode
   if (away) {
     // What was last read from the host, greyed and read-only; nothing when it never answered.
     body = page ? (
-      <Dashboard page={page} notice={null} away />
+      <Dashboard page={page} notice={null} away tabSwitch={tabSwitch} />
     ) : (
       <>
-        <Head page={null} used={NO_DAYS} bare />
+        <Head page={null} used={NO_DAYS} bare tabSwitch={tabSwitch} />
         <div className="k-u__alone">
           <WindowHostAway read={false} />
         </div>
@@ -147,7 +205,7 @@ function Page() {
   } else if (unavailable) {
     body = (
       <>
-        <Head page={null} used={NO_DAYS} bare />
+        <Head page={null} used={NO_DAYS} bare tabSwitch={tabSwitch} />
         <div className="k-u__alone">
           <PlanLimits used={NO_USED} />
           <Unavailable />
@@ -158,7 +216,7 @@ function Page() {
     // A first import fills the page as it goes; until then its progress stands in for it.
     body = (
       <>
-        <Head page={null} used={NO_DAYS} bare />
+        <Head page={null} used={NO_DAYS} bare tabSwitch={tabSwitch} />
         <div className="k-u__alone">
           <PlanLimits used={NO_USED} />
           {importing ? <ImportProgress alone /> : <FirstRun />}
@@ -172,6 +230,7 @@ function Page() {
       <Dashboard
         page={page}
         loading={!page && !error}
+        tabSwitch={tabSwitch}
         notice={
           (error || (page && importing)) && (
             <>
@@ -209,6 +268,7 @@ function Head({
   bare = false,
   away = false,
   waiting = false,
+  tabSwitch,
 }: {
   page: PageData | null
   used: ReadonlySet<number>
@@ -218,6 +278,7 @@ function Head({
   away?: boolean
   /** The figures of the range just chosen are being read. */
   waiting?: boolean
+  tabSwitch?: ReactNode
 }) {
   const { t } = useTranslation('usage')
   const cornered = useCornered()
@@ -228,6 +289,7 @@ function Head({
         <span aria-hidden className="k-u__title">
           {t('page.title')}
         </span>
+        {tabSwitch}
         {waiting && <Spinner className="k-u__wait" />}
       </span>
       <span className="k-u__actions">
@@ -764,6 +826,7 @@ function Dashboard({
   notice,
   loading = false,
   away = false,
+  tabSwitch,
 }: {
   page: PageData | null
   notice: ReactNode
@@ -771,6 +834,7 @@ function Dashboard({
   loading?: boolean
   /** What was last read from the window's host while it is away. */
   away?: boolean
+  tabSwitch?: ReactNode
 }) {
   const allDays = useMemo(
     () => (page ? dayTotals(page.summary, page.starts, 'all') : NO_TOTALS),
@@ -783,7 +847,7 @@ function Dashboard({
   const waiting = useWaiting(page) && !away
   return (
     <>
-      <Head page={page} used={used} away={away} waiting={waiting} />
+      <Head page={page} used={used} away={away} waiting={waiting} tabSwitch={tabSwitch} />
       <div className="k-u__content">
         {away && <WindowHostAway read />}
         {notice}

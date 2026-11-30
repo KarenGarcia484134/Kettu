@@ -227,7 +227,14 @@ export const MAX_FONT_FAMILY_CHARS = 100
 
 /** The text the user may draw in a face of their own: the interface, replies and code. */
 /** The pages under New session in the sidebar, in their default order. */
-export const SIDEBAR_PAGES = ['overview', 'artifacts', 'routines', 'marketplace', 'usage'] as const
+export const SIDEBAR_PAGES = [
+  'overview',
+  'artifacts',
+  'routines',
+  'marketplace',
+  'usage',
+  'accounts',
+] as const
 export type SidebarPage = (typeof SIDEBAR_PAGES)[number]
 
 export function isSidebarPage(value: unknown): value is SidebarPage {

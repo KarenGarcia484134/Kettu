@@ -911,7 +911,7 @@ describe('the fonts the user picks', () => {
 })
 
 describe('the pages the sidebar lists', () => {
-  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage']
+  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'accounts']
 
   it('shows every page in its default order until the user changes them', async () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
@@ -920,7 +920,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('keeps a stored order and hidden pages on load', async () => {
-    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts']
+    const order = ['usage', 'marketplace', 'accounts', 'overview', 'routines', 'artifacts']
     await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: ['usage'] } })
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual(order)
@@ -938,6 +938,7 @@ describe('the pages the sidebar lists', () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual([
       'usage',
+      'accounts',
       'overview',
       'artifacts',
       'routines',
@@ -961,7 +962,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('takes an order of every page once and hidden pages in a change', () => {
-    const order = ['routines', 'overview', 'usage', 'artifacts', 'marketplace']
+    const order = ['routines', 'overview', 'usage', 'accounts', 'artifacts', 'marketplace']
     expect(
       validateSettingsPatch({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } }),
     ).toEqual({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } })
@@ -978,7 +979,7 @@ describe('the pages the sidebar lists', () => {
       ['overview', 'artifacts', 'routines', 'marketplace'],
       ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'usage'],
       ['overview', 'artifacts', 'routines', 'marketplace', 'newSession'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'later-page'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'accounts', 'later-page'],
       'overview',
       null,
     ]) {

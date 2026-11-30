@@ -383,6 +383,11 @@ export function ChatComposer({
     onAttach?.(id);
     // "Work in a folder" opens the folder picker in the last row
     if (id === "folder" && folders.length > 0 && !foot) return setMenu("folder");
+    // On mobile browsers, refocusing the plus button synchronously can suppress the OS file picker.
+    if (id === "files") {
+      setAddByRequest(false);
+      return;
+    }
     leaveAdd();
   };
 

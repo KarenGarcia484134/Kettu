@@ -30,6 +30,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     routines: t('nav.routines'),
     marketplace: t('nav.marketplace'),
     usage: tu('nav.usage'),
+    accounts: t('nav.accounts'),
   }
   const routines = useRoutinesRow()
   const usageEnd = useUsageEnd()
@@ -44,6 +45,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     if (main.kind === 'routines' || main.kind === 'routine') return 'routines'
     if (main.kind === 'marketplace') return 'marketplace'
     if (main.kind === 'usage') return 'usage'
+    if (main.kind === 'accounts') return 'accounts'
     return null
   })
   const routineRun = useRoutineRunShown()
@@ -60,6 +62,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     routines: { end: routines.end, ariaLabel: routines.name },
     marketplace: {},
     usage: { end: usageEnd },
+    accounts: {},
   }
   const nav: ShellNavItem[] = [
     {

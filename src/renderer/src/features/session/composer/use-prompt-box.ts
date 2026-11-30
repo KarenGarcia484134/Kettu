@@ -216,11 +216,13 @@ export function usePromptBox({
   // Another host's session takes files and images from this computer as uploads, and no folder.
   const remote = hostId !== null
 
-  // A pick that is still open, or waiting for its grants, makes a second one a no-op.
+  // Native dialogs stay locked until granted; browser file pickers replace any prior unsettled
+  // picker inside chooseFiles() so mobile browsers that omit `cancel` never lock out re-picking.
   const picking = useRef(false)
   const full = attachments.length >= ATTACHMENT_LIMIT
   const pick = (kind: 'files' | 'folder') => {
-    if (disabled || picking.current) return
+    const usesBrowserPicker = window.kettu.client === 'web' || remote
+    if (disabled || (!usesBrowserPicker && picking.current)) return
     if (remote && kind === 'folder') {
       setError(t('attachments.folderOtherHost'))
       return
@@ -229,12 +231,12 @@ export function usePromptBox({
       setError(t('attachments.limit'))
       return
     }
-    picking.current = true
+    if (!usesBrowserPicker) picking.current = true
     onActivity?.()
     pickAttachments(draft, kind, projectPath, hostId)
       .then(limitError, (e: unknown) => setError(errorMessage(e)))
       .finally(() => {
-        picking.current = false
+        if (!usesBrowserPicker) picking.current = false
       })
   }
   // No tile shows until the capture returns, so a second click meanwhile is a no-op.
