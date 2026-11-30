@@ -882,6 +882,35 @@ describe('createValidators', () => {
     rejects(() => change({ accountId: 'account' }))
   })
 
+  it('validates Codex reset credit redemption without changing the vendor IDs', () => {
+    const redeem = posix['cockpit.accounts.redeemResetCredit']
+    const params = {
+      platform: 'codex',
+      accountId: 'saved-account_1',
+      creditId: 'credit:1',
+      requestId: 'r'.repeat(256),
+    }
+    expect(redeem({ ...params, extra: 1 })).toEqual(params)
+    rejects(() => redeem({ ...params, platform: 'grok' }))
+    rejects(() => redeem({ ...params, platform: undefined }))
+    rejects(() => redeem({ ...params, accountId: '../account' }))
+    for (const key of ['creditId', 'requestId']) {
+      for (const value of [
+        '',
+        ' ',
+        ' padded',
+        'padded ',
+        'a\nb',
+        'a\0b',
+        'a\u007fb',
+        'x'.repeat(257),
+        undefined,
+      ]) {
+        rejects(() => redeem({ ...params, [key]: value }))
+      }
+    }
+  })
+
   it('takes refreshAccount flags only as booleans', () => {
     const refresh = posix['agents.refreshAccount']
     expect(refresh({ agentId: 'antigravity' })).toEqual({ agentId: 'antigravity' })

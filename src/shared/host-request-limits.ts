@@ -372,6 +372,7 @@ export const HOST_REQUEST_LIMITS: Readonly<Record<HostMethod, number | null>> = 
   'quosparr.read': HOST_MS,
   'cockpit.accounts.read': AGENT_MS,
   'cockpit.accounts.switch': AGENT_MS,
+  'cockpit.accounts.redeemResetCredit': AGENT_MS,
   'usage.summary': AGENT_MS,
   'usage.total': AGENT_MS,
   'usage.status': HOST_MS,

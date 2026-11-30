@@ -12,6 +12,10 @@ import {
   type CockpitAccountsSnapshot,
   type CockpitPlatform,
   type CockpitQuotaWindow,
+  type CockpitResetCreditItem,
+  type CockpitResetCreditRedeemParams,
+  type CockpitResetCreditRedeemResult,
+  type CockpitResetSpendCode,
 } from '@shared/cockpit-accounts'
 import { createExec, type Exec } from '../git/exec'
 import type { Fetch } from '../proxy-fetch'
@@ -34,6 +38,12 @@ const CURRENT_ACCOUNT_MS = 1_500
 const CREDIT_CACHE_MS = 6 * 60 * 60_000
 const CREDIT_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
 const REDEEMED_STATUSES = new Set(['redeemed', 'used', 'consumed', 'expired'])
+const SPEND_CODES: readonly CockpitResetSpendCode[] = [
+  'reset',
+  'nothing_to_reset',
+  'no_credit',
+  'already_redeemed',
+]
 const SWITCH_EFFECTS = new Set([
   'client_credentials_applied',
   'credentials_applied',
@@ -76,12 +86,19 @@ interface LocalAccount {
   card: CockpitAccountCard
   creditAccessToken?: string
   chatgptAccountId?: string
+  usesEgressProxy?: boolean
 }
 
 interface LocalSnapshot {
   available: boolean
   platforms: CockpitPlatform[]
   accounts: LocalAccount[]
+}
+
+interface CreditDetails {
+  nextExpiresAt?: number
+  items?: CockpitResetCreditItem[]
+  detailsState: 'read' | 'unavailable'
 }
 
 const record = (value: unknown): Fields | undefined =>
@@ -121,9 +138,10 @@ function isoDate(value: unknown): string | undefined {
   return time === undefined ? undefined : new Date(time).toISOString()
 }
 
-export function nextCreditExpiry(credits: unknown, now: number): number | undefined {
-  let next: number | undefined
-  for (const value of list(credits)) {
+function creditDetails(rows: unknown[], now: number): CreditDetails {
+  const items: CockpitResetCreditItem[] = []
+  let nextExpiresAt: number | undefined
+  for (const value of rows) {
     const credit = record(value)
     if (
       !credit ||
@@ -133,10 +151,25 @@ export function nextCreditExpiry(credits: unknown, now: number): number | undefi
     ) {
       continue
     }
-    const expiry = toMs(credit.expires_at)
-    if (expiry !== undefined && expiry > now && (next === undefined || expiry < next)) next = expiry
+    const expiry = toMs(credit.expires_at ?? credit.expiresAt)
+    if (expiry !== undefined && expiry <= now) continue
+    if (expiry !== undefined && (nextExpiresAt === undefined || expiry < nextExpiresAt)) {
+      nextExpiresAt = expiry
+    }
+    const id = string(credit.credit_id ?? credit.id)
+    if (id) items.push({ id, expiresAt: expiry ?? null })
   }
-  return next
+  items.sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))
+  return { nextExpiresAt, items, detailsState: 'read' }
+}
+
+function creditHeaders(accessToken: string, accountId?: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    originator: 'Codex Desktop',
+    'User-Agent': 'Codex Desktop/1.0',
+    ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
+  }
 }
 
 function windowOf(
@@ -231,6 +264,8 @@ export function accountCard(
   const card: CockpitAccountCard = {
     id,
     platform,
+    source: 'cockpit',
+    switchable: true,
     email: string(account.email) ?? '',
     name: string(account.name),
     plan: string(account.plan_type),
@@ -261,17 +296,24 @@ export function accountCard(
         )
       }
       const rawCredits = record(record(quota.raw_data)?.rate_limit_reset_credits)
-      const availableCount = number(quota.reset_credits_available ?? rawCredits?.available_count)
+      const details = Array.isArray(quota.reset_credits)
+        ? creditDetails(quota.reset_credits, now)
+        : undefined
+      const availableCount =
+        number(quota.reset_credits_available ?? rawCredits?.available_count) ??
+        details?.items?.length
       if (availableCount !== undefined) {
         const localExpiry = toMs(quota.reset_credits_next_expires_at)
-        const expiry = nextCreditExpiry(quota.reset_credits, now)
         card.resetCredits = {
           availableCount,
           nextExpiresAt:
             availableCount > 0
-              ? (expiry ??
+              ? (details?.nextExpiresAt ??
                 (localExpiry !== undefined && localExpiry > now ? localExpiry : undefined))
               : undefined,
+          ...(details?.items?.length || (details && availableCount === 0)
+            ? { items: details.items, detailsState: details.detailsState }
+            : {}),
         }
       }
       return card
@@ -331,6 +373,82 @@ async function readJson(file: string): Promise<Fields | undefined> {
   } catch {
     return undefined
   }
+}
+
+async function readQuosparrGrok(homeDir: string): Promise<LocalAccount[]> {
+  const directory = path.join(homeDir, '.quosparr')
+  const index = await readJson(path.join(directory, 'accounts', 'grok-index.json'))
+  const accounts = list(index?.accounts)
+  if (index?.version !== 1 || accounts.length === 0) return []
+  const widget =
+    accounts.length === 1 ? await readJson(path.join(directory, 'widget-snapshot.json')) : undefined
+  const grok = list(widget?.providers)
+    .map(record)
+    .find((provider) => provider?.provider === 'grok')
+  const widgetUpdatedAt = toMs(grok?.updatedAt)
+  const widgetWindows = list(grok?.quota).flatMap((value) => {
+    const quota = record(value)
+    const title = string(quota?.title)
+    return title
+      ? windowOf(title.toLowerCase(), title, quota?.remainingPercent, quota?.resetsAt)
+      : []
+  })
+  return accounts.flatMap((value) => {
+    const account = record(value)
+    if (!account || !isCockpitAccountId(account.id)) return []
+    const isCurrent = account.id === index.currentAccountID
+    const identity = record(account.identity)
+    const quota = record(account.cachedQuota)
+    const resetsAt = record(quota?.period)?.resetsAt
+    const cachedUpdatedAt = toMs(quota?.updatedAt) ?? toMs(account.lastQuotaAt)
+    const useWidget =
+      isCurrent &&
+      widgetWindows.length > 0 &&
+      widgetUpdatedAt !== undefined &&
+      widgetUpdatedAt >= (cachedUpdatedAt ?? -Infinity)
+    const availableCount = number(record(quota?.resetCredits)?.availableCount)
+    return [
+      {
+        card: {
+          id: account.id,
+          platform: 'grok',
+          source: 'quosparr',
+          switchable: false,
+          isCurrent,
+          email: string(identity?.email) ?? '',
+          userId: string(identity?.userID) ?? string(identity?.principalID),
+          plan: string(quota?.plan),
+          tags: [],
+          lastSwitchedAt: toMs(account.lastUsedAt),
+          quotaUpdatedAt: useWidget ? widgetUpdatedAt : cachedUpdatedAt,
+          windows: useWidget
+            ? widgetWindows
+            : [
+                ...windowOf(
+                  'included',
+                  'Included',
+                  remaining(quota?.includedUsagePercent),
+                  resetsAt,
+                ),
+                ...list(quota?.productUsage).flatMap((value) => {
+                  const usage = record(value)
+                  const product = string(usage?.product)
+                  return product
+                    ? windowOf(
+                        product.toLowerCase(),
+                        product,
+                        remaining(usage?.usagePercent),
+                        resetsAt,
+                      )
+                    : []
+                }),
+              ],
+          ...(availableCount !== undefined &&
+            availableCount > 0 && { resetCredits: { availableCount } }),
+        },
+      },
+    ]
+  })
 }
 
 function decryptAccount(value: Fields, key: Buffer | undefined): Fields | undefined {
@@ -492,7 +610,11 @@ export class CockpitAccounts {
   private readonly send: NonNullable<CockpitAccountsOptions['automationSender']>
   private readonly quotaRequest = limitRequests(3)
   private readonly creditRequest = limitRequests(2)
-  private readonly creditCache = new Map<string, { readAt: number; expiry?: number }>()
+  private readonly creditCache = new Map<
+    string,
+    CreditDetails & { readAt: number; chatgptAccountId?: string; localCount: number }
+  >()
+  private readonly creditGen = new Map<string, number>()
 
   constructor(private readonly options: CockpitAccountsOptions = {}) {
     this.homeDir = options.homeDir ?? os.homedir()
@@ -506,10 +628,19 @@ export class CockpitAccounts {
     const { port, automation: server } = await this.readServer(directory)
     const local = await this.readLocal(directory, params.platform, port)
     const warnings: string[] = []
-    const targets = params.refresh
-      ? params.platform !== undefined && params.accountId !== undefined
-        ? [{ platform: params.platform, id: params.accountId }]
+    const refreshTargets =
+      params.platform !== undefined && params.accountId !== undefined
+        ? [
+            {
+              platform: params.platform,
+              id: params.accountId,
+              switchable: local.accounts.find(({ card }) => card.id === params.accountId)?.card
+                .switchable,
+            },
+          ]
         : local.accounts.map(({ card }) => card)
+    const targets = params.refresh
+      ? refreshTargets.filter(({ switchable }) => switchable !== false)
       : []
     if (server && targets.length > 0) {
       const results = await Promise.all(
@@ -563,6 +694,22 @@ export class CockpitAccounts {
     const { platform, accountId } = params
     const directory = await this.dataDirectory()
     const { port, automation: server } = await this.readServer(directory)
+    const warnings: string[] = []
+    if (platform === 'grok') {
+      const local = await this.readLocal(directory, platform, port)
+      if (local.accounts.some(({ card }) => card.source === 'quosparr' && card.id === accountId)) {
+        this.warn(warnings, 'This Grok account is synced from Quosparr. Switch it in Quosparr.')
+        const connected =
+          !!server &&
+          (await automate(this.send, server, { operation: 'platforms' })).status === 'ok'
+        const snapshot = await this.snapshot(
+          await this.readLocal(directory, undefined, port),
+          connected,
+          [],
+        )
+        return { ok: false, platform, accountId, warnings, snapshot }
+      }
+    }
     const outcome = server
       ? await automate(this.send, server, {
           operation: 'switch',
@@ -570,7 +717,6 @@ export class CockpitAccounts {
           accountId,
         })
       : { status: 'unavailable' as const }
-    const warnings: string[] = []
     let effect: string | undefined
     let ok = outcome.status === 'ok'
     if (outcome.status === 'ok') {
@@ -600,6 +746,86 @@ export class CockpitAccounts {
     return { ok, platform, accountId, effect, warnings, snapshot }
   }
 
+  async redeemResetCredit(
+    params: CockpitResetCreditRedeemParams,
+  ): Promise<CockpitResetCreditRedeemResult> {
+    const { platform, accountId, creditId, requestId } = params
+    const directory = await this.dataDirectory()
+    const { port, automation: server } = await this.readServer(directory)
+    const local = await this.readLocal(directory, platform)
+    const account = local.accounts.find(({ card }) => card.id === accountId)
+    const warnings: string[] = []
+    let code: CockpitResetSpendCode | undefined
+    let refreshCredits = false
+    if (!account) {
+      this.warn(warnings, 'The Codex account could not be found in Cockpit Tools')
+    } else if (account.usesEgressProxy) {
+      this.warn(
+        warnings,
+        'Redeem this reset credit in Cockpit Tools to use the account’s custom egress proxy',
+      )
+    } else if (!account.creditAccessToken) {
+      this.warn(
+        warnings,
+        'The Codex account has no saved access token. Sign in again in Cockpit Tools.',
+      )
+    } else {
+      refreshCredits = true
+      try {
+        const response = await (this.options.fetchFn ?? globalThis.fetch)(`${CREDIT_URL}/consume`, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(AUTOMATION_MS),
+          headers: {
+            ...creditHeaders(account.creditAccessToken, account.chatgptAccountId),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ credit_id: creditId, redeem_request_id: requestId }),
+        })
+        if (response.status === 401) {
+          refreshCredits = false
+          this.warn(warnings, 'The Codex sign-in expired. Sign in again in Cockpit Tools.')
+        } else {
+          const reply = record(await response.json())
+          code = SPEND_CODES.find(
+            (value) => value === reply?.code && (value !== 'reset' || response.ok),
+          )
+        }
+      } catch {
+        // A fresh credit list can show whether an unconfirmed request was applied.
+      }
+      if (!code && refreshCredits)
+        this.warn(warnings, 'Could not confirm Codex reset credit redemption')
+    }
+    this.creditCache.delete(accountId)
+    this.creditGen.set(accountId, (this.creditGen.get(accountId) ?? 0) + 1)
+
+    const ok = code === 'reset'
+    const automation =
+      server &&
+      (ok
+        ? await this.quotaRequest(() =>
+            automate(this.send, server, {
+              operation: 'quota',
+              platform,
+              accountId,
+              refresh: true,
+            }),
+          )
+        : await automate(this.send, server, { operation: 'platforms' }))
+    const connected = automation?.status === 'ok' || automation?.status === 'rejected'
+    const snapshot = await this.snapshot(
+      await this.readLocal(directory, undefined, port),
+      connected,
+      [],
+      refreshCredits
+        ? { params: { platform, accountId, refresh: true }, deadline: Date.now() + REFRESH_MS }
+        : undefined,
+      ok && automation?.status === 'ok',
+    )
+    return { ok, ...(code && { code }), platform, accountId, creditId, warnings, snapshot }
+  }
+
   private async dataDirectory(): Promise<string> {
     const preferred = path.join(this.homeDir, '.cockpit_tools')
     const available = await stat(preferred).then(
@@ -610,6 +836,30 @@ export class CockpitAccounts {
   }
 
   private async readLocal(
+    directory: string,
+    platform?: CockpitPlatform,
+    port?: number,
+  ): Promise<LocalSnapshot> {
+    const local = await this.readCockpitLocal(directory, platform, port)
+    if (local.available && platform !== undefined && platform !== 'grok') return local
+    const synced = await readQuosparrGrok(this.homeDir)
+    if (platform === undefined || platform === 'grok') {
+      const grok = local.accounts.filter(({ card }) => card.platform === 'grok')
+      local.accounts.push(
+        ...synced.filter(
+          ({ card }) =>
+            !grok.some(
+              ({ card: cockpit }) =>
+                cockpit.id.toLowerCase() === card.id.toLowerCase() ||
+                (card.email !== '' && cockpit.email.toLowerCase() === card.email.toLowerCase()),
+            ),
+        ),
+      )
+    }
+    return { ...local, available: local.available || synced.length > 0 }
+  }
+
+  private async readCockpitLocal(
     directory: string,
     platform?: CockpitPlatform,
     port?: number,
@@ -737,10 +987,12 @@ export class CockpitAccounts {
     if (platform !== 'codex') return { card }
     const usesEgressProxy =
       account.egress_proxy_disabled !== true && !!string(account.egress_proxy_url)?.trim()
+    const tokens = record(detail?.tokens)
     return {
       card,
-      creditAccessToken: usesEgressProxy ? undefined : string(record(detail?.tokens)?.access_token),
-      chatgptAccountId: string(detail?.account_id),
+      usesEgressProxy,
+      creditAccessToken: usesEgressProxy ? undefined : string(tokens?.access_token)?.trim(),
+      chatgptAccountId: string(detail?.account_id ?? tokens?.account_id),
     }
   }
 
@@ -775,20 +1027,28 @@ export class CockpitAccounts {
     creditRead?: { params: CockpitAccountsReadParams; deadline: number },
     refreshed = false,
   ): Promise<CockpitAccountsSnapshot> {
-    const params = creditRead?.params
+    const { params, deadline } = creditRead ?? {}
     const credits = await Promise.all(
       local.accounts.map((account) => {
+        const { card } = account
+        if (
+          params?.refresh === true &&
+          params.platform !== undefined &&
+          params.accountId !== undefined
+        ) {
+          const isTarget = card.platform === params.platform && card.id === params.accountId
+          return this.readCredits(account, isTarget, isTarget ? deadline : undefined)
+        }
         const force =
           params?.refresh === true &&
-          (params.platform === undefined ||
-            params.accountId === undefined ||
-            account.card.id === params.accountId)
-        return this.readCredits(account, force, creditRead?.deadline)
+          (card.resetCredits?.availableCount ?? 0) > 0 &&
+          card.resetCredits?.detailsState !== 'read'
+        return this.readCredits(account, force, deadline)
       }),
     )
     if (credits.includes('skipped'))
       this.warn(warnings, 'Codex reset credit refresh reached its deadline')
-    if (credits.includes('failed')) this.warn(warnings, 'Could not read Codex reset credit expiry')
+    if (credits.includes('failed')) this.warn(warnings, 'Could not read Codex reset credit details')
     return {
       available: local.available,
       automationConnected,
@@ -805,8 +1065,24 @@ export class CockpitAccounts {
     force: boolean,
     deadline?: number,
   ): Promise<'refreshed' | 'failed' | 'skipped' | undefined> {
+    if (card.platform !== 'codex') return
     const credits = card.resetCredits
-    if (!credits || credits.availableCount <= 0 || credits.nextExpiresAt !== undefined) return
+    if (!force && credits?.detailsState === 'read') return
+    const localCount = credits?.availableCount ?? 0
+    if (!creditAccessToken) {
+      if (credits && credits.availableCount > 0) credits.detailsState ??= 'unavailable'
+      return
+    }
+
+    const applyDetails = (details: CreditDetails): void => {
+      if (details.items) {
+        const { nextExpiresAt, items, detailsState } = details
+        card.resetCredits = { availableCount: items.length, nextExpiresAt, items, detailsState }
+      } else if (credits) {
+        credits.items = undefined
+        credits.detailsState = 'unavailable'
+      }
+    }
 
     const applyCached = (): boolean => {
       const cached = this.creditCache.get(card.id)
@@ -815,45 +1091,53 @@ export class CockpitAccounts {
         !force &&
         cached &&
         now - cached.readAt < CREDIT_CACHE_MS &&
-        (cached.expiry === undefined || cached.expiry > now)
+        cached.chatgptAccountId === chatgptAccountId &&
+        cached.localCount === localCount &&
+        (cached.nextExpiresAt === undefined || cached.nextExpiresAt > now)
       ) {
-        credits.nextExpiresAt = cached.expiry
+        applyDetails(cached)
         return true
       }
       return false
     }
-    if (deadline === undefined || !creditAccessToken) {
-      applyCached()
+    if (applyCached()) return
+    if (deadline === undefined || (!force && localCount <= 0)) {
+      if (credits && credits.availableCount > 0) credits.detailsState ??= 'unavailable'
       return
     }
     return this.creditRequest(async () => {
       if (applyCached()) return
       const remainingMs = deadline - Date.now()
-      if (remainingMs <= 0) return 'skipped'
+      let details: CreditDetails = { detailsState: 'unavailable' }
+      if (remainingMs <= 0) {
+        applyDetails(details)
+        return 'skipped'
+      }
+      const readAt = Date.now()
+      const gen = this.creditGen.get(card.id) ?? 0
       try {
         const response = await (this.options.fetchFn ?? globalThis.fetch)(CREDIT_URL, {
           method: 'GET',
           redirect: 'error',
           signal: AbortSignal.timeout(Math.min(AUTOMATION_MS, remainingMs)),
-          headers: {
-            Authorization: `Bearer ${creditAccessToken}`,
-            originator: 'Codex Desktop',
-            'User-Agent': 'Codex Desktop/1.0',
-            ...(chatgptAccountId ? { 'ChatGPT-Account-Id': chatgptAccountId } : {}),
-          },
+          headers: creditHeaders(creditAccessToken, chatgptAccountId),
         })
-        if (!response.ok) return 'failed'
-        const result = record(await response.json())
+        const result = response.ok ? record(await response.json()) : undefined
         const rows = result?.credits ?? record(result?.data)?.credits
-        if (!Array.isArray(rows)) return 'failed'
-        const readAt = Date.now()
-        const expiry = nextCreditExpiry(rows, readAt)
-        this.creditCache.set(card.id, { readAt, expiry })
-        credits.nextExpiresAt = expiry
-        return force ? 'refreshed' : undefined
+        if (Array.isArray(rows)) details = creditDetails(rows, Date.now())
       } catch {
-        return 'failed'
+        // Keep the quota count when individual credit details cannot be read.
       }
+      const latest = this.creditCache.get(card.id)
+      if ((this.creditGen.get(card.id) ?? 0) !== gen) {
+        if (latest && latest.chatgptAccountId === chatgptAccountId) applyDetails(latest)
+        return
+      }
+      if (details.detailsState === 'read' && (!latest || latest.readAt <= readAt)) {
+        this.creditCache.set(card.id, { readAt, chatgptAccountId, localCount, ...details })
+      }
+      applyDetails(details)
+      return details.detailsState === 'unavailable' ? 'failed' : force ? 'refreshed' : undefined
     })
   }
 

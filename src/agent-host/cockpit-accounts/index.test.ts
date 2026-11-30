@@ -83,6 +83,128 @@ it('reports a missing Cockpit Tools directory as unavailable', async () => {
   })
 })
 
+it('uses the Quosparr Grok widget for one account and per-account quotas for multiple accounts', async () => {
+  const quosparr = path.join(homeDir, '.quosparr')
+  const resetsAt = NOW + HOUR
+  const cachedQuota = {
+    plan: 'SuperGrok',
+    updatedAt: NOW - HOUR,
+    includedUsagePercent: 30,
+    period: { resetsAt },
+    productUsage: [{ product: 'Build', usagePercent: 5 }],
+    resetCredits: { availableCount: 2 },
+  }
+  const synced = {
+    id: 'synced',
+    identity: { email: 'synced@example.com', userID: 'grok-user', ...SECRETS },
+    lastUsedAt: NOW - 2 * HOUR,
+    lastQuotaAt: NOW - HOUR,
+    cachedQuota,
+  }
+  const accountsDir = path.join(quosparr, 'accounts')
+  const indexPath = path.join(accountsDir, 'grok-index.json')
+  const index = { version: 1, currentAccountID: synced.id }
+  await mkdir(accountsDir, { recursive: true })
+  await writeFile(indexPath, JSON.stringify({ ...index, accounts: [synced] }))
+  const widgetPath = path.join(quosparr, 'widget-snapshot.json')
+  const widgetGrok = {
+    provider: 'grok',
+    updatedAt: new Date(NOW).toISOString(),
+    quota: [{ title: 'Included', remainingPercent: 45, resetsAt, ...SECRETS }],
+  }
+  await writeFile(widgetPath, JSON.stringify({ providers: [widgetGrok] }))
+
+  const automationSender = vi.fn().mockResolvedValue({ status: 'ok' })
+  const service = new CockpitAccounts({ homeDir, automationSender })
+  const syncedOnly = await service.read({ platform: 'grok' })
+  expect(syncedOnly.available).toBe(true)
+  expect(syncedOnly.accounts[0]).toMatchObject({
+    id: 'synced',
+    source: 'quosparr',
+    switchable: false,
+    isCurrent: true,
+    email: 'synced@example.com',
+    userId: 'grok-user',
+    plan: 'SuperGrok',
+    lastSwitchedAt: NOW - 2 * HOUR,
+    quotaUpdatedAt: NOW,
+    windows: [{ label: 'Included', remainingPercent: 45, resetsAt }],
+    resetCredits: { availableCount: 2 },
+  })
+  const cachedWindows = [
+    { label: 'Included', remainingPercent: 70, resetsAt },
+    { label: 'Build', remainingPercent: 95, resetsAt },
+  ]
+  await writeFile(
+    widgetPath,
+    JSON.stringify({ providers: [{ ...widgetGrok, updatedAt: NOW - 2 * HOUR }] }),
+  )
+  expect((await service.read({ platform: 'grok' })).accounts[0]).toMatchObject({
+    quotaUpdatedAt: NOW - HOUR,
+    windows: cachedWindows,
+  })
+  await writeFile(widgetPath, JSON.stringify({ providers: [widgetGrok] }))
+  await writeFile(
+    indexPath,
+    JSON.stringify({
+      ...index,
+      accounts: [
+        synced,
+        {
+          ...synced,
+          id: 'older',
+          identity: { email: 'older@example.com' },
+          lastUsedAt: NOW - 3 * HOUR,
+          cachedQuota: {
+            ...cachedQuota,
+            includedUsagePercent: 80,
+            period: { resetsAt: resetsAt + HOUR },
+          },
+        },
+        { id: 'DUPLICATE-ID' },
+        { id: 'duplicate-email', identity: { email: 'DUPLICATE@example.com' } },
+      ],
+    }),
+  )
+
+  directory = path.join(homeDir, '.cockpit_tools')
+  await save('grok_accounts/duplicate-id.json', { email: 'cockpit@example.com' })
+  await save('grok_accounts/cockpit-email.json', { email: 'duplicate@example.com' })
+  await save('server.json', {
+    ws_port: 45123,
+    auth_token: SECRETS.auth_token,
+    automation_version: 1,
+  })
+  const merged = await service.read({ platform: 'grok' })
+  expect(merged.accounts.map(({ id }) => id).sort()).toEqual([
+    'cockpit-email',
+    'duplicate-id',
+    'older',
+    'synced',
+  ])
+  expect(merged.accounts.find(({ id }) => id === 'synced')).toMatchObject({
+    quotaUpdatedAt: NOW - HOUR,
+    windows: cachedWindows,
+  })
+  expect(merged.accounts.find(({ id }) => id === 'older')).toMatchObject({
+    isCurrent: false,
+    windows: [
+      { label: 'Included', remainingPercent: 20, resetsAt: resetsAt + HOUR },
+      { label: 'Build', remainingPercent: 95, resetsAt: resetsAt + HOUR },
+    ],
+  })
+  const result = await service.switch({ platform: 'grok', accountId: 'synced' })
+  expect(result).toMatchObject({
+    ok: false,
+    warnings: [expect.stringMatching(/switch it in Quosparr/i)],
+  })
+  expect(automationSender.mock.calls.map(([, command]) => command.operation)).toEqual([
+    'platforms',
+    'platforms',
+  ])
+  expectPrivate([syncedOnly, merged, result])
+})
+
 it.each(['directory', 'symlink'])('prefers the new Cockpit data path as a %s', async (kind) => {
   await save('codex_accounts/legacy.json', {})
   const preferred = path.join(homeDir, '.cockpit_tools')
@@ -132,9 +254,9 @@ it('reads all four platforms, orders their accounts, and returns only display da
       weekly_window_present: false,
       raw_data: { rate_limit_reset_credits: { available_count: 2 } },
       reset_credits: [
-        { raw_status: 'used', expires_at: NOW + 1000 },
-        { status: 'available', expires_at: nextIso },
-        { expires_at: next + HOUR },
+        { id: 'used', raw_status: 'used', expires_at: NOW + 1000 },
+        { credit_id: 'first', status: 'available', expires_at: nextIso },
+        { id: 'second', expiresAt: next + HOUR },
       ],
     },
   })
@@ -237,7 +359,15 @@ it('reads all four platforms, orders their accounts, and returns only display da
     quotaUpdatedAt: NOW,
     subscriptionActiveUntil: nextIso,
     windows: [{ id: '5h', label: '5h', remainingPercent: 70, resetsAt: next }],
-    resetCredits: { availableCount: 2, nextExpiresAt: next },
+    resetCredits: {
+      availableCount: 2,
+      nextExpiresAt: next,
+      detailsState: 'read',
+      items: [
+        { id: 'first', expiresAt: next },
+        { id: 'second', expiresAt: next + HOUR },
+      ],
+    },
   })
   expect(snapshot.accounts[2]).toMatchObject({ email: c4.email, lastSwitchedAt: 10_000 })
   expect(snapshot.accounts[4]).toMatchObject({
@@ -355,27 +485,49 @@ it('fetches and caches the earliest future unused credit, with targeted forced r
   for (const id of ['a', 'b']) {
     await saveEncrypted(`codex_accounts/${id}.json`, {
       account_id: `chatgpt-${id}`,
-      quota: { reset_credits_available: 2 },
+      quota: { reset_credits_available: 3 },
       tokens: SECRETS,
     })
   }
   const expiry = NOW + 24 * HOUR
+  let refreshed = false
   const fetchFn = vi.fn<typeof fetch>().mockImplementation(async (_, init) => {
     const account = new Headers(init?.headers).get('ChatGPT-Account-Id')
     const credits = [
-      { status: 'redeemed', expires_at: NOW + HOUR },
-      { raw_status: 'CONSUMED', expires_at: NOW + 2 * HOUR },
-      { expires_at: NOW - HOUR },
-      { status: 'available', expires_at: String(expiry / 1000) },
-      { expires_at: new Date(expiry + HOUR).toISOString() },
+      { id: 'no-expiry', expires_at: null },
+      { id: 'redeemed', status: 'redeemed', expires_at: NOW + HOUR },
+      { id: 'consumed', raw_status: 'CONSUMED', expires_at: NOW + 2 * HOUR },
+      { id: 'expired', status: 'expired' },
+      { id: 'past-expiry', expires_at: NOW - HOUR },
+      { id: 'later', expiresAt: new Date(expiry + HOUR).toISOString() },
+      {
+        credit_id: 'soonest',
+        id: 'ignored',
+        status: 'available',
+        expires_at: String(expiry / 1000),
+      },
     ]
-    return Response.json(account === 'chatgpt-a' ? { data: { credits } } : { credits })
+    return Response.json(
+      account === 'chatgpt-a'
+        ? { data: { credits: refreshed ? [{ id: 'new', expiresAt: expiry }] : credits } }
+        : { credits },
+    )
   })
   const service = new CockpitAccounts({ homeDir, fetchFn })
   const first = await service.read({})
+  const expectedCredits = {
+    availableCount: 3,
+    nextExpiresAt: expiry,
+    detailsState: 'read',
+    items: [
+      { id: 'soonest', expiresAt: expiry },
+      { id: 'later', expiresAt: expiry + HOUR },
+      { id: 'no-expiry', expiresAt: null },
+    ],
+  }
   expect(first.accounts.map(({ resetCredits }) => resetCredits)).toEqual([
-    { availableCount: 2, nextExpiresAt: expiry },
-    { availableCount: 2, nextExpiresAt: expiry },
+    expectedCredits,
+    expectedCredits,
   ])
   expect(fetchFn).toHaveBeenCalledTimes(2)
   expect(fetchFn).toHaveBeenCalledWith(
@@ -394,17 +546,67 @@ it('fetches and caches the earliest future unused credit, with targeted forced r
   vi.setSystemTime(NOW + 5 * HOUR)
   expect((await service.read({})).accounts).toEqual(first.accounts)
   expect(fetchFn).toHaveBeenCalledTimes(2)
-  expect((await service.read({ platform: 'codex', accountId: 'a', refresh: true })).refreshed).toBe(
-    true,
-  )
+  refreshed = true
+  const fresh = await service.read({ platform: 'codex', accountId: 'a', refresh: true })
+  expect(fresh.refreshed).toBe(true)
+  expect(fresh.accounts.map(({ resetCredits }) => resetCredits)).toEqual([
+    { ...expectedCredits, availableCount: 1, items: [{ id: 'new', expiresAt: expiry }] },
+    expectedCredits,
+  ])
   expect(fetchFn).toHaveBeenCalledTimes(3)
   vi.setSystemTime(NOW + 6 * HOUR)
-  expect((await service.read({})).accounts).toEqual(first.accounts)
+  expect((await service.read({})).accounts).toEqual(fresh.accounts)
   expect(fetchFn).toHaveBeenCalledTimes(4)
   expect(new Headers(fetchFn.mock.lastCall?.[1]?.headers).get('ChatGPT-Account-Id')).toBe(
     'chatgpt-b',
   )
   expectPrivate(first)
+})
+
+it.each([
+  ['workspace changes', 'chatgpt-other', 1, 2],
+  ['local count changes', 'chatgpt-saved', 2, 2],
+  ['local count drops to zero', 'chatgpt-saved', 0, 1],
+] as const)('does not reuse cached credits when the %s', async (_, workspaceId, count, calls) => {
+  const file = 'codex_accounts/saved.json'
+  const saveAccount = (id: string, localCount: number) =>
+    save(file, { account_id: id, tokens: SECRETS, quota: { reset_credits_available: localCount } })
+  await saveAccount('chatgpt-saved', 1)
+  const fetchFn = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ credits: [{ id: 'old' }] }))
+    .mockResolvedValueOnce(Response.json({ credits: [{ id: 'new' }] }))
+  const service = new CockpitAccounts({ homeDir, fetchFn })
+  expect((await service.read({})).accounts[0]?.resetCredits?.items).toEqual([
+    { id: 'old', expiresAt: null },
+  ])
+
+  await saveAccount(workspaceId, count)
+  const credits = (await service.read({})).accounts[0]?.resetCredits
+  if (count === 0) expect(credits).toEqual({ availableCount: 0 })
+  else expect(credits?.items).toEqual([{ id: 'new', expiresAt: null }])
+  expect(fetchFn).toHaveBeenCalledTimes(calls)
+})
+
+it('prefers complete local credit details over the cache unless forced', async () => {
+  const file = 'codex_accounts/saved.json'
+  const account = { tokens: SECRETS, quota: { reset_credits_available: 1 } }
+  await save(file, account)
+  const fetchFn = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ credits: [{ id: 'old' }] }))
+    .mockResolvedValueOnce(Response.json({ credits: [{ id: 'forced' }] }))
+  const service = new CockpitAccounts({ homeDir, fetchFn })
+  await service.read({})
+
+  await save(file, { ...account, quota: { ...account.quota, reset_credits: [{ id: 'local' }] } })
+  expect((await service.read({})).accounts[0]?.resetCredits?.items).toEqual([
+    { id: 'local', expiresAt: null },
+  ])
+  expect(fetchFn).toHaveBeenCalledTimes(1)
+  const forced = await service.read({ platform: 'codex', accountId: 'saved', refresh: true })
+  expect(forced.accounts[0]?.resetCredits?.items).toEqual([{ id: 'forced', expiresAt: null }])
+  expect(fetchFn).toHaveBeenCalledTimes(2)
 })
 
 it('keeps credit lookups on the global network only for accounts without an enabled proxy URL', async () => {
@@ -426,7 +628,9 @@ it('keeps credit lookups on the global network only for accounts without an enab
   const expiry = NOW + HOUR
   const fetchFn = vi
     .fn<typeof fetch>()
-    .mockImplementation(async () => Response.json({ credits: [{ expires_at: expiry }] }))
+    .mockImplementation(async () =>
+      Response.json({ credits: [{ id: 'credit', expires_at: expiry }] }),
+    )
   const service = new CockpitAccounts({ homeDir, fetchFn })
   const snapshot = await service.read({ platform: 'codex', refresh: true })
   expect(
@@ -434,6 +638,12 @@ it('keeps credit lookups on the global network only for accounts without an enab
       .map(([, init]) => new Headers(init?.headers).get('ChatGPT-Account-Id'))
       .sort(),
   ).toEqual(['default', 'disabled-proxy', 'missing-url'])
+  expect(
+    snapshot.accounts
+      .filter(({ resetCredits }) => resetCredits?.detailsState === 'unavailable')
+      .map(({ id }) => id)
+      .sort(),
+  ).toEqual(['enabled-proxy', 'implicit-proxy'])
   expect(
     snapshot.accounts
       .filter(({ resetCredits }) => resetCredits?.nextExpiresAt === expiry)
@@ -446,7 +656,9 @@ it('uses cached credit expiry in the switch snapshot without fetching missing cr
   const expiry = NOW + HOUR
   const fetchFn = vi
     .fn<typeof fetch>()
-    .mockImplementation(async () => Response.json({ credits: [{ expires_at: expiry }] }))
+    .mockImplementation(async () =>
+      Response.json({ credits: [{ id: 'credit', expires_at: expiry }] }),
+    )
   const cliSwitchRunner = vi.fn<Exec>().mockResolvedValue({
     code: 0,
     failure: null,
@@ -469,6 +681,249 @@ it('uses cached credit expiry in the switch snapshot without fetching missing cr
     ['uncached', undefined],
   ])
   expect(fetchFn).toHaveBeenCalledTimes(1)
+})
+
+const redemption = {
+  platform: 'codex',
+  accountId: 'saved',
+  creditId: 'credit-1',
+  requestId: 'request-1',
+} as const
+
+it('redeems a saved Codex credit and refreshes quota and previously cached credit details', async () => {
+  directory = path.join(homeDir, '.cockpit_tools')
+  const file = 'codex_accounts/saved.json'
+  const ciphertext = await saveEncrypted(file, {
+    account_id: 'chatgpt-saved',
+    tokens: SECRETS,
+    egress_proxy_disabled: true,
+    egress_proxy_url: 'https://proxy.example',
+    quota: { reset_credits_available: 1 },
+  })
+  const original = await readFile(path.join(directory, file), 'utf8')
+  await save('server.json', {
+    ws_port: 45123,
+    auth_token: SECRETS.auth_token,
+    automation_version: 1,
+  })
+  const fetchFn = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ credits: [{ id: redemption.creditId }] }))
+    .mockResolvedValueOnce(Response.json({ code: 'reset', ...SECRETS }))
+    .mockResolvedValueOnce(Response.json({ credits: [] }))
+    .mockResolvedValueOnce(Response.json({ credits: [{ id: 'other-credit' }] }))
+  const automationSender = vi.fn().mockResolvedValue({ status: 'ok', data: SECRETS })
+  const log = vi.fn()
+  const service = new CockpitAccounts({ homeDir, fetchFn, automationSender, log })
+  expect((await service.read({ platform: 'codex' })).accounts[0]?.resetCredits?.items).toEqual([
+    { id: redemption.creditId, expiresAt: null },
+  ])
+  await save('codex_accounts/other.json', {
+    account_id: 'chatgpt-other',
+    email: 'other@example.com',
+    tokens: SECRETS,
+    quota: { reset_credits_available: 1 },
+  })
+  await save('accounts/ag.json', {})
+  await save('claude_accounts/claude.json', {})
+  await save('grok_accounts/grok.json', {})
+  const sockets = simulateSocket<{ payload: { request_id: string } }>(async ({ payload }) => [
+    { type: 'response.current_account', payload: { ...payload, account: { id: 'ag' } } },
+  ])
+
+  const result = await service.redeemResetCredit(redemption)
+  expect(result).toMatchObject({
+    ok: true,
+    code: 'reset',
+    platform: 'codex',
+    accountId: 'saved',
+    creditId: 'credit-1',
+    warnings: [],
+    snapshot: {
+      automationConnected: true,
+      refreshed: true,
+      platforms: COCKPIT_PLATFORMS,
+      accounts: [
+        {
+          id: 'saved',
+          resetCredits: { availableCount: 0, items: [], detailsState: 'read' },
+        },
+        { id: 'other', resetCredits: { availableCount: 1 } },
+        { id: 'ag', platform: 'antigravity', isCurrent: true },
+        { id: 'claude', platform: 'claude' },
+        { id: 'grok', platform: 'grok' },
+      ],
+    },
+  })
+  expect(sockets.urls).toEqual(['ws://127.0.0.1:45123'])
+  expect(fetchFn).toHaveBeenNthCalledWith(
+    2,
+    'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume',
+    expect.objectContaining({
+      method: 'POST',
+      redirect: 'error',
+      headers: expect.objectContaining({
+        Authorization: `Bearer ${SECRETS.access_token}`,
+        'ChatGPT-Account-Id': 'chatgpt-saved',
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({
+        credit_id: redemption.creditId,
+        redeem_request_id: redemption.requestId,
+      }),
+    }),
+  )
+  expect(fetchFn.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST', 'GET'])
+  expect(automationSender.mock.calls.map(([, command]) => command)).toEqual([
+    { operation: 'platforms' },
+    { operation: 'quota', platform: 'codex', accountId: 'saved', refresh: true },
+  ])
+  const codex = await service.read({ platform: 'codex' })
+  expect(codex.accounts[0]).toEqual(result.snapshot.accounts[0])
+  expect(codex.accounts[1]?.resetCredits?.items).toEqual([{ id: 'other-credit', expiresAt: null }])
+  expect(fetchFn).toHaveBeenCalledTimes(4)
+  expect(await readFile(path.join(directory, file), 'utf8')).toBe(original)
+  expectPrivate([result, log.mock.calls], ciphertext, redemption.requestId)
+})
+
+it('discards a credit lookup that completes after redemption refreshes the cache', async () => {
+  await save('codex_accounts/saved.json', {
+    tokens: SECRETS,
+    quota: { reset_credits_available: 1 },
+  })
+  const lookupStarted = Promise.withResolvers<void>()
+  const oldResponse = Promise.withResolvers<Response>()
+  const fetchFn = vi
+    .fn<typeof fetch>()
+    .mockImplementationOnce(() => {
+      lookupStarted.resolve()
+      return oldResponse.promise
+    })
+    .mockResolvedValueOnce(Response.json({ code: 'reset' }))
+    .mockResolvedValueOnce(Response.json({ credits: [] }))
+  const service = new CockpitAccounts({ homeDir, fetchFn })
+  const inFlight = service.read({ platform: 'codex' })
+  await lookupStarted.promise
+
+  const result = await service.redeemResetCredit(redemption)
+  oldResponse.resolve(Response.json({ credits: [{ id: redemption.creditId }] }))
+  const credits = { availableCount: 0, items: [], detailsState: 'read' }
+  expect(result.ok).toBe(true)
+  expect(result.snapshot.accounts[0]?.resetCredits).toMatchObject(credits)
+  expect((await inFlight).accounts[0]?.resetCredits).toMatchObject(credits)
+  expect((await service.read({})).accounts[0]?.resetCredits).toMatchObject(credits)
+  expect(fetchFn.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST', 'GET'])
+})
+
+it.each(['nothing_to_reset', 'no_credit', 'already_redeemed'])(
+  'returns %s and refreshes the list without refreshing quota',
+  async (code) => {
+    await save('codex_accounts/saved.json', {
+      tokens: SECRETS,
+      quota: {
+        reset_credits_available: 1,
+        reset_credits: [{ id: redemption.creditId }],
+      },
+    })
+    await save('server.json', {
+      ws_port: 45123,
+      auth_token: SECRETS.auth_token,
+      automation_version: 1,
+    })
+    const fetchFn = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ code, ...SECRETS }))
+      .mockResolvedValueOnce(Response.json({ credits: [] }))
+    const automationSender = vi.fn().mockResolvedValue({ status: 'ok' })
+    const result = await new CockpitAccounts({
+      homeDir,
+      fetchFn,
+      automationSender,
+    }).redeemResetCredit(redemption)
+    expect(result).toMatchObject({ ok: false, code, warnings: [], snapshot: { refreshed: true } })
+    expect(result.snapshot.accounts[0]?.resetCredits).toMatchObject({
+      availableCount: 0,
+      items: [],
+    })
+    expect(fetchFn.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET'])
+    expect(automationSender.mock.calls.map(([, command]) => command)).toEqual([
+      { operation: 'platforms' },
+    ])
+    expectPrivate(result)
+  },
+)
+
+it('reports an expired Codex sign-in without returning server errors or retrying the token', async () => {
+  await save('codex_accounts/saved.json', {
+    tokens: SECRETS,
+    quota: { reset_credits_available: 1 },
+  })
+  const fetchFn = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(Response.json({ code: 'reset', ...SECRETS }, { status: 401 }))
+  const log = vi.fn()
+  const result = await new CockpitAccounts({ homeDir, fetchFn, log }).redeemResetCredit(redemption)
+  expect(result).toMatchObject({ ok: false, warnings: [expect.stringMatching(/sign-in expired/i)] })
+  expect(result.code).toBeUndefined()
+  expect(result.snapshot.accounts[0]?.resetCredits).toMatchObject({
+    availableCount: 1,
+    detailsState: 'unavailable',
+  })
+  expect(fetchFn).toHaveBeenCalledTimes(1)
+  expectPrivate([result, log.mock.calls])
+})
+
+it.each([
+  ['missing account', undefined, /could not be found/i],
+  [
+    'missing access token',
+    { tokens: { refresh_token: SECRETS.refresh_token } },
+    /no saved access token/i,
+  ],
+  [
+    'per-account proxy',
+    { tokens: SECRETS, egress_proxy_url: `http://${SECRETS.access_token}@proxy.example` },
+    /custom egress proxy/i,
+  ],
+] as const)('blocks redemption with a %s before fetching', async (_, account, warning) => {
+  if (account)
+    await saveEncrypted('codex_accounts/saved.json', {
+      ...account,
+      quota: { reset_credits_available: 1 },
+    })
+  const fetchFn = vi.fn<typeof fetch>()
+  const log = vi.fn()
+  const result = await new CockpitAccounts({ homeDir, fetchFn, log }).redeemResetCredit(redemption)
+  expect(result).toMatchObject({ ok: false, warnings: [expect.stringMatching(warning)] })
+  expect(result.snapshot.accounts.map(({ id }) => id)).toEqual(account ? ['saved'] : [])
+  expect(fetchFn).not.toHaveBeenCalled()
+  expectPrivate([result, log.mock.calls])
+})
+
+it('keeps the local credit count when a fetch fails and retries the details on the next read', async () => {
+  await save('codex_accounts/saved.json', {
+    tokens: SECRETS,
+    quota: { reset_credits_available: 1 },
+  })
+  const fetchFn = vi
+    .fn<typeof fetch>()
+    .mockRejectedValueOnce(new Error(SECRETS.access_token))
+    .mockResolvedValueOnce(Response.json({ credits: [{ id: 'new' }] }))
+  const log = vi.fn()
+  const service = new CockpitAccounts({ homeDir, fetchFn, log })
+  const first = await service.read({ platform: 'codex' })
+  expect(first.accounts[0]?.resetCredits).toMatchObject({
+    availableCount: 1,
+    detailsState: 'unavailable',
+  })
+  expect(fetchFn).toHaveBeenCalledTimes(1)
+  const fresh = await service.read({ platform: 'codex' })
+  expect(fresh.accounts[0]?.resetCredits).toMatchObject({
+    detailsState: 'read',
+    items: [{ id: 'new', expiresAt: null }],
+  })
+  expect(fetchFn).toHaveBeenCalledTimes(2)
+  expectPrivate([first, fresh, log.mock.calls])
 })
 
 it('skips queued credit lookups when the refresh deadline has passed', async () => {

@@ -1322,6 +1322,14 @@ function cockpitAccountId(o: Fields): string {
   return id
 }
 
+function cockpitCreditId(o: Fields, key: 'creditId' | 'requestId'): string {
+  const id = string(o, key, ID_CHARS)
+  // eslint-disable-next-line no-control-regex
+  if (id !== id.trim() || /[\x00-\x1f\x7f]/.test(id))
+    throw invalidParams(`${key} must be trimmed and contain no ASCII control characters`)
+  return id
+}
+
 function flag(o: Fields, key: string): boolean {
   const value = optionalFlag(o, key)
   if (value === undefined) throw invalidParams(`${key} must be a boolean`)
@@ -3887,6 +3895,16 @@ export function createValidators(platform: Platform): Validators {
     'cockpit.accounts.switch': (params) => {
       const o = fields(params)
       return { platform: cockpitPlatform(o.platform), accountId: cockpitAccountId(o) }
+    },
+    'cockpit.accounts.redeemResetCredit': (params) => {
+      const o = fields(params)
+      if (o.platform !== 'codex') throw invalidParams('platform must be codex')
+      return {
+        platform: o.platform,
+        accountId: cockpitAccountId(o),
+        creditId: cockpitCreditId(o, 'creditId'),
+        requestId: cockpitCreditId(o, 'requestId'),
+      }
     },
     'usage.summary': (params) => {
       const o = fields(params)

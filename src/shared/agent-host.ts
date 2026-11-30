@@ -172,6 +172,8 @@ import type {
   CockpitAccountSwitchResult,
   CockpitAccountsReadParams,
   CockpitAccountsSnapshot,
+  CockpitResetCreditRedeemParams,
+  CockpitResetCreditRedeemResult,
 } from './cockpit-accounts'
 import type { PathCompletion } from './remote/host-admin'
 import type { ReportOrigin } from './report'
@@ -2621,6 +2623,10 @@ export interface HostContract {
     params: CockpitAccountSwitchParams
     result: CockpitAccountSwitchResult
   }
+  'cockpit.accounts.redeemResetCredit': {
+    params: CockpitResetCreditRedeemParams
+    result: CockpitResetCreditRedeemResult
+  }
   // `dayStarts`: the periods to sum, local days or a day's hours, as n + 1 ascending boundaries.
   // `clock`: a range to sum by hour of the day as well.
   'usage.summary': {
@@ -3323,6 +3329,7 @@ export const HOST_METHODS = [
   'quosparr.read',
   'cockpit.accounts.read',
   'cockpit.accounts.switch',
+  'cockpit.accounts.redeemResetCredit',
   'usage.summary',
   'usage.total',
   'usage.status',

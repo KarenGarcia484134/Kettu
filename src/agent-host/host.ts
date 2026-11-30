@@ -6567,6 +6567,8 @@ export class AgentHost {
       'quosparr.read': (params) => this.quosparr.read(params),
       'cockpit.accounts.read': (params) => this.cockpitAccounts.read(params),
       'cockpit.accounts.switch': (params) => this.cockpitAccounts.switch(params),
+      'cockpit.accounts.redeemResetCredit': (params) =>
+        this.cockpitAccounts.redeemResetCredit(params),
       'usage.summary': ({ dayStarts, from, to, scope, clock }) =>
         this.usage.summary(dayStarts, from, to, scope, clock),
       'usage.total': ({ from, to }) => this.usage.total(from, to),

@@ -19,7 +19,19 @@ import type { AgentId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@renderer/components/ui/alert-dialog'
+import { RadioGroup, RadioGroupTile } from '@renderer/components/ui/radio-group'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { Spinner } from '@renderer/components/ui/spinner'
 import { toast } from '@renderer/components/ui/toast'
 import { useCornered } from '@renderer/features/shell/corner'
 import { CornerControlsSpace } from '@renderer/features/shell/top-bar'
@@ -149,6 +161,7 @@ function AccountsContent() {
   const [refreshingPlatform, setRefreshingPlatform] = useState(false)
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({})
   const [switchingKey, setSwitchingKey] = useState<string | null>(null)
+  const [inspectCreditsAccountId, setInspectCreditsAccountId] = useState<string | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const mounted = useRef(true)
@@ -445,6 +458,23 @@ function AccountsContent() {
                       accountId: card.id,
                     })
                   }
+                  onOpenResetCredits={
+                    card.platform === 'codex' && (card.resetCredits?.availableCount ?? 0) > 0
+                      ? () => {
+                          setInspectCreditsAccountId(card.id)
+                          if (
+                            !card.resetCredits?.items?.length &&
+                            card.resetCredits?.detailsState !== 'read'
+                          ) {
+                            void loadAll({
+                              refresh: true,
+                              targetPlatform: 'codex',
+                              accountId: card.id,
+                            })
+                          }
+                        }
+                      : undefined
+                  }
                   onSwitch={() => void handleSwitch(card)}
                 />
               ))}
@@ -452,6 +482,52 @@ function AccountsContent() {
           )}
         </AwayContent>
       </div>
+      {(() => {
+        const inspectCard = inspectCreditsAccountId
+          ? ((snapshot?.accounts ?? []).find(
+              (acc) => acc.platform === 'codex' && acc.id === inspectCreditsAccountId,
+            ) ?? null)
+          : null
+        if (!inspectCard) return null
+        return (
+          <CodexResetCreditsDialog
+            key={inspectCard.id}
+            card={inspectCard}
+            hostId={hostId}
+            now={now}
+            isZh={isZh}
+            away={away}
+            refreshing={!!refreshingIds[inspectCard.id]}
+            onRefresh={() =>
+              void loadAll({
+                refresh: true,
+                targetPlatform: 'codex',
+                accountId: inspectCard.id,
+              })
+            }
+            onSnapshotUpdated={(nextSnapshot) => {
+              snapshotSeq.current += 1
+              setSnapshot((prev) => {
+                const onlyCodex =
+                  nextSnapshot.accounts.length > 0 &&
+                  nextSnapshot.accounts.every((acc) => acc.platform === 'codex')
+                if (prev && onlyCodex && prev.accounts.some((acc) => acc.platform !== 'codex')) {
+                  return {
+                    ...nextSnapshot,
+                    platforms: prev.platforms.length ? prev.platforms : nextSnapshot.platforms,
+                    accounts: [
+                      ...prev.accounts.filter((acc) => acc.platform !== 'codex'),
+                      ...nextSnapshot.accounts,
+                    ],
+                  }
+                }
+                return nextSnapshot
+              })
+            }}
+            onClose={() => setInspectCreditsAccountId(null)}
+          />
+        )
+      })()}
     </div>
   )
 }
@@ -467,6 +543,7 @@ function AccountCardView({
   anySwitching,
   onCopy,
   onRefresh,
+  onOpenResetCredits,
   onSwitch,
 }: {
   card: CockpitAccountCard
@@ -479,6 +556,7 @@ function AccountCardView({
   anySwitching: boolean
   onCopy: () => void
   onRefresh: () => void
+  onOpenResetCredits?: () => void
   onSwitch: () => void
 }) {
   const subMs = card.subscriptionActiveUntil ? Date.parse(card.subscriptionActiveUntil) : NaN
@@ -521,9 +599,10 @@ function AccountCardView({
         </div>
       </div>
 
-      {/* Meta row: Team Name + reset credit count + proxy + tags */}
+      {/* Meta row: Team Name + reset credit count + source + proxy + tags */}
       {(card.name ||
         (resetCredits && resetCredits.availableCount > 0) ||
+        card.source === 'quosparr' ||
         card.proxyEnabled ||
         card.tags.length > 0) && (
         <div className="k-acc__meta-row">
@@ -532,16 +611,31 @@ function AccountCardView({
               {card.platform === 'codex' ? `Team: ${card.name}` : card.name}
             </span>
           )}
-          {resetCredits && resetCredits.availableCount > 0 && (
-            <span className="k-acc__pill k-acc__pill--reset">
-              <Icon icon={RefreshIcon} size={11} />
-              <span>
-                {isZh
-                  ? `重置 ${resetCredits.availableCount}`
-                  : `Reset ${resetCredits.availableCount}`}
+          {resetCredits && resetCredits.availableCount > 0 &&
+            (onOpenResetCredits ? (
+              <button
+                type="button"
+                className="k-acc__pill k-acc__pill--reset k-acc__pill--interactive"
+                onClick={onOpenResetCredits}
+              >
+                <Icon icon={RefreshIcon} size={11} />
+                <span>
+                  {isZh
+                    ? `重置 ${resetCredits.availableCount} · 详情`
+                    : `Reset ${resetCredits.availableCount} · Details`}
+                </span>
+              </button>
+            ) : (
+              <span className="k-acc__pill k-acc__pill--reset">
+                <Icon icon={RefreshIcon} size={11} />
+                <span>
+                  {isZh
+                    ? `重置 ${resetCredits.availableCount}`
+                    : `Reset ${resetCredits.availableCount}`}
+                </span>
               </span>
-            </span>
-          )}
+            ))}
+          {card.source === 'quosparr' && <span className="k-acc__pill">Quosparr</span>}
           {card.proxyEnabled && (
             <span className="k-acc__pill">
               <Icon icon={Shield01Icon} size={11} />
@@ -558,18 +652,25 @@ function AccountCardView({
 
       {/* Next reset-credit expiry line (Codex voucher / recharge reset expiry) */}
       {showResetExpiry && (
-        <div className="k-acc__credit-expiry" data-urgent={creditUrgent || undefined}>
-          {creditExpMs === null
-            ? isZh
-              ? '最近重置到期 时间未知'
-              : 'Next reset expiry: unknown'
-            : creditExpired
+        <div className="k-acc__credit-row">
+          <div className="k-acc__credit-expiry" data-urgent={creditUrgent || undefined}>
+            {creditExpMs === null
               ? isZh
-                ? `最近重置到期 已过期 (${formatMonthDayTime(creditExpMs)})`
-                : `Next reset expired (${formatMonthDayTime(creditExpMs)})`
-              : isZh
-                ? `最近重置到期 ${creditCountdown} (${formatMonthDayTime(creditExpMs)})`
-                : `Next reset expires in ${creditCountdown} (${formatMonthDayTime(creditExpMs)})`}
+                ? '最近重置到期 时间未知'
+                : 'Next reset expiry: unknown'
+              : creditExpired
+                ? isZh
+                  ? `最近重置到期 已过期 (${formatMonthDayTime(creditExpMs)})`
+                  : `Next reset expired (${formatMonthDayTime(creditExpMs)})`
+                : isZh
+                  ? `最近重置到期 ${creditCountdown} (${formatMonthDayTime(creditExpMs)})`
+                  : `Next reset expires in ${creditCountdown} (${formatMonthDayTime(creditExpMs)})`}
+          </div>
+          {onOpenResetCredits && (
+            <button type="button" className="k-acc__credit-link" onClick={onOpenResetCredits}>
+              {isZh ? '查看/使用' : 'Manage'}
+            </button>
+          )}
         </div>
       )}
 
@@ -679,29 +780,219 @@ function AccountCardView({
             </button>
           )}
           {speed && <span className="k-acc__pill">{speed}</span>}
-          <button
-            type="button"
-            className={`k-acc__btn ${card.isCurrent ? '' : 'k-acc__btn--primary'}`}
-            disabled={away || card.isCurrent || anySwitching}
-            onClick={onSwitch}
-          >
-            {!card.isCurrent && <Icon icon={ArrowReloadHorizontalIcon} size={13} />}
-            <span>
-              {switching
-                ? isZh
-                  ? '切换中…'
-                  : 'Switching…'
-                : card.isCurrent
+          {card.isCurrent ? (
+            <span className="k-acc__active-label">{isZh ? '当前使用' : 'Active'}</span>
+          ) : card.switchable !== false ? (
+            <button
+              type="button"
+              className="k-acc__btn k-acc__btn--switch"
+              disabled={away || anySwitching}
+              onClick={onSwitch}
+            >
+              <Icon icon={ArrowReloadHorizontalIcon} size={12} />
+              <span>
+                {switching
                   ? isZh
-                    ? '当前账号'
-                    : 'Active'
+                    ? '切换中…'
+                    : 'Switching…'
                   : isZh
                     ? '切号'
                     : 'Switch'}
-            </span>
-          </button>
+              </span>
+            </button>
+          ) : null}
         </div>
       </div>
     </article>
+  )
+}
+
+function CodexResetCreditsDialog({
+  card,
+  hostId,
+  now,
+  isZh,
+  away,
+  refreshing,
+  onRefresh,
+  onSnapshotUpdated,
+  onClose,
+}: {
+  card: CockpitAccountCard
+  hostId: string | null
+  now: number
+  isZh: boolean
+  away: boolean
+  refreshing: boolean
+  onRefresh: () => void
+  onSnapshotUpdated: (snapshot: CockpitAccountsSnapshot) => void
+  onClose: () => void
+}) {
+  const items = card.resetCredits?.items ?? []
+  const count = card.resetCredits?.availableCount ?? items.length
+  const [pickedOverride, setPickedOverride] = useState<string | null>(null)
+  const picked =
+    pickedOverride !== null
+      ? items.some((item) => item.id === pickedOverride)
+        ? pickedOverride
+        : null
+      : (items[0]?.id ?? null)
+  const requestIdsRef = useRef<Map<string, string>>(new Map())
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState<string | null>(null)
+
+  const redeem = async () => {
+    if (!picked) return
+    setPickedOverride(picked)
+    let requestId = requestIdsRef.current.get(picked)
+    if (!requestId) {
+      requestId = crypto.randomUUID()
+      requestIdsRef.current.set(picked, requestId)
+    }
+    setBusy(true)
+    setFeedback(null)
+    try {
+      const res = await hostAt(hostId, 'cockpit.accounts.redeemResetCredit', {
+        platform: 'codex',
+        accountId: card.id,
+        creditId: picked,
+        requestId,
+      })
+      onSnapshotUpdated(res.snapshot)
+      if (res.code === 'reset') {
+        requestIdsRef.current.delete(picked)
+        toast(isZh ? '已使用 1 张重置卡，配额已重置' : 'Used 1 reset card; quota reset')
+        onClose()
+        return
+      }
+      if (res.code === 'already_redeemed') {
+        requestIdsRef.current.delete(picked)
+        toast(isZh ? '该重置卡已被使用' : 'This reset card was already used')
+        onClose()
+        return
+      }
+      if (res.code === 'nothing_to_reset') {
+        setFeedback(
+          isZh
+            ? '当前限额窗口无需重置。'
+            : 'No active rate limit window needs resetting right now.',
+        )
+      } else if (res.code === 'no_credit') {
+        setFeedback(
+          isZh ? '该重置卡已不可用。' : 'This reset card is no longer available.',
+        )
+      } else {
+        setFeedback(
+          res.warnings[0] ??
+            (isZh ? '使用重置卡失败，请稍后重试。' : 'Failed to redeem reset card.'),
+        )
+      }
+    } catch (err) {
+      setFeedback(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && !busy && onClose()}>
+      <AlertDialogContent className="gap-3.5 px-5.5 data-[size=default]:sm:max-w-110">
+        <AlertDialogHeader>
+          <div className="k-acc__dialog-head">
+            <AlertDialogTitle>{isZh ? '重置卡详情' : 'Reset credits'}</AlertDialogTitle>
+            <button
+              type="button"
+              className={`k-acc__btn k-acc__btn--ghost ${refreshing ? 'k-acc__spin' : ''}`}
+              disabled={away || refreshing || busy}
+              onClick={onRefresh}
+            >
+              <Icon icon={RefreshIcon} size={13} />
+              <span>{refreshing ? (isZh ? '刷新中…' : 'Refreshing…') : isZh ? '刷新' : 'Refresh'}</span>
+            </button>
+          </div>
+        </AlertDialogHeader>
+        <AlertDialogDescription className="text-small text-tertiary">
+          {card.email || card.id} ·{' '}
+          {isZh
+            ? `共 ${count} 张可用。使用 1 张将立即重置当前速率限额窗口，不可撤销。`
+            : `${count} available. Using 1 immediately resets the active rate limit window and cannot be undone.`}
+        </AlertDialogDescription>
+
+        {refreshing && items.length === 0 ? (
+          <div className="k-acc__dialog-empty">
+            <Spinner />
+            <span>{isZh ? '正在拉取重置卡明细…' : 'Loading reset credit details…'}</span>
+          </div>
+        ) : items.length === 0 ? (
+          <div className="k-acc__dialog-empty">
+            {card.proxyEnabled
+              ? isZh
+                ? '该账号配置了独立出口代理，为避免直连泄露已跳过直连拉取明细；请在 Cockpit Tools 中查看或使用。'
+                : 'This account uses an isolated proxy; view or redeem credits inside Cockpit Tools.'
+              : isZh
+                ? '暂未拉取到重置卡明细，可点击右上角刷新重试。'
+                : 'No reset credit details loaded yet. Click Refresh to try again.'}
+          </div>
+        ) : (
+          <RadioGroup
+            aria-label={isZh ? '选择要使用的重置卡' : 'Select reset credit'}
+            value={picked ?? ''}
+            onValueChange={(id) => {
+              setPickedOverride(id as string)
+              setFeedback(null)
+            }}
+            disabled={busy}
+          >
+            {items.map((credit, index) => {
+              const expMs = credit.expiresAt
+              const cd = expMs !== null ? formatCountdown(expMs, now) : null
+              const expired = expMs !== null && expMs <= now
+              const urgent = expMs !== null && (expired || expMs - now < URGENT_RESET_MS)
+              return (
+                <RadioGroupTile key={credit.id} value={credit.id}>
+                  <span className="k-acc__credit-tile">
+                    <span className="k-acc__credit-tile-title">
+                      {isZh ? `重置卡 #${index + 1}` : `Card #${index + 1}`}
+                      {index === 0 && expMs !== null && (
+                        <span className="text-tertiary"> · {isZh ? '最早到期' : 'Soonest'}</span>
+                      )}
+                    </span>
+                    <span
+                      className="k-acc__credit-tile-sub"
+                      data-urgent={urgent || undefined}
+                    >
+                      {expMs === null
+                        ? isZh
+                          ? '永不过期'
+                          : 'No expiration'
+                        : expired
+                          ? isZh
+                            ? `已过期 (${formatFullDateTime(expMs, false)})`
+                            : `Expired (${formatFullDateTime(expMs, false)})`
+                          : isZh
+                            ? `剩余 ${cd} (${formatFullDateTime(expMs, false)})`
+                            : `Expires in ${cd} (${formatFullDateTime(expMs, false)})`}
+                    </span>
+                  </span>
+                </RadioGroupTile>
+              )
+            })}
+          </RadioGroup>
+        )}
+
+        {feedback && <div className="k-acc__dialog-feedback">{feedback}</div>}
+
+        <AlertDialogFooter className="pt-1">
+          <AlertDialogCancel disabled={busy}>{isZh ? '关闭' : 'Close'}</AlertDialogCancel>
+          <AlertDialogAction
+            disabled={away || busy || refreshing || !picked}
+            onClick={() => void redeem()}
+          >
+            {busy && <Spinner data-icon="inline-start" />}
+            {isZh ? '使用重置卡' : 'Use 1 card'}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }

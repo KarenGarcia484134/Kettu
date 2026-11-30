@@ -23,11 +23,20 @@ export interface CockpitQuotaWindow {
 export interface CockpitResetCredits {
   availableCount: number
   nextExpiresAt?: number | null
+  items?: CockpitResetCreditItem[]
+  detailsState?: 'read' | 'unavailable'
+}
+
+export interface CockpitResetCreditItem {
+  id: string
+  expiresAt: number | null
 }
 
 export interface CockpitAccountCard {
   id: string
   platform: CockpitPlatform
+  source?: 'cockpit' | 'quosparr'
+  switchable?: boolean
   email: string
   name?: string | null
   userId?: string | null
@@ -71,6 +80,25 @@ export interface CockpitAccountSwitchResult {
   platform: CockpitPlatform
   accountId: string
   effect?: string
+  warnings: string[]
+  snapshot: CockpitAccountsSnapshot
+}
+
+export type CockpitResetSpendCode = 'reset' | 'nothing_to_reset' | 'no_credit' | 'already_redeemed'
+
+export interface CockpitResetCreditRedeemParams {
+  platform: 'codex'
+  accountId: string
+  creditId: string
+  requestId: string
+}
+
+export interface CockpitResetCreditRedeemResult {
+  ok: boolean
+  code?: CockpitResetSpendCode
+  platform: 'codex'
+  accountId: string
+  creditId: string
   warnings: string[]
   snapshot: CockpitAccountsSnapshot
 }
