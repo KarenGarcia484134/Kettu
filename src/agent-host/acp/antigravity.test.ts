@@ -1,6 +1,10 @@
 // agy 1.5.9's ACP mode as Kettu reads it: what it takes without declaring, its plan, its titles,
 // its tool calls and its hidden sessions, which may be opened and closed but never prompted.
 
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import {
   agent,
   methods,
@@ -10,6 +14,7 @@ import {
   type ToolCallUpdate,
 } from '@agentclientprotocol/sdk/unstable'
 import { describe, expect, it, vi } from 'vitest'
+import { agyConversationDbFile, DEFAULT_AGY_APP_DATA_DIR } from './agy-store'
 import {
   applyPatches,
   threadEntries,
@@ -205,12 +210,14 @@ describe("agy's /compact", () => {
     entries.filter((entry) => entry.kind === 'compaction')
 
   it('adds the divider every agent gets when the turn that sent it ends', async () => {
-    const { entries, usage } = await compactTurn('1.5.9', compacted.prompt[0]!.text)
+    const { entries, usage, target } = await compactTurn('1.5.9', compacted.prompt[0]!.text)
     expect(dividers(entries())).toEqual([
       { kind: 'compaction', id: expect.stringMatching(/^c:/), status: 'completed', summary: '' },
     ])
-    // The ring follows agy's usage_update, as for any turn.
-    expect(usage()).toMatchObject({ used: 31_366, size: 1_048_576 })
+    // Post-compaction state must transition to pending instead of showing pre-compaction tokens.
+    expect(usage()).toMatchObject({ used: 0, size: 1_048_576, pending: true })
+    expect(target.context().thread.session.lastRequest).toBeNull()
+    expect(target.context().thread.session.context?.breakdown ?? null).toBeNull()
   })
 
   it('does so with summarization instructions, which agy takes after the command', async () => {
@@ -3349,6 +3356,10 @@ describe('agy inline runtime warning interception', () => {
         await onLoad?.(ctx.params.sessionId, ctx.client)
         return {}
       })
+      .onRequest(methods.agent.session.resume, async (ctx) => {
+        activeClient = ctx.client
+        return {}
+      })
       .onRequest(methods.agent.session.prompt, async (ctx) => {
         const [block] = ctx.params.prompt
         prompts.push(block?.type === 'text' ? block.text : '')
@@ -3518,5 +3529,279 @@ describe('agy inline runtime warning interception', () => {
       'e:1',
     )
     agy.connection.close()
+  })
+
+  it('suppresses spurious server restart notice only after a clean idle release resume, not on unexpected restarts', async () => {
+    const RESTART_TEXT =
+      '[Notice] All your subagents and background tasks have been stopped due to server restart. ' +
+      'If you want a subagent to continue working, it needs to be revived by sending it a new message.'
+
+    const agy = warningAgy()
+    await agy.connection.initialize('1.0.0')
+
+    // 1. Clean idle release resume suppresses spurious server restart notices during resume and first prompt.
+    const clean = threadTarget()
+    await agy.connection.resumeSession('s-clean', '/repo', { afterCleanIdleRelease: true })
+    agy.connection.register('s-clean', clean.target)
+
+    const turn1 = agy.connection.prompt('s-clean', text('check remote status'))
+    await vi.waitFor(() => expect(agy.prompts).toEqual(['check remote status']))
+
+    await agy.notify(
+      {
+        sessionUpdate: 'notice',
+        severity: 'warning',
+        title: RESTART_TEXT,
+      },
+      's-clean',
+    )
+    await agy.notify(
+      {
+        sessionUpdate: 'session_message',
+        messageId: 'sys-restart-1',
+        content: [{ type: 'text', text: RESTART_TEXT }],
+      },
+      's-clean',
+    )
+    await agy.notify(
+      {
+        sessionUpdate: 'session_message_chunk',
+        messageId: 'sys-restart-2',
+        content: { type: 'text', text: RESTART_TEXT },
+      },
+      's-clean',
+    )
+    await agy.notify(
+      {
+        sessionUpdate: 'session_message_chunk',
+        messageId: 'sys-restart-2',
+        content: { type: 'text', text: ' Follow-up chunk.' },
+      },
+      's-clean',
+    )
+    await agy.notify(
+      {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: `\n⚠ ${RESTART_TEXT}\n` },
+      },
+      's-clean',
+    )
+    await agy.notify(
+      {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Remote sessions are still running.' },
+      },
+      's-clean',
+    )
+    // Unrelated real notices are still kept.
+    await agy.notify(
+      {
+        sessionUpdate: 'notice',
+        severity: 'info',
+        title: 'Workspace indexed',
+      },
+      's-clean',
+    )
+
+    agy.end('end_turn')
+    const res1 = await turn1
+    expect(res1.stopReason).toBe('end_turn')
+    expect(clean.entries().filter((e) => e.kind === 'session_message')).toEqual([])
+    expect(clean.entries().filter((e) => e.kind === 'notice')).toEqual([
+      expect.objectContaining({ kind: 'notice', title: 'Workspace indexed' }),
+    ])
+    expect(
+      clean
+        .entries()
+        .filter((e): e is Extract<ThreadEntry, { kind: 'agent' }> => e.kind === 'agent')
+        .map((e) => e.markdown),
+    ).toEqual(['Remote sessions are still running.'])
+
+    // Once the first prompt after clean resume settles, the suppression window ends.
+    const turn2 = agy.connection.prompt('s-clean', text('next turn'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(2))
+    await agy.notify(
+      {
+        sessionUpdate: 'notice',
+        severity: 'warning',
+        title: RESTART_TEXT,
+      },
+      's-clean',
+    )
+    agy.end('end_turn')
+    await turn2
+    expect(clean.entries().filter((e) => e.kind === 'notice')).toHaveLength(2)
+
+    // 2. Ordinary resume (unexpected crash/restart, no afterCleanIdleRelease) keeps the notice intact.
+    const crash = threadTarget()
+    await agy.connection.resumeSession('s-crash', '/repo')
+    agy.connection.register('s-crash', crash.target)
+    const crashTurn = agy.connection.prompt('s-crash', text('resume after crash'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(3))
+    await agy.notify(
+      {
+        sessionUpdate: 'notice',
+        severity: 'warning',
+        title: RESTART_TEXT,
+      },
+      's-crash',
+    )
+    await agy.notify(
+      {
+        sessionUpdate: 'session_message',
+        messageId: 'sys-crash-1',
+        content: [{ type: 'text', text: RESTART_TEXT }],
+      },
+      's-crash',
+    )
+    agy.end('end_turn')
+    await crashTurn
+
+    expect(crash.entries().filter((e) => e.kind === 'notice')).toEqual([
+      expect.objectContaining({ kind: 'notice', title: RESTART_TEXT }),
+    ])
+    expect(crash.entries().filter((e) => e.kind === 'session_message')).toHaveLength(1)
+
+    agy.connection.close()
+  })
+
+  it('keeps real 512K window size across ACP 1M usage_updates and resets on model switch (#3310)', async () => {
+    const tempHome = await mkdtemp(path.join(os.tmpdir(), 'kettu-agy-win-'))
+    const convId = '33333333-3333-3333-3333-333333333333'
+    const dbFile = agyConversationDbFile(convId, tempHome, DEFAULT_AGY_APP_DATA_DIR)!
+    await mkdir(path.dirname(dbFile), { recursive: true })
+
+    const encodeWinGen = (input: number, maxContextTokens: number) => {
+      const pbV = (v: number): Buffer => {
+        let rem = v >>> 0
+        const out: number[] = []
+        while (rem >= 0x80) {
+          out.push((rem & 0x7f) | 0x80)
+          rem >>>= 7
+        }
+        out.push(rem)
+        return Buffer.from(out)
+      }
+      const vf = (f: number, v: number) => Buffer.concat([pbV((f << 3) | 0), pbV(v)])
+      const bf = (f: number, p: Buffer) => Buffer.concat([pbV((f << 3) | 2), pbV(p.length), p])
+      const mu = vf(2, input)
+      const g = Buffer.concat([bf(1, Buffer.from('Chat Messages')), vf(2, 7), vf(4, input)])
+      const tb = Buffer.concat([bf(1, g), vf(2, input)])
+      const wm = Buffer.concat([vf(1, input), bf(3, tb), vf(4, maxContextTokens)])
+      return bf(1, Buffer.concat([vf(3, 1), bf(4, mu), bf(9, bf(10, wm))]))
+    }
+
+    const db = new DatabaseSync(dbFile)
+    try {
+      db.exec(`
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status TEXT, metadata BLOB);
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      `)
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+        0,
+        encodeWinGen(50_000, 512_000),
+      )
+    } finally {
+      db.close()
+    }
+
+    try {
+      let currentModel = 'gemini-512k'
+      let step = 0
+      const app = agent({ name: 'agy-win' })
+        .onRequest(methods.agent.initialize, () => ({
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.18' },
+          authMethods: [],
+        }))
+        .onRequest(methods.agent.session.new, () => ({
+          sessionId: convId,
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              type: 'select' as const,
+              category: 'model',
+              currentValue: currentModel,
+              options: [
+                { value: 'gemini-512k', name: 'Gemini 512K' },
+                { value: 'claude-200k', name: 'Claude 200K' },
+              ],
+            },
+          ],
+        }))
+        .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+          currentModel = String(ctx.params.value)
+          return {
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                type: 'select' as const,
+                category: 'model',
+                currentValue: currentModel,
+                options: [
+                  { value: 'gemini-512k', name: 'Gemini 512K' },
+                  { value: 'claude-200k', name: 'Claude 200K' },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest(methods.agent.session.prompt, async (ctx) => {
+          step += 1
+          await ctx.client.notify(
+            methods.client.session.update,
+            update(ctx.params.sessionId, {
+              sessionUpdate: 'usage_update',
+              used: step === 1 ? 50_000 : step === 2 ? 75_000 : 20_000,
+              size: currentModel === 'gemini-512k' ? 1_048_576 : 200_000,
+            }),
+          )
+          return { stopReason: 'end_turn' as const }
+        })
+
+      const connection = AcpConnection.connect(inProcessTransport(app), {
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+        agentId: 'antigravity',
+        name: 'Google Antigravity',
+        home: tempHome,
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const thread = threadTarget()
+      connection.register(sessionId, thread.target)
+
+      await connection.prompt(sessionId, text('turn 1'))
+      const firstRead = await connection.readContext!(sessionId, '/repo', {})
+      expect(firstRead?.size).toBe(512_000)
+
+      // Next usage_update from ACP still sends theoretical 1,048,576; connection must stabilize at 512,000.
+      // Meanwhile Turn 2 also writes idx = 1 to SQLite without triggering readContext yet.
+      const db2 = new DatabaseSync(dbFile)
+      try {
+        db2
+          .prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)')
+          .run(1, encodeWinGen(75_000, 512_000))
+      } finally {
+        db2.close()
+      }
+      await connection.prompt(sessionId, text('turn 2'))
+      expect(thread.usage()).toMatchObject({ used: 75_000, size: 512_000 })
+
+      // Switching model resets the remembered effective window and re-reads SQLite maxGenIdx so idx = 1 is excluded.
+      await connection.setConfigOption(sessionId, 'model', 'claude-200k')
+      expect(await connection.readContext!(sessionId, '/repo', {})).toBeNull()
+      await connection.prompt(sessionId, text('turn 3'))
+      expect(thread.usage()).toMatchObject({ used: 20_000, size: 200_000 })
+
+      connection.close()
+    } finally {
+      await rm(tempHome, { recursive: true, force: true })
+    }
   })
 })

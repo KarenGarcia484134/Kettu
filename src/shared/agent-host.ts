@@ -589,6 +589,39 @@ export interface InstallOffer {
   guide?: string
 }
 
+/** Probe summary of an existing folder chosen for an isolated Google Antigravity account. */
+export interface AgyFolderProbe {
+  hasToken: boolean
+  usable: boolean
+  email: string | null
+  hasConfig: boolean
+  hasSessions: boolean
+}
+
+/** Read-only probe of this computer's system keyring for a snapshotable Antigravity sign-in. */
+export interface AgyKeychainProbe {
+  available: boolean
+  email: string | null
+}
+
+/** Source used to import OAuth credentials into an isolated Antigravity agent folder. */
+export type AgyTokenImportSource = { kind: 'keychain' } | { kind: 'file'; content: string }
+
+/** Isolation status and fallback terminal commands for a Google Antigravity agent. */
+export interface AgyIsolationInfo {
+  mode: 'file' | 'keychain'
+  supported: boolean
+  minVersion: string
+  sharedConfig: boolean
+  tokenPresent: boolean
+  terminalCommand: string | null
+  loginCommands: {
+    posix: string
+    powershell: string
+    cmd: string
+  }
+}
+
 export interface AgentStatus {
   id: AgentId
   name: string // the agent's: the harness's own for its default agent
@@ -640,6 +673,8 @@ export interface AgentStatus {
   limitsReason?: LimitsReason
   /** Its sign-in and session history are shared with the vendor's own apps (Antigravity). */
   sharesSignIn?: boolean
+  /** Antigravity account isolation state and fallback CLI commands; absent for other harnesses. */
+  isolation?: AgyIsolationInfo
   /**
    * Accounts its vendor moved to another harness: that harness, who this one is still for, and
    * whether the agent refused its signed-in account as one of them (Gemini CLI to Antigravity).
@@ -1139,6 +1174,14 @@ export interface LastTurn {
   reason: StopReason | 'failed' | 'limit'
   /** When it ended, in ms since the epoch. */
   endedAt: number
+  /** How long the turn worked, in ms, when known. */
+  workedMs?: number
+  /** Count of files modified during the turn, when known. */
+  changedFiles?: number
+  /** Plain one-line reply summary for completed turns, when available. */
+  summary?: string
+  /** Process exit code extracted from a failed turn, when known. */
+  exitCode?: number
   /** The error's first line, for `failed` and `limit`. */
   error?: string
   /** The window that stopped it, for `limit`. */
@@ -1411,6 +1454,24 @@ export interface HostContract {
   'agents.authenticate': { params: { agentId: AgentId; methodId: string }; result: void }
   // Stops the agent's sign-in in progress, whose `agents.authenticate` then rejects.
   'agents.cancelSignIn': { params: { agentId: AgentId }; result: void }
+  // Starts `agy acp --login` for an Antigravity agent and returns the Google OAuth URL.
+  'agents.startAgyLogin': { params: { agentId: AgentId }; result: { url: string } }
+  // Submits the authorization code or callback URL to the running `agy acp --login` process.
+  'agents.finishAgyLogin': {
+    params: { agentId: AgentId; code: string }
+    result: { email: string | null }
+  }
+  // Stops an in-progress `agy acp --login` process for this agent.
+  'agents.cancelAgyLogin': { params: { agentId: AgentId }; result: void }
+  // Probes an existing folder for Antigravity tokens, config and sessions before adding it.
+  'agents.probeAgyFolder': { params: { folder: string }; result: AgyFolderProbe }
+  // Read-only probe of this computer's system keyring for a snapshotable Antigravity sign-in.
+  'agents.probeAgyKeychain': { params: void; result: AgyKeychainProbe }
+  // Imports an OAuth token snapshot (from system keyring or token file) into an isolated agent.
+  'agents.importAgyToken': {
+    params: { agentId: AgentId; source: AgyTokenImportSource }
+    result: { email: string | null }
+  }
   'agents.logout': { params: { agentId: AgentId }; result: void }
   'agents.providerAction': { params: AgentProviderAction; result: void }
   'agents.retry': { params: { agentId: AgentId }; result: void }
@@ -2915,6 +2976,12 @@ export const HOST_METHODS = [
   'agents.environment',
   'agents.authenticate',
   'agents.cancelSignIn',
+  'agents.startAgyLogin',
+  'agents.finishAgyLogin',
+  'agents.cancelAgyLogin',
+  'agents.probeAgyFolder',
+  'agents.probeAgyKeychain',
+  'agents.importAgyToken',
   'agents.logout',
   'agents.providerAction',
   'agents.retry',

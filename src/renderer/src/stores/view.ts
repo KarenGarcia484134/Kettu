@@ -224,8 +224,9 @@ export function isSingleTab(pane: SidePane | null | undefined): pane is SingleTa
   return !!pane && SINGLE_TABS.includes(pane)
 }
 
-// No session id takes this form, so New session's panel in a project has a key of its own.
+// No session id takes these forms, so New session's and task pages' panels have keys of their own.
 const NEW_SESSION_PANEL = 'new-session:'
+const TASK_PANEL = 'task:'
 
 /** How many sessions' open panes a restart brings back; the most recently changed win. */
 const REMEMBERED_PANELS = 200
@@ -326,8 +327,10 @@ interface ViewStore {
   sideOrder: Record<string, string[]>
   /** Per panel, its file, diff and artifact tabs; at most one of them is the preview tab. */
   sideDocs: Record<string, DocTab[]>
-  /** Per panel, the key of the one of those tabs it shows, or showed last. */
+  /** Per panel, the key of the non-file doc tab it shows, or showed last. */
   sideDoc: Record<string, string>
+  /** Per panel, the key of the active file tab inside the unified Files workspace. */
+  sideFile: Record<string, string>
   /** A canvas page asked to be shown in a panel's artifact pane, until it is. Not persisted. */
   sideArtifactPage: Record<string, ArtifactPageRequest>
   sidePaneMaximized: boolean
@@ -337,8 +340,8 @@ interface ViewStore {
   bottomTerminalOpen: Record<string, true>
   /** Where the board renders: floating cards beside the thread, or docked in the side panel. */
   boardPlacement: BoardPlacement
-  /** Sessions whose floating board rail was explicitly closed while `boardPlacement === 'floating'`. */
-  floatingBoardClosed: Record<string, true>
+  /** Sessions whose floating board rail is open while `boardPlacement === 'floating'`. */
+  floatingBoardOpen: Record<string, true>
   /** Session panels currently too narrow to show floating board cards beside the thread (not persisted). */
   narrowBoardPanels: Record<string, true>
   /** How the Artifacts page groups and sorts, for the whole app. */
@@ -361,12 +364,13 @@ interface Persisted {
   sideOrder?: Record<string, string[]>
   sideDocs?: Record<string, DocTab[]>
   sideDoc?: Record<string, string>
+  sideFile?: Record<string, string>
   /** Earlier versions had one artifact tab per panel, which showed this artifact. */
   sideArtifact?: Record<string, string>
   terminalPlacement?: TerminalPlacement
   bottomTerminals?: Record<string, true>
   boardPlacement?: BoardPlacement
-  floatingBoardClosed?: Record<string, true>
+  floatingBoardOpen?: Record<string, true>
   /** One pane per column, the pane in focus; read back as the split a restart opens. */
   layout?: unknown
   /** Under a new name since the page went flat: every run saved the old grouping as it was. */
@@ -420,10 +424,11 @@ type SidePanels = Pick<
   | 'sideOrder'
   | 'sideDocs'
   | 'sideDoc'
+  | 'sideFile'
   | 'terminalPlacement'
   | 'bottomTerminalOpen'
   | 'boardPlacement'
-  | 'floatingBoardClosed'
+  | 'floatingBoardOpen'
 >
 
 /** Picks the nearest tab in `panel` other than `exclude`, or null when none remains. */
@@ -491,7 +496,8 @@ function undockKindFromSaved(
 /**
  * The side panels as saved. A save from before every pane was a tab has no row, so the pane it
  * showed becomes its row's tab; one from before a panel held several artifacts has its one
- * artifact tab as the first of them. A pane whose tab is gone is dropped.
+ * artifact tab as the first of them. Earlier saves that showed a `file` tab directly on the
+ * surface row migrate into the unified `files` workspace. A pane whose tab is gone is dropped.
  */
 function savedPanels(from: Partial<Persisted>): SidePanels {
   const sideDocs: Record<string, DocTab[]> = {}
@@ -501,6 +507,7 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
     if (kept.length > 0) sideDocs[panel] = kept
   }
   const sideDoc = { ...from.sideDoc }
+  const sideFile = { ...from.sideFile }
   const sideOrder = { ...from.sideOrder }
   for (const [panel, id] of Object.entries(from.sideArtifact ?? {})) {
     if (sideDocs[panel] || !id) continue
@@ -511,13 +518,30 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
     const order = sideOrder[panel]
     if (order) sideOrder[panel] = order.map((key) => (key === 'artifact:' ? docKey(tab) : key))
   }
+  // Migrate active `file:` doc keys into `sideFile` so files stay inside the Files workspace.
+  for (const [panel, key] of Object.entries(sideDoc)) {
+    if (key.startsWith('file:')) {
+      if (!sideFile[panel]) sideFile[panel] = key
+      delete sideDoc[panel]
+    }
+  }
   for (const panel of Object.keys(sideDoc)) {
     if (!sideDocs[panel]?.some((tab) => docKey(tab) === sideDoc[panel])) delete sideDoc[panel]
   }
+  for (const panel of Object.keys(sideFile)) {
+    if (!sideDocs[panel]?.some((tab) => tab.kind === 'file' && docKey(tab) === sideFile[panel])) {
+      delete sideFile[panel]
+    }
+  }
   const held = (panel: string, pane: SidePane) =>
     !isDocKind(pane) || sideDoc[panel]?.startsWith(`${pane}:`)
+  const migratePane = (pane: SidePane): SidePane => (pane === 'file' ? 'files' : pane)
   const panes = (given: Record<string, SidePane> | undefined) =>
-    Object.fromEntries(Object.entries(given ?? {}).filter(([panel, pane]) => held(panel, pane)))
+    Object.fromEntries(
+      Object.entries(given ?? {})
+        .map(([panel, pane]) => [panel, migratePane(pane)] as const)
+        .filter(([panel, pane]) => held(panel, pane)),
+    )
   const sidePane = panes(from.sidePanes)
   const sideLast = panes(from.sideLast)
   const sideTabs: Record<string, SingleTab[]> = {}
@@ -538,10 +562,12 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
     }
   }
   const boardPlacement = readBoardPlacement(from.boardPlacement)
-  const floatingBoardClosed: Record<string, true> = {}
-  if (from.floatingBoardClosed && typeof from.floatingBoardClosed === 'object') {
-    for (const [panel, closed] of Object.entries(from.floatingBoardClosed)) {
-      if (closed === true) floatingBoardClosed[panel] = true
+  const floatingBoardOpen: Record<string, true> = {}
+  // Legacy persisted `floatingBoardClosed` opt-out entries are ignored now that floating boards
+  // start closed by default.
+  if (from.floatingBoardOpen && typeof from.floatingBoardOpen === 'object') {
+    for (const [panel, open] of Object.entries(from.floatingBoardOpen)) {
+      if (open === true) floatingBoardOpen[panel] = true
     }
   }
   const panels = { sidePane, sideLast, sideTabs, sideOrder, sideDocs, sideDoc }
@@ -556,8 +582,10 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
   // Keep side and floating board state consistent if persisted state mixed them.
   if (boardPlacement === 'floating') {
     undockKindFromSaved(panels, 'board', (panel) => {
-      delete floatingBoardClosed[panel]
+      floatingBoardOpen[panel] = true
     })
+  } else {
+    for (const panel of Object.keys(floatingBoardOpen)) delete floatingBoardOpen[panel]
   }
   return {
     sidePane,
@@ -566,10 +594,11 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
     sideOrder,
     sideDocs,
     sideDoc,
+    sideFile,
     terminalPlacement,
     bottomTerminalOpen,
     boardPlacement,
-    floatingBoardClosed,
+    floatingBoardOpen,
   }
 }
 
@@ -615,10 +644,11 @@ useViewStore.subscribe((state) => {
       sideOrder: remembered(state.sideOrder),
       sideDocs: remembered(state.sideDocs),
       sideDoc: remembered(state.sideDoc),
+      sideFile: remembered(state.sideFile),
       terminalPlacement: state.terminalPlacement,
       bottomTerminals: remembered(state.bottomTerminalOpen),
       boardPlacement: state.boardPlacement,
-      floatingBoardClosed: remembered(state.floatingBoardClosed),
+      floatingBoardOpen: remembered(state.floatingBoardOpen),
       layout: saveLayout(state.layout),
       artifactsDisplay: state.artifactsView,
     }
@@ -667,9 +697,24 @@ export function newSessionPanel(projectPath: string): string {
   return `${NEW_SESSION_PANEL}${projectPath}`
 }
 
-/** The session a panel belongs to; null for New session's. */
+/** Whether `panel` belongs to a New session draft screen rather than an existing session. */
+export function isNewSessionPanel(panel: string): boolean {
+  return panel.startsWith(NEW_SESSION_PANEL)
+}
+
+/** The project path encoded in a New session side panel key, or null for other panels. */
+export function newSessionPanelPath(panel: string): string | null {
+  return panel.startsWith(NEW_SESSION_PANEL) ? panel.slice(NEW_SESSION_PANEL.length) : null
+}
+
+/** Whether `panel` belongs to a task page rather than a session or New session screen. */
+export function isTaskPanel(panel: string): boolean {
+  return panel.startsWith(TASK_PANEL)
+}
+
+/** The session a panel belongs to; null for New session's and task pages'. */
 export function panelSession(panel: string): string | null {
-  return panel.startsWith(NEW_SESSION_PANEL) ? null : panel
+  return panel.startsWith(NEW_SESSION_PANEL) || panel.startsWith(TASK_PANEL) ? null : panel
 }
 
 /**
@@ -719,6 +764,23 @@ export function shownDoc(state: ViewStore, panel: string | null): DocTab | undef
   if (!panel || !isDocKind(state.sidePane[panel])) return undefined
   const key = state.sideDoc[panel]
   return state.sideDocs[panel]?.find((tab) => docKey(tab) === key)
+}
+
+export type FileDocTab = Extract<DocTab, { kind: 'file' }>
+
+/** The open file tabs inside the panel's unified Files workspace, in tab-bar order. */
+export function fileDocsOf(state: ViewStore, panel: string | null): FileDocTab[] {
+  if (!panel) return []
+  return (state.sideDocs[panel] ?? []).filter((tab): tab is FileDocTab => tab.kind === 'file')
+}
+
+/** The active file tab inside the panel's unified Files workspace. */
+export function shownFileTab(state: ViewStore, panel: string | null): FileDocTab | undefined {
+  if (!panel) return undefined
+  const files = fileDocsOf(state, panel)
+  if (files.length === 0) return undefined
+  const key = state.sideFile[panel]
+  return (key ? files.find((tab) => docKey(tab) === key) : undefined) ?? files[0]
 }
 
 /** Whether the panel shows this artifact's tab. */
@@ -936,8 +998,9 @@ function handPanel(
     sideOrder: handed(s.sideOrder, from, to),
     sideDocs: handed(s.sideDocs, from, to),
     sideDoc: handed(s.sideDoc, from, to),
+    sideFile: handed(s.sideFile, from, to),
     bottomTerminalOpen: handed(s.bottomTerminalOpen, from, to),
-    floatingBoardClosed: handed(s.floatingBoardClosed, from, to),
+    floatingBoardOpen: handed(s.floatingBoardOpen, from, to),
   }
 }
 
@@ -1113,7 +1176,7 @@ export function setTaskFlow(taskId: string, flow: boolean): void {
 
 /** The side panel of a task's page, where the documents its steps hand in open. */
 export function taskPanel(taskId: string): string {
-  return `task:${taskId}`
+  return `${TASK_PANEL}${taskId}`
 }
 
 /** The Artifacts page from the sidebar, with its whole list. */
@@ -1582,13 +1645,10 @@ export function removeSideTab(panel: string, tab: SingleTab): void {
 export function toggleBoard(sessionId: string, open?: boolean): void {
   if (isBoardFloatingNow(useViewStore.getState(), sessionId)) {
     useViewStore.setState((s) => {
-      const currentlyOpen = s.floatingBoardClosed[sessionId] !== true
+      const currentlyOpen = s.floatingBoardOpen[sessionId] === true
       const next = open ?? !currentlyOpen
       if (next === currentlyOpen) return s
-      const floatingBoardClosed = { ...s.floatingBoardClosed }
-      if (next) delete floatingBoardClosed[sessionId]
-      else floatingBoardClosed[sessionId] = true
-      return { floatingBoardClosed }
+      return { floatingBoardOpen: withFloatingBoardOpen(s.floatingBoardOpen, sessionId, next) }
     })
     return
   }
@@ -1723,6 +1783,7 @@ export function changeDocs(panel: string, change: (tab: DocTab) => DocTab): void
     if (next.every((tab, index) => tab === docs[index])) return s
     const renamed = new Map(docs.map((tab, index) => [docKey(tab), docKey(next[index]!)]))
     const shown = s.sideDoc[panel]
+    const activeFile = s.sideFile[panel]
     return {
       sideDocs: withDocs(s.sideDocs, panel, next),
       ...(s.sideOrder[panel] && {
@@ -1732,6 +1793,9 @@ export function changeDocs(panel: string, change: (tab: DocTab) => DocTab): void
         },
       }),
       ...(shown && { sideDoc: { ...s.sideDoc, [panel]: renamed.get(shown) ?? shown } }),
+      ...(activeFile && {
+        sideFile: { ...s.sideFile, [panel]: renamed.get(activeFile) ?? activeFile },
+      }),
     }
   })
 }
@@ -1741,6 +1805,103 @@ export function keepDoc(panel: string, key: string): void {
   changeDocs(panel, (tab) =>
     tab.preview && docKey(tab) === key ? { ...tab, preview: false } : tab,
   )
+}
+
+/**
+ * Opens a file tab inside the panel's unified Files workspace without adding a file tab to the
+ * top-level surface bar. Replaces the Files preview slot when `preview` is set.
+ */
+export function openFileTab(
+  panel: string,
+  target: Extract<DocTarget, { kind: 'file' }>,
+  { preview = false }: Pick<OpenDocOptions, 'preview'> = {},
+): FileDocTab | null {
+  const key = docKey(target)
+  let replaced: FileDocTab | null = null
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel] ?? []
+    const shown = {
+      sidePane: withPane(s.sidePane, panel, 'files'),
+      sideTabs: withTab(s.sideTabs, panel, 'files'),
+      sideFile: { ...s.sideFile, [panel]: key },
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+    }
+    const open = docs.find((tab): tab is FileDocTab => tab.kind === 'file' && docKey(tab) === key)
+    if (open) {
+      if (!open.preview || preview) return shown
+      const kept = docs.map((tab) => (tab === open ? { ...tab, preview: false } : tab))
+      return { ...shown, sideDocs: withDocs(s.sideDocs, panel, kept) }
+    }
+    const added: FileDocTab = { ...target, preview }
+    const at = preview ? docs.findIndex((tab) => tab.kind === 'file' && tab.preview) : -1
+    if (at >= 0) {
+      replaced = docs[at] as FileDocTab
+      return {
+        ...shown,
+        sideDocs: withDocs(s.sideDocs, panel, docs.with(at, added)),
+      }
+    }
+    return {
+      ...shown,
+      sideDocs: withDocs(s.sideDocs, panel, [...docs, added]),
+    }
+  })
+  return replaced
+}
+
+/** Activates an open file tab inside the panel's Files workspace. */
+export function selectFileTab(panel: string, key: string): void {
+  useViewStore.setState((s) => {
+    const exists = s.sideDocs[panel]?.some((tab) => tab.kind === 'file' && docKey(tab) === key)
+    if (!exists) return s
+    return {
+      sidePane: withPane(s.sidePane, panel, 'files'),
+      sideTabs: withTab(s.sideTabs, panel, 'files'),
+      sideFile: { ...s.sideFile, [panel]: key },
+      sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
+    }
+  })
+}
+
+/** Moves an open file tab to index `to` among the panel's file tabs. */
+export function moveFileTab(panel: string, key: string, to: number): void {
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel]
+    if (!docs) return s
+    const files = docs.filter((tab): tab is FileDocTab => tab.kind === 'file')
+    const others = docs.filter((tab) => tab.kind !== 'file')
+    const from = files.findIndex((tab) => docKey(tab) === key)
+    if (from < 0) return s
+    const next = [...files]
+    const [moved] = next.splice(from, 1)
+    next.splice(Math.min(Math.max(to, 0), next.length), 0, moved!)
+    return { sideDocs: withDocs(s.sideDocs, panel, [...others, ...next]) }
+  })
+}
+
+/**
+ * Closes a file tab inside the panel's Files workspace, selecting the nearest remaining file tab
+ * and keeping the Files workspace open even when no files remain.
+ */
+export function closeFileTabInView(panel: string, key: string): FileDocTab | null {
+  let closed: FileDocTab | null = null
+  useViewStore.setState((s) => {
+    const docs = s.sideDocs[panel]
+    const files = docs?.filter((tab): tab is FileDocTab => tab.kind === 'file') ?? []
+    const index = files.findIndex((tab) => docKey(tab) === key)
+    if (!docs || index < 0) return s
+    closed = files[index]!
+    const leftDocs = docs.filter((tab) => tab !== closed)
+    const leftFiles = files.filter((tab) => tab !== closed)
+    const sideDocs = withDocs(s.sideDocs, panel, leftDocs)
+    if (s.sideFile[panel] !== key && s.sideFile[panel] !== undefined) return { sideDocs }
+    const nextFile = leftFiles[index] ?? leftFiles[index - 1]
+    const sideFile = { ...s.sideFile }
+    if (nextFile) sideFile[panel] = docKey(nextFile)
+    else delete sideFile[panel]
+    return { sideDocs, sideFile }
+  })
+  return closed
 }
 
 /**
@@ -2022,14 +2183,26 @@ export function isBoardFloatingNow(
   return state.boardPlacement === 'floating' && !phone
 }
 
+/** Sets whether `panel` has its floating board rail open; the most recently changed comes last. */
+function withFloatingBoardOpen(
+  openMap: Record<string, true>,
+  panel: string,
+  open: boolean,
+): Record<string, true> {
+  const next = { ...openMap }
+  delete next[panel]
+  if (open) next[panel] = true
+  return next
+}
+
 /** Whether the floating board rail is currently open for `panel`. */
 export function isFloatingBoardOpen(
-  state: Pick<ViewStore, 'boardPlacement' | 'floatingBoardClosed'>,
+  state: Pick<ViewStore, 'boardPlacement' | 'floatingBoardOpen'>,
   panel: string | null | undefined,
   phone = isPhoneViewport(),
 ): boolean {
   return (
-    isBoardFloatingNow(state, panel, phone) && !!panel && state.floatingBoardClosed[panel] !== true
+    isBoardFloatingNow(state, panel, phone) && !!panel && state.floatingBoardOpen[panel] === true
   )
 }
 
@@ -2061,7 +2234,7 @@ export function setPanelBoardNarrow(panel: string, narrow: boolean): void {
 
 /**
  * Switches board placement between `'floating'` (independent cards beside the thread) and `'side'`
- * (docked as a tab in the side panel), preserving non-board tabs when moving back to floating.
+ * (docked as a tab in the side panel), preserving per-panel open state and non-board tabs.
  */
 export function setBoardPlacement(
   placement: BoardPlacement,
@@ -2071,39 +2244,40 @@ export function setBoardPlacement(
   },
 ): void {
   useViewStore.setState((s) => {
-    const focused = shownPanel(s)
-    const activePanel =
-      options?.panel ?? (focused && focused !== NEW_SESSION_PANEL ? focused : null)
     if (s.boardPlacement === placement) return s
 
     if (placement === 'floating') {
       const undocked = undockSidePaneKind(s, 'board', options)
-      const floatingBoardClosed = { ...s.floatingBoardClosed }
-      for (const panel of undocked.undockedPanels) delete floatingBoardClosed[panel]
-      if (activePanel) delete floatingBoardClosed[activePanel]
+      let floatingBoardOpen: Record<string, true> = {}
+      for (const panel of undocked.undockedPanels) {
+        floatingBoardOpen = withFloatingBoardOpen(floatingBoardOpen, panel, true)
+      }
       return {
         boardPlacement: 'floating',
         sidePane: undocked.sidePane,
         sideLast: undocked.sideLast,
         sideDoc: undocked.sideDoc,
-        floatingBoardClosed,
+        floatingBoardOpen,
         sidePaneMaximized: undocked.sidePaneMaximized,
       }
     }
 
+    const focused = shownPanel(s)
     let sidePane = { ...s.sidePane }
     let sideTabs = { ...s.sideTabs }
     let sidePaneMaximized = s.sidePaneMaximized
-    if (activePanel && s.floatingBoardClosed[activePanel] !== true && !sidePane[activePanel]) {
-      sidePane = withPane(sidePane, activePanel, 'board')
-      sideTabs = withTab(sideTabs, activePanel, 'board')
-      if (focused === activePanel) sidePaneMaximized = false
+    for (const [panel, open] of Object.entries(s.floatingBoardOpen)) {
+      if (open !== true || sidePane[panel]) continue
+      sidePane = withPane(sidePane, panel, 'board')
+      sideTabs = withTab(sideTabs, panel, 'board')
+      if (focused === panel) sidePaneMaximized = false
     }
 
     return {
       boardPlacement: 'side',
       sidePane,
       sideTabs,
+      floatingBoardOpen: {},
       sidePaneMaximized,
     }
   })

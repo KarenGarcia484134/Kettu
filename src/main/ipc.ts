@@ -1,5 +1,6 @@
+import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import {
   app,
   BrowserWindow,
@@ -14,7 +15,12 @@ import {
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
 import { addressKey, parseDirectAddress } from '@shared/remote/address'
 import { DEVICE_ID } from '@shared/remote/device'
-import { accountComputers, parsePairGroup, type DiscoveredHosts } from '@shared/remote/discovery'
+import {
+  accountComputers,
+  attachClientKinds,
+  parsePairGroup,
+  type DiscoveredHosts,
+} from '@shared/remote/discovery'
 import {
   MAX_HOST_ADDRESSES,
   parseIdentityFile,
@@ -550,13 +556,16 @@ export function registerIpcHandlers({
     actionLog.info('settings.update', { patch })
     return next
   })
-  handle('settings:add-agent', 3, (_, harness, name, folder) =>
-    agentFolders.add(harness, name, folder),
+  handle('settings:add-agent', 4, (_, harness, name, folder, options) =>
+    agentFolders.add(harness, name, folder, options),
   )
   handle('settings:rename-agent', 2, (_, id, name) => agentFolders.rename(id, name))
   handle('settings:set-agent-color', 2, (_, id, color) => {
     settings.colorAgent(id, color)
   })
+  handle('settings:set-agent-shared-config', 2, (_, id, sharedConfig) =>
+    agentFolders.setSharedConfig(id, sharedConfig),
+  )
   handle('settings:remove-agent', 2, (_, id, trash) => agentFolders.remove(id, trash))
   handle('login-item:status', 0, () => loginItemStatus())
 
@@ -604,6 +613,23 @@ export function registerIpcHandlers({
     const path = result.canceled ? null : (result.filePaths[0] ?? null)
     if (path) agentFolders.remember(path)
     return path
+  })
+
+  handle('dialog:choose-token-file', 0, async ({ window }) => {
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.chooseTokenFile'),
+      properties: ['openFile', 'showHiddenFiles', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    const file = result.canceled ? null : (result.filePaths[0] ?? null)
+    if (!file) return null
+    const info = await stat(file)
+    if (!info.isFile()) throw new Error('Selected path is not a file')
+    if (info.size > 1024 * 1024) throw new Error('Token file is too large (max 1 MiB)')
+    const content = await readFile(file, 'utf8')
+    return { name: basename(file), content }
   })
 
   handle('dialog:choose-shell', 0, async ({ window }) => {
@@ -965,18 +991,7 @@ export function registerIpcHandlers({
       account: status.account.id,
       now: Date.now(),
     })
-    // Matched by name, as the list of computers is: a renamed one says nothing.
-    const kinds = new Map(
-      clients
-        .filter(
-          (client) => !client.current && (client.kind === 'desktop' || client.kind === 'daemon'),
-        )
-        .map((client) => [client.name, client.kind as 'desktop' | 'daemon']),
-    )
-    const hosts = discovered.hosts.map((host) => {
-      const kind = kinds.get(host.name)
-      return kind ? { ...host, kind } : host
-    })
+    const hosts = attachClientKinds(discovered.hosts, clients)
     return { ...discovered, hosts, computers }
   })
   handle('hosts:pair-discovered', 2, async ({ event }, relayId, value): Promise<HostPairStart> => {

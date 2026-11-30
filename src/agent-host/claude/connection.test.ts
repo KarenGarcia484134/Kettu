@@ -1582,6 +1582,88 @@ describe('a turn', () => {
     expect(target.thread.session.usage).toMatchObject({ used: 1010, size: 500_000 })
   })
 
+  it('preserves pending post-compaction usage across result and zero-count messages', async () => {
+    const s = await setup()
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, target)
+    target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            usage: { used: 0, size: 200_000, cost: null, tokens: null, pending: true },
+            lastRequest: null,
+          },
+        },
+      ],
+      effects: [],
+    })
+
+    // A result closing a compaction turn carries cost/window, never turning pending into 0%.
+    s.sdk.script = (query) => {
+      query.running()
+      query.finish({ total_cost_usd: 0.05 })
+    }
+    await s.connection.prompt(sessionId, [{ type: 'text', text: '/compact' }])
+    expect(target.thread.session.usage).toMatchObject({
+      used: 0,
+      size: 200_000,
+      cost: { amount: 0.05, currency: 'USD' },
+      pending: true,
+    })
+
+    // Zero-token streaming/assistant updates keep pending until real token counts arrive.
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        stream(query, {
+          type: 'message_start',
+          message: {
+            id: 'msg_zero',
+            usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          },
+        }),
+        assistant(query, 'msg_zero', [{ type: 'text', text: 'ok' }], {
+          message: {
+            id: 'msg_zero',
+            model: 'claude-opus-5',
+            content: [{ type: 'text', text: 'ok' }],
+            usage: {
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+          },
+        }),
+      )
+      query.finish({ total_cost_usd: 0.05 })
+    }
+    await s.connection.prompt(sessionId, [{ type: 'text', text: 'zero' }])
+    expect(target.thread.session.usage).toMatchObject({ used: 0, size: 200_000, pending: true })
+    expect(target.thread.session.lastRequest).toBeNull()
+
+    // A real subsequent request clears pending with non-zero usage.
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit(
+        assistant(query, 'msg_real', [{ type: 'text', text: 'done' }], {
+          message: {
+            id: 'msg_real',
+            model: 'claude-opus-5',
+            content: [{ type: 'text', text: 'done' }],
+            usage: { input_tokens: 500, output_tokens: 20, cache_read_input_tokens: 1_000 },
+          },
+        }),
+      )
+      query.finish({ total_cost_usd: 0.06 })
+    }
+    await s.connection.prompt(sessionId, [{ type: 'text', text: 'real' }])
+    expect(target.thread.session.usage?.used).toBe(1520)
+    expect(target.thread.session.usage?.pending).toBeUndefined()
+  })
+
   it("counts each turn's own spend from the running totals", async () => {
     let turn = 0
     s.sdk.script = (query) => {
@@ -2461,6 +2543,62 @@ describe('a turn', () => {
       s.connection.prompt(sessionId, [{ type: 'text', text: 'Retry' }]),
     ).resolves.toMatchObject({ stopReason: 'end_turn' })
     expect(s.sdk.queries.length).toBeGreaterThan(queriesBefore)
+  })
+
+  it('preserves a result API error when the query exits early before going idle, and lets Retry reopen cleanly', async () => {
+    const apiError =
+      'Agent terminated early due to an API error: Service temporarily unavailable (HTTP 503, api_error)'
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        errors: [apiError],
+        stop_reason: null,
+        total_cost_usd: 0,
+        usage: {},
+        modelUsage: {},
+        session_id: query.sessionId,
+      } as SdkMessage)
+      query.close()
+    }
+    const queriesBefore = s.sdk.queries.length
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Run check' }]),
+    ).rejects.toMatchObject({ kind: 'agent_error', message: apiError })
+
+    // A retry reopens a fresh query and runs the turn cleanly.
+    s.sdk.script = new FakeClaudeSdk().script
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Run check' }]),
+    ).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(s.sdk.queries.length).toBeGreaterThan(queriesBefore)
+  })
+
+  it('preserves synthetic assistant errors when the query exits before sending a result frame', async () => {
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'assistant',
+        uuid: 'u-err',
+        session_id: query.sessionId,
+        parent_tool_use_id: null,
+        error: 'authentication_failed',
+        message: {
+          id: 'msg-err',
+          model: '<synthetic>',
+          content: [{ type: 'text', text: 'Not logged in. Please run /login' }],
+        },
+      } as SdkMessage)
+      query.close()
+    }
+    await expect(
+      s.connection.prompt(sessionId, [{ type: 'text', text: 'Hello' }]),
+    ).rejects.toMatchObject({
+      kind: 'auth_required',
+      message: 'Not logged in. Please run /login',
+    })
   })
 })
 

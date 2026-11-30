@@ -28,7 +28,10 @@
     "add": "New Bot",
     "empty": "Create a persistent Bot to coordinate projects, receive Telegram, Feishu, GitHub & Routine triggers, and dispatch real sessions.",
     "pendingHost": "{{count}} pending offline",
-    "noActiveWork": "No active work"
+    "noActiveWork": "No active work",
+    "subReady": "Ready",
+    "subNeedsYou": "{{count}} waiting for you",
+    "subWorking": "{{count}} working"
   },
   "status": {
     "needs_you": "Needs you",
@@ -117,6 +120,8 @@
     "emptyTitle": "No work dispatched yet",
     "emptyBody": "Ask {{name}} in chat, or connect a channel plugin or Routine to trigger sessions automatically.",
     "empty": "No work dispatched yet. Ask this Bot in chat, or trigger it from Telegram, Feishu, GitHub or a Routine.",
+    "mainWorkingTitle": "Working in main chat",
+    "mainWorkingBody": "{{name}} is handling this in the main conversation. Dispatched project sessions will appear here when created.",
     "dispatchNow": "Dispatch now",
     "cancel": "Cancel",
     "openSession": "Open session",

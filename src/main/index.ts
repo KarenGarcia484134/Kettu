@@ -47,7 +47,7 @@ import { AppStateStore } from './app-state'
 import { applyAppIcon, initAppIcon } from './app-icon'
 import { accountAvatarRequestUrl, Avatars } from './avatars'
 import { applyBadgeTo, setBadgeCount, setBadgeEnabled } from './badge'
-import { dispatchRemoteBotSession } from './bot-remote-dispatch'
+import { dispatchRemoteBotSession, listRemoteBotTargets } from './bot-remote-dispatch'
 import { RemoteBrowser } from './browser/remote'
 import { BrowserTabsReporter } from './browser/tabs-reporter'
 import { BrowserViews } from './browser/views'
@@ -68,8 +68,8 @@ import { broadcast, sendCommand } from './events'
 import { HostAdmin } from './host-admin'
 import { HostMedia } from './host-media'
 import { HostSessions } from './host-sessions'
-import type { BotHostTarget, BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
-import type { AgentStatus, HostEvent, Project, SessionSummary } from '@shared/agent-host'
+import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
+import type { HostEvent } from '@shared/agent-host'
 import type { SessionSnapshot } from '@shared/thread'
 import { locale as currentLocale, islandHelperStrings, islandT, setLocale, t } from './i18n'
 import { IslandBridge } from './island/bridge'
@@ -149,16 +149,18 @@ import { clearUpdateResume, saveUpdateResume } from './update-resume'
 import { devUserDataPath } from './user-data'
 import {
   applyVerbose,
+  cancelPendingSessionEnd,
   clearVerboseRecords,
   logsFolder,
   markCleanExit,
+  markPendingSessionEnd,
   markRunning,
   openAppLog,
   watchConsole,
   watchProcesses,
 } from './app-log'
-import { WindowsSessionEndWatcher } from './windows-session-end'
-import { redactLogText } from '@shared/log/process-log'
+import { attachWindowsSessionEndListeners, WindowsSessionEndWatcher } from './windows-session-end'
+import { flushLogSync, redactLogText } from '@shared/log/process-log'
 import { writeReport } from '@shared/log/report-bundle'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import {
@@ -204,11 +206,6 @@ if (devUserData) {
   app.setPath('userData', devUserData)
   log.info(`Development run: data in ${devUserData}`)
 }
-openAppLog(devUserData ?? (userDataSwitch.trim() ? app.getPath('userData') : null), isDebugRun())
-
-// Before the app is ready, and only once.
-protocol.registerSchemesAsPrivileged([artifactScheme, mediaScheme, genUiScheme])
-disableDnsPrefetching()
 
 async function start(): Promise<void> {
   const userDataPath = app.getPath('userData')
@@ -226,6 +223,8 @@ async function start(): Promise<void> {
   ])
   let ready = false
   app.on('second-instance', (_event, _argv, _cwd, data) => {
+    cancelPendingSessionEnd()
+    log.info('Second instance activated existing app')
     if (!ready) return
     // One Kettu per data folder, so debugging this one takes a restart, which the window asks.
     if (asksForDebug(data) && !isDebugRun()) sendCommand({ kind: 'confirm-debug-restart' })
@@ -1006,60 +1005,11 @@ async function start(): Promise<void> {
     }
     const open = new Set(hostSessions.openHosts())
     if (call.kind === 'list_targets') {
-      const known = (remoteHost.hosts ?? []).filter((h) => !h.removed)
-      const targets: BotHostTarget[] = await Promise.all(
-        known.map(async (h) => {
-          const online = open.has(h.id)
-          if (!online) {
-            return {
-              hostId: h.id,
-              name: h.name,
-              platform: h.platform,
-              online: false,
-              self: false,
-              projects: [],
-              agents: [],
-              load: null,
-            }
-          }
-          const [projRes, agentRes, sessRes] = await Promise.allSettled([
-            hostSessions.call(h.id, 'projects.list', undefined) as Promise<Project[]>,
-            hostSessions.call(h.id, 'agents.list', undefined) as Promise<AgentStatus[]>,
-            hostSessions.call(h.id, 'sessions.list', {}) as Promise<SessionSummary[]>,
-          ])
-          const projects =
-            projRes.status === 'fulfilled' && Array.isArray(projRes.value)
-              ? projRes.value.filter((p) => !p.missing).map((p) => ({ path: p.path, name: p.name }))
-              : []
-          const agents =
-            agentRes.status === 'fulfilled' && Array.isArray(agentRes.value)
-              ? agentRes.value
-                  .filter((a) => !a.disabled && !a.uninstalled)
-                  .map((a) => ({
-                    id: a.id,
-                    name: a.name,
-                    ready: a.state === 'ready' || a.state === 'available',
-                    mcp: a.kettuServer?.runs !== false && a.capabilities?.mcpHttp !== false,
-                  }))
-              : []
-          const workingSessions =
-            sessRes.status === 'fulfilled' && Array.isArray(sessRes.value)
-              ? sessRes.value.filter(
-                  (s) => s.status === 'running' || s.status === 'awaiting_permission',
-                ).length
-              : 0
-          return {
-            hostId: h.id,
-            name: h.name,
-            platform: h.platform,
-            online: true,
-            self: false,
-            projects,
-            agents,
-            load: { cpuPct: null, memPct: null, workingSessions },
-          }
-        }),
-      )
+      const targets = await listRemoteBotTargets({
+        hosts: remoteHost.hosts ?? [],
+        openHostIds: open,
+        callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+      })
       return { ok: true, data: targets }
     }
     if (!open.has(call.hostId)) {
@@ -1377,6 +1327,9 @@ async function start(): Promise<void> {
         siteIcons.flush(),
       ])
     },
+    onExitCommitted: () => {
+      markCleanExit()
+    },
     onCleanExit: () => {
       windowsSessionEnd?.stop()
       markCleanExit()
@@ -1639,14 +1592,31 @@ async function start(): Promise<void> {
   ipcReady = true
   installMenu(menuDeps)
 
-  const handleSystemShutdown = (): void => {
+  let systemShuttingDown = false
+  const handleQuerySessionEnd = (reasons?: readonly string[]): void => {
+    markPendingSessionEnd(reasons)
+  }
+  const handleSessionEndCancelled = (): void => {
+    cancelPendingSessionEnd()
+  }
+  const handleSystemShutdown = (reasons?: readonly string[]): void => {
+    if (systemShuttingDown) return
+    systemShuttingDown = true
+    // Remove the running marker first so even immediate OS termination leaves no stale marker.
     markCleanExit()
-    windowsSessionEnd?.stop()
+    windowsSessionEnd?.markStopped()
     quitFlow.systemShutdown()
     updater.systemShutdown()
+    log.info(
+      'System session ending',
+      reasons && reasons.length > 0 ? { reasons: [...reasons] } : undefined,
+    )
+    flushLogSync()
   }
   windowsSessionEnd = new WindowsSessionEndWatcher({
+    onQuerySessionEnd: handleQuerySessionEnd,
     onSessionEnd: handleSystemShutdown,
+    onSessionEndCancelled: handleSessionEndCancelled,
   })
   app.on('will-quit', () => windowsSessionEnd?.stop())
 
@@ -1686,6 +1656,7 @@ async function start(): Promise<void> {
     genUiFrames.watch(window.webContents)
     guardGenUiFrames(window.webContents)
     window.once('show', () => applyBadgeTo(window))
+    window.on('focus', () => cancelPendingSessionEnd())
     window.on('show', syncRemotePace)
     window.on('hide', syncRemotePace)
     window.on('minimize', syncRemotePace)
@@ -1694,12 +1665,19 @@ async function start(): Promise<void> {
       if (appWindows().length === 0) {
         browserViews.closeAll()
         browserTabsReporter.windowDetached()
+        if (process.platform === 'win32' && quitFlow.staysInBackground && !quitFlow.quitting) {
+          windowsSessionEnd?.ensureHiddenWatcher()
+        }
       }
       syncRemotePace()
     })
-    window.on('session-end', handleSystemShutdown)
+    attachWindowsSessionEndListeners(window, {
+      onQuerySessionEnd: handleQuerySessionEnd,
+      onSessionEnd: handleSystemShutdown,
+      onSessionEndCancelled: handleSessionEndCancelled,
+    })
   })
-  powerMonitor.on('shutdown', handleSystemShutdown)
+  powerMonitor.on('shutdown', () => handleSystemShutdown())
   powerMonitor.on('suspend', () => agentHost.power('suspend'))
   // Elsewhere the host reads the battery itself.
   if (process.platform === 'win32') {
@@ -1760,6 +1738,12 @@ function watchDevToolsKeys(window: Electron.BrowserWindow): void {
 if (!app.requestSingleInstanceLock(lockData())) {
   app.quit()
 } else {
+  // Open logs only after acquiring the single-instance lock so secondary launches do not write
+  // misleading startup headers or race on log file rotation and pruning with the primary process.
+  openAppLog(devUserData ?? (userDataSwitch.trim() ? app.getPath('userData') : null), isDebugRun())
+  // Before the app is ready, and only once.
+  protocol.registerSchemesAsPrivileged([artifactScheme, mediaScheme, genUiScheme])
+  disableDnsPrefetching()
   startDebugMode(logsFolder())
   start().catch((error: unknown) => {
     log.error('Startup failed', error)

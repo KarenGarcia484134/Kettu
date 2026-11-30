@@ -95,6 +95,7 @@ import { isPluginStarter, pluginStarter, type PluginHookEvent } from '@shared/pl
 import type { PluginMentionRef } from '@shared/plugin-refs'
 import type { PortDevice } from '@shared/remote/device'
 import {
+  isWorkingSessionStatus,
   normalizeBotProjectPath,
   type Bot,
   type BotChangeAction,
@@ -126,6 +127,7 @@ import {
   coalescePatches,
   entryMessageId,
   harnessOf,
+  hasTrailingRetryableNotice,
   retryableTurn,
   stripLegacyBotContext,
   stripLegacyBotContextFromEntry,
@@ -214,7 +216,9 @@ import {
 import {
   allowOnceOption,
   changedFiles,
+  extractExitCode,
   liveQuickOptions,
+  permissionDiffCounts,
   replySummary,
   requestText,
 } from './attention'
@@ -821,6 +825,10 @@ export interface SessionManagerDeps {
   botMainScope?(botId: string, agentId: AgentId): PermissionScope | null
   /** Returns the hidden `<kettu-bot-context>` system block for a Bot main session. */
   botMainContext?(botId: string): Promise<string | null>
+  /** Whether `sessionId` is a Bot main session with active in-flight dispatched work. */
+  botMainHasActiveWork?(sessionId: string): boolean
+  /** Notifies the host whenever a real user submits a prompt to a session (not `{ kettu: true }`). */
+  onUserPrompt?(sessionId: string): void
   /** What a workflow step hears of its session; set once the task engine exists. */
   task?: TaskSessionHooksRef
   /** The workflow suggestions that wait for the user's answer in a session, which it counts. */
@@ -1156,6 +1164,12 @@ interface Live {
   contextRevision: number
   contextFailures: number
   contextReadAt: number
+  /** Incremented whenever the agent directly reports usage or rewinds it; prevents stale context reads from reverting it. */
+  usageVersion: number
+  /** The usageVersion that the current `context.breakdown` was measured against. */
+  contextUsageVersion: number
+  /** Latest accepted disk breakdown, preserved across pending clears to detect stale pre-compaction reads. */
+  lastBreakdown: ContextBreakdown | null
   /** The agent that asked for this session to be archived once its running turn ends. */
   archiveAfterTurn: string | null
   /** Send now stopped the running turn, so the queue's first prompt goes when the turn ends. */
@@ -1858,6 +1872,8 @@ export class SessionManager {
   private limitCheck = false
   /** Sessions let go for idleness since this host started, whose resume the cache guard checks. */
   private readonly idleReleased = new Set<string>()
+  /** Sessions cleanly released while idle (`holdReason === null`), consumed on next attach/resume. */
+  private readonly cleanIdleReleased = new Set<string>()
   /** Transcript reads waiting to run, by session id. */
   private readonly cacheReads = new Map<string, ReturnType<typeof setTimeout>>()
   /** Looks at the shown Claude Code sessions for a program outside Kettu that holds one. */
@@ -4729,6 +4745,54 @@ export class SessionManager {
     this.touch(live.id)
   }
 
+  /** Appends a visible notice entry to a Bot main session thread, reviving closed threads without starting an agent. */
+  async addBotNotice(
+    sessionId: string,
+    notice: {
+      severity: 'info' | 'warning' | 'error'
+      title: string
+      description?: string
+      cause?: 'reports_paused'
+    },
+  ): Promise<void> {
+    const record = this.records.get(sessionId)
+    if (!record || record.archivedAt !== undefined) return
+    let live = this.live.get(sessionId)
+    if (!live) {
+      try {
+        live = await this.revive(sessionId)
+      } catch {
+        return
+      }
+    }
+    this.emit(live, [
+      {
+        op: 'entry.add',
+        entry: {
+          kind: 'notice',
+          id: this.nextId(live),
+          severity: notice.severity,
+          title: notice.title,
+          ...(notice.description ? { description: notice.description } : {}),
+          ...(notice.cause ? { cause: notice.cause } : {}),
+          after: agentEntryBefore(live.thread),
+        },
+      },
+    ])
+    if (!this.inFront(live.id)) {
+      live.unread = true
+      this.updateBadge()
+    }
+    this.checkpoint(live)
+    this.touch(live.id)
+  }
+
+  /** Re-evaluates idle-release timers for a live session (e.g. when Bot dispatched work settles). */
+  refreshSessionRelease(sessionId: string): void {
+    const live = this.live.get(sessionId)
+    if (live) this.refreshRelease(live)
+  }
+
   /** Returns whether a live session already holds conversation content. */
   private liveHasContent(live: Live): boolean {
     if (live.thread.session.queue.length > 0 || live.pendingInterSession.length > 0) return true
@@ -4917,8 +4981,21 @@ export class SessionManager {
   isSessionWorking(sessionId: string): boolean {
     const live = this.live.get(sessionId)
     if (!live) return false
-    const status = live.thread.session.status
-    return status === 'starting' || status === 'running' || status === 'awaiting_permission'
+    return isWorkingSessionStatus(live.thread.session.status)
+  }
+
+  /**
+   * Counts listed live sessions currently working on this host using the same definition as
+   * remote `BotHostTarget.load.workingSessions` (excluding prepared, routine, and task sessions).
+   */
+  countWorkingSessions(): number {
+    let count = 0
+    for (const live of this.live.values()) {
+      if (live.prepared) continue
+      if (live.record.origin === 'routine' || live.record.origin === 'task') continue
+      if (isWorkingSessionStatus(live.thread.session.status)) count++
+    }
+    return count
   }
 
   /**
@@ -5332,7 +5409,7 @@ export class SessionManager {
         ...(!('turnStartedAt' in changes) && live.turn && !live.turn.ended
           ? {
               turnStartedAt: now,
-              turnStartUsed: live.thread.session.usage?.used ?? null,
+              turnStartUsed: knownUsed(live.thread.session.usage),
             }
           : {}),
       }
@@ -6408,6 +6485,9 @@ export class SessionManager {
       contextRevision: 0,
       contextFailures: 0,
       contextReadAt: 0,
+      usageVersion: 0,
+      contextUsageVersion: 0,
+      lastBreakdown: null,
       archiveAfterTurn: null,
       sendNext: false,
       sendNextInterSession: false,
@@ -6971,6 +7051,7 @@ export class SessionManager {
     }
     // Until the stored thread is read, the view has neither, and the record keeps what it had.
     if (session.usage?.cache) live.record.cache = session.usage.cache
+    else if (session.usage?.pending) delete live.record.cache
     const model = modelOf(session.config)
     if (model !== null) live.record.model = model
     this.records.set(live.id, live.record)
@@ -7032,6 +7113,8 @@ export class SessionManager {
 
   private applyOutput(live: Live, output: MapperOutput): void {
     if (live.closing) return
+    const modelBefore =
+      live.thread.session.config.find((option) => option.category === 'model')?.value ?? null
     const keepTitle = live.record.titleSource === 'given'
     const patches =
       this.deps.toolSkills || keepTitle
@@ -7054,7 +7137,11 @@ export class SessionManager {
           })
         : output.patches
     const finished = this.deps.plugins ? this.finishedTools(live, patches) : []
+    const hadUsagePatch =
+      !live.replaying &&
+      patches.some((patch) => patch.op === 'session.update' && 'usage' in patch.changes)
     if (patches.length > 0) this.emit(live, patches)
+    if (hadUsagePatch) live.usageVersion++
     for (const tool of finished) {
       this.tellPlugins(
         live,
@@ -7063,14 +7150,49 @@ export class SessionManager {
         { title: tool.title },
       )
     }
+    if (!live.replaying) {
+      const modelAfter =
+        live.thread.session.config.find((option) => option.category === 'model')?.value ?? null
+      if (modelBefore !== null && modelAfter !== null && modelAfter !== modelBefore) {
+        this.update(live, { context: { key: '', breakdown: null, loading: false, error: null } })
+      }
+    }
     // A compacted context lost what went ahead of a prompt, so the next prompt sends it again.
     if (!live.replaying && output.patches.some((patch) => compacted(live.thread, patch))) {
       live.compactedSinceBaseline = true
       if (live.turn) live.turn.cacheCheck.compacted = true
-      if (live.record.memorySentTo !== undefined) {
-        delete live.record.memorySentTo
-        this.persist(live)
+      const compactedAt = output.patches.findLastIndex((patch) => compacted(live.thread, patch))
+      const hasPostCompactionUsage = output.patches
+        .slice(compactedAt + 1)
+        .some(
+          (patch) =>
+            patch.op === 'session.update' &&
+            Boolean(patch.changes.usage && !patch.changes.usage.pending),
+        )
+      if (!hasPostCompactionUsage) {
+        const previous = live.thread.session.usage
+        this.update(live, {
+          context: { key: '', breakdown: null, loading: false, error: null },
+          lastRequest: null,
+          ...(previous
+            ? {
+                usage: {
+                  used: 0,
+                  size: previous.size,
+                  cost: previous.cost,
+                  tokens: previous.tokens,
+                  pending: true,
+                },
+              }
+            : {}),
+        })
+        live.usageVersion++
       }
+      const clearedCache = live.record.cache !== undefined
+      if (clearedCache) delete live.record.cache
+      const clearedMemory = live.record.memorySentTo !== undefined
+      if (clearedMemory) delete live.record.memorySentTo
+      if (clearedCache || clearedMemory) this.persist(live)
       if (live.pendingInterSession.length > 0 && this.canSteerInterSession(live)) {
         this.scheduleInterSessionDelivery(live, true)
       }
@@ -7227,6 +7349,9 @@ export class SessionManager {
           this.persist(live)
           this.scheduleCacheRead(live)
         }
+        break
+      case 'contextRefresh':
+        if (this.contextCurrent(live)) this.refreshContext(live, 0, true)
         break
       case 'replayImage': {
         // A replayed image has no file the host may read, so its bytes come with the replay and
@@ -9332,7 +9457,7 @@ export class SessionManager {
   private seedCache(live: Live): void {
     const usage = live.thread.session.usage
     const cache = live.record.cache
-    if (!usage || usage.cache || !cache) return
+    if (!usage || usage.pending || usage.cache || !cache) return
     this.update(live, { usage: { ...usage, cache } })
   }
 
@@ -9407,7 +9532,11 @@ export class SessionManager {
     } catch (error) {
       throw this.failStart(live, error, { action: useLoad ? 'load' : 'resume' })
     }
-    const attach = await this.attachOptions(live.id, live.record, runtime)
+    const attachBase = await this.attachOptions(live.id, live.record, runtime)
+    const afterCleanIdleRelease = this.cleanIdleReleased.delete(live.id)
+    const attach = afterCleanIdleRelease
+      ? { ...attachBase, afterCleanIdleRelease: true }
+      : attachBase
     // Remember whether this Kettu-created session is still empty before prepareReplay resets it.
     const canRenewEmpty =
       !live.record.imported && live.thread.order.length === 0 && (live.setAside ?? []).length === 0
@@ -9892,7 +10021,9 @@ export class SessionManager {
     for (const live of [...this.live.values()]) {
       if (live.record.agentId !== agentId) continue
       this.settleSignInNotices(live)
-      if (live.thread.session.status === 'auth_required') void this.retry(live.id).catch(() => {})
+      if (live.record.origin !== 'subagent' && live.thread.session.status === 'auth_required') {
+        void this.retry(live.id).catch(() => {})
+      }
     }
     for (const [portId, slot] of [...this.preparedSlots]) {
       const refused = slot.refused
@@ -9926,21 +10057,32 @@ export class SessionManager {
    */
   async retry(sessionId: string, portId?: string): Promise<void> {
     this.assertRegistered(sessionId)
+    // A subagent recovers with its parent; its own failures are the agent's to retry.
+    if (this.recordOf(sessionId).origin === 'subagent') {
+      throw new HostError('restricted', t('session.subagent.noRetry'))
+    }
     let live = this.live.get(sessionId)
     if (!live) {
       const snapshot = await this.open(sessionId)
-      // A failed turn is sent again after a restart too, from its stored thread.
-      if (
-        this.recordOf(sessionId).origin === 'subagent' ||
-        !retryableTurn(threadFromSnapshot(snapshot))
-      ) {
-        return
+      const reopened = this.live.get(sessionId)
+      if (reopened) {
+        live = reopened
+        // open() already attempted runOpening(); only continue to resend a retryable turn.
+        if (!canSend(live.thread.session.status) || !retryableTurn(live.thread)) return
+      } else {
+        // A failed turn is sent again after a restart too, from its stored thread. If the latest
+        // page was cut at PAGE_LIMIT before the turn's user prompt, revive the full thread first.
+        const thread = threadFromSnapshot(snapshot)
+        if (
+          !retryableTurn(thread) &&
+          !(snapshot.older !== null && hasTrailingRetryableNotice(thread))
+        ) {
+          return
+        }
+        live = await this.revive(sessionId)
       }
-      live = await this.revive(sessionId)
     }
     if (live.opening) return live.opening
-    // A subagent recovers with its parent; its own failures are the agent's to retry.
-    if (live.record.origin === 'subagent') return
     const status = live.thread.session.status
     const failed = canSend(status) ? retryableTurn(live.thread) : null
     if (failed) {
@@ -10021,6 +10163,7 @@ export class SessionManager {
     if (this.sideRuns.has(live.id)) return 'side question'
     const [first] = this.workingSubagents(live)
     if (first) return first.waiting ? 'subagent waiting' : 'subagent'
+    if (this.deps.botMainHasActiveWork?.(live.id)) return 'bot work'
     return null
   }
 
@@ -10439,9 +10582,13 @@ export class SessionManager {
   /** Stores the session's thread, closes its agent's session and its subagents, and drops it. */
   private release(live: Live, why: string): void {
     if (this.releasing.has(live.id)) return
+    const cleanIdle = this.holdReason(live) === null
     live.releaseAfterIdle = null
     if (harnessOf(live.record.agentId) === 'claude-code' && why !== ACCOUNT_CHANGED_REASON) {
       this.idleReleased.add(live.id)
+    }
+    if (cleanIdle) {
+      this.cleanIdleReleased.add(live.id)
     }
     const reason = why === 'unused' && live.typed ? 'typed, nothing sent' : why
     this.deps.diagnostics.event(live.record.agentId, 'session released', `${live.id}: ${reason}`)
@@ -10684,6 +10831,7 @@ export class SessionManager {
     let config: ConfigOption[]
     let version: string | undefined
     let resumed = false
+    const afterCleanIdleRelease = this.cleanIdleReleased.delete(live.id)
     if (record.acpSessionId === '') {
       // An agent taking the session over that never had it.
       config = await this.renew(
@@ -10699,6 +10847,7 @@ export class SessionManager {
     } else if (caps.resumeSession) {
       let attach = await this.attachOptions(live.id, record, runtime)
       if (resumeFullAccess) attach = { ...attach, fullAccess: true }
+      if (afterCleanIdleRelease) attach = { ...attach, afterCleanIdleRelease: true }
       try {
         const setup = await connection.resumeSession(
           record.acpSessionId,
@@ -10743,7 +10892,8 @@ export class SessionManager {
         }
       }
     } else if (caps.loadSession) {
-      const attach = await this.attachOptions(live.id, record, runtime)
+      let attach = await this.attachOptions(live.id, record, runtime)
+      if (afterCleanIdleRelease) attach = { ...attach, afterCleanIdleRelease: true }
       try {
         config = (await this.loadQuietly(live, connection, attach)).config
       } catch (error) {
@@ -11120,6 +11270,7 @@ export class SessionManager {
     // answers directly, as Claude Code's does; a report in a fork waits for the turn to end.
     if (status === 'starting') throw busyError(status)
     const revision = live?.contextRevision
+    const usageVersionAtStart = live?.usageVersion
     if (live && this.contextCurrent(live)) {
       const previous = live.thread.session.context
       this.update(live, {
@@ -11184,7 +11335,7 @@ export class SessionManager {
       }
     }
     if (breakdown) {
-      this.applyContextUsage(live, breakdown, revision)
+      this.applyContextUsage(live, breakdown, revision, usageVersionAtStart)
     } else if (live && this.contextCurrent(live)) {
       const previous = live.thread.session.context
       this.update(live, {
@@ -11213,10 +11364,29 @@ export class SessionManager {
     live: Live | undefined,
     breakdown: ContextBreakdown,
     revision?: number,
+    usageVersionAtStart?: number,
   ): void {
     if (!live || breakdown.size <= 0 || !this.contextCurrent(live)) return
     live.contextFailures = 0
+    if (revision !== undefined && live.contextRevision !== revision) {
+      // Remember the pre-step snapshot without advancing contextUsageVersion so later un-flushed reads stay flagged stale.
+      live.lastBreakdown = breakdown
+      const current = live.thread.session.context
+      if (current?.loading) this.update(live, { context: { ...current, loading: false } })
+      return
+    }
     const usage = live.thread.session.usage
+    const previousBreakdown = live.lastBreakdown ?? live.thread.session.context?.breakdown ?? null
+    const unchangedSnapshot =
+      previousBreakdown !== null && sameContextBreakdown(previousBreakdown, breakdown)
+    const staleAgainstAgentUsage = unchangedSnapshot && live.usageVersion > live.contextUsageVersion
+    if (staleAgainstAgentUsage) {
+      const current = live.thread.session.context
+      if (current?.loading) this.update(live, { context: { ...current, loading: false } })
+      return
+    }
+    live.contextUsageVersion = usageVersionAtStart ?? live.usageVersion
+    live.lastBreakdown = breakdown
     const changes: Partial<SessionView> = {
       context: {
         key: `${breakdown.used}/${breakdown.size}`,
@@ -11225,11 +11395,8 @@ export class SessionManager {
         error: null,
       },
     }
-    // A usage event newer than the read must not be replaced by the older snapshot's count.
-    if (
-      live.contextRevision === revision &&
-      (usage?.used !== breakdown.used || usage.size !== breakdown.size)
-    ) {
+    // Never overwrite a newer agent usage event with an unchanged pre-step disk breakdown.
+    if (!usage || usage.pending || usage.used !== breakdown.used || usage.size !== breakdown.size) {
       changes.usage = {
         used: breakdown.used,
         size: breakdown.size,
@@ -11391,7 +11558,10 @@ export class SessionManager {
     live.used = true
     live.userTurn =
       kettu !== true && from === undefined && approval !== true && interSession !== true
-    if (live.userTurn) this.deps.options?.used(live.record.agentId, live.thread.session.config)
+    if (live.userTurn) {
+      this.deps.onUserPrompt?.(live.id)
+      this.deps.options?.used(live.record.agentId, live.thread.session.config)
+    }
     const now = this.now()
     const entryId = this.addPrompt(live, content, now, from, device, approval, kettu)
     this.startTurn(live, content, now, entryId, portId, interSession === true)
@@ -11556,13 +11726,15 @@ export class SessionManager {
     this.stopSuggesting(live.id)
     live.lastCacheSample = null
     live.compactedSinceBaseline = false
+    live.lastBreakdown = null
+    delete live.record.cache
     this.update(live, {
       agentId,
       acpSessionId: record.acpSessionId,
       config: chosenConfig(cached, values),
       commands: [],
       // The totals stay the session's; the context is the new agent's, unknown until it reports.
-      usage: usage ? { ...usage, used: 0, size: 0, cache: undefined } : null,
+      usage: usage ? { used: 0, size: 0, cost: usage.cost, tokens: usage.tokens } : null,
       context: undefined,
       // The new agent says whether it reports background tasks once it attaches.
       background: undefined,
@@ -12025,36 +12197,44 @@ export class SessionManager {
     portId?: string,
     device?: FromDevice,
     comments?: QueuedComments,
+    options?: { kettu?: true },
   ): Promise<{ itemId: string | null }> {
     this.assertRegistered(sessionId)
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noPrompt'))
     }
     this.refuseIfCannotSend(sessionId)
-    this.reportsSent.delete(sessionId)
+    const kettu = options?.kettu === true ? (true as const) : undefined
+    if (!kettu) {
+      this.reportsSent.delete(sessionId)
+    }
     const revived = await this.revive(sessionId)
-    const { live, content } = await this.withCommand(revived, this.hydrate(input))
+    const { live, content } = kettu
+      ? { live: revived, content: this.hydrate(input) }
+      : await this.withCommand(revived, this.hydrate(input))
     const { status, queue, queuePaused } = live.thread.session
     if (canSend(status) && (queue.length === 0 || queuePaused) && !this.waitsForWorktree(live)) {
       // At once: another prompt waiting on the same revive must see this turn running.
-      this.sendPrompt(live, content, undefined, portId, device)
+      this.sendPrompt(live, content, undefined, portId, device, undefined, kettu)
       return { itemId: null }
     }
     if (!canSend(status) && status !== 'running' && status !== 'awaiting_permission') {
       throw busyError(status)
     }
-    const item = {
+    const item: QueuedPrompt = {
       id: randomUUID(),
       content,
       at: this.now(),
       ...(device ? { device } : {}),
       ...(comments ? { comments } : {}),
+      ...(kettu ? { kettu } : {}),
     }
     // While the agent is idle waiting on background work, steer the follow-up straight in instead
     // of flashing it in the queue bar or trapping it behind a prompt held open by background tasks.
     if (queue.length === 0 && !queuePaused && this.canAutoSteer(live)) {
       return await this.tryAutoSteer(live, item, portId)
     }
+    if (!kettu) this.deps.onUserPrompt?.(sessionId)
     if (portId !== undefined) live.queuedBy.set(item.id, portId)
     this.stopSuggesting(live.id)
     this.update(live, {
@@ -12106,7 +12286,10 @@ export class SessionManager {
         id: this.nextId(live),
         content: resolved.shown,
         at: now,
+        ...(item.from ? { from: item.from } : {}),
         ...(item.device ? { device: item.device } : {}),
+        ...(item.approval ? { approval: item.approval } : {}),
+        ...(item.kettu ? { kettu: item.kettu } : {}),
       }
       this.emit(live, [{ op: 'entry.add', entry }])
       this.keepOrigin(live, entry)
@@ -12122,12 +12305,13 @@ export class SessionManager {
         live.turn.waitingTurnEndId = null
         live.turn.hadOutput = false
       }
-      live.userTurn = true
+      live.userTurn = !item.approval && !item.kettu && !item.from
+      if (live.userTurn) this.deps.onUserPrompt?.(live.id)
       this.stopSuggesting(live.id)
       this.update(live, {
         waitingBackground: false,
         turnStartedAt: now,
-        turnStartUsed: live.thread.session.usage?.used ?? null,
+        turnStartUsed: knownUsed(live.thread.session.usage),
         updatedAt: now,
         ...(live.thread.session.suggestion ? { suggestion: null } : {}),
       })
@@ -12234,6 +12418,7 @@ export class SessionManager {
       live.turn.waitingTurnEndId = null
       live.turn.hadOutput = false
       live.userTurn = !item.approval && !item.kettu && !item.from
+      if (live.userTurn) this.deps.onUserPrompt?.(live.id)
     }
     const rest = queue.filter((i) => i.id !== itemId)
     this.stopSuggesting(live.id)
@@ -12245,7 +12430,7 @@ export class SessionManager {
         ? {
             waitingBackground: false,
             turnStartedAt: now,
-            turnStartUsed: live.thread.session.usage?.used ?? null,
+            turnStartUsed: knownUsed(live.thread.session.usage),
             updatedAt: now,
           }
         : live.thread.session.waitingBackground
@@ -12466,7 +12651,7 @@ export class SessionManager {
     this.update(live, {
       status: 'running',
       turnStartedAt: now,
-      turnStartUsed: live.thread.session.usage?.used ?? null,
+      turnStartUsed: knownUsed(live.thread.session.usage),
       error: null,
       updatedAt: now,
       // Always clear explicitly so replicas that held a suggestion or drop notice drop it.
@@ -13304,7 +13489,8 @@ export class SessionManager {
     turn.settledByWait = true
     const id = this.nextId(live)
     turn.waitingTurnEndId = id
-    const used = live.thread.session.usage?.used
+    const currentUsage = live.thread.session.usage
+    const used = currentUsage && !currentUsage.pending ? currentUsage.used : undefined
     this.emit(live, [
       {
         op: 'entry.add',
@@ -13363,7 +13549,7 @@ export class SessionManager {
     this.update(live, {
       waitingBackground: false,
       turnStartedAt: activeTurn ? now : null,
-      turnStartUsed: activeTurn ? (live.thread.session.usage?.used ?? null) : null,
+      turnStartUsed: activeTurn ? knownUsed(live.thread.session.usage) : null,
       updatedAt: now,
     })
     this.touch(live.id)
@@ -13456,7 +13642,11 @@ export class SessionManager {
     this.deps.diagnostics.turnEnded(live.record.agentId, [live.id, live.record.acpSessionId])
     this.reportTurn(live, turn, stopReason)
     // A turn ended by an error has no stop reason; its failure sets the ending.
-    if (stopReason) live.record.lastTurn = { reason: stopReason, endedAt: this.now() }
+    if (stopReason) {
+      const endedAt = this.now()
+      const workedMs = Math.max(0, endedAt - turn.startedAt)
+      live.record.lastTurn = { reason: stopReason, endedAt, workedMs }
+    }
     this.closeOpenEntries(live)
     live.interruptibleWaits.clear()
     if (live.thread.session.waitingBackground) this.update(live, { waitingBackground: false })
@@ -13492,7 +13682,8 @@ export class SessionManager {
     // skip adding a second `end_turn` if the prompt later resolves without new wakeup output.
     if (turn.settledByWait && stopReason === 'end_turn') return null
     const id = this.nextId(live)
-    const used = live.thread.session.usage?.used
+    const currentUsage = live.thread.session.usage
+    const used = currentUsage && !currentUsage.pending ? currentUsage.used : undefined
     const durationMs = turn.settledByWait ? 0 : Math.max(0, this.now() - turn.segmentStartedAt)
     this.emit(live, [
       {
@@ -13517,12 +13708,26 @@ export class SessionManager {
    */
   private failedTurn(live: Live, message: string, now: number): LastTurn {
     const error = firstLine(message)
+    const exitCode = extractExitCode(message)
     const { agentId } = live.record
     const status = this.deps.agents.has(agentId) ? this.deps.agents.status(agentId) : undefined
     const model = live.thread.session.config.find((option) => option.category === 'model')
     const limit = reachedLimit(status, model, now)
-    if (!limit || !status) return { reason: 'failed', endedAt: now, error }
-    return { reason: 'limit', endedAt: now, error, limit: lastTurnLimit(status, limit) }
+    if (!limit || !status) {
+      return {
+        reason: 'failed',
+        endedAt: now,
+        error,
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      }
+    }
+    return {
+      reason: 'limit',
+      endedAt: now,
+      error,
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      limit: lastTurnLimit(status, limit),
+    }
   }
 
   /**
@@ -13750,10 +13955,12 @@ export class SessionManager {
     const turnTokens = models.length > 0 ? sumModelTokens(models, tokens) : tokens
     if (turnTokens) {
       const usage = live.thread.session.usage
+      const pending = usage?.pending === true
       // An agent that reports a turn's tokens only in its response made its last request just
       // before it. A cancelled turn can end long after its last request, as when a command ran.
-      const cache =
-        !turn.requested && stopReason !== 'cancelled'
+      const cache = pending
+        ? undefined
+        : !turn.requested && stopReason !== 'cancelled'
           ? { lastRequestAt: now, ttl: usage?.cache?.ttl ?? null }
           : usage?.cache
       changes.usage = {
@@ -13762,6 +13969,7 @@ export class SessionManager {
         cost: usage?.cost ?? null,
         tokens: addTokenTotals(usage?.tokens ?? null, turnTokens),
         ...(cache ? { cache } : {}),
+        ...(pending ? { pending: true } : {}),
       }
     }
     const recordedTurnId = turnEntryId ?? waitingTurnEndId
@@ -13780,13 +13988,13 @@ export class SessionManager {
         }),
       )
     }
-    if (stopReason !== 'cancelled') {
+    const effectiveUsage = changes.usage ?? live.thread.session.usage
+    if (stopReason !== 'cancelled' && !effectiveUsage?.pending) {
       const currentSample = turnCacheSample(turn, live.thread.session, tokens, models, now)
       if (currentSample) {
         const account = this.deps.agents.has(live.record.agentId)
           ? (this.deps.agents.status(live.record.agentId).account ?? null)
           : null
-        const effectiveUsage = changes.usage ?? live.thread.session.usage
         const known = knownExpiry(
           cacheExpiry({ ...live.thread.session, usage: effectiveUsage }, account),
         )
@@ -13807,6 +14015,8 @@ export class SessionManager {
       } else {
         changes.cacheDrop = null
       }
+    } else if (effectiveUsage?.pending) {
+      changes.cacheDrop = null
     }
     this.update(live, changes)
     if (live.thread.session.usage?.cache) this.scheduleCacheRead(live)
@@ -13841,6 +14051,10 @@ export class SessionManager {
       }
       const reply = stopReason === 'end_turn' ? replySummary(live.thread) : null
       const changed = stopReason === 'end_turn' ? changedFiles(live.thread) : 0
+      if (live.record.lastTurn && live.record.lastTurn.reason === stopReason) {
+        if (changed > 0) live.record.lastTurn.changedFiles = changed
+        if (reply) live.record.lastTurn.summary = reply.slice(0, 140)
+      }
       const text = reply ?? turnEndText(stopReason)
       this.deps.events.attention(
         live.id,
@@ -14506,11 +14720,12 @@ export class SessionManager {
     const lastTurn = prior ? prior.lastTurn : live.record.lastTurn
     const stowed = lastTurn ? { ...lastTurn } : undefined
     if (stowed) delete stowed.continuesAt
+    const currentUsage = live.thread.session.usage
     live.record.rewound = {
       entryId: afterPrior ? prior.entryId : entryId,
       turns: turnsFrom(live.thread, at) + (prior?.turns ?? 0),
       draft: prior?.draft ?? draft,
-      used: prior ? prior.used : (live.thread.session.usage?.used ?? null),
+      used: prior ? prior.used : currentUsage && !currentUsage.pending ? currentUsage.used : null,
       point: afterPrior ? prior.point : point,
       ...(carry ? { carry } : {}),
       ...(stowed ? { lastTurn: stowed } : {}),
@@ -14525,11 +14740,24 @@ export class SessionManager {
     this.emit(live, [{ op: 'thread.truncate', id: entryId }])
     const used = usedAtEnd(live.thread)
     const usage = live.thread.session.usage
+    const nextUsage =
+      usage && used !== null
+        ? {
+            used,
+            size: usage.size,
+            cost: usage.cost,
+            tokens: usage.tokens,
+            ...(usage.cache ? { cache: usage.cache } : {}),
+          }
+        : null
+    if (nextUsage) live.usageVersion++
+    live.lastBreakdown = null
+    live.contextRevision++
     this.stopSuggesting(live.id)
     this.update(live, {
       ...(live.thread.session.status === 'failed' ? { status: 'closed' } : {}),
       rewound: { turns: live.record.rewound.turns },
-      ...(usage && used !== null ? { usage: { ...usage, used } } : {}),
+      ...(nextUsage ? { usage: nextUsage } : {}),
       ...(live.thread.session.suggestion ? { suggestion: null } : {}),
       context: undefined,
       error: null,
@@ -14658,9 +14886,22 @@ export class SessionManager {
     delete live.record.rewound
     if (rewound.lastTurn) live.record.lastTurn = rewound.lastTurn
     const usage = live.thread.session.usage
+    const nextUsage =
+      usage && rewound.used !== null
+        ? {
+            used: rewound.used,
+            size: usage.size,
+            cost: usage.cost,
+            tokens: usage.tokens,
+            ...(usage.cache ? { cache: usage.cache } : {}),
+          }
+        : null
+    if (nextUsage) live.usageVersion++
+    live.lastBreakdown = null
+    live.contextRevision++
     this.update(live, {
       rewound: null,
-      ...(usage && rewound.used !== null ? { usage: { ...usage, used: rewound.used } } : {}),
+      ...(nextUsage ? { usage: nextUsage } : {}),
       context: undefined,
       updatedAt: this.now(),
     })
@@ -14956,6 +15197,7 @@ export class SessionManager {
       delete live.record.memorySentAt
       live.lastCacheSample = null
       live.compactedSinceBaseline = false
+      live.lastBreakdown = null
       live.failure = null
       this.stopSuggesting(live.id)
       this.update(live, {
@@ -15993,6 +16235,7 @@ export class SessionManager {
         const allow = request.options.find((option) => option.id === optionId)
         const deny = request.options.find((option) => option.kind === 'reject_once')
         const quick = liveQuickOptions(tool, request.options, request.questions, risky)
+        const diff = permissionDiffCounts(tool)
         const body =
           request.questions && request.questions.length > 0 && request.questions[0]!.question
             ? request.questions[0]!.question
@@ -16008,6 +16251,8 @@ export class SessionManager {
             ...(allow && deny ? { deny: { optionId: deny.id, name: deny.name } } : {}),
             ...(quick.actionKind ? { actionKind: quick.actionKind } : {}),
             ...(quick.quickOptions ? { quickOptions: quick.quickOptions } : {}),
+            ...(diff.diffAdded !== undefined ? { diffAdded: diff.diffAdded } : {}),
+            ...(diff.diffRemoved !== undefined ? { diffRemoved: diff.diffRemoved } : {}),
           },
           requestFacts(tool),
         )
@@ -16420,8 +16665,18 @@ export class SessionManager {
             )
           }
           if (live.closing || this.live.get(sessionId) !== live) return
+          const modelBefore = modelOf(live.thread.session.config)
           const next = mergeConfig(live.thread.session.config, config)
-          this.update(live, { config: next })
+          const modelAfter = modelOf(next)
+          const modelChanged =
+            modelBefore !== null && modelAfter !== null && modelAfter !== modelBefore
+          if (modelChanged) live.contextRevision++
+          this.update(live, {
+            config: next,
+            ...(modelChanged
+              ? { context: { key: '', breakdown: null, loading: false, error: null } }
+              : {}),
+          })
           this.deps.options?.chose(live.record.agentId, option, value, next)
         }
         // 当模式成功切到完全访问（或已挂起切到完全访问）时，立即放行本会话及其原生子代理中
@@ -17644,7 +17899,7 @@ export class SessionManager {
         ? {
             waitingBackground: false,
             turnStartedAt: now,
-            turnStartUsed: live.thread.session.usage?.used ?? null,
+            turnStartUsed: knownUsed(live.thread.session.usage),
             updatedAt: now,
           }
         : live.thread.session.waitingBackground
@@ -18657,6 +18912,7 @@ export class SessionManager {
     this.watchers.delete(sessionId)
     this.seqs.delete(sessionId)
     this.idleReleased.delete(sessionId)
+    this.cleanIdleReleased.delete(sessionId)
     this.configQueues.delete(sessionId)
     this.pullRequestsTold.delete(sessionId)
     if (record?.origin === 'routine') this.deps.routine?.current?.sessionGone(sessionId)
@@ -19851,6 +20107,11 @@ function modelOf(config: readonly ConfigOption[]): string | null {
   return typeof option?.value === 'string' ? option.value : null
 }
 
+/** Returns confirmed token usage for `turnStartUsed`, omitting pending post-compaction zeroes. */
+function knownUsed(usage: SessionView['usage'] | undefined): number | null {
+  return usage && !usage.pending ? usage.used : null
+}
+
 /** Resolves the session's model id for usage pricing, preferring a choice's explicit `modelId`. */
 function usageModelOf(config: readonly ConfigOption[]): string | null {
   const option = config.find((o) => o.category === 'model' && typeof o.value === 'string')
@@ -20096,5 +20357,16 @@ function isConversationEntry(entry: ThreadEntry | undefined): boolean {
   return (
     entry !== undefined &&
     (entry.kind === 'user' || entry.kind === 'agent' || entry.kind === 'bot_dispatch')
+  )
+}
+
+/** Compares two context breakdowns excluding `observedAt` so identical stale reads are recognized. */
+function sameContextBreakdown(a: ContextBreakdown, b: ContextBreakdown): boolean {
+  if (a.used !== b.used || a.size !== b.size || a.model !== b.model) return false
+  if (a.categories.length !== b.categories.length) return false
+  return a.categories.every(
+    (category, index) =>
+      category.name === b.categories[index]?.name &&
+      category.tokens === b.categories[index]?.tokens,
   )
 }

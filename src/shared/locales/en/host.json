@@ -61,6 +61,7 @@
     "untitled": "Untitled session",
     "subagent": {
       "noPrompt": "A subagent session takes its instructions from its parent",
+      "noRetry": "A subagent session cannot be retried on its own; retry from its parent session",
       "noFork": "A subagent session cannot be forked",
       "noCancel": "The agent does not allow cancelling this subagent",
       "noConfig": "A subagent session cannot be configured",
@@ -199,6 +200,10 @@
     "reportsPaused": {
       "title": "Reports from started sessions are paused",
       "description": "{{count}} reports woke this session since your last message. Send a message to let them through again."
+    },
+    "botReportsPaused": {
+      "title": "Automatic work reports are paused",
+      "description": "{{count}} consecutive work reports woke this Bot since your last message. Send a message to resume automatic reports."
     },
     "diskFull": {
       "title": "Kettu can't save this session: the disk is full",
@@ -387,6 +392,9 @@
     "closeSessionsFirst": "Close the sessions that use {{agent}} first",
     "stillRunning": "{{agent}} did not stop and is still running; try again once it has exited",
     "noLogout": "{{agent}} does not support signing out",
+    "agyIsolationTooOld": "Google Antigravity {{version}} is too old for isolated multi-account sign-in (requires agy {{minVersion}} or newer). Update agy to prevent cross-account token sharing.",
+    "agyOnly": "{{agent}} is not a Google Antigravity agent",
+    "agyIsolatedOnly": "Token import is only available for added isolated Google Antigravity accounts ({{agent}} uses the system keyring)",
     "keyInSettings": "{{method}} is set on {{agent}}'s page in Settings › Agents",
     "signInOnComputer": "{{agent}} signs in through a browser on the computer it runs on, so sign in there.",
     "signInCancelled": "The sign-in to {{agent}} was cancelled.",
@@ -399,6 +407,9 @@
     "noResets": "{{agent}} has no reset to use on this sign-in",
     "resetSignInExpired": "{{agent}}’s sign-in has expired, so nothing was used. Run it once so it renews its sign-in, then try again.",
     "unreadableLimits": "Kettu could not find plan limits in {{agent}}'s {{command}} reply",
+    "antigravitySignedOut": "{{agent}} is signed out. Sign in again to read its plan limits.",
+    "antigravityLimitsFailed": "{{agent}} could not read its plan limits: {{error}}",
+    "antigravityNoPlan": "{{agent}} named no Google plan, so it has no plan limits to read. If you use it with a Google account, sign in again.",
     "initializeTimeout": "{{agent}} did not answer initialize within {{seconds}} s.",
     "initializeFailed": "{{agent}} failed to initialize: {{reason}}",
     "hostStopping": "{{agent}} was not started: the host is stopping.",
@@ -447,6 +458,7 @@
       "downloadError": "{{name}} could not be downloaded: {{reason}}",
       "downloadTimedOut": "{{name}} did not finish downloading within {{seconds}} s.",
       "hashMismatch": "The downloaded file does not match its SHA-256: expected {{expected}}, got {{actual}}.",
+      "sha512Mismatch": "The downloaded file does not match its SHA-512: expected {{expected}}, got {{actual}}.",
       "extracting": "Extracting the archive…",
       "methodMissing": "{{agent}} has no {{method}} install on this platform",
       "noArchive": "{{agent}} has no archive to download"
@@ -485,6 +497,10 @@
     "noConfigFolder": "{{agent}} has no configuration folder",
     "noSettingsFile": "{{agent}} has no settings file",
     "noProgram": "{{name}} was installed without a program to run.",
+    "antigravity": {
+      "noAnswer": "agy /{{command}} gave no answer within {{seconds}} s",
+      "noJson": "agy /{{command}} exited with code {{code}} and no JSON reply"
+    },
     "protocolVersion": "{{agent}} speaks an unsupported protocol version ({{version}}).",
     "theAgent": "The agent",
     "noSignInPage": "The agent gave no sign-in page",

@@ -25,6 +25,7 @@ import {
   HANDOFF_TO_BOT,
   LIST_BOT_TARGETS,
   LIST_BOTS,
+  READ_BOT_WORK,
   REQUEST_BOT_TARGET_ACCESS,
   UPDATE_BOT,
   type BotAnswer,
@@ -124,6 +125,14 @@ function makeFakeSessionBridge() {
   const archived: string[] = []
   const deleted: string[] = []
   const dirtyMainSessions: string[] = []
+  const notices: Array<{
+    sessionId: string
+    severity: string
+    title: string
+    description?: string
+    cause?: string
+  }> = []
+  const refreshReleases: string[] = []
   const detachedBots: string[] = []
   const deletedBots: string[] = []
   const createdMainTitles: Array<{ sessionId: string; title: string }> = []
@@ -161,6 +170,12 @@ function makeFakeSessionBridge() {
     }),
     markBotContextDirty: vi.fn((sessionId) => {
       dirtyMainSessions.push(sessionId)
+    }),
+    addNotice: vi.fn((sessionId, notice) => {
+      notices.push({ sessionId, ...notice })
+    }),
+    refreshRelease: vi.fn((sessionId) => {
+      refreshReleases.push(sessionId)
     }),
     readLatestReply: vi.fn(async (sessionId) =>
       repliesBySession.has(sessionId)
@@ -231,6 +246,8 @@ function makeFakeSessionBridge() {
     archived,
     deleted,
     dirtyMainSessions,
+    notices,
+    refreshReleases,
     detachedBots,
     deletedBots,
     createdMainTitles,
@@ -2488,5 +2505,424 @@ describe('BotManager & BotTools', () => {
     } finally {
       await isolatedMgr.dispose()
     }
+  })
+
+  it('resets unattendedRounds on real user main messages, posts one pause notice at limit, and resumes reports', async () => {
+    const bot = await manager.create({
+      name: 'Coord Bot',
+      handle: 'coord',
+      agentId: 'claude-code',
+      targetMode: 'local',
+      limits: { maxConcurrent: 4, maxDaily: 50, timeLimitMinutes: 30, maxUnattendedRounds: 2 },
+    })
+    const { sessionId: mainSessionId } = await manager.sendMain({
+      botId: bot.id,
+      text: 'Kick off coordination',
+    })
+
+    const finishOne = async (n: number) => {
+      const req = await manager.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        projectPath: '/Users/dev/app',
+        title: `Task ${n}`,
+        prompt: `Run task ${n}`,
+      })
+      await manager.onLocalSessionUpdate({
+        sessionId: req.sessionId!,
+        status: 'ready',
+        permissionCount: 0,
+      })
+      await new Promise((r) => setTimeout(r, 30))
+    }
+
+    const reportCount = () =>
+      sessions.sent.filter((s) => s.sessionId === mainSessionId && s.kettu).length
+
+    // Rounds 1 and 2 deliver automatic reports normally.
+    await finishOne(1)
+    expect(reportCount()).toBe(1)
+    await finishOne(2)
+    expect(reportCount()).toBe(2)
+    expect(sessions.notices).toHaveLength(0)
+
+    // Round 3 hits maxUnattendedRounds: report is held and a single visible notice is posted.
+    await finishOne(3)
+    expect(reportCount()).toBe(2)
+    expect(sessions.notices).toHaveLength(1)
+    expect(sessions.notices[0]).toMatchObject({
+      sessionId: mainSessionId,
+      severity: 'info',
+      cause: 'reports_paused',
+    })
+
+    // Round 4 does not spam duplicate pause notices while still waiting for user input.
+    await finishOne(4)
+    expect(reportCount()).toBe(2)
+    expect(sessions.notices).toHaveLength(1)
+
+    // A real user follow-up via normal session input resets unattendedRounds and the pause flag.
+    manager.onMainUserMessage(mainSessionId)
+
+    // Subsequent completion resumes automatic reports cleanly.
+    await finishOne(5)
+    expect(reportCount()).toBe(3)
+  })
+
+  it('supports read_bot_work by requestId with get_session-aligned pagination and strict bot isolation', async () => {
+    const botA = await manager.create({
+      name: 'Bot Alpha',
+      handle: 'alpha',
+      agentId: 'claude-code',
+      targetMode: 'local',
+    })
+    const botB = await manager.create({
+      name: 'Bot Beta',
+      handle: 'beta',
+      agentId: 'claude-code',
+      targetMode: 'local',
+    })
+    const { sessionId: mainA } = await manager.sendMain({ botId: botA.id, text: 'Start A' })
+    await manager.sendMain({ botId: botB.id, text: 'Start B' })
+
+    const longReply = `${'Line of detailed analysis with emoji 🚀 and 中文.\n'.repeat(280)}FINAL_MARKER`
+    const reqA = await manager.dispatch({
+      botId: botA.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Deep audit',
+      prompt: 'Audit everything',
+    })
+    sessions.repliesBySession.set(reqA.sessionId!, longReply)
+    await manager.onLocalSessionUpdate({
+      sessionId: reqA.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+    })
+
+    const reqB = await manager.dispatch({
+      botId: botB.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Private task',
+      prompt: 'Secret',
+    })
+    sessions.repliesBySession.set(reqB.sessionId!, 'Top secret beta reply')
+    await manager.onLocalSessionUpdate({
+      sessionId: reqB.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+    })
+
+    const tools = new BotTools({
+      list: () => manager.list(),
+      get: (id) => manager.get(id),
+      findByHandle: () => null,
+      create: (d) => manager.create(d),
+      update: (id, c) => manager.update(id, c),
+      delete: (id, keep) => manager.delete(id, keep),
+      listTargets: (botId) => manager.listTargets(botId),
+      dispatch: (p) => manager.dispatch(p),
+      workOf: (id) => manager.workOf(id),
+      readWorkReply: (botId, requestId) => manager.readRequestReply(botId, requestId),
+      sendToWorkSession: (id, text) => manager.sendToWorkSession(id, text),
+      archiveRequest: (id) => manager.archiveRequest(id),
+      handoff: (p) => manager.handoff(p),
+      countSessions: (id) => manager.countSessions(id),
+      allowAgentHandoff: () => true,
+      botIdOfSession: (sid) => manager.botIdOfMainSession(sid),
+      sessionAgent: () => 'claude-code',
+      agents: () => [fakeAgent('claude-code', 'Claude Code', true)],
+      ask: () => null,
+      settle: () => {},
+    })
+
+    const callerA = { sessionId: mainA, project: '/tmp' }
+
+    // Default ledger mode remains concise (140-char preview).
+    const listRes = await tools.call(callerA, READ_BOT_WORK, {})
+    expect(listRes.isError).toBeUndefined()
+    const listText = (listRes.content[0] as { text: string }).text
+    expect(listText).toContain(reqA.id)
+    expect(listText).not.toContain('FINAL_MARKER')
+
+    // Paging with requestId and default 8 KB UTF-8 page size reassembles the full reply losslessly.
+    let offset = 0
+    let assembled = ''
+    let pages = 0
+    while (true) {
+      const page = await tools.call(
+        callerA,
+        READ_BOT_WORK,
+        offset === 0 ? { requestId: reqA.id } : { requestId: reqA.id, reply_offset: offset },
+      )
+      expect(page.isError).toBeUndefined()
+      const data = page.structuredContent as {
+        reply: string | null
+        reply_offset: number
+        next_reply_offset: number | null
+        reply_length: number
+        reply_cut?: boolean
+      }
+      expect(data.reply_offset).toBe(offset)
+      expect(data.reply_length).toBe(longReply.length)
+      assembled += data.reply ?? ''
+      pages++
+      if (data.next_reply_offset === null) {
+        expect(data.reply_cut).toBeUndefined()
+        break
+      }
+      expect(data.reply_cut).toBe(true)
+      expect((page.content[0] as { text: string }).text).toContain(
+        `reply_offset ${data.next_reply_offset}`,
+      )
+      offset = data.next_reply_offset
+      expect(pages).toBeLessThan(10)
+    }
+    expect(pages).toBeGreaterThan(1)
+    expect(assembled).toBe(longReply)
+
+    // Custom reply_limit and past-end reply_offset match get_session semantics.
+    const custom = await tools.call(callerA, READ_BOT_WORK, {
+      requestId: reqA.id,
+      reply_offset: 0,
+      reply_limit: 500,
+    })
+    expect(custom.isError).toBeUndefined()
+    const customData = custom.structuredContent as {
+      reply: string
+      next_reply_offset: number | null
+    }
+    expect(customData.reply.length).toBeLessThanOrEqual(500)
+    expect(customData.next_reply_offset).toBe(customData.reply.length)
+
+    const pastEnd = await tools.call(callerA, READ_BOT_WORK, {
+      requestId: reqA.id,
+      reply_offset: longReply.length,
+    })
+    expect(pastEnd.isError).toBeUndefined()
+    expect((pastEnd.structuredContent as { reply: string | null }).reply).toBeNull()
+    expect(
+      (pastEnd.structuredContent as { next_reply_offset: number | null }).next_reply_offset,
+    ).toBeNull()
+
+    // Invalid bounds and paging without requestId are rejected.
+    for (const bad of [
+      { reply_offset: 0 },
+      { reply_limit: 100 },
+      { requestId: reqA.id, reply_offset: -1 },
+      { requestId: reqA.id, reply_offset: 1.5 },
+      { requestId: reqA.id, reply_limit: 0 },
+      { requestId: reqA.id, reply_limit: 40_000 },
+      { requestId: '' },
+    ]) {
+      const res = await tools.call(callerA, READ_BOT_WORK, bad)
+      expect(res.isError).toBe(true)
+    }
+
+    // Strict isolation: Bot A cannot read Bot B's work request by requestId.
+    const crossBot = await tools.call(callerA, READ_BOT_WORK, { requestId: reqB.id })
+    expect(crossBot.isError).toBe(true)
+    expect((crossBot.content[0] as { text: string }).text).not.toContain('Top secret beta reply')
+  })
+
+  it('tracks active dispatched work for Bot main session hold and refreshes release on state changes', async () => {
+    const bot = await manager.create({
+      name: 'Hold Bot',
+      handle: 'holdbot',
+      agentId: 'claude-code',
+      targetMode: 'all',
+      limits: { maxConcurrent: 1, maxDaily: 20, timeLimitMinutes: 30, maxUnattendedRounds: 10 },
+    })
+    const { sessionId: mainId } = await manager.sendMain({ botId: bot.id, text: 'Start work' })
+
+    expect(manager.hasActiveWorkForMainSession(mainId)).toBe(false)
+
+    // Offline waiting_host does not hold the main session indefinitely.
+    await manager.dispatch({
+      botId: bot.id,
+      targetHostId: 'host-linux',
+      projectPath: '/srv/api',
+      title: 'Offline task',
+      prompt: 'Wait for linux host',
+    })
+    expect(manager.hasActiveWorkForMainSession(mainId)).toBe(false)
+
+    // Local running + queued dispatches keep the main session held.
+    const r1 = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Running task',
+      prompt: 'Do work 1',
+    })
+    const r2 = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Queued task',
+      prompt: 'Do work 2',
+    })
+    expect(r1.status).toBe('running')
+    expect(r2.status).toBe('queued')
+    expect(manager.hasActiveWorkForMainSession(mainId)).toBe(true)
+
+    // waiting_user also keeps the main session held.
+    await manager.onLocalSessionUpdate({
+      sessionId: r1.sessionId!,
+      status: 'awaiting_permission',
+      permissionCount: 1,
+    })
+    expect(manager.hasActiveWorkForMainSession(mainId)).toBe(true)
+
+    // Cancel r2 and complete r1: held while coalesced report timer is pending, then released.
+    await manager.cancelRequest(r2.id)
+    expect(manager.hasActiveWorkForMainSession(mainId)).toBe(true)
+
+    sessions.refreshReleases.length = 0
+    await manager.onLocalSessionUpdate({
+      sessionId: r1.sessionId!,
+      status: 'ready',
+      permissionCount: 0,
+    })
+    expect(manager.hasActiveWorkForMainSession(mainId)).toBe(true)
+
+    await new Promise((r) => setTimeout(r, 30))
+    expect(manager.hasActiveWorkForMainSession(mainId)).toBe(false)
+    expect(sessions.refreshReleases).toContain(mainId)
+  })
+
+  it('refreshes bot.memoryCount and emits bot.changed when Bot-scoped memory changes or is undone (#3306)', async () => {
+    const memory = new MemoryService({
+      root: path.join(tmpDir, 'bot-memory-sync'),
+      log: () => {},
+      projects: () => [],
+      claudeAgents: () => [],
+    })
+    await memory.load()
+
+    const localEvents: HostEvent[] = []
+    const localSessions = makeFakeSessionBridge()
+    const localManager = new BotManager({
+      userDataPath: path.join(tmpDir, 'bot-memory-sync-data'),
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => makeHostSettings(),
+      projects: () => [],
+      agents: () => [],
+      sessions: localSessions.bridge,
+      memoryCount: async (botId) => (await memory.list({ layer: 'bot', botId })).length,
+      memoryIndex: (botId) => memory.botIndex(botId),
+      emit: (event) => localEvents.push(event),
+      log: () => {},
+    })
+    memory.onChange((scope) => {
+      if (scope?.layer === 'bot') {
+        void localManager.onBotMemoryChanged(scope.botId)
+      }
+    })
+
+    const bot = await localManager.create({
+      name: 'Memory Bot',
+      handle: 'membot',
+      agentId: 'claude-code',
+    })
+    const { sessionId: mainId } = await localManager.sendMain({ botId: bot.id, text: 'Hello' })
+    expect(bot.memoryCount).toBe(0)
+
+    const waitForBotEventCount = async (minCount: number) => {
+      for (let i = 0; i < 40; i++) {
+        const count = localEvents.filter(
+          (e) => e.type === 'bot.changed' && e.bot.id === bot.id,
+        ).length
+        if (count >= minCount) return
+        await new Promise((r) => setTimeout(r, 5))
+      }
+    }
+
+    localEvents.length = 0
+    localSessions.dirtyMainSessions.length = 0
+
+    // Adding a Bot-scoped memory updates bot.memoryCount and emits bot.changed immediately.
+    const saved = await memory.save(
+      { layer: 'bot', botId: bot.id },
+      null,
+      { title: 'Build host', description: 'Prefer Linux box', body: 'Use Linux Build Box for CI.' },
+      { agentId: 'claude-code', sessionId: mainId },
+    )
+    await waitForBotEventCount(1)
+    const afterSave = localEvents
+      .filter((e): e is Extract<HostEvent, { type: 'bot.changed' }> => e.type === 'bot.changed')
+      .at(-1)
+    expect(afterSave?.bot.memoryCount).toBe(1)
+    expect(localSessions.dirtyMainSessions).toContain(mainId)
+
+    // Undoing outside a turn end also recomputes bot.memoryCount back to 0 and emits bot.changed.
+    localEvents.length = 0
+    expect(await memory.undo(saved.undo)).toBe('undone')
+    await waitForBotEventCount(1)
+    const afterUndo = localEvents
+      .filter((e): e is Extract<HostEvent, { type: 'bot.changed' }> => e.type === 'bot.changed')
+      .at(-1)
+    expect(afterUndo?.bot.memoryCount).toBe(0)
+
+    // Removing a Bot memory directly also decrements bot.memoryCount.
+    const saved2 = await memory.save(
+      { layer: 'bot', botId: bot.id },
+      null,
+      { title: 'Release note style', description: 'Keep concise', body: 'Two sentences max.' },
+      { agentId: null, sessionId: null },
+    )
+    await waitForBotEventCount(2)
+    localEvents.length = 0
+    await memory.remove({ layer: 'bot', botId: bot.id }, saved2.entry.id, {
+      agentId: null,
+      sessionId: null,
+    })
+    await waitForBotEventCount(1)
+    const afterRemove = localEvents
+      .filter((e): e is Extract<HostEvent, { type: 'bot.changed' }> => e.type === 'bot.changed')
+      .at(-1)
+    expect(afterRemove?.bot.memoryCount).toBe(0)
+
+    // Non-Bot memory changes must not trigger bot.changed for this Bot.
+    localEvents.length = 0
+    await memory.save(
+      { layer: 'global' },
+      null,
+      { title: 'Global note', description: 'User preference', body: 'Short answers.' },
+      { agentId: null, sessionId: null },
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    expect(localEvents.filter((e) => e.type === 'bot.changed')).toHaveLength(0)
+  })
+
+  it('computes local BotHostTarget.load.workingSessions from host-wide active sessions (#3272)', async () => {
+    let hostWorkingCount = 0
+    const localSessions = makeFakeSessionBridge()
+    localSessions.bridge.countWorkingSessions = () => hostWorkingCount
+
+    const localManager = new BotManager({
+      userDataPath: path.join(tmpDir, 'bot-working-count-data'),
+      platform: 'darwin',
+      hostName: () => 'MacBook Pro',
+      settings: () => makeHostSettings(),
+      projects: () => [],
+      agents: () => [],
+      sessions: localSessions.bridge,
+      emit: () => {},
+      log: () => {},
+    })
+
+    // With no dispatched Bot requests, an active Bot main thread or regular session still reports workingSessions.
+    hostWorkingCount = 2
+    const targetsRunning = await localManager.listTargets()
+    const selfRunning = targetsRunning.find((t) => t.self)
+    expect(selfRunning?.load?.workingSessions).toBe(2)
+
+    hostWorkingCount = 0
+    const targetsIdle = await localManager.listTargets()
+    const selfIdle = targetsIdle.find((t) => t.self)
+    expect(selfIdle?.load?.workingSessions).toBe(0)
   })
 })

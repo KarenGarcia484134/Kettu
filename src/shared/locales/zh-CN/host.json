@@ -61,6 +61,7 @@
     "untitled": "未命名会话",
     "subagent": {
       "noPrompt": "子智能体会话从父会话接收指令",
+      "noRetry": "子智能体会话不能单独重试，请在父会话中重试",
       "noFork": "子智能体会话不能复制",
       "noCancel": "该智能体不允许取消这个子智能体",
       "noConfig": "子智能体会话不能单独配置",
@@ -198,6 +199,10 @@
     "reportsPaused": {
       "title": "子会话的回报已暂停",
       "description": "自你上一条消息以来，回报已唤醒这个会话 {{count}} 次。发一条消息即可恢复。"
+    },
+    "botReportsPaused": {
+      "title": "自动工作回报已暂停",
+      "description": "自你上一条消息以来，工作回报已连续自动唤醒这个 Bot {{count}} 次。发一条消息即可恢复自动回报。"
     },
     "diskFull": {
       "title": "磁盘已满，Kettu 无法保存这个会话",
@@ -384,6 +389,9 @@
     "closeSessionsFirst": "请先关闭使用 {{agent}} 的会话",
     "stillRunning": "{{agent}} 未能停止，仍在运行，请等它退出后再试",
     "noLogout": "{{agent}} 不支持退出登录",
+    "agyIsolationTooOld": "当前 Google Antigravity 版本（{{version}}）不支持多账号隔离登录（需要 agy {{minVersion}} 或更高版本）。请先升级 agy，避免串号写入系统钥匙串。",
+    "agyOnly": "{{agent}} 不是 Google Antigravity 智能体",
+    "agyIsolatedOnly": "令牌导入仅支持新增的独立隔离 Google Antigravity 账号（{{agent}} 使用系统钥匙串）",
     "keyInSettings": "{{method}} 要在设置 › 智能体里 {{agent}} 的页面上填写",
     "signInOnComputer": "{{agent}} 在它所在的电脑上打开浏览器登录，请到那台电脑上登录。",
     "signInCancelled": "{{agent}} 的登录已取消。",
@@ -396,6 +404,9 @@
     "noResets": "{{agent}} 的这个登录没有可用的重置卡",
     "resetSignInExpired": "{{agent}} 的登录已过期，没有使用重置卡。请先运行一次让它续期，再重试。",
     "unreadableLimits": "Kettu 没能从 {{agent}} 的 {{command}} 回复里读出套餐限额",
+    "antigravitySignedOut": "{{agent}} 已登出。请重新登录后再读取套餐限额。",
+    "antigravityLimitsFailed": "{{agent}} 没能读出套餐限额：{{error}}",
+    "antigravityNoPlan": "{{agent}} 没有报出 Google 套餐，所以没有可读的套餐限额。如果你用的是 Google 账号，请重新登录。",
     "initializeTimeout": "{{agent}} 没有在 {{seconds}} 秒内响应 initialize。",
     "initializeFailed": "{{agent}} 初始化失败：{{reason}}",
     "hostStopping": "{{agent}} 没有启动：Kettu 正在停止。",
@@ -443,6 +454,7 @@
       "downloadError": "无法下载 {{name}}：{{reason}}",
       "downloadTimedOut": "{{name}} 没有在 {{seconds}} 秒内下载完成。",
       "hashMismatch": "下载的文件与其 SHA-256 不符：应为 {{expected}}，实际为 {{actual}}。",
+      "sha512Mismatch": "下载的文件与其 SHA-512 不符：应为 {{expected}}，实际为 {{actual}}。",
       "extracting": "正在解压…",
       "methodMissing": "{{agent}} 在这个系统上没有 {{method}} 安装方式",
       "noArchive": "{{agent}} 没有可下载的压缩包"
@@ -481,6 +493,10 @@
     "noConfigFolder": "{{agent}} 没有配置文件夹",
     "noSettingsFile": "{{agent}} 没有设置文件",
     "noProgram": "{{name}} 已安装，但没有可运行的程序。",
+    "antigravity": {
+      "noAnswer": "agy /{{command}} 没有在 {{seconds}} 秒内给出回复",
+      "noJson": "agy /{{command}} 已退出，退出码 {{code}}，没有 JSON 回复"
+    },
     "protocolVersion": "{{agent}} 使用了不支持的协议版本（{{version}}）。",
     "theAgent": "智能体",
     "noSignInPage": "智能体没有给出登录页面",

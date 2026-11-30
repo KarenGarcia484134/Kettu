@@ -239,6 +239,9 @@ const isSidebarOrder: Check = (value, path) =>
 // Stored values read leniently, so a file a later version wrote keeps what this one knows.
 const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknown) => unknown>>> = {
   appearance: { sidebarOrder: readSidebarOrder, sidebarHidden: readSidebarPages },
+  usage: {
+    antigravityLimitsOff: (value) => (Array.isArray(value) ? readAgentIds(value) : []),
+  },
 }
 
 /** Null, or an absolute path on this computer that has no NUL. */
@@ -281,6 +284,7 @@ const SECTION_FIELDS = {
   thread: {
     outlineSummaries: isBoolean,
     promptCacheDropNotice: isBoolean,
+    guidedQuestions: isBoolean,
     autoExpandTools: oneOf(...AUTO_EXPAND_TOOLS),
     autoExpandDepth: oneOf(...AUTO_EXPAND_DEPTHS),
     thoughtExpand: oneOf(...THOUGHT_EXPAND_MODES),
@@ -330,6 +334,7 @@ const SECTION_FIELDS = {
     fromComputer: isBoolean,
     sidebar: oneOf('today', 'cost', 'limit', 'off'),
     limits: oneOf('used', 'left'),
+    antigravityLimitsOff: checkAgentIds,
   },
   idleSessions: {
     release: oneOf(...IDLE_RELEASE_MODES),
@@ -1514,6 +1519,9 @@ export function mergeSettings(
     )
   }
   if (patch.disabledAgents) next.disabledAgents = [...patch.disabledAgents]
+  if (patch.usage?.antigravityLimitsOff) {
+    next.usage.antigravityLimitsOff = [...patch.usage.antigravityLimitsOff]
+  }
   if (patch.startModes) {
     for (const [id, mode] of Object.entries(patch.startModes) as [AgentId, string | null][]) {
       if (mode === null) delete next.startModes[id]
@@ -1639,11 +1647,37 @@ export function withAddedAgent(current: SettingsFile, agent: AddedAgent): Settin
     throw new SettingsError(`The agent "${agent.id}" exists already`)
   }
   const next = structuredClone(current)
+  const sharedConfig = harnessOf(agent.id) === 'antigravity' && agent.sharedConfig === true
   next.addedAgents.push({
-    ...agent,
+    id: agent.id,
     name: agentName(agent.name),
+    configDir: agent.configDir,
+    created: agent.created,
     color: agent.color ?? nextAgentColor(current.addedAgents),
+    ...(sharedConfig ? { sharedConfig: true } : {}),
   })
+  return next
+}
+
+/** Toggles whether an added Antigravity agent links `~/.gemini/config`. */
+export function withAgentSharedConfig(
+  current: SettingsFile,
+  agentId: unknown,
+  sharedConfig: unknown,
+): SettingsFile {
+  const index = current.addedAgents.findIndex((agent) => agent.id === agentId)
+  if (index < 0) throw new SettingsError(`No added agent "${String(agentId)}"`)
+  if (harnessOf(current.addedAgents[index]!.id) !== 'antigravity') {
+    throw new SettingsError(`Agent "${String(agentId)}" does not support shared config`)
+  }
+  if (typeof sharedConfig !== 'boolean') {
+    throw new SettingsError('"sharedConfig" must be a boolean')
+  }
+  const next = structuredClone(current)
+  const entry = { ...next.addedAgents[index]! }
+  if (sharedConfig) entry.sharedConfig = true
+  else delete entry.sharedConfig
+  next.addedAgents[index] = entry
   return next
 }
 
@@ -1729,6 +1763,7 @@ export function withMovedAgent(
     if (item.agents !== 'all') item.agents = item.agents.filter((id) => id !== agentId)
   }
   next.disabledAgents = next.disabledAgents.filter((id) => id !== agentId)
+  next.usage.antigravityLimitsOff = next.usage.antigravityLimitsOff.filter((id) => id !== agentId)
   delete next.startModes[agentId]
   if (next.general.defaultAgent === agentId) next.general.defaultAgent = null
   return next
@@ -1941,12 +1976,21 @@ function readAddedAgents(list: unknown[], problems: string[]): AddedAgent[] {
     const color = isAgentColor(entry.color)
       ? entry.color
       : AGENT_COLORS[agents.length % AGENT_COLORS.length]!
+    let sharedConfig = false
+    if (entry.sharedConfig !== undefined) {
+      if (typeof entry.sharedConfig !== 'boolean') {
+        problems.push(`"${path}.sharedConfig" must be a boolean`)
+      } else if (harnessOf(id) === 'antigravity') {
+        sharedConfig = entry.sharedConfig
+      }
+    }
     agents.push({
       id,
       name: stored,
       configDir: configDir as string,
       created: created as boolean,
       color,
+      ...(sharedConfig ? { sharedConfig: true } : {}),
     })
   }
   return agents
@@ -2108,7 +2152,10 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     workflow: { ...settings.workflow },
     startedSessions: { ...settings.startedSessions },
     bots: { ...(settings.bots ?? DEFAULT_BOT_GLOBAL_SETTINGS) },
-    usage: { fromComputer: settings.usage.fromComputer },
+    usage: {
+      fromComputer: settings.usage.fromComputer,
+      antigravityLimitsOff: [...settings.usage.antigravityLimitsOff],
+    },
     sessionTitles: settings.general.sessionTitles,
     promptSuggestions: settings.general.promptSuggestions,
     continueAfterLimit: settings.general.continueAfterLimit,

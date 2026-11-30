@@ -15,6 +15,8 @@ import {
   hostSettings,
   mergeSettings,
   validateSettingsPatch,
+  withAddedAgent,
+  withoutAgent,
   withOwnRelay,
 } from './settings-schema'
 
@@ -1848,5 +1850,84 @@ describe('thread auto-expand settings', () => {
     expect(() => validateSettingsPatch({ thread: { autoExpandTools: 'some' } })).toThrow()
     expect(() => validateSettingsPatch({ thread: { autoExpandDepth: 'all' } })).toThrow()
     expect(() => validateSettingsPatch({ thread: { thoughtExpand: true } })).toThrow()
+  })
+})
+
+describe('guided questions setting', () => {
+  it('defaults to false, loads stored booleans, and falls back to false on invalid values', async () => {
+    expect((await SettingsStore.load(dir)).get().thread.guidedQuestions).toBe(false)
+    await save({ version: 1, thread: { guidedQuestions: true } })
+    expect((await SettingsStore.load(dir)).get().thread.guidedQuestions).toBe(true)
+    await save({ version: 1, thread: { guidedQuestions: false } })
+    expect((await SettingsStore.load(dir)).get().thread.guidedQuestions).toBe(false)
+    for (const bad of ['yes', 1, null, {}]) {
+      await save({ version: 1, thread: { guidedQuestions: bad } })
+      expect((await SettingsStore.load(dir)).get().thread.guidedQuestions).toBe(false)
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ thread: { guidedQuestions: true } })
+    expect(patch).toEqual({ thread: { guidedQuestions: true } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.thread.guidedQuestions).toBe(true)
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).thread.guidedQuestions).toBe(
+      true,
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().thread.guidedQuestions).toBe(true)
+
+    for (const bad of ['true', 1, null, []]) {
+      expect(() => validateSettingsPatch({ thread: { guidedQuestions: bad } })).toThrow()
+    }
+  })
+})
+
+describe('Antigravity plan limits off-list setting', () => {
+  it('defaults to empty, loads leniently, validates patches, prunes removed agents, and syncs as host setting', async () => {
+    expect((await SettingsStore.load(dir)).get().usage.antigravityLimitsOff).toEqual([])
+
+    await save({
+      version: 1,
+      usage: {
+        antigravityLimitsOff: ['antigravity', 'antigravity~work', 'antigravity', 'bad id', 42],
+      },
+    })
+    expect((await SettingsStore.load(dir)).get().usage.antigravityLimitsOff).toEqual([
+      'antigravity',
+      'antigravity~work',
+    ])
+
+    const patch = validateSettingsPatch({
+      usage: { antigravityLimitsOff: ['antigravity~work'] },
+    })
+    expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
+    const merged = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(merged.usage.antigravityLimitsOff).toEqual(['antigravity~work'])
+    expect(hostSettings(merged, 'en').usage.antigravityLimitsOff).toEqual(['antigravity~work'])
+    expect(
+      withHostSettings(DEFAULT_SETTINGS, hostSettingsPart(merged)).usage.antigravityLimitsOff,
+    ).toEqual(['antigravity~work'])
+
+    // Older hosts without the field fall back to an empty list rather than undefined.
+    const legacyPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete legacyPart.usage.antigravityLimitsOff
+    expect(withHostSettings(merged, legacyPart).usage.antigravityLimitsOff).toEqual([])
+
+    const withAdded = withAddedAgent(merged, {
+      id: 'antigravity~work',
+      name: 'Work',
+      configDir: '/tmp/work',
+      created: true,
+    })
+    expect(withoutAgent(withAdded, 'antigravity~work').usage.antigravityLimitsOff).toEqual([])
+
+    for (const bad of ['antigravity', ['bad id'], ['antigravity', 'antigravity'], null]) {
+      expect(() => validateSettingsPatch({ usage: { antigravityLimitsOff: bad } })).toThrow()
+    }
   })
 })
