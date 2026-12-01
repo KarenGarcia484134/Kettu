@@ -3,7 +3,13 @@
 
 import type { ReactNode } from 'react'
 import { useState } from 'react'
-import { Calendar03Icon, InboxIcon, WorkflowSquare03Icon } from '@hugeicons/core-free-icons'
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  Calendar03Icon,
+  InboxIcon,
+  WorkflowSquare03Icon,
+} from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { EmptyState, Icon } from '@renderer/components/affect/app-shell'
 import { SegmentedControl } from '@renderer/components/segmented-control'
@@ -134,6 +140,23 @@ export default function OverviewPage() {
   )
 }
 
+const COLLAPSED_GROUPS_KEY = 'kettu.overview.collapsedGroups'
+
+function readCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY)
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.fromEntries(
+        Object.entries(parsed as Record<string, unknown>).filter(([, v]) => v === true),
+      ) as Record<string, boolean>
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return {}
+}
+
 /** The rows under their state's head, or under their project's with its states counted. */
 function Groups({
   rows,
@@ -146,19 +169,48 @@ function Groups({
 }) {
   const { t } = useTranslation('overview')
   const { t: ts } = useTranslation('sidebar')
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(readCollapsedGroups)
+
+  const toggle = (key: string) => {
+    setCollapsed((prev) => {
+      const next = { ...prev }
+      if (next[key]) delete next[key]
+      else next[key] = true
+      try {
+        localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(next))
+      } catch {
+        // ignore storage failures
+      }
+      return next
+    })
+  }
+
   if (by === 'state') {
     return STATES.map((state) => {
       const list = rows.filter((row) => row.state === state)
       if (list.length === 0) return null
+      const key = `state:${state}`
+      const open = !collapsed[key]
       return (
         <section key={state} aria-label={t(`states.${state}`)}>
           <h2 className="k-ov-gh" data-state={state}>
-            <i />
-            <b>{t(`states.${state}`)}</b>
-            <span>{list.length}</span>
-            <small>{t(`stateNotes.${state}`)}</small>
+            <button
+              type="button"
+              className="k-ov-gh__toggle"
+              data-state={state}
+              aria-expanded={open}
+              onClick={() => toggle(key)}
+            >
+              <span className="k-ov-gh__chev" aria-hidden>
+                <Icon icon={open ? ArrowDown01Icon : ArrowRight01Icon} size={12} />
+              </span>
+              <i />
+              <b>{t(`states.${state}`)}</b>
+              <span>{list.length}</span>
+              <small>{t(`stateNotes.${state}`)}</small>
+            </button>
           </h2>
-          {list.map((row) => children(row, true))}
+          {open && list.map((row) => children(row, true))}
         </section>
       )
     })
@@ -172,20 +224,32 @@ function Groups({
   return [...projects].map(([path, list]) => {
     const name = path === '' ? ts('project.noProject') : basename(hostPath(path))
     const counts = countByState(list)
+    const key = `project:${path}`
+    const open = !collapsed[key]
     return (
       <section key={path} aria-label={name}>
         <h2 className="k-ov-gh">
-          <b>{name}</b>
-          <span className="k-ov-roll">
-            {STATES.filter((state) => counts[state] > 0).map((state: OverviewState) => (
-              <span key={state} data-state={state}>
-                <i />
-                {counts[state]} {t(`states.${state}`).toLowerCase()}
-              </span>
-            ))}
-          </span>
+          <button
+            type="button"
+            className="k-ov-gh__toggle"
+            aria-expanded={open}
+            onClick={() => toggle(key)}
+          >
+            <span className="k-ov-gh__chev" aria-hidden>
+              <Icon icon={open ? ArrowDown01Icon : ArrowRight01Icon} size={12} />
+            </span>
+            <b>{name}</b>
+            <span className="k-ov-roll">
+              {STATES.filter((state) => counts[state] > 0).map((state: OverviewState) => (
+                <span key={state} data-state={state}>
+                  <i />
+                  {counts[state]} {t(`states.${state}`).toLowerCase()}
+                </span>
+              ))}
+            </span>
+          </button>
         </h2>
-        {list.map((row) => children(row, false))}
+        {open && list.map((row) => children(row, false))}
       </section>
     )
   })
