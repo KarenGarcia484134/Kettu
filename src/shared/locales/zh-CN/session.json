@@ -113,6 +113,7 @@
     "start_session": "开始新会话",
     "read_session_history": "读取会话历史",
     "send_message": "发送消息",
+    "stop_session": "停止会话",
     "set_plan": "更新计划",
     "report_problem": "起草问题报告",
     "browser_navigate": "打开网页",
@@ -548,25 +549,39 @@
     "listLabel": "同组会话列表",
     "triggerChild": "{{title}}（同组共 {{count}} 个会话）",
     "triggerParent_other": "同组含 {{count}} 个子会话",
+    "triggerParentActive_other": "{{status}}（同组共 {{count}} 个子会话）",
     "subSessionCount_other": "{{count}} 个子会话",
+    "subagentCount_other": "{{count}} 个子智能体",
     "memberCount_other": "共 {{count}} 个",
     "parentBadge": "父会话",
     "currentBadge": "当前",
     "activity": {
       "waiting": "{{count}} 个待确认",
       "running": "{{count}} 个运行中",
+      "active": "{{count}} 个活跃",
       "background": "{{count}} 个后台运行",
       "error": "{{count}} 个出错"
     },
     "status": {
       "waiting": "待确认",
       "error": "出错",
+      "failed": "失败",
       "auth": "需登录",
       "running": "运行中",
       "background": "后台运行",
       "starting": "启动中",
       "unread": "有更新",
+      "done": "已完成",
       "idle": "空闲"
+    },
+    "finished": {
+      "title": "已结束的子智能体",
+      "listLabel": "已结束的子智能体列表",
+      "filterPlaceholder": "筛选已结束的子智能体…",
+      "filterLabel": "筛选已结束的子智能体",
+      "clearFilter": "清除筛选",
+      "noMatches": "没有匹配的已结束子智能体",
+      "showMore": "显示更多（还有 {{count}} 个更早的）"
     },
     "usage": {
       "totalTokens": "同组 Token",
@@ -991,7 +1006,24 @@
       "open": "打开",
       "thisPc": "此电脑",
       "drives": "驱动器",
-      "noDrives": "没有找到驱动器。"
+      "noDrives": "没有找到驱动器。",
+      "newFolder": "新建文件夹",
+      "newFolderLabel": "新文件夹名称",
+      "newFolderPlaceholder": "文件夹名称",
+      "createFolder": "创建",
+      "cancelNewFolder": "取消",
+      "noProjectHint": "在 {{host}} 的临时工作区中开始",
+      "folderError": {
+        "empty": "请输入文件夹名称。",
+        "dot": "文件夹名称不能为“.”或“..”。",
+        "separator": "文件夹名称不能包含路径分隔符。",
+        "nul": "文件夹名称无效。",
+        "control": "文件夹名称不能包含控制字符。",
+        "tooLong": "文件夹名称过长。",
+        "windowsChars": "Windows 下文件夹名称不能包含 < > : \" | ? *。",
+        "windowsTrailing": "Windows 下文件夹名称不能以句点或空格结尾。",
+        "windowsReserved": "该名称为 Windows 保留名称。"
+      }
     },
     "role": {
       "group": "角色",
@@ -1235,6 +1267,21 @@
       "copyPrompt": "复制提示词",
       "copiedPrompt": "已复制提示词"
     },
+    "promptJump": {
+      "title": "跳转到提问",
+      "railLabel_other": "提问跳转目录，共 {{count}} 轮",
+      "tickLabel": "跳转到第 #{{index}} 轮：{{preview}}",
+      "filterPlaceholder": "筛选提问…",
+      "filterLabel": "筛选提问",
+      "clearFilter": "清空筛选",
+      "close": "关闭",
+      "turnCount_other": "{{count}} 轮",
+      "filteredCount": "{{matched}} / {{total}}",
+      "empty": "没有匹配的提问",
+      "running": "运行中",
+      "attachmentOnly_other": "{{count}} 个附件",
+      "noText": "无文字提问"
+    },
     "jump": {
       "label": "跳到最新",
       "labelWith": "跳到最新，{{state}}",
@@ -1423,6 +1470,7 @@
     "edit": "修改"
   },
   "reply": {
+    "quoteButton": "引用",
     "button": "回复",
     "placeholder": "写评论…",
     "quote": "引用的文字",
@@ -2169,6 +2217,7 @@
     "original": "原文",
     "translation": "译文",
     "translated": "译文",
+    "translatedBy": "由 {{agent}} 翻译",
     "switchLabel": "思考摘要原文与译文切换",
     "failed": "翻译失败",
     "empty": "没有返回译文。"

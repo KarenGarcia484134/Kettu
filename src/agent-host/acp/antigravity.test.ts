@@ -927,7 +927,13 @@ function flaggedAgy(
   let turn: Promise<void> = Promise.resolve()
   let during: ((client: AgentContext, sessionId: string) => Promise<void>) | null = null
   let resuming: ((client: AgentContext, sessionId: string) => Promise<void>) | null = null
-  let settingConfig: ((configId: string, value: string) => Promise<void> | void) | null = null
+  let resumeConfig: (() => ReturnType<typeof options> | undefined) | null = null
+  let settingConfig:
+    | ((
+        configId: string,
+        value: string,
+      ) => Promise<ReturnType<typeof options> | void> | ReturnType<typeof options> | void)
+    | null = null
   let stopReason: 'end_turn' | 'cancelled' = 'end_turn'
   const baseValues = {
     model: defaults.model ?? 'gemini',
@@ -985,14 +991,15 @@ function flaggedAgy(
       }
       Object.assign(values, baseValues)
       await resuming?.(ctx.client, ctx.params.sessionId)
-      return { configOptions: options() }
+      const override = resumeConfig ? resumeConfig() : options()
+      return override === undefined ? {} : { configOptions: override }
     })
     .onRequest(methods.agent.session.setConfigOption, async (ctx) => {
       const { configId, value } = ctx.params as { configId: keyof typeof values; value: string }
       sent.push({ method: `set ${configId}=${value}`, params: ctx.params as never })
-      await settingConfig?.(configId, value)
+      const override = await settingConfig?.(configId, value)
       values[configId] = value
-      return { configOptions: options() }
+      return { configOptions: override ?? options() }
     })
     .onRequest(methods.agent.session.prompt, async (ctx) => {
       sent.push({ method: 'prompt', params: ctx.params as never })
@@ -1019,7 +1026,17 @@ function flaggedAgy(
   const onResume = (run: (client: AgentContext, sessionId: string) => Promise<void>) => {
     resuming = run
   }
-  const onSetConfig = (run: ((configId: string, value: string) => Promise<void> | void) | null) => {
+  const onResumeConfig = (run: (() => ReturnType<typeof options> | undefined) | null) => {
+    resumeConfig = run
+  }
+  const onSetConfig = (
+    run:
+      | ((
+          configId: string,
+          value: string,
+        ) => Promise<ReturnType<typeof options> | void> | ReturnType<typeof options> | void)
+      | null,
+  ) => {
     settingConfig = run
   }
   const setStopReason = (reason: 'end_turn' | 'cancelled') => {
@@ -1031,6 +1048,7 @@ function flaggedAgy(
     hold,
     send,
     onResume,
+    onResumeConfig,
     onSetConfig,
     setStopReason,
     methods: () => sent.map((item) => item.method),
@@ -1474,6 +1492,98 @@ describe("agy's full access", () => {
     expect(valueOf(finalConfig, 'mode')).toBe(FULL)
     connection.close()
   })
+
+  it('re-applies and restores model and thought_level when session/resume omits them (#3387)', async () => {
+    const agy = flaggedAgy('1.5.20', '--dangerously-skip-permissions')
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { mcpServers: MCP })
+    await connection.setConfigOption(sessionId, 'model', 'claude')
+    await connection.setConfigOption(sessionId, 'thought_level', 'medium')
+    sent.length = 0
+
+    // Reproduce upstream agy 1.5.20 session/resume returning only the mode option.
+    agy.onResumeConfig(() => [agyModes('default')])
+
+    const full = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(agy.methods()).toEqual(['resume', 'set model=claude', 'set thought_level=medium'])
+    expect([valueOf(full, 'model'), valueOf(full, 'thought_level'), valueOf(full, 'mode')]).toEqual(
+      ['claude', 'medium', FULL],
+    )
+    connection.close()
+  })
+
+  it('preserves previously known config options when session/resume omits them and setConfigOption refuses (#3387)', async () => {
+    const agy = flaggedAgy('1.5.20', '--dangerously-skip-permissions')
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { mcpServers: MCP })
+    await connection.setConfigOption(sessionId, 'model', 'claude')
+    await connection.setConfigOption(sessionId, 'thought_level', 'medium')
+    sent.length = 0
+
+    agy.onResumeConfig(() => [agyModes('default')])
+    agy.onSetConfig((configId) => {
+      if (configId === 'model' || configId === 'thought_level') {
+        throw new RequestError(-32602, `invalid_params: ${configId}`)
+      }
+      return [agyModes('default')]
+    })
+
+    const full = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(agy.methods()).toEqual(['resume', 'set model=claude', 'set thought_level=medium'])
+    expect([valueOf(full, 'model'), valueOf(full, 'thought_level'), valueOf(full, 'mode')]).toEqual(
+      ['claude', 'medium', FULL],
+    )
+    expect(full.find((option) => option.id === 'model')?.choices?.map((c) => c.value)).toEqual([
+      'gemini',
+      'claude',
+    ])
+    connection.close()
+  })
+
+  it('preserves previously known config options when session/resume returns empty configOptions (#3387)', async () => {
+    const agy = flaggedAgy('1.5.20', '--dangerously-skip-permissions')
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo', { mcpServers: MCP })
+    await connection.setConfigOption(sessionId, 'model', 'claude')
+    await connection.setConfigOption(sessionId, 'thought_level', 'low')
+    sent.length = 0
+
+    agy.onResumeConfig(() => [])
+    agy.onSetConfig(() => [])
+
+    const full = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(agy.methods()).toEqual([
+      'resume',
+      'set model=claude',
+      'set thought_level=low',
+      'set mode=default',
+    ])
+    expect([valueOf(full, 'model'), valueOf(full, 'thought_level'), valueOf(full, 'mode')]).toEqual(
+      ['claude', 'low', FULL],
+    )
+    connection.close()
+  })
+
+  it('preserves previously known config options on direct resumeSession when upstream omits them (#3387)', async () => {
+    const agy = flaggedAgy('1.5.20', '--dangerously-skip-permissions')
+    const { connection } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    await connection.setConfigOption(sessionId, 'model', 'claude')
+    await connection.setConfigOption(sessionId, 'thought_level', 'medium')
+
+    agy.onResumeConfig(() => [agyModes('default')])
+    const { config } = await connection.resumeSession(sessionId, '/repo', { fullAccess: true })
+    expect([
+      valueOf(config, 'model'),
+      valueOf(config, 'thought_level'),
+      valueOf(config, 'mode'),
+    ]).toEqual(['claude', 'medium', FULL])
+    connection.close()
+  })
 })
 
 describe("agy's system prompt", () => {
@@ -1865,6 +1975,123 @@ describe("agy's commands that outlive their turn", () => {
     await vi.waitFor(() =>
       expect(valueOf(target.context().thread.session.config, 'mode')).toBe(FULL),
     )
+    connection.close()
+  })
+
+  it('clears a pending full-access switch when a cancelled turn still leaves a daemon running', async () => {
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const { target } = threadTarget()
+    let config = await connection.setConfigOption(sessionId, 'mode', 'auto')
+    target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+    connection.register(sessionId, target)
+    agy.setStopReason('cancelled')
+    let client!: AgentContext
+    agy.send(async (agent, id) => {
+      client = agent
+      await agent.notify(methods.client.session.update, update(id, daemon('in_progress')))
+    })
+
+    const release = agy.hold()
+    const turn = connection.prompt(sessionId, text('serve it'))
+    await vi.waitFor(() => expect(client).toBeDefined())
+
+    config = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(config.find((option) => option.id === 'mode')?.pending).toEqual({
+      value: FULL,
+      wait: 'turn',
+    })
+
+    release()
+    await turn
+    const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
+    expect(mode.value).toBe('auto')
+    expect(mode.pending).toBeUndefined()
+    expect(agy.methods()).not.toContain('resume')
+    connection.close()
+  })
+
+  it('clears prompting and pending switch on unregister so a reopened session is unaffected by a late old prompt exit', async () => {
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const { target } = threadTarget()
+    const initial = await connection.setConfigOption(sessionId, 'mode', 'default')
+    target.apply({ patches: [{ op: 'session.update', changes: { config: initial } }], effects: [] })
+    connection.register(sessionId, target)
+    sent.length = 0
+
+    // Start a prompt that hangs past unregister/detach, simulating a child process killed 5s later.
+    const releaseOldPrompt = agy.hold()
+    const oldTurn = connection.prompt(sessionId, text('hung turn'))
+    await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt']))
+
+    const queued = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(queued.find((option) => option.id === 'mode')?.pending).toEqual({
+      value: FULL,
+      wait: 'turn',
+    })
+
+    // Detach the session while the old prompt is still in flight.
+    connection.unregister(sessionId, target)
+    sent.length = 0
+
+    // Reopen and switch to Full access immediately; stale prompting state must not block or pend.
+    connection.reopen(sessionId)
+    await connection.resumeSession(sessionId, '/repo')
+    connection.register(sessionId, target)
+    sent.length = 0
+
+    const switched = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(valueOf(switched, 'mode')).toBe(FULL)
+    expect(switched.find((option) => option.id === 'mode')?.pending).toBeUndefined()
+    expect(agy.methods()).toEqual(['resume'])
+    sent.length = 0
+
+    // Start a new turn on the reopened session; when the old prompt finally exits, it must not
+    // clear the new turn's prompting token.
+    const releaseNewPrompt = agy.hold()
+    const newTurn = connection.prompt(sessionId, text('fresh turn'))
+    await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt']))
+
+    releaseOldPrompt()
+    await oldTurn
+
+    const leaving = await connection.setConfigOption(sessionId, 'mode', 'default')
+    expect(leaving.find((option) => option.id === 'mode')?.pending).toEqual({
+      value: 'default',
+      wait: 'turn',
+    })
+
+    releaseNewPrompt()
+    await newTurn
+    expect(valueOf(target.context().thread.session.config, 'mode')).toBe('default')
+    connection.close()
+  })
+
+  it('does not restart an unregistered session when its in-flight prompt finishes later', async () => {
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection, sent } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const { target } = threadTarget()
+    connection.register(sessionId, target)
+    sent.length = 0
+
+    const release = agy.hold()
+    const turn = connection.prompt(sessionId, text('stopping'))
+    await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt']))
+    await connection.setConfigOption(sessionId, 'mode', FULL)
+
+    connection.unregister(sessionId, target)
+    sent.length = 0
+
+    release()
+    await turn
+    expect(agy.methods()).toEqual([])
     connection.close()
   })
 })
@@ -3177,7 +3404,7 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
       title: 'Read file',
     })
     // Held newline from the first segment was flushed before the tool call.
-    expect(agentMarkdowns(base)).toEqual(['Checking file.\n'])
+    await vi.waitFor(() => expect(agentMarkdowns(base)).toEqual(['Checking file.\n']))
 
     await agy.notify({
       sessionUpdate: 'agent_message_chunk',

@@ -318,6 +318,8 @@ export interface TestHostOptions {
   threadWorker?: HostOptions['threadWorker']
   /** Runs the plugin host in the test's own process, for the host to load plugins' scripts in. */
   pluginHost?: boolean
+  /** Optional mock OS system proxy resolver for proxy-fallback integration tests. */
+  resolveSystemProxy?: HostOptions['resolveSystemProxy']
   /** The limits on the sessions agents start, the defaults unless given. */
   startedSessions?: HostSettings['startedSessions']
 }
@@ -391,6 +393,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       continueAfterLimit: true,
       agentPasswords: false,
       lightModel: { mode: 'small' },
+      thinkingTranslationModel: { mode: 'follow' },
       initialSetupDone: true,
       defaultAgent: null,
       computerUse: DEFAULT_SETTINGS.computerUse,
@@ -398,6 +401,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       downloadService: false,
     },
     baseEnv: { ...process.env, ...options.agentEnv },
+    ...(options.resolveSystemProxy ? { resolveSystemProxy: options.resolveSystemProxy } : {}),
     send: (message) => {
       sent.push(structuredClone(message))
       if (message.type === 'host:plugin-host') plugins?.want(message.run)

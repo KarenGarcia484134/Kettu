@@ -128,6 +128,7 @@
     "start_session": "Start session",
     "read_session_history": "Read session history",
     "send_message": "Send message",
+    "stop_session": "Stop session",
     "set_plan": "Update plan",
     "report_problem": "Draft problem report",
     "browser_navigate": "Open page",
@@ -565,8 +566,12 @@
     "triggerChild": "{{title}} ({{count}} sessions in group)",
     "triggerParent_one": "{{count}} sub-session in this group",
     "triggerParent_other": "{{count}} sub-sessions in this group",
+    "triggerParentActive_one": "{{status}} ({{count}} sub-session in this group)",
+    "triggerParentActive_other": "{{status}} ({{count}} sub-sessions in this group)",
     "subSessionCount_one": "{{count}} sub-session",
     "subSessionCount_other": "{{count}} sub-sessions",
+    "subagentCount_one": "{{count}} sub-agent",
+    "subagentCount_other": "{{count}} sub-agents",
     "memberCount_one": "{{count}} session",
     "memberCount_other": "{{count}} sessions",
     "parentBadge": "Parent",
@@ -574,18 +579,30 @@
     "activity": {
       "waiting": "{{count}} waiting",
       "running": "{{count}} running",
+      "active": "{{count}} active",
       "background": "{{count}} in background",
       "error": "{{count}} failed"
     },
     "status": {
       "waiting": "Needs approval",
       "error": "Error",
+      "failed": "Failed",
       "auth": "Sign-in required",
       "running": "Running",
       "background": "Background work",
       "starting": "Starting",
       "unread": "Updated",
+      "done": "Done",
       "idle": "Idle"
+    },
+    "finished": {
+      "title": "Finished sub-agents",
+      "listLabel": "Finished sub-agents",
+      "filterPlaceholder": "Filter finished sub-agents…",
+      "filterLabel": "Filter finished sub-agents",
+      "clearFilter": "Clear filter",
+      "noMatches": "No matching finished sub-agents",
+      "showMore": "Show more ({{count}} older)"
     },
     "usage": {
       "totalTokens": "Group tokens",
@@ -1035,7 +1052,24 @@
       "open": "Open",
       "thisPc": "This PC",
       "drives": "Drives",
-      "noDrives": "No drives found."
+      "noDrives": "No drives found.",
+      "newFolder": "New folder",
+      "newFolderLabel": "New folder name",
+      "newFolderPlaceholder": "Folder name",
+      "createFolder": "Create",
+      "cancelNewFolder": "Cancel",
+      "noProjectHint": "Start in a scratch workspace on {{host}}",
+      "folderError": {
+        "empty": "Enter a folder name.",
+        "dot": "Folder name cannot be \".\" or \"..\".",
+        "separator": "Folder name cannot contain path separators.",
+        "nul": "Folder name is not valid.",
+        "control": "Folder name cannot contain control characters.",
+        "tooLong": "Folder name is too long.",
+        "windowsChars": "Folder name cannot contain < > : \" | ? * on Windows.",
+        "windowsTrailing": "Folder name cannot end with a period or space on Windows.",
+        "windowsReserved": "That folder name is reserved on Windows."
+      }
     },
     "role": {
       "group": "Roles",
@@ -1288,6 +1322,24 @@
       "copyPrompt": "Copy prompt",
       "copiedPrompt": "Prompt copied"
     },
+    "promptJump": {
+      "title": "Jump to prompt",
+      "railLabel_one": "Prompt jump directory, {{count}} turn",
+      "railLabel_other": "Prompt jump directory, {{count}} turns",
+      "tickLabel": "Jump to turn #{{index}}: {{preview}}",
+      "filterPlaceholder": "Filter prompts...",
+      "filterLabel": "Filter prompts",
+      "clearFilter": "Clear filter",
+      "close": "Close",
+      "turnCount_one": "{{count}} turn",
+      "turnCount_other": "{{count}} turns",
+      "filteredCount": "{{matched}} / {{total}}",
+      "empty": "No matching prompts",
+      "running": "Running",
+      "attachmentOnly_one": "{{count}} attachment",
+      "attachmentOnly_other": "{{count}} attachments",
+      "noText": "Untitled prompt"
+    },
     "jump": {
       "label": "Jump to latest",
       "labelWith": "Jump to latest, {{state}}",
@@ -1482,6 +1534,7 @@
     "edit": "Edit"
   },
   "reply": {
+    "quoteButton": "Quote",
     "button": "Reply",
     "placeholder": "Write a comment…",
     "quote": "Quoted text",
@@ -2272,6 +2325,7 @@
     "original": "Original",
     "translation": "Translation",
     "translated": "Translated",
+    "translatedBy": "by {{agent}}",
     "switchLabel": "Thinking summary language view",
     "failed": "Translation failed",
     "empty": "No translation was returned."

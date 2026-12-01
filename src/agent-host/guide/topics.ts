@@ -192,7 +192,11 @@ After you took a session over from another agent, \`read_session_history\` also 
 
 ## Follow-ups
 
-\`send_message\` sends a session you started another prompt; while it works, the prompt waits in its queue. Set \`now\` only when it must change course at once: it is heading the wrong way, must stop, or needs a decision now.
+\`send_message\` sends a session you started another prompt; while it works, the prompt waits in its queue. Set \`now\` only when it must change course at once or needs a decision now; to halt a session outright, use \`stop_session\`.
+
+## Stopping sessions
+
+When the user asks to stop running child sessions, subagents, or ongoing work—or when a session you started must be halted—call \`stop_session\` with its \`id\`. By default (\`cascade: true\`), \`stop_session\` cancels the session's active turn, clears its queued prompts, and recursively stops all nested subagents, descendant sessions, and running background tasks so you can immediately call \`archive_session\` afterward if cleanup is also wanted. Pass \`cascade: false\` only when you want to stop that session's own turn and leave its descendants running. You can stop only sessions you started or their descendants—never your own session, your parent/ancestors, or unrelated sessions.
 
 ## Limits
 
@@ -202,7 +206,7 @@ After you took a session over from another agent, \`read_session_history\` also 
 
 ## Tidying up
 
-\`list_sessions\` lists the project's sessions and \`rename_session\` titles yours or one you started. Archive your own session with \`archive_session\` only when the user asked you to or your work is clearly done. Archive a session you started once you have its result and it has nothing left to do.`
+\`list_sessions\` lists the project's sessions and \`rename_session\` titles yours or one you started. Archive your own session with \`archive_session\` only when the user asked you to or your work is clearly done. Archive a session you started once you have its result and it has nothing left to do (if it or its nested subagents are still running, call \`stop_session\` first).`
 
 /** A workflow an agent can copy, which the tests check the format accepts. */
 export const WORKFLOW_EXAMPLE = `format: 1
@@ -292,6 +296,10 @@ Kettu has a browser beside the conversation, which the user watches. Use it to o
 ## When
 
 Use it without being asked when it fits: after you change a page or a component, open it and check that it looks and works right before you end your turn; to reproduce a bug the user reports in a web app; whenever the user asks you to look at a page. It costs the user nothing, and they see what you see.
+
+## Availability
+
+Kettu's built-in browser sits inside an open Kettu desktop window. It is unavailable in headless daemon sessions, background Routine runs, or whenever no Kettu desktop window is open; in those sessions every \`browser_*\` tool returns \`unavailable\` without creating tabs or pages.
 
 ## Opening pages
 
@@ -502,7 +510,9 @@ Every create, change, delete and run waits for the user's answer in a card in th
 
 ## What a Routine is not
 
-A Routine is not a wake-up of this session: its runs start fresh, without this conversation. To come back to this same session later, use your own scheduling if you have one. A Routine's own run can call these tools too; its card makes the run wait for the user like any request beyond its permissions.`
+A Routine is not a wake-up of this session: its runs start fresh, without this conversation. To come back to this same session later, use your own scheduling if you have one. A Routine's own run can call these tools too; its card makes the run wait for the user like any request beyond its permissions.
+
+Routines run in the background without attaching a desktop window: Kettu's built-in \`browser_*\` tools require an open Kettu desktop window and return \`unavailable\` when none is open, so use \`web\` scope or command-line tools for automated checks instead of relying on the built-in browser.`
 
 const mcp = () => `# Kettu's MCP servers
 

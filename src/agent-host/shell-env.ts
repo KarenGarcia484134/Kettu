@@ -3,6 +3,7 @@
 
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import os from 'node:os'
 import path from 'node:path'
 import type { EnvironmentInfo } from '@shared/agent-host'
 import type { NodeRuntime } from '@shared/host-control'
@@ -28,9 +29,32 @@ const RETRY_MS = 5_000
 const MAX_RETRY_MS = 5 * 60_000
 const MAX_PROBE_OUTPUT = 8 * 1024 * 1024
 
-export function defaultShell(platform: Platform, env: Env): string {
+function isUsableShell(shell: string | null | undefined): shell is string {
+  return (
+    typeof shell === 'string' &&
+    path.posix.isAbsolute(shell) &&
+    !/(?:^|\/)(?:nologin|false)$/.test(shell)
+  )
+}
+
+function loginUserShell(platform: Platform): string | null {
+  if (platform === 'win32' || platform !== process.platform) return null
+  try {
+    const shell = os.userInfo().shell
+    return isUsableShell(shell) ? shell : null
+  } catch {
+    return null
+  }
+}
+
+export function defaultShell(
+  platform: Platform,
+  env: Env,
+  userShell: string | null = loginUserShell(platform),
+): string {
   const shell = env.SHELL
   if (shell && path.posix.isAbsolute(shell)) return shell
+  if (isUsableShell(userShell)) return userShell
   return platform === 'darwin' ? '/bin/zsh' : '/bin/sh'
 }
 
@@ -85,7 +109,7 @@ export function withoutElectronVars(env: Env, platform: Platform): Env {
   return out
 }
 
-const PROXY_NAMES = ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY'] as const
+const PROXY_NAMES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'] as const
 
 /**
  * A custom proxy replaces the proxy variables in both cases; on Windows, where names are
@@ -102,6 +126,7 @@ export function applyProxy(env: Env, proxy: ProxySettings, platform: Platform): 
     ['HTTP_PROXY', proxy.url],
     ['HTTPS_PROXY', proxy.url],
   ]
+  if (/^socks/i.test(proxy.url)) values.push(['ALL_PROXY', proxy.url])
   if (proxy.noProxy.trim() !== '') values.push(['NO_PROXY', proxy.noProxy.trim()])
   for (const [name, value] of values) {
     out[name] = value

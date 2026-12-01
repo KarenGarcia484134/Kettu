@@ -85,7 +85,7 @@ import {
 import { toast } from '@renderer/components/ui/toast'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
-import { hasBand, isMac, isWeb } from '@renderer/lib/platform'
+import { isMac, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
 import { useArtifactsStore } from '@renderer/stores/artifacts'
@@ -152,7 +152,8 @@ import {
   useViewStore,
   type DocTab,
 } from '@renderer/stores/view'
-import { usePhoneWindow } from './narrow'
+import { useCornered } from './corner'
+import { useNarrowWindow, usePhoneWindow } from './narrow'
 import { moveTerminalPlacement } from './open-surfaces'
 import { SurfaceList, SurfaceMenuItems } from './surface-list'
 import {
@@ -694,7 +695,9 @@ export function SurfaceTabs({
 }) {
   const { t } = useTranslation(['shell', 'terminal', 'browser', 'devices', 'common'])
   const sessionId = panelSession(panel)
+  const narrow = useNarrowWindow()
   const phone = usePhoneWindow()
+  const corneredArea = useCornered()
   const terminalPlacement = useViewStore((s) => s.terminalPlacement)
   const terminalInBottom = terminalPlacement === 'bottom' && !phone
   const boardFloating = useViewStore((s) => isBoardFloatingNow(s, panel, phone))
@@ -717,9 +720,9 @@ export function SurfaceTabs({
   const pages = items.filter((item) => item.kind === 'browser').length
   const devices = items.filter((item) => item.kind === 'devices').length
   const before = useRef({ pages, devices })
-  // On macOS, maximized with the sidebar collapsed, the head is the window's top left corner; on a
-  // phone the panel always covers the area and the corner always holds the sidebar's toggle.
-  const cornered = (useViewStore((s) => s.sidebarCollapsed) || phone) && maximized && !hasBand
+  // On macOS, maximized with the sidebar collapsed or in a narrow drawer shell, the head sits in
+  // the window's top left corner and leaves room for the traffic lights and corner controls.
+  const cornered = corneredArea && maximized
 
   // Files are read and kept by project; the row says which project its panel's tabs are of.
   useEffect(() => notePanel(panel, projectPath), [panel, projectPath])
@@ -977,7 +980,7 @@ export function SurfaceTabs({
             <PaneIcon icon={LayoutBottomIcon} size={16} />
           </PanelButton>
         )}
-        {!phone && (
+        {!phone && !narrow && (
           <PanelButton
             label={maximized ? t('common:pane.restore') : t('common:pane.maximize')}
             onClick={() => useViewStore.setState({ sidePaneMaximized: !maximized })}
@@ -1018,8 +1021,9 @@ export function SurfaceTabs({
 }
 
 /**
- * One tab: its kind's icon, which turns into the close button on hover or focus, the name, a
- * mark after it, and who uses it drawn on the whole tab. A terminal's is renamed in place.
+ * One tab: its kind's icon on the left, the name, a status mark or exit code, a hover-revealed
+ * close button on the right, and who uses it drawn on the whole tab. A terminal's is renamed in
+ * place.
  */
 function SurfaceTab({
   panel,
@@ -1160,6 +1164,12 @@ function SurfaceTab({
             onClick={(event) => {
               event.stopPropagation()
               onClose()
+            }}
+            onAuxClick={(event) => {
+              if (event.button === 1) {
+                event.stopPropagation()
+                onClose()
+              }
             }}
             className="kp-stab__x"
           >

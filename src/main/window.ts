@@ -5,7 +5,7 @@ import type { Locale } from '@shared/locale'
 import { DEFAULT_SETTINGS, type SettingsFile, type ZoomLevel } from '@shared/settings'
 import type { Theme } from '@shared/themes'
 import { mayOpenWindow } from './artifacts/guards'
-import { currentWindowIcon } from './app-icon'
+import { applyWindowAppIcon, currentWindowIcon } from './app-icon'
 import { attachContextMenu } from './context-menu'
 import { JsonFileWriter, readJsonFile } from './json-file'
 import { createLogger } from './log'
@@ -13,7 +13,13 @@ import type { StartMode } from './login-item'
 import { revivePage, watchPage } from './page-recovery'
 import { loadRenderer, rendererPage } from './renderer'
 import { windowColors, type WindowColors } from './themes'
-import { parseWindowState, placeWindow, type SavedWindowState } from './window-bounds'
+import {
+  DEFAULT_WINDOW_SIZE,
+  MIN_WINDOW_SIZE,
+  parseWindowState,
+  placeWindow,
+  type SavedWindowState,
+} from './window-bounds'
 import { titleBarHeight, trafficLightPosition } from './window-controls'
 
 const log = createLogger('window')
@@ -29,8 +35,8 @@ const SYMBOL_COLOR = { light: '#10161e', dark: '#e8ecf1' }
 // The chosen theme, whose colors replace the two above; null for the built-in theme.
 let chosen: Theme | null = null
 
-const DEFAULT_SIZE = { width: 1280, height: 820 }
-const MIN_SIZE = { width: 960, height: 600 }
+const DEFAULT_SIZE = DEFAULT_WINDOW_SIZE
+const MIN_SIZE = MIN_WINDOW_SIZE
 
 let zoom: ZoomLevel = DEFAULT_SETTINGS.appearance.zoom
 
@@ -249,6 +255,7 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
     },
   })
 
+  applyWindowAppIcon(window)
   options.state.track(window)
   watchPage(window, start !== 'hidden')
   // Set on every load: webPreferences.zoomFactor would come back on a reload after the user

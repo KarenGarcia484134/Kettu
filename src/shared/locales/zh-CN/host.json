@@ -517,6 +517,7 @@
     "nodeToInstall": "Kettu 用 npm 安装 {{agent}}，这需要 Node.js，但在 PATH 中找不到 node。",
     "nodeOutdated": "{{agent}} 需要 Node.js {{required}} 或更高版本，当前安装的是 {{installed}}。",
     "uvOutdated": "{{agent}} 需要 uv {{required}} 或更高版本，当前安装的是 {{installed}}。请用 `uv self update` 更新，或用安装它的工具更新。",
+    "uvxNotInstalled": "{{agent}} 尚未安装。请在「设置 › Harness」中安装。",
     "npmMissing": "Kettu 用 npm 安装 {{agent}}，但在 PATH 中找不到 npm。{{hint}}",
     "programUnusable": "为 {{agent}} 选择的程序（{{path}}）无法运行。",
     "commandMissing": "在 PATH 中找不到 {{command}}。{{hint}}",
@@ -611,6 +612,7 @@
     },
     "unusableRemote": "远程名 {{remote}} 不能使用",
     "unusableBranch": "分支名 {{branch}} 不能使用",
+    "unusableTag": "标签名 {{tag}} 不能使用",
     "discardConflicted": "不会丢弃有冲突的文件：{{path}}",
     "notRepositoryName": "{{name}} 不是有效的仓库名",
     "noPullRequestUrl": "gh 没有输出新 PR 的链接",
@@ -648,7 +650,12 @@
     "fileInTheWay": "{{path}} 不是文件夹，不能把文件夹放进去",
     "tooManyCopies": "{{name}} 的副本太多了",
     "notExist": "{{path}} 不存在",
-    "previewRefused": "{{path}} 在文件夹外或是隐藏文件，不能预览",
+    "previewFileUri": "{{path}} 使用了不支持直接预览的 file:// 链接，请使用项目文件夹内的文件",
+    "previewOutsideProject": "{{path}} 在项目文件夹之外，无法预览",
+    "previewInsideGit": "{{path}} 在受保护的 .git 目录内，无法预览",
+    "previewSensitive": "{{path}} 位于受保护的敏感目录或敏感文件中，无法预览",
+    "previewHiddenFile": "{{path}} 是以“.”开头的隐藏文件，无法预览",
+    "previewInvalidPath": "{{path}} 不是项目文件夹内的有效路径",
     "previewNotHtml": "{{path}} 不是 HTML 文件"
   },
   "worktree": {
@@ -792,7 +799,10 @@
     },
     "fullAccess": {
       "enterFailed": "没能切换到完全访问",
-      "leaveFailed": "没能退出完全访问"
+      "leaveFailed": "没能退出完全访问",
+      "waitingPrompt": "请先处理当前的确认或提问卡片，再切换完全访问",
+      "backgroundRunning": "请先停止正在运行的后台任务、定时任务或子智能体，再切换完全访问",
+      "cancelling": "请等待当前回合停止后再切换完全访问"
     }
   },
   "claude": {
@@ -1565,6 +1575,12 @@
     "noChannel": "这个插件没有渠道 {{channel}}。",
     "noSecret": "这个插件没有密钥 {{key}}。",
     "secretNotKept": "Kettu 没能保存这个密钥，请再试一次。",
+    "network": {
+      "timeoutDirect": "直连 {{host}} 超时（未检测到可用代理）。如需代理访问，请开启系统代理或在「设置 › 高级」中配置代理。",
+      "timeoutProxy": "通过代理 {{proxy}} 连接 {{host}} 超时，请检查代理是否运行正常或在「设置 › 高级」中调整代理配置。",
+      "proxyFailed": "代理 {{proxy}} 无法连接 {{host}}（{{detail}}），请检查代理运行状态或在「设置 › 高级」中调整代理配置。",
+      "unreachable": "无法连接 {{host}}（{{detail}}），请检查网络连接或在「设置 › 高级」中配置代理。"
+    },
     "updateChanged": "这个更新要的比上次显示的更多了，请重新看一下它多要了什么。",
     "fromPlugin": "它是插件 {{plugin}} 带来的，跟着插件一起移除。",
     "warn": {
@@ -1992,6 +2008,13 @@
     "duplicateFolder": "{{path}} 已在该项目中",
     "folderInOtherProject": "{{path}} 已属于项目 {{name}}",
     "nameTooLong": "项目名称最多 {{max}} 个字符"
+  },
+  "paths": {
+    "alreadyExists": "这里已经存在名为“{{name}}”的文件夹或文件",
+    "permissionDenied": "无法在 {{path}} 中创建文件夹：没有权限",
+    "parentNotFound": "上级文件夹不存在：{{path}}",
+    "parentNotFolder": "不是文件夹：{{path}}",
+    "invalidName": "无效的文件夹名称：{{name}}"
   },
   "process": {
     "toolTimedOut": "{{name}} 没有在 {{ms}} 毫秒内完成"

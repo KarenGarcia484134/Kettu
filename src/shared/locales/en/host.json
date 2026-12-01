@@ -521,6 +521,7 @@
     "nodeToInstall": "Kettu installs {{agent}} with npm, which needs Node.js, and node was not found on PATH.",
     "nodeOutdated": "{{agent}} needs Node.js {{required}} or later; {{installed}} is installed.",
     "uvOutdated": "{{agent}} needs uv {{required}} or later; {{installed}} is installed. Update it with `uv self update`, or with the tool you installed it with.",
+    "uvxNotInstalled": "{{agent}} is not installed. Install it in Settings › Harnesses.",
     "npmMissing": "Kettu installs {{agent}} with npm, and npm was not found on PATH. {{hint}}",
     "programUnusable": "The program chosen for {{agent}} ({{path}}) cannot be run.",
     "commandMissing": "{{command}} was not found on PATH. {{hint}}",
@@ -615,6 +616,7 @@
     },
     "unusableRemote": "Unusable remote name: {{remote}}",
     "unusableBranch": "Unusable branch name: {{branch}}",
+    "unusableTag": "Unusable tag name: {{tag}}",
     "discardConflicted": "Not discarding a conflicted file: {{path}}",
     "notRepositoryName": "Not a repository name: {{name}}",
     "noPullRequestUrl": "gh did not print the new pull request's URL",
@@ -652,7 +654,12 @@
     "fileInTheWay": "{{path}} is not a folder, so a folder cannot go into it",
     "tooManyCopies": "Too many copies of {{name}}",
     "notExist": "{{path}} does not exist",
-    "previewRefused": "{{path}} is outside the folder or hidden, so it cannot be previewed",
+    "previewFileUri": "{{path}} uses file://, which cannot be previewed directly; use a file inside the project folder",
+    "previewOutsideProject": "{{path}} is outside the project folder, so it cannot be previewed",
+    "previewInsideGit": "{{path}} is inside .git, which is blocked from preview",
+    "previewSensitive": "{{path}} is in a protected directory or sensitive file, so it cannot be previewed",
+    "previewHiddenFile": "{{path}} is a hidden file (name starts with \".\"), so it cannot be previewed",
+    "previewInvalidPath": "{{path}} is not a valid path inside the project folder",
     "previewNotHtml": "{{path}} is not an HTML file"
   },
   "worktree": {
@@ -797,7 +804,10 @@
     },
     "fullAccess": {
       "enterFailed": "Could not switch to Full access",
-      "leaveFailed": "Could not leave Full access"
+      "leaveFailed": "Could not leave Full access",
+      "waitingPrompt": "Answer the open prompt before switching Full access",
+      "backgroundRunning": "Stop running background tasks, schedules, or subagents before switching Full access",
+      "cancelling": "Wait for the turn to finish stopping before switching Full access"
     }
   },
   "claude": {
@@ -1571,6 +1581,12 @@
     "noChannel": "This plugin has no channel {{channel}}.",
     "noSecret": "This plugin has no secret {{key}}.",
     "secretNotKept": "Kettu could not keep the secret. Try again.",
+    "network": {
+      "timeoutDirect": "Timed out reaching {{host}} directly (no proxy active). Enable your system proxy or configure one in Settings › Advanced.",
+      "timeoutProxy": "Timed out reaching {{host}} via proxy {{proxy}}. Check that the proxy is running or update Settings › Advanced.",
+      "proxyFailed": "Proxy {{proxy}} could not reach {{host}} ({{detail}}). Check that the proxy is running or update Settings › Advanced.",
+      "unreachable": "Could not reach {{host}} ({{detail}}). Check your network or configure a proxy in Settings › Advanced."
+    },
     "updateChanged": "The update asks for more than it did when it was shown. Look at what it adds again.",
     "fromPlugin": "This comes with the plugin {{plugin}} and is removed with it.",
     "warn": {
@@ -1998,6 +2014,13 @@
     "duplicateFolder": "{{path}} is already listed in this project",
     "folderInOtherProject": "{{path}} already belongs to {{name}}",
     "nameTooLong": "Project name must be at most {{max}} characters"
+  },
+  "paths": {
+    "alreadyExists": "A folder or file named \"{{name}}\" already exists here",
+    "permissionDenied": "Cannot create a folder in {{path}}: permission denied",
+    "parentNotFound": "Parent folder does not exist: {{path}}",
+    "parentNotFolder": "Not a folder: {{path}}",
+    "invalidName": "Invalid folder name: {{name}}"
   },
   "process": {
     "toolTimedOut": "{{name}} did not finish within {{ms}} ms"

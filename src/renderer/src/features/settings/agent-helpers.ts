@@ -1,13 +1,21 @@
 // What the Agent and Harness sections of Settings both use that is not a component: who makes each
 // harness, a button's request state, and reading an agent's account, usage and version.
 
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import type { AgentOptions, AgentStatus, PlanLimit, SessionSummary } from '@shared/agent-host'
 import { isStartMode } from '@shared/agents'
 import type { AgentId, HarnessId } from '@shared/thread'
-import { errorMessage } from '@renderer/lib/host'
+import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
+import { agentNeed } from '@renderer/features/session/new-session/start-options'
+import { errorMessage, type HostRequest } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { limitPercent, type LimitView } from '@renderer/lib/plan-limit'
+import {
+  optionsLoaded,
+  optionsOn,
+  readHostAgentOptions,
+  useAgentOptionsStore,
+} from '@renderer/stores/agent-options'
 import { isInstalled, type AgentsStoreHook } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 
@@ -66,21 +74,26 @@ export function signInFolder(input: {
  */
 export function useAgentReads(status: AgentStatus, options?: { force?: boolean }): boolean {
   const { request, useAgentsStore } = useHostScope()
-  const [reading, setReading] = useState(true)
+  const [done, setDone] = useState<{ id: AgentId; request: HostRequest } | null>(null)
   const force = options?.force === true
+  // Capture `force` only when opening or switching agent/host so sign-in transitions emitted by
+  // `refreshAccount` itself cannot flip `force` and restart a refresh loop.
+  const readAccount = useEffectEvent(() =>
+    request('agents.refreshAccount', { agentId: status.id, ...(force ? { force: true } : {}) }),
+  )
   useEffect(() => {
     let current = true
-    request('agents.refreshAccount', { agentId: status.id, ...(force ? { force: true } : {}) })
+    readAccount()
       .catch((e: unknown) =>
         console.warn(`Could not read the account and plan limits: ${errorMessage(e)}`),
       )
       .finally(() => {
-        if (current) setReading(false)
+        if (current) setDone({ id: status.id, request })
       })
     return () => {
       current = false
     }
-  }, [status.id, request, force])
+  }, [status.id, request])
   // Again on each state or task change, so an adapter installed or updated shows its CLI version.
   const task = status.task?.state ?? null
   useEffect(() => {
@@ -89,7 +102,48 @@ export function useAgentReads(status: AgentStatus, options?: { force?: boolean }
       .loadDetails(status.id)
       .catch((e: unknown) => console.warn(`Could not read the agent details: ${errorMessage(e)}`))
   }, [status.id, status.state, task, status.configDir?.runs, useAgentsStore])
-  return reading
+  return done?.id !== status.id || done.request !== request
+}
+
+/**
+ * Whether opening this agent's settings page should trigger a first options read so its models
+ * and modes populate automatically without requiring a manual refresh in a session view.
+ */
+export function shouldReadAgentOptions(input: {
+  status: AgentStatus
+  entry: AgentOptions | undefined
+  loaded: boolean
+  paused?: boolean
+}): boolean {
+  const { status, entry, loaded, paused = false } = input
+  if (!loaded || paused) return false
+  if (status.registered === false || status.disabled || status.uninstalled) return false
+  if (agentNeed(status) !== null) return false
+  return !entry || entry.provisional === true
+}
+
+/**
+ * Ensures cached options for the active agent page are loaded and triggers first-time discovery
+ * when a newly added or signed-in agent has no known options yet.
+ */
+export function useAgentOptionsRead(status: AgentStatus, options?: { paused?: boolean }): void {
+  const { hostId } = useHostScope()
+  const entry = useAgentOptionsStore((s) => optionsOn(s, hostId)[status.id])
+  const loaded = useAgentOptionsStore((s) => optionsLoaded(s, hostId))
+  const paused = options?.paused === true
+  const shouldRead = shouldReadAgentOptions({ status, entry, loaded, paused })
+
+  useEffect(() => {
+    if (hostId === null || loaded) return
+    readHostAgentOptions(hostId).catch((e: unknown) =>
+      console.warn(`Could not read the agents' options: ${errorMessage(e)}`),
+    )
+  }, [hostId, loaded])
+
+  useEffect(() => {
+    if (!shouldRead) return
+    void readFirstOptions(hostId, status.id)
+  }, [hostId, status.id, shouldRead])
 }
 
 /** The windows whose reset has not passed; an older reading of them no longer holds. */

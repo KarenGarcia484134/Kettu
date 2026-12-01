@@ -804,6 +804,11 @@ function optionalNumber(o: Args, key: string, min: number, max?: number): number
   return o[key] === undefined || o[key] === null ? undefined : wholeNumber(o, key, min, max)
 }
 
+/** True when an optional string argument was omitted, null, or blank whitespace. */
+function isBlankOptional(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === 'string' && value.trim() === '')
+}
+
 function title(o: Args): string {
   const value = o.title
   if (typeof value !== 'string' || value.length === 0 || longer(value, ARTIFACT_TITLE_CHARS)) {
@@ -925,10 +930,9 @@ function edits(o: Args): Edit[] {
   }
   return value.map((item: unknown, i) => {
     const edit = args(item, ['path', 'old_text', 'new_text'])
-    const path =
-      edit.path === undefined || edit.path === null
-        ? ARTIFACT_ENTRY
-        : checkedPath(edit.path, `Edit ${i + 1}`)
+    const path = isBlankOptional(edit.path)
+      ? ARTIFACT_ENTRY
+      : checkedPath(edit.path, `Edit ${i + 1}`)
     if (typeof edit.old_text !== 'string' || edit.old_text.length === 0) {
       throw invalid(`Edit ${i + 1}: old_text must be text that is not empty.`)
     }
@@ -1054,6 +1058,32 @@ function count(n: number, one: string, many: string): string {
 }
 
 // Results.
+
+const MAX_LIST_TEXT_CHARS = 64 * 1024
+const MAX_VERSIONS_IN_TEXT = 100
+
+function boundedLines(
+  header: string,
+  items: readonly string[],
+  moreLabel: (remaining: number) => string,
+  maxItems = items.length,
+): string {
+  if (items.length === 0) return header
+  const lines: string[] = []
+  let used = header.length
+  const cap = Math.min(items.length, maxItems)
+  for (let i = 0; i < cap; i++) {
+    const line = items[i]!
+    if (lines.length > 0 && used + line.length + 1 > MAX_LIST_TEXT_CHARS) {
+      lines.push(moreLabel(items.length - i))
+      return `${header}\n${lines.join('\n')}`
+    }
+    lines.push(line)
+    used += line.length + 1
+  }
+  if (cap < items.length) lines.push(moreLabel(items.length - cap))
+  return `${header}\n${lines.join('\n')}`
+}
 
 function result(text: string, value: Record<string, unknown>): CallToolResult {
   return { content: [{ type: 'text', text }], structuredContent: value }
@@ -1501,8 +1531,7 @@ export class ArtifactTools {
   private async read(caller: Caller, o: Args): Promise<CallToolResult> {
     const artifactId = id(o)
     const version = optionalNumber(o, 'version', 1)
-    const asked =
-      o.path === undefined || o.path === null ? null : checkedPath(o.path, 'read_artifact')
+    const asked = isBlankOptional(o.path) ? null : checkedPath(o.path, 'read_artifact')
     const offset = optionalNumber(o, 'offset', 0) ?? 0
     const limit = optionalNumber(o, 'limit', 1, MAX_READ_CHARS) ?? READ_CHARS
     const reader = this.turn(caller)
@@ -1541,9 +1570,11 @@ export class ArtifactTools {
     const about =
       decoded === null
         ? `${path} is binary (${type}, ${stored.size} bytes) and is not shown`
-        : nextOffset === null
-          ? `${path} follows${offset > 0 ? ` from character ${offset}` : ''}`
-          : `${path} follows from character ${offset} to ${end} of ${decoded.length}; read on from next_offset`
+        : decoded.length === 0
+          ? `${path} is empty`
+          : nextOffset === null
+            ? `${path} follows${offset > 0 ? ` from character ${offset}` : ''}`
+            : `${path} follows from character ${offset} to ${end} of ${decoded.length}; read on from offset ${nextOffset}`
     const canvas = entry === CANVAS_FILE
     const kind = found.type
       ? `a ${found.type.name} in format ${found.type.format}`
@@ -1553,32 +1584,45 @@ export class ArtifactTools {
     const looking =
       viewed.length > 0 ? ` The user is looking at the canvas page ${viewed.join(', ')} now.` : ''
     const places = await placesOf(this.deps.store, found)
-    return result(
+    const files = found.files.map((file) => ({
+      path: file.path,
+      size: file.size,
+      type: artifactFileType(file.path),
+    }))
+    const listedFiles = files
+      .slice(0, LISTED_PATHS)
+      .map((file) => `${file.path} (${file.size} B, ${file.type})`)
+      .join(', ')
+    const extraFiles = files.length > LISTED_PATHS ? ` and ${files.length - LISTED_PATHS} more` : ''
+    const metaLines = [
+      `Files: ${listedFiles}${extraFiles}`,
+      ...(declared.capabilities.length > 0
+        ? [`Capabilities: ${declared.capabilities.join(', ')}`]
+        : []),
+    ]
+    const summary =
       `${artifactId}, "${artifact.title}", version ${n} of ${artifact.head}, ` +
-        `${kind}${filesText(found.files.length)}. ${about}.${looking}` +
-        placesText(artifactId, places, 'Its places'),
-      {
-        id: artifactId,
-        title: artifact.title,
-        version: n,
-        head: artifact.head,
-        pages: found.version.pages,
-        updated_at: iso(artifact.updatedAt),
-        files: found.files.map((file) => ({
-          path: file.path,
-          size: file.size,
-          type: artifactFileType(file.path),
-        })),
-        capabilities: declared.capabilities,
-        path,
-        text,
-        offset,
-        next_offset: nextOffset,
-        type: found.type?.name ?? null,
-        format: found.type?.format ?? null,
-        ...placeFields(artifactId, places),
-      },
-    )
+      `${kind}${filesText(found.files.length)}. ${about}.${looking}` +
+      placesText(artifactId, places, 'Its places')
+    const header = `${summary}\n${metaLines.join('\n')}`
+    const contentText = text !== null && text.length > 0 ? `${header}\n\n${text}` : header
+    return result(contentText, {
+      id: artifactId,
+      title: artifact.title,
+      version: n,
+      head: artifact.head,
+      pages: found.version.pages,
+      updated_at: iso(artifact.updatedAt),
+      files,
+      capabilities: declared.capabilities,
+      path,
+      text,
+      offset,
+      next_offset: nextOffset,
+      type: found.type?.name ?? null,
+      format: found.type?.format ?? null,
+      ...placeFields(artifactId, places),
+    })
   }
 
   private async update(caller: Caller, o: Args): Promise<CallToolResult> {
@@ -1754,7 +1798,7 @@ export class ArtifactTools {
       updated_at: iso(a.updatedAt),
       session: this.sessionName(a.sessionId),
     }))
-    const text =
+    const header =
       matching.length === 0
         ? query === ''
           ? 'No artifacts in this project yet.'
@@ -1762,7 +1806,14 @@ export class ArtifactTools {
         : artifacts.length < matching.length
           ? `${count(matching.length, 'artifact', 'artifacts')}; the newest ${artifacts.length} are listed.`
           : `${count(matching.length, 'artifact', 'artifacts')}, newest first.`
-    return result(text, { artifacts })
+    const lines = artifacts.map(
+      (a) =>
+        `- ${a.id} "${a.title}" (version: ${a.version}, pages: ${a.pages}, updated: ${a.updated_at}, session: ${a.session})`,
+    )
+    return result(
+      boundedLines(header, lines, (remaining) => `... and ${remaining} more artifacts`),
+      { artifacts },
+    )
   }
 
   private async delete(caller: Caller, o: Args): Promise<CallToolResult> {
@@ -1790,8 +1841,18 @@ export class ArtifactTools {
       note: record.note,
       size: record.size,
     }))
+    const header = `${artifactId} has ${count(versions.length, 'version', 'versions')}, newest first.`
+    const lines = versions.map(
+      (v) =>
+        `- v${v.version} (${v.created_at}, author: ${v.author}, size: ${v.size} B)${v.note ? `: ${v.note}` : ''}`,
+    )
     return result(
-      `${artifactId} has ${count(versions.length, 'version', 'versions')}, newest first.`,
+      boundedLines(
+        header,
+        lines,
+        (remaining) => `... and ${remaining} more versions`,
+        MAX_VERSIONS_IN_TEXT,
+      ),
       { versions },
     )
   }
@@ -1862,9 +1923,22 @@ export class ArtifactTools {
       })),
     }))
     const open = all.filter((t) => t.resolvedAt === null).length
-    return result(
+    const header =
       `${artifactId} version ${found.version.version} has ${count(open, 'open thread', 'open threads')}` +
-        `${all.length > open ? ` and ${all.length - open} resolved` : ''}.`,
+      `${all.length > open ? ` and ${all.length - open} resolved` : ''}.`
+    const blocks = threads.map((t) => {
+      const anchor = t.element
+        ? `, <${t.element.tag ?? 'element'}>` +
+          `${t.element.offset !== null ? ` @${t.element.offset}` : ''}` +
+          `${t.element.gone ? ' (gone)' : ''}` +
+          `${t.element.text ? ` "${t.element.text.slice(0, 80)}"` : ''}`
+        : ''
+      const head = `- ${t.thread} (${t.resolved ? 'resolved' : 'open'}, ${t.path}${t.page ? `, ${t.page}` : ''}${anchor})`
+      const notes = t.comments.map((c) => `  [${c.author} at ${c.at}] ${c.text}`)
+      return [head, ...notes].join('\n')
+    })
+    return result(
+      boundedLines(header, blocks, (remaining) => `... and ${remaining} more threads`),
       { version: found.version.version, threads },
     )
   }
@@ -1932,16 +2006,18 @@ export class ArtifactTools {
 
   /** The template `o.template` names, or null when it names none; it must be of the type given. */
   private async templateOf(o: Args): Promise<PluginTemplate | null> {
-    if (o.template === undefined || o.template === null) return null
-    const id = typeof o.template === 'string' ? o.template : ''
-    const found = (await this.deps.templates?.list())?.find((template) => template.id === id)
+    if (isBlankOptional(o.template)) return null
+    const found =
+      typeof o.template === 'string'
+        ? (await this.deps.templates?.list())?.find((template) => template.id === o.template)
+        : undefined
     if (!found || !this.types.get(found.type)) {
       throw invalid(
         `There is no template ${JSON.stringify(o.template).slice(0, 100)}; ` +
           'list_artifact_types lists them.',
       )
     }
-    if (o.type !== undefined && o.type !== null && o.type !== found.type) {
+    if (!isBlankOptional(o.type) && o.type !== found.type) {
       throw invalid(`The template ${found.id} makes a ${found.type}; give that as type.`)
     }
     return found
@@ -1993,7 +2069,7 @@ export class ArtifactTools {
       title: page.title,
     }))
     let text = type.guidance
-    if (o.reference !== undefined && o.reference !== null) {
+    if (!isBlankOptional(o.reference)) {
       const reference = typeof o.reference === 'string' ? o.reference : ''
       if (!Object.hasOwn(type.references, reference)) {
         throw invalid(

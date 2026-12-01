@@ -7,6 +7,7 @@ import type { AgentId, ConfigOption } from '@shared/thread'
 import { errorMessage, host, hostAt } from '@renderer/lib/host'
 import {
   agentKey,
+  clearModePick,
   optionsLoaded,
   optionsOn,
   pickOption,
@@ -166,13 +167,17 @@ function flushPicks(
 
 /** The prepared session for what New session shows; one for anything else is discarded. */
 export function prepareFor(next: PrepareTarget | null): void {
-  target = next
   const current = useAgentOptionsStore.getState().prepared
+  const previousParentId = target?.parentId ?? current?.parentId ?? null
+  const nextParentId = next?.parentId ?? null
+  const parentChanged = previousParentId !== nextParentId
+  target = next
   if (!next) {
-    if (current) discardPrepared()
+    if (current) discardPrepared({ keepMode: !parentChanged })
     return
   }
-  if (current && current.key !== keyOf(next)) discardPrepared()
+  if (current && current.key !== keyOf(next)) discardPrepared({ keepMode: !parentChanged })
+  if (parentChanged) clearModePick(next.hostId, next.agentId)
   void prepare(next)
 }
 
@@ -186,25 +191,37 @@ export async function prepare(t: PrepareTarget, replace = false): Promise<void> 
     key,
     hostId: t.hostId,
     agentId: t.agentId,
+    parentId: t.parentId,
     summary: current?.key === key ? current.summary : null,
     opening: true,
     error: null,
   })
   const picks = picksOf(useAgentOptionsStore.getState(), t.hostId, t.agentId)
   try {
-    const summary = await host('sessions.prepare', {
+    const prepareParams = {
       agentId: t.agentId,
       projectPath: t.projectPath,
       ...(t.parentId ? { parentId: t.parentId } : {}),
       ...(picks && Object.keys(picks).length > 0 ? { options: picks } : {}),
       ...(replace ? { replace: true } : {}),
-    })
+    }
+    const summary = await (t.projectPath === null && !t.parentId && t.hostId !== null
+      ? hostAt(t.hostId, 'sessions.prepare', prepareParams)
+      : host('sessions.prepare', prepareParams))
     if (token !== prepareToken || useAgentOptionsStore.getState().prepared?.key !== key) {
       // Left for another agent or folder meanwhile, or superseded by a newer prepare/discard.
       discard(summary.id)
       return
     }
-    setPrepared({ key, hostId: t.hostId, agentId: t.agentId, summary, opening: false, error: null })
+    setPrepared({
+      key,
+      hostId: t.hostId,
+      agentId: t.agentId,
+      parentId: t.parentId,
+      summary,
+      opening: false,
+      error: null,
+    })
     for (const [optionId, value] of Object.entries(picks ?? {}))
       settlePick(t.hostId, t.agentId, optionId, value)
     // Picks made while it opened go to it now, serialized in dependency order.
@@ -224,23 +241,24 @@ function discard(sessionId: string): void {
 }
 
 /** Removes the window's prepared session; the next use of New session prepares another. */
-export function discardPrepared(): void {
+export function discardPrepared(options?: { keepMode?: boolean }): void {
   prepareToken += 1
   const current = useAgentOptionsStore.getState().prepared
-  keepDraftOptions(current)
+  keepDraftOptions(current, options?.keepMode ?? true)
   setPrepared(null)
   if (current?.summary) discard(current.summary.id)
 }
 
-function keepDraftOptions(current: PreparedState | null): void {
+function keepDraftOptions(current: PreparedState | null, keepMode = true): void {
   const config = current?.summary?.prepared?.config
   if (!current || !config) return
+  const kept = keepMode ? config : config.filter((option) => option.category !== 'mode')
   const key = agentKey(current.hostId, current.agentId)
   useAgentOptionsStore.setState((s) => ({
     picks: {
       ...s.picks,
       [key]: {
-        ...Object.fromEntries(config.map((option) => [option.id, option.value])),
+        ...Object.fromEntries(kept.map((option) => [option.id, option.value])),
         ...s.picks[key],
       },
     },
@@ -506,6 +524,11 @@ const setFirstRead = (hostId: string | null, agentId: AgentId, read: FirstRead |
     else delete firstReads[key]
     return { firstReads }
   })
+
+/** Clears any recorded first-read state so a newly added or reconfigured agent can probe again. */
+export function clearFirstRead(hostId: string | null, agentId: AgentId): void {
+  setFirstRead(hostId, agentId, null)
+}
 
 /**
  * Reads the options of an agent whose own defaults are not cached, while New session has no

@@ -156,6 +156,7 @@ import type {
   PullRequest,
   PullRequestStackLookup,
   PullRequestState,
+  PushTag,
   ProjectWorktreeSettings,
   ReferenceLookup,
   ProjectRepositorySource,
@@ -561,7 +562,7 @@ export type InstallNeed =
   // `minimum` is the harness's own, such as 22.19.0; `found` the version on PATH.
   | { kind: 'node'; minimum: string | null; found: string | null; ok: boolean }
   | { kind: 'npm'; ok: boolean }
-  | { kind: 'uv'; ok: boolean }
+  | { kind: 'uv'; minimum?: string | null; found?: string | null; ok: boolean }
 
 /** What one way of installing a harness brings, which the install window shows before it runs. */
 export interface InstallDetails {
@@ -682,6 +683,8 @@ export interface AgentStatus {
   balance?: AgentProvider['usage']
   balances?: ProviderBalance[]
   limitsReason?: LimitsReason
+  /** True when the user turned off plan-limit reading for this agent in Settings; absent on older hosts. */
+  limitsOff?: boolean
   /** Its sign-in and session history are shared with the vendor's own apps (Antigravity). */
   sharesSignIn?: boolean
   /** Antigravity account isolation state and fallback CLI commands; absent for other harnesses. */
@@ -1779,6 +1782,9 @@ export interface HostContract {
   // A Windows host's drives that answer now, by their roots (`C:\`), to go up past a drive's root;
   // other systems list none. Older hosts lack it, as their info's `drives` says.
   'paths.drives': { params: void; result: string[] }
+  // Creates a single new folder named `name` directly inside `parent` on the host. Older hosts
+  // lack it, as their info's `mkdir` says.
+  'paths.mkdir': { params: { parent: string; name: string }; result: { path: string } }
   // 省略 `since` 时保持兼容返回全量数组；传入 `since` 时返回增量同步结构（含当前修订号与删除墓碑）。
   'sessions.list': {
     params: { projectPath?: string; since?: number }
@@ -1804,6 +1810,9 @@ export interface HostContract {
       role?: string
       // Optional explicit session title (used by remote Bot work dispatches).
       title?: string
+      // Optional BCP 47 UI language tag of the client sending the first message, used for
+      // auto-generated session titles; older clients omit it and fall back to the host locale.
+      language?: string
       // Optional permission ceiling enforced on the session (e.g. remote Bot work sessions).
       scope?: PermissionScope
       // Optional Bot ownership metadata for remote Bot work sessions (`origin: 'bot_work'`).
@@ -1835,6 +1844,8 @@ export interface HostContract {
   // Bots: persistent coordinators, external channels, and dispatch ledger.
   'bots.list': { params: void; result: BotList }
   'bots.get': { params: { botId: string }; result: BotView }
+  /** Reports which Bot workbench this port currently shows (null when viewing another page). */
+  'bots.show': { params: { botId: string | null }; result: void }
   'bots.create': { params: BotDraft; result: BotView }
   'bots.update': { params: { botId: string; changes: BotChanges }; result: BotView }
   'bots.delete': { params: { botId: string; keepSessions?: boolean }; result: void }
@@ -2079,6 +2090,8 @@ export interface HostContract {
       // The first step's agent and its option values, as the session runs them.
       agentId?: AgentId
       options?: Record<string, string | boolean>
+      // Optional BCP 47 UI language tag of the client starting the task, for auto-generated titles.
+      language?: string
     }
     result: WorkflowSuggestion
   }
@@ -2214,8 +2227,9 @@ export interface HostContract {
   'sessions.outputs': { params: { sessionId: string }; result: SessionOutputs }
   // Summarizes the messages without a title; empty while a summary of the session runs.
   'sessions.outlineTitles': { params: { sessionId: string }; result: { titles: OutlineTitle[] } }
-  // Translates a displayed thinking summary into `language` (a BCP 47 tag) using the lightweight
-  // task model without mutating the stored thread entry.
+  // Translates a displayed thinking summary into `language` (a BCP 47 tag) using the configured
+  // thinking translation model (or falling back to the lightweight task model) without mutating
+  // the stored thread entry.
   'sessions.translateThought': {
     params: {
       sessionId: string
@@ -2223,13 +2237,16 @@ export interface HostContract {
       text: string
       language: string
     }
-    result: { translation: string; agent: string }
+    result: { translation: string; agent: string; model?: string | null }
   }
   'sessions.watch': { params: { sessionId: string }; result: void }
   'sessions.unwatch': { params: { sessionId: string }; result: void }
   // The sessions a port shows in front, none for a page; a turn that ends out of view is unread.
   'sessions.show': { params: { sessionIds: string[] }; result: void }
-  'sessions.prompt': { params: { sessionId: string; content: UserContent[] }; result: void }
+  'sessions.prompt': {
+    params: { sessionId: string; content: UserContent[]; language?: string }
+    result: void
+  }
   // The user started typing in it: a Claude Code session whose agent was let go attaches now, so
   // the message need not wait for its start. Nothing is sent; unused, it is let go again.
   'sessions.attachEarly': { params: { sessionId: string }; result: void }
@@ -2336,6 +2353,7 @@ export interface HostContract {
       content: UserContent[]
       options?: Record<string, string | boolean>
       summarize?: boolean
+      language?: string
     }
     result: void
   }
@@ -2354,6 +2372,7 @@ export interface HostContract {
       content: UserContent[]
       mode?: string
       title?: string
+      language?: string
     }
     result: SessionSummary
   }
@@ -2367,7 +2386,12 @@ export interface HostContract {
   'sessions.contextEstimates': { params: { sessionId: string }; result: ContextEstimates | null }
   'sessions.queue': {
     /** `comments` for a message built from comments on passages, which its queue row shows. */
-    params: { sessionId: string; content: UserContent[]; comments?: QueuedComments }
+    params: {
+      sessionId: string
+      content: UserContent[]
+      comments?: QueuedComments
+      language?: string
+    }
     result: { itemId: string | null } // null when it was sent at once
   }
   /**
@@ -2448,10 +2472,15 @@ export interface HostContract {
   'git.unwatch': { params: { projectPath: string; watcher?: string }; result: void }
   'git.fetch': { params: { projectPath: string }; result: GitOperation }
   'git.pull': { params: { projectPath: string }; result: GitOperation }
-  // Publishes the branch when it has no upstream.
+  // Publishes the branch when it has no upstream; optional tags push atomically with the branch.
   'git.push': {
-    params: { projectPath: string; remote: string; branch: string }
+    params: { projectPath: string; remote: string; branch: string; tags?: string[] }
     result: GitOperation
+  }
+  // On-demand detection of local tags on unpushed commits missing from the target remote.
+  'git.pushTags': {
+    params: { projectPath: string; remote: string; branch?: string }
+    result: PushTag[]
   }
   'git.publish': {
     params: { projectPath: string; name: string; visibility: RepositoryVisibility }
@@ -2493,7 +2522,10 @@ export interface HostContract {
     result: GitOperation
   }
   // Pushes the branch, which has no upstream yet, to one of the repository's remotes and tracks it.
-  'git.publishBranch': { params: { projectPath: string; remote: string }; result: GitOperation }
+  'git.publishBranch': {
+    params: { projectPath: string; remote: string; tags?: string[] }
+    result: GitOperation
+  }
   // Commits the files' working tree changes, paths relative to the repository root, and nothing else.
   'git.commitChanges': {
     params: { projectPath: string; message: string; paths: string[] }
@@ -3116,6 +3148,7 @@ export const HOST_METHODS = [
   'projects.setWorktreeSettings',
   'paths.complete',
   'paths.drives',
+  'paths.mkdir',
   'sessions.list',
   'sessions.create',
   'sessions.prepare',
@@ -3207,6 +3240,7 @@ export const HOST_METHODS = [
   'routines.markSeen',
   'bots.list',
   'bots.get',
+  'bots.show',
   'bots.create',
   'bots.update',
   'bots.delete',
@@ -3290,6 +3324,7 @@ export const HOST_METHODS = [
   'git.fetch',
   'git.pull',
   'git.push',
+  'git.pushTags',
   'git.publish',
   'git.createPullRequest',
   'git.commit',

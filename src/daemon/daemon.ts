@@ -79,7 +79,7 @@ import {
 import { proxiedFetch } from './proxy'
 import { keyPath } from './paths'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
-import { DaemonSignIn } from './sign-in'
+import { DaemonUpdater } from './remote-updater'
 import { readSshPort, writeSshPort } from './ssh-port'
 
 const log = createLogger('daemon')
@@ -486,20 +486,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   }
   delete hostEnv[SERVICE_ENV]
   const reportShelf = new ReportShelf(reportsFolder(options.dataPath))
-  let signIn: DaemonSignIn | null = null
-  try {
-    signIn = new DaemonSignIn(
-      new AccountApi(
-        accountBaseUrl(options.env),
-        proxiedFetch(() => settings.get().proxy, options.env),
-      ),
-      accountFile(options.dataPath),
-      NO_SYSTEM_ENCRYPTION,
-      (message) => log.warn(message),
-    )
-  } catch (error) {
-    log.warn(`Problem reports cannot be submitted: ${(error as Error).message}`)
-  }
   // The data folder is the user's alone, which is all that guards the keys without encryption.
   const marketKeys = await MarketKeys.load({
     file: marketKeysFile(options.dataPath),
@@ -620,6 +606,29 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       changed: () => running.relayChanged(),
       check: checkRelayHere,
     })
+  const updater = new DaemonUpdater({
+    version: options.version,
+    bundleDir: options.bundleDir,
+    service: options.env[SERVICE_ENV] === '1',
+    env: options.env,
+    releaseOptions: () => {
+      const current = settings.get()
+      return { cloudEnabled: current.cloud.enabled, source: current.updates.source }
+    },
+    fetch: ((input, init) =>
+      proxiedFetch(() => settings.get().proxy, options.env)(
+        String(input),
+        init ?? {},
+      )) as typeof fetch,
+    busyWork: async (timeoutMs) => {
+      const [sessions, terminals] = await Promise.all([
+        running.busySessions(timeoutMs),
+        running.busyTerminals(timeoutMs),
+      ])
+      return { sessions, terminals }
+    },
+    onChanged: (next) => admin?.updatesChanged(next),
+  })
   admin = await startDaemonAdmin({
     dataPath: options.dataPath,
     version: options.version,
@@ -628,6 +637,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     env: options.env,
     marketKeys,
     useOwnRelay: useOwn,
+    updates: updater,
     report: async (request) =>
       bundleForDevice(
         await daemonReport(
@@ -640,8 +650,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       ),
     submitReport: async (ref) => {
       const shelved = reportShelf.get(ref)
-      if (!shelved?.request || !signIn) return { ok: false, reason: 'failed' }
-      return submitBundle(shelved.file, shelved.request.description, options.version, signIn)
+      if (!shelved?.request || !account) return { ok: false, reason: 'failed' }
+      // Reuse the daemon's single Account instance so report submission shares its single-flight
+      // refresh lock and never races with relay/market token rotations.
+      return submitBundle(shelved.file, shelved.request.description, options.version, account)
     },
     diagnostics: {
       status: () => daemonDiagnosticsStatus(),
@@ -754,6 +766,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       stopped ??= (async () => {
         stopping = true
         log.info('Stopping')
+        updater.stop()
         relayToken?.stop()
         account?.stop()
         await running.stop()

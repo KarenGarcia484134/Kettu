@@ -587,9 +587,12 @@ describe('ThoughtSummaryView and thought translation store', () => {
     pending.resolve({ translation: translated, agent: 'Claude Code' })
     await flushMicrotasks()
 
-    // Translation renders with explicit "译文" label and Original / Translation toggle.
+    // Translation renders with explicit "译文" label, source agent, and Original / Translation toggle.
     expect(findByAttr(container, 'data-markdown')?.textContent).toBe(translated)
     expect(findByAttr(container, 'data-thought-translated-badge')?.textContent).toBe('译文')
+    expect(findByAttr(container, 'data-thought-translated-source')?.textContent).toBe(
+      '由 Claude Code 翻译',
+    )
     const originalBtn = findByAttr(container, 'data-thought-view', 'original')!
     const translationBtn = findByAttr(container, 'data-thought-view', 'translation')!
     expect(originalBtn.textContent).toBe('原文')
@@ -609,12 +612,16 @@ describe('ThoughtSummaryView and thought translation store', () => {
     clickNode(originalBtn)
     expect(findByAttr(container, 'data-markdown')?.textContent).toBe(original)
     expect(findByAttr(container, 'data-thought-translated-badge')).toBeUndefined()
+    expect(findByAttr(container, 'data-thought-translated-source')).toBeUndefined()
     expect(originalBtn.getAttribute('aria-pressed')).toBe('true')
     expect(requester).toHaveBeenCalledTimes(1)
 
     clickNode(translationBtn)
     expect(findByAttr(container, 'data-markdown')?.textContent).toBe(translated)
     expect(findByAttr(container, 'data-thought-translated-badge')?.textContent).toBe('译文')
+    expect(findByAttr(container, 'data-thought-translated-source')?.textContent).toBe(
+      '由 Claude Code 翻译',
+    )
     expect(requester).toHaveBeenCalledTimes(1)
   })
 
@@ -733,6 +740,132 @@ describe('ThoughtSummaryView and thought translation store', () => {
     expect(findByAttr(container, 'data-thought-error')).toBeUndefined()
     expect(findByAttr(container, 'data-markdown')?.textContent).toBe('重试后的译文。')
     expect(findByAttr(container, 'data-thought-translated-badge')?.textContent).toBe('Translated')
+    expect(findByAttr(container, 'data-thought-translated-source')?.textContent).toBe(
+      'by Claude Code',
+    )
+    expect(findByAttr(container, 'data-thought-translated-source')?.getAttribute('title')).toBe(
+      'by Claude Code',
+    )
+  })
+
+  it('omits the translation source caption when the returned agent name is blank', async () => {
+    const requester = vi.fn<ThoughtTranslateRequester>(async () => ({
+      translation: 'Translated summary.',
+      agent: '   ',
+    }))
+
+    flushSync(() => {
+      root!.render(
+        createElement(ThoughtSummaryView, {
+          sessionId: 's1',
+          entryId: 't1',
+          markdown: 'Original summary.',
+          streaming: false,
+          maxHeight: 180,
+          requester,
+        }),
+      )
+    })
+
+    clickNode(findByAttr(container, 'data-thought-translate')!)
+    await flushMicrotasks()
+
+    expect(findByAttr(container, 'data-thought-translated-badge')?.textContent).toBe('Translated')
+    expect(findByAttr(container, 'data-thought-translated-source')).toBeUndefined()
+  })
+
+  it('displays the actual resolved translation model alongside the agent in en and zh-CN (#3485)', async () => {
+    const requester = vi.fn<ThoughtTranslateRequester>(async () => ({
+      translation: 'Translated with dedicated model.',
+      agent: 'Codex',
+      model: 'GPT-5.5 mini',
+    }))
+
+    flushSync(() => {
+      root!.render(
+        createElement(ThoughtSummaryView, {
+          sessionId: 's1',
+          entryId: 't-model',
+          markdown: 'Original reasoning text.',
+          streaming: false,
+          maxHeight: 180,
+          requester,
+        }),
+      )
+    })
+
+    clickNode(findByAttr(container, 'data-thought-translate')!)
+    await flushMicrotasks()
+
+    const enSource = findByAttr(container, 'data-thought-translated-source')
+    expect(enSource?.textContent).toBe('by Codex · GPT-5.5 mini')
+    expect(enSource?.getAttribute('title')).toBe('by Codex · GPT-5.5 mini')
+
+    await i18n.changeLanguage('zh-CN')
+    flushSync(() => {
+      root!.render(
+        createElement(ThoughtSummaryView, {
+          sessionId: 's1',
+          entryId: 't-model',
+          markdown: 'Original reasoning text.',
+          streaming: false,
+          maxHeight: 180,
+          requester,
+        }),
+      )
+    })
+    clickNode(findByAttr(container, 'data-thought-translate')!)
+    await flushMicrotasks()
+
+    const zhSource = findByAttr(container, 'data-thought-translated-source')
+    expect(zhSource?.textContent).toBe('由 Codex · GPT-5.5 mini 翻译')
+    expect(zhSource?.getAttribute('title')).toBe('由 Codex · GPT-5.5 mini 翻译')
+
+    // Avoid repeating identical agent/model labels and support model-only attribution.
+    await i18n.changeLanguage('en')
+    const sameLabelRequester = vi.fn<ThoughtTranslateRequester>(async () => ({
+      translation: 'Same label translation.',
+      agent: 'Codex',
+      model: 'codex',
+    }))
+    flushSync(() => {
+      root!.render(
+        createElement(ThoughtSummaryView, {
+          sessionId: 's1',
+          entryId: 't-same',
+          markdown: 'Same label thought.',
+          streaming: false,
+          maxHeight: 180,
+          requester: sameLabelRequester,
+        }),
+      )
+    })
+    clickNode(findByAttr(container, 'data-thought-translate')!)
+    await flushMicrotasks()
+    expect(findByAttr(container, 'data-thought-translated-source')?.textContent).toBe('by Codex')
+
+    const modelOnlyRequester = vi.fn<ThoughtTranslateRequester>(async () => ({
+      translation: 'Model-only translation.',
+      agent: ' ',
+      model: 'Claude Haiku 4',
+    }))
+    flushSync(() => {
+      root!.render(
+        createElement(ThoughtSummaryView, {
+          sessionId: 's1',
+          entryId: 't-model-only',
+          markdown: 'Model-only thought.',
+          streaming: false,
+          maxHeight: 180,
+          requester: modelOnlyRequester,
+        }),
+      )
+    })
+    clickNode(findByAttr(container, 'data-thought-translate')!)
+    await flushMicrotasks()
+    expect(findByAttr(container, 'data-thought-translated-source')?.textContent).toBe(
+      'by Claude Haiku 4',
+    )
   })
 
   it('wires ThoughtBody, ThoughtEntry and StepCard to the shared translation store via host RPC', async () => {

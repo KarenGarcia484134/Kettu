@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { StarLine } from '@renderer/features/github-star/star-prompts'
 import type { KettuRole, Project, SessionSummary, StartNotice } from '@shared/agent-host'
+import { resolveInheritedParentMode } from '@shared/permission-modes'
 import type { AgentId, SlashCommand, UserContent } from '@shared/thread'
 import { usableWorkflow, type Workflow, type WireWorkflowEntry } from '@shared/workflow'
 import { limitsForModel } from '@shared/plan-limits'
@@ -158,6 +159,7 @@ import { WorktreeMenu, WorktreeNote } from './new-session/worktree-menu'
 import { ParentLink } from './session-header'
 import { ColumnScroller } from './session-states'
 import { TurnDots } from './turn-dots'
+import { useSessionView } from './use-thread'
 import { isPhoneWindow } from '@renderer/features/shell/narrow'
 
 /**
@@ -195,7 +197,7 @@ export function NewSessionView({
     !parent && !noProject && !!project && !!startPath && isFolderMissing(project, startPath)
   // Side panel tools require an existing project folder (or the parent session's folder).
   const toolsPath = startPath && (parent || !folderMissing) ? startPath : null
-  const hostId = startPath === null ? (noProject ? null : chosenHost) : hostOfPath(startPath)
+  const hostId = startPath === null ? chosenHost : hostOfPath(startPath)
   const installed = useAgentsStore((s) => {
     // This computer's agents are read after launch; until then the chosen agent stands.
     if (hostId === null && !s.loaded) return !!chosenId
@@ -458,7 +460,23 @@ function DraftComposer({
   const canSend = workflow
     ? !!agentId && !!taskProject && holdsMessage && !held && attachments.length === 0 && !firstOff
     : !!agentId && ready && holdsMessage && !held && !branchHeld && !noWorktreeRepos
-  const config = useStartConfig(agentId, undefined, hostId)
+  const parentConfig = useSessionView(parent?.id ?? '')?.config
+  const cachedEntry = useAgentOptionsStore((s) =>
+    agentId ? optionsOn(s, hostId)[agentId] : undefined,
+  )
+  const inheritedMode = useMemo(
+    () =>
+      parent && agentId && parentConfig
+        ? resolveInheritedParentMode({
+            parentAgentId: parent.agentId,
+            parentConfig,
+            targetAgentId: agentId,
+            targetConfig: cachedEntry?.config,
+          })
+        : null,
+    [parent, agentId, parentConfig, cachedEntry?.config],
+  )
+  const config = useStartConfig(agentId, undefined, hostId, inheritedMode)
   // The role chosen for the next session, which a workflow's steps replace with their own.
   const roles = useKettuRoles(hostId)
   const roleRef = useRoleChoice((s) => s.ref)
@@ -580,7 +598,11 @@ function DraftComposer({
       // cannot adopt it (such as new worktrees or roles) keep one-off choices like permission mode.
       const options =
         entry || preparedList
-          ? startValues(entry, picks, { startMode: true, prepared: preparedList })
+          ? startValues(entry, picks, {
+              startMode: true,
+              inheritedMode,
+              prepared: preparedList,
+            })
           : null
       if (workflow) {
         // A step session works in the mode Kettu gives steps, so the tray's mode stays behind.
@@ -624,6 +646,7 @@ function DraftComposer({
         preparedId,
         worktree,
         role?.ref ?? null,
+        hostId,
       )
     } finally {
       sending.current = false

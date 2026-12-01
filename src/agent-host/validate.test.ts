@@ -665,6 +665,35 @@ describe('createValidators', () => {
     rejects(() => windows['paths.drives']({ letters: ['C', 'D'] }))
   })
 
+  it('validates paths.mkdir parent path and single folder name on POSIX and Windows', () => {
+    expect(posix['paths.mkdir']({ parent: '/Users/me', name: 'new-app' })).toEqual({
+      parent: '/Users/me',
+      name: 'new-app',
+    })
+    expect(posix['paths.mkdir']({ parent: '~', name: 'notes' })).toEqual({
+      parent: '~',
+      name: 'notes',
+    })
+    rejects(() => posix['paths.mkdir']({ parent: 'relative', name: 'app' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me\0', name: 'app' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me', name: '' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me', name: '   ' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me', name: '.' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me', name: '..' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me', name: 'a/b' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me', name: 'a\\b' }))
+    rejects(() => posix['paths.mkdir']({ parent: '/Users/me', name: 'bad\0name' }))
+
+    expect(windows['paths.mkdir']({ parent: 'C:\\Users\\me', name: 'new-app' })).toEqual({
+      parent: 'C:\\Users\\me',
+      name: 'new-app',
+    })
+    rejects(() => windows['paths.mkdir']({ parent: '/posix', name: 'app' }))
+    rejects(() => windows['paths.mkdir']({ parent: 'C:\\Users\\me', name: 'CON' }))
+    rejects(() => windows['paths.mkdir']({ parent: 'C:\\Users\\me', name: 'bad:name' }))
+    rejects(() => windows['paths.mkdir']({ parent: 'C:\\Users\\me', name: 'trailing.' }))
+  })
+
   it('requires an absolute project path to archive or unarchive a project', () => {
     for (const method of ['projects.archive', 'projects.unarchive'] as const) {
       expect(posix[method]({ path: '/Users/me/app' })).toEqual({ path: '/Users/me/app' })
@@ -1193,6 +1222,22 @@ describe('createValidators', () => {
     rejects(() => write({ projectPath: '/p', path: '/etc/hosts', text: 'x', version: null }))
     rejects(() =>
       write({ projectPath: '/p', path: 'a.ts', text: 'x'.repeat(1024 * 1024 + 1), version: null }),
+    )
+    expect(
+      write({
+        projectPath: '/p',
+        path: 'report.html',
+        text: 'x'.repeat(2_500_000),
+        version: null,
+      }),
+    ).toMatchObject({ path: 'report.html', version: null })
+    rejects(() =>
+      write({
+        projectPath: '/p',
+        path: 'report.html',
+        text: 'x'.repeat(10_000_001),
+        version: null,
+      }),
     )
   })
 
@@ -1909,6 +1954,82 @@ describe('computer use requests', () => {
     rejects(() => posix['git.graph']({ projectPath: '/p', skip: '0' }))
   })
 
+  it('validates git.pushTags and optional tag names on git.push / git.publishBranch', () => {
+    expect(posix['git.pushTags']({ projectPath: '/p', remote: 'origin' })).toEqual({
+      projectPath: '/p',
+      remote: 'origin',
+    })
+    expect(
+      posix['git.pushTags']({ projectPath: '/p', remote: 'origin', branch: 'main', extra: 1 }),
+    ).toEqual({
+      projectPath: '/p',
+      remote: 'origin',
+      branch: 'main',
+    })
+    rejects(() => posix['git.pushTags']({ projectPath: '/p', remote: '-origin' }))
+    rejects(() => posix['git.pushTags']({ projectPath: '/p', remote: 'origin', branch: '-main' }))
+
+    expect(
+      posix['git.push']({
+        projectPath: '/p',
+        remote: 'origin',
+        branch: 'main',
+        tags: ['v1.0.0', 'v1.0.0', 'release/v1.0.1+build.2'],
+      }),
+    ).toEqual({
+      projectPath: '/p',
+      remote: 'origin',
+      branch: 'main',
+      tags: ['v1.0.0', 'release/v1.0.1+build.2'],
+    })
+    expect(
+      posix['git.publishBranch']({
+        projectPath: '/p',
+        remote: 'origin',
+        tags: ['v2.0.0'],
+      }),
+    ).toEqual({
+      projectPath: '/p',
+      remote: 'origin',
+      tags: ['v2.0.0'],
+    })
+    expect(posix['git.push']({ projectPath: '/p', remote: 'origin', branch: 'main' })).toEqual({
+      projectPath: '/p',
+      remote: 'origin',
+      branch: 'main',
+    })
+    rejects(() =>
+      posix['git.push']({
+        projectPath: '/p',
+        remote: 'origin',
+        branch: 'main',
+        tags: ['--force'],
+      }),
+    )
+    rejects(() =>
+      posix['git.push']({
+        projectPath: '/p',
+        remote: 'origin',
+        branch: 'main',
+        tags: ['v1:refs/heads/main'],
+      }),
+    )
+    rejects(() =>
+      posix['git.publishBranch']({
+        projectPath: '/p',
+        remote: 'origin',
+        tags: 'v1.0.0',
+      }),
+    )
+    rejects(() =>
+      posix['git.publishBranch']({
+        projectPath: '/p',
+        remote: 'origin',
+        tags: Array.from({ length: 201 }, (_, i) => `v1.0.${i}`),
+      }),
+    )
+  })
+
   it('takes what became of a drafted problem report', () => {
     const sent = { kind: 'sent', reportId: 'R-7K2F' }
     expect(
@@ -2430,6 +2551,137 @@ describe('worktree requests', () => {
     )
   })
 
+  it('accepts optional BCP 47 language on session and task start/prompt methods and rejects invalid tags', () => {
+    expect(
+      posix['sessions.create']({
+        agentId: 'codex',
+        projectPath: '/repo',
+        prompt: [{ type: 'text', text: 'hello' }],
+        language: 'zh-CN',
+      }),
+    ).toEqual({
+      agentId: 'codex',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: 'hello' }],
+      language: 'zh-CN',
+    })
+    expect(
+      posix['sessions.create']({
+        agentId: 'codex',
+        projectPath: '/repo',
+      }),
+    ).toEqual({
+      agentId: 'codex',
+      projectPath: '/repo',
+    })
+    expect(
+      posix['sessions.prompt']({
+        sessionId: 's1',
+        content: [{ type: 'text', text: 'hello' }],
+        language: 'en',
+      }),
+    ).toEqual({
+      sessionId: 's1',
+      content: [{ type: 'text', text: 'hello' }],
+      language: 'en',
+    })
+    expect(
+      posix['sessions.queue']({
+        sessionId: 's1',
+        content: [{ type: 'text', text: 'hello' }],
+        language: 'zh-CN',
+      }),
+    ).toEqual({
+      sessionId: 's1',
+      content: [{ type: 'text', text: 'hello' }],
+      language: 'zh-CN',
+    })
+    expect(
+      posix['sessions.switchAgent']({
+        sessionId: 's1',
+        agentId: 'codex',
+        content: [{ type: 'text', text: 'hello' }],
+        language: 'zh-CN',
+      }),
+    ).toEqual({
+      sessionId: 's1',
+      agentId: 'codex',
+      content: [{ type: 'text', text: 'hello' }],
+      language: 'zh-CN',
+    })
+    expect(
+      posix['sessions.delegate']({
+        sessionId: 's1',
+        agentId: 'codex',
+        content: [{ type: 'text', text: 'hello' }],
+        language: 'zh-CN',
+      }),
+    ).toEqual({
+      sessionId: 's1',
+      agentId: 'codex',
+      content: [{ type: 'text', text: 'hello' }],
+      language: 'zh-CN',
+    })
+    expect(
+      posix['tasks.start']({
+        projectPath: '/repo',
+        workflowId: 'reviewed',
+        text: 'Ship feature',
+        pace: 'balanced',
+        agentId: 'codex',
+        language: 'zh-CN',
+      }),
+    ).toMatchObject({ language: 'zh-CN' })
+    expect(
+      posix['workflows.answerSuggestion']({
+        id: 'wfs-aaaaaaaaaaaa',
+        answer: 'start',
+        language: 'zh-CN',
+      }),
+    ).toEqual({
+      id: 'wfs-aaaaaaaaaaaa',
+      answer: 'start',
+      language: 'zh-CN',
+    })
+
+    for (const bad of ['', 'zh_CN; rm -rf /', 'zh\nCN', 'a'.repeat(36), 123]) {
+      rejects(() =>
+        posix['sessions.create']({ agentId: 'codex', projectPath: '/repo', language: bad }),
+      )
+      rejects(() =>
+        posix['sessions.prompt']({
+          sessionId: 's1',
+          content: [{ type: 'text', text: 'hi' }],
+          language: bad,
+        }),
+      )
+      rejects(() =>
+        posix['sessions.queue']({
+          sessionId: 's1',
+          content: [{ type: 'text', text: 'hi' }],
+          language: bad,
+        }),
+      )
+      rejects(() =>
+        posix['tasks.start']({
+          projectPath: '/repo',
+          workflowId: 'reviewed',
+          text: 'Ship feature',
+          pace: 'balanced',
+          agentId: 'codex',
+          language: bad,
+        }),
+      )
+      rejects(() =>
+        posix['workflows.answerSuggestion']({
+          id: 'wfs-aaaaaaaaaaaa',
+          answer: 'start',
+          language: bad,
+        }),
+      )
+    }
+  })
+
   it('validates sessions.recordRemoteDelegation payloads strictly', () => {
     const valid = posix['sessions.recordRemoteDelegation']
     expect(
@@ -2925,5 +3177,62 @@ describe('worktree requests', () => {
     )
     // autofix.retry must enforce the same strict PR URL check (L-6).
     rejects(() => posix['autofix.retry']({ prUrl: 'https://github.com/acme/kettu/pull/0' }))
+  })
+
+  it('validates bots.sendMain with text, attachment-only content, and empty-message rejection (#3221)', () => {
+    const attachmentRef = {
+      type: 'ref' as const,
+      ref: { kind: 'attachment' as const, attachment: { id: 'att-img-1' } },
+    }
+    expect(
+      posix['bots.sendMain']({
+        botId: 'bot-aabbcc112233',
+        text: '',
+        content: [attachmentRef],
+      }),
+    ).toMatchObject({
+      botId: 'bot-aabbcc112233',
+      text: '',
+      content: [
+        {
+          type: 'ref',
+          ref: { kind: 'attachment', attachment: { id: 'att-img-1' } },
+        },
+      ],
+    })
+    expect(
+      posix['bots.sendMain']({
+        botId: 'bot-aabbcc112233',
+        text: 'Inspect this screenshot',
+        content: [{ type: 'text', text: 'Inspect this screenshot' }, attachmentRef],
+      }),
+    ).toMatchObject({
+      botId: 'bot-aabbcc112233',
+      text: 'Inspect this screenshot',
+    })
+    // Empty text without structured content must be rejected so no blank main session is created.
+    rejects(() =>
+      posix['bots.sendMain']({
+        botId: 'bot-aabbcc112233',
+        text: '   ',
+      }),
+    )
+    rejects(() =>
+      posix['bots.sendMain']({
+        botId: 'bot-aabbcc112233',
+        text: '',
+        content: [],
+      }),
+    )
+  })
+
+  it('validates bots.show with a bounded botId or null (#3473)', () => {
+    expect(posix['bots.show']({ botId: 'bot-aabbcc112233' })).toEqual({
+      botId: 'bot-aabbcc112233',
+    })
+    expect(posix['bots.show']({ botId: null })).toEqual({ botId: null })
+    rejects(() => posix['bots.show']({ botId: '' }))
+    rejects(() => posix['bots.show']({}))
+    rejects(() => posix['bots.show']({ botId: 123 }))
   })
 })

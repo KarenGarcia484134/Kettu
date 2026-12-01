@@ -8,7 +8,7 @@ export type AppEvent =
   | { kind: 'close-side-tab' } // Mod+W with the side panel used last
   | { kind: 'close-bottom-terminal-tab' } // Mod+W with the bottom terminal dock used last
   | { kind: 'new-browser-tab' } // Mod+T with the browser used last
-  | { kind: 'insert-into-composer'; sessionId: string | null; text: string }
+  | { kind: 'insert-into-composer'; sessionId: string | null; text: string; paneId?: string | null }
   // Inline text (such as a dragged GitHub reference) inserted right after the active caret.
   | { kind: 'insert-at-caret'; sessionId: string | null; text: string }
   // A mention, such as a terminal's, put after the text of the composer of `draft`.
@@ -23,6 +23,7 @@ export type AppEvent =
   | { kind: 'add-attachments' } // Mod+U: the composer's Add files or photos…
   | { kind: 'open-add-menu' } // Mod+Shift+A: the composer's plus menu
   | { kind: 'find-in-session' } // Mod+F: the find bar of the session in focus
+  | { kind: 'toggle-prompt-jump' } // Mod+Shift+J: the prompt jump directory of the session in focus
   | { kind: 'drop-attachments'; draft: string; files: File[] } // a session's id, or New session's draft
   // To the side panel `panel` names, a session's or New session's, once it shows.
   | { kind: 'run-in-terminal'; panel: string; command: string }

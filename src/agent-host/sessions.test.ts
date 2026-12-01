@@ -1,8 +1,10 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { agent, methods, RequestError } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
+import type { AgentId, ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
+import { AcpConnection, inProcessTransport } from './acp/connection'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
 import type { AgentManager } from './agents'
 import { CLAUDE_CODE } from './catalog'
@@ -22,6 +24,7 @@ import { Projects } from './projects'
 import { ScratchFolders } from './scratch'
 import { HostError } from './errors'
 import { SessionTools } from './session-tools'
+import { SYNTHETIC_MODE_ID } from './session-updates'
 import {
   fallbackTitle,
   SessionManager,
@@ -1679,7 +1682,7 @@ describe('preserving prepared session options when creating a worktree session',
     }
   }
 
-  it('carries prepared mode and non-remembered options into a new worktree without remembering mode', async () => {
+  it('carries prepared mode and non-remembered options into a new worktree while honoring explicit settings startModes', async () => {
     const repo = path.join(dir, 'repo')
     const wt1 = path.join(dir, 'wt-1')
     const wt2 = path.join(dir, 'wt-2')
@@ -1740,8 +1743,9 @@ describe('preserving prepared session options when creating a worktree session',
     )
     expect(agent.configs.get('acp-2')?.find((o) => o.id === 'sandbox_net')?.value).toBe('on')
 
-    // One-off mode and non-remembered options must not be remembered for subsequent sessions.
-    expect(optionsStore.rememberedOf('claude-code')).toEqual({})
+    // Permission mode is remembered while non-remembered options (category: 'other') stay one-off;
+    // explicit Settings > Agents startModes still governs subsequent sessions below.
+    expect(optionsStore.rememberedOf('claude-code')).toEqual({ mode: 'bypassPermissions' })
     await sessions.discard(prep.id)
 
     const next = await sessions.create(
@@ -1846,7 +1850,7 @@ describe('agent-given session titles', () => {
       sessionId: `${options?.hidden ? 'hidden' : 'acp'}-${++seq}`,
       config: defaultConfig(),
     }))
-    const collect = vi.fn(async () => {
+    const collect = vi.fn<(sessionId: string, prompt: string) => Promise<string[]>>(async () => {
       const title = opts.holdWrite ? await opts.holdWrite() : (opts.writtenTitle ?? 'Written title')
       return [JSON.stringify({ '0': title })]
     })
@@ -2099,6 +2103,178 @@ describe('agent-given session titles', () => {
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(s3.summary(untitled3).title).toBe('Chosen mid-flight')
     await s3.flush()
+  })
+
+  it('writes session and task titles in the sending client UI language and falls back to host locale', async () => {
+    // 1. Chinese client connecting to an English host with an English-heavy first message.
+    const zhAgent = titleAgent({ ownTitles: null, writtenTitle: '排查 React 登录报错' })
+    const { sessions: zhSessions } = manager(
+      {},
+      { agents: zhAgent.agents, settings: { ...titleSettings, locale: 'en' } },
+    )
+    await zhSessions.load()
+    const createdZh = await zhSessions.create({
+      agentId: 'claude-code',
+      projectPath: '/repo',
+      prompt: [
+        {
+          type: 'text',
+          text: 'See https://example.com/logs/123\nTypeError: Cannot read properties of undefined at src/app.tsx:12',
+        },
+      ],
+      language: 'zh-CN',
+    })
+    await vi.waitFor(() =>
+      expect(zhSessions.summary(createdZh.id).title).toBe('排查 React 登录报错'),
+    )
+    expect(zhAgent.collect).toHaveBeenCalledTimes(1)
+    expect(zhAgent.collect.mock.calls[0]?.[1]).toContain('Simplified Chinese (BCP 47 tag zh-CN)')
+
+    // Follow-up prompts from a client in another language never rewrite an already titled session.
+    await zhSessions.queue(
+      createdZh.id,
+      [{ type: 'text', text: 'Now write a follow-up PR summary' }],
+      undefined,
+      undefined,
+      undefined,
+      { language: 'en' },
+    )
+    await vi.waitFor(() => expect(zhAgent.prompt).toHaveBeenCalledTimes(2))
+    expect(zhAgent.collect).toHaveBeenCalledTimes(1)
+    expect(zhSessions.summary(createdZh.id).title).toBe('排查 React 登录报错')
+
+    // titleTask honors an explicit client language over the English host locale.
+    const taskTitleZh = await zhSessions.titleTask(
+      createdZh.id,
+      'Fix ECONNREFUSED in src/api/auth.ts',
+      'zh-CN',
+    )
+    expect(taskTitleZh).toBe('排查 React 登录报错')
+    expect(zhAgent.collect.mock.calls[1]?.[1]).toContain('Simplified Chinese (BCP 47 tag zh-CN)')
+    await zhSessions.flush()
+
+    // 2. English client sending the first prompt via sessions.queue on a Chinese host.
+    const enAgent = titleAgent({ ownTitles: null, writtenTitle: 'Fix login API timeout' })
+    const { sessions: enSessions } = manager(
+      {},
+      { agents: enAgent.agents, settings: { ...titleSettings, locale: 'zh-CN' } },
+    )
+    await enSessions.load()
+    const emptySession = await enSessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+    await enSessions.queue(
+      emptySession.id,
+      [{ type: 'text', text: '帮忙修复登录接口超时的问题' }],
+      undefined,
+      undefined,
+      undefined,
+      { language: 'en' },
+    )
+    await vi.waitFor(() =>
+      expect(enSessions.summary(emptySession.id).title).toBe('Fix login API timeout'),
+    )
+    expect(enAgent.collect).toHaveBeenCalledTimes(1)
+    expect(enAgent.collect.mock.calls[0]?.[1]).toContain('English (BCP 47 tag en)')
+    await enSessions.flush()
+
+    // 3. Older client omitting `language` falls back to the host's resolved locale.
+    const fallbackAgent = titleAgent({ ownTitles: null, writtenTitle: '修复构建脚本错误' })
+    const { sessions: fallbackSessions } = manager(
+      {},
+      { agents: fallbackAgent.agents, settings: { ...titleSettings, locale: 'zh-CN' } },
+    )
+    await fallbackSessions.load()
+    const legacySession = await fallbackSessions.create({
+      agentId: 'claude-code',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: 'npm run build fails with TS2345 in src/index.ts' }],
+    })
+    await vi.waitFor(() =>
+      expect(fallbackSessions.summary(legacySession.id).title).toBe('修复构建脚本错误'),
+    )
+    expect(fallbackAgent.collect).toHaveBeenCalledTimes(1)
+    expect(fallbackAgent.collect.mock.calls[0]?.[1]).toContain(
+      'Simplified Chinese (BCP 47 tag zh-CN)',
+    )
+
+    // titleTask without client language also falls back to the host's resolved locale.
+    const fallbackTaskTitle = await fallbackSessions.titleTask(
+      legacySession.id,
+      'Fix build error in CI pipeline',
+    )
+    expect(fallbackTaskTitle).toBe('修复构建脚本错误')
+    expect(fallbackAgent.collect.mock.calls[1]?.[1]).toContain(
+      'Simplified Chinese (BCP 47 tag zh-CN)',
+    )
+    await fallbackSessions.flush()
+  })
+
+  it('keeps session titles on lightModel even when thinkingTranslationModel is pinned elsewhere (#3485)', async () => {
+    const claude = titleAgent({ ownTitles: null, writtenTitle: 'Light model session title' })
+    const codex = titleAgent({ ownTitles: null, writtenTitle: 'Should not be used for titles' })
+    const ensureReady = vi.fn(async (agentId: AgentId) =>
+      agentId === 'codex' ? await codex.agents.ensureReady() : await claude.agents.ensureReady(),
+    )
+    const agents = {
+      ...claude.agents,
+      has: (id: AgentId) => id === 'claude-code' || id === 'codex',
+      name: (id: AgentId) => (id === 'codex' ? 'Codex' : 'Claude Code'),
+      runtime: (id: AgentId) => (id === 'codex' ? codex.agents.runtime() : claude.agents.runtime()),
+      ensureReady,
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        settings: {
+          ...titleSettings,
+          lightModel: { mode: 'small' },
+          thinkingTranslationModel: {
+            mode: 'pinned',
+            agentId: 'codex',
+            model: 'gpt-5.5-mini',
+          },
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: 'Audit session title routing' }],
+    })
+    await vi.waitFor(() =>
+      expect(sessions.summary(created.id).title).toBe('Light model session title'),
+    )
+    expect(claude.collect).toHaveBeenCalledTimes(1)
+    expect(codex.collect).not.toHaveBeenCalled()
+    expect(ensureReady).not.toHaveBeenCalledWith('codex')
+    await sessions.flush()
+  })
+
+  it('keeps the first-line fallback title when lightweight title generation fails and preserves manual renames', async () => {
+    const failing = titleAgent({
+      ownTitles: null,
+      holdWrite: () => Promise.reject(new Error('model timeout')),
+    })
+    const { sessions } = manager(
+      {},
+      { agents: failing.agents, settings: { ...titleSettings, locale: 'zh-CN' } },
+    )
+    await sessions.load()
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: 'Check error logs in src/server.ts\nSecond line details' }],
+      language: 'zh-CN',
+    })
+    await vi.waitFor(() => expect(failing.collect).toHaveBeenCalledTimes(1))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(sessions.summary(created.id).title).toBe('Check error logs in src/server.ts')
+
+    sessions.rename(created.id, '手动标题')
+    expect(sessions.summary(created.id).title).toBe('手动标题')
+    await sessions.flush()
   })
 
   it('preserves a given title across reload when replay emits a generated title', async () => {
@@ -3431,6 +3607,482 @@ describe('SessionManager.setConfigOption serialization', () => {
     await sessions.flush()
     await optionsStore.flush()
   })
+
+  it('recreates an unused prepared Antigravity session via session/new instead of session/resume when toggling full access (#3387)', async () => {
+    const repo = path.join(dir, 'repo-agy-prepared-full')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+    const preparedRecords = new PreparedRecords(preparedFile(dir, log))
+    await preparedRecords.load()
+
+    const sent: { method: string; params: Record<string, unknown> }[] = []
+    const sessionState = new Map<string, { model: string; thought_level: string; mode: string }>()
+    let nextSessionNum = 0
+    const modeOptionFor = (mode: string) => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      currentValue: mode,
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'accept-edits', name: 'Accept edits' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan' },
+      ],
+    })
+    const fullOptionsFor = (s: { model: string; thought_level: string; mode: string }) => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: s.model,
+        options: [
+          { value: 'gemini-default', name: 'Gemini Default' },
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        currentValue: s.thought_level,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      modeOptionFor(s.mode),
+    ]
+
+    const app = agent({ name: 'agy-3387' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' },
+        authMethods: [],
+        _meta: { 'sh.kettu/session-flag': '--dangerously-skip-permissions' },
+      }))
+      .onRequest(methods.agent.session.new, (ctx) => {
+        sent.push({ method: 'new', params: ctx.params as never })
+        const sessionId = `agy-${++nextSessionNum}`
+        const state = { model: 'gemini-default', thought_level: 'high', mode: 'default' }
+        sessionState.set(sessionId, state)
+        return { sessionId, configOptions: fullOptionsFor(state) }
+      })
+      .onRequest(methods.agent.session.resume, (ctx) => {
+        sent.push({ method: 'resume', params: ctx.params as never })
+        // Upstream agy 1.5.20 drops model and thought_level on session/resume.
+        return { configOptions: [modeOptionFor('default')] }
+      })
+      .onRequest(methods.agent.session.close, (ctx) => {
+        sent.push({ method: 'close', params: ctx.params as never })
+        return {}
+      })
+      .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+        const { sessionId, configId, value } = ctx.params as {
+          sessionId: string
+          configId: 'model' | 'thought_level' | 'mode'
+          value: string
+        }
+        sent.push({ method: `set ${configId}=${value}`, params: ctx.params as never })
+        const state = sessionState.get(sessionId)!
+        state[configId] = value
+        return { configOptions: fullOptionsFor(state) }
+      })
+      .onRequest(methods.agent.session.prompt, (ctx) => {
+        sent.push({ method: 'prompt', params: ctx.params as never })
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'antigravity', init, connection }
+    const agents = {
+      name: () => 'Google Antigravity',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => connection.offersFullAccess(),
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager({}, { agents, options: optionsStore, prepared: preparedRecords })
+    await sessions.load()
+
+    const prep = await sessions.prepare({ agentId: 'antigravity', projectPath: repo }, 'win-1')
+    expect(prep.acpSessionId).toBe('agy-1')
+
+    await sessions.setConfigOption(prep.id, 'model', 'gemini-4-hydrogen')
+    await sessions.setConfigOption(prep.id, 'thought_level', 'medium')
+    sent.length = 0
+
+    // Switching the unused prepared session to Full Access must close agy-1 and open a fresh
+    // session/new with sh.kettu/session-flag instead of calling session/resume.
+    await sessions.setConfigOption(prep.id, 'mode', 'dangerously-skip-permissions')
+
+    expect(sent.map((item) => item.method)).not.toContain('resume')
+    expect(sent.map((item) => item.method)).toEqual([
+      'new',
+      'close',
+      'set model=gemini-4-hydrogen',
+      'set thought_level=medium',
+    ])
+    expect(
+      (sent[0]!.params._meta as Record<string, unknown> | undefined)?.['sh.kettu/session-flag'],
+    ).toBe(true)
+    expect(sent[1]!.params.sessionId).toBe('agy-1')
+    expect(sent[2]!.params.sessionId).toBe('agy-2')
+    expect(sent[3]!.params.sessionId).toBe('agy-2')
+
+    const afterFull = sessions.summary(prep.id)
+    expect(afterFull.acpSessionId).toBe('agy-2')
+    expect(afterFull.prepared?.config.find((o) => o.id === 'model')?.value).toBe(
+      'gemini-4-hydrogen',
+    )
+    expect(afterFull.prepared?.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+    expect(afterFull.prepared?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'dangerously-skip-permissions',
+    )
+
+    // Leaving Full Access on the still-unused prepared session also recreates via session/new.
+    sent.length = 0
+    await sessions.setConfigOption(prep.id, 'mode', 'plan')
+    expect(sent.map((item) => item.method)).not.toContain('resume')
+    expect(sent.map((item) => item.method)).toEqual([
+      'new',
+      'close',
+      'set model=gemini-4-hydrogen',
+      'set thought_level=medium',
+      'set mode=plan',
+    ])
+    expect(
+      (sent[0]!.params._meta as Record<string, unknown> | undefined)?.['sh.kettu/session-flag'],
+    ).toBeUndefined()
+    expect(sent[1]!.params.sessionId).toBe('agy-2')
+    expect(sessions.summary(prep.id).acpSessionId).toBe('agy-3')
+    expect(sessions.summary(prep.id).prepared?.config.find((o) => o.id === 'mode')?.value).toBe(
+      'plan',
+    )
+
+    // Switch back to Full Access and adopt the prepared session with the first prompt.
+    sent.length = 0
+    await sessions.setConfigOption(prep.id, 'mode', 'dangerously-skip-permissions')
+    expect(sessions.summary(prep.id).acpSessionId).toBe('agy-4')
+    sent.length = 0
+
+    const created = await sessions.create(
+      {
+        agentId: 'antigravity',
+        projectPath: repo,
+        preparedId: prep.id,
+        prompt: [{ type: 'text', text: 'hello' }],
+      },
+      'win-1',
+    )
+    await vi.waitFor(() => expect(sent.some((item) => item.method === 'prompt')).toBe(true))
+    expect(created.id).toBe(prep.id)
+    expect(sent.find((item) => item.method === 'prompt')?.params.sessionId).toBe('agy-4')
+
+    connection.close()
+    await sessions.flush()
+    await optionsStore.flush()
+  })
+
+  it('keeps the original prepared Antigravity session intact when full-access session/new refuses the flag (#3387)', async () => {
+    const repo = path.join(dir, 'repo-agy-prepared-refused')
+    await mkdir(repo, { recursive: true })
+    const sent: { method: string; params: Record<string, unknown> }[] = []
+    let nextSessionNum = 0
+    const modeOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      currentValue: 'default',
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan' },
+      ],
+    }
+    const baseConfig = () => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: 'gemini-4-hydrogen',
+        options: [
+          { value: 'gemini-default', name: 'Gemini Default' },
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        currentValue: 'medium',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      modeOption,
+    ]
+    const app = agent({ name: 'agy-refused' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' },
+        authMethods: [],
+        _meta: { 'sh.kettu/session-flag': '--dangerously-skip-permissions' },
+      }))
+      .onRequest(methods.agent.session.new, (ctx) => {
+        sent.push({ method: 'new', params: ctx.params as never })
+        const meta = ctx.params._meta as Record<string, unknown> | undefined
+        if (meta?.['sh.kettu/session-flag']) {
+          throw new RequestError(-32603, 'flag refused')
+        }
+        return { sessionId: `agy-${++nextSessionNum}`, configOptions: baseConfig() }
+      })
+      .onRequest(methods.agent.session.close, (ctx) => {
+        sent.push({ method: 'close', params: ctx.params as never })
+        return {}
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'antigravity', init, connection }
+    const agents = {
+      name: () => 'Google Antigravity',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => connection.offersFullAccess(),
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager({}, { agents })
+    await sessions.load()
+
+    const prep = await sessions.prepare({ agentId: 'antigravity', projectPath: repo }, 'win-1')
+    expect(prep.acpSessionId).toBe('agy-1')
+    sent.length = 0
+
+    await expect(
+      sessions.setConfigOption(prep.id, 'mode', 'dangerously-skip-permissions'),
+    ).rejects.toThrow()
+
+    // The fallback session opened without the flag must be closed, leaving agy-1 untouched.
+    expect(sent.filter((item) => item.method === 'close').map((i) => i.params.sessionId)).toEqual([
+      'agy-2',
+    ])
+    const kept = sessions.summary(prep.id)
+    expect(kept.acpSessionId).toBe('agy-1')
+    expect(kept.prepared?.config.find((o) => o.id === 'model')?.value).toBe('gemini-4-hydrogen')
+    expect(kept.prepared?.config.find((o) => o.id === 'mode')?.value).toBe('default')
+    expect(kept.prepared?.config.find((o) => o.id === 'mode')?.pending).toBeUndefined()
+
+    connection.close()
+    await sessions.flush()
+  })
+
+  it('preserves and attempts to restore omitted config options when resuming a stored Antigravity session (#3387)', async () => {
+    const repo = path.join(dir, 'repo-agy-resume-stored')
+    await mkdir(repo, { recursive: true })
+    const db = ThreadDb.open(path.join(dir, 'threads.db'), log)
+    const threads: Partial<ThreadStore> = {
+      load: async (id) => db.load(id),
+      write: async (id, change) => {
+        db.write(id, change)
+      },
+      remove: async (ids) => {
+        db.remove(ids)
+      },
+      putOrigin: async () => {},
+      origins: async () => [],
+    }
+
+    const sent: { method: string; params: Record<string, unknown> }[] = []
+    let sessionModel = 'gemini-default'
+    let sessionThought = 'high'
+    let sessionMode = 'default'
+    let resumedOnce = false
+    const modeOption = () => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      currentValue: sessionMode,
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan' },
+      ],
+    })
+    const fullOptions = () => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: sessionModel,
+        options: [
+          { value: 'gemini-default', name: 'Gemini Default' },
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        currentValue: sessionThought,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      modeOption(),
+    ]
+
+    const app = agent({ name: 'agy-resume-stored' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' },
+        authMethods: [],
+        _meta: { 'sh.kettu/session-flag': '--dangerously-skip-permissions' },
+      }))
+      .onRequest(methods.agent.session.new, (ctx) => {
+        sent.push({ method: 'new', params: ctx.params as never })
+        return { sessionId: 'agy-hist-1', configOptions: fullOptions() }
+      })
+      .onRequest(methods.agent.session.resume, (ctx) => {
+        sent.push({ method: 'resume', params: ctx.params as never })
+        resumedOnce = true
+        sessionMode = 'default'
+        // Upstream omits model and thought_level on resume.
+        return { configOptions: [modeOption()] }
+      })
+      .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+        const { configId, value } = ctx.params as {
+          configId: 'model' | 'thought_level' | 'mode'
+          value: string
+        }
+        sent.push({ method: `set ${configId}=${value}`, params: ctx.params as never })
+        if (configId === 'model') sessionModel = value
+        else if (configId === 'thought_level') sessionThought = value
+        else sessionMode = value
+        return { configOptions: resumedOnce ? [modeOption()] : fullOptions() }
+      })
+      .onRequest(methods.agent.session.close, (ctx) => {
+        sent.push({ method: 'close', params: ctx.params as never })
+        return {}
+      })
+      .onRequest(methods.agent.session.prompt, (ctx) => {
+        sent.push({ method: 'prompt', params: ctx.params as never })
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'antigravity', init, connection }
+    const agents = {
+      name: () => 'Google Antigravity',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => connection.offersFullAccess(),
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager({}, { agents, threads })
+    await sessions.load()
+
+    try {
+      const created = await sessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        options: { model: 'gemini-4-hydrogen', thought_level: 'medium' },
+        prompt: [{ type: 'text', text: 'first turn' }],
+      })
+      await vi.waitFor(async () => {
+        const snap = await sessions.snapshot(created.id)
+        expect(snap?.session.status).toBe('ready')
+      })
+
+      // Simulate idle release so the session re-attaches via session/resume on the next mutation.
+      await sessions.close(created.id)
+      sent.length = 0
+
+      await sessions.setConfigOption(created.id, 'mode', 'dangerously-skip-permissions')
+      expect(sent.map((item) => item.method)).toContain('resume')
+      expect(sent.map((item) => item.method)).toContain('set model=gemini-4-hydrogen')
+      expect(sent.map((item) => item.method)).toContain('set thought_level=medium')
+
+      const snap = await sessions.snapshot(created.id)
+      expect(snap?.session.config.find((o) => o.id === 'model')?.value).toBe('gemini-4-hydrogen')
+      expect(snap?.session.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+      expect(snap?.session.config.find((o) => o.id === 'mode')?.value).toBe(
+        'dangerously-skip-permissions',
+      )
+
+      // A subsequent full-access restart via resumeAgy also keeps model and thought_level.
+      sent.length = 0
+      await sessions.setConfigOption(created.id, 'mode', 'auto')
+      expect(sent.map((item) => item.method)).toEqual([
+        'resume',
+        'set model=gemini-4-hydrogen',
+        'set thought_level=medium',
+      ])
+      const afterAuto = await sessions.snapshot(created.id)
+      expect(afterAuto?.session.config.find((o) => o.id === 'model')?.value).toBe(
+        'gemini-4-hydrogen',
+      )
+      expect(afterAuto?.session.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+      expect(afterAuto?.session.config.find((o) => o.id === 'mode')?.value).toBe('auto')
+    } finally {
+      connection.close()
+      await sessions.flush()
+      db.close()
+    }
+  })
 })
 
 describe('started-session permission ceiling and applyStartedMode ordering', () => {
@@ -4041,6 +4693,7 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
       choices: (id) => sessions.toolChoices(id),
       held: (id) => sessions.firstHeld(id),
       send: (id, text, from, now) => sessions.sendFromTool(id, text, from, now),
+      stop: (id, cascade) => sessions.stopFromTool(id, cascade),
       started: (callerId) => sessions.startedBy(callerId),
       limits: () => ({ working: 20, daily: 100, reports: 10 }),
       name: (id) => sessions.toolName(id),
@@ -6765,5 +7418,2256 @@ describe('compaction and context synchronization', () => {
     const afterSwitch = await reloaded.open(created.id)
     expect(afterSwitch.session.usage?.pending).toBeUndefined()
     expect(afterSwitch.session.usage?.used).toBe(0)
+  })
+})
+
+describe('SessionManager workflow model inheritance', () => {
+  it('resolves inherited model and effort for live and closed source sessions, falls back cross-agent, and keeps step picks out of remembered options', async () => {
+    const repo = path.join(dir, 'repo')
+    await mkdir(repo, { recursive: true })
+
+    const makeClaudeConfig = (model = 'sonnet', effort = 'medium', mode = 'acceptEdits') => [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode' as const,
+        type: 'select' as const,
+        value: mode,
+        choices: [
+          { value: 'default', name: 'Default' },
+          { value: 'acceptEdits', name: 'Accept edits' },
+          { value: 'bypassPermissions', name: 'Full access' },
+        ],
+      },
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        value: model,
+        choices: [
+          { value: 'sonnet', name: 'Sonnet' },
+          { value: 'opus', name: 'Opus' },
+        ],
+      },
+      {
+        id: 'effort',
+        name: 'Effort',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        value: effort,
+        choices: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ]
+
+    const makeCodexConfig = (model = 'gpt-5', effort = 'medium') => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        value: model,
+        choices: [
+          { value: 'gpt-5', name: 'GPT-5' },
+          { value: 'gpt-5-codex', name: 'GPT-5 Codex' },
+        ],
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Effort',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        value: effort,
+        choices: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ]
+
+    let seq = 0
+    const configs = new Map<
+      string,
+      ReturnType<typeof makeClaudeConfig> | ReturnType<typeof makeCodexConfig>
+    >()
+    const connectionFor = (agentId: 'claude-code' | 'codex') => ({
+      newSession: vi.fn(async () => {
+        const sessionId = `${agentId}-${++seq}`
+        const config = agentId === 'codex' ? makeCodexConfig() : makeClaudeConfig()
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      }),
+      setConfigOption: vi.fn(async (sessionId: string, optionId: string, value: string) => {
+        const next = (configs.get(sessionId) ?? []).map((option) =>
+          option.id === optionId ? { ...option, value } : option,
+        )
+        configs.set(sessionId, next)
+        return next
+      }),
+      prompt: vi.fn(async () => ({ stopReason: 'end_turn', tokens: null, models: null })),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      register: () => {},
+      unregister: () => {},
+      isClosed: false,
+    })
+    const connections = {
+      'claude-code': connectionFor('claude-code'),
+      codex: connectionFor('codex'),
+    }
+    const agents = {
+      has: (id: string) => id === 'claude-code' || id === 'codex',
+      assertEnabled: () => {},
+      name: (id: string) => (id === 'codex' ? 'Codex' : 'Claude Code'),
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({
+        capabilities: { prompt: { image: false, audio: false, embeddedContext: false } },
+        limits: [],
+      }),
+      runtime: (id: 'claude-code' | 'codex') => ({
+        agentId: id,
+        init: { capabilities: { closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+      ensureReady: async (id: 'claude-code' | 'codex') => ({
+        agentId: id,
+        init: { capabilities: { closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+    }
+
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+    optionsStore.started('codex', makeCodexConfig(), repo)
+    optionsStore.chose(
+      'codex',
+      makeCodexConfig()[0]!,
+      'gpt-5-codex',
+      makeCodexConfig('gpt-5-codex', 'high'),
+    )
+    optionsStore.chose(
+      'codex',
+      makeCodexConfig()[1]!,
+      'high',
+      makeCodexConfig('gpt-5-codex', 'high'),
+    )
+
+    const storedThreads = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      write: async (id, change) => {
+        const prev = storedThreads.get(id)
+        const session = change.session ?? prev?.session
+        if (!session) return
+        storedThreads.set(id, {
+          head: structuredClone(change.head),
+          session: structuredClone(session),
+          entries: structuredClone(change.entries),
+          setAside: structuredClone(change.setAside ?? prev?.setAside ?? []),
+        })
+      },
+      load: async (id) => structuredClone(storedThreads.get(id) ?? null),
+      putOrigin: async () => undefined,
+    }
+
+    const { sessions } = manager({}, { agents, options: optionsStore, threads })
+    await sessions.load()
+
+    const main = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'bypassPermissions', model: 'opus', effort: 'high' },
+    })
+
+    // Live source session: same-agent inherits model and effort (never permission mode).
+    expect(await sessions.workflowOptions(main.id, 'claude-code')).toEqual({
+      model: 'opus',
+      effort: 'high',
+    })
+
+    // Cross-agent without opus falls back safely to codex's configured remembered options.
+    expect(await sessions.workflowOptions(main.id, 'codex')).toEqual({
+      model: 'gpt-5-codex',
+      reasoning_effort: 'high',
+    })
+
+    // Step session created with explicit override must not mutate caller options or clobber
+    // remembered tray options.
+    const stepInputOptions: Record<string, string | boolean> = { model: 'sonnet', effort: 'low' }
+    await sessions.createStep({
+      agentId: 'claude-code',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: stepInputOptions,
+      prompt: 'Run step',
+      title: 'Task - Build',
+      task: { taskId: 't-000000000001', stepId: 'build', roundId: 'r1-000001' },
+    })
+    expect(stepInputOptions).toEqual({ model: 'sonnet', effort: 'low' })
+    expect(optionsStore.rememberedOf('claude-code')).toEqual({
+      mode: 'bypassPermissions',
+      model: 'opus',
+      effort: 'high',
+    })
+
+    // Reloaded/closed source session restores both model and effort from the persisted thread,
+    // and still falls back to record.model if the thread store is unavailable.
+    sessions.shutdown()
+    await sessions.flush()
+    const { sessions: reloaded } = manager({}, { agents, options: optionsStore, threads })
+    await reloaded.load()
+    expect(await reloaded.workflowOptions(main.id, 'claude-code')).toEqual({
+      model: 'opus',
+      effort: 'high',
+    })
+    const { sessions: withoutThreads } = manager({}, { agents, options: optionsStore })
+    await withoutThreads.load()
+    expect(await withoutThreads.workflowOptions(main.id, 'claude-code')).toEqual({
+      model: 'opus',
+    })
+    expect(await reloaded.workflowOptions('missing-session', 'claude-code')).toEqual({})
+    await optionsStore.flush()
+  })
+})
+
+describe('Codex missing speed option and child sub-session auto-start (#3399)', () => {
+  const modeOption = (value = 'agent'): ConfigOption => ({
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'read-only', name: 'Read-only' },
+      { value: 'workspace-write', name: 'Workspace' },
+      { value: 'agent', name: 'Auto' },
+      { value: 'agent-full-access', name: 'Full access' },
+    ],
+  })
+  const modelOption = (value = 'gpt-6-luna'): ConfigOption => ({
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'gpt-6.3-ultra', name: '6.3 Ultra' },
+      { value: 'gpt-6.1-sol', name: '6.1 Sol' },
+      { value: 'gpt-6-luna', name: '6 Luna' },
+    ],
+  })
+  const effortOption = (value = 'medium'): ConfigOption => ({
+    id: 'reasoning_effort',
+    name: 'Effort',
+    category: 'thought_level',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  })
+  const speedSelectOption = (value = 'default'): ConfigOption => ({
+    id: 'service-tier',
+    name: 'Speed',
+    category: 'model_config',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'default', name: 'Standard' },
+      { value: 'priority', name: 'Fast' },
+      { value: 'ultrafast', name: 'Ultrafast' },
+    ],
+  })
+  const fastToggleOption = (value = false): ConfigOption => ({
+    id: 'fast-mode',
+    name: 'Fast mode',
+    category: 'model_config',
+    type: 'boolean',
+    value,
+  })
+
+  function makeCodexRuntime(initialConfig: (call: number) => ConfigOption[]) {
+    let seq = 0
+    const configs = new Map<string, ConfigOption[]>()
+    const prompted: string[] = []
+    const setCalls: { sessionId: string; optionId: string; value: string | boolean }[] = []
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => {
+        const sessionId = `codex-${++seq}`
+        const config = initialConfig(seq).map((item) => ({ ...item }))
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      },
+      setConfigOption: async (sessionId: string, optionId: string, value: string | boolean) => {
+        setCalls.push({ sessionId, optionId, value })
+        const current = configs.get(sessionId) ?? []
+        const next = current.map((item) => (item.id === optionId ? { ...item, value } : item))
+        configs.set(sessionId, next)
+        return next
+      },
+      prompt: async (sessionId: string) => {
+        prompted.push(sessionId)
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
+      cancel: async () => {},
+      closeSession: async () => {},
+    }
+    const runtime = {
+      agentId: 'codex' as const,
+      init: {
+        capabilities: {
+          closeSession: true,
+          prompt: { image: true, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents: Record<string, unknown> = {
+      name: (id: string) => (id === 'claude-code' ? 'Claude Code' : 'Codex'),
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      offersFullAccess: () => true,
+    }
+    return { agents, prompted, setCalls, configs }
+  }
+
+  it('auto-starts a Codex child sub-session without holding when remembered service-tier is unavailable', async () => {
+    const repo = path.join(dir, 'repo-3399-child')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+      now: () => 1,
+    })
+    // Prior session cached a multi-tier Codex model and remembered service-tier = priority.
+    optionsStore.started(
+      'codex',
+      [modeOption(), modelOption('gpt-6.3-ultra'), effortOption(), speedSelectOption('default')],
+      repo,
+    )
+    optionsStore.chose('codex', speedSelectOption('default'), 'priority', [
+      modeOption(),
+      modelOption('gpt-6.3-ultra'),
+      effortOption(),
+      speedSelectOption('priority'),
+    ])
+
+    // Now Codex models no longer advertise any speed tiers.
+    const fake = makeCodexRuntime(() => [modeOption(), modelOption('gpt-6-luna'), effortOption()])
+    const { sessions } = manager({}, { agents: fake.agents, options: optionsStore })
+    await sessions.load()
+
+    // Parent Codex session starts on gpt-6-luna (no Speed option).
+    const parent = await sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Start parent' }],
+    })
+    await vi.waitFor(() => expect(fake.prompted).toContain('codex-1'))
+    expect((await sessions.open(parent.id)).session.queuePaused).toBe(false)
+
+    // Parent spawns a child sub-session via startFromTool; it must auto-start immediately.
+    const childId = await sessions.startFromTool(parent.id, {
+      prompt: 'Run child task',
+      options: sessions.carriedOptions(parent.id, 'codex'),
+      report: false,
+    })
+    await vi.waitFor(() => expect(fake.prompted).toContain('codex-2'))
+    expect(sessions.firstHeld(childId)).toBe(false)
+    const childSnap = await sessions.open(childId)
+    expect(childSnap.session.queuePaused).toBe(false)
+    expect(childSnap.entries.some((entry) => entry.kind === 'notice')).toBe(false)
+  })
+
+  it('auto-starts cross-agent child sub-sessions without carrying stale remembered service-tier', async () => {
+    const repo = path.join(dir, 'repo-3399-cross')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+      now: () => 1,
+    })
+    // Codex remembered both a model and service-tier, while current Codex exposes no speed option.
+    optionsStore.started(
+      'codex',
+      [modeOption(), modelOption('gpt-6.3-ultra'), effortOption(), speedSelectOption('default')],
+      repo,
+    )
+    optionsStore.chose('codex', modelOption('gpt-6.3-ultra'), 'gpt-6-luna', [
+      modeOption(),
+      modelOption('gpt-6-luna'),
+      effortOption(),
+    ])
+    optionsStore.chose('codex', speedSelectOption('default'), 'ultrafast', [
+      modeOption(),
+      modelOption('gpt-6.3-ultra'),
+      effortOption(),
+      speedSelectOption('ultrafast'),
+    ])
+
+    let seq = 0
+    const prompted: string[] = []
+    const claudeMode: ConfigOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'auto',
+      choices: [
+        { value: 'default', name: 'Ask' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    }
+    const makeConn = (agentId: 'claude-code' | 'codex') => {
+      const configs = new Map<string, ConfigOption[]>()
+      return {
+        isClosed: false,
+        closed: new Promise<void>(() => {}),
+        register: () => {},
+        unregister: () => {},
+        reopen: () => {},
+        newSession: async () => {
+          const sessionId = `${agentId}-${++seq}`
+          const config =
+            agentId === 'claude-code'
+              ? [{ ...claudeMode }]
+              : [modeOption(), modelOption('gpt-6.3-ultra'), effortOption(), speedSelectOption()]
+          configs.set(sessionId, config)
+          return { sessionId, config }
+        },
+        setConfigOption: async (sessionId: string, optionId: string, value: string | boolean) => {
+          const current = configs.get(sessionId) ?? []
+          let next = current.map((item) => (item.id === optionId ? { ...item, value } : item))
+          // Switching to gpt-6-luna drops service-tier (model has no speed tiers).
+          if (optionId === 'model' && value === 'gpt-6-luna') {
+            next = next.filter((item) => item.id !== 'service-tier')
+          }
+          configs.set(sessionId, next)
+          return next
+        },
+        prompt: async (sessionId: string) => {
+          prompted.push(sessionId)
+          return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+      }
+    }
+    const runtimes = {
+      'claude-code': {
+        agentId: 'claude-code' as const,
+        init: { capabilities: { closeSession: true, prompt: {} } },
+        connection: makeConn('claude-code'),
+      },
+      codex: {
+        agentId: 'codex' as const,
+        init: { capabilities: { closeSession: true, prompt: {} } },
+        connection: makeConn('codex'),
+      },
+    }
+    const agents: Record<string, unknown> = {
+      name: (id: string) => (id === 'claude-code' ? 'Claude Code' : 'Codex'),
+      signedIn: () => {},
+      authRequired: () => {},
+      status: (id: 'claude-code' | 'codex') => ({
+        capabilities: runtimes[id].init.capabilities,
+        limits: [],
+      }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: (id: 'claude-code' | 'codex') => runtimes[id],
+      ensureReady: async (id: 'claude-code' | 'codex') => runtimes[id],
+      offersFullAccess: () => true,
+    }
+    const { sessions } = manager({}, { agents, options: optionsStore })
+    await sessions.load()
+
+    const parent = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+    // Cross-agent carriedOptions only carries model and thought_level, not service-tier.
+    expect(sessions.carriedOptions(parent.id, 'codex')).toEqual({ model: 'gpt-6-luna' })
+
+    const childId = await sessions.startFromTool(parent.id, {
+      agentId: 'codex',
+      prompt: 'Cross-agent task',
+      options: sessions.carriedOptions(parent.id, 'codex'),
+      report: false,
+    })
+    await vi.waitFor(() => expect(prompted).toContain('codex-2'))
+    expect(sessions.firstHeld(childId)).toBe(false)
+    expect((await sessions.open(childId)).session.queuePaused).toBe(false)
+  })
+
+  it('maps remembered service-tier <-> fast-mode across single-tier and multi-tier Codex models without false notices', async () => {
+    const repo = path.join(dir, 'repo-3399-cross-tier')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+      now: () => 1,
+    })
+    // Remembered service-tier: priority from a multi-tier model.
+    optionsStore.started(
+      'codex',
+      [modeOption(), modelOption('gpt-6.3-ultra'), effortOption(), speedSelectOption('default')],
+      repo,
+    )
+    optionsStore.chose('codex', speedSelectOption('default'), 'priority', [
+      modeOption(),
+      modelOption('gpt-6.3-ultra'),
+      effortOption(),
+      speedSelectOption('priority'),
+    ])
+
+    // Prepared session opens on a single-Fast model exposing fast-mode (boolean) instead of service-tier.
+    const singleFast = makeCodexRuntime(() => [
+      modeOption(),
+      modelOption('gpt-6.1-sol'),
+      effortOption(),
+      fastToggleOption(false),
+    ])
+    const { sessions } = manager({}, { agents: singleFast.agents, options: optionsStore })
+    await sessions.load()
+
+    const prepared = await sessions.prepare({ agentId: 'codex', projectPath: repo }, 'port-1')
+    expect(prepared.prepared?.notices).toEqual([])
+    expect(prepared.prepared?.config.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+
+    // Reverse direction: remembered fast-mode: true maps to service-tier: priority on multi-tier model.
+    optionsStore.chose('codex', fastToggleOption(false), true, [
+      modeOption(),
+      modelOption('gpt-6.1-sol'),
+      effortOption(),
+      fastToggleOption(true),
+    ])
+    const multiTier = makeCodexRuntime(() => [
+      modeOption(),
+      modelOption('gpt-6.3-ultra'),
+      effortOption(),
+      speedSelectOption('default'),
+    ])
+    const { sessions: multiSessions } = manager(
+      {},
+      { agents: multiTier.agents, options: optionsStore },
+    )
+    await multiSessions.load()
+
+    const multiPrepared = await multiSessions.prepare(
+      { agentId: 'codex', projectPath: repo },
+      'port-2',
+    )
+    expect(multiPrepared.prepared?.notices).toEqual([])
+    expect(multiPrepared.prepared?.config.find((o) => o.id === 'service-tier')?.value).toBe(
+      'priority',
+    )
+  })
+
+  it('does not warn or hold when remembered standard speed or off fast-mode is absent on a model without speed options', async () => {
+    const repo = path.join(dir, 'repo-3399-standard')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+      now: () => 1,
+    })
+    optionsStore.started(
+      'codex',
+      [modeOption(), modelOption('gpt-6.3-ultra'), effortOption(), speedSelectOption('default')],
+      repo,
+    )
+    optionsStore.chose('codex', speedSelectOption('priority'), 'default', [
+      modeOption(),
+      modelOption('gpt-6.3-ultra'),
+      effortOption(),
+      speedSelectOption('default'),
+    ])
+
+    const noSpeed = makeCodexRuntime(() => [
+      modeOption(),
+      modelOption('gpt-6-luna'),
+      effortOption(),
+    ])
+    const { sessions } = manager({}, { agents: noSpeed.agents, options: optionsStore })
+    await sessions.load()
+
+    const prepared = await sessions.prepare({ agentId: 'codex', projectPath: repo }, 'port-1')
+    expect(prepared.prepared?.notices).toEqual([])
+
+    // Also verify remembered fast-mode: false emits no spurious "cannot be turned on" notice.
+    optionsStore.started(
+      'codex',
+      [modeOption(), modelOption('gpt-6.1-sol'), effortOption(), fastToggleOption(false)],
+      repo,
+    )
+    optionsStore.chose('codex', fastToggleOption(true), false, [
+      modeOption(),
+      modelOption('gpt-6.1-sol'),
+      effortOption(),
+      fastToggleOption(false),
+    ])
+    const prepared2 = await sessions.prepare(
+      { agentId: 'codex', projectPath: repo, replace: true },
+      'port-1',
+    )
+    expect(prepared2.prepared?.notices).toEqual([])
+  })
+})
+
+describe('Antigravity full-access switching under prompts, background work, and cancel/detach (#3463)', () => {
+  const AGY_FULL = 'dangerously-skip-permissions'
+
+  interface AgyFixtureOptions {
+    timings?: Partial<SessionTimings>
+    agyStore?: (parentIds: readonly string[]) => Promise<
+      {
+        id: string
+        parentId: string
+        status: string
+        killed: boolean
+        agent: string
+        title: string
+      }[]
+    >
+  }
+
+  async function setupAgyFixture(opts: AgyFixtureOptions = {}) {
+    const repo = path.join(dir, `repo-agy-${Math.random().toString(36).slice(2, 8)}`)
+    await mkdir(repo, { recursive: true })
+    const db = ThreadDb.open(
+      path.join(dir, `threads-${Math.random().toString(36).slice(2, 8)}.db`),
+      log,
+    )
+    const threads: Partial<ThreadStore> = {
+      load: async (id) => db.load(id),
+      write: async (id, change) => {
+        db.write(id, change)
+      },
+      remove: async (ids) => {
+        db.remove(ids)
+      },
+      putOrigin: async () => {},
+      origins: async () => [],
+    }
+
+    let sessionMode = 'default'
+    let fullAccessProcess = false
+    let clientCtx: {
+      request: (method: string, params: unknown) => Promise<unknown>
+      notify: (method: string, params: unknown) => Promise<void>
+    } | null = null
+    let holdNextPrompt = false
+    let holdNextClose = false
+    const heldPrompts: {
+      resolve: (reason?: 'end_turn' | 'cancelled') => void
+      reject: (error: Error) => void
+    }[] = []
+    let resolveClose: (() => void) | null = null
+    let ignoreCancel = false
+    const sent: { method: string; params: Record<string, unknown> }[] = []
+
+    const modeOption = () => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      currentValue: sessionMode,
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'accept-edits', name: 'Accept edits' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'plan', name: 'Plan' },
+      ],
+    })
+
+    const app = agent({ name: 'agy-3463' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' },
+        authMethods: [],
+        _meta: { 'sh.kettu/session-flag': '--dangerously-skip-permissions' },
+      }))
+      .onRequest(methods.agent.session.new, (ctx) => {
+        const params = ctx.params as Record<string, unknown>
+        sent.push({ method: 'new', params })
+        const meta = params._meta as Record<string, unknown> | undefined
+        fullAccessProcess = meta?.['sh.kettu/session-flag'] === true
+        sessionMode = 'default'
+        return { sessionId: 'agy-s1', configOptions: [modeOption()] }
+      })
+      .onRequest(methods.agent.session.resume, (ctx) => {
+        const params = ctx.params as Record<string, unknown>
+        sent.push({ method: 'resume', params })
+        const meta = params._meta as Record<string, unknown> | undefined
+        fullAccessProcess = meta?.['sh.kettu/session-flag'] === true
+        sessionMode = 'default'
+        return { configOptions: [modeOption()] }
+      })
+      .onRequest(methods.agent.session.load, (ctx) => {
+        sent.push({ method: 'load', params: ctx.params as Record<string, unknown> })
+        return { configOptions: [modeOption()] }
+      })
+      .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+        const { configId, value } = ctx.params as { configId: string; value: string }
+        sent.push({
+          method: `set ${configId}=${value}`,
+          params: ctx.params as Record<string, unknown>,
+        })
+        if (configId === 'mode') sessionMode = value
+        return { configOptions: [modeOption()] }
+      })
+      .onRequest(methods.agent.session.close, async (ctx) => {
+        sent.push({ method: 'close', params: ctx.params as Record<string, unknown> })
+        if (holdNextClose) {
+          holdNextClose = false
+          await new Promise<void>((resolve) => {
+            resolveClose = resolve
+          })
+          resolveClose = null
+        }
+        return {}
+      })
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        clientCtx = ctx.client as unknown as typeof clientCtx
+        sent.push({ method: 'prompt', params: ctx.params as Record<string, unknown> })
+        if (!holdNextPrompt) return { stopReason: 'end_turn' as const }
+        holdNextPrompt = false
+        let entry!: (typeof heldPrompts)[number]
+        const reason = await new Promise<'end_turn' | 'cancelled'>((resolve, reject) => {
+          entry = {
+            resolve: (stop = 'end_turn') => resolve(stop),
+            reject,
+          }
+          heldPrompts.push(entry)
+        })
+        const idx = heldPrompts.indexOf(entry)
+        if (idx >= 0) heldPrompts.splice(idx, 1)
+        return { stopReason: reason }
+      })
+      .onNotification(methods.agent.session.cancel, (ctx) => {
+        sent.push({ method: 'cancel', params: ctx.params as Record<string, unknown> })
+        if (!ignoreCancel) heldPrompts.at(-1)?.resolve('cancelled')
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      ...(opts.agyStore ? { agyStore: opts.agyStore } : {}),
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'antigravity', init, connection }
+    const agents = {
+      name: () => 'Google Antigravity',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => connection.offersFullAccess(),
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const { sessions } = manager({}, { agents, threads, timings: opts.timings })
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'hello' }],
+    })
+    await vi.waitFor(async () => {
+      const snap = await sessions.snapshot(created.id)
+      expect(snap?.session.status).toBe('ready')
+    })
+    sent.length = 0
+
+    return {
+      sessions,
+      connection,
+      db,
+      sessionId: created.id,
+      acpSessionId: 'agy-s1',
+      sent,
+      isFullAccessProcess: () => fullAccessProcess,
+      client: () => clientCtx!,
+      holdPrompt: () => {
+        holdNextPrompt = true
+      },
+      holdClose: () => {
+        holdNextClose = true
+      },
+      setIgnoreCancel: (value: boolean) => {
+        ignoreCancel = value
+      },
+      finishPrompt: (reason: 'end_turn' | 'cancelled' = 'end_turn') =>
+        heldPrompts.shift()?.resolve(reason),
+      failPrompt: (error: Error) => heldPrompts.shift()?.reject(error),
+      takeHeldPrompt: () => heldPrompts.shift() ?? null,
+      waitForHeldPrompt: (minCount = 1) =>
+        vi.waitFor(() => expect(heldPrompts.length).toBeGreaterThanOrEqual(minCount)),
+      finishClose: () => resolveClose?.(),
+      hasPendingClose: () => resolveClose !== null,
+      cleanup: async () => {
+        resolveClose?.()
+        while (heldPrompts.length > 0) heldPrompts.shift()?.resolve('cancelled')
+        connection.close()
+        await sessions.flush()
+        db.close()
+      },
+    }
+  }
+
+  it('auto-approves plain tool permissions when entering Full access during a turn, and rejects leaving Full access while awaiting permission', async () => {
+    const fx = await setupAgyFixture()
+    try {
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'run command' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+
+      const permAnswer = fx.client().request(methods.client.session.requestPermission, {
+        sessionId: fx.acpSessionId,
+        toolCall: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-cmd-1',
+          name: 'run_command',
+          kind: 'execute',
+          status: 'pending',
+          title: 'echo hello',
+          rawInput: { CommandLine: 'echo hello' },
+        },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe(
+          'awaiting_permission',
+        )
+      })
+
+      // Entering Full access auto-approves the plain tool permission and resumes the turn.
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      expect(await permAnswer).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+      const midSnap = await fx.sessions.snapshot(fx.sessionId)
+      expect(midSnap?.session.status).toBe('running')
+      expect(midSnap?.session.config.find((o) => o.id === 'mode')?.pending).toEqual({
+        value: AGY_FULL,
+        wait: 'turn',
+      })
+
+      // Once the turn ends, agy restarts with the full-access flag.
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(async () => {
+        const snap = await fx.sessions.snapshot(fx.sessionId)
+        expect(snap?.session.status).toBe('ready')
+        expect(snap?.session.config.find((o) => o.id === 'mode')?.value).toBe(AGY_FULL)
+        expect(snap?.session.config.find((o) => o.id === 'mode')?.pending).toBeUndefined()
+      })
+      expect(fx.isFullAccessProcess()).toBe(true)
+
+      // Leaving Full access while a blocking Kettu approval card is awaiting user action must fail fast with busy.
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'open site' }])
+      await fx.waitForHeldPrompt()
+      fx.sessions.browserOriginAsked(fx.sessionId, 7, 'https://example.com')
+      expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('awaiting_permission')
+
+      await expect(fx.sessions.setConfigOption(fx.sessionId, 'mode', 'auto')).rejects.toMatchObject(
+        {
+          name: 'HostError',
+          code: 'busy',
+        },
+      )
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toBeUndefined()
+
+      fx.sessions.browserOriginSettled(7, 'session')
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', 'auto')
+      expect(fx.isFullAccessProcess()).toBe(false)
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.value,
+      ).toBe('auto')
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('rejects entering or leaving Full access while waiting on ask_question or a non-tool approval card, and succeeds once answered', async () => {
+    const fx = await setupAgyFixture()
+    try {
+      // 1. Entering Full access during ask_question must reject with busy instead of deadlocking.
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'ask me' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+
+      const questionAnswer = fx.client().request(methods.client.elicitation.create, {
+        sessionId: fx.acpSessionId,
+        mode: 'form',
+        message: 'The agent has a question.',
+        toolCallId: 'tc-ask-1',
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            q1: {
+              type: 'string',
+              title: 'Which branch?',
+              oneOf: [
+                { const: 'main', title: 'main' },
+                { const: 'dev', title: 'dev' },
+              ],
+            },
+          },
+        },
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe(
+          'awaiting_permission',
+        )
+      })
+
+      await expect(
+        fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL),
+      ).rejects.toMatchObject({ name: 'HostError', code: 'busy' })
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toBeUndefined()
+
+      // Answer the question, finish the turn, then enter Full access cleanly.
+      const qSnap = await fx.sessions.snapshot(fx.sessionId)
+      const qEntry = qSnap!.entries.find(
+        (e): e is Extract<ThreadEntry, { kind: 'tool' }> =>
+          e.kind === 'tool' && e.permission !== null,
+      )!
+      fx.sessions.respond(fx.sessionId, qEntry.permission!.requestId, {
+        answers: [{ question: 0, choices: [0] }],
+      })
+      expect(await questionAnswer).toEqual({ action: 'accept', content: { q1: 'main' } })
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      expect(fx.isFullAccessProcess()).toBe(true)
+
+      // 2. Leaving Full access during ask_question also rejects with busy.
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'ask again' }])
+      await fx.waitForHeldPrompt()
+      const questionAnswer2 = fx.client().request(methods.client.elicitation.create, {
+        sessionId: fx.acpSessionId,
+        mode: 'form',
+        message: 'The agent has a question.',
+        toolCallId: 'tc-ask-2',
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            q1: {
+              type: 'string',
+              title: 'Continue?',
+              oneOf: [{ const: 'yes', title: 'Yes' }],
+            },
+          },
+        },
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe(
+          'awaiting_permission',
+        )
+      })
+      await expect(
+        fx.sessions.setConfigOption(fx.sessionId, 'mode', 'default'),
+      ).rejects.toMatchObject({ name: 'HostError', code: 'busy' })
+
+      const qSnap2 = await fx.sessions.snapshot(fx.sessionId)
+      const qEntry2 = qSnap2!.entries.find(
+        (e): e is Extract<ThreadEntry, { kind: 'tool' }> =>
+          e.kind === 'tool' && e.permission !== null,
+      )!
+      fx.sessions.respond(fx.sessionId, qEntry2.permission!.requestId, {
+        answers: [{ question: 0, choices: [0] }],
+      })
+      await questionAnswer2
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', 'default')
+      expect(fx.isFullAccessProcess()).toBe(false)
+
+      // 3. Entering Full access while a non-tool Kettu approval card is open also rejects with busy.
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'use browser' }])
+      await fx.waitForHeldPrompt()
+      fx.sessions.browserOriginAsked(fx.sessionId, 9, 'https://docs.example.com')
+      await expect(
+        fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL),
+      ).rejects.toMatchObject({ name: 'HostError', code: 'busy' })
+      fx.sessions.browserOriginSettled(9, 'session')
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('rejects entering or leaving Full access while background commands, schedules, or subagents are still running, and succeeds once they stop', async () => {
+    let subagents: {
+      id: string
+      parentId: string
+      status: string
+      killed: boolean
+      agent: string
+      title: string
+    }[] = []
+    const fx = await setupAgyFixture({ agyStore: async () => subagents })
+    try {
+      // 1. Persistent daemon background command (`stillRunning.commands > 0`).
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'start server' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+      await fx.client().notify(methods.client.session.update, {
+        sessionId: fx.acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bg-daemon-1',
+          name: 'run_command',
+          kind: 'execute',
+          status: 'in_progress',
+          title: 'Dev server',
+          rawInput: {
+            CommandLine: 'pnpm dev',
+            IsDaemon: true,
+            WaitMsBeforeAsync: 500,
+            toolSummary: 'Dev server',
+          },
+        },
+      })
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(() => {
+        const summary = fx.sessions.list().find((s) => s.id === fx.sessionId)
+        expect(summary?.status).toBe('ready')
+        expect(summary?.stillRunning?.commands).toBe(1)
+      })
+
+      await expect(
+        fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL),
+      ).rejects.toMatchObject({ name: 'HostError', code: 'busy' })
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toBeUndefined()
+
+      await fx.client().notify(methods.client.session.update, {
+        sessionId: fx.acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'bg-daemon-1',
+          status: 'failed',
+        },
+      })
+      await vi.waitFor(() => {
+        const summary = fx.sessions.list().find((s) => s.id === fx.sessionId)
+        expect(summary?.stillRunning).toBeNull()
+      })
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      expect(fx.isFullAccessProcess()).toBe(true)
+
+      // 2. Daemon cron schedule (`stillRunning.scheduled > 0`) blocks leaving Full access.
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'arm cron' }])
+      await fx.waitForHeldPrompt()
+      await fx.client().notify(methods.client.session.update, {
+        sessionId: fx.acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'sched-cron-1',
+          name: 'schedule',
+          kind: 'other',
+          status: 'completed',
+          title: 'Run schedule',
+          rawInput: {
+            CronExpression: '*/5 * * * *',
+            IsDaemon: true,
+            Prompt: 'Check health',
+          },
+          rawOutput: { output: 'Scheduled task id: task-cron-1 running as a background task' },
+        },
+      })
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(() => {
+        const summary = fx.sessions.list().find((s) => s.id === fx.sessionId)
+        expect(summary?.status).toBe('ready')
+        expect(summary?.stillRunning?.scheduled).toBe(1)
+      })
+
+      await expect(fx.sessions.setConfigOption(fx.sessionId, 'mode', 'auto')).rejects.toMatchObject(
+        { name: 'HostError', code: 'busy' },
+      )
+
+      // Kill the cron via manage_task, then leaving Full access succeeds.
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'stop cron' }])
+      await fx.waitForHeldPrompt()
+      await fx.client().notify(methods.client.session.update, {
+        sessionId: fx.acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'kill-cron-1',
+          name: 'manage_task',
+          kind: 'other',
+          status: 'completed',
+          title: 'Run manage_task',
+          rawInput: { Action: 'kill', TaskId: 'task-cron-1' },
+          rawOutput: { output: 'Task "task-cron-1" stopped' },
+        },
+      })
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(() => {
+        const summary = fx.sessions.list().find((s) => s.id === fx.sessionId)
+        expect(summary?.status).toBe('ready')
+        expect(summary?.stillRunning).toBeNull()
+      })
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', 'auto')
+      expect(fx.isFullAccessProcess()).toBe(false)
+
+      // 3. Running native subagent (`stillRunning.subagents > 0`) blocks entering Full access.
+      subagents = [
+        {
+          id: 'agy-sub-1',
+          parentId: fx.acpSessionId,
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          killed: false,
+          agent: 'research',
+          title: 'Investigate logs',
+        },
+      ]
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'spawn helper' }])
+      await fx.waitForHeldPrompt()
+      await fx.client().notify(methods.client.session.update, {
+        sessionId: fx.acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'sub-call-1',
+          name: 'invoke_subagent',
+          kind: 'other',
+          status: 'completed',
+          title: 'Run invoke_subagent',
+          rawInput: { TypeName: 'research', Role: 'Log Researcher', Prompt: 'Inspect logs' },
+        },
+      })
+      fx.finishPrompt('end_turn')
+      await vi.waitFor(
+        () => {
+          const summary = fx.sessions.list().find((s) => s.id === fx.sessionId)
+          expect(summary?.status).toBe('ready')
+          expect(summary?.stillRunning?.subagents).toBe(1)
+        },
+        { timeout: 3_000 },
+      )
+
+      await expect(
+        fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL),
+      ).rejects.toMatchObject({ name: 'HostError', code: 'busy' })
+
+      subagents = [{ ...subagents[0]!, status: 'CASCADE_RUN_STATUS_IDLE' }]
+      await vi.waitFor(
+        () => {
+          const summary = fx.sessions.list().find((s) => s.id === fx.sessionId)
+          expect(summary?.stillRunning).toBeNull()
+        },
+        { timeout: 3_000 },
+      )
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      expect(fx.isFullAccessProcess()).toBe(true)
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('clears stale pending access switch on cancel fallback detach and allows switching Full access during and after detach without busy errors', async () => {
+    const fx = await setupAgyFixture({ timings: { cancelFallbackMs: 60 } })
+    try {
+      fx.setIgnoreCancel(true)
+      fx.holdPrompt()
+      fx.holdClose()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'stuck turn' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+
+      // Queue a pending Full access switch while the turn is running.
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toEqual({ value: AGY_FULL, wait: 'turn' })
+
+      // Cancel the unresponsive turn; while cancelRequested is active, starting a new cross-boundary
+      // switch rejects with busy, while cancelling the pending switch stays allowed.
+      await fx.sessions.cancel(fx.sessionId)
+
+      // Wait for the 60ms cancel fallback to trigger detachStale and end the turn.
+      await vi.waitFor(async () => {
+        const snap = await fx.sessions.snapshot(fx.sessionId)
+        expect(snap?.session.status).toBe('ready')
+        expect(fx.hasPendingClose()).toBe(true)
+      })
+
+      // Stale pending mode switch must be cleared immediately when letGo detaches the connection.
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toBeUndefined()
+
+      // Calling setConfigOption *while* detachStale is still closing the old session must wait for
+      // detach and reconnect cleanly instead of failing with `busy`.
+      const firstHeldPrompt = fx.takeHeldPrompt()!
+      const switchingDuringDetach = fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      fx.finishClose()
+      // Simulate router killing the old child slightly after session/close returned.
+      setTimeout(() => firstHeldPrompt.reject(new Error('The agent process exited')), 15)
+
+      await switchingDuringDetach
+      expect(fx.isFullAccessProcess()).toBe(true)
+      const afterDetachSwitch = await fx.sessions.snapshot(fx.sessionId)
+      expect(afterDetachSwitch?.session.status).toBe('ready')
+      expect(afterDetachSwitch?.session.config.find((o) => o.id === 'mode')?.value).toBe(AGY_FULL)
+      expect(
+        afterDetachSwitch?.session.config.find((o) => o.id === 'mode')?.pending,
+      ).toBeUndefined()
+
+      // Repeat a second cancel fallback detach, let detach finish completely, then switch mode after
+      // detach has settled — this previously threw permanent `busy` because connection was null
+      // while status was `ready`.
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'stuck turn 2' }])
+      await fx.waitForHeldPrompt()
+      await fx.sessions.cancel(fx.sessionId)
+      await vi.waitFor(async () => {
+        const snap = await fx.sessions.snapshot(fx.sessionId)
+        expect(snap?.session.status).toBe('ready')
+        expect(fx.sent.filter((m) => m.method === 'close')).toHaveLength(2)
+      })
+      fx.failPrompt(new Error('The agent process exited'))
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', 'auto')
+      expect(fx.isFullAccessProcess()).toBe(false)
+      const recovered = await fx.sessions.snapshot(fx.sessionId)
+      expect(recovered?.session.config.find((o) => o.id === 'mode')?.value).toBe('auto')
+      expect(recovered?.session.config.find((o) => o.id === 'mode')?.pending).toBeUndefined()
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('rejects new cross-boundary Full access switches while cancel is in flight, but still allows cancelling a pending switch', async () => {
+    const fx = await setupAgyFixture({ timings: { cancelFallbackMs: 5_000 } })
+    try {
+      fx.setIgnoreCancel(true)
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'slow stop' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+
+      // Queue Full access before clicking Stop, then trigger an ask_question mid-turn.
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      const ask = fx.client().request(methods.client.elicitation.create, {
+        sessionId: fx.acpSessionId,
+        mode: 'form',
+        message: 'The agent has a question.',
+        toolCallId: 'tc-ask-cancel',
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            q1: {
+              type: 'string',
+              title: 'Proceed?',
+              oneOf: [{ const: 'yes', title: 'Yes' }],
+            },
+          },
+        },
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe(
+          'awaiting_permission',
+        )
+      })
+
+      // Cancelling the pending switch by selecting the current mode must still succeed.
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', 'default')
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toBeUndefined()
+
+      // Once Stop is requested and still waiting on the agent, a new Full access switch rejects with busy.
+      await fx.sessions.cancel(fx.sessionId)
+      await ask
+      await expect(
+        fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL),
+      ).rejects.toMatchObject({ name: 'HostError', code: 'busy' })
+
+      fx.finishPrompt('cancelled')
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+
+      // Once cancelled and idle, switching to Full access succeeds immediately.
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      expect(fx.isFullAccessProcess()).toBe(true)
+    } finally {
+      await fx.cleanup()
+    }
+  })
+})
+
+describe('sub-session permission inheritance and per-agent mode memory (#3400)', () => {
+  type Harness = 'claude-code' | 'codex' | 'antigravity' | 'deepseek' | 'opencode'
+
+  const CHOICES: Record<Harness, readonly string[]> = {
+    'claude-code': ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'],
+    codex: ['read-only', 'workspace-write', 'agent', 'agent-full-access'],
+    antigravity: ['default', 'accept-edits', 'auto', 'plan', 'dangerously-skip-permissions'],
+    deepseek: ['plan', 'read-only', 'workspace-write', 'danger-full-access'],
+    opencode: ['plan', 'build'],
+  }
+
+  const INITIAL: Record<Harness, string> = {
+    'claude-code': 'default',
+    codex: 'agent',
+    antigravity: 'default',
+    deepseek: 'workspace-write',
+    opencode: 'plan',
+  }
+
+  function makeModeOption(value: string, choices: readonly string[]): ConfigOption {
+    return {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value,
+      choices: choices.map((c) => ({ value: c, name: c })),
+    }
+  }
+
+  async function createMultiHarnessFixture(opts?: {
+    startModes?: Partial<Record<AgentId, string>>
+    choicesOverride?: Partial<Record<Harness, readonly string[]>>
+    offersFullAccess?: (id: Harness) => boolean
+  }) {
+    const db = ThreadDb.open(path.join(dir, `threads-3400-${Math.random()}.db`), log)
+    const threads: Partial<ThreadStore> = {
+      load: async (id) => db.load(id),
+      write: async (id, change) => {
+        db.write(id, change)
+      },
+      remove: async (ids) => {
+        db.remove(ids)
+      },
+      putOrigin: async () => {},
+      origins: async () => [],
+    }
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    let nextId = 0
+    const configs = new Map<string, ConfigOption[]>()
+    const newCalls: { agentId: Harness; fullAccess?: boolean }[] = []
+    const prompted: string[] = []
+
+    const makeRuntime = (agentId: Harness) => {
+      const connection = {
+        isClosed: false,
+        closed: new Promise<void>(() => {}),
+        close: () => {},
+        register: () => {},
+        unregister: () => {},
+        reopen: () => {},
+        offersFullAccess: () => opts?.offersFullAccess?.(agentId) ?? agentId !== 'opencode',
+        newSession: vi.fn(async (_cwd: string, sessionOpts?: SessionOptions) => {
+          const acpId = `${agentId}-${++nextId}`
+          newCalls.push({ agentId, fullAccess: sessionOpts?.fullAccess })
+          const choices = opts?.choicesOverride?.[agentId] ?? CHOICES[agentId]
+          const initial =
+            agentId === 'antigravity' && sessionOpts?.fullAccess
+              ? 'dangerously-skip-permissions'
+              : INITIAL[agentId]
+          const config = [makeModeOption(initial, choices)]
+          configs.set(acpId, config)
+          return { sessionId: acpId, config }
+        }),
+        setConfigOption: vi.fn(async (acpId: string, optionId: string, value: string | boolean) => {
+          const current = configs.get(acpId) ?? []
+          const next = current.map((o) => (o.id === optionId ? { ...o, value } : o))
+          configs.set(acpId, next)
+          return next
+        }),
+        loadSession: async () => ({ config: [] }),
+        resumeSession: async (acpId: string) => ({ config: configs.get(acpId) ?? [] }),
+        listSessions: async () => ({ sessions: [], nextCursor: null }),
+        cancel: async () => {},
+        prompt: vi.fn(async (acpId: string) => {
+          prompted.push(acpId)
+          return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+        }),
+      }
+      return {
+        agentId,
+        kettu: false,
+        init: {
+          name: agentId,
+          version: '1.0.0',
+          capabilities: {
+            loadSession: true,
+            listSessions: true,
+            resumeSession: true,
+            closeSession: false,
+            deleteSession: false,
+            forkSession: false,
+            forkAtMessage: false,
+            ownTitles: null,
+            logout: false,
+            steering: false,
+            mcpHttp: true,
+            mcpSse: false,
+            mcpStdio: true,
+            prompt: { image: false, audio: false, embeddedContext: false },
+          },
+          authMethods: [],
+          raw: null,
+        },
+        connection,
+      }
+    }
+
+    const runtimes: Record<Harness, ReturnType<typeof makeRuntime>> = {
+      'claude-code': makeRuntime('claude-code'),
+      codex: makeRuntime('codex'),
+      antigravity: makeRuntime('antigravity'),
+      deepseek: makeRuntime('deepseek'),
+      opencode: makeRuntime('opencode'),
+    }
+
+    const agents = {
+      has: (id: string) => id in runtimes,
+      name: (id: Harness) => id,
+      assertEnabled: () => {},
+      isDisabled: () => false,
+      runningConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown[]) => config,
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: (id: Harness) => opts?.offersFullAccess?.(id) ?? id !== 'opencode',
+      status: (id: Harness) => ({ capabilities: runtimes[id].init.capabilities, limits: [] }),
+      whileOpening: (_agentId: string, start: Promise<unknown>) => start,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: (id: Harness) => runtimes[id],
+      ensureReady: async (id: Harness) => runtimes[id],
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        hostId: 'host-local',
+        agents,
+        threads,
+        options: optionsStore,
+        settings: { startModes: opts?.startModes ?? {} },
+        timings: { flushMs: 0, checkpointMs: 10 },
+      },
+    )
+    await sessions.load()
+    return { sessions, optionsStore, db, newCalls, prompted }
+  }
+
+  it('inherits parent permission mode for UI sub-sessions across prepare/create, same and cross harness, closed parents, and explicit overrides without polluting global memory', async () => {
+    const repo = path.join(dir, 'repo-subsession-inherit')
+    await mkdir(repo, { recursive: true })
+    const { sessions, optionsStore, db, newCalls } = await createMultiHarnessFixture()
+    try {
+      const parent = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+      await sessions.setConfigOption(parent.id, 'mode', 'bypassPermissions')
+
+      // 1. UI prepare for a same-agent child inherits Full access (with fullAccess: true on launch).
+      const prepSame = await sessions.prepare(
+        { agentId: 'claude-code', projectPath: repo, parentId: parent.id },
+        'win-1',
+      )
+      expect(prepSame.prepared?.config.find((o) => o.id === 'mode')?.value).toBe(
+        'bypassPermissions',
+      )
+      expect(newCalls.at(-1)).toEqual({ agentId: 'claude-code', fullAccess: true })
+      await sessions.discard(prepSame.id)
+
+      // 2. UI prepare & create for cross-agent children map Full access cleanly without polluting
+      // the target agent's global remembered mode.
+      const prepCodex = await sessions.prepare(
+        { agentId: 'codex', projectPath: repo, parentId: parent.id },
+        'win-1',
+      )
+      expect(prepCodex.prepared?.config.find((o) => o.id === 'mode')?.value).toBe(
+        'agent-full-access',
+      )
+      expect(optionsStore.rememberedOf('codex')).toEqual({})
+      await sessions.discard(prepCodex.id)
+
+      const agyChild = await sessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        parentId: parent.id,
+      })
+      expect((await sessions.toolMode(agyChild.id))?.id).toBe('dangerously-skip-permissions')
+      expect(newCalls.at(-1)).toEqual({ agentId: 'antigravity', fullAccess: true })
+      expect(optionsStore.rememberedOf('antigravity')).toEqual({})
+
+      // 3. Explicit user override on child creation is respected.
+      const explicitChild = await sessions.create({
+        agentId: 'codex',
+        projectPath: repo,
+        parentId: parent.id,
+        options: { mode: 'read-only' },
+      })
+      expect((await sessions.toolMode(explicitChild.id))?.id).toBe('read-only')
+
+      // 4. Lower parent mode clamps cross-harness without ever widening (Claude auto rank 3 ->
+      // DeepSeek workspace-write rank 2, never danger-full-access rank 4).
+      await sessions.setConfigOption(parent.id, 'mode', 'auto')
+      const dshChild = await sessions.create({
+        agentId: 'deepseek',
+        projectPath: repo,
+        parentId: parent.id,
+      })
+      expect((await sessions.toolMode(dshChild.id))?.id).toBe('workspace-write')
+
+      // 5. Unranked target (opencode) does not crash when spawned from a ranked parent.
+      const opencodeChild = await sessions.create({
+        agentId: 'opencode',
+        projectPath: repo,
+        parentId: parent.id,
+      })
+      expect((await sessions.toolMode(opencodeChild.id))?.id).toBe('plan')
+
+      // 6. Persisted closed parent still passes its effective permission mode to new children.
+      await sessions.setConfigOption(parent.id, 'mode', 'acceptEdits')
+      await sessions.flush()
+      await sessions.close(parent.id)
+      const childFromClosed = await sessions.create({
+        agentId: 'codex',
+        projectPath: repo,
+        parentId: parent.id,
+      })
+      expect((await sessions.toolMode(childFromClosed.id))?.id).toBe('workspace-write')
+    } finally {
+      await sessions.flush()
+      await optionsStore.flush()
+      db.close()
+    }
+  })
+
+  it('remembers last-used permission mode per agent across new sessions, updates on reset to default, and falls back cleanly when stale', async () => {
+    const repo = path.join(dir, 'repo-mode-memory')
+    await mkdir(repo, { recursive: true })
+    const { sessions, optionsStore, db, newCalls, prompted } = await createMultiHarnessFixture()
+    try {
+      // 1. Changing mode in an active session remembers it per agent for future new sessions.
+      const firstClaude = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+      await sessions.setConfigOption(firstClaude.id, 'mode', 'bypassPermissions')
+      expect(optionsStore.rememberedOf('claude-code')).toEqual({ mode: 'bypassPermissions' })
+
+      const firstCodex = await sessions.create({ agentId: 'codex', projectPath: repo })
+      await sessions.setConfigOption(firstCodex.id, 'mode', 'workspace-write')
+      expect(optionsStore.rememberedOf('codex')).toEqual({ mode: 'workspace-write' })
+
+      // Next prepared & created sessions default to each agent's remembered mode independently.
+      const prepClaude = await sessions.prepare(
+        { agentId: 'claude-code', projectPath: repo },
+        'win-1',
+      )
+      expect(prepClaude.prepared?.config.find((o) => o.id === 'mode')?.value).toBe(
+        'bypassPermissions',
+      )
+      expect(newCalls.at(-1)).toEqual({ agentId: 'claude-code', fullAccess: true })
+      await sessions.discard(prepClaude.id)
+
+      const nextCodex = await sessions.create({ agentId: 'codex', projectPath: repo })
+      expect((await sessions.toolMode(nextCodex.id))?.id).toBe('workspace-write')
+
+      // 2. Explicitly resetting back to the agent's own default updates remembered mode.
+      const resetClaude = await sessions.create({
+        agentId: 'claude-code',
+        projectPath: repo,
+        options: { mode: 'default' },
+      })
+      expect((await sessions.toolMode(resetClaude.id))?.id).toBe('default')
+      expect(optionsStore.rememberedOf('claude-code')).toEqual({ mode: 'default' })
+
+      const afterReset = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+      expect((await sessions.toolMode(afterReset.id))?.id).toBe('default')
+
+      // 3. Stale/unavailable remembered mode falls back gracefully to the agent default without
+      // holding the first prompt or emitting a spurious notice.
+      optionsStore.started('antigravity', [makeModeOption('default', ['default', 'obsolete-mode'])])
+      optionsStore.chose(
+        'antigravity',
+        makeModeOption('default', ['default', 'obsolete-mode']),
+        'obsolete-mode',
+        [makeModeOption('obsolete-mode', ['default', 'obsolete-mode'])],
+      )
+      expect(optionsStore.rememberedOf('antigravity')).toEqual({ mode: 'obsolete-mode' })
+
+      const prepAgy = await sessions.prepare({ agentId: 'antigravity', projectPath: repo }, 'win-1')
+      expect(prepAgy.prepared?.config.find((o) => o.id === 'mode')?.value).toBe('default')
+      expect(prepAgy.prepared?.notices).toEqual([])
+      await sessions.discard(prepAgy.id)
+
+      const agyWithPrompt = await sessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Hello' }],
+      })
+      expect((await sessions.toolMode(agyWithPrompt.id))?.id).toBe('default')
+      await vi.waitFor(() => expect(prompted.length).toBeGreaterThan(0))
+      const agySnap = await sessions.open(agyWithPrompt.id)
+      expect(agySnap.session.queuePaused).toBe(false)
+
+      // 4. Scoped sessions never inherit a remembered Full access mode.
+      await sessions.setConfigOption(firstClaude.id, 'mode', 'bypassPermissions')
+      const scoped = await sessions.create({
+        agentId: 'claude-code',
+        projectPath: repo,
+        scope: { level: 'read', web: false },
+      })
+      expect((await sessions.toolMode(scoped.id))?.id).toBe('default')
+    } finally {
+      await sessions.flush()
+      await optionsStore.flush()
+      db.close()
+    }
+  })
+
+  it('remembers synthetic legacy mode selections (SYNTHETIC_MODE_ID) across sessions', async () => {
+    const repo = path.join(dir, 'repo-synthetic-mode')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    let nextId = 0
+    const modes = new Map<string, string>()
+    const setModeMock = vi.fn(async (acpId: string, value: string) => {
+      modes.set(acpId, value)
+    })
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      close: () => {},
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: vi.fn(async () => {
+        const acpId = `syn-${++nextId}`
+        modes.set(acpId, 'ask')
+        return {
+          sessionId: acpId,
+          config: [
+            {
+              id: SYNTHETIC_MODE_ID,
+              name: 'Mode',
+              category: 'mode' as const,
+              type: 'select' as const,
+              value: 'ask',
+              choices: [
+                { value: 'ask', name: 'Ask' },
+                { value: 'auto', name: 'Auto' },
+              ],
+            },
+          ],
+        }
+      }),
+      setMode: setModeMock,
+      setConfigOption: vi.fn(async () => []),
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      listSessions: async () => ({ sessions: [], nextCursor: null }),
+      cancel: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+    }
+    const runtime = {
+      agentId: 'gemini' as const,
+      kettu: false,
+      init: {
+        name: 'gemini',
+        version: '1.0.0',
+        capabilities: {
+          loadSession: false,
+          listSessions: false,
+          resumeSession: false,
+          closeSession: false,
+          deleteSession: false,
+          forkSession: false,
+          forkAtMessage: false,
+          ownTitles: null,
+          logout: false,
+          steering: false,
+          mcpHttp: false,
+          mcpSse: false,
+          mcpStdio: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+        authMethods: [],
+        raw: null,
+      },
+      connection,
+    }
+    const agents = {
+      has: () => true,
+      name: () => 'Gemini',
+      assertEnabled: () => {},
+      isDisabled: () => false,
+      runningConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown[]) => config,
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      whileOpening: (_agentId: string, start: Promise<unknown>) => start,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const { sessions } = manager({}, { agents, options: optionsStore })
+    await sessions.load()
+
+    const first = await sessions.create({ agentId: 'gemini', projectPath: repo })
+    await sessions.setConfigOption(first.id, SYNTHETIC_MODE_ID, 'auto')
+    expect(optionsStore.rememberedOf('gemini')).toEqual({ [SYNTHETIC_MODE_ID]: 'auto' })
+
+    const second = await sessions.create({ agentId: 'gemini', projectPath: repo })
+    expect((await sessions.toolMode(second.id))?.id).toBe('auto')
+    expect(setModeMock).toHaveBeenCalledWith('syn-2', 'auto')
+    await sessions.flush()
+    await optionsStore.flush()
+  })
+})
+
+describe('stop_session cascade teardown (#3505)', () => {
+  async function setupStopHarness(name: string) {
+    const repo = path.join(dir, name)
+    await mkdir(repo, { recursive: true })
+
+    let acpSeq = 0
+    const targets = new Map<string, SessionTarget>()
+    const activePrompts = new Map<
+      string,
+      { resolve: (out: { stopReason: StopReason; tokens: null }) => void }
+    >()
+    const promptCalls: { acpId: string; blocks: unknown }[] = []
+    const cancelCalls: string[] = []
+    const stopTaskCalls: { acpId: string; taskId: string }[] = []
+    const closeSessionCalls: string[] = []
+
+    const modeOption = (value = 'auto'): ConfigOption => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'read-only', name: 'Read-only' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'full-access', name: 'Full access' },
+      ],
+    })
+    const sessionModes = new Map<string, string>()
+
+    const connection = {
+      isClosed: false,
+      register: (id: string, target: SessionTarget) => {
+        targets.set(id, target)
+      },
+      unregister: (id: string) => {
+        targets.delete(id)
+      },
+      reopen: () => {},
+      newSession: async () => {
+        const acpId = `acp-${++acpSeq}`
+        sessionModes.set(acpId, 'auto')
+        return { sessionId: acpId, config: [modeOption('auto')] }
+      },
+      resumeSession: async (acpId: string) => ({
+        config: [modeOption(sessionModes.get(acpId) ?? 'auto')],
+      }),
+      setConfigOption: async (acpId: string, optionId: string, value: string | boolean) => {
+        if (optionId === 'mode' && typeof value === 'string') sessionModes.set(acpId, value)
+        return [modeOption(sessionModes.get(acpId) ?? 'auto')]
+      },
+      setMode: async (acpId: string, modeId: string) => {
+        sessionModes.set(acpId, modeId)
+      },
+      closeSession: async (acpId: string) => {
+        closeSessionCalls.push(acpId)
+      },
+      prompt: (acpId: string, blocks: unknown) => {
+        promptCalls.push({ acpId, blocks })
+        return new Promise<{ stopReason: StopReason; tokens: null }>((resolve) => {
+          activePrompts.set(acpId, { resolve })
+        })
+      },
+      cancel: async (acpId: string) => {
+        cancelCalls.push(acpId)
+        const pending = activePrompts.get(acpId)
+        if (pending) {
+          activePrompts.delete(acpId)
+          pending.resolve({ stopReason: 'cancelled', tokens: null })
+        }
+      },
+      stopTask: async (acpId: string, taskId: string) => {
+        stopTaskCalls.push({ acpId, taskId })
+      },
+      taskOutput: async () => ({ output: '', truncated: false }),
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Codex',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const tools = new SessionTools({
+      info: (id) => sessions.sessionInfo(id),
+      list: (projectPath) => sessions.toolSessions(projectPath),
+      lastReply: (id) => sessions.lastReply(id),
+      history: (id) => sessions.historyTurns(id),
+      rename: (id, title) => sessions.renameByAgent(id, title),
+      work: (id) => sessions.runningWork([id]),
+      archiveAfterTurn: (id, agentName) => sessions.archiveWhenIdle(id, agentName),
+      archiveNow: (id, agentName) => sessions.archiveStarted(id, agentName),
+      start: (callerId, params) => sessions.startFromTool(callerId, params),
+      carried: (callerId, agentId) => sessions.carriedOptions(callerId, agentId),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      choices: (id) => sessions.toolChoices(id),
+      held: (id) => sessions.firstHeld(id),
+      send: (id, text, from, now) => sessions.sendFromTool(id, text, from, now),
+      stop: (id, cascade) => sessions.stopFromTool(id, cascade),
+      started: (callerId) => sessions.startedBy(callerId),
+      limits: () => ({ working: 20, daily: 100, reports: 10 }),
+      name: (id) => sessions.toolName(id),
+      agentName: (id) => sessions.agentName(id),
+      agentLabel: () => 'Codex',
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as never,
+      ],
+      roles: async () => [],
+      role: async () => null,
+      mode: (id) => sessions.toolMode(id),
+      starterRank: (id) => sessions.starterRank(id),
+      inheritanceScope: (callerId, target) => sessions.inheritanceScope(callerId, target),
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+    })
+
+    return {
+      repo,
+      sessions,
+      tools,
+      targets,
+      activePrompts,
+      promptCalls,
+      cancelCalls,
+      stopTaskCalls,
+      closeSessionCalls,
+    }
+  }
+
+  it('cascades into nested subagents, background tasks, and queued turns so archive_session succeeds immediately', async () => {
+    const fx = await setupStopHarness('repo-stop-cascade-codex')
+    const caller = await fx.sessions.create({ agentId: 'codex', projectPath: fx.repo })
+    await fx.sessions.open(caller.id)
+    const callerCtx = { sessionId: caller.id, project: fx.repo }
+
+    const childId = await fx.sessions.startFromTool(caller.id, {
+      prompt: 'Build the module',
+      title: 'Codex worker',
+      options: {},
+      report: true,
+    })
+    await vi.waitFor(() => {
+      expect(fx.sessions.sessionInfo(childId)?.status).toBe('running')
+      expect(fx.activePrompts.size).toBe(1)
+    })
+
+    const childAcpId = [...fx.activePrompts.keys()][0]!
+    const childTarget = fx.targets.get(childAcpId)!
+
+    // Spawn 3 nested cancellable Codex-style subagents plus a running background shell task.
+    for (const n of [1, 2, 3]) {
+      childTarget.apply({
+        patches: [],
+        effects: [
+          {
+            kind: 'subagent',
+            sessionId: `codex-sub-${n}`,
+            title: `Worker subagent ${n}`,
+            description: `Subagent ${n}`,
+            canCancel: true,
+            state: { kind: 'running' },
+          },
+        ],
+      })
+    }
+    childTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'tasks',
+          tasks: [
+            {
+              id: 'bg-watch-1',
+              kind: 'shell',
+              title: 'vitest --watch',
+              status: 'running',
+              startedAt: Date.now(),
+              endedAt: null,
+              summary: null,
+            },
+          ],
+        },
+      ],
+    })
+
+    // Queue a follow-up prompt that must be cleared instead of draining after stop.
+    const queued = await fx.tools.call(callerCtx, 'send_message', {
+      id: childId,
+      text: 'Follow-up work',
+    })
+    expect(queued.isError).toBeUndefined()
+    expect(queued.structuredContent).toMatchObject({ delivered: 'queued' })
+
+    // Before stopping, archiving is rejected because of the active turn, subagents, and background task.
+    const blockedArchive = await fx.tools.call(callerCtx, 'archive_session', { id: childId })
+    expect(blockedArchive.isError).toBe(true)
+    expect(blockedArchive.structuredContent).toMatchObject({ code: 'busy' })
+
+    const promptCountBeforeStop = fx.promptCalls.length
+
+    // Stop with default cascade: true.
+    const stopped = await fx.tools.call(callerCtx, 'stop_session', { id: childId })
+    expect(stopped.isError).toBeUndefined()
+    expect(stopped.structuredContent).toMatchObject({
+      id: childId,
+      status: 'ready',
+      cascade: true,
+      stopped_turn: true,
+      cleared_queue: 1,
+      already_idle: false,
+    })
+    const payload = stopped.structuredContent as {
+      stopped_subagents: { id: string; title: string }[]
+      stopped_tasks: string[]
+    }
+    expect(payload.stopped_subagents).toHaveLength(3)
+    expect(payload.stopped_tasks).toEqual(['vitest --watch'])
+    const replyText = stopped.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    expect(replyText).toContain(`"Codex worker" (id: ${childId})`)
+    expect(replyText).toContain('stopped 3 nested subagents')
+    expect(replyText).toContain('vitest --watch')
+
+    // Real host cancel and stopTask paths were invoked for every nested subagent, task, and target.
+    expect(fx.cancelCalls).toEqual(
+      expect.arrayContaining(['codex-sub-1', 'codex-sub-2', 'codex-sub-3', childAcpId]),
+    )
+    expect(fx.stopTaskCalls).toEqual([{ acpId: childAcpId, taskId: 'bg-watch-1' }])
+    expect(fx.sessions.runningWork([childId])).toEqual([])
+
+    // No queued follow-up drained and no redundant stop report woke the caller.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(fx.promptCalls).toHaveLength(promptCountBeforeStop)
+
+    // Immediately archiving the child session now succeeds without error.
+    const archived = await fx.tools.call(callerCtx, 'archive_session', { id: childId })
+    expect(archived.isError).toBeUndefined()
+    expect(archived.structuredContent).toEqual({ id: childId, archived: 'now' })
+  })
+
+  it('cascade: false stops only the target turn without stopping nested subagents or descendant sessions', async () => {
+    const fx = await setupStopHarness('repo-stop-no-cascade')
+    const caller = await fx.sessions.create({ agentId: 'codex', projectPath: fx.repo })
+    await fx.sessions.open(caller.id)
+    const callerCtx = { sessionId: caller.id, project: fx.repo }
+
+    const childId = await fx.sessions.startFromTool(caller.id, {
+      prompt: 'Parent worker',
+      title: 'Child worker',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => {
+      expect(fx.sessions.sessionInfo(childId)?.status).toBe('running')
+      expect(fx.activePrompts.size).toBe(1)
+    })
+
+    const childAcpId = [...fx.activePrompts.keys()][0]!
+    const childTarget = fx.targets.get(childAcpId)!
+    childTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'subagent',
+          sessionId: 'nested-sub-keep',
+          title: 'Nested scout',
+          description: 'Scout',
+          canCancel: true,
+          state: { kind: 'running' },
+        },
+      ],
+    })
+
+    // Also attach a running descendant Kettu session under childId.
+    const grandchild = await fx.sessions.create({
+      agentId: 'codex',
+      projectPath: fx.repo,
+      parentId: childId,
+      startedBy: childId,
+      prompt: [{ type: 'text', text: 'Grandchild work' }],
+      title: 'Grandchild worker',
+    })
+    await vi.waitFor(() => {
+      expect(fx.sessions.sessionInfo(grandchild.id)?.status).toBe('running')
+      expect(fx.activePrompts.size).toBe(2)
+    })
+    const grandchildAcpId = [...fx.activePrompts.keys()].find((id) => id !== childAcpId)!
+
+    // Stop childId with cascade: false.
+    const partial = await fx.tools.call(callerCtx, 'stop_session', {
+      id: childId,
+      cascade: false,
+    })
+    expect(partial.isError).toBeUndefined()
+    expect(partial.structuredContent).toMatchObject({
+      id: childId,
+      cascade: false,
+      stopped_turn: true,
+      stopped_subagents: [],
+      stopped_sessions: [],
+      already_idle: false,
+    })
+
+    // Only childId was cancelled; its nested subagent and descendant session stay running.
+    expect(fx.cancelCalls).toEqual([childAcpId])
+    expect(fx.sessions.sessionInfo(grandchild.id)?.status).toBe('running')
+    expect(fx.sessions.runningWork([childId]).length).toBeGreaterThan(0)
+
+    // Archiving still fails while descendants remain running.
+    const stillBusy = await fx.tools.call(callerCtx, 'archive_session', { id: childId })
+    expect(stillBusy.isError).toBe(true)
+
+    // Now stop with cascade: true to tear down all descendants, then archive succeeds.
+    const full = await fx.tools.call(callerCtx, 'stop_session', { id: childId, cascade: true })
+    expect(full.isError).toBeUndefined()
+    expect(full.structuredContent).toMatchObject({
+      id: childId,
+      cascade: true,
+      stopped_turn: false,
+      already_idle: false,
+    })
+    expect(fx.cancelCalls).toEqual(expect.arrayContaining(['nested-sub-keep', grandchildAcpId]))
+    expect(fx.sessions.sessionInfo(grandchild.id)?.status).toBe('ready')
+    expect(fx.sessions.runningWork([childId])).toEqual([])
+
+    const archived = await fx.tools.call(callerCtx, 'archive_session', { id: childId })
+    expect(archived.isError).toBeUndefined()
+    expect(archived.structuredContent).toEqual({ id: childId, archived: 'now' })
+  })
+
+  it('tears down backing connection for uncancellable subagents during cascade stop so archive_session succeeds', async () => {
+    const fx = await setupStopHarness('repo-stop-uncancellable-subagent')
+    const caller = await fx.sessions.create({ agentId: 'codex', projectPath: fx.repo })
+    await fx.sessions.open(caller.id)
+    const callerCtx = { sessionId: caller.id, project: fx.repo }
+
+    const childId = await fx.sessions.startFromTool(caller.id, {
+      prompt: 'Run analysis',
+      title: 'Analysis worker',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => {
+      expect(fx.sessions.sessionInfo(childId)?.status).toBe('running')
+      expect(fx.activePrompts.size).toBe(1)
+    })
+
+    const childAcpId = [...fx.activePrompts.keys()][0]!
+    const childTarget = fx.targets.get(childAcpId)!
+    childTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'subagent',
+          sessionId: 'uncancellable-sub-1',
+          title: 'Opaque subagent',
+          description: 'Opaque subagent',
+          canCancel: false,
+          state: { kind: 'running' },
+        },
+      ],
+    })
+
+    const stopped = await fx.tools.call(callerCtx, 'stop_session', { id: childId })
+    expect(stopped.isError).toBeUndefined()
+    expect(stopped.structuredContent).toMatchObject({
+      id: childId,
+      stopped_turn: true,
+      already_idle: false,
+    })
+    expect(fx.closeSessionCalls).toContain(childAcpId)
+    expect(fx.sessions.runningWork([childId])).toEqual([])
+
+    const archived = await fx.tools.call(callerCtx, 'archive_session', { id: childId })
+    expect(archived.isError).toBeUndefined()
+    expect(archived.structuredContent).toEqual({ id: childId, archived: 'now' })
+  })
+
+  it('enforces ownership boundaries and handles idempotent stop on already-idle child sessions', async () => {
+    const fx = await setupStopHarness('repo-stop-ownership-idle')
+    const caller = await fx.sessions.create({ agentId: 'codex', projectPath: fx.repo })
+    await fx.sessions.open(caller.id)
+    const unrelated = await fx.sessions.create({
+      agentId: 'codex',
+      projectPath: fx.repo,
+      prompt: [{ type: 'text', text: 'Unrelated user task' }],
+    })
+    const childId = await fx.sessions.startFromTool(caller.id, {
+      prompt: 'Short task',
+      title: 'Quick child',
+      options: {},
+      report: false,
+    })
+    const siblingId = await fx.sessions.startFromTool(caller.id, {
+      prompt: 'Sibling task',
+      title: 'Sibling child',
+      options: {},
+      report: false,
+    })
+
+    await vi.waitFor(() => {
+      expect(fx.sessions.sessionInfo(childId)?.status).toBe('running')
+      expect(fx.sessions.sessionInfo(unrelated.id)?.status).toBe('running')
+      expect(fx.sessions.sessionInfo(siblingId)?.status).toBe('running')
+    })
+
+    const callerCtx = { sessionId: caller.id, project: fx.repo }
+    const childCtx = { sessionId: childId, project: fx.repo }
+
+    // Reject stopping self, unrelated user session, parent, and sibling.
+    for (const [ctx, targetId] of [
+      [callerCtx, caller.id],
+      [callerCtx, unrelated.id],
+      [childCtx, caller.id],
+      [childCtx, siblingId],
+      [childCtx, childId],
+    ] as const) {
+      const denied = await fx.tools.call(ctx, 'stop_session', { id: targetId })
+      expect(denied.isError).toBe(true)
+      expect(denied.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+    expect(fx.cancelCalls).toEqual([])
+
+    // Stop childId once, then call stop_session a second time when already idle.
+    const first = await fx.tools.call(callerCtx, 'stop_session', { id: childId })
+    expect(first.isError).toBeUndefined()
+    expect(first.structuredContent).toMatchObject({ stopped_turn: true, already_idle: false })
+
+    const second = await fx.tools.call(callerCtx, 'stop_session', { id: childId })
+    expect(second.isError).toBeUndefined()
+    expect(second.structuredContent).toMatchObject({
+      id: childId,
+      stopped_turn: false,
+      cleared_queue: 0,
+      stopped_subagents: [],
+      stopped_sessions: [],
+      stopped_tasks: [],
+      already_idle: true,
+    })
+    const secondText = second.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    expect(secondText).toContain('was already idle')
   })
 })

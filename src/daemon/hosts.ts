@@ -9,6 +9,8 @@ import type { TerminalCall } from '@shared/terminal-agent'
 import path from 'node:path'
 import type {
   AdminAnswer,
+  BusySession,
+  BusyTerminal,
   DirectStatus,
   HostToMain,
   MainToHost,
@@ -45,6 +47,7 @@ import type { MarketAccount, MarketCall, MarketCallAnswer } from '@shared/market
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
 import type { DirectSettings, SettingsFile } from '@shared/settings'
 import { processControl, stopTrees, type ProcessId } from '../agent-host/process-tree'
+import { readOsSystemProxy } from '../agent-host/proxy-resolve'
 import { t } from '../main/i18n'
 import { createLogger } from '../main/log'
 import { marketCallOf } from '../main/market-api'
@@ -239,6 +242,10 @@ export class Hosts {
   private nextCode = 1
   private readonly reportRequests = new Map<number, (result: ReportBuildResult) => void>()
   private nextReport = 1
+  private readonly agentBusyRequests = new Map<number, (sessions: BusySession[]) => void>()
+  private nextAgentBusy = 1
+  private readonly terminalBusyRequests = new Map<number, (terminals: BusyTerminal[]) => void>()
+  private nextTerminalBusy = 1
   /** The agent host's log level since detailed records last changed; a restart takes it again. */
   private logLevel: { level: 'debug' | 'info'; verbose: boolean } | null = null
 
@@ -280,6 +287,7 @@ export class Hosts {
         socketPath: socketPath ?? undefined,
         userAgent: daemonUserAgent(options.version, process.platform, process.arch),
         accountId: options.accountId?.() ?? null,
+        canResolveSystemProxy: true,
       }),
       startMessages: () => [
         { type: 'host:market-keys', ...options.marketKeys() },
@@ -330,6 +338,12 @@ export class Hosts {
             durationMs >= 0
           ) {
             this.agent.post({ type: 'host:terminal-handed-back', sessionId, durationMs })
+          }
+        } else if (message.type === 'terminal-host:busy') {
+          const resolve = this.terminalBusyRequests.get(message.requestId)
+          if (resolve) {
+            this.terminalBusyRequests.delete(message.requestId)
+            resolve(Array.isArray(message.terminals) ? message.terminals : [])
           }
         } else {
           log.warn(`Ignored terminal host message "${message.type}"`)
@@ -646,6 +660,38 @@ export class Hosts {
     return this.agent.state === 'ready'
   }
 
+  /** Working sessions on the agent host, or none when unavailable or silent past `timeoutMs`. */
+  busySessions(timeoutMs: number): Promise<BusySession[]> {
+    if (this.agent.state !== 'ready') return Promise.resolve([])
+    const requestId = this.nextAgentBusy++
+    return new Promise((resolve) => {
+      const done = (sessions: BusySession[]): void => {
+        clearTimeout(timer)
+        this.agentBusyRequests.delete(requestId)
+        resolve(sessions)
+      }
+      const timer = setTimeout(() => done([]), timeoutMs)
+      this.agentBusyRequests.set(requestId, done)
+      if (!this.agent.post({ type: 'host:busy-request', requestId })) done([])
+    })
+  }
+
+  /** Busy foreground terminals on the terminal host, or none when unavailable or silent. */
+  busyTerminals(timeoutMs: number): Promise<BusyTerminal[]> {
+    if (this.terminal.state !== 'ready') return Promise.resolve([])
+    const requestId = this.nextTerminalBusy++
+    return new Promise((resolve) => {
+      const done = (terminals: BusyTerminal[]): void => {
+        clearTimeout(timer)
+        this.terminalBusyRequests.delete(requestId)
+        resolve(terminals)
+      }
+      const timer = setTimeout(() => done([]), timeoutMs)
+      this.terminalBusyRequests.set(requestId, done)
+      if (!this.terminal.post({ type: 'terminal-host:busy-request', requestId })) done([])
+    })
+  }
+
   /** A problem report's bundle, which the agent host writes into the data folder. */
   report(params: ReportParams): Promise<ReportBuildResult> {
     const down: ReportBuildResult = {
@@ -760,8 +806,8 @@ export class Hosts {
   /** Passes a change of the settings to the hosts that read it, as main does. */
   settingsChanged(changed: ReadonlySet<SettingsSection>): void {
     const settings = this.settings()
-    // The agent host reads `general.sessionTitles`, `general.lightModel` and the language, which
-    // `reachesHost` leaves.
+    // The agent host reads `general.sessionTitles`, `general.lightModel`,
+    // `general.thinkingTranslationModel` and the language, which `reachesHost` leaves.
     if (reachesHost(changed) || changed.has('general')) {
       this.agent.post({
         type: 'host:settings',
@@ -1265,6 +1311,21 @@ export class Hosts {
           })
         }
         break
+      case 'host:resolve-proxy': {
+        const { callId, url } = message
+        if (!Number.isSafeInteger(callId)) break
+        const parsed = typeof url === 'string' && url.length <= 2048 ? URL.parse(url) : null
+        const validUrl =
+          parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+            ? parsed.href
+            : null
+        void (
+          validUrl
+            ? readOsSystemProxy(validUrl, process.platform).catch(() => null)
+            : Promise.resolve<string | null>(null)
+        ).then((proxy) => this.agent.post({ type: 'proxy-result', callId, proxy }))
+        break
+      }
       case 'host:mcp-install': {
         const { callId, entries } = message
         if (!Number.isSafeInteger(callId)) break
@@ -1349,6 +1410,14 @@ export class Hosts {
       case 'host:report':
         this.reportRequests.get(message.requestId)?.(reportBuildResult(message.result))
         break
+      case 'host:busy': {
+        const resolve = this.agentBusyRequests.get(message.requestId)
+        if (resolve) {
+          this.agentBusyRequests.delete(message.requestId)
+          resolve(Array.isArray(message.sessions) ? message.sessions : [])
+        }
+        break
+      }
       // The app's badge, tray, power saving, media and artifacts; the answers to requests only
       // main sends.
       case 'host:badge':
@@ -1360,7 +1429,6 @@ export class Hosts {
       case 'host:browser-origin-decide':
       case 'host:browser-turn-ended':
       case 'host:browser-ask-answer':
-      case 'host:busy':
       case 'host:granted':
       case 'host:artifact-content':
       case 'host:artifact-list':
@@ -1380,6 +1448,7 @@ export class Hosts {
     for (const answer of [...this.reportRequests.values()]) {
       answer({ ok: false, reason: 'failed', message: t('agentHost.exited') })
     }
+    for (const answer of [...this.agentBusyRequests.values()]) answer([])
     const roots = this.agentProcesses
     this.agentProcesses = []
     // After a clean stop the host has stopped every agent itself.

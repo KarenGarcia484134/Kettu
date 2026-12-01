@@ -16,13 +16,14 @@ import { BOT_TERMINAL_STATUSES } from '@shared/bots'
 import { Button } from '@renderer/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
+import { TurnDots } from '@renderer/features/session/turn-dots'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { onHost } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
-import { sortedBots, useBotsStore } from '@renderer/stores/bots'
+import { sortedBots, useBotsStore, type BotChannelGraceMap } from '@renderer/stores/bots'
 import { openBot, openBotEditor, openSession, useViewStore } from '@renderer/stores/view'
-import { botSidebarSubtitle, connectedChannelLabels } from './bot-group-model'
+import { botSidebarIndicator, botSidebarSubtitle, connectedChannelLabels } from './bot-group-model'
 
 /** Compact provenance badge for Bot work sessions triggered by a channel plugin or Routine. */
 export function SourceKindBadge({ kind, label }: { kind?: BotRequestSourceKind; label?: string }) {
@@ -52,8 +53,10 @@ export function BotsGroup() {
   const byId = useBotsStore((s) => s.byId)
   const requestsById = useBotsStore((s) => s.requestsById)
   const channels = useBotsStore((s) => s.channels)
+  const channelGrace = useBotsStore((s) => s.channelGrace)
   const loaded = useBotsStore((s) => s.loaded)
   const main = useViewStore((s) => s.main)
+  const settingsOpen = useViewStore((s) => s.settings.open)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
 
   const bots = useMemo(() => sortedBots(byId), [byId])
@@ -119,6 +122,7 @@ export function BotsGroup() {
             const active =
               (main.kind === 'bot' && main.botId === bot.id) ||
               (main.kind === 'bot-edit' && main.botId === bot.id)
+            const viewing = main.kind === 'bot' && main.botId === bot.id && !settingsOpen
             const items = workByBot.get(bot.id) ?? []
             const isOpen =
               expanded[bot.id] ?? items.some((r) => !BOT_TERMINAL_STATUSES.has(r.status))
@@ -127,7 +131,9 @@ export function BotsGroup() {
                 key={bot.id}
                 bot={bot}
                 channels={channels}
+                channelGrace={channelGrace}
                 active={active}
+                viewing={viewing}
                 items={items}
                 open={isOpen}
                 onToggle={() => toggle(bot.id)}
@@ -143,14 +149,18 @@ export function BotsGroup() {
 function BotSidebarRow({
   bot,
   channels,
+  channelGrace,
   active,
+  viewing,
   items,
   open,
   onToggle,
 }: {
   bot: BotView
   channels: BotChannelView[]
+  channelGrace: BotChannelGraceMap
   active: boolean
+  viewing: boolean
   items: BotRequest[]
   open: boolean
   onToggle: () => void
@@ -161,13 +171,19 @@ function BotSidebarRow({
   )
   const hasChildren = activeItems.length > 0
 
-  const connectedChannels = useMemo(() => connectedChannelLabels(bot, channels), [bot, channels])
+  const connectedChannels = useMemo(
+    () => connectedChannelLabels(bot, channels, channelGrace),
+    [bot, channels, channelGrace],
+  )
   const subtitle = botSidebarSubtitle(bot, connectedChannels, t)
+  const indicator = botSidebarIndicator(bot, { active: viewing })
+  const unreadEmphasized = indicator.kind === 'unread'
 
   return (
     <li className="flex flex-col">
       <div
         aria-current={active ? 'page' : undefined}
+        data-bot-unread={unreadEmphasized ? '' : undefined}
         className={cn(
           'kettu-bot-row group flex min-h-[46px] items-center gap-1 rounded-[10px] px-2 py-[7px] transition-colors',
           active ? 'bg-(--bg-selected) text-primary' : 'hover:bg-(--bg-hover) hover:text-primary',
@@ -192,26 +208,44 @@ function BotSidebarRow({
               <span
                 className={cn(
                   'min-w-0 flex-1 truncate text-[13.5px] leading-[17px] text-primary',
-                  active ? 'font-semibold' : 'font-medium',
+                  active || unreadEmphasized ? 'font-semibold' : 'font-medium',
                 )}
               >
                 {bot.name}
               </span>
-              {bot.needsYouCount > 0 ? (
+              {indicator.kind === 'needs_you' ? (
                 <span className="inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded bg-(--attention-dot)/15 px-1.5 text-[10.5px] font-semibold text-(--attention) tabular-nums">
-                  {bot.needsYouCount}
+                  {indicator.count}
                 </span>
-              ) : bot.pendingHostCount > 0 ? (
+              ) : indicator.kind === 'running' ? (
+                <span className="grid size-4 shrink-0 place-items-center">
+                  <span
+                    role="img"
+                    aria-label={
+                      indicator.activeCount > 0
+                        ? t('sidebar.subWorking', { count: indicator.activeCount })
+                        : t('status.running')
+                    }
+                    className="grid"
+                  >
+                    <TurnDots phase="working" />
+                  </span>
+                </span>
+              ) : indicator.kind === 'unread' ? (
+                <span className="grid size-4 shrink-0 place-items-center">
+                  <span
+                    role="img"
+                    aria-label={t('sidebar.unread')}
+                    className="size-1.5 rounded-full bg-(--accent)"
+                  />
+                </span>
+              ) : indicator.kind === 'pending_host' ? (
                 <span
-                  title={t('sidebar.pendingHost', { count: bot.pendingHostCount })}
+                  title={t('sidebar.pendingHost', { count: indicator.count })}
                   className="inline-flex h-[17px] shrink-0 items-center gap-0.5 rounded bg-(--warning-tint) px-1.5 text-[10.5px] font-medium text-(--warning) tabular-nums"
                 >
                   <Glyph icon={WifiDisconnected01Icon} size={10} />
-                  {bot.pendingHostCount}
-                </span>
-              ) : bot.activeCount > 0 ? (
-                <span className="shrink-0 text-[11.5px] font-medium text-tertiary tabular-nums">
-                  {bot.activeCount}
+                  {indicator.count}
                 </span>
               ) : null}
             </span>

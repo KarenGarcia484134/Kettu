@@ -402,6 +402,7 @@ export function startRemoteHost(
             token: () => relayToken,
             showing: (deviceId, sessionId) => server.showing(deviceId, sessionId),
             foreground: (deviceId) => server.foreground(deviceId),
+            focusedSessions: (deviceId) => server.focusedSessions(deviceId),
             tell: (deviceId, message) => server.withdrawn(deviceId, message),
             storeKey: webPushStoreKey(Buffer.from(options.privateKey, 'base64')),
             log,
@@ -1258,6 +1259,14 @@ export function startRemoteHost(
               log('warn', 'A host to rename this computer on is not connected')
             }
           })
+        }
+        break
+      case 'remote-host:host-display-name':
+        if (
+          typeof message.id === 'string' &&
+          (message.name === null || typeof message.name === 'string')
+        ) {
+          withClient((c) => c.setDisplayName(message.id, message.name))
         }
         break
       case 'remote-host:host-addresses':

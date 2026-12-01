@@ -62,7 +62,12 @@ import {
   type CockpitPlatform,
 } from '@shared/cockpit-accounts'
 import { isComputerAppDecision } from '@shared/computer-use'
-import { FILE_READ_LIMIT } from '@shared/files'
+import { FILE_READ_LIMIT, fileReadLimit } from '@shared/files'
+import {
+  FOLDER_NAME_MAX_CHARS,
+  folderNameErrorMessage,
+  validateFolderName,
+} from '@shared/folder-name'
 import { GENUI_KEY_PATTERN, GENUI_LIMITS, validateGenUiState } from '@shared/genui'
 import type { TurnUndoFileDigest } from '@shared/turn-undo'
 import {
@@ -96,6 +101,8 @@ import {
   GITHUB_PULL_REQUEST_URL,
   githubReferenceOf,
   isRepositoryName,
+  isValidTagName,
+  MAX_PUSH_TAGS,
   type CheckRun,
   type ProjectWorktreeSettings,
   type PullRequest,
@@ -261,6 +268,18 @@ function string(o: Fields, key: string, max: number): string {
 
 function optionalString(o: Fields, key: string, max: number): string | undefined {
   return o[key] === undefined ? undefined : string(o, key, max)
+}
+
+const LANGUAGE_TAG = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/
+
+function languageTag(o: Fields): string {
+  const value = string(o, 'language', 35)
+  if (!LANGUAGE_TAG.test(value)) throw invalidParams('language must be a language tag')
+  return value
+}
+
+function optionalLanguageTag(o: Fields): string | undefined {
+  return o.language === undefined ? undefined : languageTag(o)
 }
 
 function agentId(o: Fields, key = 'agentId'): AgentId {
@@ -628,6 +647,25 @@ function refName(o: Fields, key: string): string {
   return value
 }
 
+function optionalTagNames(o: Fields, key: string): string[] | undefined {
+  if (o[key] === undefined) return undefined
+  if (!Array.isArray(o[key])) throw invalidParams(`${key} must be an array`)
+  if (o[key].length > MAX_PUSH_TAGS)
+    throw invalidParams(`${key} has more than ${MAX_PUSH_TAGS} items`)
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of o[key]) {
+    if (typeof item !== 'string' || !isValidTagName(item)) {
+      throw invalidParams(`${key} contains an invalid tag name`)
+    }
+    if (!seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
 const MAX_SETUP_COMMAND = 8192
 const MAX_TEMPLATE = 200
 
@@ -735,6 +773,7 @@ function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'
   const title = optionalString(o, 'title', TASK_TITLE_CHARS)
   const paceReason = optionalNote(o, 'paceReason', PICK_REASON_CHARS)
   const from = o.from === undefined ? undefined : { sessionId: sessionId(fields(o.from)) }
+  const language = optionalLanguageTag(o)
   return {
     projectPath: absolutePath(o, 'projectPath', platform),
     workflowId: workflowId(o),
@@ -747,6 +786,7 @@ function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'
     ...(o.pins === undefined ? {} : { pins: stepPicks(o.pins) }),
     ...(o.worktree === undefined ? {} : { worktree: worktreeRequest(o.worktree, platform) }),
     ...(from ? { from } : {}),
+    ...(language === undefined ? {} : { language }),
   }
 }
 
@@ -771,11 +811,13 @@ function answerSuggestion(value: unknown): HostParams<'workflows.answerSuggestio
   if (!SUGGESTION_ANSWERS.has(o.answer)) {
     throw invalidParams('answer must be start, decline, another, reconsider, save or not_save')
   }
+  const language = optionalLanguageTag(o)
   return {
     id: suggestionId(o),
     answer: o.answer as HostParams<'workflows.answerSuggestion'>['answer'],
     ...(o.agentId === undefined ? {} : { agentId: agentId(o) }),
     ...(o.options === undefined ? {} : { options: configValues(o.options) }),
+    ...(language === undefined ? {} : { language }),
   }
 }
 
@@ -2201,9 +2243,7 @@ export function createValidators(platform: Platform): Validators {
       const error = o.error
       if (!absent('error') && (typeof error !== 'string' || error.length > REPORT_ERROR_MAX))
         throw invalidParams(`error must be text of at most ${REPORT_ERROR_MAX} characters`)
-      const language = string(o, 'language', 35)
-      if (!/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(language))
-        throw invalidParams('language must be a language tag')
+      const language = languageTag(o)
       return {
         origin: absent('origin') ? null : (o.origin as ReportOrigin),
         sessionId: absent('sessionId') ? null : sessionId(o),
@@ -2686,6 +2726,18 @@ export function createValidators(platform: Platform): Validators {
       return { path: value }
     },
     'paths.drives': none,
+    'paths.mkdir': (params) => {
+      const o = fields(params)
+      const parent = string(o, 'parent', PATH_CHARS)
+      if (parent.includes('\0')) throw invalidParams('parent contains a NUL character')
+      if (!isCompletablePath(parent, platform)) {
+        throw invalidParams('parent must be an absolute path or start with ~')
+      }
+      const name = string(o, 'name', FOLDER_NAME_MAX_CHARS)
+      const problem = validateFolderName(name, platform)
+      if (problem !== null) throw invalidParams(folderNameErrorMessage(problem))
+      return { parent, name }
+    },
     'sessions.list': (params) => {
       const o = params === undefined || params === null ? {} : fields(params)
       const result: HostParams<'sessions.list'> = {}
@@ -2706,6 +2758,7 @@ export function createValidators(platform: Platform): Validators {
       const preparedId = optionalString(o, 'preparedId', ID_CHARS)
       const role = optionalString(o, 'role', ID_CHARS)
       const title = optionalString(o, 'title', 160)
+      const language = optionalLanguageTag(o)
       const options = o.options === undefined ? undefined : configValues(o.options)
       let scope: import('@shared/routines').PermissionScope | undefined
       if (o.scope !== undefined) {
@@ -2740,6 +2793,7 @@ export function createValidators(platform: Platform): Validators {
         ...(preparedId !== undefined ? { preparedId } : {}),
         ...(role !== undefined ? { role } : {}),
         ...(title !== undefined ? { title } : {}),
+        ...(language !== undefined ? { language } : {}),
         ...(scope !== undefined ? { scope } : {}),
         ...(bot !== undefined ? { bot } : {}),
         ...(o.worktree !== undefined ? { worktree: worktreeRequest(o.worktree, platform) } : {}),
@@ -2825,10 +2879,7 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       const text = string(o, 'text', THOUGHT_TRANSLATE_MAX_CHARS)
       if (text.trim() === '') throw invalidParams(t('validate.empty', { key: 'text' }))
-      const language = string(o, 'language', 35)
-      if (!/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(language)) {
-        throw invalidParams('language must be a language tag')
-      }
+      const language = languageTag(o)
       return {
         sessionId: sessionId(o),
         entryId: string(o, 'entryId', ACP_ID_CHARS),
@@ -2850,7 +2901,12 @@ export function createValidators(platform: Platform): Validators {
     },
     'sessions.prompt': (params) => {
       const o = fields(params)
-      return { sessionId: sessionId(o), content: promptContent(o.content) }
+      const language = optionalLanguageTag(o)
+      return {
+        sessionId: sessionId(o),
+        content: promptContent(o.content),
+        ...(language !== undefined ? { language } : {}),
+      }
     },
     'sessions.attachEarly': session,
     'sessions.cancel': session,
@@ -3032,12 +3088,14 @@ export function createValidators(platform: Platform): Validators {
         throw invalidParams('summarize must be a boolean')
       }
       const options = o.options === undefined ? undefined : configValues(o.options)
+      const language = optionalLanguageTag(o)
       return {
         sessionId: sessionId(o),
         agentId: agentId(o),
         content: promptContent(o.content),
         ...(options !== undefined ? { options } : {}),
         ...(o.summarize === true ? { summarize: true } : {}),
+        ...(language !== undefined ? { language } : {}),
       }
     },
     'sessions.delegateAgents': session,
@@ -3048,12 +3106,14 @@ export function createValidators(platform: Platform): Validators {
       if (title !== undefined && title.trim() === '') {
         throw invalidParams('title must not be blank')
       }
+      const language = optionalLanguageTag(o)
       return {
         sessionId: sessionId(o),
         agentId: agentId(o),
         content: promptContent(o.content),
         ...(mode !== undefined ? { mode } : {}),
         ...(title !== undefined ? { title } : {}),
+        ...(language !== undefined ? { language } : {}),
       }
     },
     'sessions.recordRemoteDelegation': (params) => {
@@ -3117,12 +3177,14 @@ export function createValidators(platform: Platform): Validators {
           `comments must be a count from 1 and a text of 1 to ${QUEUED_COMMENTS_TEXT} characters`,
         )
       }
+      const language = optionalLanguageTag(o)
       return {
         sessionId: sessionId(o),
         content: promptContent(o.content),
         ...(o.comments === undefined
           ? {}
           : { comments: { count: o.comments.count, text: o.comments.text } }),
+        ...(language !== undefined ? { language } : {}),
       }
     },
     'sessions.runCommand': (params) => {
@@ -3241,6 +3303,10 @@ export function createValidators(platform: Platform): Validators {
     'routines.markSeen': (params) => ({ routineId: routineId(fields(params)) }),
     'bots.list': none,
     'bots.get': (params) => ({ botId: string(fields(params), 'botId', ID_CHARS) }),
+    'bots.show': (params) => {
+      const o = fields(params)
+      return { botId: o.botId === null ? null : string(o, 'botId', ID_CHARS) }
+    },
     'bots.create': (params) => botDraft(params),
     'bots.update': (params) => {
       const o = fields(params)
@@ -3262,10 +3328,15 @@ export function createValidators(platform: Platform): Validators {
     },
     'bots.sendMain': (params) => {
       const o = fields(params)
+      const text = boundedText(o, 'text', TEXT_CHARS)
+      const content = o.content === undefined ? undefined : promptContent(o.content)
+      if (content === undefined && text.trim() === '') {
+        throw invalidParams(t('validate.promptEmpty'))
+      }
       return {
         botId: string(o, 'botId', ID_CHARS),
-        text: boundedText(o, 'text', TEXT_CHARS),
-        ...(o.content === undefined ? {} : { content: promptContent(o.content) }),
+        text,
+        ...(content === undefined ? {} : { content }),
         ...(o.sourceSessionId === undefined
           ? {}
           : { sourceSessionId: string(o, 'sourceSessionId', ID_CHARS) }),
@@ -3631,10 +3702,21 @@ export function createValidators(platform: Platform): Validators {
     'git.pull': project,
     'git.push': (params) => {
       const o = fields(params)
+      const tags = optionalTagNames(o, 'tags')
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         remote: refName(o, 'remote'),
         branch: refName(o, 'branch'),
+        ...(tags === undefined ? {} : { tags }),
+      }
+    },
+    'git.pushTags': (params) => {
+      const o = fields(params)
+      const branch = o.branch === undefined ? undefined : refName(o, 'branch')
+      return {
+        projectPath: absolutePath(o, 'projectPath', platform),
+        remote: refName(o, 'remote'),
+        ...(branch === undefined ? {} : { branch }),
       }
     },
     'git.publish': (params) => {
@@ -3739,7 +3821,12 @@ export function createValidators(platform: Platform): Validators {
     },
     'git.publishBranch': (params) => {
       const o = fields(params)
-      return { projectPath: absolutePath(o, 'projectPath', platform), remote: refName(o, 'remote') }
+      const tags = optionalTagNames(o, 'tags')
+      return {
+        projectPath: absolutePath(o, 'projectPath', platform),
+        remote: refName(o, 'remote'),
+        ...(tags === undefined ? {} : { tags }),
+      }
     },
     'git.commitChanges': (params) => {
       const o = fields(params)
@@ -4020,10 +4107,18 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       // An empty file is text too, so `string` does not fit; the host checks the size in bytes.
       if (typeof o.text !== 'string') throw invalidParams('text must be a string')
-      if (o.text.length > FILE_READ_LIMIT) throw invalidParams(t('validate.textTooLarge'))
+      const path = relativePath(o, 'path', platform)
+      const writeLimit = fileReadLimit(path)
+      if (o.text.length > writeLimit) {
+        throw invalidParams(
+          writeLimit === FILE_READ_LIMIT
+            ? t('validate.textTooLarge')
+            : t('files.textTooLarge', { bytes: writeLimit }),
+        )
+      }
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
-        path: relativePath(o, 'path', platform),
+        path,
         text: o.text,
         version: o.version === null ? null : string(o, 'version', ID_CHARS),
       }

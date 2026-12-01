@@ -164,6 +164,132 @@ describe('the models an agent keeps for its model menu', () => {
     options.started('claude-code', [modelOption('default')], '/repo')
     expect(options.get('claude-code')).toMatchObject({ pinned: ['sonnet'], recent: ['haiku'] })
   })
+
+  it('clears the peer Codex speed key when remembering service-tier or fast-mode', () => {
+    const { options } = store()
+    const speedSelect: ConfigOption = {
+      id: 'service-tier',
+      name: 'Speed',
+      category: 'model_config',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Standard' },
+        { value: 'priority', name: 'Fast' },
+        { value: 'ultrafast', name: 'Ultrafast' },
+      ],
+    }
+    const fastToggle: ConfigOption = {
+      id: 'fast-mode',
+      name: 'Fast mode',
+      category: 'model_config',
+      type: 'boolean',
+      value: false,
+    }
+    options.started('codex', [modelOption('default'), speedSelect], '/repo')
+    options.chose('codex', speedSelect, 'priority', [
+      modelOption('default'),
+      { ...speedSelect, value: 'priority' },
+    ])
+    expect(options.rememberedOf('codex')).toEqual({ 'service-tier': 'priority' })
+
+    options.chose('codex', fastToggle, true, [
+      modelOption('default'),
+      { ...fastToggle, value: true },
+    ])
+    expect(options.rememberedOf('codex')).toEqual({ 'fast-mode': true })
+
+    options.chose('codex', speedSelect, 'ultrafast', [
+      modelOption('default'),
+      { ...speedSelect, value: 'ultrafast' },
+    ])
+    expect(options.rememberedOf('codex')).toEqual({ 'service-tier': 'ultrafast' })
+  })
+
+  it('remembers last-used permission mode per agent without treating fullAccess launches as external folder changes', async () => {
+    const { options, saved } = store()
+    const claudeMode: ConfigOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'acceptEdits', name: 'Accept edits' },
+        { value: 'bypassPermissions', name: 'Full access' },
+      ],
+    }
+    const agyMode: ConfigOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'dangerously-skip-permissions', name: 'Full access' },
+      ],
+    }
+    options.started('claude-code', [modelOption('default'), claudeMode], '/repo')
+    options.started('antigravity', [modelOption('default'), agyMode], '/repo')
+
+    options.chose('claude-code', claudeMode, 'bypassPermissions', [
+      modelOption('default'),
+      { ...claudeMode, value: 'bypassPermissions' },
+    ])
+    options.chose('antigravity', agyMode, 'dangerously-skip-permissions', [
+      modelOption('default'),
+      { ...agyMode, value: 'dangerously-skip-permissions' },
+    ])
+    expect(options.rememberedOf('claude-code')).toEqual({ mode: 'bypassPermissions' })
+    expect(options.rememberedOf('antigravity')).toEqual({ mode: 'dangerously-skip-permissions' })
+
+    // Reopening Antigravity with fullAccess: true reports mode = dangerously-skip-permissions on
+    // session/new; started() must not drop the remembered mode or report an external change.
+    const replaced = options.started(
+      'antigravity',
+      [modelOption('default'), { ...agyMode, value: 'dangerously-skip-permissions' }],
+      '/repo',
+    )
+    expect(replaced).toEqual([])
+    expect(options.rememberedOf('antigravity')).toEqual({ mode: 'dangerously-skip-permissions' })
+
+    // Persists across reload and can be cleared independently via forgetMode().
+    const file = {
+      load: async () => saved.at(-1)!,
+      save: () => {},
+      flush: async () => {},
+    } as unknown as JsonFile<AgentOptionsFile>
+    const reloaded = new AgentOptionsStore({ file, changed: () => {} })
+    await reloaded.load()
+    expect(reloaded.rememberedOf('claude-code')).toEqual({ mode: 'bypassPermissions' })
+    expect(reloaded.rememberedOf('antigravity')).toEqual({ mode: 'dangerously-skip-permissions' })
+
+    expect(reloaded.forgetMode('claude-code')).toBe(true)
+    expect(reloaded.rememberedOf('claude-code')).toEqual({})
+    expect(reloaded.forgetMode('claude-code')).toBe(false)
+    expect(reloaded.rememberedOf('antigravity')).toEqual({ mode: 'dangerously-skip-permissions' })
+  })
+
+  it('keeps provisional resumed caches free of mode options while preserving remembered choices', () => {
+    const { options } = store()
+    const codexMode: ConfigOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'agent-full-access',
+      choices: [
+        { value: 'agent', name: 'Agent' },
+        { value: 'agent-full-access', name: 'Full access' },
+      ],
+    }
+    options.opened('codex', [modelOption('opus'), codexMode])
+    expect(options.get('codex')?.provisional).toBe(true)
+    expect(options.get('codex')?.config.some((o) => o.category === 'mode')).toBe(false)
+  })
 })
 
 describe('parseAgentOptionsFile', () => {

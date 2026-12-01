@@ -6,6 +6,7 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
 } from 'react'
 import { AlertCircleIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -43,7 +44,7 @@ import { errorMessage, host } from '@renderer/lib/host'
 import { isMac, isWeb } from '@renderer/lib/platform'
 import { AccountMovedAlert } from '@renderer/features/agents/moved-accounts'
 import { useMissingCopy } from '@renderer/features/settings/harness-install'
-import { agentName, agentsOn, useAgentsStore } from '@renderer/stores/agents'
+import { agentName, agentsOn, isAgentRemoved, useAgentsStore } from '@renderer/stores/agents'
 import { ensureFiles, ensureFreshFiles } from '@renderer/stores/files'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import {
@@ -76,6 +77,7 @@ import { LinkSessionContext } from './open-link'
 import { QueueStack } from './queue-stack'
 import { SessionHeader } from './session-header'
 import { SessionLiveDock } from './session-live-dock'
+import { isSessionOverlayOpen } from './session-overlay'
 import {
   ArchivedComposer,
   ArchivedProjectComposer,
@@ -132,9 +134,7 @@ function SessionBody({
   const renderersReady = useRenderersReady()
   const hostId = hostOfSession(summary)
   const name = agentName(summary.agentId, hostId)
-  const agentRemoved = useAgentsStore(
-    (s) => agentsOn(s, hostId).byId[summary.agentId]?.registered === false,
-  )
+  const agentRemoved = useAgentsStore((s) => isAgentRemoved(s, summary.agentId, hostId))
   const agentStatus = useAgentsStore((s) => agentsOn(s, hostId).byId[summary.agentId])
   const missingCopy = useMissingCopy(summary.agentId, hostId)
   const movedTo = agentStatus?.movedAccounts?.to
@@ -205,8 +205,9 @@ function SessionBody({
 
   const pane = usePane()
   const focused = pane?.focused ?? true
-  usePermissionKeys(sessionId, focused)
-  useEscapeToCancel(sessionId, !!session && running, focused, fail)
+  const sessionRootRef = useRef<HTMLDivElement>(null)
+  usePermissionKeys(sessionId, focused, sessionRootRef)
+  useEscapeToCancel(sessionId, !!session && running, focused, fail, sessionRootRef)
   const drop = useFileDrop(
     session && !archived && !isSubagent ? sessionId : null,
     status === 'starting',
@@ -239,7 +240,7 @@ function SessionBody({
           <ThreadSkeleton />
         </ColumnScroller>
       )
-  } else if (status === 'auth_required' && empty && !isSubagent) {
+  } else if (status === 'auth_required' && empty && !isSubagent && !agentRemoved) {
     body = (
       <ColumnScroller className="flex items-center justify-center">
         <SignIn agentId={summary.agentId} hostId={hostId} panel={summary.id} onRetry={retry} />
@@ -255,9 +256,11 @@ function SessionBody({
   } else if (empty && (status === 'ready' || status === 'closed')) {
     body = (
       <ColumnScroller className="flex items-center justify-center px-6 pb-16">
-        <p className="animate-in text-ui text-muted-foreground fade-in animation-duration-(--duration-slow)">
-          {t('newSession.whatToWorkOn', { agent: name })}
-        </p>
+        {!agentRemoved && (
+          <p className="animate-in text-ui text-muted-foreground fade-in animation-duration-(--duration-slow)">
+            {t('newSession.whatToWorkOn', { agent: name })}
+          </p>
+        )}
       </ColumnScroller>
     )
   } else if (!renderersReady) {
@@ -586,7 +589,11 @@ function SessionBody({
 
   return (
     <LinkSessionContext value={sessionId}>
-      <div className="ks-session relative flex h-full min-h-0 flex-col" {...drop.handlers}>
+      <div
+        ref={sessionRootRef}
+        className="ks-session relative flex h-full min-h-0 flex-col"
+        {...drop.handlers}
+      >
         {!hideHeader && <SessionHeader summary={summary} session={session} />}
         <div
           ref={stageRef}
@@ -622,7 +629,7 @@ function SessionBody({
                       message={
                         session.error?.message ?? t('view.couldNotContinue', { agent: name })
                       }
-                      onRetry={isSubagent ? undefined : retry}
+                      onRetry={isSubagent || agentRemoved ? undefined : retry}
                       onOpen={() => {
                         openHostSettings(hostId)
                         openHarnessSettings(movedTo)
@@ -635,7 +642,7 @@ function SessionBody({
                         session.error?.message ?? t('view.couldNotContinue', { agent: name })
                       }
                       detail={session.error?.detail}
-                      onRetry={isSubagent ? undefined : retry}
+                      onRetry={isSubagent || agentRemoved ? undefined : retry}
                       action={
                         missingCopy ? (
                           <InstallCopyButton missing={missingCopy} />
@@ -652,7 +659,7 @@ function SessionBody({
                       }}
                     />
                   ) : null}
-                  {session && status === 'auth_required' && !empty && (
+                  {session && status === 'auth_required' && !empty && !agentRemoved && (
                     <Alert variant="warning" className="has-data-[slot=alert-action]:pr-36">
                       <HugeiconsIcon icon={AlertCircleIcon} strokeWidth={1.9} aria-hidden />
                       <AlertTitle>{t('view.signInToContinue', { agent: name })}</AlertTitle>
@@ -857,15 +864,6 @@ const isEditable = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || target.closest('input, textarea, select, [role="textbox"], .xterm'))
 
-// A waiting permission card is a dialog of the thread's own, not one over it.
-// The composer keeps its menus mounted, hidden and inert, while they are closed.
-const overlayOpen = () =>
-  [
-    ...document.querySelectorAll<HTMLElement>(
-      '[role="menu"], [role="dialog"]:not(.ui-prc__card), [role="alertdialog"], [role="listbox"]',
-    ),
-  ].some((el) => !el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true }))
-
 // What answers Enter itself, so it never also answers a request.
 const handlesEnter = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
@@ -878,7 +876,11 @@ const handlesEnter = (target: EventTarget | null) =>
  * while the composer is empty, Enter allows a request or takes a card's highlighted option, and
  * Mod+Enter confirms any card, unless the focus is on a control of its own.
  */
-function usePermissionKeys(sessionId: string, focused: boolean): void {
+function usePermissionKeys(
+  sessionId: string,
+  focused: boolean,
+  containerRef: RefObject<HTMLElement | null>,
+): void {
   useEffect(() => {
     if (!focused) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -890,14 +892,20 @@ function usePermissionKeys(sessionId: string, focused: boolean): void {
       if (!enter && !confirm && (!Number.isInteger(n) || n < 1 || n > NUMBERED)) return
       if (event.defaultPrevented || event.isComposing) return
       if (enter && handlesEnter(event.target)) return
-      if (isEditable(event.target) || overlayOpen() || readDraft(sessionId).trim()) return
+      if (
+        isEditable(event.target) ||
+        isSessionOverlayOpen(containerRef.current) ||
+        readDraft(sessionId).trim()
+      ) {
+        return
+      }
       if (pressWaitingCard(sessionId, confirm ? 'confirm' : enter ? 'enter' : n)) {
         event.preventDefault()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [sessionId, focused])
+  }, [sessionId, focused, containerRef])
 }
 
 /**
@@ -909,12 +917,13 @@ function useEscapeToCancel(
   running: boolean,
   focused: boolean,
   onError: (error: unknown) => void,
+  containerRef: RefObject<HTMLElement | null>,
 ): void {
   useEffect(() => {
     if (!running || !focused) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
-      if (overlayOpen()) return
+      if (isSessionOverlayOpen(containerRef.current)) return
       const target = event.target
       // The composer handles its own Esc; other fields keep theirs.
       if (isEditable(target)) return
@@ -927,5 +936,5 @@ function useEscapeToCancel(
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [sessionId, running, focused, onError])
+  }, [sessionId, running, focused, onError, containerRef])
 }

@@ -443,6 +443,11 @@
   --brand-figma-blue: #1abcfe;
   --brand-figma-green: #0acf83;
   --brand-chrome: #4285f4;
+  --brand-chrome-red: #ea4335;
+  --brand-chrome-yellow: #fbbc05;
+  --brand-chrome-green: #34a853;
+  --brand-chrome-blue: #1a73e8;
+  --brand-chrome-ring: #ffffff;
   --brand-gitlab: #fc6d26;
   --brand-clickhouse: #ffcc01;
   --brand-clickhouse-tile: #151515;
@@ -683,7 +688,7 @@
   --sketch-on-accent: var(--on-fill);
   --sketch-on-accent-soft: color-mix(in srgb, var(--on-fill) 55%, transparent);
   --sketch-on-accent-bar: color-mix(in srgb, var(--on-fill) 60%, transparent);
-  /* Usage's lines and parts per agent, in the agents' order. */
+  /* Usage's multi-hue series palette for agents, models, and projects. */
   --series-1: #2f6bff;
   --series-2: #8b5cf6;
   --series-3: #14b8a6;
@@ -703,6 +708,9 @@
   --composer-chip: var(--bg-hover);
   --composer-chip-hover: rgb(0 0 0 / 6%);
   --composer-hover-fill: rgb(0 0 0 / 3%);
+  --ctx-mcp-tile: #f4f4f6;
+  --ctx-mcp-tile-ink: #45454b;
+  --ctx-mcp-tile-ring: rgb(0 0 0 / 8%);
   --composer-card: color-mix(in srgb, var(--bg-surface) 57.5%, var(--bg-app));
   --composer-panel: var(--bg-app);
   --composer-pop-shadow:
@@ -1198,6 +1206,9 @@
     --composer-chip: var(--bg-hover);
     --composer-chip-hover: rgb(255 255 255 / 9%);
     --composer-hover-fill: rgb(255 255 255 / 5%);
+    --ctx-mcp-tile: #252529;
+    --ctx-mcp-tile-ink: rgb(255 255 255 / 76%);
+    --ctx-mcp-tile-ring: rgb(255 255 255 / 10%);
     --composer-card: color-mix(in srgb, var(--bg-surface) 57.5%, var(--bg-app));
     --composer-panel: var(--bg-app);
     --composer-queue: #161618;
@@ -1667,6 +1678,9 @@
   --composer-chip: var(--bg-hover);
   --composer-chip-hover: rgb(255 255 255 / 9%);
   --composer-hover-fill: rgb(255 255 255 / 5%);
+  --ctx-mcp-tile: #252529;
+  --ctx-mcp-tile-ink: rgb(255 255 255 / 76%);
+  --ctx-mcp-tile-ring: rgb(255 255 255 / 10%);
   --composer-card: color-mix(in srgb, var(--bg-surface) 57.5%, var(--bg-app));
   --composer-panel: var(--bg-app);
   --composer-queue: #161618;
@@ -1830,6 +1844,9 @@
   --composer-queue: light-dark(var(--bg-subtle), var(--shell-subtle));
   --composer-chip-hover: var(--bg-selected);
   --composer-hover-fill: color-mix(in srgb, var(--bg-hover) 75%, transparent);
+  --ctx-mcp-tile: var(--bg-subtle);
+  --ctx-mcp-tile-ink: var(--text-secondary);
+  --ctx-mcp-tile-ring: var(--border-subtle);
   --composer-pop-shadow: 0 0 0 0.5px var(--border-default), var(--elevation-popover);
   --composer-thumb: var(--bg-raised);
   --composer-thumb-shadow: 0 0 0 0.5px var(--border-subtle), var(--elevation-thumb);
@@ -1959,12 +1976,7 @@
   );
   /* Amounts deepen in the fox orange laid over the card, mixed so each step is opaque. */
   --heat-hue: var(--attention-dot);
-  /* Shares by size, the largest furthest from the card, in the same orange; the rest in gray. */
-  --share-1: color-mix(in oklab, var(--heat-hue), var(--fill-ink) 24%);
-  --share-2: var(--heat-hue);
-  --share-3: color-mix(in oklab, var(--heat-hue) 68%, var(--bg-surface));
-  --share-4: color-mix(in oklab, var(--heat-hue) 44%, var(--bg-surface));
-  --share-5: color-mix(in oklab, var(--heat-hue) 24%, var(--bg-surface));
+  /* Folded "other" slice in the usage breakdown, kept neutral so it does not compete with series hues. */
   --share-rest: var(--agent-other);
   /* The kinds of tokens: the cache's in the first chart color, the rest in grays of the text. */
   --part-cache-read: var(--context-1);

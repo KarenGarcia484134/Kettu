@@ -105,8 +105,8 @@
     },
     "lightModel": {
       "name": "Model for lightweight tasks",
-      "description": "Writes titles, branch names, commit messages and report drafts, on that agent’s plan.",
-      "keywords": "model small title branch outline commit report credits plan",
+      "description": "Writes titles, branch names, commit messages, report drafts and thinking translations, on that agent’s plan.",
+      "keywords": "model small title branch outline commit report translate translation thought thinking reasoning credits plan",
       "small": "Pick a small model",
       "smallHint": "A small model of the session’s agent",
       "session": "Same as the session",
@@ -114,7 +114,18 @@
       "pinned": "A specific model",
       "reading": "Reading models…",
       "noModels": "No models read yet",
-      "unavailable": "{{agent}} is unavailable"
+      "unavailable": "{{agent}} is unavailable",
+      "hiddenAgentsNote": "Only agents whose temporary sessions can be removed without leaving history appear here.",
+      "hiddenAgentsList": "Not shown: {{agents}}"
+    },
+    "thinkingTranslationModel": {
+      "name": "Thinking translation model",
+      "description": "Model used to translate thinking summaries. Follows the lightweight task model by default.",
+      "keywords": "thinking translation model thought translate reasoning summary override dedicated light model",
+      "follow": "Follow lightweight model",
+      "followHint": "Uses the model for lightweight tasks",
+      "unavailableAgent": "{{agent}} is unavailable — falls back to the lightweight task model",
+      "unavailableModel": "{{model}} is unavailable on {{agent}} — falls back to the lightweight task model"
     },
     "background": {
       "name": "Run in the background",
@@ -164,6 +175,11 @@
       "groups": "Step list",
       "details": "Details",
       "full": "Full"
+    },
+    "webLinkPreviews": {
+      "name": "Automatic web link previews",
+      "description": "Fetch page titles, descriptions and cover images for public web links in replies as they scroll into view. Turn off to show plain links without background requests.",
+      "keywords": "web link preview previews open graph og card metadata url automatic fetch privacy"
     },
     "cloud": {
       "name": "Use Kettu cloud",
@@ -221,6 +237,14 @@
       "keywords": "board floating rail card placement side panel layout dock",
       "floating": "Floating cards",
       "side": "Side panel"
+    },
+    "newSessionBoard": {
+      "name": "New session board",
+      "description": "Whether new sessions open the right-hand board automatically. Narrow windows (< 1100 px) and phone viewports always start closed, and manually opening or closing a session’s board stays remembered for that session.",
+      "keywords": "board new session default open auto wide screen last used remember floating rail panel",
+      "off": "Off",
+      "wide": "Wide screens",
+      "last": "Last used"
     },
     "guidedQuestions": {
       "name": "Auto-advance and review questions",
@@ -348,6 +372,16 @@
       "standard": "Standard",
       "wide": "Wide"
     },
+    "codeBlockWrap": {
+      "name": "Wrap code blocks by default",
+      "description": "Wrap long lines in conversation code blocks, including compact blocks. Individual blocks can still toggle wrap.",
+      "keywords": "code block wrap line break soft wrap pre-wrap overflow horizontal scroll compact"
+    },
+    "codeBlockExpand": {
+      "name": "Expand long code blocks by default",
+      "description": "Show code blocks longer than 20 lines in full instead of collapsing them. Individual blocks can still be collapsed.",
+      "keywords": "code block expand collapse fold unfold long lines show more"
+    },
     "effortControl": {
       "name": "Effort",
       "description": "How the model menu and the agent menu show the effort levels.",
@@ -462,9 +496,15 @@
       "name": "Font size",
       "description": "In pixels."
     },
+    "ctrlCopyPaste": {
+      "name": "Use Ctrl+C / Ctrl+V to copy and paste",
+      "description": "Copy selection with Ctrl+C (still sends interrupt when nothing is selected) and paste with Ctrl+V.",
+      "keywords": "ctrl+c ctrl+v ctrl+shift+c ctrl+shift+v copy paste clipboard shortcut keybinding terminal"
+    },
     "groups": {
       "shell": "Shell",
-      "display": "Display"
+      "display": "Display",
+      "shortcuts": "Shortcuts"
     }
   },
   "git": {
@@ -1881,7 +1921,13 @@
       "badge": "Local",
       "label": "This computer"
     },
+    "rename": {
+      "self": "Rename this computer",
+      "host": "Rename {{name}}",
+      "placeholder": "Hostname: {{hostname}}"
+    },
     "version": "Kettu {{version}}",
+    "versionOlder": "Kettu {{version}} (older)",
     "via": {
       "direct": "Direct",
       "directAt": "Direct · {{address}}",
@@ -2813,7 +2859,7 @@
       "cliBody": "Kettu runs your own {{command}}, and brings none. Install it one of the ways its maker documents.",
       "bodyCopy": "Kettu installs a copy of {{name}} for you and runs it on your Node.js. If you install {{command}} yourself, Kettu uses yours first.",
       "bodyCopyPlain": "Kettu installs a copy of {{name}} for you and runs it on your Node.js.",
-      "bodyUvx": "{{name}} runs through uv, which fetches it into its own cache the first time a session starts, so nothing installs now.",
+      "bodyUvx": "Kettu fetches {{name}} into uv’s cache with uv so it is ready to run.",
       "copyRoute": "Kettu installs a copy",
       "usesYours": "Installs your own {{command}}, which Kettu then uses first",
       "needsFirst": "Install what it needs first, then reload the environment.",
@@ -2832,6 +2878,7 @@
       "sizePackage": "{{size}}, not counting its dependencies",
       "needsNode": "Node.js {{version}} or later",
       "needsNodeAny": "Node.js",
+      "needsUv": "uv {{version}} or later",
       "foundVersion": "found {{version}}"
     },
     "cliOutdated": "Your {{name}} {{current}} is older than Kettu needs; update it to use it.",

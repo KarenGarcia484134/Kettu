@@ -225,14 +225,30 @@
   background: var(--select);
   color: var(--ink);
 }
-/* A narrow window's sidebar is a drawer: the sheets keep the gap on their left too, the drawer
-   takes the sidebar's color, and the corner controls stay over it. */
-@container ui-as (max-width: 900px) {
+/* Keep the persistent sidebar capped on medium-width windows (>= 760 px) so a previously wide
+   dragged sidebar never squeezes the main thread column below a comfortable reading width. */
+@container ui-as (min-width: 760px) {
+  .kettu-frame.ui-as-app:not([data-collapsed]):not([data-peek]) {
+    --side-col: min(var(--side-w, 272px), max(200px, calc(100cqi - 440px)));
+  }
+  .kettu-frame.ui-as-app:not([data-collapsed]):not([data-peek]) > .ui-as-side {
+    width: var(--side-col);
+  }
+  .kettu-frame.ui-as-app > .ui-as-resizer[data-edge='left'] {
+    left: calc(var(--side-col) - 6px);
+  }
+}
+/* A narrow window's sidebar (< 760 px) is a drawer: the sheets keep the gap on their left too, the
+   drawer takes the sidebar's color, and the corner controls stay over it. */
+@container ui-as (max-width: 759px) {
   .kettu-frame.ui-as-app > .ui-as-main {
     padding-left: var(--frame-gap);
   }
   .kettu-frame.ui-as-app > .ui-as-side {
     background: var(--bg-sidebar);
+  }
+  .kettu-frame.kettu-band.ui-as-app > :is(.ui-as-side, .ui-as-scrim) {
+    top: var(--title-bar);
   }
   .kettu-frame.ui-as-app > .ui-as-corner {
     z-index: 51;
@@ -291,6 +307,7 @@
   box-shadow:
     0 0 0 var(--hairline) var(--border-subtle),
     var(--elevation-dialog);
+  will-change: opacity, translate;
   animation: kettu-peek-in 200ms var(--ease-out-quint) backwards;
 }
 /* Out of the grid, the sidebar no longer holds the first column, so the main area keeps the second. */
@@ -316,18 +333,32 @@
     translate: -8px 0;
   }
 }
-/* Reduce motion keeps the fade and drops the slide. */
+/* Reduce motion keeps the fade and drops the slide and sidebar expand/collapse transitions. */
 @keyframes kettu-peek-fade {
   from {
     opacity: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .kettu-frame.ui-as-app,
+  .kettu-frame.ui-as-app > .ui-as-side,
+  .kettu-frame.ui-as-app > .ui-as-side-open,
+  .kettu-frame.ui-as-app.kettu-peek-out[data-peek] > .ui-as-side {
+    transition: none !important;
+  }
   .kettu-frame.ui-as-app[data-peek] > .ui-as-side {
+    will-change: opacity;
     animation-name: kettu-peek-fade;
   }
 }
+:root[data-reduce-motion='always'] .kettu-frame.ui-as-app,
+:root[data-reduce-motion='always'] .kettu-frame.ui-as-app > .ui-as-side,
+:root[data-reduce-motion='always'] .kettu-frame.ui-as-app > .ui-as-side-open,
+:root[data-reduce-motion='always'] .kettu-frame.ui-as-app.kettu-peek-out[data-peek] > .ui-as-side {
+  transition: none !important;
+}
 :root[data-reduce-motion='always'] .kettu-frame.ui-as-app[data-peek] > .ui-as-side {
+  will-change: opacity;
   animation-name: kettu-peek-fade;
 }
 .ui-as-side__group.ui-as-chats {
@@ -535,19 +566,54 @@
   background: var(--hover);
   color: var(--ink);
 }
+.kettu-activity-head__back:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 50%, transparent);
+}
 .kettu-activity-section {
   display: flex;
   flex-direction: column;
 }
+.kettu-activity-section + .kettu-activity-section[data-activity-section='completed'] {
+  padding-top: 8px;
+  border-top: var(--hairline) solid var(--border-subtle);
+}
 .kettu-activity-section__label {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
   padding: 2px 6px 4px;
   font-size: 11.5px;
   font-weight: 500;
   line-height: 16px;
   color: var(--faint);
+}
+.kettu-activity-section__heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.kettu-activity-section__action {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--muted);
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+.kettu-activity-section__action:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.kettu-activity-section__action:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 50%, transparent);
 }
 .kettu-activity-empty {
   display: flex;
@@ -590,19 +656,19 @@
   color: revert-layer;
 }
 /* A session's or task's row keeps no room for its tools, More and Pin, while idle. Plain rows
-   fade their end under the tools through a mask on hover or focus, since the sidebar's fill is
-   translucent. Rows with a badge (sub-agents, worktree, pull requests) also release the idle
+   fade their end under the tools through a static mask on hover or focus, since the sidebar's fill
+   is translucent. Rows with a badge (sub-agents, worktree, pull requests) also release the idle
    reservation so badges align flush at the right edge (or keep only the 16 px status slot while
-   an indicator shows), then slide left smoothly to clear More and Pin on hover, focus, or an open
-   menu. A project's row keeps its tools' room. Touch and phone widths keep App Shell's layout. */
-@property --kettu-row-cover {
-  syntax: '<number>';
-  inherits: false;
-  initial-value: 0;
+   an indicator shows), then swap their end slot on hover, focus, or an open menu/badge popup
+   without animating layout properties. A project's row keeps its tools' room. Touch and phone
+   widths keep App Shell's layout. */
+.ui-as-chat-row,
+.ui-as-chat-folder-row {
+  contain: layout style;
 }
 @media (hover: none), (pointer: coarse), (max-width: 719px) {
   /* An empty status slot leaves row content and badges flush against the always-visible tools. */
-  :is(.ui-as-chat-row, .ui-as-chat-folder-row) .kettu-row-end:not(:has(> :not(:empty))) {
+  :is(.ui-as-chat-row, .ui-as-chat-folder-row) .kettu-row-end[data-empty] {
     display: none;
   }
 }
@@ -613,75 +679,52 @@
     > .ui-as-chat-folder {
     padding-right: 6px;
   }
-  .ui-as-chat-folder-row:has(> .ui-as-chat-row__tools > *) .kettu-row-end {
+  .ui-as-chat-folder-row[data-has-tools] .kettu-row-end {
     min-width: 42px;
   }
-  .ui-as-chat-folder-row:has(> .ui-as-chat-row__tools > *):is(
-      :hover,
-      :has(:focus-visible),
-      [data-menu]
-    )
+  .ui-as-chat-folder-row[data-has-tools]:is(:hover, :has(:focus-visible), [data-menu])
     .kettu-row-end {
     opacity: 0;
     transition: none;
   }
-  /* Badged rows stay flush right while idle, then expand the end slot to 42 px (+ 8 px gap + 6 px
-     padding = 56 px) so badges glide clear of More and Pin without overlapping them. */
-  .ui-as-chat-row:has([data-subagent-badge], [data-worktree-mark], [data-pr-badge]) {
+  /* Badged rows stay flush right while idle, then swap the end slot to 42 px (+ 8 px gap + 6 px
+     padding = 56 px) without animating layout properties so badges clear More and Pin without
+     triggering per-frame reflows. */
+  .ui-as-chat-row[data-has-badges] {
     .kettu-row-end {
       min-width: 16px;
       margin-left: 0;
-      transition:
-        width var(--duration-base) var(--ease-standard),
-        min-width var(--duration-base) var(--ease-standard),
-        margin-left var(--duration-base) var(--ease-standard),
-        opacity var(--duration-fast) ease;
+      transition: opacity var(--duration-fast) ease;
     }
-    .kettu-row-end:not(:has(> :not(:empty))) {
+    .kettu-row-end[data-empty] {
       width: 0;
       min-width: 0;
       margin-left: -8px;
       overflow: hidden;
     }
-    &:has(> .ui-as-chat-row__tools > *):is(
-        :hover,
-        :has(:focus-visible),
-        [data-menu],
-        :has(:is([data-subagent-badge], [data-worktree-mark], [data-pr-badge])[data-popup-open])
-      ) {
+    &[data-has-tools]:is(:hover, :has(:focus-visible), [data-menu], [data-badge-open]) {
       .kettu-row-end {
         min-width: 42px;
       }
-      .kettu-row-end:not(:has(> :not(:empty))) {
+      .kettu-row-end[data-empty] {
         width: 42px;
         margin-left: 0;
       }
     }
-    &:has(> .ui-as-chat-row__tools > *):is(:hover, :has(:focus-visible), [data-menu])
-      .kettu-row-end {
+    &[data-has-tools]:is(:hover, :has(:focus-visible), [data-menu]) .kettu-row-end {
       opacity: 0;
-      transition:
-        width var(--duration-base) var(--ease-standard),
-        min-width var(--duration-base) var(--ease-standard),
-        margin-left var(--duration-base) var(--ease-standard),
-        opacity 90ms ease;
+      transition: none;
     }
   }
-  .ui-as-chat-row:has(> .ui-as-chat-row__tools > *):not(
-      :has([data-subagent-badge], [data-worktree-mark], [data-pr-badge])
-    ) {
+  /* Plain rows mask their trailing end under the hover tools statically without per-frame
+     custom-property gradient interpolation. */
+  .ui-as-chat-row[data-has-tools]:not([data-has-badges]):is(
+      :hover,
+      :has(:focus-visible),
+      [data-menu]
+    )
     .kettu-row-body {
-      transition: --kettu-row-cover var(--duration-fast) ease;
-    }
-    &:is(:hover, :has(:focus-visible), [data-menu]) .kettu-row-body {
-      --kettu-row-cover: 1;
-      mask-image: linear-gradient(
-        to right,
-        black calc(100% - 66px),
-        color-mix(in srgb, black calc((1 - var(--kettu-row-cover)) * 100%), transparent)
-          calc(100% - 50px)
-      );
-    }
+    mask-image: linear-gradient(to right, black calc(100% - 66px), transparent calc(100% - 50px));
   }
   /* The tools go in the frame the row is left, so no tool shows over the title coming back. */
   .ui-as-chat-row > .ui-as-chat-row__tools {
@@ -690,29 +733,32 @@
   .ui-as-chat-row:is(:hover, :has(:focus-visible), [data-menu]) > .ui-as-chat-row__tools {
     transition: opacity var(--duration-fast) ease;
   }
-  /* Give badged rows a brief beat to start sliding clear before the tools fade in. */
-  .ui-as-chat-row:has([data-subagent-badge], [data-worktree-mark], [data-pr-badge]):is(
-      :hover,
-      :has(:focus-visible),
-      [data-menu]
-    )
-    > .ui-as-chat-row__tools {
-    transition: opacity 120ms ease 30ms;
-  }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ui-as-chat-row:has([data-subagent-badge], [data-worktree-mark], [data-pr-badge]) .kettu-row-end,
-  .ui-as-chat-row:has([data-subagent-badge], [data-worktree-mark], [data-pr-badge])
-    > .ui-as-chat-row__tools {
+  .ui-as-chat-row .kettu-row-end,
+  .ui-as-chat-row .kettu-row-body,
+  .ui-as-chat-row > .ui-as-chat-row__tools,
+  .ui-as-chat-row .ui-as-chat-row__tool,
+  .ui-as-chat-folder-row .kettu-row-end,
+  .ui-as-chat-folder-row > .ui-as-chat-row__tools,
+  .ui-as-chat-folder-row .ui-as-chat-row__tool,
+  .ui-as-chat-folder__arrow,
+  .kettu-side-label__arrow {
     transition: none !important;
   }
 }
 :root[data-reduce-motion='always']
-  .ui-as-chat-row:has([data-subagent-badge], [data-worktree-mark], [data-pr-badge])
-  .kettu-row-end,
-:root[data-reduce-motion='always']
-  .ui-as-chat-row:has([data-subagent-badge], [data-worktree-mark], [data-pr-badge])
-  > .ui-as-chat-row__tools {
+  :is(
+    .ui-as-chat-row .kettu-row-end,
+    .ui-as-chat-row .kettu-row-body,
+    .ui-as-chat-row > .ui-as-chat-row__tools,
+    .ui-as-chat-row .ui-as-chat-row__tool,
+    .ui-as-chat-folder-row .kettu-row-end,
+    .ui-as-chat-folder-row > .ui-as-chat-row__tools,
+    .ui-as-chat-folder-row .ui-as-chat-row__tool,
+    .ui-as-chat-folder__arrow,
+    .kettu-side-label__arrow
+  ) {
   transition: none !important;
 }
 /* A deleted row's dust is drawn over it from its own pixels (lib/dust.ts). */
@@ -1299,7 +1345,8 @@ li[data-row-exit='dust'] > * {
   inset: 0 0 0 auto;
   z-index: 2;
   flex: none !important;
-  width: var(--kp-glide-w, 0px);
+  /* Override react-resizable-panels' inline width: auto so wide content cannot expand the panel. */
+  width: var(--kp-glide-w, 0px) !important;
   pointer-events: none;
   will-change: transform;
   animation: kp-glide-close-panel 420ms var(--ease) both;
@@ -1724,9 +1771,8 @@ li[data-row-exit='dust'] > * {
   display: none;
 }
 .kp-stab {
-  --stab-wait: 70ms;
-  --stab-in: 180ms;
-  --stab-out: 140ms;
+  --stab-in: 140ms;
+  --stab-out: 120ms;
   position: relative;
   isolation: isolate;
   display: inline-flex;
@@ -1783,12 +1829,16 @@ li[data-row-exit='dust'] > * {
   text-align: left;
   outline: none;
 }
+/* Reserve the right-side close slot on closable tabs (and while renaming) so hover never shifts text. */
+.kp-stab:is(:has(.kp-stab__x), [data-editing]) .kp-stab__btn {
+  padding-right: 24px;
+}
 .kp-stab__btn:focus-visible,
 .kp-stab__x:focus-visible {
   outline: 2px solid var(--focus-ring-color);
   outline-offset: -2px;
 }
-/* The kind's icon, where the close button takes its place on hover. */
+/* The kind's icon stays visible and stable on hover and focus; the close button lives on the right. */
 .kp-stab__icon {
   position: relative;
   display: grid;
@@ -1882,13 +1932,12 @@ li[data-row-exit='dust'] > * {
   color: var(--text-primary);
 }
 
-/* The close button lies over the icon's square: the icon shrinks into a blur as the button grows
-   out of it. Entering waits a moment, so sweeping the pointer along the row does not flash it on
-   every tab; leaving turns back at once. Only that square closes. */
+/* The close button lives on the right edge, revealed only on tab hover or keyboard focus so
+   active and inactive tabs stay calm at rest and clicking near the left icon never closes a tab. */
 .kp-stab__x {
   position: absolute;
   top: 5px;
-  left: 6px;
+  right: 4px;
   display: grid;
   place-items: center;
   width: 18px;
@@ -1897,7 +1946,8 @@ li[data-row-exit='dust'] > * {
   color: var(--text-tertiary);
   opacity: 0;
   visibility: hidden;
-  transform: scale(0.5);
+  pointer-events: none;
+  transform: scale(0.82);
   outline: none;
   transition:
     opacity var(--stab-out) var(--ease-out-quint),
@@ -1906,34 +1956,36 @@ li[data-row-exit='dust'] > * {
     background-color 120ms ease,
     color 120ms ease;
 }
-.kp-stab__icon > :first-child {
-  transition:
-    opacity var(--stab-out) var(--ease-out-quint),
-    transform var(--stab-out) var(--ease-out-quint),
-    filter var(--stab-out) var(--ease-out-quint);
-}
-.kp-stab:is(:hover, :has(:focus-visible)):not([data-editing]) .kp-stab__x {
+.kp-stab:is(:hover, :has(:focus-visible)):not([data-editing], [data-dragging]) .kp-stab__x {
   opacity: 1;
   visibility: visible;
+  pointer-events: auto;
   transform: none;
   transition:
-    opacity var(--stab-in) var(--ease-out-quint) var(--stab-wait),
-    transform var(--stab-in) var(--ease-out-quint) var(--stab-wait),
-    visibility 0s linear var(--stab-wait),
+    opacity var(--stab-in) var(--ease-out-quint),
+    transform var(--stab-in) var(--ease-out-quint),
+    visibility 0s linear 0s,
     background-color 120ms ease,
     color 120ms ease;
 }
-/* Only fade the tab icon out when a close button exists to take its place. */
-.kp-stab:has(.kp-stab__x):is(:hover, :has(:focus-visible)):not([data-editing])
-  .kp-stab__icon
-  > :first-child {
-  opacity: 0;
-  transform: scale(0.5);
-  filter: blur(2px);
+/* Status dots share the right-side close slot at rest and cross-fade out when close appears. */
+.kp-stab:has(.kp-stab__x) .kp-stab__dot {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+  pointer-events: none;
   transition:
-    opacity var(--stab-in) var(--ease-out-quint) var(--stab-wait),
-    transform var(--stab-in) var(--ease-out-quint) var(--stab-wait),
-    filter var(--stab-in) var(--ease-out-quint) var(--stab-wait);
+    opacity var(--stab-out) var(--ease-out-quint),
+    transform var(--stab-out) var(--ease-out-quint);
+}
+.kp-stab:has(.kp-stab__x):is(:hover, :has(:focus-visible)):not([data-editing], [data-dragging])
+  .kp-stab__dot {
+  opacity: 0;
+  transform: translateY(-50%) scale(0.5);
+  transition:
+    opacity var(--stab-in) var(--ease-out-quint),
+    transform var(--stab-in) var(--ease-out-quint);
 }
 .kp-stab__x:hover {
   background: var(--bg-selected);
@@ -1950,7 +2002,7 @@ li[data-row-exit='dust'] > * {
 }
 .kp-stabs[data-tight]:not([data-measuring])
   .kp-stab:not([data-selected])
-  :is(.kp-stab__name, .kp-stab__code, .kp-stab__dot, .kp-stab__x) {
+  :is(.kp-stab__name, .kp-stab__code, .kp-stab__needs, .kp-stab__dot, .kp-stab__x) {
   display: none;
 }
 .kp-stabs[data-tight]:not([data-measuring]) .kp-stab:not([data-selected]) .kp-stab__badge {
@@ -1960,11 +2012,6 @@ li[data-row-exit='dust'] > * {
 .kp-stabs[data-tight]:not([data-measuring]) .kp-stab[data-selected] {
   flex: 0 1 auto;
   min-width: 72px;
-}
-.kp-stabs[data-tight] .kp-stab:not([data-selected]):hover .kp-stab__icon > :first-child {
-  opacity: 1;
-  transform: none;
-  filter: none;
 }
 
 /* Who uses the tab, on the whole of it: the agent's tint and glow breathe slowly, a step it asks
@@ -2049,7 +2096,9 @@ li[data-row-exit='dust'] > * {
     opacity: 0.5;
   }
   .kp-stab__x,
-  .kp-stab__icon > :first-child {
+  .kp-stab__dot,
+  .kp-ftab__close,
+  .kp-ftab__dirty {
     transition: none !important;
   }
 }
@@ -2064,7 +2113,8 @@ li[data-row-exit='dust'] > * {
   .kp-stab:is([data-control='agent'], [data-control='asks'])::after {
   opacity: 0.5;
 }
-:root[data-reduce-motion='always'] :is(.kp-stab__x, .kp-stab__icon > :first-child) {
+:root[data-reduce-motion='always']
+  :is(.kp-stab__x, .kp-stab__dot, .kp-ftab__close, .kp-ftab__dirty) {
   transition: none;
 }
 .kp-tablist__mark {
@@ -3200,9 +3250,31 @@ li[data-row-exit='dust'] > * {
   background: var(--bg-hover);
   color: var(--text-secondary);
 }
+.kp-doc__note[data-tone='warning'] {
+  background: var(--warning-tint);
+  color: var(--warning);
+}
 .kp-doc__note[data-tone='error'] {
   background: var(--danger-tint);
   color: var(--danger);
+}
+.kp-doc__note-dismiss {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  transition: background-color 120ms ease;
+}
+.kp-doc__note-dismiss:hover {
+  background: var(--bg-hover);
+}
+.kp-doc__note-dismiss:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 .kp-doc__hint {
   position: absolute;
@@ -3631,8 +3703,14 @@ li[data-row-exit='dust'] > * {
   min-width: 0;
   height: 100%;
   padding: 0 4px 0 5px;
+  border-radius: inherit;
   font-size: 12px;
   outline: none;
+}
+.kp-ftab__btn:focus-visible,
+.kp-ftab__close:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
 }
 .kp-ftab__icon {
   display: inline-flex;
@@ -3666,12 +3744,24 @@ li[data-row-exit='dust'] > * {
   line-height: 1;
   color: var(--control-on);
 }
+/* Dirty indicator shares the right-side close slot at rest and cross-fades out on hover or focus. */
 .kp-ftab__dirty {
-  flex: none;
+  position: absolute;
+  top: 50%;
+  right: 10px;
   width: 6px;
   height: 6px;
   border-radius: 999px;
   background: var(--text-tertiary);
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition:
+    opacity var(--duration-fast) var(--ease-out-quint),
+    transform var(--duration-fast) var(--ease-out-quint);
+}
+.kp-ftab:is(:hover, :has(:focus-visible)):not([data-dragging]) .kp-ftab__dirty {
+  opacity: 0;
+  transform: translateY(-50%) scale(0.5);
 }
 .kp-ftab__close {
   display: grid;
@@ -3680,20 +3770,33 @@ li[data-row-exit='dust'] > * {
   width: 18px;
   height: 18px;
   border-radius: 5px;
-  color: var(--text-disabled);
+  color: var(--text-tertiary);
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: scale(0.82);
+  outline: none;
   transition:
-    opacity var(--duration-fast) ease,
+    opacity var(--duration-fast) var(--ease-out-quint),
+    transform var(--duration-fast) var(--ease-out-quint),
+    visibility 0s linear var(--duration-fast),
     background-color var(--duration-fast) ease,
     color var(--duration-fast) ease;
 }
-.kp-ftab:hover .kp-ftab__close,
-.kp-ftab[data-selected] .kp-ftab__close,
-.kp-ftab:focus-within .kp-ftab__close {
+.kp-ftab:is(:hover, :has(:focus-visible)):not([data-dragging]) .kp-ftab__close {
   opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition:
+    opacity var(--duration-fast) var(--ease-out-quint),
+    transform var(--duration-fast) var(--ease-out-quint),
+    visibility 0s linear 0s,
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
 }
 .kp-ftab__close:hover {
-  background: var(--bg-hover);
+  background: var(--bg-selected);
   color: var(--text-primary);
 }
 
@@ -4279,6 +4382,23 @@ li[data-row-exit='dust'] > * {
     padding: 36px 16px 40px;
   }
 }
+/* Narrow desktop windows (640-759 px): tighten outer margins and nav width so Settings stays
+   unclipped beside its section list without disturbing the web phone sheet. */
+@media (max-width: 759px) {
+  :root[data-client='desktop'] .kettu-settings.ui-as {
+    top: 24px;
+    width: min(1060px, calc(100% - 24px));
+    height: calc(100% - 48px);
+  }
+  :root[data-client='desktop']:not([data-platform='darwin']) .kettu-settings.ui-as {
+    top: calc(var(--title-bar) + 12px);
+    height: calc(100% - var(--title-bar) - 24px);
+  }
+  :root[data-client='desktop'] .kettu-settings .kettu-settings__nav {
+    width: 184px;
+    padding: 12px 8px 10px 10px;
+  }
+}
 
 /* Every page starts at the same left edge; the wider Harnesses page grows to the right only. */
 .kettu-settings .kettu-settings__body[data-section='harnesses'] {
@@ -4610,7 +4730,7 @@ li[data-row-exit='dust'] > * {
   position: relative;
   pointer-events: none;
 }
-:is(.kettu-settings, .kettu-sd) .k-item > :not(.k-hit) :is(button, a, [role='switch']) {
+:is(.kettu-settings, .kettu-sd) .k-item > :not(.k-hit) :is(button, a, input, [role='switch']) {
   pointer-events: auto;
 }
 :is(.kettu-settings, .kettu-sd) .k-chevron {
@@ -5306,6 +5426,15 @@ li[data-row-exit='dust'] > * {
 :is(.kettu-settings, .kettu-sd) .k-font-preview__line--code .k-font-preview__sample {
   font-size: calc(12.5px + var(--code-size-offset));
   line-height: calc(20px + var(--code-line-height-offset));
+}
+@container ui-as-main (max-width: 520px) {
+  :is(.kettu-settings, .kettu-sd) .k-font-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  :is(.kettu-settings, .kettu-sd) .k-font-preview__line {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
 }
 @media (max-width: 719px) {
   :is(.kettu-settings, .kettu-sd) .k-font-pair {
@@ -6011,6 +6140,22 @@ li[data-row-exit='dust'] > * {
   color: var(--muted);
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+:is(.kettu-settings, .kettu-sd) .k-relay-node__sep {
+  color: var(--muted);
+}
+:is(.kettu-settings, .kettu-sd) .k-relay-node__latency {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+:is(.kettu-settings, .kettu-sd) .k-relay-node__latency[data-latency-tier='low'] {
+  color: var(--success);
+}
+:is(.kettu-settings, .kettu-sd) .k-relay-node__latency[data-latency-tier='medium'] {
+  color: var(--warning);
+}
+:is(.kettu-settings, .kettu-sd) .k-relay-node__latency[data-latency-tier='high'] {
+  color: var(--danger);
 }
 :is(.kettu-settings, .kettu-sd) .k-row-note {
   margin: -6px 12px 0 16px;
@@ -6907,11 +7052,52 @@ body[data-composer-menu-open] .kettu-toasts {
   pointer-events: none;
 }
 .kettu-option {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 140px;
   gap: 4px;
   padding-right: 8px;
 }
+.kettu-option > .ui-ccc__approval-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .kettu-option__chevron {
+  flex: none;
   color: var(--ui-ccc-faint);
+}
+/* Keep composer controls on a single clean row in narrow windows and split panes: the model picker
+   and option menus truncate gracefully before pushing the Send button or overflowing. */
+.kettu-composer .ui-ccc__tools {
+  min-width: 0;
+}
+.kettu-composer .ui-ccc__swap {
+  flex: 0 1 auto;
+}
+.kettu-composer .kettu-model-picker {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.kettu-composer .kettu-model-picker .ui-mdpc__trigger {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+@container (max-width: 400px) {
+  /* Option menus have no standalone icon, so keep a truncated label instead of a bare chevron. */
+  .kettu-composer .kettu-option {
+    width: auto;
+    max-width: 112px;
+    padding: 0 8px;
+  }
+  .kettu-composer .kettu-option > .ui-ccc__approval-text {
+    position: static;
+    width: auto;
+    height: auto;
+    clip-path: none;
+  }
 }
 /* Send in the primary button's tint once there is something to send; Stop stays in ink. */
 .ui-ccc__send.kettu-send:not(:disabled, [data-stop]) {
@@ -7613,24 +7799,77 @@ button.kettu-ctx__part-row:focus-visible {
     height: 26px;
   }
 }
+/* Base marketplace tile geometry lives globally so ItemTile centers cleanly outside Marketplace. */
+.k-mkt-tile {
+  display: grid;
+  flex: none;
+  place-items: center;
+  overflow: hidden;
+  user-select: none;
+}
+.k-mkt-tile > svg {
+  display: block;
+  flex: none;
+}
+.k-mkt-tile__mark {
+  transform: scale(var(--mark-scale, 1));
+}
+.k-mkt-tile__logo {
+  display: block;
+  object-fit: contain;
+}
+.k-mkt-tile[data-size='small'] {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+}
+.k-mkt-tile[data-size='small'] > svg {
+  width: 12px;
+  height: 12px;
+}
+.k-mkt-tile[data-size='small'] .k-mkt-tile__logo {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+}
+.k-mkt-tile[data-size='compact'] {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+.k-mkt-tile[data-size='compact'] > svg {
+  width: 14px;
+  height: 14px;
+}
+.k-mkt-tile[data-size='compact'] .k-mkt-tile__logo {
+  width: 16px;
+  height: 16px;
+  border-radius: 3.5px;
+}
+.k-mkt-tile[data-surface='neutral'] {
+  background: var(--ctx-mcp-tile);
+  color: var(--ctx-mcp-tile-ink);
+  box-shadow: inset 0 0 0 0.5px var(--ctx-mcp-tile-ring);
+}
 /* The session's MCP servers (collapsed by default); library change notice is blue-tinted. */
 .kettu-ctx__mcp {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   padding: 10px 14px;
   border-top: 0.5px solid var(--composer-line);
 }
 .kettu-ctx__mcp-notice {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
+  gap: 8px;
+  margin-top: 2px;
+  padding: 7px 9px;
+  border-radius: 8px;
   background: var(--primary-from);
   color: var(--primary-foreground);
-  font-size: 12px;
-  line-height: 17px;
+  font-size: 11.5px;
+  line-height: 16px;
 }
 .kettu-ctx__mcp-notice > span {
   flex: 1;
@@ -7640,13 +7879,18 @@ button.kettu-ctx__part-row:focus-visible {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 4px;
-  border-radius: 3px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--control-on) 18%, transparent);
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--primary-foreground);
+  transition: background-color var(--duration-fast);
 }
 .kettu-ctx__mcp-use:hover:not(:disabled) {
-  text-decoration: underline;
+  background: color-mix(in srgb, var(--control-on) 26%, transparent);
 }
 .kettu-ctx__mcp-use:disabled {
   opacity: 0.5;
@@ -7657,18 +7901,18 @@ button.kettu-ctx__part-row:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 20px;
+  min-height: 22px;
 }
 .kettu-ctx__mcp-toggle {
   display: inline-flex;
   flex: 1;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
-  min-height: 22px;
+  min-height: 24px;
   margin: -1px 0 -1px -6px;
-  padding: 1px 6px;
-  border-radius: 5px;
+  padding: 0 6px;
+  border-radius: 6px;
   text-align: left;
   cursor: pointer;
   transition: background-color var(--duration-fast);
@@ -7685,8 +7929,8 @@ button.kettu-ctx__part-row:focus-visible {
 }
 .kettu-ctx__mcp-dot {
   flex: none;
-  width: 6px;
-  height: 6px;
+  width: 5.5px;
+  height: 5.5px;
   border-radius: 999px;
 }
 .kettu-ctx__mcp-dot[data-tone='error'] {
@@ -7700,26 +7944,58 @@ button.kettu-ctx__part-row:focus-visible {
   color: var(--composer-muted);
   transition: transform var(--duration-fast);
 }
-.kettu-ctx__mcp-manage,
-.kettu-ctx__mcp-act {
+.kettu-ctx__mcp-manage {
+  display: inline-flex;
   flex: none;
-  border-radius: 3px;
+  align-items: center;
+  gap: 1.5px;
+  height: 22px;
+  margin-right: -5px;
+  padding: 0 5px;
+  border-radius: 5px;
   font-size: 12px;
   font-weight: 500;
   line-height: 20px;
   color: var(--primary-foreground);
+  cursor: pointer;
+  transition: background-color var(--duration-fast);
 }
-.kettu-ctx__mcp-manage:hover,
+.kettu-ctx__mcp-manage:hover {
+  background: var(--primary-from);
+}
+.kettu-ctx__mcp-act {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--primary-from);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 22px;
+  color: var(--primary-foreground);
+  cursor: pointer;
+  transition: background-color var(--duration-fast);
+}
 .kettu-ctx__mcp-act:hover {
-  text-decoration: underline;
+  background: var(--primary-hover-from);
+}
+.kettu-ctx__mcp-act[data-tone='warn'] {
+  background: var(--tone-amber-fill);
+  box-shadow: inset 0 0 0 0.5px var(--tone-amber-edge);
+  color: var(--warning);
+}
+.kettu-ctx__mcp-act[data-tone='warn']:hover {
+  background: color-mix(in srgb, var(--tone-amber-dot) 16%, transparent);
 }
 .kettu-ctx__mcp-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: calc(5 * 36px + 8px);
-  margin: 0;
-  padding: 0;
+  max-height: calc(5 * 44px + 8px);
+  margin: 0 -7px;
+  padding: 0 7px;
   overflow-y: auto;
   overscroll-behavior: contain;
   list-style: none;
@@ -7728,44 +8004,74 @@ button.kettu-ctx__part-row:focus-visible {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 8px;
-  min-height: 34px;
+  gap: 9px;
+  min-height: 42px;
+  padding: 4px 5px 4px 7px;
+  border-radius: 8px;
+  transition: background-color var(--duration-fast);
+}
+.kettu-ctx__mcp-row:hover,
+.kettu-ctx__mcp-row:has(.kettu-ctx__mcp-more[data-popup-open]) {
+  background: var(--composer-hover-fill);
 }
 .kettu-ctx__mcp-row[data-off] > :not(.kettu-ctx__mcp-act) {
-  opacity: 0.5;
+  opacity: 0.46;
 }
 .kettu-ctx__mcp-name {
   display: flex;
   flex: 1;
   flex-direction: column;
+  gap: 1px;
   min-width: 0;
 }
-.kettu-ctx__mcp-title,
-.kettu-ctx__mcp-facts {
+.kettu-ctx__mcp-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 17px;
+  color: var(--composer-strong);
+}
+.kettu-ctx__mcp-title-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.kettu-ctx__mcp-title {
-  font-size: 12.5px;
-  line-height: 17px;
-  color: var(--composer-strong);
-}
 .kettu-ctx__mcp-project {
-  margin-inline-start: 6px;
+  flex: none;
+  height: 15px;
+  padding: 0 4.5px;
+  border-radius: 4px;
+  background: var(--composer-chip);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
   color: var(--composer-muted);
 }
 .kettu-ctx__mcp-held {
   display: flex;
-  margin-block-start: 2px;
+  margin-block-start: 1px;
 }
 .kettu-ctx__mcp-held .k-mcp-held-tag {
-  font-size: 11px;
+  font-size: 10.5px;
 }
 .kettu-ctx__mcp-facts {
-  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
   line-height: 15px;
   color: var(--composer-muted);
+}
+.kettu-ctx__mcp-facts-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .kettu-ctx__mcp-facts[data-tone='error'] {
   color: var(--danger);
@@ -7773,25 +8079,65 @@ button.kettu-ctx__part-row:focus-visible {
 .kettu-ctx__mcp-facts[data-tone='warn'] {
   color: var(--warning);
 }
+.kettu-ctx__mcp-state-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--composer-faint);
+}
+.kettu-ctx__mcp-state-dot[data-tone='on'] {
+  background: var(--success);
+}
+.kettu-ctx__mcp-state-dot[data-tone='idle'] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.25px var(--composer-faint);
+}
+.kettu-ctx__mcp-state-dot[data-tone='warn'] {
+  background: var(--warning);
+}
+.kettu-ctx__mcp-state-dot[data-tone='error'] {
+  background: var(--danger);
+}
+.kettu-ctx__mcp-state-dot[data-tone='off'] {
+  background: var(--composer-faint);
+  opacity: 0.6;
+}
 .kettu-ctx__mcp-tokens {
   flex: none;
   font-size: 11.5px;
+  font-weight: 400;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
   color: var(--composer-muted);
+  white-space: nowrap;
+}
+.kettu-ctx__mcp-tokens[data-heavy] {
+  font-weight: 500;
+  color: var(--composer-ink);
+}
+.kettu-ctx__mcp-tokens + .kettu-ctx__mcp-more {
+  margin-inline-start: -6px;
 }
 .kettu-ctx__mcp-more {
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: var(--radius-sm);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--composer-faint);
+  transition:
+    background-color var(--duration-fast),
+    color var(--duration-fast);
+}
+.kettu-ctx__mcp-row:hover .kettu-ctx__mcp-more {
   color: var(--composer-muted);
 }
 .kettu-ctx__mcp-more:hover,
 .kettu-ctx__mcp-more[data-popup-open] {
-  background: var(--bg-hover);
+  background: var(--composer-chip-hover);
   color: var(--composer-strong);
 }
 .kettu-ctx__mcp-toggle:focus-visible,
@@ -8014,30 +8360,68 @@ button.kettu-ctx__part-row:focus-visible {
 .kettu-ctx__plan-title {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   min-width: 0;
   font-weight: 500;
   color: var(--composer-strong);
 }
+.kettu-ctx__plan-title > span:first-child {
+  white-space: nowrap;
+}
 .kettu-ctx__plan-view {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  align-items: center;
+  height: 20px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--composer-chip);
+  box-shadow: inset 0 0 0 0.5px var(--composer-line);
+}
+.kettu-ctx__plan-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 4.5px;
+  background: var(--composer-thumb);
+  box-shadow: var(--composer-thumb-shadow);
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+  transition: transform var(--duration-base) var(--ease-standard);
+}
+.kettu-ctx__plan-view[data-view='used'] > .kettu-ctx__plan-thumb {
+  transform: translate3d(100%, 0, 0);
+}
+.kettu-ctx__plan-opt {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  margin-left: 4px;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 400;
+  justify-content: center;
+  height: 16px;
+  padding: 0 6.5px;
+  border-radius: 4.5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
   color: var(--composer-muted);
+  white-space: nowrap;
+  cursor: pointer;
   outline: none;
-  transition:
-    background-color var(--duration-fast),
-    color var(--duration-fast);
+  transition: color var(--duration-fast) var(--ease-standard);
 }
-.kettu-ctx__plan-view:hover {
-  background: var(--composer-chip);
+.kettu-ctx__plan-opt:hover {
   color: var(--composer-ink);
 }
-.kettu-ctx__plan-view:focus-visible {
+.kettu-ctx__plan-opt[data-active] {
+  color: var(--composer-strong);
+}
+.kettu-ctx__plan-opt:focus-visible {
   outline: 1.5px solid var(--focus-ring-color);
   outline-offset: 0;
 }
@@ -8200,6 +8584,35 @@ button.kettu-ctx__part-row:focus-visible {
   overflow: hidden;
   pointer-events: none;
 }
+/* Horizontal level wrapper: animates only compositor transform/opacity when switching Left/Used. */
+.kettu-limit__wave-level {
+  position: absolute;
+  inset: 0;
+  opacity: 1;
+  transition:
+    transform 320ms var(--ease-out-quint),
+    opacity 220ms var(--ease-standard);
+}
+.kettu-limit__wave[data-state='empty'] > .kettu-limit__wave-level {
+  opacity: 0;
+  transition:
+    transform 320ms var(--ease-out-quint),
+    opacity 180ms var(--ease-standard) 140ms;
+}
+.kettu-limit__wave-glint {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 1px;
+  background: var(--plan-wave-hi);
+  opacity: 0;
+  transition: opacity 140ms var(--ease-standard);
+}
+.kettu-limit__wave[data-state='full'] > .kettu-limit__wave-glint {
+  opacity: 0.65;
+  transition: opacity 200ms var(--ease-standard) 120ms;
+}
 .kettu-limit__wave-edge {
   fill: none;
   stroke: var(--wave-color);
@@ -8207,22 +8620,18 @@ button.kettu-ctx__part-row:focus-visible {
   stroke-width: 1.15;
   stroke-linejoin: round;
 }
-.kettu-limit__wave-hi {
-  stroke: var(--plan-wave-hi);
-  stroke-width: 1;
-  opacity: 0.65;
-}
-/* A layer's edge repeats every --wave-length, and the layer slides by exactly that far per loop. */
+/* A layer's edge repeats every --wave-length, and the wrapper span slides by that far per loop. */
 .kettu-limit__wave-front,
 .kettu-limit__wave-back {
   position: absolute;
   top: 0;
-  left: 0;
-  width: 100%;
   animation: kettu-wave-flow var(--wave-seconds) linear infinite;
 }
 .kettu-limit__wave-back {
   animation-direction: reverse;
+}
+.kettu-limit__wave[data-settled] :is(.kettu-limit__wave-front, .kettu-limit__wave-back) {
+  animation: none;
 }
 .kettu-limit__wave-front > svg,
 .kettu-limit__wave-back > svg {
@@ -8236,10 +8645,25 @@ button.kettu-ctx__part-row:focus-visible {
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .kettu-ctx__plan-thumb,
+  .kettu-ctx__plan-opt,
+  .kettu-limit__wave-level,
+  .kettu-limit__wave-glint {
+    transition: none;
+  }
   .kettu-limit__wave-front,
   .kettu-limit__wave-back {
     animation: none;
   }
+}
+:root[data-reduce-motion='always']
+  :is(
+    .kettu-ctx__plan-thumb,
+    .kettu-ctx__plan-opt,
+    .kettu-limit__wave-level,
+    .kettu-limit__wave-glint
+  ) {
+  transition: none;
 }
 :root[data-reduce-motion='always'] :is(.kettu-limit__wave-front, .kettu-limit__wave-back) {
   animation: none;

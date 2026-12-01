@@ -81,6 +81,7 @@ import {
   DEFAULT_MODE,
   effortFor,
   fastTier,
+  findModel,
   initialServiceTier,
   MODE_ID,
   modeFromPolicy,
@@ -157,6 +158,7 @@ export interface CodexLaunch {
 const RESOURCE_NOT_FOUND = -32002
 const INVALID_REQUEST = -32600
 const METHOD_NOT_FOUND = -32601
+const INVALID_PARAMS = -32602
 
 // Updates for a thread nobody registered yet wait here, as ACP's do.
 const PENDING_THREADS = 32
@@ -360,8 +362,9 @@ function extractConfiguredMcp(
  * `.codex` settings apply, and otherwise untrusted, which loads none of them and keeps app-server
  * from writing the folder as trusted into the user's own `config.toml`; Kettu's MCP, with the
  * folder's own servers off, since Kettu runs those the user let start; the question tool in
- * Default mode, where Codex otherwise asks in plain text; and with Kettu's memory Codex's own off,
- * so it neither reads its memories nor makes them from it.
+ * Default mode, where Codex otherwise asks in plain text; `mcp_tool_list_changed` so Codex
+ * refreshes MCP tools mid-session after `notifications/tools/list_changed`; and with Kettu's
+ * memory Codex's own off, so it neither reads its memories nor makes them from it.
  */
 function sessionConfig(
   cwd: string,
@@ -370,7 +373,12 @@ function sessionConfig(
   configured: ConfiguredMcpServers | null = null,
 ): Record<string, JsonValue> {
   const trust_level = options.projectTrusted ? 'trusted' : 'untrusted'
-  const features: Record<string, JsonValue> = { default_mode_request_user_input: true }
+  const features: Record<string, JsonValue> = {
+    default_mode_request_user_input: true,
+    // Codex gates `notifications/tools/list_changed` catalog refreshes behind this flag
+    // (off by default since 0.165.0; Kettu requires >= 0.166.0).
+    mcp_tool_list_changed: true,
+  }
   const config: Record<string, JsonValue> = {
     // Codex keeps a folder's trust by its repository's root, which the user may have trusted.
     projects: Object.fromEntries(
@@ -525,6 +533,8 @@ interface ThreadRecord {
   skillsSeq: number
   /** The commands last sent to the session, as JSON. */
   commands: string | null
+  /** The config last built or sent for the session, as JSON, to skip redundant config patches. */
+  configKey: string | null
   /** A command that answers without a turn, while it runs. */
   command: AbortController | null
   /** Told of the thread's turns and status, while a goal waits for its turn. */
@@ -553,6 +563,7 @@ function threadRecord(
     skills: null,
     skillsSeq: 0,
     commands: null,
+    configKey: null,
     command: null,
     watch: null,
     plan: null,
@@ -592,6 +603,8 @@ export class CodexConnection implements AgentConnection {
   private knownModels: Model[] = []
   private modelsReadAt: number | null = null
   private modelsRead: Promise<Model[]> | null = null
+  /** Whether app-server accepts `includeHidden` on `model/list`; cleared if an older server rejects it. */
+  private modelsIncludeHidden = true
   private initialized = false
   /** The Codex home folder `initialize` reported, for recognizing user-level config files. */
   private codexHome: string | null = null
@@ -824,25 +837,45 @@ export class CodexConnection implements AgentConnection {
 
   /**
    * Reads the models Codex lists. It takes seconds when Codex cannot reach its server, so only a
-   * read for the agent's options waits for it. A failed read keeps the last list.
+   * read for the agent's options waits for it. A failed or empty read keeps the last non-empty list
+   * without caching the empty state.
    */
   private readModels(): Promise<Model[]> {
     this.modelsRead ??= (async () => {
-      const models: Model[] = []
-      let cursor: string | null = null
-      do {
-        const page: ModelListResponse = await this.call<ModelListResponse>('model/list', {
-          cursor,
-          limit: null,
-        })
-        models.push(...page.data)
-        cursor = page.nextCursor
-      } while (cursor)
+      const fetchAll = async (includeHidden: boolean): Promise<Model[]> => {
+        const models: Model[] = []
+        let cursor: string | null = null
+        do {
+          const page: ModelListResponse = await this.call<ModelListResponse>('model/list', {
+            cursor,
+            limit: null,
+            ...(includeHidden ? { includeHidden: true } : {}),
+          })
+          models.push(...page.data)
+          cursor = page.nextCursor
+        } while (cursor)
+        return models
+      }
+      let models: Model[]
+      try {
+        models = await fetchAll(this.modelsIncludeHidden)
+      } catch (error) {
+        const unsupportedHidden =
+          this.modelsIncludeHidden &&
+          error instanceof AgentRequestError &&
+          (error.code === INVALID_PARAMS || error.code === INVALID_REQUEST)
+        if (!unsupportedHidden) throw error
+        this.modelsIncludeHidden = false
+        models = await fetchAll(false)
+      }
+      if (models.length === 0) return this.knownModels
       this.knownModels = models
       this.modelsReadAt = Date.now()
       for (const id of this.targets.keys()) {
         const record = this.threads.get(id)
-        if (record && record.skills !== null) this.emitCommands(record, models)
+        if (!record) continue
+        if (record.skills !== null) this.emitCommands(record, models)
+        if (!record.hidden && !this.parents.has(record.id)) this.publishConfig(record, models)
       }
       return models
     })()
@@ -914,7 +947,7 @@ export class CodexConnection implements AgentConnection {
     const models = await this.listModels()
     this.rereadModels()
     const modelId = base?.model ?? response.model
-    const model = models.find((item) => item.id === modelId)
+    const model = findModel(models, modelId)
     const settings: Settings = base
       ? { ...base, effort: effortFor(model, base.effort) }
       : {
@@ -947,7 +980,9 @@ export class CodexConnection implements AgentConnection {
   }
 
   private async config(record: ThreadRecord): Promise<ConfigOption[]> {
-    return buildConfig(record.settings, await this.listModels())
+    const config = buildConfig(record.settings, await this.listModels())
+    record.configKey = JSON.stringify(config)
+    return config
   }
 
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
@@ -1582,6 +1617,8 @@ export class CodexConnection implements AgentConnection {
         return
       case 'account/updated':
         void this.refreshAccount()
+        this.modelsReadAt = null
+        void this.readModels()
         return
       case 'account/rateLimits/updated':
         this.pushLimits(p.rateLimits as RateLimitSnapshot)
@@ -1968,7 +2005,7 @@ export class CodexConnection implements AgentConnection {
           },
         }
       : null
-    const model = this.knownModels.find((item) => item.id === settings.model)
+    const model = findModel(this.knownModels, settings.model)
     const serviceTier = serviceTierParam(settings, model)
     return {
       threadId: record.id,
@@ -2176,7 +2213,9 @@ export class CodexConnection implements AgentConnection {
         await syncing
       }
     }
-    return buildConfig(record.settings, models)
+    const config = buildConfig(record.settings, models)
+    record.configKey = JSON.stringify(config)
+    return config
   }
 
   // Commands: Codex's own, which run through app-server instead of going to the model as text.
@@ -2186,7 +2225,7 @@ export class CodexConnection implements AgentConnection {
     if (record.hidden || record.cwd === null || this.parents.has(record.id)) return
     const target = this.targets.get(record.id)
     if (!target || this.threads.get(record.id) !== record) return
-    const model = models.find((item) => item.id === record.settings.model)
+    const model = findModel(models, record.settings.model)
     const commands = commandList(record.skills ?? [], model)
     const key = JSON.stringify(commands)
     if (record.commands === key) return
@@ -2422,7 +2461,7 @@ export class CodexConnection implements AgentConnection {
     const arg = parseFastArg(rest)
     if (arg === 'invalid') return t(`codex.${kind}.usage`)
     const models = await this.listModels()
-    const model = models.find((item) => item.id === record.settings.model)
+    const model = findModel(models, record.settings.model)
     const tier = kind === 'fast' ? fastTier(model) : ultrafastTier(model)
     if (!tier) {
       return record.settings.model
@@ -2456,6 +2495,9 @@ export class CodexConnection implements AgentConnection {
     const target = this.targets.get(record.id)
     if (!target) return
     const config = buildConfig(record.settings, models)
+    const key = JSON.stringify(config)
+    if (record.configKey === key) return
+    record.configKey = key
     target.apply({
       patches: [
         {

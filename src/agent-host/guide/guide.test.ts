@@ -231,3 +231,28 @@ describe('what the guide says about reading another session', () => {
     )
   })
 })
+
+describe('what the guide says about browser availability in windowless sessions', () => {
+  it('documents that the built-in browser requires an open Kettu desktop window in browser and routines topics', () => {
+    const browser = guideText('browser', ALL)!
+    expect(browser).toMatch(/open Kettu desktop window/i)
+    expect(browser).toMatch(/Routine/i)
+    expect(browser).toContain('unavailable')
+
+    const routines = guideText('routines', ALL)!
+    expect(routines).toMatch(/browser_\*/i)
+    expect(routines).toMatch(/open Kettu desktop window/i)
+    expect(routines).toContain('unavailable')
+  })
+})
+
+describe('what the guide says about stopping child sessions and subagents', () => {
+  it('documents stop_session with cascade default in the sessions topic and service instructions', () => {
+    const sessions = guideText('sessions', ALL)!
+    expect(sessions).toContain('`stop_session`')
+    expect(sessions).toContain('`cascade: true`')
+    expect(sessions).toContain('`cascade: false`')
+    expect(sessions).toContain('`archive_session`')
+    expect(serviceInstructions(ALL)).toContain('stop_session')
+  })
+})

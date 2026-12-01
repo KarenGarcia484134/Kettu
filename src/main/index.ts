@@ -26,7 +26,7 @@ import {
   type HostAttention,
 } from '@shared/remote/host-admin'
 import { restartWaitsFor, type UpdateStatus } from '@shared/updates'
-import { HOSTS_FILE, type HostsStatus } from '@shared/remote/hosts'
+import { hostDisplayName, HOSTS_FILE, type HostsStatus } from '@shared/remote/hosts'
 import { PUSH_URL, PUSH_URL_ENV, pushUrlFrom } from '@shared/remote/push'
 import { RELAY_TOKENS_FEATURE, RELAY_URL, RELAY_URL_ENV, relayUrlFrom } from '@shared/remote/relay'
 import type { RemoteStatus } from '@shared/remote/status'
@@ -44,7 +44,7 @@ import { artifactScheme } from './artifacts/protocol'
 import { RemoteArtifacts } from './artifacts/remote'
 import { GenUiFrames, genUiScheme, guardGenUiFrames, serveGenUiFrames } from './genui/frames'
 import { AppStateStore } from './app-state'
-import { applyAppIcon, initAppIcon } from './app-icon'
+import { APP_USER_MODEL_ID, applyAppIcon, initAppIcon } from './app-icon'
 import { accountAvatarRequestUrl, Avatars } from './avatars'
 import { applyBadgeTo, setBadgeCount, setBadgeEnabled } from './badge'
 import { dispatchRemoteBotSession, listRemoteBotTargets } from './bot-remote-dispatch'
@@ -177,8 +177,6 @@ import {
   WindowStateStore,
 } from './window'
 
-// Must match appId in electron-builder.yml so Windows groups taskbar entries correctly.
-const APP_USER_MODEL_ID = 'sh.kettu.app'
 // Outbound patch pace (ms) requested from remote hosts while all desktop windows are hidden/minimized.
 const HIDDEN_REMOTE_PACE_MS = 250
 
@@ -237,7 +235,7 @@ async function start(): Promise<void> {
   electronApp.setAppUserModelId(APP_USER_MODEL_ID)
   const wasOpenedAtLogin =
     process.platform === 'darwin' ? app.getLoginItemSettings().wasOpenedAtLogin : false
-  initAppIcon(appWindows)
+  initAppIcon(appWindows, { onWindowTaskbarChanged: applyBadgeTo })
   // The session holding the computer, which the overlay draws and the Computer pane shows.
   let computerHold: ComputerHold | null = null
   // The window's page only: the menu bar panel's needs no clipboard.
@@ -281,6 +279,10 @@ async function start(): Promise<void> {
   // Release notes fetched from GitHub Releases, honoring the app's proxy without cookies or HTTP cache.
   const releaseNotesSession = session.fromPartition('kettu-release-notes', { cache: false })
   let releaseNotesProxy = releaseNotesSession.setProxy(sessionProxy(settings.get().proxy))
+  // Dedicated session pinned to OS system proxy mode so agent-host and plugins can query
+  // Chromium's native Windows/macOS/Linux proxy stack (including PAC and bypass rules).
+  const systemProxySession = session.fromPartition('kettu-system-proxy', { cache: false })
+  const systemProxyReady = systemProxySession.setProxy({ mode: 'system' })
   // Off, nothing of this computer reaches Kettu's services: the account, relay, push and sharing.
   const cloudOn = (): boolean => settings.get().cloud.enabled
   let accountBase = ACCOUNT_URL
@@ -644,6 +646,7 @@ async function start(): Promise<void> {
     onProjects: (paths) => terminalHost.setProjects(paths),
     onArtifactsChanged: () => sharingArtifactsChanged?.(),
     onSessionsEnded: (sessionIds) => {
+      browserViews.endSessions(sessionIds)
       terminalHost.endSessions(sessionIds)
       deviceHost.endSessions(sessionIds)
       for (const sessionId of sessionIds) remoteHost.seen(sessionId)
@@ -709,6 +712,10 @@ async function start(): Promise<void> {
         facts: () => settingsFacts(),
         changed: (patch) => actionLog.info('settings.update', { patch, by: 'agent' }),
       }),
+    resolveSystemProxy: async (url) => {
+      await systemProxyReady
+      return systemProxySession.resolveProxy(url)
+    },
     marketAccount: () => marketAccount(),
     accountId: () => activeAccountId(),
     market: (call) =>
@@ -864,6 +871,7 @@ async function start(): Promise<void> {
   const hostsStatus = (): HostsStatus => ({
     self: {
       name: hostName(),
+      systemName: hostname(),
       platform: process.platform,
       version: app.getVersion(),
       model: computerModel,
@@ -928,7 +936,7 @@ async function start(): Promise<void> {
         settings.get(),
         (sessionId, requestId, optionId) =>
           hostSessions.request(hostId, 'permissions.respond', { sessionId, requestId, optionId }),
-        { id: hostId, name: host.name },
+        { id: hostId, name: hostDisplayName(host) },
       )
     },
     ended: (hostId) => {
@@ -949,7 +957,7 @@ async function start(): Promise<void> {
       agentHost.pushBotRemoteEvent({
         kind: 'host_online',
         hostId,
-        hostName: known?.name ?? hostId,
+        hostName: known ? hostDisplayName(known) : hostId,
       })
     },
     event: (hostId, event) => {
@@ -1081,7 +1089,7 @@ async function start(): Promise<void> {
     island.remoteHosts(
       (remoteHost.hosts ?? [])
         .filter((host) => !host.removed)
-        .map((host) => ({ id: host.id, name: host.name })),
+        .map((host) => ({ id: host.id, name: hostDisplayName(host) })),
     )
     if (remoteHost.hosts !== null) {
       trayHostAgents?.syncHosts(
@@ -1431,6 +1439,7 @@ async function start(): Promise<void> {
       partThumbnails: true,
       pinnedModels: true,
       drives: true,
+      mkdir: true,
       computerUse: true,
       diagnostics: true,
       artifactRecords: [...ARTIFACT_RECORDS],
@@ -1499,8 +1508,8 @@ async function start(): Promise<void> {
       deviceHost.localeChanged()
     }
     island.settingsChanged()
-    // The agent host reads `general.sessionTitles` and `general.lightModel`, which `reachesHost`
-    // cannot single out.
+    // The agent host reads `general.sessionTitles`, `general.lightModel` and
+    // `general.thinkingTranslationModel`, which `reachesHost` cannot single out.
     if (reachesHost(changed) || localeChanged || changed.has('general')) {
       agentHost.pushSettings(hostSettings(next, systemLocale))
     }

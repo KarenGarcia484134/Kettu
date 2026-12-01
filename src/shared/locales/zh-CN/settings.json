@@ -104,8 +104,8 @@
     },
     "lightModel": {
       "name": "轻量任务的模型",
-      "description": "用来写标题、分支名、提交信息和问题报告草稿，用掉这个智能体的套餐额度。",
-      "keywords": "模型 小模型 标题 分支 大纲 提交信息 问题报告 额度 model small title branch outline commit",
+      "description": "用来写标题、分支名、提交信息、问题报告草稿和思考翻译，用掉这个智能体的套餐额度。",
+      "keywords": "模型 小模型 标题 分支 大纲 提交信息 问题报告 思考翻译 思考 推理 翻译 译文 额度 model small title branch outline commit translate translation thought thinking reasoning",
       "small": "自动选小模型",
       "smallHint": "会话智能体的小模型",
       "session": "跟随会话",
@@ -113,7 +113,18 @@
       "pinned": "指定模型",
       "reading": "正在读取模型…",
       "noModels": "还没读到模型",
-      "unavailable": "{{agent}} 现在用不了"
+      "unavailable": "{{agent}} 现在用不了",
+      "hiddenAgentsNote": "仅显示能清理临时会话、不留历史记录的智能体。",
+      "hiddenAgentsList": "未显示：{{agents}}"
+    },
+    "thinkingTranslationModel": {
+      "name": "思考翻译模型",
+      "description": "用于翻译思考摘要的模型。默认跟随轻量任务模型。",
+      "keywords": "思考翻译模型 思考 翻译 推理 摘要 译文 专用模型 独立模型 轻量模型 thinking translation model thought translate reasoning summary",
+      "follow": "跟随轻量任务模型",
+      "followHint": "使用“轻量任务的模型”设置",
+      "unavailableAgent": "{{agent}} 不可用，将回退到轻量任务模型",
+      "unavailableModel": "{{agent}} 上没有 {{model}}，将回退到轻量任务模型"
     },
     "background": {
       "name": "在后台运行",
@@ -163,6 +174,11 @@
       "groups": "仅分组",
       "details": "步骤详情",
       "full": "完整内容"
+    },
+    "webLinkPreviews": {
+      "name": "自动网页链接预览",
+      "description": "当回复中的公开网页链接滚动到视野内时，自动获取页面标题、摘要和封面图。关闭后仅显示纯链接，不发起后台请求。",
+      "keywords": "网页 链接 预览 自动 卡片 封面 元数据 隐私 web link preview previews open graph og card"
     },
     "cloud": {
       "name": "使用 Kettu 云服务",
@@ -220,6 +236,14 @@
       "keywords": "看板 悬浮 卡片 位置 右侧 侧边栏 side board floating layout",
       "floating": "右侧多卡悬浮",
       "side": "合并到右侧 Side"
+    },
+    "newSessionBoard": {
+      "name": "新会话默认打开看板",
+      "description": "控制新建会话时是否自动展开右侧看板。窄屏窗口（< 1100 px）和手机视口始终默认收起，单会话手动开关状态会独立记忆。",
+      "keywords": "看板 新会话 默认打开 自动展开 宽屏 记忆上次 状态 悬浮 侧边栏 board new session default open wide last",
+      "off": "关闭",
+      "wide": "宽屏默认打开",
+      "last": "记忆上次状态"
     },
     "guidedQuestions": {
       "name": "单选自动推进并汇总确认",
@@ -347,6 +371,16 @@
       "standard": "标准",
       "wide": "宽版"
     },
+    "codeBlockWrap": {
+      "name": "代码块默认自动换行",
+      "description": "对话中的代码块默认自动换行，包含紧凑代码块。单个代码块仍可手动切换换行。",
+      "keywords": "代码块 自动换行 折行 换行 紧凑 横向滚动 code block wrap line break"
+    },
+    "codeBlockExpand": {
+      "name": "长代码块默认展开",
+      "description": "超过 20 行的代码块默认完整展开，不再自动折叠。单个代码块仍可手动收起。",
+      "keywords": "代码块 展开 折叠 收起 长代码 显示更多 code block expand collapse fold"
+    },
     "effortControl": {
       "name": "思考强度",
       "description": "模型菜单和智能体菜单里思考强度的显示方式。",
@@ -461,9 +495,15 @@
       "name": "字号",
       "description": "单位：像素。"
     },
+    "ctrlCopyPaste": {
+      "name": "使用 Ctrl+C / Ctrl+V 复制和粘贴",
+      "description": "选中文本时按 Ctrl+C 复制（未选中时仍发送中断信号），按 Ctrl+V 粘贴。",
+      "keywords": "ctrl+c ctrl+v ctrl+shift+c ctrl+shift+v 复制 粘贴 剪贴板 快捷键 终端"
+    },
     "groups": {
       "shell": "Shell",
-      "display": "显示"
+      "display": "显示",
+      "shortcuts": "快捷键"
     }
   },
   "git": {
@@ -1863,7 +1903,13 @@
       "badge": "本机",
       "label": "这台电脑"
     },
+    "rename": {
+      "self": "重命名这台电脑",
+      "host": "重命名 {{name}}",
+      "placeholder": "主机名：{{hostname}}"
+    },
     "version": "Kettu {{version}}",
+    "versionOlder": "Kettu {{version}}（较旧）",
     "via": {
       "direct": "直连",
       "directAt": "直连 · {{address}}",
@@ -2775,7 +2821,7 @@
       "cliBody": "Kettu 只用你自己装的 {{command}}，不带一份。按厂商文档里的一种方式装上它。",
       "bodyCopy": "Kettu 替你装一份 {{name}}，用你的 Node.js 运行。你自己装了 {{command}} 时，Kettu 会先用你的。",
       "bodyCopyPlain": "Kettu 替你装一份 {{name}}，用你的 Node.js 运行。",
-      "bodyUvx": "{{name}} 通过 uv 运行，第一次开会话时由 uv 下载到它自己的缓存里，现在不用安装。",
+      "bodyUvx": "Kettu 会用 uv 把 {{name}} 下载到 uv 缓存里，装好后就能运行。",
       "copyRoute": "Kettu 替你装一份",
       "usesYours": "装的是你自己的 {{command}}，装好后 Kettu 先用它",
       "needsFirst": "先装好它需要的，再重新加载环境。",
@@ -2794,6 +2840,7 @@
       "sizePackage": "{{size}}，不含依赖",
       "needsNode": "Node.js {{version}} 或以上",
       "needsNodeAny": "Node.js",
+      "needsUv": "uv {{version}} 或以上",
       "foundVersion": "找到的是 {{version}}"
     },
     "cliOutdated": "你的 {{name}} {{current}} 比 Kettu 要的旧，更新后才能用。",

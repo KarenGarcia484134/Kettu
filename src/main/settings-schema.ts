@@ -156,6 +156,22 @@ const isLightModel: Check = (value, path) => {
     : problem
 }
 
+/** Follow the lightweight task model, or a pinned agent and model and nothing else. */
+const isThinkingTranslationModel: Check = (value, path) => {
+  const problem = `"${path}" must be {"mode":"follow"} or a pinned agent and model`
+  if (!isRecord(value)) return problem
+  const keys = Object.keys(value)
+  if (value.mode === 'follow') return keys.length === 1 ? null : problem
+  if (value.mode !== 'pinned' || keys.length !== 3 || !isAgentId(value.agentId)) return problem
+  const { model } = value
+  return typeof model === 'string' &&
+    model.trim() !== '' &&
+    model.length <= LIGHT_MODEL_CHARS &&
+    !model.includes('\0')
+    ? null
+    : problem
+}
+
 const isHostName: Check = (value, path) =>
   value === null || isDeviceName(value)
     ? null
@@ -280,6 +296,7 @@ const SECTION_FIELDS = {
     continueAfterLimit: isBoolean,
     agentPasswords: isBoolean,
     lightModel: isLightModel,
+    thinkingTranslationModel: isThinkingTranslationModel,
   },
   thread: {
     outlineSummaries: isBoolean,
@@ -291,6 +308,7 @@ const SECTION_FIELDS = {
     confirmLinks: isBoolean,
     openLinksIn: oneOf('browser', 'session', 'ask'),
     alwaysOpenIn: isLinkSites,
+    webLinkPreviews: isBoolean,
   },
   appearance: {
     theme: oneOf('system', 'light', 'dark'),
@@ -299,6 +317,8 @@ const SECTION_FIELDS = {
     textSize: oneOf('small', 'default', 'large'),
     codeSize: oneOf(...CODE_SIZES),
     conversationWidth: oneOf(...CONVERSATION_WIDTHS),
+    codeBlockWrap: isBoolean,
+    codeBlockExpand: isBoolean,
     reduceMotion: oneOf('system', 'always'),
     zoom: oneOf(...ZOOM_LEVELS),
     sidebarHover: isBoolean,
@@ -1384,6 +1404,9 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
               '"terminal.shellPath" can only be cleared with null; choose a program in the dialog',
             )
           }
+        } else if (key === 'ctrlCopyPaste') {
+          const problem = isBoolean(fieldValue, 'terminal.ctrlCopyPaste')
+          if (problem) problems.push(problem)
         } else {
           problems.push(`Unknown setting "terminal.${key}"`)
         }
@@ -1552,6 +1575,9 @@ export function mergeSettings(
       next.terminal.fontFamily = patch.terminal.fontFamily
     }
     if (patch.terminal.shellPath === null) delete next.terminal.shellPath
+    if (patch.terminal.ctrlCopyPaste !== undefined) {
+      next.terminal.ctrlCopyPaste = patch.terminal.ctrlCopyPaste
+    }
   }
   if (patch.remote) {
     const {
@@ -1766,6 +1792,12 @@ export function withMovedAgent(
   next.usage.antigravityLimitsOff = next.usage.antigravityLimitsOff.filter((id) => id !== agentId)
   delete next.startModes[agentId]
   if (next.general.defaultAgent === agentId) next.general.defaultAgent = null
+  if (
+    next.general.thinkingTranslationModel.mode === 'pinned' &&
+    next.general.thinkingTranslationModel.agentId === agentId
+  ) {
+    next.general.thinkingTranslationModel = { mode: 'follow' }
+  }
   return next
 }
 
@@ -1904,7 +1936,7 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   if (raw.terminal !== undefined) {
     if (!isRecord(raw.terminal)) problems.push('"terminal" must be an object')
     else {
-      const { fontSize, fontFamily, shellPath } = raw.terminal
+      const { fontSize, fontFamily, shellPath, ctrlCopyPaste } = raw.terminal
       if (fontSize !== undefined) {
         const problem = oneOf(...FONT_SIZES)(fontSize, 'terminal.fontSize')
         if (problem) problems.push(problem)
@@ -1919,6 +1951,11 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
         const problem = checkStoredPath(shellPath, 'terminal.shellPath')
         if (problem) problems.push(problem)
         else settings.terminal.shellPath = shellPath as string
+      }
+      if (ctrlCopyPaste !== undefined) {
+        const problem = isBoolean(ctrlCopyPaste, 'terminal.ctrlCopyPaste')
+        if (problem) problems.push(problem)
+        else settings.terminal.ctrlCopyPaste = ctrlCopyPaste as boolean
       }
     }
   }
@@ -2161,6 +2198,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     continueAfterLimit: settings.general.continueAfterLimit,
     agentPasswords: settings.general.agentPasswords,
     lightModel: structuredClone(settings.general.lightModel),
+    thinkingTranslationModel: structuredClone(settings.general.thinkingTranslationModel),
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
     downloadService: settings.cloud.enabled && settings.updates.source === 'auto',

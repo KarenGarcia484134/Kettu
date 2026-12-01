@@ -53,6 +53,13 @@ export type ThoughtExpandMode = (typeof THOUGHT_EXPAND_MODES)[number]
 export type LightModel =
   { mode: 'small' } | { mode: 'session' } | { mode: 'pinned'; agentId: AgentId; model: string }
 
+/**
+ * The model Kettu asks when translating thinking summaries. `follow`: use the general lightweight
+ * task model setting; `pinned`: override thinking translation with one dedicated agent and model.
+ */
+export type ThinkingTranslationModel =
+  { mode: 'follow' } | { mode: 'pinned'; agentId: AgentId; model: string }
+
 /** A pinned model's id at most, in characters. */
 export const LIGHT_MODEL_CHARS = 200
 
@@ -77,6 +84,7 @@ export interface SettingsFile {
     continueAfterLimit: boolean // a session carries on when the window that stopped it resets
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     lightModel: LightModel // replaced whole
+    thinkingTranslationModel: ThinkingTranslationModel // replaced whole
   }
   thread: {
     outlineSummaries: boolean // a small model titles the outline's messages
@@ -89,6 +97,7 @@ export interface SettingsFile {
     openLinksIn: OpenLinksIn // where a click on a link in a reply opens it
     // By site: its registrable domain, or the whole host when that is the domain. Replaced whole.
     alwaysOpenIn: Record<string, LinkDestination>
+    webLinkPreviews: boolean // automatically fetch Open Graph previews for public web links in replies
   }
   appearance: {
     theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
@@ -97,6 +106,8 @@ export interface SettingsFile {
     textSize: 'small' | 'default' | 'large' // the composer: 14, 15 or 16 px; thread prose a pixel less
     codeSize: CodeSize // step for code blocks, inline code, the editor and diffs (-1, 0 or +1 px)
     conversationWidth: ConversationWidth // default column width preset for the thread and composer
+    codeBlockWrap: boolean // wrap long lines in markdown code blocks by default
+    codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
     reduceMotion: 'system' | 'always'
     zoom: ZoomLevel // Chromium's page zoom of the whole window
     sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
@@ -142,6 +153,7 @@ export interface SettingsFile {
     shellPath?: string // picked in a native dialog; the platform default when absent
     fontSize: 12 | 13 | 14
     fontFamily?: string // an installed face tried before the theme's code font
+    ctrlCopyPaste: boolean // Windows and Linux: Ctrl+C copies a selection and Ctrl+V pastes
   }
   // worktreeRoot: where sessions' worktrees go; null puts them beside each project.
   // autoFixMaxFailures: default consecutive AutoFix failure threshold before circuit-breaking.
@@ -410,17 +422,19 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     continueAfterLimit: true,
     agentPasswords: false,
     lightModel: { mode: 'small' },
+    thinkingTranslationModel: { mode: 'follow' },
   },
   thread: {
     outlineSummaries: true,
     promptCacheDropNotice: false,
     guidedQuestions: false,
-    autoExpandTools: 'failed',
+    autoExpandTools: 'none',
     autoExpandDepth: 'details',
     thoughtExpand: 'collapsed',
     confirmLinks: true,
     openLinksIn: 'browser',
     alwaysOpenIn: {},
+    webLinkPreviews: true,
   },
   appearance: {
     theme: 'system',
@@ -429,6 +443,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     textSize: 'default',
     codeSize: 'default',
     conversationWidth: 'standard',
+    codeBlockWrap: false,
+    codeBlockExpand: false,
     reduceMotion: 'system',
     zoom: 1.1,
     sidebarHover: true,
@@ -453,7 +469,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   addedAgents: [],
   disabledAgents: [],
   proxy: { mode: 'environment' },
-  terminal: { fontSize: 13 },
+  terminal: { fontSize: 13, ctrlCopyPaste: false },
   git: { backgroundFetch: false, worktreeRoot: null, autoFixMaxFailures: AUTOFIX_MAX_FAILURES },
   mcp: { kettu: { off: [] } },
   marketplace: { mcp: [], skills: [] },
@@ -542,6 +558,7 @@ export interface SettingsPatch {
     shellPath?: null
     fontSize?: SettingsFile['terminal']['fontSize']
     fontFamily?: string | null // null goes back to the theme's code font
+    ctrlCopyPaste?: boolean
   }
   git?: Partial<SettingsFile['git']>
   mcp?: { kettu: { off: AgentId[] } } // the list is replaced whole
@@ -606,6 +623,7 @@ export interface HostSettings {
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   lightModel: LightModel // which model Kettu's own requests ask
+  thinkingTranslationModel?: ThinkingTranslationModel // optional dedicated model override for thinking translations
   defaultAgent: AgentId | null // the agent new sessions start with, which answers artifacts' questions
   computerUse: ComputerUseSettings
   // Kettu's download service may be asked, as for the harness compatibility manifest: off in

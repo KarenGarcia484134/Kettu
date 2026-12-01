@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { AgentOptions, SessionSummary } from '@shared/agent-host'
+import { modeOptionIdFor } from '@shared/permission-modes'
 import type { AgentId } from '@shared/thread'
 import { host, hostAt } from '@renderer/lib/host'
 
@@ -16,6 +17,8 @@ export interface PreparedState {
   key: string
   hostId: string | null
   agentId: AgentId
+  /** The parent session when preparing a sub-session, or null for a top-level session. */
+  parentId: string | null
   /** Its summary once its agent has answered; null while it opens. */
   summary: SessionSummary | null
   /** A prepare is on its way, for this key: the first, or a replacement. */
@@ -72,21 +75,32 @@ export async function loadAgentOptions(): Promise<void> {
   }
 }
 
+const hostOptionReads = new Map<string, Promise<void>>()
+
 /** Reads another host's cached options, as when a connection to it opens. */
-export async function readHostAgentOptions(hostId: string): Promise<void> {
-  let byId: OptionsById | null = null
-  try {
-    const list = await hostAt(hostId, 'agents.options', undefined)
-    byId = Object.fromEntries(list.map((o) => [o.agentId, o]))
-  } finally {
-    // A failed read still counts as read, so the menu shows each agent's own defaults.
-    useAgentOptionsStore.setState((s) => ({
-      hosts: { ...s.hosts, [hostId]: byId ?? s.hosts[hostId] ?? {} },
-    }))
-  }
+export function readHostAgentOptions(hostId: string): Promise<void> {
+  const existing = hostOptionReads.get(hostId)
+  if (existing) return existing
+  const run = (async () => {
+    let byId: OptionsById | null = null
+    try {
+      const list = await hostAt(hostId, 'agents.options', undefined)
+      byId = Object.fromEntries(list.map((o) => [o.agentId, o]))
+    } finally {
+      // A failed read still counts as read, so the menu shows each agent's own defaults.
+      useAgentOptionsStore.setState((s) => ({
+        hosts: { ...s.hosts, [hostId]: byId ?? s.hosts[hostId] ?? {} },
+      }))
+    }
+  })().finally(() => {
+    if (hostOptionReads.get(hostId) === run) hostOptionReads.delete(hostId)
+  })
+  hostOptionReads.set(hostId, run)
+  return run
 }
 
 export function forgetHostAgentOptions(hostId: string): void {
+  hostOptionReads.delete(hostId)
   useAgentOptionsStore.setState((s) => {
     if (!(hostId in s.hosts)) return s
     const hosts = { ...s.hosts }
@@ -191,5 +205,40 @@ export function clearPicks(hostId: string | null, agentId: AgentId): void {
     const picks = { ...s.picks }
     delete picks[key]
     return { picks }
+  })
+}
+
+/**
+ * Drops any draft permission mode pick for `agentId` on `hostId`, e.g. when entering or leaving a
+ * sub-session draft so a previous top-level mode pick does not override parent inheritance.
+ */
+export function clearModePick(hostId: string | null, agentId: AgentId): void {
+  const key = agentKey(hostId, agentId)
+  useAgentOptionsStore.setState((s) => {
+    const picks = s.picks[key]
+    if (!picks) return s
+    const modeIds = new Set<string>(['__mode'])
+    const canonical = modeOptionIdFor(agentId)
+    if (canonical !== null) modeIds.add(canonical)
+    for (const option of optionsOn(s, hostId)[agentId]?.config ?? []) {
+      if (option.category === 'mode') modeIds.add(option.id)
+    }
+    const prepared = preparedFor(s, hostId, agentId)?.summary?.prepared?.config
+    for (const option of prepared ?? []) {
+      if (option.category === 'mode') modeIds.add(option.id)
+    }
+    let changed = false
+    const rest = { ...picks }
+    for (const id of modeIds) {
+      if (id in rest) {
+        delete rest[id]
+        changed = true
+      }
+    }
+    if (!changed) return s
+    const nextPicks = { ...s.picks }
+    if (Object.keys(rest).length === 0) delete nextPicks[key]
+    else nextPicks[key] = rest
+    return { picks: nextPicks }
   })
 }
