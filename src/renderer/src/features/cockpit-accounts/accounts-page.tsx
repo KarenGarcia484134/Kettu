@@ -19,6 +19,7 @@ import type { AgentId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
+import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -36,8 +37,10 @@ import { toast } from '@renderer/components/ui/toast'
 import { useCornered } from '@renderer/features/shell/corner'
 import { CornerControlsSpace } from '@renderer/features/shell/top-bar'
 import { AwayContent, WindowHostAway } from '@renderer/features/shell/window-host-away'
+import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
+import type { LimitView } from '@renderer/lib/plan-limit'
 import { useNow } from '@renderer/lib/use-now'
 import { HostScopeContext, useHostScope } from '@renderer/stores/host-scope'
 import { useWindowHostAway, useWindowScope } from '@renderer/stores/window-host'
@@ -108,6 +111,12 @@ function toneForRemaining(percent: number): Tone {
   return 'ok'
 }
 
+function normalizedQuota(remainingPercent: number): { used: number; remaining: number } | null {
+  if (!Number.isFinite(remainingPercent)) return null
+  const used = Math.max(0, Math.min(100, Math.round(100 - remainingPercent)))
+  return { used, remaining: 100 - used }
+}
+
 function speedLabel(speed: string | null | undefined, isZh: boolean): string | null {
   if (!speed) return null
   const lower = speed.toLowerCase()
@@ -154,6 +163,7 @@ function AccountsContent() {
   const away = useWindowHostAway() !== null
   const cornered = useCornered()
   const now = useNow()
+  const limitView = useLimitView()
 
   const [platform, setPlatform] = useState<CockpitPlatform>(readSavedPlatform)
   const [snapshot, setSnapshot] = useState<CockpitAccountsSnapshot | null>(null)
@@ -358,6 +368,7 @@ function AccountsContent() {
               </span>
             </span>
           )}
+          <LimitViewSwitch />
           <button
             type="button"
             className={`k-acc__btn ${refreshingPlatform ? 'k-acc__spin' : ''}`}
@@ -446,6 +457,7 @@ function AccountsContent() {
                   now={now}
                   isZh={isZh}
                   away={away}
+                  limitView={limitView}
                   copied={copiedId === card.id}
                   refreshing={!!refreshingIds[card.id]}
                   switching={switchingKey === `${card.platform}:${card.id}`}
@@ -537,6 +549,7 @@ function AccountCardView({
   now,
   isZh,
   away,
+  limitView,
   copied,
   refreshing,
   switching,
@@ -550,6 +563,7 @@ function AccountCardView({
   now: number
   isZh: boolean
   away: boolean
+  limitView: LimitView
   copied: boolean
   refreshing: boolean
   switching: boolean
@@ -696,8 +710,9 @@ function AccountCardView({
           <div className="k-acc__no-quota">{isZh ? '暂无配额数据' : 'No quota data'}</div>
         ) : (
           card.windows.map((win) => {
-            const pct = Math.round(Math.max(0, Math.min(100, win.remainingPercent)))
-            const tone = toneForRemaining(pct)
+            const norm = normalizedQuota(win.remainingPercent)
+            const shown = norm ? (limitView === 'used' ? norm.used : norm.remaining) : null
+            const tone = norm ? toneForRemaining(norm.remaining) : 'ok'
             const resetMs = win.resetsAt ?? null
             const cd = resetMs ? formatCountdown(resetMs, now) : null
             return (
@@ -705,12 +720,18 @@ function AccountCardView({
                 <div className="k-acc__win-head">
                   <span className="k-acc__win-label">{win.label}</span>
                   <span className="k-acc__win-pct" data-tone={tone}>
-                    {pct}%
+                    {shown !== null ? `${shown}%` : '—'}
                   </span>
                 </div>
-                <div className="k-acc__bar">
-                  <div className="k-acc__bar-fill" data-tone={tone} style={{ width: `${pct}%` }} />
-                </div>
+                {shown !== null && (
+                  <div className="k-acc__bar">
+                    <div
+                      className="k-acc__bar-fill"
+                      data-tone={tone}
+                      style={{ width: `${shown}%` }}
+                    />
+                  </div>
+                )}
                 {resetMs !== null && (
                   <div className="k-acc__win-reset">
                     {cd
