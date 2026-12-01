@@ -180,8 +180,6 @@ export interface SettingsFile {
     fromComputer: boolean // read the agents' own logs
     sidebar: 'today' | 'cost' | 'limit' | 'off' // what the sidebar's Usage row shows at its end
     limits: 'used' | 'left' // plan limits as the share used or the share left
-    // Antigravity agents opted out of low-frequency `agy -p /usage` plan-limit polling.
-    antigravityLimitsOff: AgentId[]
   }
   remote: {
     enabled: boolean // paired devices may connect to this computer; keeps Kettu in the background
@@ -189,13 +187,16 @@ export interface SettingsFile {
     // Held on while remote access is on and no relay can carry connections, when devices have no
     // other way.
     direct: DirectSettings
-    terminal: boolean // devices may use this computer's terminals, which run any command
+    // 保留旧字段以兼容既有配置文件与旧版客户端握手，已配对设备默认始终允许使用终端
+    terminal: boolean
     // Whether the official Kettu relay is enabled while signed in to a Kettu account.
     relay: boolean
     // Host-selected official relay region ids; null picks automatically by measured latency.
     relayRegions: string[] | null
     // Client-side preferred relay node for connecting to remote hosts ('auto', 'official:<id>', or 'own:<origin>').
     relayPreference: string
+    // Client-side toggle: automatically update connected SSH host daemons when Kettu Desktop updates.
+    autoUpdateSshDaemons: boolean
     // Whether the owner's own relay is enabled alongside or instead of the Kettu relay.
     ownRelayEnabled: boolean
     // The owner's own relay, kept while turned off; its access key is kept apart, like the host's
@@ -204,7 +205,7 @@ export interface SettingsFile {
     // Devices of the same Kettu account find this computer on the official relay and ask to be added.
     discoverable: boolean
   }
-  // Agents using this computer's desktop apps; paired devices can read it, only this computer changes it.
+  // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
   computerUse: ComputerUseSettings
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
   // the self-hosted mode, in which no process of this computer reaches them.
@@ -481,15 +482,16 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   updates: { automatic: 'download', source: 'auto' },
   privacy: { hideAccount: false },
   diagnostics: { verboseUntil: null },
-  usage: { fromComputer: false, sidebar: 'today', limits: 'used', antigravityLimitsOff: [] },
+  usage: { fromComputer: false, sidebar: 'today', limits: 'used' },
   remote: {
     enabled: false,
     name: null,
     direct: { enabled: true, web: false, port: null, addresses: [] },
-    terminal: false,
+    terminal: true,
     relay: true,
     relayRegions: null,
     relayPreference: 'auto',
+    autoUpdateSshDaemons: false,
     ownRelayEnabled: false,
     ownRelay: null,
     discoverable: true,
@@ -595,6 +597,8 @@ export interface SettingsPatch {
     relayRegions?: string[] | null
     // Client-side preferred relay node ('auto', 'official:<id>', or 'own:<origin>').
     relayPreference?: string
+    // Client-side toggle: automatically update connected SSH host daemons with Kettu Desktop.
+    autoUpdateSshDaemons?: boolean
     // Enables or disables the saved own relay without touching the official relay toggle.
     ownRelayEnabled?: boolean
     discoverable?: boolean
@@ -617,7 +621,7 @@ export interface HostSettings {
   workflow: SettingsFile['workflow']
   startedSessions: SettingsFile['startedSessions']
   bots?: BotGlobalSettings
-  usage: { fromComputer: boolean; antigravityLimitsOff?: AgentId[] }
+  usage: { fromComputer: boolean }
   sessionTitles: boolean // write a title for a session its agent leaves untitled
   promptSuggestions: boolean // ask the agent for a guess at the next message after each turn
   continueAfterLimit: boolean // carry a session on when the window that stopped it resets

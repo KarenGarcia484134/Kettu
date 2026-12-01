@@ -10,6 +10,7 @@ import type {
   GenUiUpdateResult,
 } from './genui/tools'
 import type { PublishVisibility } from '@shared/market-publish'
+import type { RemoteSessionInspect, RemoteStarterRef } from '@shared/host-dispatch'
 import type { PermissionRelay } from '@shared/plugin-channels'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, realpath, stat } from 'node:fs/promises'
@@ -50,7 +51,19 @@ import {
   type StillRunning,
 } from '@shared/agent-host'
 import { isFullAccessMode, type HarnessId } from '@shared/agents'
-import { modeOptionIdFor, resolveInheritedParentMode } from '@shared/permission-modes'
+import {
+  captureTaskPermissionFromConfig,
+  effectiveModeOf,
+  KETTU_ALLOW_SESSION_OPTION_ID,
+  modeOptionIdFor,
+  resolveInheritedParentMode,
+  resolveSessionAlwaysAllowAction,
+  resolveWorkflowStepPermission,
+  workflowPermissionRank,
+  type SessionAlwaysAllowAction,
+  type TaskPermissionPolicy,
+  type WorkflowPermissionMode,
+} from '@shared/permission-modes'
 import { resolveHarnessCapabilities } from '@shared/harness-capabilities'
 import { LOCALES } from '@shared/locale'
 import { PROMPT_BYTES, promptShare } from '@shared/attachments'
@@ -84,7 +97,11 @@ import type {
   ComputerSetupOutcome,
   ComputerSetupStep,
 } from '@shared/computer-use'
-import { normalizeUpdateResumeSessions, type UpdateResumeSession } from '@shared/update-resume'
+import {
+  normalizeUpdateResumeSessions,
+  type UpdateResumeFile,
+  type UpdateResumeSession,
+} from '@shared/update-resume'
 import type {
   AttentionRequest,
   BackgroundWork,
@@ -116,6 +133,16 @@ import {
   type MemoryScope,
   type MemorySource,
 } from '@shared/memory'
+import type {
+  SshAccessAnswer,
+  SshAccessAskDraft,
+  SshAlertDraft,
+  SshExecAnswer,
+  SshExecAskDraft,
+  SshRolloutAnswer,
+} from './ssh/tools'
+import type { SshSessionMode } from './ssh/policy'
+import { SSH_APPROVAL_WAIT_MS, type SshLeaseDurationMinutes } from '@shared/ssh-vault'
 import {
   buildGenUiFallbackMarkdown,
   formatGenUiActionNotice,
@@ -127,9 +154,11 @@ import {
   applyPatchInPlace,
   coalescePatches,
   entryMessageId,
+  failedAfterTurnEnd,
   harnessOf,
   hasTrailingRetryableNotice,
   retryableTurn,
+  trailingRetryableNotice,
   stripLegacyBotContext,
   stripLegacyBotContextFromEntry,
   stripToolOutputMeta,
@@ -155,6 +184,8 @@ import {
   type ProblemReportOutcome,
   type PlanItem,
   type QuestionAnswer,
+  type SessionInterrupted,
+  type SessionInterruptedReason,
   type SessionSnapshot,
   type QueuedComments,
   type SessionStatus,
@@ -259,7 +290,6 @@ import {
   OPTION_IDS as CLAUDE_OPTION_IDS,
 } from './claude/config'
 import {
-  COLLABORATION_ID as CODEX_COLLABORATION_ID,
   MODE_ID as CODEX_MODE_ID,
   peerSpeedOptionId,
   resolveCrossSpeedOption,
@@ -366,6 +396,7 @@ import {
   isRanked,
   modeLabel,
   modeRank,
+  normalizeModeAlias,
   resolveStartedScope,
   startableModes,
   startedCeiling,
@@ -415,6 +446,8 @@ import {
   type OutsideValues,
   type PendingCarry,
   type ReturnedFile,
+  type RunningSessionSnapshot,
+  type RunningSessionsFile,
   type SessionRecord,
   type SessionRole,
   type SessionsFile,
@@ -543,6 +576,8 @@ export interface SessionTimings {
   contextDebounceMs: number
   /** Minimum gap between repeated host-level disk-full attention notifications. */
   diskFullCooldownMs: number
+  /** Heartbeat interval for refreshing the persisted running-sessions snapshot while turns are active. */
+  runningHeartbeatMs: number
 }
 
 /** The longest a thread's write waits after writes that failed. */
@@ -576,6 +611,7 @@ export const SESSION_TIMINGS: SessionTimings = {
   contextRefreshMs: CONTEXT_REFRESH_MS,
   contextDebounceMs: 500,
   diskFullCooldownMs: 60_000,
+  runningHeartbeatMs: 30_000,
 }
 
 export interface SessionEvents {
@@ -746,6 +782,8 @@ export interface SessionManagerDeps {
   /** Makes and prepares sessions' worktrees; without it no session gets one. */
   worktrees?: WorktreeManager
   file: JsonFile<SessionsFile>
+  /** Live snapshot of actively running user sessions for restart/crash interruption detection. */
+  runningSessions?: JsonFile<RunningSessionsFile>
   /** Messages no session took, kept until a window takes them back. */
   returned: JsonFile<ReturnedFile>
   /** The user's answers about each folder's own MCP servers; without them none start. */
@@ -972,6 +1010,11 @@ interface PendingRequest {
   outsideTurn: boolean
   /** The agent waits for nothing: the request outlasts its turn and never holds the session. */
   nonBlocking: boolean
+  /** Kettu-synthesized session-level "Always allow in this session" metadata when offered. */
+  sessionAllow?: {
+    allowOnceId: string
+    action: SessionAlwaysAllowAction
+  }
   answer(answer: PermissionAnswer): void
 }
 
@@ -1159,6 +1202,10 @@ interface Live {
   routineTurnEnded: boolean
   /** A session another session's agent or a workflow started: what its mode is held to. */
   startedMode: StartedModeHold | null
+  /** Task-level permission policy handed to a workflow step session, if any. */
+  taskPermission: TaskPermissionPolicy | null
+  /** Session-scoped in-memory auto-allow for Kettu-gated Pi workflow step sessions. */
+  sessionAlwaysAllow: boolean
   /** Since when nothing has needed its agent, and since when no port has shown it in front. */
   idleSince: number | null
   hiddenSince: number | null
@@ -1309,9 +1356,23 @@ const CONTINUE_RETRIES = 5
 const CONTINUE_PROMPT =
   'The plan limit that stopped your last turn has reset. Continue the work from where you left off.'
 
-/** What a session is sent when Kettu automatically resumes it after an update restart. */
-const UPDATE_RESUME_PROMPT =
-  'The Kettu desktop app restarted to install an update while you were working. Continue the task from where you left off.'
+/** What a session is sent when retrying a failed segment after an earlier `turn_end` already settled the user's message. */
+const RETRY_CONTINUE_PROMPT =
+  'The previous turn failed before finishing. Continue the work from where you left off without repeating completed work.'
+
+/** Builds a side-effect-safe continuation prompt when the user explicitly resumes an interrupted session. */
+function interruptedResumePrompt(interrupted: SessionInterrupted): string {
+  if (interrupted.waitingForUser) {
+    return 'Kettu restarted while this session was waiting for user approval or input. Review the current workspace state, avoid repeating any already-completed side effects, and tell me what still needs confirmation or continue from where you left off.'
+  }
+  if (interrupted.reason === 'update') {
+    return 'Kettu restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+  }
+  if (interrupted.reason === 'crash') {
+    return 'Kettu exited unexpectedly while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+  }
+  return 'Kettu restarted while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.'
+}
 
 /** When the session's prompt cache expires, from its main thread's latest request, if any. */
 function cacheExpiresAt(live: Live): number | null {
@@ -1817,6 +1878,12 @@ export class SessionManager {
   private readonly botWaits = new Map<string, (answer: BotAnswer) => void>()
   /** Pending Bot Just-In-Time target authorization cards, indexed by entry id. */
   private readonly botTargetWaits = new Map<string, (answer: BotTargetAccessAnswer) => void>()
+  /** Pending Managed SSH access lease cards, indexed by entry id. */
+  private readonly sshAccessWaits = new Map<string, (answer: SshAccessAnswer) => void>()
+  /** Pending Managed SSH command execution cards, indexed by entry id. */
+  private readonly sshExecWaits = new Map<string, (answer: SshExecAnswer) => void>()
+  /** Pending Managed SSH canary rollout continuation cards, indexed by entry id. */
+  private readonly sshRolloutWaits = new Map<string, (answer: SshRolloutAnswer) => void>()
   /** Turn completion waiters registered by automated PR AutoFix runs, indexed by session id. */
   private readonly autoFixTurnWaits = new Map<
     string,
@@ -1901,6 +1968,14 @@ export class SessionManager {
   private readonly releasing = new Map<string, Promise<void>>()
   /** Per-session serialization tail for config mutations so state and remembered values stay ordered. */
   private readonly configQueues = new Map<string, Promise<void>>()
+  /** Running-session snapshot loaded from the prior host launch, consumed once at startup. */
+  private previousRunning: RunningSessionsFile | null = null
+  /** Last serialized running-session snapshot key to avoid redundant disk writes. */
+  private lastRunningSnapshotKey: string | null = null
+  /** Heartbeat timer refreshing `running-sessions.json` while any user turn is active. */
+  private runningHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+  /** Guards against double-click duplicate prompts while an interrupted session is resuming. */
+  private readonly resumingInterrupted = new Set<string>()
   /** Sessions currently applying a turn undo, preventing concurrent disk writes. */
   private readonly turnUndos = new Set<string>()
   /** A look at the idle limit is due once the current work is done. */
@@ -1995,6 +2070,7 @@ export class SessionManager {
       }
     }
     this.emptySessionsRemovedAt = file.emptySessionsRemovedAt ?? null
+    this.previousRunning = this.deps.runningSessions ? await this.deps.runningSessions.load() : null
     this.returned = (await this.deps.returned.load()).messages
     await this.deps.projectMcp?.load()
     await this.deps.projectHooks?.load()
@@ -2014,6 +2090,7 @@ export class SessionManager {
   async flush(): Promise<void> {
     await Promise.all([
       this.deps.file.flush(),
+      this.deps.runningSessions?.flush(),
       this.deps.returned.flush(),
       this.deps.projectMcp?.flush(),
       this.deps.projectHooks?.flush(),
@@ -2240,6 +2317,7 @@ export class SessionManager {
       phase: live && status === 'running' ? turnPhase(live.thread).phase : null,
       lastTurn: record.lastTurn ?? null,
       stillRunning: live ? this.stillRunning(live) : null,
+      ...(record.interrupted ? { interrupted: { ...record.interrupted } } : {}),
       ...(record.origin === 'bot_main' && !this.isNonEmptyBotMain(record)
         ? { empty: true as const }
         : {}),
@@ -2637,9 +2715,11 @@ export class SessionManager {
       }
       if (waitingCount(live) > 0) waiting++
     }
-    if (running === this.busyCounts.running && waiting === this.busyCounts.waiting) return
-    this.busyCounts = { running, waiting }
-    this.deps.events.busy(this.busyCounts)
+    if (running !== this.busyCounts.running || waiting !== this.busyCounts.waiting) {
+      this.busyCounts = { running, waiting }
+      this.deps.events.busy(this.busyCounts)
+    }
+    this.syncRunningSnapshot()
   }
 
   private emit(live: Live, patches: readonly Patch[]): void {
@@ -4537,7 +4617,345 @@ export class SessionManager {
     resolve?.(answer)
   }
 
-  /** 在 Bot 专属隔离工作域中创建主会话（不加入普通项目列表）；`workspaceScoped` 为 true 时限定域内可读写。 */
+  /** Prompts Card 1: session-scoped Managed SSH access lease request. */
+  sshAccessAsked(
+    sessionId: string,
+    draft: SshAccessAskDraft,
+    waitMs = SSH_APPROVAL_WAIT_MS,
+  ): { entryId: string; answer: Promise<SshAccessAnswer> } | null {
+    const live = this.live.get(sessionId)
+    if (!live) return null
+    const entry: Extract<ThreadEntry, { kind: 'ssh_access' }> = {
+      kind: 'ssh_access',
+      id: this.nextId(live),
+      ...draft,
+      expiresAt: Date.now() + waitMs,
+      outcome: null,
+      after: agentEntryBefore(live.thread),
+    }
+    live.origins.set(`ssh-access:${entry.id}`, entry.id)
+    this.emit(live, [{ op: 'entry.add', entry }])
+    const status = live.thread.session.status
+    if (status === 'running' || status === 'ready') {
+      this.update(live, { status: 'awaiting_permission' })
+    }
+    this.touch(live.id)
+    this.updateBadge()
+    const body = t('attention.sshAccess', { count: draft.targets.length })
+    this.deps.events.attention(live.id, 'permission', this.titleOf(live), body, { id: entry.id })
+    const answer = new Promise<SshAccessAnswer>((resolve) => {
+      const timer = setTimeout(
+        () => this.settleSshAccessWait(sessionId, entry.id, { decision: 'expired' }),
+        waitMs,
+      )
+      this.sshAccessWaits.set(entry.id, (given) => {
+        clearTimeout(timer)
+        resolve(given)
+      })
+    })
+    return { entryId: entry.id, answer }
+  }
+
+  answerSshAccess(
+    sessionId: string,
+    entryId: string,
+    decision: 'allow' | 'allow_readonly' | 'deny',
+    durationMinutes?: SshLeaseDurationMinutes,
+    device?: FromDevice,
+  ): void {
+    this.recordOf(sessionId)
+    const live = this.live.get(sessionId)
+    const entry = live?.thread.byId[entryId]
+    if (!live || entry?.kind !== 'ssh_access') {
+      throw notFound(t('session.waiting.ssh.gone'))
+    }
+    if (entry.outcome !== null || !this.sshAccessWaits.has(entryId)) {
+      throw new HostError('not_found', t('session.waiting.ssh.answered'), {
+        reason: ALREADY_ANSWERED,
+        device: entry.device ?? null,
+      })
+    }
+    if (decision === 'deny') {
+      this.settleSshAccessWait(sessionId, entryId, { decision: 'deny', device })
+      return
+    }
+    this.settleSshAccessWait(sessionId, entryId, {
+      decision,
+      durationMinutes: durationMinutes ?? entry.defaultDurationMinutes,
+      device,
+    })
+  }
+
+  sshAccessSettled(
+    sessionId: string,
+    entryId: string,
+    outcome: Extract<ThreadEntry, { kind: 'ssh_access' }>['outcome'],
+    device?: FromDevice,
+  ): void {
+    const live = this.live.get(sessionId)
+    if (!live || live.thread.byId[entryId]?.kind !== 'ssh_access') return
+    live.origins.delete(`ssh-access:${entryId}`)
+    this.emit(live, [
+      {
+        op: 'entry.update',
+        id: entryId,
+        changes: { outcome, ...(device ? { device } : {}) },
+      },
+    ])
+    this.stopWaiting(live)
+    this.touch(live.id)
+    this.updateBadge()
+  }
+
+  sshLeaseRevoked(sessionId: string, leaseId: string, closedConnections: number): void {
+    const live = this.live.get(sessionId)
+    if (!live) return
+    for (const id of live.thread.order) {
+      const entry = live.thread.byId[id]
+      if (
+        entry?.kind === 'ssh_access' &&
+        entry.outcome?.kind === 'granted' &&
+        entry.outcome.leaseId === leaseId
+      ) {
+        this.emit(live, [
+          {
+            op: 'entry.update',
+            id,
+            changes: {
+              outcome: {
+                ...entry.outcome,
+                revoked: true,
+                closedConnections,
+              },
+            },
+          },
+        ])
+      }
+    }
+  }
+
+  /** Prompts Card 2: Managed SSH command execution approval. */
+  sshExecAsked(
+    sessionId: string,
+    draft: SshExecAskDraft,
+    waitMs = SSH_APPROVAL_WAIT_MS,
+  ): { entryId: string; answer: Promise<SshExecAnswer> } | null {
+    const live = this.live.get(sessionId)
+    if (!live) return null
+    const entry: Extract<ThreadEntry, { kind: 'ssh_exec' }> = {
+      kind: 'ssh_exec',
+      id: this.nextId(live),
+      ...draft,
+      expiresAt: Date.now() + waitMs,
+      phase: 'pending_exec',
+      outcome: null,
+      after: agentEntryBefore(live.thread),
+    }
+    live.origins.set(`ssh-exec:${entry.id}`, entry.id)
+    this.emit(live, [{ op: 'entry.add', entry }])
+    const status = live.thread.session.status
+    if (status === 'running' || status === 'ready') {
+      this.update(live, { status: 'awaiting_permission' })
+    }
+    this.touch(live.id)
+    this.updateBadge()
+    // Keep lock-screen push body redacted (counts + tier only, never the raw command).
+    const body = draft.hasProduction
+      ? t('attention.sshExecProd', { count: draft.targets.length })
+      : t('attention.sshExec', { count: draft.targets.length })
+    this.deps.events.attention(live.id, 'permission', this.titleOf(live), body, { id: entry.id })
+    const answer = new Promise<SshExecAnswer>((resolve) => {
+      const timer = setTimeout(
+        () => this.settleSshExecWait(sessionId, entry.id, { decision: 'expired' }),
+        waitMs,
+      )
+      this.sshExecWaits.set(entry.id, (given) => {
+        clearTimeout(timer)
+        resolve(given)
+      })
+    })
+    return { entryId: entry.id, answer }
+  }
+
+  sshExecDirect(sessionId: string, draft: SshExecAskDraft): string | null {
+    const live = this.live.get(sessionId)
+    if (!live) return null
+    const entry: Extract<ThreadEntry, { kind: 'ssh_exec' }> = {
+      kind: 'ssh_exec',
+      id: this.nextId(live),
+      ...draft,
+      expiresAt: null,
+      phase: 'rolling',
+      progress: { completed: 0, total: draft.targets.length },
+      outcome: null,
+      after: agentEntryBefore(live.thread),
+    }
+    this.emit(live, [{ op: 'entry.add', entry }])
+    return entry.id
+  }
+
+  sshExecUpdated(
+    sessionId: string,
+    entryId: string,
+    changes: Partial<
+      Pick<
+        Extract<ThreadEntry, { kind: 'ssh_exec' }>,
+        'phase' | 'canaryResult' | 'progress' | 'expiresAt' | 'outcome' | 'device'
+      >
+    >,
+  ): void {
+    const live = this.live.get(sessionId)
+    if (!live || live.thread.byId[entryId]?.kind !== 'ssh_exec') return
+    if (changes.phase === 'settled') {
+      live.origins.delete(`ssh-exec:${entryId}`)
+      live.origins.delete(`ssh-rollout:${entryId}`)
+    }
+    this.emit(live, [{ op: 'entry.update', id: entryId, changes }])
+    if (changes.phase === 'settled') {
+      this.stopWaiting(live)
+      this.updateBadge()
+    }
+    this.touch(live.id)
+  }
+
+  answerSshExec(
+    sessionId: string,
+    entryId: string,
+    decision: 'run' | 'deny',
+    canary?: boolean,
+    canaryAlias?: string,
+    device?: FromDevice,
+  ): void {
+    this.recordOf(sessionId)
+    const live = this.live.get(sessionId)
+    const entry = live?.thread.byId[entryId]
+    if (!live || entry?.kind !== 'ssh_exec') {
+      throw notFound(t('session.waiting.ssh.gone'))
+    }
+    if (entry.phase !== 'pending_exec' || !this.sshExecWaits.has(entryId)) {
+      throw new HostError('not_found', t('session.waiting.ssh.answered'), {
+        reason: ALREADY_ANSWERED,
+        device: entry.device ?? null,
+      })
+    }
+    if (decision === 'deny') {
+      this.settleSshExecWait(sessionId, entryId, { decision: 'deny', device })
+      return
+    }
+    this.settleSshExecWait(sessionId, entryId, {
+      decision: 'run',
+      canary: canary ?? entry.defaultCanary,
+      canaryAlias: canaryAlias ?? entry.canaryTargetAlias,
+      device,
+    })
+  }
+
+  /** Prompts Card 3: Canary result confirmation before continuing rollout. */
+  sshRolloutAsked(
+    sessionId: string,
+    entryId: string,
+    waitMs = SSH_APPROVAL_WAIT_MS,
+  ): Promise<SshRolloutAnswer> {
+    const live = this.live.get(sessionId)
+    if (!live || live.thread.byId[entryId]?.kind !== 'ssh_exec') {
+      return Promise.resolve({ decision: 'ended' })
+    }
+    live.origins.set(`ssh-rollout:${entryId}`, entryId)
+    this.emit(live, [
+      { op: 'entry.update', id: entryId, changes: { expiresAt: Date.now() + waitMs } },
+    ])
+    const status = live.thread.session.status
+    if (status === 'running' || status === 'ready') {
+      this.update(live, { status: 'awaiting_permission' })
+    }
+    this.touch(live.id)
+    this.updateBadge()
+    const body = t('attention.sshCanary')
+    this.deps.events.attention(live.id, 'permission', this.titleOf(live), body, { id: entryId })
+    return new Promise<SshRolloutAnswer>((resolve) => {
+      const timer = setTimeout(
+        () => this.settleSshRolloutWait(sessionId, entryId, { decision: 'expired' }),
+        waitMs,
+      )
+      this.sshRolloutWaits.set(entryId, (given) => {
+        clearTimeout(timer)
+        resolve(given)
+      })
+    })
+  }
+
+  answerSshRollout(
+    sessionId: string,
+    entryId: string,
+    decision: 'continue' | 'stop',
+    device?: FromDevice,
+  ): void {
+    this.recordOf(sessionId)
+    const live = this.live.get(sessionId)
+    const entry = live?.thread.byId[entryId]
+    if (!live || entry?.kind !== 'ssh_exec') {
+      throw notFound(t('session.waiting.ssh.gone'))
+    }
+    if (entry.phase !== 'pending_rollout' || !this.sshRolloutWaits.has(entryId)) {
+      throw new HostError('not_found', t('session.waiting.ssh.answered'), {
+        reason: ALREADY_ANSWERED,
+        device: entry.device ?? null,
+      })
+    }
+    this.settleSshRolloutWait(sessionId, entryId, { decision, device })
+  }
+
+  /** Records Card 4: hard security block for host key mismatch or unverified host. */
+  sshAlertRecorded(sessionId: string, draft: SshAlertDraft): void {
+    const live = this.live.get(sessionId)
+    if (!live) return
+    const entry: Extract<ThreadEntry, { kind: 'ssh_alert' }> = {
+      kind: 'ssh_alert',
+      id: this.nextId(live),
+      ...draft,
+      after: agentEntryBefore(live.thread),
+    }
+    this.emit(live, [{ op: 'entry.add', entry }])
+    this.touch(live.id)
+  }
+
+  private settleSshAccessWait(sessionId: string, entryId: string, answer: SshAccessAnswer): void {
+    const resolve = this.sshAccessWaits.get(entryId)
+    this.sshAccessWaits.delete(entryId)
+    const live = this.live.get(sessionId)
+    if (live) {
+      live.origins.delete(`ssh-access:${entryId}`)
+      this.stopWaiting(live)
+      this.updateBadge()
+    }
+    resolve?.(answer)
+  }
+
+  private settleSshExecWait(sessionId: string, entryId: string, answer: SshExecAnswer): void {
+    const resolve = this.sshExecWaits.get(entryId)
+    this.sshExecWaits.delete(entryId)
+    const live = this.live.get(sessionId)
+    if (live) {
+      live.origins.delete(`ssh-exec:${entryId}`)
+      this.stopWaiting(live)
+      this.updateBadge()
+    }
+    resolve?.(answer)
+  }
+
+  private settleSshRolloutWait(sessionId: string, entryId: string, answer: SshRolloutAnswer): void {
+    const resolve = this.sshRolloutWaits.get(entryId)
+    this.sshRolloutWaits.delete(entryId)
+    const live = this.live.get(sessionId)
+    if (live) {
+      live.origins.delete(`ssh-rollout:${entryId}`)
+      this.stopWaiting(live)
+      this.updateBadge()
+    }
+    resolve?.(answer)
+  }
+
+  /** Creates a Bot main session bound to its workspace directory. */
   async createBotMainSession(params: {
     bot: Bot
     workspaceDir: string
@@ -4614,6 +5032,12 @@ export class SessionManager {
     prompt: string
     title: string
     scope: PermissionScope
+    /** Optional owner-only permission tier (enforced only when `bot.sourceKind === 'main'`). */
+    permissionMode?: WorkflowPermissionMode | null
+    /** Optional explicit mode requested via `start_session(mode: ...)` after clamping. */
+    mode?: string | null
+    /** Optional extra config options (e.g. resolved speed tier). */
+    options?: Record<string, string | boolean>
     worktree: boolean
     bot: BotSessionRef
   }): Promise<{ sessionId: string; branch: string | null }> {
@@ -4658,17 +5082,36 @@ export class SessionManager {
     const live = this.makeLive(record, false, 'starting')
     live.unread = false
     live.used = true
-    live.routineScope = params.scope
-    live.routineMode = askingModeForScope(params.agentId, params.scope.level)
+    const ownerTier = params.bot.sourceKind === 'main' ? (params.permissionMode ?? null) : null
+    const requestedMode = params.bot.sourceKind === 'main' ? (params.mode ?? null) : null
+    const extraOptions = params.options ?? {}
+    this.configureScopedOrTieredPermission(live, {
+      agentId: params.agentId,
+      scope: params.scope,
+      permissionMode: ownerTier,
+      requestedMode,
+    })
     const content: UserContent[] = [{ type: 'text', text: params.prompt }]
     live.first = { content, entryId: this.addPrompt(live, content, now) }
     this.touch(live.id)
     if (newWorktree && worktree) this.prepareWorktree(projectPath, worktree)
     try {
-      live.startValues = this.scopedStartValues(params.agentId, {
+      const mergedOptions: Record<string, string | boolean> = {
         ...this.deps.options?.rememberedOf(params.agentId),
+        ...extraOptions,
         ...(params.model ? { model: params.model } : {}),
-      })
+      }
+      if (live.routineScope !== null || live.routineMode !== null) {
+        live.startValues = this.scopedStartValues(params.agentId, mergedOptions)
+      } else {
+        live.startValues = this.scopedStartValues(params.agentId, mergedOptions)
+        // Carry over an explicit non-ranked mode (e.g. OpenCode plan/build) when allowed.
+        const harness = harnessOf(params.agentId)
+        if (!isRanked(harness) && requestedMode !== null) {
+          const modeOptId = Object.keys(extraOptions).find((k) => extraOptions[k] === requestedMode)
+          if (modeOptId) live.startValues[modeOptId] = requestedMode
+        }
+      }
       await this.startNew(live)
     } catch (error) {
       if (this.live.get(live.id) === live) {
@@ -5175,17 +5618,14 @@ export class SessionManager {
   }
 
   /**
-   * Why the session's running turn may not use the computer, or null when it may: only a turn the
-   * user sent from one of this host's own windows may.
+   * 判断当前会话回合是否允许使用 Computer use，返回 null 表示放行：
+   * 允许本机窗口、已配对远程设备及跨会话/跨主机调度发起的回合，仅拦截无活跃回合或外部不可信渠道触发的隔离会话。
    */
   computerRefusal(sessionId: string): string | null {
     const live = this.live.get(sessionId)
     if (!live?.turn) return 'Computer use works only during a turn the user sent.'
-    if (live.sender === null || live.sender.device !== null) {
-      return (
-        'Computer use works only for messages sent from the Kettu desktop app on the computer ' +
-        'it uses, and this turn came from elsewhere. Ask the user to send it from there.'
-      )
+    if (this.isExternalBotSession(sessionId)) {
+      return 'Computer use is not allowed in sessions triggered by external untrusted channels.'
     }
     return null
   }
@@ -6381,6 +6821,7 @@ export class SessionManager {
       queuePaused: (record.queue?.length ?? 0) > 0,
       ...(record.rewound ? { rewound: { turns: record.rewound.turns } } : {}),
       ...(record.noRewind ? { noRewind: true } : {}),
+      ...(record.interrupted ? { interrupted: { ...record.interrupted } } : {}),
       ...(record.origin === 'subagent'
         ? {}
         : {
@@ -6505,6 +6946,8 @@ export class SessionManager {
       routineTurnStarted: false,
       routineTurnEnded: false,
       startedMode: null,
+      taskPermission: null,
+      sessionAlwaysAllow: record.sessionAlwaysAllow === true,
       idleSince: null,
       hiddenSince: this.inFront(record.id) ? null : this.now(),
       releaseTimer: null,
@@ -7120,6 +7563,7 @@ export class SessionManager {
       this.writeIndexNow()
       this.tellPlugins(live, 'session.started')
     }
+    this.syncRunningSnapshot()
     this.scheduleCheckpoint(live)
   }
 
@@ -7988,8 +8432,12 @@ export class SessionManager {
       role?: string
       /** Permission ceiling enforced on this session (e.g. remote Bot work sessions). */
       scope?: PermissionScope
+      /** Optional owner-only permission preset for remote Bot work sessions (`bot.sourceKind === 'main'`). */
+      permissionMode?: WorkflowPermissionMode | null
       /** Bot ownership metadata for remote Bot work sessions (`origin: 'bot_work'`). */
       bot?: BotSessionRef
+      /** Cross-host starter reference marking this session as a leaf node (max hop depth = 1). */
+      remoteStartedBy?: RemoteStarterRef
     },
     portId?: string,
   ): Promise<SessionSummary> {
@@ -8101,6 +8549,7 @@ export class SessionManager {
       branch: worktree?.branch ?? null,
     }
     if (params.startedBy !== undefined) record.startedBy = params.startedBy
+    if (params.remoteStartedBy !== undefined) record.remoteStartedBy = params.remoteStartedBy
     const kept = joinNeeds(commandTools, roleTools)
     if (kept) record.commandTools = kept
     if (role) record.role = sessionRole(role)
@@ -8109,9 +8558,23 @@ export class SessionManager {
     live.unread = false
     live.used = true
     if (params.language !== undefined) live.titleLanguage = params.language
-    if (params.scope) {
-      live.routineScope = params.scope
-      live.routineMode = askingModeForScope(params.agentId, params.scope.level)
+    const ownerBotTier = params.bot?.sourceKind === 'main' ? (params.permissionMode ?? null) : null
+    const rawRequestedMode =
+      params.bot?.sourceKind === 'main' && typeof options.mode === 'string' ? options.mode : null
+    if (params.bot && ownerBotTier !== null) {
+      this.configureScopedOrTieredPermission(live, {
+        agentId: params.agentId,
+        scope: params.scope ?? { level: 'edit', web: false },
+        permissionMode: ownerBotTier,
+        requestedMode: rawRequestedMode,
+      })
+    } else if (params.scope) {
+      this.configureScopedOrTieredPermission(live, {
+        agentId: params.agentId,
+        scope: params.scope,
+        permissionMode: null,
+        requestedMode: rawRequestedMode,
+      })
     }
     if (params.startedMode) {
       live.startedMode = this.resolveStartedHold(
@@ -8151,11 +8614,16 @@ export class SessionManager {
       // access or override their asking mode from global defaults, and tool-/plugin-started
       // sessions carry only their explicit options so stale remembered model_config values (such
       // as a removed Codex speed tier) never leak in and block auto-start.
-      if (params.scope) {
+      if (params.scope || params.bot) {
         live.startValues = this.scopedStartValues(params.agentId, {
           ...this.deps.options?.rememberedOf(params.agentId),
           ...options,
         })
+        const harness = harnessOf(params.agentId)
+        if (!isRanked(harness) && rawRequestedMode !== null && ownerBotTier !== null) {
+          const modeOptId = Object.keys(options).find((k) => options[k] === rawRequestedMode)
+          if (modeOptId) live.startValues[modeOptId] = rawRequestedMode
+        }
       } else if (params.startedBy !== undefined) {
         live.startValues = {
           ...this.startModeOf(params.agentId),
@@ -8260,9 +8728,10 @@ export class SessionManager {
   }
 
   /**
-   * A workflow step's session: top-level with `origin: 'task'`, in its task's folder, in the agent's
-   * start mode held as a started session's is, so never full access or a plan mode; Kettu answers
-   * the requests that still reach it inside the step's scope. The step's prompt goes first.
+   * A workflow step's session: top-level with `origin: 'task'`, in its task's folder. Applies any
+   * task-level permission policy safely to this step's harness (without polluting global remembered
+   * agent modes), or holds to the default non-full-access start mode when none was inherited/chosen.
+   * Kettu answers requests inside the step's scope while working. The step's prompt goes first.
    * A worktree it is handed is the task's: removing the session never removes it.
    */
   async createStep(params: TaskStepStart): Promise<SessionSummary> {
@@ -8299,7 +8768,38 @@ export class SessionManager {
     const live = this.makeLive(record, false, 'starting')
     live.unread = false
     live.used = true
-    live.startedMode = { starter: null, wanted: null, scope: 'cross-scope', ceiling: null }
+    const permission = params.permission ?? null
+    live.taskPermission = permission ? { ...permission } : null
+    if (permission) live.record.permissionPolicy = { ...permission }
+    if (permission) {
+      const harness = harnessOf(params.agentId)
+      const resolved = resolveWorkflowStepPermission({
+        policy: permission,
+        targetAgentId: params.agentId,
+        allowFullAccess: this.allowsAgentFullAccess(params.agentId),
+      })
+      if (isRanked(harness)) {
+        if (resolved.mode !== null) {
+          const rank = modeRank(harness, resolved.mode.value) ?? 1
+          live.startedMode = {
+            starter: rank,
+            wanted: resolved.mode.value,
+            scope: 'same-scope',
+            ceiling: rank,
+          }
+        } else {
+          live.startedMode = { starter: null, wanted: null, scope: 'cross-scope', ceiling: null }
+        }
+      } else if (harness === 'pi') {
+        live.startedMode = null
+        live.sessionAlwaysAllow = resolved.fullAccess
+        if (resolved.fullAccess) live.record.sessionAlwaysAllow = true
+      } else {
+        live.startedMode = null
+      }
+    } else {
+      live.startedMode = { starter: null, wanted: null, scope: 'cross-scope', ceiling: null }
+    }
     const content: UserContent[] = [{ type: 'text', text: params.prompt }]
     // The step's prompt is Kettu's, written from the workflow, not the user's.
     const entryId = this.addPrompt(live, content, now, undefined, undefined, undefined, true)
@@ -8309,7 +8809,7 @@ export class SessionManager {
     this.deps.task?.current?.sessionCreated(live.id, params.task)
     if (worktree && params.prepare) this.prepareWorktree(projectPath, worktree)
     try {
-      live.startValues = { ...params.options }
+      live.startValues = { ...this.scopedStartValues(params.agentId, params.options) }
       await this.startNew(live)
     } catch (error) {
       if (this.live.get(live.id) === live) {
@@ -8402,14 +8902,24 @@ export class SessionManager {
       parentId: null,
       origin: 'routine',
       routine: params.routine,
+      ...(params.allowSubsessions ? { routineAllowSubsessions: true } : {}),
       description: null,
       branch: null,
     }
     const live = this.makeLive(record, false, 'starting')
     live.unread = false
     live.used = true
-    live.routineMode = params.mode
-    live.routineScope = params.scope
+    if (params.permissionMode) {
+      this.configureScopedOrTieredPermission(live, {
+        agentId: params.agentId,
+        scope: params.scope,
+        permissionMode: params.permissionMode,
+        requestedMode: null,
+      })
+    } else {
+      live.routineMode = params.mode
+      live.routineScope = params.scope
+    }
     const content: UserContent[] = [{ type: 'text', text: params.prompt }]
     live.first = { content, entryId: this.addPrompt(live, content, now) }
     this.touch(live.id)
@@ -9026,6 +9536,18 @@ export class SessionManager {
         else delete live.startValues[id]
       }
     }
+    // Apply unranked same-harness workflow step permission modes against live `session/new` choices.
+    if (live.taskPermission && !live.startedMode && harnessOf(agentId) !== 'pi') {
+      const resolved = resolveWorkflowStepPermission({
+        policy: live.taskPermission,
+        targetAgentId: agentId,
+        targetConfig: own,
+        allowFullAccess: this.allowsAgentFullAccess(agentId),
+      })
+      if (resolved.mode !== null) {
+        live.startValues[resolved.mode.optionId] = resolved.mode.value
+      }
+    }
     // Drop stale remembered permission modes that the agent no longer offers so new sessions fall
     // back to the agent's default mode cleanly without holding the first message.
     if (live.rememberedModeKeys) {
@@ -9081,9 +9603,14 @@ export class SessionManager {
       return
     }
     const finalConfig = live.thread.session.config
-    // Clear the startup-only mode hold once a user session's initial mode is settled so later
-    // resumes preserve the effective mode directly, and persist the settled config right away.
-    if (live.record.origin === 'user') live.startedMode = null
+    // Clear the startup-only mode hold once a user session's (or policy-resolved task step's)
+    // initial mode is settled so later resumes preserve the effective mode directly.
+    if (
+      live.record.origin === 'user' ||
+      (live.record.origin === 'task' && live.startedMode?.scope === 'same-scope')
+    ) {
+      live.startedMode = null
+    }
     this.update(live, { status: 'ready' })
     this.save(live)
     this.deps.agents.signedIn(agentId)
@@ -9395,12 +9922,147 @@ export class SessionManager {
   }
 
   /**
+   * Configures either a legacy scope-gated asking mode or an explicit 4-tier permission policy
+   * (used by routines and owner-initiated Bot work sessions). External/non-main callers must pass
+   * `permissionMode: null` so they stay locked inside `scope`.
+   */
+  private configureScopedOrTieredPermission(
+    live: Live,
+    params: {
+      agentId: AgentId
+      scope: PermissionScope
+      permissionMode: WorkflowPermissionMode | null
+      requestedMode: string | null
+    },
+  ): void {
+    const { agentId, scope, permissionMode, requestedMode } = params
+    const harness = harnessOf(agentId)
+    if (permissionMode === null) {
+      live.routineScope = scope
+      let asking = askingModeForScope(agentId, scope.level)
+      // Allow an explicit narrower mode (e.g. read-only) requested inside a scope-gated dispatch.
+      if (asking !== null && requestedMode !== null && isRanked(harness)) {
+        const normalized = normalizeModeAlias(harness, requestedMode)
+        const askingRank = modeRank(harness, asking) ?? 1
+        const wantedRank = modeRank(harness, normalized)
+        if (wantedRank !== null && wantedRank <= askingRank) {
+          asking = startedMode(harness, normalized, askingRank, { allowFullAccess: false })
+        }
+      }
+      live.routineMode = asking
+      return
+    }
+    const policy: TaskPermissionPolicy = { source: 'explicit', level: permissionMode }
+    live.record.permissionPolicy = policy
+    const allowFullAccess = this.allowsAgentFullAccess(agentId)
+    const resolved = resolveWorkflowStepPermission({
+      policy,
+      targetAgentId: agentId,
+      allowFullAccess,
+    })
+    if (isRanked(harness)) {
+      if (resolved.mode !== null) {
+        const ceilingRank = modeRank(harness, resolved.mode.value) ?? 1
+        let wanted = resolved.mode.value
+        if (requestedMode !== null) {
+          const normalized = normalizeModeAlias(harness, requestedMode)
+          if (startableModes(harness, FULL_ACCESS_RANK).includes(normalized)) {
+            wanted = startedMode(harness, normalized, ceilingRank, { allowFullAccess })
+          }
+        }
+        live.startedMode = {
+          starter: ceilingRank,
+          wanted,
+          scope: 'same-scope',
+          ceiling: ceilingRank,
+        }
+        live.routineScope = null
+        live.routineMode = null
+      } else {
+        live.routineScope = scope
+        live.routineMode = askingModeForScope(agentId, scope.level)
+      }
+      return
+    }
+    if (harness === 'pi') {
+      live.startedMode = null
+      live.routineMode = null
+      if (permissionMode === 'full-access' && allowFullAccess) {
+        live.routineScope = null
+        live.sessionAlwaysAllow = true
+        live.record.sessionAlwaysAllow = true
+      } else if (permissionMode === 'ask') {
+        live.routineScope = null
+      } else if (permissionMode === 'accept-edits') {
+        live.routineScope = { level: 'edit', web: scope.web }
+      } else {
+        live.routineScope = { level: 'commands', web: scope.web }
+      }
+      return
+    }
+    // Other unranked harnesses (e.g. OpenCode, Cline): lift the asking lock when explicit tier is set.
+    live.startedMode = null
+    live.routineScope = null
+    live.routineMode = null
+  }
+
+  /**
+   * Resolves the effective inheritance scope and ceiling rank for a verified caller session:
+   * - Top-level user sessions inherit up to their current effective rank (or Full access when unranked and not planning).
+   * - Workflow step sessions (`task`), routines with `allowSubsessions` + explicit `permissionMode`,
+   *   and owner-initiated `bot_work` sessions with an explicit `permissionPolicy` inherit up to
+   *   their policy ceiling (never exceeding their live effective mode).
+   * - Everything else (plugins, external Bot threads, scope-gated routines) stays `cross-scope`.
+   */
+  private resolveStarterGrant(starterRecord: SessionRecord | undefined): {
+    scope: StartedScope
+    starter: ModeRank | null
+    inheritsFromPolicy: boolean
+  } {
+    if (!starterRecord || this.live.get(starterRecord.id)?.prepared) {
+      return { scope: 'cross-scope', starter: null, inheritsFromPolicy: false }
+    }
+    const isTopUser =
+      starterRecord.origin === 'user' &&
+      starterRecord.startedBy === undefined &&
+      starterRecord.remoteStartedBy === undefined
+    if (isTopUser) {
+      return {
+        scope: 'same-scope',
+        starter: this.starterRank(starterRecord.id),
+        inheritsFromPolicy: false,
+      }
+    }
+    const live = this.live.get(starterRecord.id)
+    const policy = live?.taskPermission ?? starterRecord.permissionPolicy ?? null
+    const canInheritPolicy =
+      policy !== null &&
+      policy.level !== null &&
+      (starterRecord.origin === 'task' ||
+        (starterRecord.origin === 'routine' && starterRecord.routineAllowSubsessions === true) ||
+        (starterRecord.origin === 'bot_work' && starterRecord.bot?.sourceKind === 'main'))
+    if (canInheritPolicy && policy?.level) {
+      const policyRank = workflowPermissionRank(policy.level)
+      const liveRank = this.starterRank(starterRecord.id)
+      const effectiveRank =
+        liveRank !== null ? (Math.min(policyRank, liveRank) as ModeRank) : policyRank
+      return {
+        scope: 'same-scope',
+        starter: effectiveRank,
+        inheritsFromPolicy: true,
+      }
+    }
+    return { scope: 'cross-scope', starter: null, inheritsFromPolicy: false }
+  }
+
+  /**
    * Resolves the server-authoritative permission hold for an agent-, plugin-, or workflow-started
    * session from the real parent session record, host identity, and canonical target project path.
    * Never trusts caller-supplied parent rank or scope claims.
    */
   private resolveStartedHold(
     params: {
+      agentId: AgentId
       parentId?: string
       startedBy?: string
       startedMode: { starter: ModeRank | null; wanted: string | null }
@@ -9416,27 +10078,31 @@ export class SessionManager {
         : undefined
     const parentHostId = params.parentHostId ?? (starterRecord ? this.hostId : null)
     const targetHostId = params.targetHostId ?? this.hostId
-    const verifiedParent =
+    const parentMatches =
       starterRecord !== undefined &&
-      starterRecord.origin === 'user' &&
-      starterRecord.startedBy === undefined &&
-      !this.live.get(starterRecord.id)?.prepared &&
       (params.parentId === undefined || params.parentId === starterRecord.id)
-    const scope = resolveStartedScope(
-      {
-        verifiedParent,
-        parentHostId,
-        targetHostId,
-        parentProject: verifiedParent ? starterRecord.projectPath : null,
-        targetProject: targetProjectPath,
-      },
-      (a, b) => samePath(a, b, this.deps.platform),
-    )
-    const starter = verifiedParent
-      ? this.starterRank(starterRecord.id)
-      : params.startedMode.starter !== null
-        ? (Math.min(params.startedMode.starter, STARTED_MAX) as ModeRank)
-        : null
+    const grant = parentMatches
+      ? this.resolveStarterGrant(starterRecord)
+      : { scope: 'cross-scope' as StartedScope, starter: null, inheritsFromPolicy: false }
+    const scope: StartedScope =
+      grant.scope === 'same-scope'
+        ? 'same-scope'
+        : resolveStartedScope(
+            {
+              verifiedParent: false,
+              parentHostId,
+              targetHostId,
+              parentProject: null,
+              targetProject: targetProjectPath,
+            },
+            (a, b) => samePath(a, b, this.deps.platform),
+          )
+    const starter =
+      grant.scope === 'same-scope'
+        ? grant.starter
+        : params.startedMode.starter !== null
+          ? (Math.min(params.startedMode.starter, STARTED_MAX) as ModeRank)
+          : null
     return {
       starter,
       wanted: params.startedMode.wanted,
@@ -9447,10 +10113,12 @@ export class SessionManager {
 
   /**
    * Sets the start value of a started session's mode once the agent's own is known:
-   * - In the same host and project with a ranked parent, inherits the parent's current effective
-   *   permission tier directly (including Full access) unless a narrower mode was explicitly asked.
-   * - Across projects/hosts or without a ranked parent, uses the agent's start/default mode capped
-   *   below Full access.
+   * - In `same-scope` with a ranked parent, inherits the parent's current effective permission
+   *   tier directly (including Full access) unless a narrower mode was explicitly asked.
+   * - In `same-scope` with an unranked top-level owner parent (`starter === null`), respects the
+   *   explicitly requested mode or falls back to the target agent's configured/remembered mode
+   *   without imposing an artificial Auto cap.
+   * - In `cross-scope`, uses the agent's start/default mode capped below Full access.
    */
   private holdStartedMode(live: Live, config: readonly ConfigOption[]): void {
     const hold = live.startedMode
@@ -9459,9 +10127,16 @@ export class SessionManager {
     const optionId = modeOptionId(agentId)
     if (!hold || optionId === null || !isRanked(harness)) return
     const own = config.find((option) => option.id === optionId)?.value
-    const agentMode =
+    const rememberedRaw = this.deps.options?.rememberedOf(agentId)?.[optionId]
+    const configuredOrDefault =
       startModeIn(this.deps.settings(), agentId) ??
       (typeof own === 'string' ? own : defaultMode(harness))
+    const agentMode =
+      hold.scope === 'same-scope' && hold.starter === null
+        ? (startModeIn(this.deps.settings(), agentId) ??
+          (typeof rememberedRaw === 'string' ? rememberedRaw : null) ??
+          (typeof own === 'string' ? own : defaultMode(harness)))
+        : configuredOrDefault
     const allowFullAccess = this.allowsAgentFullAccess(agentId)
     hold.ceiling = startedCeiling(hold.starter, harness, agentMode, hold.scope)
     const inherits = hold.scope === 'same-scope' && hold.starter !== null
@@ -10076,9 +10751,10 @@ export class SessionManager {
   }
 
   /**
-   * Whether a session takes full access from `values` (or inherits Full access from a same-scope
-   * parent session), so its agent can open it in full access at once without an extra restart;
-   * routines, scoped Bot sessions, workflows, plugins, and cross-scope starts never do.
+   * Whether a session takes full access from `values` (or inherits/resolves Full access from a
+   * same-scope parent session or task permission policy), so its agent can open it in full access
+   * at once without an extra restart; routines, scoped Bot sessions, plugins, and cross-scope
+   * starts never do.
    */
   private startsInFullAccess(live: Live, values: Record<string, string | boolean>): boolean {
     if (live.routineMode !== null || live.routineScope !== null) return false
@@ -10089,11 +10765,24 @@ export class SessionManager {
       const harness = harnessOf(agentId)
       if (!isRanked(harness)) return false
       const hold = live.startedMode
-      if (hold.scope !== 'same-scope' || hold.starter !== FULL_ACCESS_RANK) return false
+      if (hold.scope !== 'same-scope') return false
       if (!this.allowsAgentFullAccess(agentId)) return false
-      const ceiling = hold.ceiling ?? hold.starter
-      const desired = hold.wanted ?? inheritedMode(harness, ceiling, { allowFullAccess: true })
-      return isFullAccessMode(startedMode(harness, desired, ceiling, { allowFullAccess: true }))
+      if (hold.starter === FULL_ACCESS_RANK) {
+        const ceiling = hold.ceiling ?? hold.starter
+        const desired = hold.wanted ?? inheritedMode(harness, ceiling, { allowFullAccess: true })
+        return isFullAccessMode(startedMode(harness, desired, ceiling, { allowFullAccess: true }))
+      }
+      if (hold.starter === null) {
+        const ceiling = hold.ceiling ?? FULL_ACCESS_RANK
+        const rememberedRaw = this.deps.options?.rememberedOf(agentId)?.[optionId]
+        const fallback =
+          startModeIn(this.deps.settings(), agentId) ??
+          (typeof rememberedRaw === 'string' ? rememberedRaw : null) ??
+          defaultMode(harness)
+        const desired = hold.wanted ?? fallback
+        return isFullAccessMode(startedMode(harness, desired, ceiling, { allowFullAccess: true }))
+      }
+      return false
     }
     const mode = values[optionId]
     return this.allowsAgentFullAccess(agentId) && typeof mode === 'string' && isFullAccessMode(mode)
@@ -10379,7 +11068,12 @@ export class SessionManager {
       if (reopened) {
         live = reopened
         // open() already attempted runOpening(); only continue to resend a retryable turn.
-        if (!canSend(live.thread.session.status) || !retryableTurn(live.thread)) return
+        if (
+          !canSend(live.thread.session.status) ||
+          (!retryableTurn(live.thread) && !trailingRetryableNotice(live.thread))
+        ) {
+          return
+        }
       } else {
         // A failed turn is sent again after a restart too, from its stored thread. If the latest
         // page was cut at PAGE_LIMIT before the turn's user prompt, revive the full thread first.
@@ -10397,8 +11091,20 @@ export class SessionManager {
     const status = live.thread.session.status
     const failed = canSend(status) ? retryableTurn(live.thread) : null
     if (failed) {
-      // The same prompt again, under its own entry; the turn attaches the session if it has to.
       live.used = true
+      if (failedAfterTurnEnd(live.thread, failed)) {
+        // The opening user prompt already settled before a background wakeup failed; resume in
+        // place instead of resending a stale prompt from an earlier turn segment.
+        this.startTurn(
+          live,
+          [{ type: 'text', text: RETRY_CONTINUE_PROMPT }],
+          this.now(),
+          null,
+          portId,
+        )
+        return
+      }
+      // The same prompt again, under its own entry; the turn attaches the session if it has to.
       this.startTurn(
         live,
         failed.prompt.content,
@@ -10406,6 +11112,17 @@ export class SessionManager {
         failed.prompt.id,
         portId,
         this.isInterSessionEntry(live.thread, failed.prompt),
+      )
+      return
+    }
+    if (canSend(status) && trailingRetryableNotice(live.thread)) {
+      live.used = true
+      this.startTurn(
+        live,
+        [{ type: 'text', text: RETRY_CONTINUE_PROMPT }],
+        this.now(),
+        null,
+        portId,
       )
       return
     }
@@ -12657,11 +13374,14 @@ export class SessionManager {
     if (portId !== undefined) live.queuedBy.set(item.id, portId)
     if (language !== undefined) live.queuedLanguages.set(item.id, language)
     this.stopSuggesting(live.id)
+    const clearedInterrupted = this.clearInterrupted(live.id, { save: false, touch: false })
     this.update(live, {
       queue: [...queue, item],
       ...(live.thread.session.suggestion ? { suggestion: null } : {}),
+      ...(clearedInterrupted ? { interrupted: null } : {}),
     })
     this.persist(live)
+    if (clearedInterrupted) this.writeIndexNow()
     this.touch(live.id)
     return { itemId: item.id }
   }
@@ -13077,6 +13797,7 @@ export class SessionManager {
     this.deps.events.seen(live.id)
     // A running turn has no ending, so a list never shows the last one's on it.
     delete live.record.lastTurn
+    const clearedInterrupted = this.clearInterrupted(live.id, { save: false, touch: false })
     this.clearContinueTimer(live.id)
     this.continueRetries.delete(live.id)
     this.tellStepLimit(live.record)
@@ -13094,9 +13815,12 @@ export class SessionManager {
       // Always clear explicitly so replicas that held a suggestion or drop notice drop it.
       suggestion: null,
       cacheDrop: null,
+      ...(clearedInterrupted ? { interrupted: null } : {}),
       ...(live.thread.session.waitingBackground ? { waitingBackground: false } : {}),
     })
     this.persist(live)
+    if (clearedInterrupted) this.writeIndexNow()
+    this.syncRunningSnapshot()
     this.touch(live.id)
     return turn
   }
@@ -13387,6 +14111,8 @@ export class SessionManager {
     delete record.leftSubSessions
     delete record.routine
     delete record.task
+    delete record.interrupted
+    delete record.sessionAlwaysAllow
     if (record.origin === 'task') record.origin = 'user'
     // A title of its own, so one the agent reports from the copied history does not replace it.
     if (title === null) delete record.customTitle
@@ -13513,6 +14239,7 @@ export class SessionManager {
       'cache',
       'model',
       'suggestRoute',
+      'interrupted',
     ] as const) {
       delete record[key]
     }
@@ -15055,7 +15782,8 @@ export class SessionManager {
   private giveBack(live: Live, turn: Turn): void {
     // Only what the user wrote goes back to a composer: never Kettu's own message, a card's answer
     // or another session's message.
-    const sent = turn.entryId === null ? undefined : live.thread.byId[turn.entryId]
+    if (turn.entryId === null) return
+    const sent = live.thread.byId[turn.entryId]
     if (sent?.kind === 'user' && (sent.kettu || sent.approval || sent.from)) return
     const held = new Set(this.deps.attachments?.held(attachmentIds(turn.written)) ?? [])
     const content = turn.written.filter(
@@ -15727,6 +16455,8 @@ export class SessionManager {
     const turn = live.turn
     if (!turn || turn.ended || turn.cancelRequested) return
     turn.cancelRequested = true
+    // Exclude user-cancelled turns from the persisted running snapshot immediately.
+    this.syncRunningSnapshot()
     if (!live.connection) {
       // Still attaching: the prompt never reached the agent.
       this.endTurn(live, turn, 'cancelled', null)
@@ -16602,6 +17332,37 @@ export class SessionManager {
         return Promise.resolve({ optionId })
       }
     }
+    // Session-scoped auto-allow for Kettu-gated Pi workflow step sessions (enabled via task
+    // Full access or clicking "Always allow in this session"). Never auto-approves plans,
+    // questions, MCP elicitations, non-blocking cards, or destructive requests.
+    const gateEntry = live.thread.byId[request.toolEntryId]
+    if (
+      live.sessionAlwaysAllow &&
+      live.routineScope === null &&
+      live.record.origin === 'task' &&
+      request.plan === undefined &&
+      !request.elicitation &&
+      !request.questions &&
+      !request.nonBlocking &&
+      !(gateEntry?.kind === 'tool' && gateEntry.question !== undefined) &&
+      request.risk !== 'destructive'
+    ) {
+      const allowOnce = request.options.find((option) => option.kind === 'allow_once')
+      if (allowOnce) {
+        this.emit(live, [
+          {
+            op: 'entry.update',
+            id: request.toolEntryId,
+            changes: {
+              permission: null,
+              permissionResult: { optionId: allowOnce.id, kind: 'allow_once', by: 'task' },
+            },
+          },
+        ])
+        this.touch(live.id)
+        return Promise.resolve({ optionId: allowOnce.id })
+      }
+    }
     // Headless AutoFix sessions have no interactive UI prompt; anything outside their workspace
     // permission scope must be rejected immediately rather than hanging indefinitely.
     if (this.autoFixSessions.has(live.id)) {
@@ -16629,6 +17390,53 @@ export class SessionManager {
       asked?.kind === 'tool' && riskyRequest(asked.toolKind, asked.rawInput, request.shell)
     const computedRisk = request.risk ?? (heuristicRisky ? 'risky' : 'safe')
     const risky = computedRisk !== 'safe'
+    const isPlainToolRequest =
+      !request.questions &&
+      plan === null &&
+      !elicitation &&
+      !request.nonBlocking &&
+      !(asked?.kind === 'tool' && asked.question !== undefined)
+    const sessionAllowAction = resolveSessionAlwaysAllowAction({
+      agentId: live.record.agentId,
+      origin: live.record.origin,
+      config: live.thread.session.config,
+      hasRoutineScope: live.routineScope !== null,
+      routineTurnEnded: live.routineTurnEnded,
+      isAutoFix: this.autoFixSessions.has(live.id),
+      isPlainToolRequest,
+      toolKind: asked?.kind === 'tool' ? asked.toolKind : undefined,
+      risk: computedRisk,
+      heuristicRisky,
+      options: request.options,
+      allowFullAccess: this.allowsAgentFullAccess(live.record.agentId),
+    })
+    const allowOnceForSession = sessionAllowAction
+      ? (request.options.find((option) => option.kind === 'allow_once') ?? null)
+      : null
+    let options = request.options
+    if (sessionAllowAction && allowOnceForSession) {
+      const modeChoiceName =
+        sessionAllowAction.kind === 'mode'
+          ? (live.thread.session.config
+              .find((o) => o.id === sessionAllowAction.optionId)
+              ?.choices?.find((c) => c.value === sessionAllowAction.value)?.name ??
+            sessionAllowAction.value)
+          : null
+      const sessionOption: PermissionOption = {
+        id: KETTU_ALLOW_SESSION_OPTION_ID,
+        name: t('permission.allowSession'),
+        kind: 'allow_always',
+        description:
+          modeChoiceName !== null
+            ? t('permission.allowSessionMode', { mode: modeChoiceName })
+            : t('permission.allowSessionDescription'),
+      }
+      const nextOptions = [...request.options]
+      const allowIdx = nextOptions.findIndex((option) => option.kind === 'allow_once')
+      if (allowIdx >= 0) nextOptions.splice(allowIdx + 1, 0, sessionOption)
+      else nextOptions.unshift(sessionOption)
+      options = nextOptions
+    }
     return new Promise<PermissionAnswer>((resolve, reject) => {
       const onAbort = (): void => {
         this.settlePermission(live, requestId, 'withdrawn')
@@ -16638,12 +17446,15 @@ export class SessionManager {
       const pending: PendingRequest = {
         requestId,
         toolEntryId: request.toolEntryId,
-        options: request.options,
+        options,
         ...(request.questions ? { questions: request.questions } : {}),
         plan: plan !== null,
         ...(elicitation ? { elicitation } : {}),
         outsideTurn: live.turn === null && !request.nonBlocking,
         nonBlocking: request.nonBlocking === true,
+        ...(sessionAllowAction && allowOnceForSession
+          ? { sessionAllow: { allowOnceId: allowOnceForSession.id, action: sessionAllowAction } }
+          : {}),
         answer: (answer) => {
           signal.removeEventListener('abort', onAbort)
           resolve(answer)
@@ -16662,7 +17473,7 @@ export class SessionManager {
           changes: {
             permission: {
               requestId,
-              options: request.options,
+              options,
               ...(request.questions ? { questions: request.questions } : {}),
               ...(plan ? { plan: { markdown: request.plan!, previous: plan.previous } } : {}),
               ...(elicitation ? { elicitation } : {}),
@@ -16705,10 +17516,10 @@ export class SessionManager {
         // A step's request needs the user as its task does, which says so once.
         this.deps.task.current.waiting(live.id, true)
       } else {
-        const optionId = allowOnceOption(tool, request.options)
-        const allow = request.options.find((option) => option.id === optionId)
-        const deny = request.options.find((option) => option.kind === 'reject_once')
-        const quick = liveQuickOptions(tool, request.options, request.questions, risky)
+        const optionId = allowOnceOption(tool, options)
+        const allow = options.find((option) => option.id === optionId)
+        const deny = options.find((option) => option.kind === 'reject_once')
+        const quick = liveQuickOptions(tool, options, request.questions, risky)
         const diff = permissionDiffCounts(tool)
         const body =
           request.questions && request.questions.length > 0 && request.questions[0]!.question
@@ -16823,6 +17634,19 @@ export class SessionManager {
         this.settleGenUi(live.id, entryId, { kind: 'ended' })
         continue
       }
+      // End unanswered Managed SSH cards when the turn finishes.
+      if (requestId.startsWith('ssh-access:')) {
+        this.settleSshAccessWait(live.id, entryId, { decision: 'ended' })
+        continue
+      }
+      if (requestId.startsWith('ssh-exec:')) {
+        this.settleSshExecWait(live.id, entryId, { decision: 'ended' })
+        continue
+      }
+      if (requestId.startsWith('ssh-rollout:')) {
+        this.settleSshRolloutWait(live.id, entryId, { decision: 'ended' })
+        continue
+      }
       live.origins.delete(requestId)
       this.originRequests.delete(requestId)
       const entry = live.thread.byId[entryId]
@@ -16875,7 +17699,7 @@ export class SessionManager {
       { optionId: string; note?: string } | { answers: QuestionAnswer[] } | { values: FormValues },
     device?: FromDevice,
     relayed?: PermissionRelay,
-  ): void {
+  ): void | Promise<void> {
     this.recordOf(sessionId)
     const live = this.live.get(sessionId)
     const pending = live?.permissions.get(requestId)
@@ -16889,6 +17713,7 @@ export class SessionManager {
     let result: Exclude<NonNullable<ToolEntry['permissionResult']>, string>
     let given: PermissionAnswer
     const form = pending.elicitation?.kind === 'form' ? pending.elicitation : null
+    let sessionAllow: PendingRequest['sessionAllow']
     if ('answers' in answer) {
       if (!pending.questions) throw invalidParams(`Request ${requestId} asks no questions`)
       result = questionsResult(pending.questions, answer.answers, device)
@@ -16929,12 +17754,68 @@ export class SessionManager {
         ...(device ? { device } : {}),
         ...(relayed ? { relayed: { plugin: relayed.plugin, from: relayed.from } } : {}),
       }
-      given = note ? { optionId, note } : { optionId }
+      if (optionId === KETTU_ALLOW_SESSION_OPTION_ID && pending.sessionAllow) {
+        sessionAllow = pending.sessionAllow
+        given = { optionId: pending.sessionAllow.allowOnceId }
+      } else {
+        given = note ? { optionId, note } : { optionId }
+      }
     }
     this.settlePermission(live, requestId, result)
     live.answered.set(requestId, device ?? null)
     if (live.answered.size > ANSWERS_KEPT) {
       live.answered.delete(live.answered.keys().next().value!)
+    }
+    if (sessionAllow?.action.kind === 'gate') {
+      live.sessionAlwaysAllow = true
+      live.record.sessionAlwaysAllow = true
+      this.save(live)
+      pending.answer(given)
+      this.allowPendingForSessionGate(live)
+      if (pending.outsideTurn) this.afterAnswer(live)
+      if (live.pendingInterSession.length > 0 && this.blockingWaitingCount(live) === 0) {
+        this.scheduleInterSessionDelivery(live, true)
+      }
+      this.touch(live.id)
+      return
+    }
+    if (sessionAllow?.action.kind === 'mode') {
+      const { optionId: modeOptionId, value: targetMode } = sessionAllow.action
+      const fallbackAllowOnceId = sessionAllow.allowOnceId
+      return this.setConfigOptionInternal(live.id, modeOptionId, targetMode, { remember: false })
+        .then(() => {
+          if (isFullAccessMode(targetMode)) live.startedMode = null
+        })
+        .catch((error: unknown) => {
+          this.deps.diagnostics.log(
+            'warn',
+            `Session ${live.id} could not switch mode to ${targetMode} for session always-allow: ${agentError(error).message}`,
+          )
+          // Reflect truthfully on the folded card that only this single request was allowed.
+          if (this.live.get(live.id) === live) {
+            this.emit(live, [
+              {
+                op: 'entry.update',
+                id: pending.toolEntryId,
+                changes: {
+                  permissionResult: {
+                    ...result,
+                    optionId: fallbackAllowOnceId,
+                    kind: 'allow_once',
+                  },
+                },
+              },
+            ])
+          }
+        })
+        .finally(() => {
+          pending.answer(given)
+          if (pending.outsideTurn) this.afterAnswer(live)
+          if (live.pendingInterSession.length > 0 && this.blockingWaitingCount(live) === 0) {
+            this.scheduleInterSessionDelivery(live, true)
+          }
+          this.touch(live.id)
+        })
     }
     pending.answer(given)
     if (pending.outsideTurn) this.afterAnswer(live)
@@ -17095,6 +17976,15 @@ export class SessionManager {
     optionId: string,
     value: string | boolean,
   ): Promise<void> {
+    return this.setConfigOptionInternal(sessionId, optionId, value, { remember: true })
+  }
+
+  private async setConfigOptionInternal(
+    sessionId: string,
+    optionId: string,
+    value: string | boolean,
+    opts: { remember: boolean },
+  ): Promise<void> {
     this.assertRegistered(sessionId)
     if (this.recordOf(sessionId).origin === 'subagent') {
       throw new HostError('restricted', t('session.subagent.noConfig'))
@@ -17156,7 +18046,7 @@ export class SessionManager {
             o.id === SYNTHETIC_MODE_ID ? { ...o, value } : o,
           )
           this.update(live, { config: next })
-          if (this.shouldRememberOption(live, option)) {
+          if (opts.remember && this.shouldRememberOption(live, option)) {
             this.deps.options?.chose(live.record.agentId, option, value, next)
           }
         } else {
@@ -17199,7 +18089,7 @@ export class SessionManager {
               ? { context: { key: '', breakdown: null, loading: false, error: null } }
               : {}),
           })
-          if (this.shouldRememberOption(live, option)) {
+          if (opts.remember && this.shouldRememberOption(live, option)) {
             this.deps.options?.chose(live.record.agentId, option, value, next)
           }
         }
@@ -17429,6 +18319,25 @@ export class SessionManager {
   }
 
   /**
+   * Auto-settles plain non-destructive pending tool permission requests on a Kettu-gated session
+   * after the user selects "Always allow in this session".
+   */
+  private allowPendingForSessionGate(live: Live): void {
+    let changed = false
+    for (const [requestId, pending] of [...live.permissions]) {
+      const entry = live.thread.byId[pending.toolEntryId]
+      if (entry?.kind === 'tool' && entry.permission?.risk === 'destructive') continue
+      const allow = this.autoAllowOptionForFullAccess(live, pending)
+      if (!allow) continue
+      this.settlePermission(live, requestId, { optionId: allow.id, kind: allow.kind, by: 'task' })
+      pending.answer({ optionId: allow.id })
+      if (pending.outsideTurn) this.afterAnswer(live)
+      changed = true
+    }
+    if (changed) this.touch(live.id)
+  }
+
+  /**
    * Auto-settles plain blocking tool permission requests on `root` and its native subagents using
    * `allow_once`, leaving questions, plans, MCP elicitations, and non-blocking cards for the user.
    */
@@ -17563,7 +18472,18 @@ export class SessionManager {
     )
     const all = [...this.descendants(sessionId).filter((item) => !staying.has(item.id)), record]
     await this.closeAll(all, true)
-    for (const item of all) this.dropContinue(item.id)
+    let clearedAnyInterrupted = false
+    for (const item of all) {
+      this.dropContinue(item.id)
+      if (item.interrupted !== undefined) {
+        delete item.interrupted
+        clearedAnyInterrupted = true
+        const live = this.live.get(item.id)
+        if (live && live.thread.session.interrupted) {
+          this.update(live, { interrupted: null })
+        }
+      }
+    }
     for (const child of left) {
       child.parentId = null
       this.saveRecord(child.id)
@@ -17573,6 +18493,7 @@ export class SessionManager {
     delete record.pinnedAt
     record.archivedAt = this.now()
     this.saveRecord(sessionId)
+    if (clearedAnyInterrupted) this.writeIndexNow()
     this.deps.events.ended(all.map((item) => item.id))
   }
 
@@ -17609,6 +18530,9 @@ export class SessionManager {
   /** A session the tools list: its record and live view, narrowed. */
   private toolSession(record: SessionRecord): ToolSession {
     const live = this.live.get(record.id)
+    const remoteStarter = record.remoteStartedBy
+      ? `remote:${record.remoteStartedBy.hostId}:${record.remoteStartedBy.sessionId}`
+      : null
     return {
       id: record.id,
       title: record.customTitle ?? sanitizedTitle(live?.thread.session.title ?? record.title),
@@ -17617,9 +18541,13 @@ export class SessionManager {
       updatedAt: live?.thread.session.updatedAt ?? record.updatedAt,
       createdAt: record.createdAt,
       parentId: record.parentId,
-      startedBy: record.startedBy ?? null,
+      startedBy: record.startedBy ?? remoteStarter,
       archived: this.isArchived(record),
       projectPath: record.projectPath,
+      origin: record.origin,
+      ...(record.origin === 'routine'
+        ? { routineAllowSubsessions: record.routineAllowSubsessions === true }
+        : {}),
     }
   }
 
@@ -17658,6 +18586,44 @@ export class SessionManager {
     return out.sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
+  /** 列出本机所有项目中的非隐藏普通会话（用于跨项目 list_sessions 与已有会话协同）。 */
+  allToolSessions(): ToolSession[] {
+    const ids = new Set<string>([...this.records.keys(), ...this.live.keys()])
+    const out: ToolSession[] = []
+    for (const id of ids) {
+      const info = this.sessionInfo(id)
+      if (!info) continue
+      out.push(info)
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  /** 返回会话的身份类型（用于 MCP 按角色裁剪工具暴露）。 */
+  sessionOrigin(sessionId: string): SessionRecord['origin'] | null {
+    const record = this.live.get(sessionId)?.record ?? this.records.get(sessionId)
+    return record?.origin ?? null
+  }
+
+  /** 一次性返回单会话摘要、最新回复、权限模式与模型选项（供跨机 sessions.toolInspect 使用）。 */
+  async toolInspectSession(sessionId: string): Promise<RemoteSessionInspect> {
+    this.recordOf(sessionId)
+    const live = this.live.get(sessionId)
+    if (live?.prepared) throw notFound(t('session.notFound'))
+    const [lastReply, mode, choices] = await Promise.all([
+      this.lastReply(sessionId),
+      this.toolMode(sessionId),
+      this.toolChoices(sessionId),
+    ])
+    const summary = this.summary(sessionId)
+    return {
+      summary,
+      lastReply,
+      mode,
+      choices,
+      held: this.firstHeld(sessionId),
+    }
+  }
+
   /** The sessions in the index or in memory that the given session's agent started. */
   startedBy(callerId: string): ToolSession[] {
     const seen = new Map<string, SessionRecord>()
@@ -17680,20 +18646,17 @@ export class SessionManager {
     target?: { projectPath?: string | null; hostId?: string | null },
   ): StartedScope {
     const caller = this.live.get(callerId)?.record ?? this.records.get(callerId)
-    const verifiedParent =
-      caller !== undefined &&
-      caller.origin === 'user' &&
-      caller.startedBy === undefined &&
-      !this.live.get(callerId)?.prepared
+    const grant = this.resolveStarterGrant(caller)
+    if (grant.scope === 'same-scope') return 'same-scope'
     const targetHostId = target?.hostId === undefined ? this.hostId : target.hostId
     const targetProject =
       target?.projectPath === undefined ? (caller?.projectPath ?? null) : target.projectPath
     return resolveStartedScope(
       {
-        verifiedParent,
-        parentHostId: verifiedParent ? this.hostId : null,
+        verifiedParent: false,
+        parentHostId: null,
         targetHostId,
-        parentProject: verifiedParent ? caller.projectPath : null,
+        parentProject: null,
         targetProject,
       },
       (a, b) => samePath(a, b, this.deps.platform),
@@ -17701,13 +18664,28 @@ export class SessionManager {
   }
 
   /**
-   * The rank the caller's mode holds the sessions it starts to: planning counts as asking. Null
-   * for an agent whose modes Kettu cannot rank.
+   * The rank the caller's mode holds the sessions it starts to: planning counts as asking.
+   * For unranked harnesses, planning clamps to rank 1 while non-planning returns null.
+   * For sessions governed by an explicit permission policy (workflow step, routine with
+   * `permissionMode`, or owner Bot work session), returns the minimum of the policy ceiling and
+   * the session's live mode rank.
    */
   starterRank(sessionId: string): ModeRank | null {
     const record = this.recordOf(sessionId)
-    const config = this.live.get(sessionId)?.thread.session.config ?? []
-    return this.starterRankFromConfig(record.agentId, config)
+    const live = this.live.get(sessionId)
+    const config = live?.thread.session.config ?? []
+    const liveRank = this.starterRankFromConfig(record.agentId, config)
+    const policy = live?.taskPermission ?? record.permissionPolicy ?? null
+    if (
+      policy?.level &&
+      (record.origin === 'task' ||
+        record.origin === 'routine' ||
+        (record.origin === 'bot_work' && record.bot?.sourceKind === 'main'))
+    ) {
+      const policyRank = workflowPermissionRank(policy.level)
+      return liveRank !== null ? (Math.min(policyRank, liveRank) as ModeRank) : policyRank
+    }
+    return liveRank
   }
 
   private starterRankFromConfig(
@@ -17715,13 +18693,12 @@ export class SessionManager {
     config: readonly ConfigOption[],
   ): ModeRank | null {
     const harness = harnessOf(agentId)
-    const optionId = modeOptionId(agentId)
-    const mode = config.find((option) => option.id === optionId)?.value
-    // Codex plans in its collaboration mode, beside its permission mode.
-    const planning =
-      harness === 'codex' &&
-      config.some((option) => option.id === CODEX_COLLABORATION_ID && option.value === 'plan')
-    return starterRank(harness, typeof mode === 'string' ? mode : undefined, planning)
+    const effective = effectiveModeOf(agentId, config)
+    if (!isRanked(harness)) {
+      // Unranked agents in an explicit plan mode (e.g. OpenCode/Cline `plan`) stay capped to rank 1.
+      return effective?.planning ? 1 : null
+    }
+    return starterRank(harness, effective?.value, effective?.planning === true)
   }
 
   /** Reads `starterRank` from memory when live, or from the stored thread when closed. */
@@ -17742,6 +18719,32 @@ export class SessionManager {
     return this.starterRank(sessionId) === 4
   }
 
+  /** Maps a session's active harness permission mode and origin for Managed SSH policy checks. */
+  sshSessionMode(sessionId: string): {
+    mode: SshSessionMode
+    unattended: boolean
+    agentName: string
+  } {
+    const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
+    if (!record) return { mode: 'unknown', unattended: true, agentName: 'Agent' }
+    const agentName = this.deps.agents.name(record.agentId)
+    const unattended = record.origin === 'routine'
+    const harness = harnessOf(record.agentId)
+    const config = this.live.get(sessionId)?.thread.session.config ?? []
+    const effective = effectiveModeOf(record.agentId, config)
+    if (effective?.planning) return { mode: 'plan', unattended, agentName }
+    const rank = starterRank(harness, effective?.value, false)
+    const mode: SshSessionMode =
+      rank === 4
+        ? 'full_access'
+        : rank === 3 || rank === 2
+          ? 'auto'
+          : rank === 1
+            ? 'ask'
+            : 'unknown'
+    return { mode, unattended, agentName }
+  }
+
   /**
    * What a session's mode lets its agent do with a terminal the user opened: Full access uses it
    * without asking, planning only reads it. A mode Kettu cannot rank asks.
@@ -17750,13 +18753,9 @@ export class SessionManager {
     const record = this.recordOf(sessionId)
     const harness = harnessOf(record.agentId)
     const config = this.live.get(sessionId)?.thread.session.config ?? []
-    const optionId = modeOptionId(record.agentId)
-    const mode = config.find((option) => option.id === optionId)?.value
-    const planning =
-      mode === 'plan' ||
-      (harness === 'codex' &&
-        config.some((option) => option.id === CODEX_COLLABORATION_ID && option.value === 'plan'))
-    const rank = starterRank(harness, typeof mode === 'string' ? mode : undefined, planning)
+    const effective = effectiveModeOf(record.agentId, config)
+    const planning = effective?.planning === true
+    const rank = starterRank(harness, effective?.value, planning)
     return { fullAccess: rank === 4, planning }
   }
 
@@ -18064,6 +19063,17 @@ export class SessionManager {
   }
 
   /**
+   * Captures the effective permission policy from `sourceSessionId` for a workflow task started
+   * from it, reading live memory or falling back to the persisted thread store when closed.
+   */
+  async workflowPermission(sourceSessionId: string): Promise<TaskPermissionPolicy | null> {
+    const record = this.live.get(sourceSessionId)?.record ?? this.records.get(sourceSessionId)
+    if (!record) return null
+    const config = await this.toolConfig(record)
+    return captureTaskPermissionFromConfig(record.agentId, config, 'inherited')
+  }
+
+  /**
    * The model and reasoning-effort options inherited from `sourceSessionId` for a workflow step
    * starting on `targetAgentId`. Reads memory when live and falls back to the stored thread when
    * closed; cross-agent starts only inherit the source model when `targetAgentId` offers it.
@@ -18101,10 +19111,12 @@ export class SessionManager {
       report: boolean
       /** A role to start as, by its reference. */
       role?: string
-      /** Optional target project path; a different project never inherits Full access. */
+      /** Optional target project path; null creates a no-project scratch session. */
       projectPath?: string | null
-      /** Optional target host identity; a different host never inherits Full access. */
+      /** Optional target host identity. */
       targetHostId?: string
+      /** Optional: start the new session in an isolated git worktree (when not sharing parent worktree). */
+      worktree?: boolean
     },
   ): Promise<string> {
     const caller = this.recordOf(callerId)
@@ -18125,7 +19137,12 @@ export class SessionManager {
       title: this.toolName(callerId),
       ...(params.report ? {} : { report: false }),
     }
-    const options = { ...params.options, ...this.startModeOf(agentId) }
+    const options = { ...this.startModeOf(agentId), ...params.options }
+    const callerLive = this.live.get(callerId)
+    const inheritedScope =
+      callerLive?.routineScope !== null && callerLive?.routineScope !== undefined
+        ? callerLive.routineScope
+        : undefined
     const summary = await this.create({
       agentId,
       projectPath: resolvedTarget,
@@ -18137,6 +19154,10 @@ export class SessionManager {
       parentHostId: this.hostId,
       targetHostId,
       from,
+      ...(inheritedScope ? { scope: inheritedScope } : {}),
+      ...(params.worktree && !(sameProject && sameHost) && resolvedTarget !== null
+        ? { worktree: { base: 'HEAD' } }
+        : {}),
       ...(params.role === undefined ? {} : { role: params.role }),
       ...(params.title === undefined ? {} : { title: params.title }),
     })
@@ -19180,11 +20201,16 @@ export class SessionManager {
    */
   private reportTurn(live: Live, turn: Turn, stopReason: StopReason | null): void {
     if (turn.suppressReport) return
-    const starterId = live.record.startedBy
     const entryId = turn.reportEntryId ?? turn.entryId
-    if (!starterId || entryId === null || this.stopped || live.closing) return
+    if (entryId === null || this.stopped || live.closing) return
     const entry = live.thread.byId[entryId]
-    if (entry?.kind !== 'user' || entry.from?.sessionId !== starterId) return
+    if (entry?.kind !== 'user' || !entry.from) return
+    // 回报消息本身唤醒的一轮绝不反向回报给回报者，避免会话间双向回报乒乓。
+    if (entry.from.ended !== undefined) return
+    // 跨主机来源的消息由发起方主机的 SessionDispatcher 负责回报，本机仅直接回报同机源会话。
+    if (entry.from.hostId) return
+    const starterId = entry.from.sessionId
+    if (!starterId || starterId === live.id) return
     if (entry.from.report === false) return
     const agent = this.agentName(live.id)
     const completedAt = this.now()
@@ -19211,6 +20237,47 @@ export class SessionManager {
         )
       })
     })
+  }
+
+  /** 向本机源会话投递跨主机目标会话的完成/失败结构化回报，复用同一套 10 次上限与唤醒通道。 */
+  async deliverCrossHostReport(params: {
+    originSessionId: string
+    targetHostId: string
+    targetHostName: string
+    targetSessionId: string
+    targetTitle: string
+    targetAgentName: string
+    stopReason: StopReason | null
+    round: number
+  }): Promise<void> {
+    const how =
+      params.stopReason === 'end_turn'
+        ? 'has ended'
+        : params.stopReason === 'cancelled'
+          ? 'was stopped'
+          : params.stopReason === 'refusal'
+            ? 'ended in a refusal'
+            : params.stopReason === null
+              ? 'failed'
+              : 'ended at a limit'
+    const turnLabel = params.round >= 1 ? `the turn (round ${params.round})` : 'the turn'
+    const text =
+      `Kettu: ${turnLabel} you asked the ${params.targetAgentName} session ${params.targetSessionId} ` +
+      `on host "${params.targetHostName}" (${params.targetHostId}) for ${how}. ` +
+      `Read its reply with get_session(host: "${params.targetHostId}", id: "${params.targetSessionId}").`
+    const from: FromSession = {
+      sessionId: params.targetSessionId,
+      title: params.targetTitle,
+      hostId: params.targetHostId,
+      hostName: params.targetHostName,
+      ended: {
+        agent: params.targetAgentName,
+        stopReason: params.stopReason,
+        round: params.round,
+        completedAt: this.now(),
+      },
+    }
+    await this.deliverReport(params.originSessionId, text, from)
   }
 
   /**
@@ -20672,24 +21739,26 @@ export class SessionManager {
   }
 
   /**
-   * Local user sessions actively executing work right now that an immediate update restart would
-   * interrupt. Excludes archived sessions, prepared drafts, workflow/routine/subagent sessions,
-   * and idle sessions only holding background commands or scheduled timers.
+   * Local user sessions actively executing work right now. Excludes archived sessions, prepared
+   * drafts, unsaved sessions, user-cancelled turns, workflow/routine/subagent sessions, and idle
+   * sessions only holding background commands or scheduled timers.
    */
-  interruptedByUpdate(): UpdateResumeSession[] {
-    const out: UpdateResumeSession[] = []
+  activeRunningSnapshots(): RunningSessionSnapshot[] {
+    const out: RunningSessionSnapshot[] = []
     for (const live of this.live.values()) {
       if (
+        !live.saved ||
         live.record.origin !== 'user' ||
         live.prepared !== null ||
         live.closing ||
         live.removing ||
+        live.turn?.cancelRequested ||
         this.isArchived(live.record) ||
         this.isProjectArchived(live.record)
       ) {
         continue
       }
-      const { status, waitingBackground } = live.thread.session
+      const { status, waitingBackground, turnStartedAt } = live.thread.session
       const subagents = this.workingSubagents(live)
       const subagentWaiting = subagents.some((item) => item.waiting)
       const subagentRunning = subagents.some((item) => !item.waiting)
@@ -20702,192 +21771,245 @@ export class SessionManager {
         (status === 'running' && waitingBackground !== true && hasActiveTurn) ||
         (status === 'running' && waitingBackground === true && subagentRunning)
       if (!waitingForUser && !activeRunning) continue
-      out.push({ sessionId: live.id, waitingForUser })
+      out.push({
+        sessionId: live.id,
+        startedAt: turnStartedAt ?? live.turn?.startedAt ?? this.now(),
+        waitingForUser,
+      })
     }
+    out.sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
     return out
   }
 
   /**
-   * Resumes user sessions interrupted by the preceding update restart. Each session is evaluated
-   * independently in parallel; sessions that cannot safely auto-resume receive a status notice
-   * with a manual Continue action instead.
+   * Local user sessions actively executing work right now that an immediate update restart would
+   * interrupt.
    */
-  async resumeAfterUpdate(items: readonly UpdateResumeSession[]): Promise<void> {
-    if (this.stopped) return
-    const deduped = normalizeUpdateResumeSessions(items)
-    if (deduped.length === 0) return
-    await Promise.allSettled(deduped.map((item) => this.resumeOneAfterUpdate(item)))
+  interruptedByUpdate(): UpdateResumeSession[] {
+    return this.activeRunningSnapshots().map(({ sessionId, waitingForUser }) => ({
+      sessionId,
+      waitingForUser,
+    }))
   }
 
-  private async resumeOneAfterUpdate(item: UpdateResumeSession): Promise<void> {
-    if (this.stopped || !this.has(item.sessionId)) return
-    const record = this.recordOf(item.sessionId)
-    if (record.origin !== 'user') return
-
-    const block = (description: string): Promise<void> =>
-      this.appendUpdateNotice(record, {
-        severity: 'warning',
-        title: t('notice.updateResumeBlocked.title'),
-        description,
-        cause: 'update_resume_blocked',
-      })
-
-    if (this.isArchived(record)) {
-      await block(t('notice.updateResumeBlocked.archived'))
-      return
+  private stopRunningHeartbeat(): void {
+    if (this.runningHeartbeatTimer !== null) {
+      clearInterval(this.runningHeartbeatTimer)
+      this.runningHeartbeatTimer = null
     }
-    if (this.isProjectArchived(record)) {
-      await block(t('notice.updateResumeBlocked.projectArchived'))
-      return
-    }
-    if (item.waitingForUser) {
-      await block(t('notice.updateResumeBlocked.awaitingUser'))
-      return
-    }
-    if (!(await isFolder(record.projectPath))) {
-      await block(t('notice.updateResumeBlocked.projectMissing', { path: record.projectPath }))
-      return
-    }
-    if (record.worktree) {
-      const worktreeState = this.worktreeSummary(record.worktree).state
-      const exists =
-        record.worktree.removed === undefined &&
-        worktreeState === 'ready' &&
-        (await isFolder(record.worktree.path))
-      if (!exists) {
-        await block(t('notice.updateResumeBlocked.worktreeMissing', { path: record.worktree.path }))
-        return
-      }
-    }
-    const { agentId } = record
-    if (!this.deps.agents.has(agentId)) {
-      await block(t('notice.updateResumeBlocked.agentUnavailable', { agent: agentId }))
-      return
-    }
-    const agentName = this.deps.agents.name(agentId)
-    if (this.deps.agents.isDisabled(agentId)) {
-      await block(t('notice.updateResumeBlocked.agentDisabled', { agent: agentName }))
-      return
-    }
-    const agentStatus = this.deps.agents.status(agentId)
-    if (
-      agentStatus.uninstalled ||
-      UNUSABLE_STATES.has(agentStatus.state) ||
-      agentStatus.state === 'failed'
-    ) {
-      await block(t('notice.updateResumeBlocked.agentUnavailable', { agent: agentName }))
-      return
-    }
-    if (agentStatus.signIn === 'required') {
-      await block(t('notice.updateResumeBlocked.agentSignIn', { agent: agentName }))
-      return
-    }
-
-    let live: Live
-    try {
-      live = await this.revive(item.sessionId)
-    } catch (error) {
-      this.deps.diagnostics.log(
-        'warn',
-        `Could not revive session ${item.sessionId} after update: ${(error as Error).message}`,
-      )
-      await block(t('notice.updateResumeBlocked.failed', { reason: agentError(error).message }))
-      return
-    }
-    if (this.stopped || live.closing || live.removing || !this.has(item.sessionId)) return
-    if (live.thread.session.heldOutside) {
-      await block(t('notice.updateResumeBlocked.heldOutside'))
-      return
-    }
-    const { status, queue, queuePaused } = live.thread.session
-    // Respect manual user activity that already started after relaunch.
-    if (!canSend(status) || live.turn !== null || (queue.length > 0 && !queuePaused)) return
-
-    try {
-      await this.attachClosed(live, undefined, { recoverMissingHistory: false })
-    } catch (error) {
-      this.deps.diagnostics.log(
-        'warn',
-        `Could not resume session ${item.sessionId} after update: ${(error as Error).message}`,
-      )
-      await block(t('notice.updateResumeBlocked.failed', { reason: agentError(error).message }))
-      return
-    }
-    if (this.stopped || live.closing || live.removing || !this.has(item.sessionId)) return
-    if (!canSend(live.thread.session.status) || live.turn !== null) return
-
-    this.emit(live, [
-      {
-        op: 'entry.add',
-        entry: {
-          kind: 'notice',
-          id: this.nextId(live),
-          severity: 'info',
-          title: t('notice.updateResumed.title'),
-          description: t('notice.updateResumed.description'),
-          cause: 'update_resumed',
-          after: agentEntryBefore(live.thread),
-        },
-      },
-    ])
-    this.flushPatches(live)
-    this.touch(live.id)
-    this.sendPrompt(
-      live,
-      [{ type: 'text', text: UPDATE_RESUME_PROMPT }],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      true,
-    )
   }
 
   /**
-   * Appends a post-update recovery notice without starting or attaching the session's agent,
-   * persisting it immediately so opening the session later shows the reason and manual entry.
+   * Persists the current set of actively running user sessions to `running-sessions.json` so a
+   * graceful restart or unexpected crash can be detected on the next launch.
    */
-  private async appendUpdateNotice(
-    record: SessionRecord,
-    notice: {
-      severity: 'info' | 'warning'
-      title: string
-      description: string
-      cause: 'update_resumed' | 'update_resume_blocked'
-    },
-  ): Promise<void> {
-    if (this.stopped || !this.has(record.id)) return
-    let live = this.live.get(record.id)
-    if (!live) {
-      const stored = await this.readThread(record)
-      if (this.stopped || !this.has(record.id)) return
-      live = this.live.get(record.id)
-      if (!live) {
-        live = this.makeLive(this.recordOf(record.id), true, 'closed')
-        if (stored) this.fill(live, stored)
+  private syncRunningSnapshot(options: { gracefulShutdown?: boolean; force?: boolean } = {}): void {
+    const store = this.deps.runningSessions
+    if (!store) return
+    const gracefulShutdown = options.gracefulShutdown === true
+    if (this.stopped && !gracefulShutdown) return
+    // Never overwrite an unconsumed crash/restart snapshot before startup reconciliation reads it.
+    if (
+      !gracefulShutdown &&
+      this.previousRunning !== null &&
+      this.previousRunning.sessions.length > 0
+    ) {
+      return
+    }
+
+    const sessions = this.activeRunningSnapshots()
+    if (gracefulShutdown || sessions.length === 0) {
+      this.stopRunningHeartbeat()
+    } else if (this.runningHeartbeatTimer === null && this.timings.runningHeartbeatMs > 0) {
+      this.runningHeartbeatTimer = setInterval(() => {
+        this.syncRunningSnapshot({ force: true })
+      }, this.timings.runningHeartbeatMs)
+      this.runningHeartbeatTimer.unref?.()
+    }
+
+    const key = JSON.stringify({
+      gracefulShutdown,
+      sessions: sessions.map((item) => [item.sessionId, item.waitingForUser]),
+    })
+    if (!options.force && !gracefulShutdown) {
+      if (key === this.lastRunningSnapshotKey) return
+      if (this.lastRunningSnapshotKey === null && sessions.length === 0) {
+        this.lastRunningSnapshotKey = key
+        return
       }
     }
-    if (live.thread.session.status === 'starting' || live.thread.session.status === 'failed') {
-      this.update(live, { status: 'closed', error: null })
+    this.lastRunningSnapshotKey = key
+    store.save({
+      version: 1,
+      updatedAt: this.now(),
+      gracefulShutdown,
+      sessions,
+    })
+  }
+
+  /**
+   * Reconciles running-session snapshots from the previous launch (update restart, graceful
+   * quit/restart, or unexpected crash) and flags affected user sessions with a persisted
+   * `interrupted` marker. Never auto-sends prompts or silently re-runs interrupted turns.
+   */
+  async reconcileInterruptedOnStartup(pendingUpdate?: UpdateResumeFile | null): Promise<string[]> {
+    if (this.stopped) return []
+    const previous = this.previousRunning
+    this.previousRunning = null
+    const now = this.now()
+
+    const candidates = new Map<string, SessionInterrupted>()
+    if (previous && previous.sessions.length > 0) {
+      const reason: SessionInterruptedReason = previous.gracefulShutdown ? 'restart' : 'crash'
+      const at = previous.updatedAt > 0 ? previous.updatedAt : now
+      for (const item of previous.sessions) {
+        candidates.set(item.sessionId, {
+          at,
+          reason,
+          ...(item.waitingForUser ? { waitingForUser: true } : {}),
+        })
+      }
     }
-    this.emit(live, [
-      {
-        op: 'entry.add',
-        entry: {
-          kind: 'notice',
-          id: this.nextId(live),
-          severity: notice.severity,
-          title: notice.title,
-          description: notice.description,
-          cause: notice.cause,
-          after: agentEntryBefore(live.thread),
-        },
-      },
-    ])
-    if (!this.inFront(live.id)) live.unread = true
-    this.flushPatches(live)
-    this.checkpoint(live)
-    this.touch(live.id)
+
+    if (pendingUpdate && pendingUpdate.sessions.length > 0) {
+      const updateAt = pendingUpdate.createdAt > 0 ? pendingUpdate.createdAt : now
+      const fromVersion = pendingUpdate.fromVersion || undefined
+      if (previous?.gracefulShutdown) {
+        for (const [id, existing] of candidates) {
+          candidates.set(id, {
+            ...existing,
+            at: updateAt,
+            reason: 'update',
+            ...(fromVersion ? { fromVersion } : {}),
+          })
+        }
+      }
+      for (const item of normalizeUpdateResumeSessions(pendingUpdate.sessions)) {
+        const existing = candidates.get(item.sessionId)
+        const waitingForUser = item.waitingForUser || existing?.waitingForUser === true
+        candidates.set(item.sessionId, {
+          at: updateAt,
+          reason: 'update',
+          ...(waitingForUser ? { waitingForUser: true } : {}),
+          ...(fromVersion ? { fromVersion } : {}),
+        })
+      }
+    }
+
+    const marked: string[] = []
+    for (const [sessionId, interrupted] of candidates) {
+      const record = this.records.get(sessionId)
+      if (
+        !record ||
+        record.origin !== 'user' ||
+        this.isArchived(record) ||
+        this.isProjectArchived(record)
+      ) {
+        continue
+      }
+      record.interrupted = interrupted
+      const live = this.live.get(sessionId)
+      if (live) {
+        this.update(live, { interrupted: { ...interrupted } })
+      }
+      marked.push(sessionId)
+    }
+
+    if (this.deps.runningSessions) {
+      const emptyKey = JSON.stringify({ gracefulShutdown: false, sessions: [] })
+      this.lastRunningSnapshotKey = emptyKey
+      if (
+        previous &&
+        (previous.sessions.length > 0 || previous.gracefulShutdown || previous.updatedAt > 0)
+      ) {
+        this.deps.runningSessions.save({
+          version: 1,
+          updatedAt: now,
+          gracefulShutdown: false,
+          sessions: [],
+        })
+        await this.deps.runningSessions.flush()
+      }
+    }
+
+    if (marked.length > 0) {
+      this.saveIndex()
+      await this.deps.file.flush()
+      for (const sessionId of marked) {
+        this.touch(sessionId)
+      }
+    }
+
+    return marked
+  }
+
+  /** Clears any persisted interrupted-by-restart marker on a session. */
+  private clearInterrupted(
+    sessionId: string,
+    options: { save?: boolean; touch?: boolean } = {},
+  ): boolean {
+    const live = this.live.get(sessionId)
+    const record = live?.record ?? this.records.get(sessionId)
+    if (!record || record.interrupted === undefined) return false
+    delete record.interrupted
+    if (live && live.thread.session.interrupted) {
+      this.update(live, { interrupted: null })
+    }
+    if (options.save !== false) {
+      this.saveIndex()
+      this.writeIndexNow()
+    }
+    if (options.touch !== false) {
+      this.touch(sessionId)
+    }
+    return true
+  }
+
+  /** Dismisses the persisted interrupted-by-restart marker without sending a prompt. */
+  dismissInterrupted(sessionId: string): void {
+    this.recordOf(sessionId)
+    this.clearInterrupted(sessionId)
+  }
+
+  /**
+   * Explicitly resumes a session interrupted by a host restart, update, or crash.
+   * Never invoked automatically on startup — only in response to an explicit user click.
+   */
+  async resumeInterrupted(
+    sessionId: string,
+    portId?: string,
+    device?: FromDevice,
+  ): Promise<{ resumed: boolean }> {
+    this.assertRegistered(sessionId)
+    const record = this.recordOf(sessionId)
+    if (record.origin !== 'user') {
+      throw new HostError('restricted', t('session.subagent.noPrompt'))
+    }
+    this.refuseIfCannotSend(sessionId)
+    if (!record.interrupted || this.resumingInterrupted.has(sessionId)) {
+      return { resumed: false }
+    }
+    this.resumingInterrupted.add(sessionId)
+    try {
+      const interrupted = record.interrupted
+      if (!interrupted) return { resumed: false }
+      this.reportsSent.delete(sessionId)
+      const live = await this.revive(sessionId)
+      if (!live.record.interrupted) return { resumed: false }
+      if (
+        !canSend(live.thread.session.status) ||
+        live.turn !== null ||
+        waitingCount(live) > 0 ||
+        this.waitsForWorktree(live)
+      ) {
+        throw busyError(live.thread.session.status)
+      }
+      const promptText = interruptedResumePrompt(interrupted)
+      this.sendPrompt(live, [{ type: 'text', text: promptText }], undefined, portId, device)
+      return { resumed: true }
+    } finally {
+      this.resumingInterrupted.delete(sessionId)
+    }
   }
 
   summaries(): SessionSummary[] {
@@ -20895,11 +22017,13 @@ export class SessionManager {
   }
 
   /**
-   * Before a clean exit: pending patches go out, every thread is stored as it stands, and turns
-   * are left as they are, but a first message not sent yet waits in its queue. No checkpoint
-   * follows.
+   * Before a clean exit: records any actively running user sessions for restart recovery, pending
+   * patches go out, every thread is stored as it stands, and turns are left as they are, but a
+   * first message not sent yet waits in its queue. No checkpoint follows.
    */
   shutdown(): void {
+    this.syncRunningSnapshot({ gracefulShutdown: true })
+    this.stopRunningHeartbeat()
     this.stopped = true
     for (const live of this.live.values()) {
       this.holdFirst(live)

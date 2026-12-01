@@ -358,10 +358,6 @@ export interface AgentTimings {
   limitsMs: number
   /** How often the plan limits of the agents with a live session are read in the background. */
   limitsBackgroundMs: number
-  /** The shortest gap between two non-forced Antigravity `agy -p /usage` reads. */
-  antigravityLimitsMs: number
-  /** How often an active Antigravity agent polls `agy -p /usage` in the background. */
-  antigravityLimitsBackgroundMs: number
   /** How long one read of the plan limits may take before later refreshes stop waiting for it. */
   limitsReadMs: number
   /** How often Claude Code is asked when its sign-in ends while nothing else asks. */
@@ -394,8 +390,6 @@ export const AGENT_TIMINGS: AgentTimings = {
   progressMs: 250,
   limitsMs: 60_000,
   limitsBackgroundMs: 5 * 60_000,
-  antigravityLimitsMs: 15 * 60_000,
-  antigravityLimitsBackgroundMs: 30 * 60_000,
   limitsReadMs: 90_000,
   signInEndMs: 24 * 60 * 60_000,
   optionsMs: 30_000,
@@ -1441,32 +1435,6 @@ export class AgentManager {
         this.emit(slot)
       }
     }
-    // Clear cached limits immediately when an Antigravity agent opts out of plan-limit reads,
-    // and trigger a fresh read when an already-signed-in Antigravity agent turns them back on.
-    const prevAgyLimitsOff = new Set(previous.usage.antigravityLimitsOff ?? [])
-    const nextAgyLimitsOff = new Set(next.usage.antigravityLimitsOff ?? [])
-    const agyLimitsReenabled: Slot[] = []
-    let prunedLimits = false
-    for (const slot of this.slots.values()) {
-      if (slot.def.id !== 'antigravity') continue
-      const wasOff = prevAgyLimitsOff.has(slot.id)
-      const isOff = nextAgyLimitsOff.has(slot.id)
-      if (wasOff === isOff) continue
-      if (isOff) {
-        if (slot.limits.size > 0 || slot.balances.length > 0) prunedLimits = true
-        slot.limits.clear()
-        slot.balances = []
-        slot.limitsError = null
-        slot.limitsReadAt = 0
-        this.resetLimitsBackoff(slot)
-      } else {
-        slot.limitsError = null
-        slot.limitsReadAt = 0
-        this.resetLimitsBackoff(slot)
-        agyLimitsReenabled.push(slot)
-      }
-    }
-    if (prunedLimits) this.remember()
     // Turning an agent off stops its process and deletes nothing.
     const turnedOff = next.disabledAgents.filter((id) => !previous.disabledAgents.includes(id))
     await Promise.all(
@@ -1511,20 +1479,6 @@ export class AgentManager {
     // A rename or a switch for Kettu's server shows in the status; the switch changes what a
     // start gets, and waits for the next one.
     for (const slot of this.slots.values()) this.emit(slot)
-    for (const slot of agyLimitsReenabled) {
-      if (this.isDisabled(slot.id) || slot.signIn === 'required') continue
-      const ownHome = this.ownHome(slot)
-      const ready = ownHome
-        ? slot.agyTokenPresent
-        : antigravityLimitsRead(slot.signInMethod) === 'read'
-      if (!ready) continue
-      this.refreshLimits(slot.id, { force: true }).catch((error: unknown) => {
-        this.deps.diagnostics.log(
-          'warn',
-          `${slot.name}: the plan limits read failed: ${agentError(error).message}`,
-        )
-      })
-    }
     return removed
   }
 
@@ -2942,13 +2896,6 @@ export class AgentManager {
           codexWithoutChatGptAuth(slot) ||
           slot.limitsUnsupported ||
           now < slot.limitsNextReadAt
-        ) {
-          continue
-        }
-        if (
-          slot.def.id === 'antigravity' &&
-          (!this.antigravityLimitsOn(slot.id) ||
-            now - slot.limitsReadAt < this.timings.antigravityLimitsBackgroundMs)
         ) {
           continue
         }
@@ -4565,8 +4512,8 @@ export class AgentManager {
         if (epoch !== slot.credentialsEpoch) return
         slot.answeredSignIn = method
         slot.signInAnswered = true
-        // No ACP session reports Google Antigravity's limits, so trigger a low-frequency read once
-        // a Google plan sign-in is observed and the per-agent switch is enabled.
+        // No ACP session reports Google Antigravity's limits, so read them once a Google plan
+        // sign-in is observed.
         if (
           !this.hasLimits(slot.id) ||
           antigravityLimitsRead(this.decideSignIn(slot)) !== 'read' ||
@@ -4894,9 +4841,10 @@ export class AgentManager {
       !force &&
       (slot.limitsUnsupported ||
         now < slot.limitsNextReadAt ||
-        now - slot.limitsReadAt < this.limitsCooldownMs(slot))
+        now - slot.limitsReadAt < this.timings.limitsMs)
     if (external || (inCooldown && slot.def.id === 'antigravity')) {
-      // Check local files and logs before honoring the cooldown or reading a Quosparr snapshot.
+      // Check local files and logs for account switches before honoring the cooldown or reading a
+      // Quosparr snapshot, without starting `agy` for an unchanged account.
       await this.syncAntigravityIdentity(slot)
       if (epoch !== slot.credentialsEpoch || slot.stopAfterSwitchPromise) return
       if (slot.limitsRun) return slot.limitsRun
@@ -4904,7 +4852,7 @@ export class AgentManager {
       now = Date.now()
     }
     if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
-    if (!force && now - slot.limitsReadAt < this.limitsCooldownMs(slot)) return
+    if (!force && now - slot.limitsReadAt < this.timings.limitsMs) return
     slot.limitsRun = (external ? Promise.resolve() : this.afterOpenings(slot))
       .then(() => {
         if (epoch === slot.credentialsEpoch) {
@@ -4979,28 +4927,23 @@ export class AgentManager {
     })
   }
 
-  /** Whether `agy -p /usage` plan-limit reading is enabled for an Antigravity agent. */
-  private antigravityLimitsOn(agentId: AgentId): boolean {
-    return !(this.deps.settings().usage.antigravityLimitsOff ?? []).includes(agentId)
-  }
-
-  /** Minimum interval between non-forced plan-limit reads for `slot`. */
-  private limitsCooldownMs(slot: Slot): number {
-    return slot.def.id === 'antigravity' ? this.timings.antigravityLimitsMs : this.timings.limitsMs
-  }
-
   /** Whether the agent tells its plan limits: from its connection, or from its report. */
   hasLimits(agentId: AgentId): boolean {
     const slot = this.slots.get(agentId)
     return (
       !!slot &&
       (slot.def.id === 'opencode' ||
-        (agentId === 'antigravity' && this.deps.readAntigravityLimits !== undefined) ||
         limitsReport(slot.def.id) !== null ||
-        ['grok', 'mistral-vibe', 'copilot', 'qoder', 'qoder-cn', 'kilo', 'auggie'].includes(
-          slot.def.id,
-        ) ||
-        (slot.def.id === 'antigravity' && this.antigravityLimitsOn(agentId)) ||
+        [
+          'grok',
+          'mistral-vibe',
+          'copilot',
+          'qoder',
+          'qoder-cn',
+          'kilo',
+          'auggie',
+          'antigravity',
+        ].includes(slot.def.id) ||
         storedSignInReader(slot.def.id) !== null ||
         this.driver(slot).reads?.limits === true)
     )
@@ -5303,8 +5246,8 @@ export class AgentManager {
   }
 
   /**
-   * Google Antigravity's quota groups, read via a single low-frequency `agy -p "/usage"` call.
-   * Respects the per-agent switch, version gates, and full multi-account file isolation:
+   * Google Antigravity's quota groups, read via a single `agy -p "/usage"` call.
+   * Respects version gates and full multi-account file isolation:
    * - Added isolated accounts run with `sanitizeAgyIsolatedEnv`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`,
    *   and `HOME`/`USERPROFILE` pointing at their own folder, and never spawn `agy -p` when no local
    *   token file is present or when `agy < 1.5.16`.
@@ -5313,7 +5256,6 @@ export class AgentManager {
    *   never opens a browser window on a signed-out account.
    */
   private async readAntigravityLimits(slot: Slot, epoch: number): Promise<void> {
-    if (!this.antigravityLimitsOn(slot.id)) return
     await slot.h.binaryVersionAsked
     const ownHome = this.ownHome(slot)
     const detection = slot.h.detection
@@ -6164,7 +6106,8 @@ export class AgentManager {
         const epoch = slot.credentialsEpoch
         const sync = await this.syncAntigravityIdentity(slot)
         if (epoch !== slot.credentialsEpoch) return
-        const refreshPlan = sync.accountSwitched || (slot.agyPlanNeedsRefresh && !slot.account?.label)
+        const refreshPlan =
+          sync.accountSwitched || (slot.agyPlanNeedsRefresh && !slot.account?.label)
         if (refreshPlan) {
           await this.releaseAfterAntigravitySwitch(slot)
           if (epoch !== slot.credentialsEpoch) return
@@ -7429,12 +7372,9 @@ export class AgentManager {
       slot.def.id === 'antigravity' &&
       slot.signInMethod !== null &&
       !ANTIGRAVITY_PLAN_SIGN_INS.includes(slot.signInMethod)
-    const limitsOff =
-      slot.def.id === 'antigravity' && !consoleSignIn && !this.antigravityLimitsOn(slot.id)
-    const reports = this.hasLimits(slot.id)
     const limitsReason = consoleSignIn
       ? 'console-managed'
-      : reports && slot.id === 'antigravity'
+      : slot.id === 'antigravity' && this.deps.readAntigravityLimits !== undefined
         ? undefined
         : slot.def.limitsReason
     const platform = this.deps.platform
@@ -7714,7 +7654,6 @@ export class AgentManager {
       ...(slot.def.id === 'deepseek' ? { balance: slot.balance } : {}),
       ...(slot.balances.length ? { balances: slot.balances } : {}),
       ...(limitsReason ? { limitsReason } : {}),
-      ...(limitsOff ? { limitsOff: true } : {}),
       // An agent in a folder of its own keeps its sign-in and sessions apart from the vendor's apps.
       ...(slot.def.id === 'antigravity' && isolation ? { isolation } : {}),
       ...(slot.def.sharesSignIn && !this.ownHome(slot) ? { sharesSignIn: true } : {}),
@@ -7811,7 +7750,7 @@ export class AgentManager {
         ...(capabilities?.additionalDirectories !== undefined
           ? { additionalDirectories: capabilities.additionalDirectories }
           : {}),
-        reports: reports && !consoleSignIn,
+        reports: this.hasLimits(slot.id) && !consoleSignIn,
         context: this.hasContext(slot.id),
         liveContext: this.driver(slot).reads?.context === true || slot.def.readsContext === true,
         ...(this.driver(slot).reads?.contextEstimates || slot.def.contextEstimates

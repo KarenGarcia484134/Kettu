@@ -13,8 +13,15 @@ import {
   type BotTargetAccessOutcome,
 } from './bots'
 import type { Platform } from './platform'
+import type { WorkflowPermissionMode } from './permission-modes'
 import type { LastRequest } from './model-requests'
 import type { PromptCacheDrop } from './prompt-cache'
+import type {
+  HighRiskMatch,
+  SshAccessLevel,
+  SshLeaseDurationMinutes,
+  SshServerTier,
+} from './ssh-vault'
 import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
 import type { BrowserOriginAnswer } from './browser'
 import {
@@ -168,6 +175,26 @@ export interface SessionView {
    * `setStatus` and `setWidget`). Absent or null when none are active.
    */
   extensionUi?: ExtensionUiView | null
+  /**
+   * Persisted marker set when an actively running turn was interrupted by a host restart, update,
+   * or unexpected crash. Cleared once the user resumes, sends a new prompt, dismisses, or archives.
+   */
+  interrupted?: SessionInterrupted | null
+}
+
+/** Why an actively running session was interrupted before its turn finished. */
+export type SessionInterruptedReason = 'update' | 'restart' | 'crash'
+
+/** Persisted metadata describing a running session interrupted by a restart, update, or crash. */
+export interface SessionInterrupted {
+  /** Epoch ms when the interruption was recorded (shutdown time or last active heartbeat). */
+  at: number
+  /** What interrupted the turn: an app update, a graceful restart/quit, or an unexpected crash. */
+  reason: SessionInterruptedReason
+  /** True when the turn was waiting for user approval or input when interrupted. */
+  waitingForUser?: boolean
+  /** Previous app version when interrupted by an update restart. */
+  fromVersion?: string
 }
 
 /** Placement of an agent extension text widget relative to the session composer. */
@@ -363,6 +390,10 @@ export interface FromSessionEnded {
 export interface FromSession {
   sessionId: string
   title: string
+  /** Optional origin host id when sent across paired hosts (null for local host). */
+  hostId?: string | null
+  /** Optional display name of the origin host for cross-host attribution labels. */
+  hostName?: string
   /** The sender asked not to be told when the turn this message begins ends. */
   report?: false
   /**
@@ -420,9 +451,19 @@ export function parseFromSession(value: unknown): FromSession | undefined {
   const raw = value as Record<string, unknown>
   if (typeof raw.sessionId !== 'string' || typeof raw.title !== 'string') return undefined
   const ended = parseFromSessionEnded(raw.ended)
+  const hostId =
+    raw.hostId === null
+      ? null
+      : typeof raw.hostId === 'string' && raw.hostId.trim() !== ''
+        ? raw.hostId
+        : undefined
+  const hostName =
+    typeof raw.hostName === 'string' && raw.hostName.trim() !== '' ? raw.hostName : undefined
   return {
     sessionId: raw.sessionId,
     title: raw.title,
+    ...(hostId !== undefined ? { hostId } : {}),
+    ...(hostName !== undefined ? { hostName } : {}),
     ...(raw.report === false ? { report: false as const } : {}),
     ...(ended ? { ended } : {}),
   }
@@ -682,6 +723,9 @@ export type ThreadEntry =
   | PluginDenialEntry // Kettu's own record of a plugin denying a permission request
   | RemoteDelegationEntry // Kettu's own record of a manual cross-host delegation and its outcome
   | GenUiEntry // In-session interactive Generative UI card rendered by the agent
+  | SshAccessEntry // Managed SSH session lease request card and folded decision row
+  | SshExecEntry // Managed SSH command execution approval, canary confirmation and rollout summary
+  | SshAlertEntry // Hard security block for SSH host key mismatch or unverified server
 
 /** Source location of a configuration warning reported by an agent (e.g. Codex `config.toml`). */
 export interface ConfigWarningSource {
@@ -1305,6 +1349,8 @@ export interface RoutineCardFields {
   model: string | null
   effort: string | null
   scope: PermissionScope
+  permissionMode?: WorkflowPermissionMode | null
+  allowSubsessions?: boolean
   timeLimitMinutes: TimeLimitMinutes
   enabled: boolean
 }
@@ -1526,6 +1572,101 @@ export interface BotHandoffEntry {
   summary: string | null
   /** Optional linked work requests dispatched by the Bot while fulfilling this handoff. */
   dispatches?: BotHandoffDispatchRef[]
+  after: string | null
+}
+
+/** Snapshot of one target server shown inside SSH approval cards. */
+export interface SshEntryTarget {
+  id: string
+  alias: string
+  endpoint: string
+  tier: SshServerTier
+  jumpAlias?: string
+}
+
+export type SshAccessOutcome =
+  | {
+      kind: 'granted'
+      leaseId: string
+      level: SshAccessLevel
+      durationMinutes: SshLeaseDurationMinutes
+      revoked?: true
+      closedConnections?: number
+    }
+  | { kind: 'denied' | 'expired' | 'ended' }
+
+/** Card 1: session-scoped Managed SSH access lease request and its folded R1 row. */
+export interface SshAccessEntry {
+  kind: 'ssh_access'
+  id: string
+  targets: SshEntryTarget[]
+  groupLabel?: string
+  requestedLevel: SshAccessLevel
+  reason: string
+  defaultDurationMinutes: SshLeaseDurationMinutes
+  expiresAt: number
+  outcome: SshAccessOutcome | null
+  device?: FromDevice
+  after: string | null
+}
+
+export type SshExecPhase =
+  'pending_exec' | 'canary_running' | 'pending_rollout' | 'rolling' | 'settled'
+
+export interface SshExecNodeOutcome {
+  serverId: string
+  alias: string
+  status: 'ok' | 'failed' | 'timeout' | 'skipped' | 'cancelled'
+  exitCode: number | null
+  durationMs: number
+  stdout?: string
+  stderr?: string
+  truncated?: boolean
+  error?: string
+}
+
+export type SshExecOutcome =
+  | {
+      kind: 'done' | 'stopped_on_error' | 'canary_stopped' | 'cancelled'
+      nodes: SshExecNodeOutcome[]
+      stoppedAtAlias?: string
+      durationMs: number
+    }
+  | { kind: 'denied' | 'expired' | 'ended' }
+
+/** Cards 2 & 3: Managed SSH command approval, canary rollout confirmation, and execution summary. */
+export interface SshExecEntry {
+  kind: 'ssh_exec'
+  id: string
+  targets: SshEntryTarget[]
+  command: string
+  cwd?: string
+  hasProduction: boolean
+  highRiskMatches: HighRiskMatch[]
+  defaultCanary: boolean
+  canaryTargetAlias: string
+  fullAccessOverride: boolean
+  expiresAt: number | null
+  phase: SshExecPhase
+  canaryResult?: SshExecNodeOutcome
+  progress?: { completed: number; total: number; currentAlias?: string }
+  outcome: SshExecOutcome | null
+  device?: FromDevice
+  after: string | null
+}
+
+/** Card 4: Hard security refusal when a remote host key changed or is not yet verified. */
+export interface SshAlertEntry {
+  kind: 'ssh_alert'
+  id: string
+  alertKind: 'host_key_mismatch' | 'unverified_host'
+  serverId: string
+  alias: string
+  endpoint: string
+  expectedAlgorithm?: string
+  expectedFingerprint?: string
+  receivedAlgorithm?: string
+  receivedFingerprint?: string
   after: string | null
 }
 
@@ -2004,27 +2145,54 @@ export function retryableTurn(state: Pick<ThreadState, 'order' | 'byId'>): Ended
 }
 
 /**
- * Whether a stored thread page ends on a retryable failure notice without containing the turn's
- * opening user prompt (for example, when PAGE_LIMIT cut a long failed turn mid-turn).
+ * The trailing retryable failure notice on a thread page when the page does not contain the turn's
+ * opening user prompt (for example, when PAGE_LIMIT or a background-wait boundary cut a long
+ * failed turn mid-turn).
  */
-export function hasTrailingRetryableNotice(state: Pick<ThreadState, 'order' | 'byId'>): boolean {
-  let found = false
+export function trailingRetryableNotice(state: Pick<ThreadState, 'order' | 'byId'>): Notice | null {
+  let notice: Notice | null = null
   for (let i = state.order.length - 1; i >= 0; i--) {
     const entry = state.byId[state.order[i]!]
     if (!entry) continue
-    if (entry.kind === 'user' && !entry.steered) return false
-    if (found) continue
+    if (entry.kind === 'user' && !entry.steered) return null
+    if (notice) continue
     if (
       entry.kind === 'notice' &&
       entry.cause &&
       (RETRYABLE_CAUSES as readonly string[]).includes(entry.cause)
     ) {
-      found = true
+      notice = entry
     } else if (entry.kind !== 'notice' && entry.kind !== 'git') {
-      return false
+      return null
     }
   }
-  return found
+  return notice
+}
+
+/**
+ * Whether a stored thread page ends on a retryable failure notice without containing the turn's
+ * opening user prompt (for example, when PAGE_LIMIT cut a long failed turn mid-turn).
+ */
+export function hasTrailingRetryableNotice(state: Pick<ThreadState, 'order' | 'byId'>): boolean {
+  return trailingRetryableNotice(state) !== null
+}
+
+/**
+ * Whether a failed turn's opening user prompt had already settled on an earlier `turn_end` before
+ * this failure (for example, a background wakeup resumed work after `waitingBackground` and then
+ * failed). Retrying such a segment should continue in place instead of resending the stale prompt.
+ */
+export function failedAfterTurnEnd(
+  state: Pick<ThreadState, 'order' | 'byId'>,
+  turn: EndedTurn,
+): boolean {
+  const start = state.order.indexOf(turn.prompt.id)
+  const end = state.order.indexOf(turn.notice.id)
+  if (start < 0 || end <= start) return false
+  for (let i = start + 1; i < end; i++) {
+    if (state.byId[state.order[i]!]?.kind === 'turn_end') return true
+  }
+  return false
 }
 
 /** The id the agent gave a message, from its entry id (`m:<messageId>`); null when it gave none. */
@@ -2815,6 +2983,37 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.outcome === null || isSettingsChangeOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
       )
+    case 'ssh_access':
+      return (
+        Array.isArray(value.targets) &&
+        (value.requestedLevel === 'read' || value.requestedLevel === 'exec') &&
+        typeof value.reason === 'string' &&
+        typeof value.expiresAt === 'number' &&
+        (value.outcome === null || isRecord(value.outcome)) &&
+        (value.after === null || typeof value.after === 'string')
+      )
+    case 'ssh_exec':
+      return (
+        Array.isArray(value.targets) &&
+        typeof value.command === 'string' &&
+        typeof value.hasProduction === 'boolean' &&
+        Array.isArray(value.highRiskMatches) &&
+        typeof value.defaultCanary === 'boolean' &&
+        typeof value.canaryTargetAlias === 'string' &&
+        typeof value.fullAccessOverride === 'boolean' &&
+        (value.expiresAt === null || typeof value.expiresAt === 'number') &&
+        typeof value.phase === 'string' &&
+        (value.outcome === null || isRecord(value.outcome)) &&
+        (value.after === null || typeof value.after === 'string')
+      )
+    case 'ssh_alert':
+      return (
+        (value.alertKind === 'host_key_mismatch' || value.alertKind === 'unverified_host') &&
+        typeof value.serverId === 'string' &&
+        typeof value.alias === 'string' &&
+        typeof value.endpoint === 'string' &&
+        (value.after === null || typeof value.after === 'string')
+      )
     case 'project_mcp':
       return (
         isListOf(
@@ -3023,6 +3222,13 @@ function isRoutineCardFields(value: unknown): value is RoutineCardFields {
     (value.model === null || typeof value.model === 'string') &&
     (value.effort === null || typeof value.effort === 'string') &&
     isPermissionScope(value.scope) &&
+    (value.permissionMode === undefined ||
+      value.permissionMode === null ||
+      value.permissionMode === 'ask' ||
+      value.permissionMode === 'accept-edits' ||
+      value.permissionMode === 'auto' ||
+      value.permissionMode === 'full-access') &&
+    (value.allowSubsessions === undefined || typeof value.allowSubsessions === 'boolean') &&
     isTimeLimit(value.timeLimitMinutes) &&
     typeof value.enabled === 'boolean'
   )

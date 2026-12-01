@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { agent, methods, RequestError } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
 import type { AgentId, ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
 import { AcpConnection, inProcessTransport } from './acp/connection'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
@@ -3716,7 +3717,7 @@ describe('SessionManager.setConfigOption serialization', () => {
       name: () => 'Google Antigravity',
       signedIn: () => {},
       authRequired: () => {},
-      offersFullAccess: () => connection.offersFullAccess(),
+      offersFullAccess: () => connection.offersFullAccess?.() === true,
       status: () => ({ capabilities: init.capabilities, limits: [] }),
       runtime: () => runtime,
       ensureReady: async () => runtime,
@@ -3882,7 +3883,7 @@ describe('SessionManager.setConfigOption serialization', () => {
       name: () => 'Google Antigravity',
       signedIn: () => {},
       authRequired: () => {},
-      offersFullAccess: () => connection.offersFullAccess(),
+      offersFullAccess: () => connection.offersFullAccess?.() === true,
       status: () => ({ capabilities: init.capabilities, limits: [] }),
       runtime: () => runtime,
       ensureReady: async () => runtime,
@@ -4026,7 +4027,7 @@ describe('SessionManager.setConfigOption serialization', () => {
       name: () => 'Google Antigravity',
       signedIn: () => {},
       authRequired: () => {},
-      offersFullAccess: () => connection.offersFullAccess(),
+      offersFullAccess: () => connection.offersFullAccess?.() === true,
       status: () => ({ capabilities: init.capabilities, limits: [] }),
       runtime: () => runtime,
       ensureReady: async () => runtime,
@@ -4578,7 +4579,7 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
       })
       expect((await sessions.toolMode(spoofed.id))?.id).toBe('workspace-write')
 
-      // 6. Cross-project and cross-host starts NEVER inherit the parent's Full access.
+      // 6. Owner top-level Full access sessions carry Full access across projects and paired hosts.
       await sessions.setConfigOption(parent.id, 'mode', 'bypassPermissions')
       const crossProjectChild = await sessions.startFromTool(parent.id, {
         prompt: 'Work in other project',
@@ -4589,8 +4590,8 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
         report: false,
       })
       expect(sessions.sessionInfo(crossProjectChild)?.parentId).toBeNull()
-      expect((await sessions.toolMode(crossProjectChild))?.id).toBe('default')
-      expect(newCalls.filter((c) => c.agentId === 'antigravity').at(-1)?.fullAccess).toBeUndefined()
+      expect((await sessions.toolMode(crossProjectChild))?.id).toBe('dangerously-skip-permissions')
+      expect(newCalls.filter((c) => c.agentId === 'antigravity').at(-1)?.fullAccess).toBe(true)
 
       const crossHostChild = await sessions.startFromTool(parent.id, {
         prompt: 'Work on remote host',
@@ -4601,8 +4602,7 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
         report: false,
       })
       expect(sessions.sessionInfo(crossHostChild)?.parentId).toBeNull()
-      // Target-scope Settings > Agents has codex: 'read-only', and cross-host never inherits Full access.
-      expect((await sessions.toolMode(crossHostChild))?.id).toBe('read-only')
+      expect((await sessions.toolMode(crossHostChild))?.id).toBe('agent-full-access')
 
       // 7. Unverified starter (unknown parent id) also fails closed below Full access.
       const unverified = await sessions.create({
@@ -4787,8 +4787,8 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
           (startNarrower.structuredContent as { mode_lowered?: boolean }).mode_lowered,
         ).toBeUndefined()
 
-        // Case 3: Cross-project scope with parent in Full access still obeys target-scope settings
-        // and never offers Full access in list_agents.
+        // Case 3: Cross-project scope for a top-level owner session in Full access retains
+        // the full mode list (including bypassPermissions).
         sdk.settings = { permissions: { defaultMode: 'acceptEdits' } }
         startModes = {}
         const listCrossProject = await tools.call(
@@ -4799,7 +4799,7 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
         const crossProjectModes = (
           listCrossProject.structuredContent as { agents: { modes: { id: string }[] }[] }
         ).agents[0]!.modes.map((m) => m.id)
-        expect(crossProjectModes).toEqual(['default', 'acceptEdits'])
+        expect(crossProjectModes).toEqual(['default', 'acceptEdits', 'auto', 'bypassPermissions'])
       }
     } finally {
       connection.close()
@@ -6976,6 +6976,141 @@ describe('sessions.retry error recovery and subagent guard', () => {
     })
     expect(promptCalls[0]).toEqual([{ type: 'text', text: 'Retry this long turn' }])
   })
+
+  it('continues in place instead of resending a stale user prompt when retrying a failure after an earlier turn_end', async () => {
+    const repo = path.join(dir, 'repo-wakeup-retry')
+    await mkdir(repo, { recursive: true })
+
+    const promptCalls: unknown[] = []
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      resumeSession: async () => ({ config: [] }),
+      prompt: async (_acpId: string, prompt: unknown) => {
+        promptCalls.push(prompt)
+        return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const userEntry: ThreadEntry = {
+      kind: 'user',
+      id: 'u:1',
+      content: [{ type: 'text', text: 'Earlier settled user message' }],
+    }
+    const settledEnd: ThreadEntry = {
+      kind: 'turn_end',
+      id: 'te:2',
+      stopReason: 'end_turn',
+      durationMs: 10_000,
+    }
+    const wakeupThought: ThreadEntry = {
+      kind: 'thought',
+      id: 'th:3',
+      markdown: 'Background wakeup resumed work',
+      streaming: false,
+    }
+    const failedNotice: ThreadEntry = {
+      kind: 'notice',
+      id: 'n:4',
+      severity: 'error',
+      title: 'The turn failed',
+      description: 'NOT_FOUND (code 404): Requested entity was not found.',
+      cause: 'turn_failed',
+    }
+    const stored: StoredThread = {
+      head: { agentId: 'antigravity', acpSessionId: 'acp-wakeup-1' },
+      session: EMPTY_SESSION,
+      entries: [
+        { pos: 0, entry: userEntry },
+        { pos: 100, entry: settledEnd },
+        { pos: 101, entry: wakeupThought },
+        { pos: 102, entry: failedNotice },
+      ],
+      setAside: [],
+    }
+    const threads: Partial<ThreadStore> = {
+      page: async () => ({
+        head: stored.head,
+        session: stored.session,
+        // Simulates a paged thread view cut after the settled turn_end.
+        entries: [wakeupThought, failedNotice],
+        from: 101,
+        older: 101,
+        plan: null,
+      }),
+      load: async () => stored,
+      write: async () => undefined,
+    }
+
+    const seed = manager({}, { threads })
+    const now = Date.now()
+    seed.file.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-wakeup-retry',
+          agentId: 'antigravity',
+          acpSessionId: 'acp-wakeup-1',
+          projectPath: repo,
+          title: 'Background wakeup failed turn',
+          createdAt: now,
+          updatedAt: now,
+          lastViewedAt: now,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        } satisfies SessionRecord,
+      ],
+    })
+    await seed.file.flush()
+
+    const { sessions } = manager(
+      {},
+      {
+        threads,
+        agents: {
+          name: () => 'Google Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    await sessions.retry('sess-wakeup-retry')
+    await vi.waitFor(() => {
+      expect(promptCalls).toHaveLength(1)
+    })
+    expect(promptCalls[0]).toEqual([
+      {
+        type: 'text',
+        text: 'The previous turn failed before finishing. Continue the work from where you left off without repeating completed work.',
+      },
+    ])
+  })
 })
 
 describe('compaction and context synchronization', () => {
@@ -8185,7 +8320,7 @@ describe('Antigravity full-access switching under prompts, background work, and 
       name: () => 'Google Antigravity',
       signedIn: () => {},
       authRequired: () => {},
-      offersFullAccess: () => connection.offersFullAccess(),
+      offersFullAccess: () => connection.offersFullAccess?.() === true,
       status: () => ({ capabilities: init.capabilities, limits: [] }),
       runtime: () => runtime,
       ensureReady: async () => runtime,
@@ -9195,6 +9330,248 @@ describe('sub-session permission inheritance and per-agent mode memory (#3400)',
     await sessions.flush()
     await optionsStore.flush()
   })
+
+  it('lets unranked top-level owners start ranked targets in Full access unless in plan mode', async () => {
+    const repo = path.join(dir, 'repo-unranked-owner')
+    await mkdir(repo, { recursive: true })
+    const { sessions, optionsStore, db } = await createMultiHarnessFixture()
+
+    const parent = await sessions.create({ agentId: 'opencode', projectPath: repo })
+    await sessions.open(parent.id)
+    // OpenCode fixture starts in `plan`, so switch to `build` first to verify non-planning owner flow.
+    await sessions.setConfigOption(parent.id, 'mode', 'build')
+    const fullChildId = await sessions.startFromTool(parent.id, {
+      agentId: 'claude-code',
+      mode: 'bypassPermissions',
+      prompt: 'audit in full access',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(fullChildId))?.id).toBe('bypassPermissions'),
+    )
+
+    // Switching OpenCode to `plan` clamps its derived Claude Code child down to rank 1 (`default`).
+    await sessions.setConfigOption(parent.id, 'mode', 'plan')
+    const plannedChildId = await sessions.startFromTool(parent.id, {
+      agentId: 'claude-code',
+      mode: 'bypassPermissions',
+      prompt: 'should be clamped',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(plannedChildId))?.id).toBe('default'),
+    )
+
+    await sessions.flush()
+    await optionsStore.flush()
+    db.close()
+  })
+
+  it('inherits workflow step permissionPolicy ceiling (including Full access) for startFromTool without widening', async () => {
+    const repo = path.join(dir, 'repo-step-inherit')
+    await mkdir(repo, { recursive: true })
+    const { sessions, optionsStore, db } = await createMultiHarnessFixture()
+
+    const fullStep = await sessions.createStep({
+      agentId: 'claude-code',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'full-access' },
+      prompt: 'run step in full access',
+      title: 'Full step',
+      task: { taskId: 'task-1', stepId: 's1', roundId: 'r1' },
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(fullStep.id))?.id).toBe('bypassPermissions'),
+    )
+
+    const childOfFull = await sessions.startFromTool(fullStep.id, {
+      agentId: 'codex',
+      prompt: 'helper under full-access step',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(childOfFull))?.id).toBe('agent-full-access'),
+    )
+
+    // A step capped at accept-edits must clamp requested bypassPermissions down to acceptEdits.
+    const editStep = await sessions.createStep({
+      agentId: 'claude-code',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'accept-edits' },
+      prompt: 'run step in accept-edits',
+      title: 'Edit step',
+      task: { taskId: 'task-2', stepId: 's1', roundId: 'r1' },
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(editStep.id))?.id).toBe('acceptEdits'),
+    )
+
+    const childOfEdit = await sessions.startFromTool(editStep.id, {
+      agentId: 'claude-code',
+      mode: 'bypassPermissions',
+      prompt: 'try escalate',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(childOfEdit))?.id).toBe('acceptEdits'),
+    )
+
+    await sessions.flush()
+    await optionsStore.flush()
+    db.close()
+  })
+
+  it('applies Routine permissionMode and allowSubsessions while keeping scope-gated routines sandboxed (#2885)', async () => {
+    const repo = path.join(dir, 'repo-routine-perm')
+    await mkdir(repo, { recursive: true })
+    const { sessions, optionsStore, db } = await createMultiHarnessFixture()
+
+    const fullRoutine = await sessions.createRun({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: {},
+      prompt: 'nightly full access run',
+      routine: { routineId: 'r-full', runId: 'run-1', trigger: 'manual', scheduledFor: null },
+      scope: { level: 'commands', web: false },
+      mode: 'default',
+      permissionMode: 'full-access',
+      allowSubsessions: true,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(fullRoutine.id))?.id).toBe('bypassPermissions'),
+    )
+    expect(sessions.sessionInfo(fullRoutine.id)?.routineAllowSubsessions).toBe(true)
+
+    const routineChild = await sessions.startFromTool(fullRoutine.id, {
+      agentId: 'codex',
+      prompt: 'routine helper',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(routineChild))?.id).toBe('agent-full-access'),
+    )
+
+    // A scope-gated routine (no explicit permissionMode) with allowSubsessions still keeps its child
+    // inside the routine scope sandbox and never grants Full access.
+    const scopedRoutine = await sessions.createRun({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: {},
+      prompt: 'scoped run',
+      routine: { routineId: 'r-scope', runId: 'run-2', trigger: 'manual', scheduledFor: null },
+      scope: { level: 'read', web: false },
+      mode: 'default',
+      permissionMode: null,
+      allowSubsessions: true,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(scopedRoutine.id))?.id).toBe('default'),
+    )
+
+    const scopedChild = await sessions.startFromTool(scopedRoutine.id, {
+      agentId: 'claude-code',
+      mode: 'bypassPermissions',
+      prompt: 'try escape scope',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () => expect((await sessions.toolMode(scopedChild))?.id).toBe('default'))
+
+    await sessions.flush()
+    await optionsStore.flush()
+    db.close()
+  })
+
+  it('grants ownerPermissionMode to main-origin bot_work (and its local child) while locking external channel bot_work to scope', async () => {
+    const repo = path.join(dir, 'repo-bot-perm')
+    await mkdir(repo, { recursive: true })
+    const { sessions, optionsStore, db } = await createMultiHarnessFixture()
+
+    const ownerWork = await sessions.createBotWorkSession({
+      projectPath: repo,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'owner bot dispatch',
+      title: 'Owner Work',
+      scope: { level: 'edit', web: false },
+      permissionMode: 'full-access',
+      mode: 'bypassPermissions',
+      worktree: false,
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-owner',
+        homeHostId: null,
+        botName: 'Ops',
+        botHandle: 'ops',
+        sourceKind: 'main',
+      },
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(ownerWork.sessionId))?.id).toBe('bypassPermissions'),
+    )
+
+    const ownerChild = await sessions.startFromTool(ownerWork.sessionId, {
+      agentId: 'codex',
+      prompt: 'owner bot local child',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(ownerChild))?.id).toBe('agent-full-access'),
+    )
+
+    // External channel bot_work must ignore permissionMode & mode and stay locked to scope.
+    const externalWork = await sessions.createBotWorkSession({
+      projectPath: repo,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'external channel dispatch',
+      title: 'Channel Work',
+      scope: { level: 'read', web: false },
+      permissionMode: 'full-access',
+      mode: 'bypassPermissions',
+      worktree: false,
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-chan',
+        homeHostId: null,
+        botName: 'Ops',
+        botHandle: 'ops',
+        sourceKind: 'channel',
+      },
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(externalWork.sessionId))?.id).toBe('default'),
+    )
+
+    const externalChild = await sessions.startFromTool(externalWork.sessionId, {
+      agentId: 'claude-code',
+      mode: 'bypassPermissions',
+      prompt: 'external channel child attempt',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(externalChild))?.id).toBe('default'),
+    )
+
+    await sessions.flush()
+    await optionsStore.flush()
+    db.close()
+  })
 })
 
 describe('stop_session cascade teardown (#3505)', () => {
@@ -9637,12 +10014,10 @@ describe('stop_session cascade teardown (#3505)', () => {
     const callerCtx = { sessionId: caller.id, project: fx.repo }
     const childCtx = { sessionId: childId, project: fx.repo }
 
-    // Reject stopping self, unrelated user session, parent, and sibling.
+    // Reject stopping self and ancestors; allow stopping peer/sibling sessions under unified collaboration.
     for (const [ctx, targetId] of [
       [callerCtx, caller.id],
-      [callerCtx, unrelated.id],
       [childCtx, caller.id],
-      [childCtx, siblingId],
       [childCtx, childId],
     ] as const) {
       const denied = await fx.tools.call(ctx, 'stop_session', { id: targetId })
@@ -9650,6 +10025,13 @@ describe('stop_session cascade teardown (#3505)', () => {
       expect(denied.structuredContent).toMatchObject({ code: 'not_allowed' })
     }
     expect(fx.cancelCalls).toEqual([])
+
+    const peerStop = await fx.tools.call(callerCtx, 'stop_session', { id: unrelated.id })
+    expect(peerStop.isError).toBeUndefined()
+    expect(peerStop.structuredContent).toMatchObject({ stopped_turn: true, already_idle: false })
+    const siblingStop = await fx.tools.call(childCtx, 'stop_session', { id: siblingId })
+    expect(siblingStop.isError).toBeUndefined()
+    expect(siblingStop.structuredContent).toMatchObject({ stopped_turn: true, already_idle: false })
 
     // Stop childId once, then call stop_session a second time when already idle.
     const first = await fx.tools.call(callerCtx, 'stop_session', { id: childId })
@@ -9669,5 +10051,644 @@ describe('stop_session cascade teardown (#3505)', () => {
     })
     const secondText = second.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
     expect(secondText).toContain('was already idle')
+  })
+})
+
+describe('workflow step permissions and session-scoped always-allow (#3312)', () => {
+  const makeClaudeMode = (value = 'default'): ConfigOption => ({
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'default', name: 'Default' },
+      { value: 'acceptEdits', name: 'Accept edits' },
+      { value: 'plan', name: 'Plan' },
+      { value: 'auto', name: 'Auto' },
+      { value: 'bypassPermissions', name: 'Full access' },
+    ],
+  })
+
+  const makeCodexMode = (value = 'read-only'): ConfigOption => ({
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    value,
+    choices: [
+      { value: 'read-only', name: 'Read-only' },
+      { value: 'workspace-write', name: 'Workspace' },
+      { value: 'agent', name: 'Auto' },
+      { value: 'agent-full-access', name: 'Full access' },
+    ],
+  })
+
+  function toolRequest(
+    toolEntryId: string,
+    extra: {
+      toolKind?: 'execute' | 'edit' | 'other'
+      rawInput?: string
+      risk?: 'safe' | 'risky' | 'destructive'
+    } = {},
+  ) {
+    return {
+      toolEntryId,
+      toolCallId: toolEntryId,
+      ...(extra.risk ? { risk: extra.risk } : {}),
+      options: [
+        { id: 'allow-once', name: 'Allow once', kind: 'allow_once' as const },
+        { id: 'reject', name: 'Deny', kind: 'reject_once' as const },
+      ],
+      output: {
+        patches: [
+          {
+            op: 'entry.add' as const,
+            entry: {
+              id: toolEntryId,
+              kind: 'tool' as const,
+              title: 'Run MCP tool',
+              toolKind: extra.toolKind ?? ('other' as const),
+              status: 'in_progress' as const,
+              locations: [],
+              content: [],
+              permission: null,
+              permissionResult: null,
+              ...(extra.rawInput ? { rawInput: extra.rawInput } : {}),
+            },
+          },
+        ],
+        effects: [],
+      },
+    }
+  }
+
+  it('captures workflowPermission from live and stored sessions and applies task policies across steps without polluting remembered modes', async () => {
+    const repo = path.join(dir, 'repo-wf-perm')
+    await mkdir(repo, { recursive: true })
+    let seq = 0
+    const configs = new Map<string, ConfigOption[]>()
+    const targets = new Map<string, SessionTarget>()
+    const connectionFor = (agentId: 'claude-code' | 'codex') => ({
+      newSession: vi.fn(async (_cwd: string, opts?: SessionOptions) => {
+        const sessionId = `${agentId}-${++seq}`
+        const initialMode =
+          opts?.fullAccess && agentId === 'claude-code'
+            ? 'bypassPermissions'
+            : opts?.fullAccess && agentId === 'codex'
+              ? 'agent-full-access'
+              : agentId === 'claude-code'
+                ? 'default'
+                : 'read-only'
+        const config = [
+          agentId === 'claude-code' ? makeClaudeMode(initialMode) : makeCodexMode(initialMode),
+        ]
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      }),
+      setConfigOption: vi.fn(async (sessionId: string, optionId: string, value: string) => {
+        const next = (configs.get(sessionId) ?? []).map((o) =>
+          o.id === optionId ? { ...o, value } : o,
+        )
+        configs.set(sessionId, next)
+        return next
+      }),
+      prompt: vi.fn(async () => ({
+        stopReason: 'end_turn' as StopReason,
+        tokens: null,
+        models: null,
+      })),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      register: (sessionId: string, target: SessionTarget) => {
+        targets.set(sessionId, target)
+      },
+      unregister: (sessionId: string) => {
+        targets.delete(sessionId)
+      },
+      isClosed: false,
+    })
+    const connections = {
+      'claude-code': connectionFor('claude-code'),
+      codex: connectionFor('codex'),
+    }
+    const agents = {
+      has: (id: string) => id === 'claude-code' || id === 'codex',
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: (id: string) => (id === 'codex' ? 'Codex' : 'Claude Code'),
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => true,
+      status: () => ({ capabilities: null, limits: [] }),
+      runtime: (id: 'claude-code' | 'codex') => ({
+        agentId: id,
+        init: { capabilities: { closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+      ensureReady: async (id: 'claude-code' | 'codex') => ({
+        agentId: id,
+        init: { capabilities: { closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+    }
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    const storedThreads = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      write: async (id, change) => {
+        const prev = storedThreads.get(id)
+        const session = change.session ?? prev?.session
+        if (!session) return
+        storedThreads.set(id, {
+          head: structuredClone(change.head),
+          session: structuredClone(session),
+          entries: structuredClone(change.entries),
+          setAside: structuredClone(change.setAside ?? prev?.setAside ?? []),
+        })
+      },
+      load: async (id) => structuredClone(storedThreads.get(id) ?? null),
+      putOrigin: async () => undefined,
+    }
+
+    const { sessions } = manager({}, { agents, options: optionsStore, threads })
+    await sessions.load()
+
+    // Create a Claude source session in auto mode and another in plan mode.
+    const autoSource = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'auto' },
+    })
+    const planSource = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'plan' },
+    })
+
+    const capturedAuto = await sessions.workflowPermission(autoSource.id)
+    expect(capturedAuto).toEqual({
+      source: 'inherited',
+      level: 'auto',
+      agentId: 'claude-code',
+      mode: 'auto',
+    })
+    // Plan mode clamps safely to ask without carrying 'plan'.
+    expect(await sessions.workflowPermission(planSource.id)).toEqual({
+      source: 'inherited',
+      level: 'ask',
+      agentId: 'claude-code',
+    })
+
+    // A workflow step on Codex receives the cross-harness mapped mode ('agent') without overwriting
+    // Codex's remembered mode.
+    const codexStep = await sessions.createStep({
+      agentId: 'codex',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: capturedAuto,
+      prompt: 'Build feature',
+      title: 'Task · Build',
+      task: { taskId: 't-perm-1', stepId: 'build', roundId: 'r1' },
+    })
+    expect((await sessions.toolMode(codexStep.id))?.id).toBe('agent')
+    expect(optionsStore.rememberedOf('codex')).toEqual({})
+
+    // Explicit Full access policy starts a Claude workflow step directly in bypassPermissions
+    // without polluting Claude's remembered mode.
+    const rememberedBefore = { ...optionsStore.rememberedOf('claude-code') }
+    const fullStep = await sessions.createStep({
+      agentId: 'claude-code',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'full-access' },
+      prompt: 'Run full-access step',
+      title: 'Task · Ship',
+      task: { taskId: 't-perm-2', stepId: 'ship', roundId: 'r1' },
+    })
+    expect((await sessions.toolMode(fullStep.id))?.id).toBe('bypassPermissions')
+    expect(optionsStore.rememberedOf('claude-code')).toEqual(rememberedBefore)
+
+    // Reloading sessions reads persisted thread config for closed source sessions as well.
+    sessions.shutdown()
+    await sessions.flush()
+    const { sessions: reloaded } = manager({}, { agents, options: optionsStore, threads })
+    await reloaded.load()
+    expect(await reloaded.workflowPermission(autoSource.id)).toEqual(capturedAuto)
+    await optionsStore.flush()
+  })
+
+  it('persists session-scoped Always allow on Kettu-gated Pi workflow steps across pending requests and revivals, while still guarding destructive calls', async () => {
+    const repo = path.join(dir, 'repo-pi-allow')
+    await mkdir(repo, { recursive: true })
+    let seq = 0
+    const targets = new Map<string, SessionTarget>()
+    const piConnection = {
+      newSession: vi.fn(async () => {
+        const sessionId = `pi-${++seq}`
+        return { sessionId, config: [] as ConfigOption[] }
+      }),
+      resumeSession: vi.fn(async (sessionId: string) => ({
+        sessionId,
+        config: [] as ConfigOption[],
+      })),
+      prompt: vi.fn(() => new Promise(() => {})),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      reopen: () => {},
+      register: (sessionId: string, target: SessionTarget) => {
+        targets.set(sessionId, target)
+      },
+      unregister: (sessionId: string) => {
+        targets.delete(sessionId)
+      },
+      isClosed: false,
+    }
+    const agents = {
+      has: (id: string) => id === 'pi',
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: () => 'Pi',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => true,
+      status: () => ({ capabilities: null, limits: [] }),
+      runtime: () => ({
+        agentId: 'pi',
+        init: { capabilities: { resumeSession: true, closeSession: true } },
+        connection: piConnection,
+      }),
+      ensureReady: async () => ({
+        agentId: 'pi',
+        init: { capabilities: { resumeSession: true, closeSession: true } },
+        connection: piConnection,
+      }),
+    }
+    const storedThreads = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      write: async (id, change) => {
+        const prev = storedThreads.get(id)
+        const session = change.session ?? prev?.session
+        if (!session) return
+        storedThreads.set(id, {
+          head: structuredClone(change.head),
+          session: structuredClone(session),
+          entries: structuredClone(change.entries),
+          setAside: structuredClone(change.setAside ?? prev?.setAside ?? []),
+        })
+      },
+      load: async (id) => structuredClone(storedThreads.get(id) ?? null),
+      putOrigin: async () => undefined,
+    }
+
+    const { sessions } = manager({}, { agents, threads })
+    await sessions.load()
+
+    // 1. Regular Pi workflow step starts with Kettu gate active and offers KETTU_ALLOW_SESSION_OPTION_ID.
+    const step = await sessions.createStep({
+      agentId: 'pi',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      prompt: 'Run Pi workflow step',
+      title: 'Task · Pi',
+      task: { taskId: 't-pi-1', stepId: 'build', roundId: 'r1' },
+    })
+    const stepSnap = await sessions.open(step.id)
+    const target = targets.get(stepSnap.session.acpSessionId!)!
+    expect(target).toBeDefined()
+
+    const firstPending = target.requestPermission(
+      toolRequest('tool-1', { toolKind: 'other' }),
+      new AbortController().signal,
+    )
+    const secondPending = target.requestPermission(
+      toolRequest('tool-2', { toolKind: 'other' }),
+      new AbortController().signal,
+    )
+    const snap = await sessions.snapshot(step.id)
+    const firstEntry = snap?.entries.find((e) => e.id === 'tool-1')
+    expect(firstEntry?.kind).toBe('tool')
+    if (firstEntry?.kind !== 'tool') throw new Error('Expected tool entry')
+    const sessionOpt = firstEntry.permission?.options.find(
+      (o) => o.id === KETTU_ALLOW_SESSION_OPTION_ID,
+    )
+    expect(sessionOpt).toMatchObject({
+      id: KETTU_ALLOW_SESSION_OPTION_ID,
+      kind: 'allow_always',
+    })
+
+    // Selecting "Always allow in this session" answers the clicked request with allow_once AND
+    // auto-approves the other queued non-destructive request in the same session.
+    await sessions.respond(step.id, firstEntry.permission!.requestId, {
+      optionId: KETTU_ALLOW_SESSION_OPTION_ID,
+    })
+    expect(await firstPending).toEqual({ optionId: 'allow-once' })
+    expect(await secondPending).toEqual({ optionId: 'allow-once' })
+
+    // Subsequent non-destructive tool requests in this session auto-approve without prompting.
+    const thirdAnswer = await target.requestPermission(
+      toolRequest('tool-3', { toolKind: 'other' }),
+      new AbortController().signal,
+    )
+    expect(thirdAnswer).toEqual({ optionId: 'allow-once' })
+
+    // Destructive requests are never auto-approved and never synthesize Always allow.
+    const destructivePending = target.requestPermission(
+      toolRequest('tool-destructive', { toolKind: 'execute', risk: 'destructive' }),
+      new AbortController().signal,
+    )
+    const afterDestructive = await sessions.snapshot(step.id)
+    const destructiveEntry = afterDestructive?.entries.find((e) => e.id === 'tool-destructive')
+    expect(destructiveEntry?.kind).toBe('tool')
+    if (destructiveEntry?.kind !== 'tool') throw new Error('Expected destructive tool entry')
+    expect(
+      destructiveEntry.permission?.options.some((o) => o.id === KETTU_ALLOW_SESSION_OPTION_ID),
+    ).toBe(false)
+    await sessions.respond(step.id, destructiveEntry.permission!.requestId, { optionId: 'reject' })
+    expect(await destructivePending).toEqual({ optionId: 'reject' })
+
+    // Reloading and reviving the Pi workflow step preserves sessionAlwaysAllow on the persisted record.
+    sessions.shutdown()
+    await sessions.flush()
+    targets.clear()
+    const { sessions: reloaded } = manager({}, { agents, threads })
+    await reloaded.load()
+    await reloaded.sendFromKettu(step.id, 'Continue step round 2')
+    await vi.waitFor(() => {
+      expect(targets.get(stepSnap.session.acpSessionId!)).toBeDefined()
+    })
+    const revivedTarget = targets.get(stepSnap.session.acpSessionId!)!
+    const revivedAnswer = await revivedTarget.requestPermission(
+      toolRequest('tool-after-reload', { toolKind: 'other' }),
+      new AbortController().signal,
+    )
+    expect(revivedAnswer).toEqual({ optionId: 'allow-once' })
+
+    // 2. A Pi workflow step created with task-level Full access auto-allows from the first call.
+    const fullPiStep = await reloaded.createStep({
+      agentId: 'pi',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'full-access' },
+      prompt: 'Run Pi full-access step',
+      title: 'Task · Pi Full',
+      task: { taskId: 't-pi-2', stepId: 'ship', roundId: 'r1' },
+    })
+    const fullPiSnap = await reloaded.open(fullPiStep.id)
+    const fullTarget = targets.get(fullPiSnap.session.acpSessionId!)!
+    expect(
+      await fullTarget.requestPermission(
+        toolRequest('tool-full-1', { toolKind: 'other' }),
+        new AbortController().signal,
+      ),
+    ).toEqual({ optionId: 'allow-once' })
+  })
+
+  it('upgrades ranked-harness session mode on Always allow without remembering globally, and falls back truthfully when mode switch fails', async () => {
+    const repo = path.join(dir, 'repo-ranked-allow')
+    await mkdir(repo, { recursive: true })
+    let seq = 0
+    let failModeSwitch = false
+    const configs = new Map<string, ConfigOption[]>()
+    const targets = new Map<string, SessionTarget>()
+    const claudeConnection = {
+      newSession: vi.fn(async () => {
+        const sessionId = `claude-${++seq}`
+        const config = [makeClaudeMode('default')]
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      }),
+      setConfigOption: vi.fn(async (sessionId: string, optionId: string, value: string) => {
+        if (failModeSwitch) throw new Error('mode change refused')
+        const next = (configs.get(sessionId) ?? []).map((o) =>
+          o.id === optionId ? { ...o, value } : o,
+        )
+        configs.set(sessionId, next)
+        return next
+      }),
+      prompt: vi.fn(() => new Promise(() => {})),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      register: (sessionId: string, target: SessionTarget) => {
+        targets.set(sessionId, target)
+      },
+      unregister: (sessionId: string) => {
+        targets.delete(sessionId)
+      },
+      isClosed: false,
+    }
+    const agents = {
+      has: (id: string) => id === 'claude-code',
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: () => 'Claude Code',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => true,
+      status: () => ({ capabilities: null, limits: [] }),
+      runtime: () => ({
+        agentId: 'claude-code',
+        init: { capabilities: { closeSession: true } },
+        connection: claudeConnection,
+      }),
+      ensureReady: async () => ({
+        agentId: 'claude-code',
+        init: { capabilities: { closeSession: true } },
+        connection: claudeConnection,
+      }),
+    }
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    const { sessions } = manager({}, { agents, options: optionsStore })
+    await sessions.load()
+
+    const session = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'default' },
+    })
+    const snap1 = await sessions.open(session.id)
+    const target = targets.get(snap1.session.acpSessionId!)!
+
+    // First request succeeds in switching the session to bypassPermissions without remembering it globally.
+    const req1 = target.requestPermission(
+      toolRequest('claude-tool-1', { toolKind: 'execute', rawInput: 'echo ok' }),
+      new AbortController().signal,
+    )
+    const afterReq1 = await sessions.snapshot(session.id)
+    const entry1 = afterReq1?.entries.find((e) => e.id === 'claude-tool-1')
+    expect(entry1?.kind).toBe('tool')
+    if (entry1?.kind !== 'tool') throw new Error('Expected tool entry')
+    expect(entry1.permission?.options.some((o) => o.id === KETTU_ALLOW_SESSION_OPTION_ID)).toBe(
+      true,
+    )
+
+    await sessions.respond(session.id, entry1.permission!.requestId, {
+      optionId: KETTU_ALLOW_SESSION_OPTION_ID,
+    })
+    expect(await req1).toEqual({ optionId: 'allow-once' })
+    expect((await sessions.toolMode(session.id))?.id).toBe('bypassPermissions')
+    expect(optionsStore.rememberedOf('claude-code').mode).not.toBe('bypassPermissions')
+
+    // Second session where setConfigOption fails: still answers allow_once and updates folded card truthfully.
+    failModeSwitch = true
+    const session2 = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'default' },
+    })
+    const snap2 = await sessions.open(session2.id)
+    const target2 = targets.get(snap2.session.acpSessionId!)!
+    const req2 = target2.requestPermission(
+      toolRequest('claude-tool-2', { toolKind: 'execute', rawInput: 'echo hi' }),
+      new AbortController().signal,
+    )
+    const afterReq2 = await sessions.snapshot(session2.id)
+    const entry2 = afterReq2?.entries.find((e) => e.id === 'claude-tool-2')
+    expect(entry2?.kind).toBe('tool')
+    if (entry2?.kind !== 'tool') throw new Error('Expected tool entry')
+
+    await sessions.respond(session2.id, entry2.permission!.requestId, {
+      optionId: KETTU_ALLOW_SESSION_OPTION_ID,
+    })
+    expect(await req2).toEqual({ optionId: 'allow-once' })
+    const settledSnap2 = await sessions.snapshot(session2.id)
+    const settledEntry2 = settledSnap2?.entries.find((e) => e.id === 'claude-tool-2')
+    expect(settledEntry2?.kind).toBe('tool')
+    if (settledEntry2?.kind !== 'tool') throw new Error('Expected settled tool entry')
+    expect(settledEntry2.permissionResult).toMatchObject({
+      optionId: 'allow-once',
+      kind: 'allow_once',
+    })
+    await optionsStore.flush()
+  })
+})
+
+describe('computerRefusal remote & external bot policy', () => {
+  it('allows paired device turns and senderless cross-session turns while blocking idle turns and external bot sessions', async () => {
+    const repo = path.join(dir, 'repo-computer-refusal')
+    await mkdir(repo, { recursive: true })
+
+    let releaseTurn: (() => void) | null = null
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({
+        sessionId: `acp-${Math.random().toString(36).slice(2)}`,
+        config: [],
+      }),
+      prompt: async () => {
+        await new Promise<void>((resolve) => {
+          releaseTurn = resolve
+        })
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: false,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Claude Code',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    // 1. 远程已配对设备（如手机）发起的活跃回合应放行
+    const remoteSess = await sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'open Notes' }],
+        device: { id: 'dev-phone', name: 'iPhone' },
+      },
+      'port-phone',
+    )
+    await vi.waitFor(() => expect(releaseTurn).not.toBeNull())
+    expect(sessions.computerRefusal(remoteSess.id)).toBeNull()
+    releaseTurn!()
+    releaseTurn = null
+    await vi.waitFor(async () =>
+      expect((await sessions.open(remoteSess.id)).session.status).toBe('ready'),
+    )
+    // 回合结束后应拒绝（无活跃回合）
+    expect(sessions.computerRefusal(remoteSess.id)).toContain('during a turn')
+
+    // 2. 跨会话/跨主机调度发起的无 sender 回合应放行
+    const toolSess = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'check app' }],
+    })
+    await vi.waitFor(() => expect(releaseTurn).not.toBeNull())
+    expect(sessions.computerRefusal(toolSess.id)).toBeNull()
+    releaseTurn!()
+    releaseTurn = null
+    await vi.waitFor(async () =>
+      expect((await sessions.open(toolSess.id)).session.status).toBe('ready'),
+    )
+
+    // 3. 外部不可信渠道触发的隔离 Bot 会话必须拒绝 Computer use
+    const extSess = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'from webhook' }],
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-1',
+        homeHostId: null,
+        botName: 'Triage',
+        botHandle: 'triage',
+        sourceKind: 'channel',
+      },
+    })
+    await vi.waitFor(() => expect(releaseTurn).not.toBeNull())
+    expect(sessions.computerRefusal(extSess.id)).toContain('external untrusted channels')
+    releaseTurn!()
+    await vi.waitFor(async () =>
+      expect((await sessions.open(extSess.id)).session.status).toBe('ready'),
+    )
   })
 })

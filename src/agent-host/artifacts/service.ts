@@ -97,16 +97,28 @@ import {
   BOT_ASKING_TOOLS,
   BOT_TOOL_NAMES,
   BOT_TOOLS,
+  botToolsForRole,
+  isBotToolAllowedForRole,
   isBotToolName,
   type BotTools,
 } from '../bots/tools'
 import { GENUI_TOOL_NAMES, GENUI_TOOLS, isGenUiToolName, type GenUiTools } from '../genui/tools'
+import {
+  isSshToolName,
+  SSH_EXEC,
+  SSH_REQUEST_ACCESS,
+  SSH_TOOL_NAMES,
+  SSH_TOOLS,
+  type SshTools,
+} from '../ssh/tools'
 import type { LogFn } from '../storage'
 import {
   SessionTools,
   isSessionToolName,
   SESSION_TOOLS,
+  sessionToolsForRole,
   type SessionToolsDeps,
+  type ToolSessionOrigin,
 } from '../session-tools'
 import {
   BrowserTools,
@@ -223,6 +235,7 @@ const TOOL_GROUPS: ReadonlyMap<string, McpToolGroup> = new Map(
       [ROUTINE_TOOLS, 'routines'],
       [MCP_TOOLS, 'mcp'],
       [BOT_TOOLS, 'bots'],
+      [SSH_TOOLS, 'ssh'],
     ] as const
   )
     .flatMap(([tools, group]) => tools.map((tool) => [tool.name, group] as const))
@@ -243,6 +256,7 @@ const TOPIC_GROUPS: Partial<Record<GuideTopic, McpToolGroup>> = {
   mcp: 'mcp',
   bots: 'bots',
   genui: 'artifacts',
+  ssh: 'ssh',
 }
 /** The tools that wait for the user's answer in the session before they act. */
 const ASKING_TOOLS: ReadonlySet<string> = new Set([
@@ -252,6 +266,8 @@ const ASKING_TOOLS: ReadonlySet<string> = new Set([
   ...ROUTINE_ASKING_TOOLS,
   ...MCP_ASKING_TOOLS,
   ...BOT_ASKING_TOOLS,
+  SSH_REQUEST_ACCESS,
+  SSH_EXEC,
 ])
 
 /** Serves the computer use tools, on a host that carries the driver. */
@@ -336,6 +352,8 @@ export interface ArtifactServiceDeps extends ArtifactToolsDeps {
   bots?: BotTools
   /** In-session Generative Interactive UI (`render_ui`) tool group. */
   genui?: GenUiTools
+  /** Managed SSH Servers tool group; exposed only while enabled with at least one server. */
+  ssh?: SshTools
   /** The tools the plugins that are on give agents; without it the service lists none. */
   plugins?: PluginTools
   /** The skills behind the skill tools, which only an agent that loads no skill folders gets. */
@@ -469,6 +487,7 @@ function entry(
         ...MCP_TOOL_NAMES,
         ...BOT_TOOL_NAMES,
         ...GENUI_TOOL_NAMES,
+        ...SSH_TOOL_NAMES,
       ],
       // 仅在 Auto 权限模式下自动放行的可回滚内置工具（不可逆删除、高危终端命令、桌面点击/键入与插件工具仍需确认）。
       autoModeAllow: [
@@ -703,6 +722,7 @@ export class ArtifactService {
       suggest: this.workflowTools?.suggests ?? false,
       memory: this.memoryOn,
       passwords: this.deps.terminals?.passwords?.() === true,
+      ssh: (this.deps.ssh?.listed().length ?? 0) > 0,
     }
   }
 
@@ -741,16 +761,43 @@ export class ArtifactService {
     return grant?.gateway ? gatewayList(tools, grant.gated.size > 0) : tools
   }
 
+  /** Resolves the caller session's role and flags for role-scoped MCP tool exposure. */
+  private sessionRoleOf(sessionId: string | null): {
+    origin: ToolSessionOrigin | null
+    isDerived: boolean
+    routineAllowSubsessions?: boolean
+  } {
+    if (!sessionId) return { origin: null, isDerived: false }
+    const info =
+      typeof this.deps.sessions?.info === 'function' ? this.deps.sessions.info(sessionId) : null
+    if (!info) return { origin: null, isDerived: false }
+    return {
+      origin: info.origin ?? 'user',
+      isDerived: info.startedBy !== null,
+      ...(info.origin === 'routine'
+        ? { routineAllowSubsessions: info.routineAllowSubsessions === true }
+        : {}),
+    }
+  }
+
   /** Every tool the session may use now; a step's session alone gets the step's tools. */
   private allTools(grant?: Grant): Tool[] {
     const sessionId = grant && 'sessionId' in grant ? grant.sessionId : null
+    const role = this.sessionRoleOf(sessionId)
+    const allowedSessionNames = new Set(sessionToolsForRole(role).map((tool) => tool.name))
     // Without a session, as for the Marketplace's page, every tool some agent gets.
     const skills = grant
       ? sessionId !== null && this.skillTools?.listed(sessionId)
       : this.skillTools
     const base = this.terminalTools?.listed(this.serviceTools) ?? this.serviceTools
+    const filteredBase = base.filter(
+      (tool) => !isSessionToolName(tool.name) || allowedSessionNames.has(tool.name),
+    )
     const serviceTools =
-      grant && !grant.plan ? base.filter((tool) => !isPlanToolName(tool.name)) : base
+      grant && !grant.plan
+        ? filteredBase.filter((tool) => !isPlanToolName(tool.name))
+        : filteredBase
+    const botTools = this.deps.bots ? botToolsForRole(role) : []
     return [
       guideTool(this.guideFlags),
       ...(skills ? SKILL_TOOLS : []),
@@ -763,8 +810,9 @@ export class ArtifactService {
       ...(this.deps.settings ? SETTINGS_TOOLS : []),
       ...(this.deps.routines ? ROUTINE_TOOLS : []),
       ...(this.deps.mcp ? MCP_TOOLS : []),
-      ...(this.deps.bots ? BOT_TOOLS : []),
+      ...botTools,
       ...(this.deps.genui ? GENUI_TOOLS : []),
+      ...(this.deps.ssh?.listed() ?? []),
       ...(this.deps.plugins?.listed(sessionId) ?? []),
     ]
   }
@@ -1477,6 +1525,15 @@ export class ArtifactService {
         throw new McpError(ErrorCode.InternalError, `${name} failed: ${(error as Error).message}`)
       }
     }
+    const ssh = this.deps.ssh
+    if (ssh && isSshToolName(name)) {
+      try {
+        return await ssh.call(name, input, caller)
+      } catch (error) {
+        this.deps.log('error', `${name} failed: ${(error as Error).message}`)
+        throw new McpError(ErrorCode.InternalError, `${name} failed: ${(error as Error).message}`)
+      }
+    }
     const routines = this.deps.routines
     if (routines && isRoutineToolName(name)) {
       try {
@@ -1497,6 +1554,25 @@ export class ArtifactService {
     }
     const bots = this.deps.bots
     if (bots && isBotToolName(name)) {
+      const role = this.sessionRoleOf(caller.sessionId)
+      if (!isBotToolAllowedForRole(name, role)) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text:
+                `Tool "${name}" is not available in this session. Use the unified session tools ` +
+                '(list_targets, start_session, send_message, get_session, read_session_history, ' +
+                'stop_session, archive_session) or handoff_to_bot instead.',
+            },
+          ],
+          structuredContent: {
+            code: 'not_allowed',
+            message: `Tool "${name}" is not available in this session.`,
+          },
+          isError: true,
+        }
+      }
       try {
         return await bots.call(caller, name, input)
       } catch (error) {

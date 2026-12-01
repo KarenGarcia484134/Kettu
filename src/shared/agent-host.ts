@@ -19,6 +19,7 @@ import type {
   AutoFixWatch,
 } from './autofix'
 import type { DeviceAccessDecision } from './device-agent'
+import type { SshAccessLease, SshLeaseDurationMinutes, SshTestResult } from './ssh-vault'
 import type { GenUiState } from './genui'
 import type { ArtifactChanges } from './artifact-changes'
 import type { ArtifactConsentAsk, ArtifactConsentRow, RuntimeAnswer } from './artifact-capabilities'
@@ -67,10 +68,22 @@ import type {
   FolderList,
 } from './files'
 import type { ArtifactContentFile, BackgroundWork } from './host-control'
+import type {
+  RemoteAgentCatalog,
+  RemoteDispatchParams,
+  RemoteDispatchResult,
+  RemoteHistoryTurn,
+  RemoteSessionInspect,
+  RemoteStarterRef,
+  RemoteToolDelivery,
+  RemoteToolStopResult,
+} from './host-dispatch'
 import type { HostLoad, HostLoadWatch } from './host-load'
 import type { IdleReleaseState } from './idle-release'
+import type { WorkflowPermissionMode } from './permission-modes'
 import type { ProjectIcon } from './project-icon'
 export type { ProjectIcon, ProjectIconColor, ProjectIconName } from './project-icon'
+export type { SessionInterrupted, SessionInterruptedReason } from './thread'
 import type {
   AgentOwnPlugins,
   CatalogServer,
@@ -198,6 +211,8 @@ import type {
   ApprovedWorkflow,
   SessionTaskRef,
   WorkflowAddSource,
+  WorkflowSaveParams,
+  WorkflowSaveResult,
   WireWorkflowEntry,
   WorkflowSettings,
   WorkflowSettingsChange,
@@ -234,7 +249,9 @@ import type {
   RemoteDelegationOutcome,
   RemoteDelegationPhase,
   FormValues,
+  FromSession,
   MarketPublishAsk,
+  SessionInterrupted,
   SessionSnapshot,
   SessionStatus,
   SessionUsage,
@@ -424,6 +441,8 @@ export interface SessionFindMatch {
   pos: number
   entryId: string
   role: 'user' | 'agent'
+  /** How many matching occurrences appear in this message; absent from older hosts. */
+  occurrences?: number
 }
 
 /** The search index is still being built: sessions done of those it started with. */
@@ -683,7 +702,7 @@ export interface AgentStatus {
   balance?: AgentProvider['usage']
   balances?: ProviderBalance[]
   limitsReason?: LimitsReason
-  /** True when the user turned off plan-limit reading for this agent in Settings; absent on older hosts. */
+  /** Legacy flag sent by older hosts when per-agent Antigravity plan-limit reading was turned off. */
   limitsOff?: boolean
   /** Its sign-in and session history are shared with the vendor's own apps (Antigravity). */
   sharesSignIn?: boolean
@@ -935,6 +954,7 @@ export type McpToolGroup =
   | 'routines'
   | 'mcp'
   | 'bots'
+  | 'ssh'
   | 'plugins'
 
 export interface McpToolSummary {
@@ -1140,6 +1160,9 @@ export interface SessionSummary {
   // What runs on after its turn ended; null while a turn runs or nothing does; absent from older
   // hosts
   stillRunning?: StillRunning | null
+  // Set when an actively running turn was interrupted by a restart, update, or crash; absent when
+  // cleared or on older hosts
+  interrupted?: SessionInterrupted | null
 }
 
 /**
@@ -1815,8 +1838,14 @@ export interface HostContract {
       language?: string
       // Optional permission ceiling enforced on the session (e.g. remote Bot work sessions).
       scope?: PermissionScope
+      // Optional owner-only permission preset for Bot work sessions (ignored for non-main sources).
+      permissionMode?: WorkflowPermissionMode | null
       // Optional Bot ownership metadata for remote Bot work sessions (`origin: 'bot_work'`).
       bot?: BotSessionRef
+      // 跨主机创建会话时的来源标注（携带源主机与源会话标题）。
+      from?: FromSession
+      // 跨主机派生来源标识，用于在目标机限制最大跳数为 1，避免跨机环路套娃。
+      remoteStartedBy?: RemoteStarterRef
     }
     result: SessionSummary
   }
@@ -2062,6 +2091,8 @@ export interface HostContract {
   }
   // Unapproved until `workflows.approve` names the hash the user was shown.
   'workflows.add': { params: WorkflowAddSource; result: WireWorkflowEntry }
+  // Creates or updates a user-authored workflow YAML from the editor and optionally approves it.
+  'workflows.save': { params: WorkflowSaveParams; result: WorkflowSaveResult }
   // Reads a GitHub workflow again; a changed file waits for approval again.
   'workflows.update': {
     params: { workflowId: string }
@@ -2090,6 +2121,8 @@ export interface HostContract {
       // The first step's agent and its option values, as the session runs them.
       agentId?: AgentId
       options?: Record<string, string | boolean>
+      // Explicit task-level permission override for `start`, or `'inherit'` for the source session.
+      permissionMode?: WorkflowPermissionMode | 'inherit'
       // Optional BCP 47 UI language tag of the client starting the task, for auto-generated titles.
       language?: string
     }
@@ -2271,6 +2304,10 @@ export interface HostContract {
   'sessions.retry': { params: { sessionId: string }; result: void }
   // Drops the continuation Kettu planned after the plan window that stopped the last turn resets.
   'sessions.cancelContinue': { params: { sessionId: string }; result: void }
+  // Explicitly resumes a session interrupted by a host restart, update, or crash.
+  'sessions.resumeInterrupted': { params: { sessionId: string }; result: { resumed: boolean } }
+  // Dismisses the interrupted-by-restart marker on a session without sending a prompt.
+  'sessions.dismissInterrupted': { params: { sessionId: string }; result: void }
   // Asks a side question, answered beside the session; the answer arrives in `sideChat` patches.
   // `agentId` picks the agent that answers for a session whose own agent cannot, and is kept.
   'sessions.sideAsk': {
@@ -2381,6 +2418,36 @@ export interface HostContract {
   'sessions.recordRemoteDelegation': {
     params: RemoteDelegationRecordParams
     result: { entryId: string }
+  }
+  // 统一跨机调度 RPC：返回本机可用 Agent、选项缓存与角色列表。
+  'sessions.toolCatalog': {
+    params: { agentId?: AgentId }
+    result: RemoteAgentCatalog
+  }
+  // 统一跨机调度 RPC：返回单会话摘要、最新完整回复、权限模式与模型选项。
+  'sessions.toolInspect': {
+    params: { sessionId: string }
+    result: RemoteSessionInspect
+  }
+  // 统一跨机调度 RPC：返回单会话的全部格式化轮次历史，用于远端分页读取。
+  'sessions.toolHistory': {
+    params: { sessionId: string }
+    result: { turns: RemoteHistoryTurn[] }
+  }
+  // 统一跨机调度 RPC：向任意会话发送后续消息或紧急插话（含来源标注）。
+  'sessions.toolSend': {
+    params: { sessionId: string; text: string; from?: FromSession; now?: boolean }
+    result: RemoteToolDelivery
+  }
+  // 统一跨机调度 RPC：停止目标会话及其可选级联子代理与后台任务。
+  'sessions.toolStop': {
+    params: { sessionId: string; cascade?: boolean }
+    result: RemoteToolStopResult
+  }
+  // 主机侧统一手动跨机委派入口（收编原前端 localStorage 跨机委派逻辑）。
+  'sessions.dispatchRemote': {
+    params: RemoteDispatchParams
+    result: RemoteDispatchResult
   }
   'sessions.context': { params: { sessionId: string }; result: ContextBreakdown | null }
   'sessions.contextEstimates': { params: { sessionId: string }; result: ContextEstimates | null }
@@ -2995,6 +3062,46 @@ export interface HostContract {
     params: { sessionId: string; entryId: string }
     result: void
   }
+  // Managed SSH Servers: session approval card answers, active leases, and live connection probes.
+  'sessions.answerSshAccess': {
+    params: {
+      sessionId: string
+      entryId: string
+      decision: 'allow' | 'allow_readonly' | 'deny'
+      durationMinutes?: SshLeaseDurationMinutes
+    }
+    result: void
+  }
+  'sessions.answerSshExec': {
+    params: {
+      sessionId: string
+      entryId: string
+      decision: 'run' | 'deny'
+      canary?: boolean
+      canaryAlias?: string
+    }
+    result: void
+  }
+  'sessions.answerSshRollout': {
+    params: {
+      sessionId: string
+      entryId: string
+      decision: 'continue' | 'stop'
+    }
+    result: void
+  }
+  'ssh.listLeases': {
+    params: { sessionId?: string } | void
+    result: SshAccessLease[]
+  }
+  'ssh.revokeLease': {
+    params: { leaseId?: string; all?: boolean }
+    result: { revoked: number }
+  }
+  'ssh.probeServers': {
+    params: { serverIds: string[] }
+    result: SshTestResult[]
+  }
 }
 
 export type HostMethod = keyof HostContract
@@ -3187,6 +3294,8 @@ export const HOST_METHODS = [
   'sessions.sideAgents',
   'sessions.retry',
   'sessions.cancelContinue',
+  'sessions.resumeInterrupted',
+  'sessions.dismissInterrupted',
   'sessions.rewind',
   'sessions.putBack',
   'sessions.previewUndoTurn',
@@ -3204,6 +3313,12 @@ export const HOST_METHODS = [
   'sessions.delegateAgents',
   'sessions.delegate',
   'sessions.recordRemoteDelegation',
+  'sessions.toolCatalog',
+  'sessions.toolInspect',
+  'sessions.toolHistory',
+  'sessions.toolSend',
+  'sessions.toolStop',
+  'sessions.dispatchRemote',
   'sessions.context',
   'sessions.contextEstimates',
   'sessions.queue',
@@ -3294,6 +3409,7 @@ export const HOST_METHODS = [
   'workflows.list',
   'workflows.read',
   'workflows.add',
+  'workflows.save',
   'workflows.update',
   'workflows.approve',
   'workflows.remove',
@@ -3460,6 +3576,12 @@ export const HOST_METHODS = [
   'computer.handBack',
   'computer.show',
   'computer.declineSetup',
+  'sessions.answerSshAccess',
+  'sessions.answerSshExec',
+  'sessions.answerSshRollout',
+  'ssh.listLeases',
+  'ssh.revokeLease',
+  'ssh.probeServers',
 ] as const satisfies readonly HostMethod[]
 
 /** `sessions.list({ since })` 返回的修订号增量同步结果。 */
@@ -3488,6 +3610,7 @@ export type HostEvent =
   | { type: 'agent.status'; status: AgentStatus }
   | { type: 'agent.removed'; agentId: AgentId }
   | { type: 'agent.options'; options: AgentOptions }
+  | { type: 'ssh.leases'; leases: SshAccessLease[] }
   // To the port whose `agents.authenticate` runs: the agent's sign-in page, for its device to open.
   | { type: 'agents.signInLink'; agentId: AgentId; url: string }
   // `noProject` is absent from hosts that cannot pin No project.

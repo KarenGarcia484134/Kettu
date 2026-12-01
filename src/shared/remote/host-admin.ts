@@ -24,6 +24,18 @@ import type {
   SharingTarget,
 } from '../sharing'
 import type { ReportFileInfo, ReportRequest, ReportSubmitResult } from '../report'
+import type {
+  ManagedSshServer,
+  SshAuditQuery,
+  SshAuditRecord,
+  SshBatchImportOptions,
+  SshBulkUpdatePatch,
+  SshCredentialMeta,
+  SshCredentialUpsertInput,
+  SshImportCandidate,
+  SshServerUpsertInput,
+  SshVaultSnapshot,
+} from '../ssh-vault'
 import type { AgentId, HarnessId } from '../thread'
 import type {
   CatalogInstallResult,
@@ -67,7 +79,8 @@ export const HOST_SETTING_KEYS = {
   startedSessions: 'all',
   updates: 'all',
   diagnostics: 'all',
-  usage: ['fromComputer', 'antigravityLimitsOff'],
+  computerUse: 'all',
+  usage: ['fromComputer'],
   remote: ['name', 'relayRegions'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
 
@@ -77,7 +90,6 @@ export const HOST_SETTING_KEYS = {
  */
 export const READ_ONLY_HOST_SETTING_KEYS = {
   cloud: ['enabled'],
-  computerUse: 'all',
   remote: ['enabled', 'terminal', 'direct', 'relay', 'ownRelayEnabled', 'ownRelay', 'discoverable'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
 
@@ -105,9 +117,7 @@ export interface HostSettingsPart {
   updates: SettingsFile['updates']
   /** Detailed records window of the host; absent from older hosts, which default to off. */
   diagnostics?: SettingsFile['diagnostics']
-  usage: Pick<SettingsFile['usage'], 'fromComputer'> & {
-    antigravityLimitsOff?: SettingsFile['usage']['antigravityLimitsOff']
-  }
+  usage: Pick<SettingsFile['usage'], 'fromComputer'>
   /**
    * `relay` holds the official Kettu relay boolean; `ownRelayEnabled` holds the independent own-relay
    * boolean (absent from older hosts, which encoded both in `relayChoice`). `relayRegions` holds
@@ -115,7 +125,12 @@ export interface HostSettingsPart {
    */
   remote: Omit<
     SettingsFile['remote'],
-    'relay' | 'relayRegions' | 'relayPreference' | 'ownRelay' | 'ownRelayEnabled'
+    | 'relay'
+    | 'relayRegions'
+    | 'relayPreference'
+    | 'autoUpdateSshDaemons'
+    | 'ownRelay'
+    | 'ownRelayEnabled'
   > & {
     relay: boolean
     relayRegions?: SettingsFile['remote']['relayRegions']
@@ -129,8 +144,7 @@ export interface HostSettingsPart {
    */
   cloud?: Pick<SettingsFile['cloud'], 'enabled'>
   /**
-   * Computer use settings of the host; absent from older hosts and from hosts without computer
-   * use (such as the daemon), which default to off. Read-only for paired devices.
+   * 主机的 Computer use 设置；在旧版主机或不支持桌面控制的无头 daemon 上缺省为关闭。
    */
   computerUse?: SettingsFile['computerUse']
 }
@@ -180,9 +194,15 @@ export function hostSettingsPart(file: SettingsFile): HostSettingsPart {
 function remoteOf(
   part: HostSettingsPart['remote'] | undefined,
   localPreference: string,
+  localAutoUpdateSshDaemons: boolean,
 ): SettingsFile['remote'] {
-  if (!part)
-    return { ...structuredClone(DEFAULT_SETTINGS.remote), relayPreference: localPreference }
+  if (!part) {
+    return {
+      ...structuredClone(DEFAULT_SETTINGS.remote),
+      relayPreference: localPreference,
+      autoUpdateSshDaemons: localAutoUpdateSshDaemons,
+    }
+  }
   const { relayChoice, relay, relayRegions, ownRelay, ownRelayEnabled, ...rest } = part
   const hasDual = ownRelayEnabled !== undefined
   const official = hasDual
@@ -209,6 +229,7 @@ function remoteOf(
     relay: official,
     relayRegions: selectedRegions && selectedRegions.length > 0 ? selectedRegions : null,
     relayPreference: localPreference,
+    autoUpdateSshDaemons: localAutoUpdateSshDaemons,
     ownRelayEnabled: ownOn,
     ownRelay: ownRelay ?? null,
   }
@@ -267,11 +288,16 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       next.remote = remoteOf(
         value as HostSettingsPart['remote'] | undefined,
         file.remote.relayPreference,
+        file.remote.autoUpdateSshDaemons,
       )
       continue
     }
     if (section === 'diagnostics') {
       next.diagnostics = diagnosticsOf(value as HostSettingsPart['diagnostics'] | undefined)
+      continue
+    }
+    if (section === 'computerUse') {
+      next.computerUse = computerUseOf(value as HostSettingsPart['computerUse'] | undefined)
       continue
     }
     if (keys === 'all') {
@@ -315,16 +341,12 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       next.usage = {
         ...own,
         fromComputer: hostUsage.fromComputer,
-        antigravityLimitsOff: Array.isArray(hostUsage.antigravityLimitsOff)
-          ? [...hostUsage.antigravityLimitsOff]
-          : [...DEFAULT_SETTINGS.usage.antigravityLimitsOff],
       }
       continue
     }
     next[section] = { ...own, ...(value as object) }
   }
   next.cloud = cloudOf(part.cloud)
-  next.computerUse = computerUseOf(part.computerUse)
   return next as unknown as SettingsFile
 }
 
@@ -476,6 +498,8 @@ export interface HostInfo extends AppInfo {
    * fields name them; absent from hosts before any of them.
    */
   artifactRecords?: ArtifactRecord[]
+  /** Supports host-local Managed SSH Servers vault and audit APIs; absent from older hosts. */
+  sshVault?: boolean
 }
 
 /**
@@ -521,6 +545,25 @@ export type HostAttention = AttentionMessage extends infer M
     ? Omit<M, 'type'>
     : never
   : never
+
+/** 经加密通道向未登录的 daemon 挂载账号凭证的请求参数。 */
+export interface AccountAttachParams {
+  account: {
+    id: string
+    email: string
+    name: string | null
+    avatarUrl: string | null
+  }
+  subscription: string
+  refreshToken: string
+}
+
+/** daemon 执行 `account.attach` 后的状态回报。 */
+export interface AccountAttachResult {
+  status: 'attached' | 'already_signed_in' | 'other_account' | 'unsupported'
+  accountId: string | null
+  clientId: string | null
+}
 
 /** The calls an owner's device makes of the host's parent, by method. */
 export interface HostAdminContract {
@@ -677,6 +720,36 @@ export interface HostAdminContract {
   'host.report': { params: { request: ReportRequest }; result: DeviceReport }
   /** Submits a bundle `host.report` gave, as the device reviewed it, with the host's sign-in. */
   'host.submitReport': { params: { ref: string }; result: ReportSubmitResult }
+  /** Attaches pre-issued account credentials to an unsigned-in daemon; desktop returns unsupported. */
+  'account.attach': { params: AccountAttachParams; result: AccountAttachResult }
+  /** Host-local Managed SSH Servers vault, credentials, import and audit log operations. */
+  'sshVault.get': { params: undefined; result: SshVaultSnapshot }
+  'sshVault.setEnabled': { params: { enabled: boolean }; result: SshVaultSnapshot }
+  'sshVault.upsertServer': { params: { input: SshServerUpsertInput }; result: ManagedSshServer }
+  'sshVault.bulkUpdateServers': {
+    params: { ids: string[]; patch: SshBulkUpdatePatch }
+    result: SshVaultSnapshot
+  }
+  'sshVault.deleteServers': { params: { ids: string[] }; result: SshVaultSnapshot }
+  'sshVault.trustHostKeys': {
+    params: { entries: { serverId: string; algorithm: string; fingerprint: string }[] }
+    result: SshVaultSnapshot
+  }
+  'sshVault.upsertCredential': {
+    params: { input: SshCredentialUpsertInput }
+    result: SshCredentialMeta
+  }
+  'sshVault.deleteCredential': { params: { id: string }; result: SshVaultSnapshot }
+  'sshVault.discoverConfig': {
+    params: undefined
+    result: { state: 'ok'; candidates: SshImportCandidate[] } | { state: 'failed'; reason: string }
+  }
+  'sshVault.importServers': {
+    params: { candidates: SshImportCandidate[]; options?: SshBatchImportOptions }
+    result: { imported: ManagedSshServer[]; skipped: string[] }
+  }
+  'sshVault.queryAudit': { params: { query?: SshAuditQuery }; result: SshAuditRecord[] }
+  'sshVault.exportAudit': { params: undefined; result: string }
 }
 
 export type HostAdminMethod = keyof HostAdminContract
@@ -751,6 +824,19 @@ const METHODS: Record<HostAdminMethod, true> = {
   'artifacts.printPdf': true,
   'host.report': true,
   'host.submitReport': true,
+  'account.attach': true,
+  'sshVault.get': true,
+  'sshVault.setEnabled': true,
+  'sshVault.upsertServer': true,
+  'sshVault.bulkUpdateServers': true,
+  'sshVault.deleteServers': true,
+  'sshVault.trustHostKeys': true,
+  'sshVault.upsertCredential': true,
+  'sshVault.deleteCredential': true,
+  'sshVault.discoverConfig': true,
+  'sshVault.importServers': true,
+  'sshVault.queryAudit': true,
+  'sshVault.exportAudit': true,
 }
 
 export function isHostAdminMethod(method: string): method is HostAdminMethod {
@@ -771,6 +857,7 @@ export type HostAdminEvent =
   | { type: 'updates.changed'; status: UpdateStatus }
   | { type: 'diagnostics.changed'; status: DiagnosticsStatus }
   | { type: 'themes.changed'; themes: HostThemes }
+  | { type: 'sshVault.changed'; snapshot: SshVaultSnapshot }
   | { type: 'attention'; attention: HostAttention }
 
 /** How a device joined the host: a pairing code, the account, SSH, or a host it added in turn. */
@@ -792,6 +879,7 @@ const EVENTS: Record<HostAdminEvent['type'], true> = {
   'updates.changed': true,
   'diagnostics.changed': true,
   'themes.changed': true,
+  'sshVault.changed': true,
   attention: true,
 }
 

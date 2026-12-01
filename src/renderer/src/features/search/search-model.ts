@@ -9,6 +9,8 @@ import type { SettingsSection } from '@renderer/stores/view'
 
 export type SearchKind =
   | 'session'
+  | 'task'
+  | 'workflow'
   | 'conversation'
   | 'artifact'
   | 'routine'
@@ -20,6 +22,7 @@ export type SearchKind =
 export type SearchAction =
   | 'newSession'
   | 'newBot'
+  | 'newWorkflow'
   | 'openProject'
   | 'openOverview'
   | 'openUsage'
@@ -35,6 +38,7 @@ export type SearchAction =
 export const SEARCH_ACTIONS: readonly SearchAction[] = [
   'newSession',
   'newBot',
+  'newWorkflow',
   'openProject',
   'openOverview',
   'openUsage',
@@ -49,11 +53,21 @@ export const SEARCH_ACTIONS: readonly SearchAction[] = [
 ]
 
 export type SearchScope =
-  'all' | 'sessions' | 'conversations' | 'artifacts' | 'routines' | 'projects' | 'settings'
+  | 'all'
+  | 'sessions'
+  | 'tasks'
+  | 'workflows'
+  | 'conversations'
+  | 'artifacts'
+  | 'routines'
+  | 'projects'
+  | 'settings'
 
 export const SCOPES: readonly SearchScope[] = [
   'all',
   'sessions',
+  'tasks',
+  'workflows',
   'conversations',
   'artifacts',
   'routines',
@@ -63,6 +77,8 @@ export const SCOPES: readonly SearchScope[] = [
 
 const SCOPE_KIND: Record<Exclude<SearchScope, 'all'>, SearchKind> = {
   sessions: 'session',
+  tasks: 'task',
+  workflows: 'workflow',
   conversations: 'conversation',
   artifacts: 'artifact',
   routines: 'routine',
@@ -73,6 +89,8 @@ const SCOPE_KIND: Record<Exclude<SearchScope, 'all'>, SearchKind> = {
 /** The order of the groups while All shows matches. */
 const GROUP_ORDER: readonly SearchKind[] = [
   'session',
+  'task',
+  'workflow',
   'conversation',
   'artifact',
   'routine',
@@ -83,7 +101,7 @@ const GROUP_ORDER: readonly SearchKind[] = [
 ]
 
 /** The kinds the empty All view lists as Recent; the rest have no recency worth ranking. */
-const RECENT_KINDS: ReadonlySet<SearchKind> = new Set(['session', 'artifact', 'routine'])
+const RECENT_KINDS: ReadonlySet<SearchKind> = new Set(['session', 'task', 'artifact', 'routine'])
 
 /** Rows of Recent, the empty All view. */
 export const RECENT_LIMIT = 6
@@ -115,6 +133,20 @@ export type SearchEntry = EntryBase &
         projectPath: string
         agentId: AgentId
         hostId: string | null
+      }
+    | {
+        kind: 'task'
+        taskId: string
+        workflowName: string
+        running: boolean
+        needsYou: boolean
+        hostId: string | null
+      }
+    | {
+        kind: 'workflow'
+        workflowId: string
+        hostId: string | null
+        editable: boolean
       }
     | {
         /** A session found by what was said in it; the host matched it, not the haystack. */
@@ -273,6 +305,8 @@ export function runSearch(
   const counts: Record<SearchScope, number> = {
     all: found.length,
     sessions: byKind.get('session')?.length ?? 0,
+    tasks: byKind.get('task')?.length ?? 0,
+    workflows: byKind.get('workflow')?.length ?? 0,
     conversations: byKind.get('conversation')?.length ?? 0,
     artifacts: byKind.get('artifact')?.length ?? 0,
     routines: byKind.get('routine')?.length ?? 0,

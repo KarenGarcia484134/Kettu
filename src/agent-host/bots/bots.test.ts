@@ -392,7 +392,9 @@ describe('BotManager & BotTools', () => {
     const preamble = await manager.mainContextPreamble(bot.id)
     expect(preamble).toContain('<kettu-bot-context>')
     expect(preamble).toContain('dedicated scratch workspace')
-    expect(preamble).toContain('dispatch_bot_session')
+    expect(preamble).toContain('list_targets')
+    expect(preamble).toContain('start_session')
+    expect(preamble).toContain('read_bot_work')
 
     // Updating role instructions marks the existing main session dirty for hidden wire refresh.
     await manager.update(bot.id, { roleMarkdown: 'Focus on P0 bugs first.' })
@@ -3219,5 +3221,62 @@ describe('BotManager & BotTools', () => {
     // Seeing the main session directly via SessionManager clears unread as well.
     await manager.onSessionSeen(sessionId)
     expect((await manager.get(bot.id)).unread).toBe(false)
+  })
+
+  it('persists ownerPermissionMode, forwards mode/serviceTier for owner dispatches, and keeps external channels locked to Bot scope', async () => {
+    const bot = await manager.create({
+      name: 'Owner Ops Bot',
+      handle: 'ownerops',
+      agentId: 'codex',
+      scope: { level: 'edit', web: false },
+      ownerPermissionMode: 'full-access',
+    })
+    expect(bot.ownerPermissionMode).toBe('full-access')
+    expect((await manager.get(bot.id)).ownerPermissionMode).toBe('full-access')
+
+    // Local owner dispatch (default source.kind = 'main') forwards permissionMode, mode, and serviceTier.
+    await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Owner local full-access',
+      prompt: 'Run full migration',
+      agentId: 'codex',
+      mode: 'agent-full-access',
+      serviceTier: 'fast',
+    })
+    expect(sessions.bridge.createWorkSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        permissionMode: 'full-access',
+        mode: 'agent-full-access',
+        options: { service_tier: 'fast' },
+      }),
+    )
+
+    // External channel dispatch MUST ignore ownerPermissionMode and requested mode, staying locked to scope.
+    await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Channel external task',
+      prompt: 'Answer user question',
+      agentId: 'codex',
+      mode: 'full-access',
+      serviceTier: 'fast',
+      source: {
+        kind: 'channel',
+        sessionId: 'chan-thread-1',
+        channelKey: 'plugin:tg:chat-99',
+        channelTitle: 'Telegram',
+      },
+    })
+    const lastWorkCall = vi.mocked(sessions.bridge.createWorkSession).mock.calls.at(-1)?.[0]
+    expect(lastWorkCall?.permissionMode).toBeUndefined()
+    expect(lastWorkCall?.mode).toBeUndefined()
+    expect(lastWorkCall?.options).toEqual({ service_tier: 'fast' })
+
+    // Updating ownerPermissionMode back to null clears it cleanly.
+    const cleared = await manager.update(bot.id, { ownerPermissionMode: null })
+    expect(cleared.ownerPermissionMode).toBeUndefined()
   })
 })

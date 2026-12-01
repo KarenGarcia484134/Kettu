@@ -83,6 +83,7 @@ import {
 import { marketPublishedChanged } from '@renderer/stores/market-published'
 import { loadKettuCommands } from '@renderer/stores/kettu-commands'
 import { loadPluginSurfaces, pluginSurfacesChanged } from '@renderer/stores/plugin-surfaces'
+import { receiveSshLeases, receiveSshVault } from '@renderer/stores/ssh-vault'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
 import { loadPluginRefs } from '@renderer/stores/plugin-refs'
 import { memoryChanged } from '@renderer/stores/memory'
@@ -158,12 +159,6 @@ import {
 } from '@renderer/features/settings/host-requests'
 import { goneHosts, hostListed, initHostSessions } from './host-sessions'
 import { followWindowTitle } from './window-title'
-import {
-  handleCrossHostGone,
-  handleCrossHostOpened,
-  handleCrossHostSessionRemoved,
-  initCrossHostDelegationTracker,
-} from '@renderer/features/session/cross-host-delegation-tracker'
 
 /** Refreshes a host's plugin-backed commands, roles, surfaces and link/mention refs. */
 export function refreshHostPlugins(
@@ -220,7 +215,6 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       forgetViewers(event.sessionId)
       forgetSessionBrowserTabs(event.sessionId)
       if (!preparedRemoved(event.sessionId)) sessionRemoved(event.sessionId)
-      handleCrossHostSessionRemoved(event.sessionId)
       if (hostId !== null) forgetSessionHost(event.sessionId)
       return
     case 'session.returned':
@@ -384,6 +378,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       break
     case 'market.publishedChanged':
       marketPublishedChanged(null)
+      break
+    case 'ssh.leases':
+      receiveSshLeases(null, event.leases)
       break
   }
 }
@@ -556,6 +553,7 @@ export function bootstrap(): Promise<unknown> {
   document.documentElement.dataset.client = window.kettu.client
   const agents = window.kettu.agents
   agents.onEvent((event) => onHostEvent(event))
+  window.kettu.sshVault?.onChanged((snapshot) => receiveSshVault(null, snapshot))
   agents.onConnection((state) => {
     useConnectionStore.setState({ agentHost: state })
     // The host keeps the session through the drop: nothing is read again.
@@ -638,7 +636,6 @@ export function bootstrap(): Promise<unknown> {
     initHosts()
     initFleetUpdates()
     void loadHosts()
-    initCrossHostDelegationTracker()
     initHostSessions({
       event: (hostId, event) => onHostEvent(event, hostId),
       opened: (hostId) => {
@@ -660,7 +657,6 @@ export function bootstrap(): Promise<unknown> {
         void loadAutoFixSnapshot(hostId)
         rewatchFiles(hostId)
         if (waitingSessions.size > 0) closeUnlistedPanes(waitingSessions)
-        handleCrossHostOpened(hostId)
       },
       closed: (hostId) => {
         clearHostSessionBrowserTabs(hostId)
@@ -672,10 +668,6 @@ export function bootstrap(): Promise<unknown> {
         fleetHostClosed(hostId)
         gitHostClosed(hostId)
         autoFixHostClosed(hostId)
-        const hosts = useHostsStore.getState().status?.hosts ?? null
-        if (goneHosts([hostId], hosts).length > 0) {
-          handleCrossHostGone(hostId)
-        }
       },
       resync: (hostId) => rewatchAll((sessionId) => sessionHost(sessionId) === hostId),
     })

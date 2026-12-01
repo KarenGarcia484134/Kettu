@@ -16,6 +16,12 @@ import {
   type WorktreeRepositoryRecord,
 } from '@shared/git'
 import { isBotRequestSourceKind, type BotSessionRef } from '@shared/bots'
+import type { RemoteStarterRef } from '@shared/host-dispatch'
+import {
+  isTaskPermissionPolicy,
+  isWorkflowPermissionMode,
+  type TaskPermissionPolicy,
+} from '@shared/permission-modes'
 import { parseProjectIcon, type ProjectIcon } from '@shared/project-icon'
 import type { SessionTaskRef } from '@shared/workflow'
 import {
@@ -26,6 +32,8 @@ import {
   type AgentId,
   type PromptCache,
   type QueuedPrompt,
+  type SessionInterrupted,
+  type SessionInterruptedReason,
   type UserContent,
 } from '@shared/thread'
 import {
@@ -420,6 +428,15 @@ export interface SessionRecord {
   origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work'
   routine?: RoutineRef // a routine's run, when origin is 'routine'
   task?: SessionTaskRef // a workflow step's session, when origin is 'task'
+  /** Persisted session-scoped auto-allow for Kettu-gated Pi workflow step sessions across revivals. */
+  sessionAlwaysAllow?: true
+  /**
+   * Persisted task/routine/owner-bot permission policy ceiling so sub-sessions started from this
+   * session inherit the right ceiling even after an idle release or host restart.
+   */
+  permissionPolicy?: TaskPermissionPolicy
+  /** Whether a routine session is allowed to spawn sub-sessions via `start_session`. */
+  routineAllowSubsessions?: boolean
   bot?: BotSessionRef // Owning Bot metadata for bot_main and bot_work sessions
   description: string | null
   branch: string | null
@@ -435,6 +452,8 @@ export interface SessionRecord {
   /** Archived alone: the sub-sessions it left in the list, which restoring it puts back under it. */
   leftSubSessions?: string[]
   startedBy?: string // the session whose agent started it through start_session, or `plugin:<id>`
+  /** 跨主机派生来源标识；存在时表示该会话是远端主机派生的叶子节点，禁止再跨机套娃。 */
+  remoteStartedBy?: RemoteStarterRef
   configDir?: string // the configuration folder picked for its agent when it was created
   pullRequests?: string[] // the pull requests it opened, oldest first, by their github.com URL
   dismissedReferences?: string[] // GitHub PR/issue/stack URLs the user detached from this session
@@ -503,6 +522,8 @@ export interface SessionRecord {
   imported?: true
   /** True once the session has recorded at least one conversation message or dispatch card. */
   hasMessages?: true
+  /** Set when an actively running turn was interrupted by a host restart, update, or crash. */
+  interrupted?: SessionInterrupted
 }
 
 /** An edit from a message, until the next send cuts the agent's own session or Put back undoes it. */
@@ -710,6 +731,16 @@ function routineOf(value: unknown): Routine | null {
     }
     options.push({ id: option.id, value: option.value })
   }
+  if (
+    value.permissionMode !== undefined &&
+    value.permissionMode !== null &&
+    !isWorkflowPermissionMode(value.permissionMode)
+  ) {
+    return null
+  }
+  if (value.allowSubsessions !== undefined && typeof value.allowSubsessions !== 'boolean') {
+    return null
+  }
   return {
     id,
     name,
@@ -720,6 +751,8 @@ function routineOf(value: unknown): Routine | null {
     options,
     trigger: { kind: 'schedule', schedule: value.trigger.schedule },
     scope: value.scope,
+    ...(value.permissionMode !== undefined ? { permissionMode: value.permissionMode } : {}),
+    ...(value.allowSubsessions !== undefined ? { allowSubsessions: value.allowSubsessions } : {}),
     timeLimitMinutes: value.timeLimitMinutes,
     keptRunSessions,
     enabled: value.enabled,
@@ -745,6 +778,27 @@ export function parseRoutinesFile(data: Record<string, unknown>): RoutinesFile |
 export interface ReturnedFile {
   version: 1
   messages: { sessionId: string | null; content: UserContent[]; at: number }[]
+}
+
+/** One user session actively executing a turn when the host last snapshotted running state. */
+export interface RunningSessionSnapshot {
+  sessionId: string
+  /** Epoch ms when the turn started, or when it was last recorded active. */
+  startedAt: number
+  /** True when the turn was awaiting user approval or input. */
+  waitingForUser: boolean
+}
+
+/**
+ * Persisted live snapshot of actively running user sessions so a subsequent launch can identify
+ * turns interrupted by a graceful quit/restart, update relaunch, or unexpected crash.
+ */
+export interface RunningSessionsFile {
+  version: 1
+  updatedAt: number
+  /** True only when written during `SessionManager.shutdown()`, distinguishing restart from crash. */
+  gracefulShutdown: boolean
+  sessions: RunningSessionSnapshot[]
 }
 
 /** Agent processes, and what they left behind, not yet seen gone; the next host stops them. */
@@ -988,7 +1042,9 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
     lastTurn: {
       reason: value.reason as LastTurn['reason'],
       endedAt: value.endedAt,
-      ...(typeof value.workedMs === 'number' && Number.isFinite(value.workedMs) && value.workedMs >= 0
+      ...(typeof value.workedMs === 'number' &&
+      Number.isFinite(value.workedMs) &&
+      value.workedMs >= 0
         ? { workedMs: value.workedMs }
         : {}),
       ...(typeof value.changedFiles === 'number' &&
@@ -1311,6 +1367,18 @@ function sessionFoldersOf(value: unknown): { folders?: string[] } {
   return folders.length > 1 ? { folders } : {}
 }
 
+function parseRemoteStarter(value: unknown): RemoteStarterRef | null {
+  if (!isRecord(value)) return null
+  if (!isString(value.hostId) || value.hostId === '') return null
+  if (!isString(value.sessionId) || value.sessionId === '') return null
+  const hostName = isString(value.hostName) && value.hostName !== '' ? value.hostName : undefined
+  return {
+    hostId: value.hostId,
+    sessionId: value.sessionId,
+    ...(hostName !== undefined ? { hostName } : {}),
+  }
+}
+
 export function parseSessionsFile(data: Record<string, unknown>): SessionsFile | string {
   if (!Array.isArray(data.sessions)) return 'sessions is not a list'
   const sessions: SessionRecord[] = []
@@ -1360,6 +1428,13 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       origin: item.origin,
       ...routineRefOf(item.routine),
       ...taskRefOf(item.task),
+      ...(item.sessionAlwaysAllow === true ? { sessionAlwaysAllow: true as const } : {}),
+      ...(isTaskPermissionPolicy(item.permissionPolicy)
+        ? { permissionPolicy: item.permissionPolicy }
+        : {}),
+      ...(typeof item.routineAllowSubsessions === 'boolean'
+        ? { routineAllowSubsessions: item.routineAllowSubsessions }
+        : {}),
       ...botRefOf(item.bot),
       description: item.description,
       branch: item.branch,
@@ -1373,6 +1448,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
       ...leftSubSessionsOf(item.leftSubSessions),
       ...(isString(item.startedBy) ? { startedBy: item.startedBy } : {}),
+      ...(parseRemoteStarter(item.remoteStartedBy)
+        ? { remoteStartedBy: parseRemoteStarter(item.remoteStartedBy)! }
+        : {}),
       ...(isString(item.configDir) && item.configDir !== '' ? { configDir: item.configDir } : {}),
       ...pullRequestsOf(item.pullRequests),
       ...dismissedReferencesOf(item.dismissedReferences),
@@ -1410,6 +1488,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         : {}),
       ...(item.imported === true ? { imported: true as const } : {}),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
+      ...interruptedOf(item.interrupted),
     })
   }
   return {
@@ -1774,6 +1853,88 @@ function leftSubSessionsOf(value: unknown): { leftSubSessions?: string[] } {
   if (!Array.isArray(value)) return {}
   const ids = [...new Set(value.filter((id): id is string => isString(id) && id !== ''))]
   return ids.length > 0 ? { leftSubSessions: ids } : {}
+}
+
+const INTERRUPTED_REASONS: ReadonlySet<unknown> = new Set<SessionInterruptedReason>([
+  'update',
+  'restart',
+  'crash',
+])
+
+function interruptedOf(value: unknown): { interrupted?: SessionInterrupted } {
+  if (!isRecord(value)) return {}
+  if (!isTime(value.at) || !INTERRUPTED_REASONS.has(value.reason)) return {}
+  const waitingForUser = value.waitingForUser === true ? true : undefined
+  const fromVersion =
+    isString(value.fromVersion) && value.fromVersion !== '' && value.fromVersion.length <= 256
+      ? value.fromVersion
+      : undefined
+  return {
+    interrupted: {
+      at: value.at,
+      reason: value.reason as SessionInterruptedReason,
+      ...(waitingForUser ? { waitingForUser } : {}),
+      ...(fromVersion ? { fromVersion } : {}),
+    },
+  }
+}
+
+const RUNNING_SESSIONS_VERSION = 1
+const RUNNING_SESSIONS_MIGRATIONS: Record<number, Migration> = {}
+const RUNNING_SESSIONS_MAX = 200
+
+export function parseRunningSessionsFile(
+  data: Record<string, unknown>,
+): RunningSessionsFile | string {
+  if (!Array.isArray(data.sessions)) return 'sessions is not a list'
+  const updatedAt = isTime(data.updatedAt) ? data.updatedAt : 0
+  const gracefulShutdown = data.gracefulShutdown === true
+  const byId = new Map<string, RunningSessionSnapshot>()
+  for (const item of data.sessions) {
+    if (
+      !isRecord(item) ||
+      !isString(item.sessionId) ||
+      item.sessionId === '' ||
+      item.sessionId.length > 256 ||
+      typeof item.waitingForUser !== 'boolean'
+    ) {
+      continue
+    }
+    const startedAt = isTime(item.startedAt) ? item.startedAt : updatedAt
+    const existing = byId.get(item.sessionId)
+    if (existing) {
+      if (item.waitingForUser) existing.waitingForUser = true
+      if (startedAt > existing.startedAt) existing.startedAt = startedAt
+    } else if (byId.size < RUNNING_SESSIONS_MAX) {
+      byId.set(item.sessionId, {
+        sessionId: item.sessionId,
+        startedAt,
+        waitingForUser: item.waitingForUser,
+      })
+    }
+  }
+  return {
+    version: 1,
+    updatedAt,
+    gracefulShutdown,
+    sessions: [...byId.values()],
+  }
+}
+
+export function runningSessionsFile(
+  userDataPath: string,
+  log: LogFn,
+): JsonFile<RunningSessionsFile> {
+  return new JsonFile<RunningSessionsFile>({
+    file: path.join(userDataPath, 'state', 'running-sessions.json'),
+    version: RUNNING_SESSIONS_VERSION,
+    migrations: RUNNING_SESSIONS_MIGRATIONS,
+    parse: parseRunningSessionsFile,
+    empty: () => ({ version: 1, updatedAt: 0, gracefulShutdown: false, sessions: [] }),
+    log,
+    // Written immediately on active turn transitions so a hard crash retains the latest snapshot.
+    debounceMs: 0,
+  })
 }
 
 export function sessionsFile(userDataPath: string, log: LogFn): JsonFile<SessionsFile> {
