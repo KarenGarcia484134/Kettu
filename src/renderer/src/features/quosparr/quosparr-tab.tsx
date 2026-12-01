@@ -11,11 +11,14 @@ import type { AgentId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
+import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { tokens as formatTokens } from '@renderer/lib/format'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
+import type { LimitView } from '@renderer/lib/plan-limit'
 import { useNow } from '@renderer/lib/use-now'
 import { useHostScope } from '@renderer/stores/host-scope'
 import './quosparr.css'
@@ -51,6 +54,7 @@ interface Copy {
   updatedAgo: (text: string) => string
   kpiProviders: string
   kpiLowest: string
+  kpiHighestUsed: string
   kpiCost: string
   kpiReset: string
   available: string
@@ -91,6 +95,7 @@ const ZH: Copy = {
   updatedAgo: (text) => `更新于 ${text}`,
   kpiProviders: '可用服务商',
   kpiLowest: '最低剩余额度',
+  kpiHighestUsed: '最高已用额度',
   kpiCost: 'API 等价成本',
   kpiReset: '重置点数 / 今日重置',
   available: '可用',
@@ -132,6 +137,7 @@ const EN: Copy = {
   updatedAgo: (text) => `Updated ${text}`,
   kpiProviders: 'Active providers',
   kpiLowest: 'Lowest remaining',
+  kpiHighestUsed: 'Highest used',
   kpiCost: 'API-equivalent cost',
   kpiReset: 'Reset credits / Today',
   available: 'Available',
@@ -178,13 +184,27 @@ function toneForRemaining(remainingPercent: number): Tone {
   return 'ok'
 }
 
+function normalizedQuota(
+  window: Pick<QuosparrQuotaWindow, 'remainingPercent' | 'usedPercent'>,
+): { used: number; remaining: number } | null {
+  const rawUsed = Number.isFinite(window.remainingPercent)
+    ? 100 - window.remainingPercent
+    : Number.isFinite(window.usedPercent)
+      ? window.usedPercent
+      : null
+  if (rawUsed === null) return null
+  const used = Math.max(0, Math.min(100, Math.round(rawUsed)))
+  return { used, remaining: 100 - used }
+}
+
 function lowestRemaining(provider: QuosparrProvider): { percent: number; title: string } | null {
   if (provider.availability !== 'available') return null
   let best: { percent: number; title: string } | null = null
   for (const item of provider.quota) {
-    if (item.valueText || !Number.isFinite(item.remainingPercent)) continue
-    const pct = Math.max(0, Math.min(100, Math.round(item.remainingPercent)))
-    if (!best || pct < best.percent) best = { percent: pct, title: item.title }
+    if (item.valueText) continue
+    const norm = normalizedQuota(item)
+    if (!norm) continue
+    if (!best || norm.remaining < best.percent) best = { percent: norm.remaining, title: item.title }
   }
   return best
 }
@@ -248,6 +268,11 @@ function availabilityText(availability: QuosparrProvider['availability'], copy: 
   }
 }
 
+function displayedPercent(normalizedRemaining: number, view: LimitView): number {
+  const remaining = Math.max(0, Math.min(100, normalizedRemaining))
+  return view === 'used' ? 100 - remaining : remaining
+}
+
 function orderedProviders(providers: readonly QuosparrProvider[]): QuosparrProvider[] {
   return [...providers].sort((a, b) => {
     const aAvail = a.availability === 'available' ? 0 : 1
@@ -268,6 +293,7 @@ function QuosparrView({ hostId, away }: { hostId: string | null; away: boolean }
   const zh = currentLocale() === 'zh-CN'
   const copy = zh ? ZH : EN
   const now = useNow()
+  const limitView = useLimitView()
 
   const [data, setData] = useState<QuosparrReadResult | null>(null)
   const [loading, setLoading] = useState(true)
@@ -474,7 +500,7 @@ function QuosparrView({ hostId, away }: { hostId: string | null; away: boolean }
                   <span className="k-q__pill-pct">{bal}</span>
                 ) : low ? (
                   <span className="k-q__pill-pct" data-tone={tone}>
-                    {low.percent}%
+                    {displayedPercent(low.percent, limitView)}%
                   </span>
                 ) : null}
               </button>
@@ -489,6 +515,7 @@ function QuosparrView({ hostId, away }: { hostId: string | null; away: boolean }
               <span>{stale ? copy.stale : copy.updatedAgo(relativeUpdated || '—')}</span>
             </span>
           )}
+          <LimitViewSwitch />
           <button
             type="button"
             className="k-q__refresh"
@@ -542,12 +569,14 @@ function QuosparrView({ hostId, away }: { hostId: string | null; away: boolean }
               </div>
 
               <div className="k-q__kpi">
-                <span className="k-q__kpi-label">{copy.kpiLowest}</span>
+                <span className="k-q__kpi-label">
+                  {limitView === 'used' ? copy.kpiHighestUsed : copy.kpiLowest}
+                </span>
                 <span
                   className="k-q__kpi-value"
                   data-tone={summary.lowest ? toneForRemaining(summary.lowest.percent) : undefined}
                 >
-                  {summary.lowest ? `${summary.lowest.percent}%` : '—'}
+                  {summary.lowest ? `${displayedPercent(summary.lowest.percent, limitView)}%` : '—'}
                 </span>
                 <span className="k-q__kpi-sub">{summary.lowest?.label ?? copy.noQuota}</span>
               </div>
@@ -596,6 +625,7 @@ function QuosparrView({ hostId, away }: { hostId: string | null; away: boolean }
                   now={now}
                   zh={zh}
                   copy={copy}
+                  limitView={limitView}
                 />
               ))}
             </div>
@@ -647,11 +677,13 @@ function ProviderCard({
   now,
   zh,
   copy,
+  limitView,
 }: {
   provider: QuosparrProvider
   now: number
   zh: boolean
   copy: Copy
+  limitView: LimitView
 }) {
   const [pickedDay, setPickedDay] = useState<number | null>(null)
   const agent = AGENT_ID[provider.provider]
@@ -700,11 +732,25 @@ function ProviderCard({
       {provider.quota.length > 0 ? (
         <div className="k-q__windows">
           {standard.map((q) => (
-            <QuotaBar key={`${q.source}:${q.title}`} window={q} now={now} zh={zh} copy={copy} />
+            <QuotaBar
+              key={`${q.source}:${q.title}`}
+              window={q}
+              now={now}
+              zh={zh}
+              copy={copy}
+              limitView={limitView}
+            />
           ))}
           {standard.length > 0 && modelSpecific.length > 0 && <div className="k-q__divider" />}
           {modelSpecific.map((q) => (
-            <QuotaBar key={`${q.source}:${q.title}`} window={q} now={now} zh={zh} copy={copy} />
+            <QuotaBar
+              key={`${q.source}:${q.title}`}
+              window={q}
+              now={now}
+              zh={zh}
+              copy={copy}
+              limitView={limitView}
+            />
           ))}
         </div>
       ) : (
@@ -766,15 +812,18 @@ function QuotaBar({
   now,
   zh,
   copy,
+  limitView,
 }: {
   window: QuosparrQuotaWindow
   now: number
   zh: boolean
   copy: Copy
+  limitView: LimitView
 }) {
   const isRelay = Boolean(q.valueText)
-  const remaining = Math.max(0, Math.min(100, Math.round(q.remainingPercent)))
-  const tone = isRelay ? 'ok' : toneForRemaining(remaining)
+  const norm = isRelay ? null : normalizedQuota(q)
+  const shown = norm ? (limitView === 'used' ? norm.used : norm.remaining) : null
+  const tone = isRelay || !norm ? 'ok' : toneForRemaining(norm.remaining)
   const resetMs = Date.parse(q.resetsAt ?? '')
   const resetText = Number.isFinite(resetMs)
     ? resetMs <= now
@@ -791,21 +840,21 @@ function QuotaBar({
         <span className="k-q__win-right">
           {resetText && <span className="k-q__win-reset">{resetText}</span>}
           <span className="k-q__win-pct" data-tone={tone}>
-            {q.valueText ?? `${remaining}%`}
+            {q.valueText ?? (shown !== null ? `${shown}%` : '—')}
           </span>
         </span>
       </div>
-      {!isRelay && (
+      {!isRelay && shown !== null && (
         <div
           className="k-q__track"
           role="progressbar"
-          aria-valuenow={remaining}
+          aria-valuenow={shown}
           aria-valuemax={100}
         >
           <div
             className="k-q__fill"
             data-tone={tone}
-            style={{ transform: `scaleX(${remaining / 100})` }}
+            style={{ transform: `scaleX(${shown / 100})` }}
           />
         </div>
       )}

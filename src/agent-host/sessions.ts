@@ -1028,6 +1028,8 @@ interface Live {
   attaching: Promise<AgentConnection> | null
   /** Teardown of a stale or unresponsive connection that the next attach waits on. */
   detaching: Promise<void> | null
+  /** This start needs the next process, so it does not keep the old process alive. */
+  waitingForAccountSwitch?: boolean
   /** Set while the session's tree closes, so no late update brings a child back. */
   closing: boolean
   /** Set while a native branch switch is in progress for this session. */
@@ -2123,6 +2125,9 @@ export class SessionManager {
     let count = 0
     for (const live of this.live.values()) {
       if (!includePrepared && live.prepared) continue
+      if (live.waitingForAccountSwitch) continue
+      if (!live.connection && !live.detaching && live.thread.session.status === 'auth_required')
+        continue
       if (live.record.agentId === agentId && CONNECTED.has(live.thread.session.status)) count++
     }
     return count
@@ -6521,6 +6526,19 @@ export class SessionManager {
     }
   }
 
+  private async readyForSession(live: Live): Promise<AgentRuntime> {
+    const { agents } = this.deps
+    const { agentId } = live.record
+    try {
+      return await agents.ensureReady(agentId, () => {
+        live.waitingForAccountSwitch = true
+        agents.sessionsChanged(agentId)
+      })
+    } finally {
+      live.waitingForAccountSwitch = false
+    }
+  }
+
   /**
    * What an attach of the session hands its agent: the Marketplace's skills, Kettu's own with them
    * while the session reaches Kettu's server, the MCP servers, the artifacts service to an agent
@@ -7251,7 +7269,7 @@ export class SessionManager {
     const folder = workDir(live.record)
     switch (effect.kind) {
       case 'limit':
-        this.deps.agents.setLimit(agentId, effect.limit)
+        this.deps.agents.setLimit(agentId, effect.limit, live.connection)
         break
       case 'limits-allowed':
         this.deps.agents.allowLimits(agentId)
@@ -8506,7 +8524,7 @@ export class SessionManager {
   private async runPrepare(live: Live, picks: Record<string, string | boolean>): Promise<void> {
     const { agentId } = live.record
     const gone = (): boolean => live.closing || this.live.get(live.id) !== live
-    const runtime = await this.deps.agents.ensureReady(agentId)
+    const runtime = await this.readyForSession(live)
     void this.removeLeftovers(runtime)
     if (gone()) throw removedWhileStarting()
     let setup
@@ -8766,10 +8784,12 @@ export class SessionManager {
   }
 
   private async openNew(live: Live): Promise<void> {
+    const { agents } = this.deps
+    const { agentId } = live.record
     const gone = (): boolean => live.closing || this.live.get(live.id) !== live
     let runtime: AgentRuntime
     try {
-      runtime = await this.deps.agents.ensureReady(live.record.agentId)
+      runtime = await this.readyForSession(live)
     } catch (error) {
       // Its failure, such as the agent's exit, no longer belongs to a session that went meanwhile.
       if (gone()) throw removedWhileStarting()
@@ -8790,12 +8810,20 @@ export class SessionManager {
       if (failed.code === 'auth_required' && live.first) this.signInNotice(live, failed)
       throw failed
     }
-    if (live.startedMode) this.holdStartedMode(live, setup.config)
     if (gone()) {
       // It never reached the index, so the agent's new session goes the way a hidden one does.
       await this.removeUnlisted(live.id, runtime, setup.sessionId)
       throw removedWhileStarting()
     }
+    if (
+      !this.stopped &&
+      (agents.runtime(agentId) !== runtime || agents.isDrainingAccountSwitch(agentId))
+    ) {
+      await this.removeUnlisted(live.id, runtime, setup.sessionId)
+      if (live.releaseAfterIdle === ACCOUNT_CHANGED_REASON) live.releaseAfterIdle = null
+      return this.openNew(live)
+    }
+    if (live.startedMode) this.holdStartedMode(live, setup.config)
     if (this.stopped) {
       // The quit ran while `session/new` was pending: the message waits in its queue and the
       // session goes into the index and the thread store as the quit closes them.
@@ -8817,7 +8845,6 @@ export class SessionManager {
     this.attach(live, runtime.connection)
     this.attachedOn(live, setup.harnessVersion, false)
     live.failure = null
-    const { agentId } = live.record
     // The cache names options the agent may fail to report on start, so read it before `started`.
     const cached = this.deps.options?.get(agentId)?.config ?? []
     const own = setup.config
@@ -9313,6 +9340,7 @@ export class SessionManager {
         this.deps.events.attention(live.id, 'error', this.titleOf(live), mapped.message)
     }
     this.touch(live.id)
+    this.deps.agents.sessionsChanged(live.record.agentId)
     return mapped
   }
 
@@ -9503,7 +9531,7 @@ export class SessionManager {
     this.touch(live.id)
     let runtime: AgentRuntime
     try {
-      runtime = await this.deps.agents.ensureReady(live.record.agentId)
+      runtime = await this.readyForSession(live)
     } catch (error) {
       throw this.failStart(live, error, { action: 'load' })
     }
@@ -9945,6 +9973,7 @@ export class SessionManager {
     const waits: Promise<void>[] = []
     for (const live of [...this.live.values()]) {
       if (live.record.agentId !== agentId || live.record.origin === 'subagent') continue
+      if (live.waitingForAccountSwitch) continue
       if (live.prepared) {
         waits.push(this.dropPrepared(live).catch(() => {}))
         continue
@@ -10007,13 +10036,15 @@ export class SessionManager {
       const children = this.descendants(live.id, 'subagent')
       if (children.length > 0) await this.closeAll(children, true).catch(() => {})
       await parent
-      this.deps.agents.sessionsChanged(live.record.agentId)
     })()
     live.detaching = tracked
     try {
       await tracked
     } finally {
-      if (live.detaching === tracked) live.detaching = null
+      if (live.detaching === tracked) {
+        live.detaching = null
+        this.deps.agents.sessionsChanged(live.record.agentId)
+      }
     }
   }
 
@@ -10159,7 +10190,12 @@ export class SessionManager {
     if (live.background) return 'background'
     if (live.scheduled > 0) return 'scheduled'
     if (waitingCount(live) > 0) return 'waiting'
-    if (this.contextRuns.has(live.id)) return 'context'
+    if (
+      this.contextRuns.has(live.id) &&
+      !this.deps.agents.isDrainingAccountSwitch(live.record.agentId)
+    ) {
+      return 'context'
+    }
     if (this.sideRuns.has(live.id)) return 'side question'
     const [first] = this.workingSubagents(live)
     if (first) return first.waiting ? 'subagent waiting' : 'subagent'
@@ -10806,7 +10842,7 @@ export class SessionManager {
   ): Promise<AgentConnection> {
     const { record } = live
     const own = live.thread.session.config
-    const runtime = await this.deps.agents.ensureReady(record.agentId)
+    const runtime = await this.readyForSession(live)
     const caps = runtime.init.capabilities
     const { connection } = runtime
     // A takeover's agent opens its own session at the values chosen for it, not the session's.
@@ -11264,13 +11300,23 @@ export class SessionManager {
   private async readContext(sessionId: string): Promise<ContextBreakdown | null> {
     const live = this.live.get(sessionId)
     const record = live?.record ?? this.recordOf(sessionId)
-    if (!this.deps.agents.hasContext(record.agentId) || record.origin === 'subagent') return null
+    const { agents } = this.deps
+    if (
+      !agents.hasContext(record.agentId) ||
+      record.origin === 'subagent' ||
+      agents.isDrainingAccountSwitch(record.agentId)
+    ) {
+      return null
+    }
     const status = live?.thread.session.status ?? 'closed'
     // A starting session has no query to read yet. A running one can be read when its connection
     // answers directly, as Claude Code's does; a report in a fork waits for the turn to end.
     if (status === 'starting') throw busyError(status)
     const revision = live?.contextRevision
     const usageVersionAtStart = live?.usageVersion
+    const runtime = await agents.ensureReady(record.agentId, false)
+    if (!runtime || agents.isDrainingAccountSwitch(record.agentId)) return null
+    if (live && !this.contextCurrent(live)) return null
     if (live && this.contextCurrent(live)) {
       const previous = live.thread.session.context
       this.update(live, {
@@ -11282,8 +11328,6 @@ export class SessionManager {
         },
       })
     }
-    const runtime = await this.deps.agents.ensureReady(record.agentId)
-    if (live && !this.contextCurrent(live)) return null
     const { connection } = runtime
     const running = status === 'running' || status === 'awaiting_permission'
     if (running && !connection.readContext) throw busyError(status)
@@ -14539,6 +14583,7 @@ export class SessionManager {
         turnStartUsed: null,
         updatedAt: now,
       })
+      if (live.releaseAfterIdle === ACCOUNT_CHANGED_REASON) void this.detachStale(live)
     } else if (closed) {
       // The agent's exit, which follows, closes the session; a send before it attaches anew.
       live.connection = null

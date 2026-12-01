@@ -206,7 +206,7 @@ async function refreshSnapshot(
 export async function readQuosparr(
   params: QuosparrReadParams,
   quosparrDir = quosparrDirectory(),
-  onSnapshot?: (snapshot: QuosparrSnapshot | null) => void,
+  onSnapshot?: (snapshot: QuosparrSnapshot | null, refreshed: boolean) => void,
 ): Promise<QuosparrReadResult> {
   const canRefreshApp = await canRefreshQuosparr()
   const refreshed =
@@ -215,7 +215,7 @@ export async function readQuosparr(
     (await refreshSnapshot(path.join(quosparrDir, SNAPSHOT_FILE), params.provider ?? 'both'))
   const [snapshot, cost] = await Promise.all([
     readQuosparrSnapshot(quosparrDir).then((snapshot) => {
-      onSnapshot?.(snapshot)
+      onSnapshot?.(snapshot, refreshed)
       return snapshot
     }),
     readCost(quosparrDir),
@@ -298,6 +298,7 @@ export class Quosparr {
   private unwatch?: () => void
   private stopped = false
   private lastSyncedAt = -Infinity
+  private geminiInvalidatedAt: number | null = null
 
   constructor(
     homeDir: string | undefined,
@@ -322,19 +323,42 @@ export class Quosparr {
   }
 
   read(params: QuosparrReadParams): Promise<QuosparrReadResult> {
-    return readQuosparr(params, this.dir, (snapshot) => this.syncLimits(snapshot))
+    const invalidatedAt = this.geminiInvalidatedAt
+    return readQuosparr(params, this.dir, (snapshot, refreshed) => {
+      this.syncLimits(
+        snapshot,
+        params.provider === 'gemini' && refreshed && invalidatedAt === this.geminiInvalidatedAt,
+      )
+    })
   }
 
   async readLimits(refresh: boolean): Promise<void> {
-    if (refresh && (await canRefreshQuosparr())) {
-      await refreshSnapshot(path.join(this.dir, SNAPSHOT_FILE), 'gemini')
-    }
-    this.syncLimits(await readQuosparrSnapshot(this.dir))
+    const invalidatedAt = this.geminiInvalidatedAt
+    const refreshed =
+      refresh &&
+      (await canRefreshQuosparr()) &&
+      (await refreshSnapshot(path.join(this.dir, SNAPSHOT_FILE), 'gemini'))
+    const snapshot = await readQuosparrSnapshot(this.dir)
+    this.syncLimits(snapshot, refreshed && invalidatedAt === this.geminiInvalidatedAt)
   }
 
-  private syncLimits(snapshot: QuosparrSnapshot | null): void {
+  invalidateGemini(): void {
+    this.geminiInvalidatedAt = Math.max(
+      this.lastSyncedAt,
+      this.geminiInvalidatedAt ?? -Infinity,
+      Date.now(),
+    )
+  }
+
+  private syncLimits(snapshot: QuosparrSnapshot | null, geminiRefreshed: boolean): void {
     if (this.stopped) return
     const gemini = snapshot?.providers.find((provider) => provider.provider === 'gemini')
+    const geminiUpdatedAt = Date.parse(gemini?.updatedAt ?? '')
+    if (snapshot && this.geminiInvalidatedAt !== null) {
+      if (!geminiRefreshed && !(geminiUpdatedAt > this.geminiInvalidatedAt)) return
+      this.geminiInvalidatedAt = null
+      this.lastSyncedAt = -Infinity
+    }
     const updatedAt = Date.parse(gemini?.updatedAt ?? snapshot?.generatedAt ?? '')
     const syncedAt = Number.isFinite(updatedAt) ? updatedAt : -Infinity
     if (snapshot === null || (syncedAt !== -Infinity && Date.now() - syncedAt > STALE_MS)) {

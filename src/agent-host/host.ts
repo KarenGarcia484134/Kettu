@@ -6566,7 +6566,22 @@ export class AgentHost {
       },
       'quosparr.read': (params) => this.quosparr.read(params),
       'cockpit.accounts.read': (params) => this.cockpitAccounts.read(params),
-      'cockpit.accounts.switch': (params) => this.cockpitAccounts.switch(params),
+      'cockpit.accounts.switch': async (params) => {
+        const result = await this.cockpitAccounts.switch(params)
+        const { platform } = params
+        if (result.ok && platform !== 'grok') {
+          if (platform === 'antigravity') this.quosparr.invalidateGemini()
+          await agents.externalAccountSwitched(platform === 'claude' ? 'claude-code' : platform)
+          const provider = platform === 'antigravity' ? 'gemini' : platform
+          void this.quosparr.read({ provider, refresh: true }).catch((error: unknown) => {
+            this.diagnostics.log(
+              'warn',
+              `Could not refresh Quosparr for ${provider}: ${logText(error)}`,
+            )
+          })
+        }
+        return result
+      },
       'cockpit.accounts.redeemResetCredit': (params) =>
         this.cockpitAccounts.redeemResetCredit(params),
       'usage.summary': ({ dayStarts, from, to, scope, clock }) =>

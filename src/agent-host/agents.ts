@@ -603,6 +603,7 @@ class Slot {
   intentionalStop = false
   failures: number[] = []
   signIn: AgentStatus['signIn'] = 'unknown'
+  credentialsEpoch = 0
   account: AgentAccount | null = null
   providers: AgentProvider[] = []
   providersError: string | null = null
@@ -675,6 +676,8 @@ class Slot {
   agyEmail: string | null = null
   /** It refused its account as one of its `movedAccounts`, until a sign-in or session succeeds. */
   accountRefused = false
+  stopWhenIdle: (() => void) | null = null
+  stopAfterSwitchPromise: Promise<void> | null = null
   idleTimer: ReturnType<typeof setTimeout> | null = null
   progressTimer: ReturnType<typeof setTimeout> | null = null
   lastStatus = ''
@@ -1003,6 +1006,7 @@ function registeredByDefault(harnessId: HarnessId, agents: HostSettings['agents'
 export class AgentManager {
   private readonly harnesses = new Map<HarnessId, Harness>()
   private readonly slots = new Map<AgentId, Slot>()
+  private readonly connectionEpochs = new WeakMap<AgentConnection, number>()
   /** Processes their stop did not end, kept listed and reaped at quit until they exit. */
   private readonly givenUp = new Map<AgentRun, Slot>()
   private readonly timings: AgentTimings
@@ -1521,19 +1525,43 @@ export class AgentManager {
       : null
   }
 
-  /** Starts the agent if needed; rejects with `agent_unavailable` when it cannot run. */
-  async ensureReady(agentId: AgentId): Promise<AgentRuntime> {
+  isDrainingAccountSwitch(agentId: AgentId): boolean {
+    return this.slots.get(agentId)?.stopAfterSwitchPromise != null
+  }
+
+  /** Starts the agent if needed. Pass `false` to skip the request during an account-switch drain. */
+  ensureReady(agentId: AgentId, onSwitchWait?: () => void): Promise<AgentRuntime>
+  ensureReady(
+    agentId: AgentId,
+    onSwitchWait: (() => void) | false | undefined,
+  ): Promise<AgentRuntime | null>
+  async ensureReady(
+    agentId: AgentId,
+    onSwitchWait?: (() => void) | false,
+  ): Promise<AgentRuntime | null> {
     // A session keeps its agent, which may have been removed since.
     const slot = this.registeredSlot(agentId)
     this.assertEnabled(agentId)
     const { h } = slot
     await this.detectAll()
-    if (slot.stopping) await slot.stopping
     if (h.installing) await h.installing.catch(() => {})
+    while (slot.stopAfterSwitchPromise || slot.stopping) {
+      if (slot.stopAfterSwitchPromise) {
+        if (onSwitchWait === false) return null
+        const stopped = slot.stopAfterSwitchPromise
+        onSwitchWait?.()
+        await stopped
+      } else {
+        await slot.stopping
+      }
+    }
     this.registeredSlot(agentId)
     this.assertEnabled(agentId)
     if (slot.runtime) return slot.runtime
-    if (slot.starting) return slot.starting
+    if (slot.starting) {
+      const runtime = await slot.starting
+      return slot.stopAfterSwitchPromise ? this.ensureReady(agentId, onSwitchWait) : runtime
+    }
     if (slot.state === 'failed') {
       throw new HostError(
         'agent_unavailable',
@@ -1541,7 +1569,12 @@ export class AgentManager {
         { agentId, state: 'failed' },
       )
     }
-    if (h.detection?.state !== 'available') await this.detect(h)
+    if (h.detection?.state !== 'available') {
+      await this.detect(h)
+      if (slot.stopAfterSwitchPromise || slot.stopping || slot.runtime || slot.starting) {
+        return this.ensureReady(agentId, onSwitchWait)
+      }
+    }
     const detection = h.detection
     if (detection?.state !== 'available') {
       throw new HostError(
@@ -1562,7 +1595,8 @@ export class AgentManager {
         reason: { kind: 'not-installed' } satisfies HarnessReason,
       })
     }
-    return this.start(slot, detection.spec)
+    const runtime = await this.start(slot, detection.spec)
+    return slot.stopAfterSwitchPromise ? this.ensureReady(agentId, onSwitchWait) : runtime
   }
 
   /**
@@ -1774,7 +1808,9 @@ export class AgentManager {
     this.emit(slot)
     diagnostics.event(agentId, 'start', formatCommand(spec.display, this.deps.platform))
     const folderConfigOff = await this.folderConfigOff(slot, env)
+    const epoch = slot.credentialsEpoch
     const { launched, connection } = this.connect(slot, spec, env, folderConfigOff)
+    this.connectionEpochs.set(connection, epoch)
     void launched.exited.then((info) => this.onExit(slot, launched, connection, info))
 
     const abort = new AbortController()
@@ -4239,6 +4275,10 @@ export class AgentManager {
     const slot = this.slots.get(agentId)
     if (!slot) return
     const live = this.hooks.liveSessions(agentId)
+    if (live === 0 && slot.stopWhenIdle) {
+      slot.stopWhenIdle()
+      return
+    }
     if (live > 0 || !slot.runtime) {
       if (slot.idleTimer) {
         clearTimeout(slot.idleTimer)
@@ -4400,6 +4440,7 @@ export class AgentManager {
   private connectionHooks(slot: Slot): ConnectionHooks {
     const { diagnostics, acpMessages } = this.deps
     const agentId = slot.id
+    const epoch = slot.credentialsEpoch
     const protocol = protocolFor(slot.def, this.deps, slot.protocol)
     const acp = protocol === 'acp' || protocol === 'acp-folders'
     return {
@@ -4410,7 +4451,9 @@ export class AgentManager {
           if (run.pid != null) this.deps.trees?.active({ pid: run.pid, startedAt: run.startedAt })
         }
       },
-      account: (account) => this.setAccount(slot, account),
+      account: (account) => {
+        if (epoch === slot.credentialsEpoch) this.setAccount(slot, account)
+      },
       signInEnds: (at) => {
         // A process that has not yet noticed a new sign-in still reports the old one's end.
         const known = slot.account?.signInEnds
@@ -4636,9 +4679,10 @@ export class AgentManager {
     this.emit(slot)
   }
 
-  setLimit(agentId: AgentId, limit: PlanLimit): void {
+  setLimit(agentId: AgentId, limit: PlanLimit, connection?: AgentConnection | null): void {
     const slot = this.slots.get(agentId)
     if (!slot || throughGateway(slot)) return
+    if (connection && this.connectionEpochs.get(connection) !== slot.credentialsEpoch) return
     const before = slot.limits.get(limit.window)
     // Claude Code often reports a window without its utilization; the use `/usage` read for the
     // same period still holds. `/usage` gives the reset to the minute, the events to the second.
@@ -4720,6 +4764,7 @@ export class AgentManager {
     if (!this.hasLimits(agentId)) return
     const external = agentId === 'antigravity' && this.deps.readAntigravityLimits !== undefined
     if (!external) await this.detectAll()
+    if (slot.stopAfterSwitchPromise) return
     const force = options?.force === true
     if (force) this.resetLimitsBackoff(slot)
     // A forced read is how a finished sign-in clears "required": the last failure must not stick.
@@ -4729,14 +4774,21 @@ export class AgentManager {
     const now = Date.now()
     if (!force && (slot.limitsUnsupported || now < slot.limitsNextReadAt)) return
     if (!force && now - slot.limitsReadAt < this.limitsCooldownMs(slot)) return
+    const epoch = slot.credentialsEpoch
     slot.limitsRun = (external ? Promise.resolve() : this.afterOpenings(slot))
-      .then(() => this.limitedRead(slot, this.readLimits(slot, force)))
+      .then(() => {
+        if (epoch === slot.credentialsEpoch) {
+          return this.limitedRead(slot, this.readLimits(slot, epoch, force))
+        }
+      })
       .then(
         () => {
+          if (epoch !== slot.credentialsEpoch) return
           this.resetLimitsBackoff(slot)
           this.limitsReadEnded(slot, null)
         },
         (error: unknown) => {
+          if (epoch !== slot.credentialsEpoch) return
           this.noteLimitsFailure(slot, error)
           this.limitsReadEnded(slot, agentError(error).message)
           throw error
@@ -4836,16 +4888,17 @@ export class AgentManager {
   }
 
   /** The limits from the connection when it reads them, else from the agent's report. */
-  private async readLimits(slot: Slot, force = false): Promise<void> {
+  private async readLimits(slot: Slot, epoch: number, force: boolean): Promise<void> {
     if (slot.id === 'antigravity' && this.deps.readAntigravityLimits) {
       return this.deps.readAntigravityLimits(force)
     }
     const stored = storedSignInReader(slot.def.id)
-    if (stored) return this.readWithStoredSignIn(slot, stored)
-    if (slot.def.id === 'antigravity') return this.readAntigravityLimits(slot)
+    if (stored) return this.readWithStoredSignIn(slot, stored, epoch)
+    if (slot.def.id === 'antigravity') return this.readAntigravityLimits(slot, epoch)
     const runtime = await this.ensureReady(slot.id)
+    if (epoch !== slot.credentialsEpoch) return
     const { connection } = runtime
-    if (slot.def.id === 'grok') return this.readGrokLimits(slot, runtime, force)
+    if (slot.def.id === 'grok') return this.readGrokLimits(slot, runtime, force, epoch)
     if (connection.request && slot.def.id === 'mistral-vibe') {
       const now = Date.now()
       const version = runtime.init.version ?? slot.h.binaryVersion
@@ -4858,6 +4911,7 @@ export class AgentManager {
       } finally {
         if (hiddenSession) await connection.closeSession(hiddenSession).catch(() => {})
       }
+      if (epoch !== slot.credentialsEpoch) return
       const usage = parseMistralAccount(reply, now)
       if (!usage) throw this.limitsError(slot, new Error(t('agent.unknownUsageReply')))
       this.applyVendorUsage(slot, usage, now)
@@ -4883,6 +4937,7 @@ export class AgentManager {
       } else {
         usage = await readAuggieAccount(command.command, args, env, os.homedir(), now)
       }
+      if (epoch !== slot.credentialsEpoch) return
       if (!usage)
         throw this.limitsError(
           slot,
@@ -4895,8 +4950,8 @@ export class AgentManager {
     if (!connection.readLimits && report) {
       const version = runtime.init.version ?? slot.h.binaryVersion
       if (report.version !== undefined && !versionAtLeast(version, report.version)) return
-      const read = await this.reportLimits(slot, runtime, report)
-      if (read) this.applyVendorUsage(slot, read.usage, read.now)
+      const read = await this.reportLimits(slot, runtime, report, epoch)
+      if (read && epoch === slot.credentialsEpoch) this.applyVendorUsage(slot, read.usage, read.now)
       return
     }
     if (!connection.readLimits) return
@@ -4916,8 +4971,10 @@ export class AgentManager {
     try {
       limits = await connection.readLimits()
     } catch (error) {
+      if (epoch !== slot.credentialsEpoch) return
       throw this.limitsError(slot, error)
     }
+    if (epoch !== slot.credentialsEpoch) return
     const now = Date.now()
     slot.limitsReadAt = now
     slot.limitsError = null
@@ -4962,6 +5019,7 @@ export class AgentManager {
   }
 
   private async resetsRead(slot: Slot, retried: boolean): Promise<void> {
+    const epoch = slot.credentialsEpoch
     if (slot.resetsRetry) clearTimeout(slot.resetsRetry)
     slot.resetsRetry = null
     const place = this.codexPlace(slot)
@@ -4983,6 +5041,7 @@ export class AgentManager {
         this.deps.diagnostics.log('warn', `${slot.name}: the reset credits read failed: ${message}`)
       }
     }
+    if (epoch !== slot.credentialsEpoch) return
     // The expiries are tried again sooner than the next regular read, once.
     if (!retried && !this.stopped && (error === 'details' || error === 'failed')) {
       slot.resetsRetry = setTimeout(() => {
@@ -5031,7 +5090,11 @@ export class AgentManager {
    * Reads the plan limits with the sign-in the harness keeps, which needs no agent running, at the
    * version a start runs: the running one's, else the installed package's or program's.
    */
-  private async readWithStoredSignIn(slot: Slot, reader: StoredSignInReader): Promise<void> {
+  private async readWithStoredSignIn(
+    slot: Slot,
+    reader: StoredSignInReader,
+    epoch: number,
+  ): Promise<void> {
     const detection = slot.h.detection
     const adapter = detection?.state === 'available' ? detection.adapter : null
     const version =
@@ -5046,6 +5109,7 @@ export class AgentManager {
       (await this.readCursorSignIn(slot))?.state === 'unauthenticated'
     )
       return
+    if (epoch !== slot.credentialsEpoch) return
     const now = Date.now()
     let usage: VendorUsage
     try {
@@ -5063,12 +5127,13 @@ export class AgentManager {
           : {}),
       })
     } catch (error) {
+      if (epoch !== slot.credentialsEpoch) return
       if (error instanceof KeychainRefused) {
         throw new HostError('agent_error', t('agent.keychainRefused', { agent: slot.name }))
       }
       throw this.limitsError(slot, error)
     }
-    this.applyVendorUsage(slot, usage, now)
+    if (epoch === slot.credentialsEpoch) this.applyVendorUsage(slot, usage, now)
   }
 
   /** Runs the user's Cursor CLI with `args` in place of `acp`, with the agent's environment. */
@@ -5086,7 +5151,9 @@ export class AgentManager {
 
   /** Cursor's sign-in, account and plan from its CLI's `about`; null when that cannot be read. */
   private async readCursorSignIn(slot: Slot): Promise<CursorSignIn | null> {
+    const epoch = slot.credentialsEpoch
     const run = await this.runCursorCli(slot, ['about', '--format', 'json'])
+    if (epoch !== slot.credentialsEpoch) return null
     const signIn = parseCursorAbout({
       code: run.code,
       stdout: run.stdout,
@@ -5108,7 +5175,7 @@ export class AgentManager {
    *   system keyring, and probes sign-in via a hidden ACP session first when unknown so `agy -p`
    *   never opens a browser window on a signed-out account.
    */
-  private async readAntigravityLimits(slot: Slot): Promise<void> {
+  private async readAntigravityLimits(slot: Slot, epoch: number): Promise<void> {
     if (!this.antigravityLimitsOn(slot.id)) return
     await slot.h.binaryVersionAsked
     const ownHome = this.ownHome(slot)
@@ -5128,6 +5195,7 @@ export class AgentManager {
     if (!versionAtLeast(version, ANTIGRAVITY_USAGE_VERSION)) return
 
     let method = await this.readSignInMethod(slot)
+    if (epoch !== slot.credentialsEpoch) return
     if (ownHome) {
       if (antigravityLimitsRead(method) === 'none') return
       if (!slot.agyTokenPresent) {
@@ -5136,7 +5204,8 @@ export class AgentManager {
       }
     } else {
       if ((method === null && !slot.signInAnswered) || slot.signIn === 'required') {
-        method = await this.askAntigravitySignIn(slot)
+        method = await this.askAntigravitySignIn(slot, epoch)
+        if (epoch !== slot.credentialsEpoch) return
       }
       const read = antigravityLimitsRead(method)
       if (read === 'none') return
@@ -5176,23 +5245,28 @@ export class AgentManager {
         now,
       )
     } catch (error) {
+      if (epoch !== slot.credentialsEpoch) return
       throw this.limitsError(slot, error)
     }
-    this.applyVendorUsage(slot, usage, now)
+    if (epoch === slot.credentialsEpoch) this.applyVendorUsage(slot, usage, now)
   }
 
   /**
    * Asks agy how it is signed in without opening a browser: a hidden ACP session names the Google
    * plan when signed in, and refuses the session when signed out.
    */
-  private async askAntigravitySignIn(slot: Slot): Promise<string | null> {
+  private async askAntigravitySignIn(slot: Slot, epoch: number): Promise<string | null> {
     const runtime = await this.ensureReady(slot.id)
+    if (epoch !== slot.credentialsEpoch) return null
     if (!runtime.connection.unpromptedSessions) return slot.signInMethod
     const log = (message: string): void =>
       this.deps.diagnostics.log('warn', `${slot.name}: ${message}`)
     try {
-      if (await this.readInHiddenSession(slot, runtime, log, undefined)) this.signedIn(slot.id)
+      const read = await this.readInHiddenSession(slot, runtime, log, undefined)
+      if (epoch !== slot.credentialsEpoch) return null
+      if (read) this.signedIn(slot.id)
     } catch (error) {
+      if (epoch !== slot.credentialsEpoch) return null
       throw this.limitsError(slot, error)
     }
     if (slot.signIn === 'required') {
@@ -5316,15 +5390,17 @@ export class AgentManager {
     connection: AgentConnection,
     reload: boolean,
   ): Promise<GrokSignIn | null> {
+    const epoch = slot.credentialsEpoch
     const request = connection.request?.bind(connection)
     if (!request || !versionAtLeast(runningVersion(slot), GROK_READS_VERSION)) return null
     const ask = async () => parseGrokAuthInfo(await request<unknown>('_x.ai/auth/info', {}))
     let signIn = await ask()
-    if (reload && signIn?.state === 'unauthenticated') {
+    if (epoch === slot.credentialsEpoch && reload && signIn?.state === 'unauthenticated') {
       // Without a cached token it ends within seconds and opens no browser (1.0.88).
       await connection.authenticate(GROK_CACHED_SIGN_IN).catch(() => {})
       signIn = await ask()
     }
+    if (epoch !== slot.credentialsEpoch) return null
     if (!signIn)
       this.deps.diagnostics.ignored(slot.id, null, 'x.ai/auth/info with an unknown shape')
     else if (signIn.account) this.setAccount(slot, signIn.account)
@@ -5333,22 +5409,29 @@ export class AgentManager {
   }
 
   /** Grok's plan from `x.ai/billing`, read only while it is signed in. */
-  private async readGrokLimits(slot: Slot, runtime: AgentRuntime, force: boolean): Promise<void> {
+  private async readGrokLimits(
+    slot: Slot,
+    runtime: AgentRuntime,
+    force: boolean,
+    epoch: number,
+  ): Promise<void> {
     const { connection } = runtime
     if (!connection.request || !versionAtLeast(runningVersion(slot), GROK_READS_VERSION)) return
     const signIn = await this.readGrokSignIn(slot, connection, force)
-    if (signIn?.state === 'unauthenticated') return
+    if (epoch !== slot.credentialsEpoch || signIn?.state === 'unauthenticated') return
     const now = Date.now()
     let reply: unknown
     try {
       reply = await connection.request<unknown>('_x.ai/billing', {})
     } catch (error) {
+      if (epoch !== slot.credentialsEpoch) return
       if (error instanceof AgentRequestError && error.kind === 'auth_required') {
         this.signedOut(slot)
         return
       }
       throw error
     }
+    if (epoch !== slot.credentialsEpoch) return
     const usage = parseGrokBilling(reply, now)
     if (!usage) throw this.limitsError(slot, new Error(t('agent.unknownUsageReply')))
     this.applyVendorUsage(slot, usage, now)
@@ -5400,6 +5483,7 @@ export class AgentManager {
     slot: Slot,
     runtime: AgentRuntime,
     report: LimitsReport,
+    epoch: number,
   ): Promise<{ usage: VendorUsage; now: number } | null> {
     const dir = this.deps.reportsDir
     await mkdir(dir, { recursive: true })
@@ -5418,8 +5502,10 @@ export class AgentManager {
         log,
       )
     } catch (error) {
+      if (epoch !== slot.credentialsEpoch) return null
       throw this.limitsError(slot, error)
     }
+    if (epoch !== slot.credentialsEpoch) return null
     const now = Date.now()
     slot.limitsReadAt = now
     const usage = messages
@@ -5686,7 +5772,7 @@ export class AgentManager {
     options?: { force?: boolean; afterSignIn?: boolean },
   ): Promise<void> {
     const slot = this.registeredSlot(agentId)
-    if (this.isDisabled(agentId)) return
+    if (this.isDisabled(agentId) || slot.stopAfterSwitchPromise) return
     const before = accountSnapshot(slot)
     const afterSignIn = options?.afterSignIn === true
     let failed: unknown
@@ -6763,8 +6849,55 @@ export class AgentManager {
     if (failure) throw new HostError('agent_error', failure)
   }
 
+  async externalAccountSwitched(agentId: HarnessId): Promise<void> {
+    if (!this.has(agentId) || this.isDisabled(agentId)) return
+    const slot = this.slot(agentId)
+    if (agentId === 'antigravity') {
+      slot.agyEmail = slot.signInFile = slot.answeredSignIn = slot.signInMethod = null
+      slot.signInAnswered = false
+    }
+    slot.accountRefused = false
+    await this.credentialsChanged(slot, { external: true })
+  }
+
+  private stopAfterAccountSwitch(slot: Slot, released: Promise<void> | void): Promise<void> {
+    if (slot.stopAfterSwitchPromise) return slot.stopAfterSwitchPromise
+    const stopped = (async () => {
+      try {
+        await released
+        if (this.hooks.liveSessions(slot.id) > 0) {
+          const idle = Promise.withResolvers<void>()
+          slot.stopWhenIdle = idle.resolve
+          await idle.promise
+          slot.stopWhenIdle = null
+        }
+        await this.stopProcess(slot)
+      } finally {
+        slot.stopAfterSwitchPromise = null
+      }
+      // The forced read must not share a read started before the old process stopped.
+      void Promise.allSettled([slot.limitsRun, slot.resetsRun])
+        .then(() => this.refreshAccount(slot.id, { force: true }))
+        .catch((error: unknown) => {
+          this.deps.diagnostics.log(
+            'warn',
+            `${slot.name}: could not refresh after switching accounts: ${agentError(error).message}`,
+          )
+        })
+    })()
+    slot.stopAfterSwitchPromise = stopped
+    void stopped.catch((error: unknown) => {
+      this.deps.diagnostics.log(
+        'warn',
+        `${slot.name}: could not stop after switching accounts: ${agentError(error).message}`,
+      )
+    })
+    return stopped
+  }
+
   /** The account and limits belong to the old credentials; idle sessions and process go with them. */
-  private async credentialsChanged(slot: Slot): Promise<void> {
+  private async credentialsChanged(slot: Slot, options?: { external: true }): Promise<void> {
+    slot.credentialsEpoch++
     slot.account = null
     slot.limits.clear()
     slot.limitsReadAt = 0
@@ -6773,9 +6906,18 @@ export class AgentManager {
     slot.resets = null
     slot.resetsError = null
     slot.resetsReadAt = 0
+    if (slot.resetsRetry) clearTimeout(slot.resetsRetry)
+    slot.resetsRetry = null
     slot.signIn = 'unknown'
-    await this.hooks.accountChanged(slot.id)
-    if (slot.runtime && this.hooks.liveSessions(slot.id) === 0) await this.stopProcess(slot)
+    if (options?.external) {
+      const released = Promise.resolve().then(() => this.hooks.accountChanged(slot.id))
+      const stopped = this.stopAfterAccountSwitch(slot, released)
+      await released
+      if (!slot.stopWhenIdle) await stopped
+    } else {
+      await this.hooks.accountChanged(slot.id)
+      if (slot.runtime && this.hooks.liveSessions(slot.id) === 0) await this.stopProcess(slot)
+    }
     this.emit(slot)
   }
 
