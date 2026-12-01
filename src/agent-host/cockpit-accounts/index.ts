@@ -97,6 +97,7 @@ interface LocalAccount {
 
 interface LocalSnapshot {
   available: boolean
+  cockpitDir: string
   platforms: CockpitPlatform[]
   readPlatforms: CockpitPlatform[]
   accounts: LocalAccount[]
@@ -401,9 +402,13 @@ async function readQuosparrGrok(homeDir: string): Promise<LocalAccount[] | null 
   const widgetWindows = list(grok?.quota).flatMap((value) => {
     const quota = record(value)
     const title = string(quota?.title)
-    return title
-      ? windowOf(title.toLowerCase(), title, quota?.remainingPercent, quota?.resetsAt)
-      : []
+    if (!title) return []
+    let id = title.toLowerCase()
+    if (quota?.source === 'standard') {
+      if (quota.windowMinutes === 10_080 || /weekly|周度|7d/i.test(title)) id = 'weekly'
+      else if (quota.windowMinutes === 300 || /5h|5小时/i.test(title)) id = '5h'
+    }
+    return windowOf(id, title, quota?.remainingPercent, quota?.resetsAt)
   })
   return accounts.flatMap((value) => {
     const account = record(value)
@@ -411,7 +416,12 @@ async function readQuosparrGrok(homeDir: string): Promise<LocalAccount[] | null 
     const isCurrent = account.id === index.currentAccountID
     const identity = record(account.identity)
     const quota = record(account.cachedQuota)
-    const resetsAt = record(quota?.period)?.resetsAt
+    const period = record(quota?.period)
+    const resetsAt = period?.resetsAt
+    const kind = period?.kind
+    let includedId = 'included'
+    if (kind === 'weekly') includedId = 'weekly'
+    else if (kind === '5h' || kind === 'five_hour') includedId = '5h'
     const cachedUpdatedAt = toMs(quota?.updatedAt) ?? toMs(account.lastQuotaAt)
     const useWidget =
       isCurrent &&
@@ -437,7 +447,7 @@ async function readQuosparrGrok(homeDir: string): Promise<LocalAccount[] | null 
             ? widgetWindows
             : [
                 ...windowOf(
-                  'included',
+                  includedId,
                   'Included',
                   remaining(quota?.includedUsagePercent),
                   resetsAt,
@@ -777,6 +787,9 @@ export class CockpitAccounts {
       local.accounts.map(({ card }) => card),
       local.readPlatforms,
       local.observedAt,
+      Date.now(),
+      undefined,
+      local.cockpitDir,
     )
   }
 
@@ -865,6 +878,8 @@ export class CockpitAccounts {
   }
 
   private async dataDirectory(): Promise<string> {
+    const configured = process.env.COCKPIT_TOOLS_DATA_DIR?.trim()
+    if (configured) return configured
     const preferred = path.join(this.homeDir, '.cockpit_tools')
     const available = await stat(preferred).then(
       (entry) => entry.isDirectory(),
@@ -912,6 +927,7 @@ export class CockpitAccounts {
     if (!available) {
       return {
         available: false,
+        cockpitDir: directory,
         platforms,
         readPlatforms: available === null ? platforms : [],
         accounts: [],
@@ -1007,6 +1023,7 @@ export class CockpitAccounts {
     )
     return {
       available,
+      cockpitDir: directory,
       platforms,
       readPlatforms: platforms.filter((_, i) => accountsByPlatform[i]!.read),
       accounts: accountsByPlatform.flatMap(({ accounts }) => accounts),
@@ -1110,6 +1127,7 @@ export class CockpitAccounts {
         local.observedAt,
         Date.now(),
         switchedPlatform,
+        local.cockpitDir,
       )
     } catch (error) {
       this.warn(warnings, `Could not update the account usage ledger: ${(error as Error).message}`)

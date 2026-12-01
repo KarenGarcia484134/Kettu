@@ -5,7 +5,9 @@ import path from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { COCKPIT_PLATFORMS } from '@shared/cockpit-accounts'
 import type { Exec } from '../git/exec'
+import { UsageDb } from '../usage/db'
 import { CockpitAccounts } from './index'
+import { AccountQuotaLedger } from './ledger'
 
 const NOW = Date.parse('2026-11-30T12:00:00Z')
 const HOUR = 60 * 60_000
@@ -23,6 +25,7 @@ let key: Buffer
 beforeEach(async () => {
   vi.setSystemTime(NOW)
   vi.stubEnv('CODEX_HOME', undefined)
+  vi.stubEnv('COCKPIT_TOOLS_DATA_DIR', undefined)
   homeDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-cockpit-'))
   directory = path.join(homeDir, '.antigravity_cockpit')
   key = randomBytes(32)
@@ -118,13 +121,45 @@ it('uses the Quosparr Grok widget for one account and per-account quotas for mul
   const widgetGrok = {
     provider: 'grok',
     updatedAt: new Date(NOW).toISOString(),
-    quota: [{ title: 'Included', remainingPercent: 45, resetsAt, ...SECRETS }],
+    quota: [
+      { title: '周度包含额度', source: 'standard', remainingPercent: 50, resetsAt, ...SECRETS },
+      { title: 'Included', source: 'standard', windowMinutes: 300, remainingPercent: 75, resetsAt },
+      { title: 'Grok Build', source: 'modelSpecific', windowMinutes: 10_080, remainingPercent: 90 },
+    ],
   }
   await writeFile(widgetPath, JSON.stringify({ providers: [widgetGrok] }))
 
+  const usage = UsageDb.open(path.join(homeDir, 'usage.db'), vi.fn())
+  const ledger = new AccountQuotaLedger(homeDir)
   const automationSender = vi.fn().mockResolvedValue({ status: 'ok' })
-  const service = new CockpitAccounts({ homeDir, automationSender })
-  const syncedOnly = await service.read({ platform: 'grok' })
+  let syncedOnly
+  try {
+    usage.write([
+      {
+        key: 'grok-usage',
+        agentId: 'grok',
+        source: 'log',
+        sessionId: null,
+        project: null,
+        model: 'grok-4',
+        at: NOW - HOUR,
+        input: 1_000_000,
+        output: 0,
+        reasoning: null,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cacheWrite1h: 0,
+        turn: 0,
+        cost: 4,
+      },
+    ])
+    syncedOnly = await new CockpitAccounts({ homeDir, automationSender, ledger }).read({
+      platform: 'grok',
+    })
+  } finally {
+    ledger.close()
+    usage.close()
+  }
   expect(syncedOnly.available).toBe(true)
   expect(syncedOnly.accounts[0]).toMatchObject({
     id: 'synced',
@@ -136,13 +171,25 @@ it('uses the Quosparr Grok widget for one account and per-account quotas for mul
     plan: 'SuperGrok',
     lastSwitchedAt: NOW - 2 * HOUR,
     quotaUpdatedAt: NOW,
-    windows: [{ label: 'Included', remainingPercent: 45, resetsAt }],
+    windows: [
+      {
+        id: 'weekly',
+        label: '周度包含额度',
+        remainingPercent: 50,
+        resetsAt,
+        cost: { actualUsd: 4, estimatedCapUsd: 8, windowMinutes: 10_080 },
+      },
+      { id: '5h', label: 'Included', cost: { actualUsd: 4, estimatedCapUsd: 16 } },
+      { id: 'grok build', label: 'Grok Build' },
+    ],
     resetCredits: { availableCount: 2 },
   })
+  expect(syncedOnly.accounts[0]?.windows[2]?.cost).toBeUndefined()
   const cachedWindows = [
     { label: 'Included', remainingPercent: 70, resetsAt },
     { label: 'Build', remainingPercent: 95, resetsAt },
   ]
+  const service = new CockpitAccounts({ homeDir, automationSender })
   await writeFile(
     widgetPath,
     JSON.stringify({ providers: [{ ...widgetGrok, updatedAt: NOW - 2 * HOUR }] }),
@@ -213,6 +260,54 @@ it('uses the Quosparr Grok widget for one account and per-account quotas for mul
   expectPrivate([syncedOnly, merged, result])
 })
 
+it('classifies cached Grok quota when the widget timestamp is truncated to seconds', async () => {
+  directory = path.join(homeDir, '.quosparr')
+  const widgetUpdatedAt = NOW - HOUR
+  const updatedAt = widgetUpdatedAt + 123
+  const resetsAt = NOW + HOUR
+  await save('widget-snapshot.json', {
+    providers: [
+      {
+        provider: 'grok',
+        updatedAt: new Date(widgetUpdatedAt).toISOString().replace('.000Z', 'Z'),
+        quota: [{ title: 'Weekly', source: 'standard', remainingPercent: 50, resetsAt }],
+      },
+    ],
+  })
+
+  const ledger = new AccountQuotaLedger(homeDir)
+  const service = new CockpitAccounts({ homeDir, ledger })
+  try {
+    const periods = [
+      ['weekly', 'weekly', 10_080],
+      ['5h', '5h', 300],
+      ['five_hour', '5h', 300],
+      ['unknown', 'included', undefined],
+    ] as const
+    for (const [kind, id, windowMinutes] of periods) {
+      await save('accounts/grok-index.json', {
+        version: 1,
+        currentAccountID: 'synced',
+        accounts: [
+          {
+            id: 'synced',
+            cachedQuota: { updatedAt, includedUsagePercent: 30, period: { kind, resetsAt } },
+          },
+        ],
+      })
+
+      const { accounts } = await service.read({ platform: 'grok' })
+      expect(accounts[0]).toMatchObject({
+        quotaUpdatedAt: updatedAt,
+        windows: [{ id, label: 'Included', remainingPercent: 70, resetsAt }],
+      })
+      expect(accounts[0]?.windows[0]?.cost?.windowMinutes).toBe(windowMinutes)
+    }
+  } finally {
+    ledger.close()
+  }
+})
+
 it.each(['directory', 'symlink'])('prefers the new Cockpit data path as a %s', async (kind) => {
   await save('codex_accounts/legacy.json', {})
   const preferred = path.join(homeDir, '.cockpit_tools')
@@ -226,10 +321,36 @@ it.each(['directory', 'symlink'])('prefers the new Cockpit data path as a %s', a
   if (kind === 'symlink') await symlink(directory, preferred, 'junction')
 
   const sockets = simulateAutomation(async () => ({ status: 'ok' }))
-  const snapshot = await new CockpitAccounts({ homeDir }).read({})
+  const ledger = new AccountQuotaLedger(homeDir)
+  const observe = vi.spyOn(ledger, 'observe').mockImplementation(() => {})
+  const service = new CockpitAccounts({ homeDir, ledger })
+  const snapshot = await service.read({})
   expect(snapshot).toMatchObject({ available: true, automationConnected: true })
   expect(snapshot.accounts.map(({ id }) => id)).toEqual(['preferred'])
   expect(sockets.requests).toHaveLength(1)
+  await service.refreshLedger()
+  expect(observe.mock.calls.map((call) => call[5])).toEqual([preferred, preferred])
+})
+
+it('uses the configured Cockpit data directory for snapshots and ledger refreshes', async () => {
+  await save('codex_accounts/legacy.json', {})
+  const preferred = path.join(homeDir, '.cockpit_tools')
+  directory = preferred
+  await save('codex_accounts/preferred.json', {})
+  directory = path.join(homeDir, 'configured-cockpit')
+  await save('codex_accounts/configured.json', {})
+  vi.stubEnv('COCKPIT_TOOLS_DATA_DIR', `  ${directory}  `)
+
+  const ledger = new AccountQuotaLedger(homeDir)
+  const observe = vi.spyOn(ledger, 'observe').mockImplementation(() => {})
+  const service = new CockpitAccounts({ homeDir, ledger })
+  expect((await service.read({})).accounts.map(({ id }) => id)).toEqual(['configured'])
+  await service.refreshLedger()
+  expect(observe.mock.calls.map((call) => call[5])).toEqual([directory, directory])
+
+  vi.stubEnv('COCKPIT_TOOLS_DATA_DIR', '  ')
+  expect((await service.read({})).accounts.map(({ id }) => id)).toEqual(['preferred'])
+  expect(observe.mock.lastCall?.[5]).toBe(preferred)
 })
 
 it('reads all four platforms, orders their accounts, and returns only display data', async () => {
@@ -441,7 +562,11 @@ it('lists accounts from disk, applies Codex tombstones, and supplements with leg
   await save('grok_accounts.json', { accounts: [{ id: 'deleted' }] })
   await mkdir(path.join(directory, 'grok_accounts'))
 
-  const service = new CockpitAccounts({ homeDir })
+  const ledger = new AccountQuotaLedger(homeDir)
+  const observe = vi.spyOn(ledger, 'observe').mockImplementation(() => {})
+  const service = new CockpitAccounts({ homeDir, ledger })
+  await service.refreshLedger()
+  expect(observe.mock.lastCall?.[5]).toBe(directory)
   const snapshot = await service.read({})
   expect(snapshot.platforms).toEqual(COCKPIT_PLATFORMS)
   expect(snapshot.accounts).toMatchObject([

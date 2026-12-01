@@ -10,7 +10,8 @@ import { CockpitAccounts } from './index'
 import { AccountQuotaLedger } from './ledger'
 
 const NOW = Date.parse('2026-12-01T12:00:00Z')
-const HOUR = 3_600_000
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 const MODEL = 'claude-opus-5-5'
 let folder: string
@@ -21,7 +22,6 @@ let sources: SourceMap
 
 beforeEach(() => {
   folder = mkdtempSync(path.join(os.tmpdir(), 'kettu-quota-ledger-'))
-  vi.spyOn(os, 'homedir').mockReturnValue(folder)
   prices = { ...PRICES }
   sources = {}
   usage = UsageDb.open(path.join(folder, 'usage.db'), vi.fn())
@@ -70,9 +70,354 @@ function event(key: string, at: number, overrides: Partial<UsageRow> = {}): Usag
   }
 }
 
-function observe(cards: CockpitAccountCard[], now: number): void {
-  ledger.observe(cards, [...new Set(cards.map(({ platform }) => platform))], now, now)
+function observe(cards: CockpitAccountCard[], now: number, cockpitDir?: string): void {
+  ledger.observe(
+    cards,
+    [...new Set(cards.map(({ platform }) => platform))],
+    now,
+    now,
+    undefined,
+    cockpitDir,
+  )
 }
+
+function createQuotaHistory(cockpitDir: string): DatabaseSync {
+  mkdirSync(cockpitDir)
+  const history = new DatabaseSync(path.join(cockpitDir, 'codex-quota-history-v1.sqlite'))
+  history.exec(`
+    CREATE TABLE quota_samples (
+      account_id TEXT, identity TEXT, observed_at INTEGER,
+      short_remaining INTEGER, weekly_remaining INTEGER
+    )
+  `)
+  return history
+}
+
+it('prices and reprices Antigravity quota windows by model group, including after migration', () => {
+  const windows: CockpitQuotaWindow[] = [
+    { id: 'gemini:gemini-5h', label: 'Gemini', remainingPercent: 50, resetsAt: NOW + HOUR },
+    { id: 'claude:3p-weekly', label: 'Claude', remainingPercent: 75, resetsAt: NOW + HOUR },
+  ]
+  const account = card('ag', { platform: 'antigravity', lastSwitchedAt: NOW - DAY, windows })
+  const gemini = { agentId: 'antigravity', model: 'gemini-2.5-pro', cost: 2 } as const
+  const claude = { agentId: 'antigravity', cost: 6 } as const
+  usage.write([event('gemini', NOW - HOUR, gemini), event('claude', NOW - HOUR, claude)])
+  observe([account], NOW)
+  expect(windows.map(({ cost }) => cost)).toEqual([
+    expect.objectContaining({ actualUsd: 2, estimatedCapUsd: 4, pricedTokens: 1_000_000 }),
+    expect.objectContaining({ actualUsd: 6, estimatedCapUsd: 24, pricedTokens: 1_000_000 }),
+  ])
+
+  ledger.close()
+  const db = new DatabaseSync(path.join(folder, 'account-quota-ledger.db'))
+  try {
+    db.exec('ALTER TABLE account_window_history DROP COLUMN observed_at')
+  } finally {
+    db.close()
+  }
+  ledger = new AccountQuotaLedger(folder, () => sources)
+  usage.write([event('late-gemini', NOW - 1, gemini)])
+  expect(ledger.analytics({}, NOW + 1)).toMatchObject({
+    totalActualUsd: 10,
+    avgFiveHourCapUsd: 8,
+    avgWeeklyCapUsd: 24,
+    recentWindows: [
+      expect.objectContaining({ windowId: 'claude:3p-weekly', actualUsd: 6, estimatedCapUsd: 24 }),
+      expect.objectContaining({ windowId: 'gemini:gemini-5h', actualUsd: 4, estimatedCapUsd: 8 }),
+    ],
+  })
+})
+
+it('retries empty and baseline-only Codex history and uses the latest identity per account', () => {
+  const first = NOW - 12 * HOUR
+  const other = first + HOUR + 5 * MINUTE
+  const recent = NOW - 90 * MINUTE
+  const reset = first + 2 * HOUR
+  const exactReset = other + 2 * HOUR
+  const live: CockpitQuotaWindow = {
+    id: '5h',
+    label: '5h',
+    remainingPercent: 80,
+    resetsAt: NOW + 3 * HOUR,
+  }
+  const a = card('a', { windows: [live] })
+  const b = card('b', {
+    isCurrent: false,
+    windows: [{ ...live, id: 'five_hour', remainingPercent: 50, resetsAt: exactReset + MINUTE }],
+  })
+  usage.write([
+    event('first', first - MINUTE),
+    event('same-account-gap', first + 30 * MINUTE),
+    event('first-more', first + HOUR),
+    event('other', other - MINUTE),
+    event('other-account-gap', other + HOUR),
+    event('recent', recent - MINUTE),
+    event('before-live-gap', recent + MINUTE),
+    event('current', NOW),
+  ])
+
+  const cockpit = path.join(folder, '.cockpit_tools')
+  const history = createQuotaHistory(cockpit)
+  try {
+    observe([a, b], NOW, cockpit)
+    expect(live.cost?.actualUsd).toBe(4)
+    const put = history.prepare('INSERT INTO quota_samples VALUES (?, ?, ?, ?, ?)')
+    put.run('a', 'one', first - HOUR, 100, 100)
+    put.run('b', 'one', first, 100, 100)
+    observe([a, b], NOW + 1, cockpit)
+    put.run('a', 'one', first, 80, 95)
+    put.run('a', 'two', first + 20 * MINUTE, 100, 100)
+    put.run('a', 'two', first + 30 * MINUTE, 70, 90)
+    put.run('a', 'two', first + 40 * MINUTE, 100, 100)
+    put.run('a', 'one', first + HOUR, 60, 90)
+    put.run('a', 'one', reset, 100, 90)
+    put.run('a', 'three', reset + MINUTE, 10, 20)
+    put.run('b', 'one', other, 70, 95)
+    put.run('b', 'one', exactReset, 100, 95)
+    put.run('a', 'one', recent, 80, 85)
+  } finally {
+    history.close()
+  }
+
+  observe([a, b], NOW + 2, cockpit)
+  expect(live.cost).toMatchObject({ actualUsd: 8, estimatedCapUsd: 40 })
+  const result = ledger.analytics({}, NOW + 2)
+  expect(result.accounts).toEqual([
+    expect.objectContaining({ accountId: 'a', actualUsd: 16 }),
+    expect.objectContaining({ accountId: 'b', email: b.email, plan: b.plan, actualUsd: 4 }),
+  ])
+  expect(result.recentWindows).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ accountId: 'a', resetsAt: reset, actualUsd: 8, estimatedCapUsd: 20 }),
+      expect.objectContaining({
+        accountId: 'b',
+        windowId: 'five_hour',
+        resetsAt: exactReset + MINUTE,
+        maxUsedPercent: 50,
+        actualUsd: 4,
+        estimatedCapUsd: 8,
+      }),
+      expect.objectContaining({
+        accountId: 'a',
+        resetsAt: live.resetsAt,
+        actualUsd: 8,
+        estimatedCapUsd: 40,
+      }),
+    ]),
+  )
+  expect(result.recentWindows).toHaveLength(3)
+
+  observe([a, b], NOW + 3, cockpit)
+  const db = new DatabaseSync(path.join(folder, 'account-quota-ledger.db'), { readOnly: true })
+  try {
+    expect(
+      db.prepare('SELECT account_id, started_at, ended_at FROM account_intervals ORDER BY started_at')
+        .all(),
+    ).toEqual([
+      { account_id: 'a', started_at: first - 10 * MINUTE, ended_at: first + 1 },
+      { account_id: 'a', started_at: first + 50 * MINUTE, ended_at: first + HOUR + 1 },
+      { account_id: 'b', started_at: first + HOUR + 1, ended_at: other + 1 },
+      { account_id: 'a', started_at: recent - 10 * MINUTE, ended_at: recent + 1 },
+      { account_id: 'a', started_at: NOW, ended_at: null },
+    ])
+    expect(db.prepare('SELECT key FROM ledger_meta').all()).toEqual([
+      { key: 'codex_history_backfill_v1' },
+    ])
+  } finally {
+    db.close()
+  }
+})
+
+it('joins a Codex drop 30 minutes before the live interval and keeps the first live 5h window', () => {
+  const cockpitDir = path.join(folder, '.cockpit_tools')
+  const history = createQuotaHistory(cockpitDir)
+  const drop = NOW - 30 * MINUTE
+  try {
+    const put = history.prepare('INSERT INTO quota_samples VALUES (?, ?, ?, ?, ?)')
+    put.run('a', 'one', drop - HOUR, 100, 100)
+    put.run('a', 'one', drop, 80, 90)
+    put.run('a', 'one', NOW - 1, 100, 90)
+  } finally {
+    history.close()
+  }
+
+  const resetsAt = NOW + HOUR
+  const live = { id: 'five_hour', label: '5h', remainingPercent: 80, resetsAt }
+  usage.write([event('drop', drop), event('between', NOW - MINUTE), event('live', NOW)])
+  observe([card('a', { windows: [live] })], NOW, cockpitDir)
+  expect(ledger.analytics({}, NOW)).toMatchObject({
+    totalActualUsd: 12,
+    recentWindows: [expect.objectContaining({ windowId: live.id, resetsAt, actualUsd: 12 })],
+  })
+})
+
+it('commits live observations while rolling back both backfills when repricing fails', () => {
+  const cockpitDir = path.join(folder, '.cockpit_tools')
+  const history = createQuotaHistory(cockpitDir)
+  const drop = NOW - 7 * HOUR
+  try {
+    const put = history.prepare('INSERT INTO quota_samples VALUES (?, ?, ?, ?, ?)')
+    put.run('a', 'one', drop - HOUR, 100, 100)
+    put.run('a', 'one', drop, 80, 90)
+  } finally {
+    history.close()
+  }
+  const a = card('a')
+  const claude = card('c', { platform: 'claude' })
+  const oldGrok = card('old', { platform: 'grok' })
+  const newGrok = card('new', { platform: 'grok' })
+  observe([a, claude, oldGrok], NOW - 1)
+  a.email = 'updated@example.com'
+  a.plan = 'plus'
+  claude.lastSwitchedAt = NOW - DAY
+  usage.write([event('codex', drop), event('claude', NOW - HOUR, { agentId: 'claude-code' })])
+
+  const db = new DatabaseSync(path.join(folder, 'account-quota-ledger.db'))
+  try {
+    db.exec(`
+      CREATE TRIGGER reject_reprice BEFORE UPDATE OF actual_usd ON account_window_history
+      BEGIN SELECT RAISE(ABORT, 'reprice failed'); END;
+    `)
+    expect(() => observe([a, claude, newGrok], NOW, cockpitDir)).toThrow('reprice failed')
+    expect(db.prepare('SELECT key FROM ledger_meta').all()).toEqual([])
+    expect(
+      db
+        .prepare(
+          'SELECT account_id, email, plan, started_at, ended_at FROM account_intervals ORDER BY id',
+        )
+        .all(),
+    ).toEqual([
+      { account_id: 'a', email: a.email, plan: a.plan, started_at: NOW - 1, ended_at: null },
+      expect.objectContaining({ account_id: 'c', started_at: NOW - 1, ended_at: null }),
+      expect.objectContaining({ account_id: 'old', started_at: NOW - 1, ended_at: NOW }),
+      expect.objectContaining({ account_id: 'new', started_at: NOW, ended_at: null }),
+    ])
+    expect(db.prepare('SELECT window_id FROM account_window_history').all()).toEqual([])
+
+    db.exec('DROP TRIGGER reject_reprice')
+    observe([a, claude, newGrok], NOW + 1, cockpitDir)
+    expect(ledger.analytics({}, NOW + 1)).toMatchObject({
+      totalActualUsd: 8,
+      recentWindows: [expect.objectContaining({ accountId: 'a', actualUsd: 4 })],
+    })
+    expect(db.prepare('SELECT key FROM ledger_meta ORDER BY key').all()).toEqual([
+      { key: 'bootstrap_backdate_v1:claude' },
+      { key: 'codex_history_backfill_v1' },
+    ])
+  } finally {
+    db.close()
+  }
+})
+
+it.each([
+  ['weekly', 7 * DAY, 6 * DAY, '7d', '7-day', 'seven_day'],
+  ['5h', 5 * HOUR, HOUR, '5-hour', 'five_hour', '5-hour'],
+] as const)(
+  'merges legacy Grok %s aliases, keeping the newest peak reading',
+  (kind, duration, untilReset, older, newer, later) => {
+    const resetsAt = NOW + untilReset
+    const laterReset = resetsAt + HOUR
+    const a = card('a', { platform: 'grok', lastSwitchedAt: NOW - DAY })
+    usage.write([event('grok', NOW - HOUR, { agentId: 'grok' })])
+    observe([a], NOW)
+    ledger.close()
+
+    const db = new DatabaseSync(path.join(folder, 'account-quota-ledger.db'))
+    try {
+      const put = db.prepare(`
+        INSERT INTO account_window_history
+        VALUES (?, 'a', ?, NULL, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
+      `)
+      for (const [platform, id, reset, used, observed] of [
+        ['grok', kind, resetsAt, 25, NOW - MINUTE],
+        ['grok', older, resetsAt, 60, NOW - 2 * MINUTE],
+        ['grok', newer, resetsAt, 60, NOW],
+        ['grok', later, laterReset, 40, NOW],
+        ['claude', later, resetsAt, 40, NOW],
+      ] as const) {
+        put.run(platform, id, id, kind, reset - duration, reset, reset, used, observed, observed)
+      }
+
+      for (let reopen = 0; reopen < 2; reopen++) {
+        ledger = new AccountQuotaLedger(folder, () => sources)
+        const { recentWindows } = ledger.analytics({ platform: 'grok' }, NOW + MINUTE)
+        expect(recentWindows).toEqual([
+          expect.objectContaining({ windowId: kind, resetsAt: laterReset, maxUsedPercent: 40 }),
+          expect.objectContaining({
+            windowId: kind,
+            resetsAt,
+            email: newer,
+            maxUsedPercent: 60,
+            actualUsd: 4,
+          }),
+        ])
+        a.windows = [{ id: older, label: older, remainingPercent: 50, resetsAt }]
+        observe([a], NOW + MINUTE)
+        expect(db.prepare('SELECT platform, window_id FROM account_window_history').all()).toEqual([
+          { platform: 'claude', window_id: later },
+          { platform: 'grok', window_id: kind },
+          { platform: 'grok', window_id: kind },
+        ])
+        ledger.close()
+      }
+    } finally {
+      db.close()
+    }
+  },
+)
+
+const antigravityWindow = {
+  id: 'gemini:gemini-5h',
+  label: 'Gemini',
+  remainingPercent: 80,
+  resetsAt: NOW + HOUR,
+}
+
+it.each([
+  ['a strictly newer switch', NOW - 2 * DAY, NOW - 3 * DAY, antigravityWindow, NOW - 2 * DAY],
+  ['a used 5h window', NOW - DAY, NOW - DAY, antigravityWindow, NOW - 4 * HOUR],
+  ['a 5h window starting at the other switch', undefined, NOW - 4 * HOUR, antigravityWindow, NOW],
+  ['a 5h window starting before the other switch', NOW - DAY, NOW - HOUR, antigravityWindow, NOW],
+  ['an unused 5h window', undefined, NOW - DAY, { ...antigravityWindow, remainingPercent: 100 }, NOW],
+  ['a 5h window with no reset', undefined, NOW - DAY, { ...antigravityWindow, resetsAt: null }, NOW],
+  ['a weekly window', undefined, NOW - DAY, { ...antigravityWindow, id: 'weekly' }, NOW],
+] as const)(
+  'bounds a multi-account backdate with %s',
+  (_, currentSwitch, otherSwitch, window, start) => {
+    const a = card('a', {
+      platform: 'antigravity',
+      lastSwitchedAt: currentSwitch,
+      windows: [{ ...window }],
+    })
+    const b = card('b', { platform: 'antigravity', isCurrent: false, lastSwitchedAt: otherSwitch })
+    usage.write([
+      event('before-start', start - 1, { agentId: 'antigravity' }),
+      event('at-start', start, { agentId: 'antigravity' }),
+    ])
+    observe([a, b], NOW)
+    expect(ledger.analytics({ platform: 'antigravity' }, NOW).totalActualUsd).toBe(4)
+  },
+)
+
+it.each([
+  ['a switch', NOW - DAY, [], NOW - DAY],
+  ['a dated window', undefined, [antigravityWindow], NOW - 4 * HOUR],
+  ['an undated window', undefined, [{ ...antigravityWindow, resetsAt: null }], NOW],
+  ['an unrecognized window', undefined, [{ ...antigravityWindow, id: 'daily' }], NOW],
+  ['no evidence', undefined, [], NOW],
+] as const)('bounds a single-account backdate with %s', (_, lastSwitchedAt, windows, start) => {
+  const a = card('a', {
+    platform: 'antigravity',
+    lastSwitchedAt,
+    windows: windows.map((win) => ({ ...win })),
+  })
+  usage.write([
+    event('before-start', start - 1, { agentId: 'antigravity' }),
+    event('at-start', start, { agentId: 'antigravity' }),
+  ])
+  observe([a], NOW)
+  expect(ledger.analytics({ platform: 'antigravity' }, NOW).totalActualUsd).toBe(4)
+})
 
 it('attributes late and updated usage across observed and explicit switches without claiming earlier history', () => {
   const a = card('a')

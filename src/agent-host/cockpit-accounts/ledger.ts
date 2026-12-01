@@ -20,10 +20,17 @@ const MINUTE = 60_000
 const DAY = 24 * 60 * MINUTE
 const RETENTION_DAYS = 60
 const INGEST_OVERLAP = DAY
+const FIVE_HOURS = 300 * MINUTE
+const DROP_LEAD = 10 * MINUTE
 const FIVE_HOUR_WINDOWS = ['5h', '5-hour', 'five_hour']
 const WEEKLY_WINDOWS = ['weekly', '7d', '7-day', 'seven_day']
+const CODEX_BACKFILL_KEY = 'codex_history_backfill_v1'
 
 const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS ledger_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS account_intervals (
     id INTEGER PRIMARY KEY,
     platform TEXT NOT NULL,
@@ -81,7 +88,12 @@ const PRICING_COLUMNS = `
 const TOTALS = 'COALESCE(SUM(actual_usd), 0) AS actualUsd, COALESCE(SUM(tokens), 0) AS tokens'
 const WINDOW_TOTALS = `
   SELECT ${TOTALS} FROM account_usage_events
-  WHERE platform = ? AND account_id = ? AND at >= ? AND at < ? AND at <= ?`
+  WHERE platform = ? AND account_id = ? AND at >= ? AND at < ? AND at <= ?
+    AND CASE ?
+      WHEN 'gemini' THEN lower(model) LIKE 'gemini%'
+      WHEN '3p' THEN lower(model) NOT LIKE 'gemini%'
+      ELSE 1
+    END`
 const ATTRIBUTED_USAGE = `
   FROM incoming.usage u
   JOIN account_intervals i ON i.platform = CASE u.agent_id
@@ -100,6 +112,15 @@ type EventRow = PriceRow & { key: string; platform: CockpitPlatform; accountId: 
 type Totals = { actualUsd: number; tokens: number }
 type Identity = Pick<CockpitAnalyticsAccountSummary, 'platform' | 'accountId' | 'email' | 'plan'>
 type History = CockpitAnalyticsWindowRecord & { plan: string | null }
+type QuotaSample = {
+  accountId: string
+  identity: string
+  at: number
+  short: number | null
+  weekly: number | null
+}
+type ActiveSpan = { accountId: string; firstDropAt: number; lastDropAt: number }
+type Interval = { id: number; account_id: string; started_at: number; ended_at: number | null }
 const accountKey = ({ platform, accountId }: Identity) => `${platform}:${accountId}`
 
 function estimateCap(
@@ -112,11 +133,25 @@ function estimateCap(
 }
 
 function windowPeriod(
-  win: CockpitQuotaWindow,
-): { kind: '5h' | 'weekly'; minutes: number } | undefined {
+  platform: CockpitPlatform,
+  win: Pick<CockpitQuotaWindow, 'id'>,
+): { kind: '5h' | 'weekly'; minutes: number; modelGroup?: 'gemini' | '3p' } | undefined {
   if (FIVE_HOUR_WINDOWS.includes(win.id)) return { kind: '5h', minutes: 300 }
   if (WEEKLY_WINDOWS.includes(win.id)) return { kind: 'weekly', minutes: 10_080 }
-  return undefined
+  if (platform !== 'antigravity') return
+  const group = /^(gemini|claude):.*(5h|5-hour|five_hour|weekly|7d|7-day|seven_day)$/i.exec(win.id)
+  if (!group) return
+  const modelGroup = group[1]!.toLowerCase() === 'gemini' ? 'gemini' : '3p'
+  return FIVE_HOUR_WINDOWS.includes(group[2]!.toLowerCase())
+    ? { kind: '5h', minutes: 300, modelGroup }
+    : { kind: 'weekly', minutes: 10_080, modelGroup }
+}
+
+function quotaDropped(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+): boolean {
+  return current != null && previous != null && current < previous
 }
 
 function publicCost(row: PriceRow): number | null {
@@ -175,12 +210,36 @@ export class AccountQuotaLedger {
             ALTER TABLE account_window_history ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0;
             UPDATE account_window_history SET observed_at = updated_at;
           `)
-          const mainWindows = [...FIVE_HOUR_WINDOWS, ...WEEKLY_WINDOWS]
-          db.prepare(
-            `
-            DELETE FROM account_window_history
-            WHERE window_id NOT IN (${mainWindows.map(() => '?').join(', ')})`,
-          ).run(...mainWindows)
+          const windows = db
+            .prepare('SELECT DISTINCT platform, window_id FROM account_window_history')
+            .all() as { platform: CockpitPlatform; window_id: string }[]
+          const remove = db.prepare(
+            'DELETE FROM account_window_history WHERE platform = ? AND window_id = ?',
+          )
+          for (const { platform, window_id } of windows) {
+            if (!windowPeriod(platform, { id: window_id })) remove.run(platform, window_id)
+          }
+        }
+        for (const kind of ['5h', 'weekly']) {
+          const aliases = (kind === '5h' ? FIVE_HOUR_WINDOWS : WEEKLY_WINDOWS).filter(
+            (id) => id !== kind,
+          )
+          const legacy = `platform = 'grok' AND window_id IN (${aliases.map(() => '?').join(', ')})`
+          db.prepare(`
+            INSERT INTO account_window_history
+            SELECT platform, account_id, email, plan, ?, ?, window_start, resets_at,
+              window_end, max_used_percent, actual_usd, estimated_cap_usd, tokens, updated_at, observed_at
+            FROM account_window_history WHERE ${legacy}
+            ON CONFLICT (platform, account_id, window_id, resets_at) DO UPDATE SET
+              email = excluded.email, plan = excluded.plan, window_kind = excluded.window_kind,
+              window_start = excluded.window_start, window_end = excluded.window_end,
+              max_used_percent = excluded.max_used_percent, actual_usd = excluded.actual_usd,
+              estimated_cap_usd = excluded.estimated_cap_usd, tokens = excluded.tokens,
+              updated_at = excluded.updated_at, observed_at = excluded.observed_at
+            WHERE (excluded.max_used_percent, excluded.observed_at, excluded.updated_at)
+              > (max_used_percent, observed_at, updated_at)
+          `).run(kind, kind, ...aliases)
+          db.prepare(`DELETE FROM account_window_history WHERE ${legacy}`).run(...aliases)
         }
         this.repriceEvents(db)
         this.repriceWindows(db, now - RETENTION_DAYS * DAY)
@@ -220,6 +279,7 @@ export class AccountQuotaLedger {
     observedAt = Date.now(),
     now = Date.now(),
     switchedPlatform?: CockpitPlatform,
+    cockpitDir?: string,
   ): void {
     if (this.closed) return
     const db = this.connection(now)
@@ -245,8 +305,222 @@ export class AccountQuotaLedger {
       }
     })
     for (const platform of covered) this.observed.set(platform, observedAt)
-    this.refresh(db, now)
+
+    const cutoff = now - RETENTION_DAYS * DAY
+    this.refresh(db, now, false, () => {
+      const completed: string[] = []
+      for (const platform of covered) {
+        const platformCards = cards.filter((card) => card.platform === platform)
+        const key =
+          platform === 'codex'
+            ? cockpitDir && this.backfillCodex(db, platformCards, cutoff, observedAt, cockpitDir)
+            : this.bootstrapBackdate(db, platform, platformCards, cutoff)
+        if (key) completed.push(key)
+      }
+      return completed
+    })
     transaction(db, () => this.observeWindows(db, cards, observedAt, now))
+  }
+
+  private backfillCodex(
+    db: DatabaseSync,
+    cards: CockpitAccountCard[],
+    cutoff: number,
+    observedAt: number,
+    cockpitDir: string,
+  ): string | undefined {
+    if (db.prepare('SELECT 1 FROM ledger_meta WHERE key = ?').get(CODEX_BACKFILL_KEY)) return
+    let history: DatabaseSync | undefined
+    let samples: QuotaSample[]
+    try {
+      history = new DatabaseSync(path.join(cockpitDir, 'codex-quota-history-v1.sqlite'), {
+        readOnly: true,
+      })
+      samples = history
+        .prepare(
+          `SELECT account_id AS accountId, identity, observed_at AS at,
+            short_remaining AS short, weekly_remaining AS weekly
+          FROM quota_samples WHERE observed_at BETWEEN ? AND ? ORDER BY observed_at, identity`,
+        )
+        .all(cutoff, observedAt) as QuotaSample[]
+    } catch {
+      return
+    } finally {
+      history?.close()
+    }
+    if (samples.length === 0) return
+
+    const latestIdentity = new Map(samples.map(({ accountId, identity }) => [accountId, identity]))
+    samples = samples.filter(({ accountId, identity }) => identity === latestIdentity.get(accountId))
+    const accounts = new Map(cards.map((card) => [card.id, card]))
+    const first = db
+      .prepare(
+        `SELECT id, account_id, started_at, ended_at FROM account_intervals
+        WHERE platform = 'codex' ORDER BY started_at, id LIMIT 1`,
+      )
+      .get() as Interval | undefined
+    const liveStart = first?.started_at ?? observedAt
+    const previous = new Map<string, QuotaSample>()
+    const spans: ActiveSpan[] = []
+    for (const sample of samples) {
+      if (sample.at >= liveStart) break
+      const prev = previous.get(sample.accountId)
+      previous.set(sample.accountId, sample)
+      if (!quotaDropped(sample.short, prev?.short) && !quotaDropped(sample.weekly, prev?.weekly))
+        continue
+      const span = spans.at(-1)
+      if (span?.accountId === sample.accountId && sample.at - DROP_LEAD <= span.lastDropAt + 1)
+        span.lastDropAt = sample.at
+      else spans.push({ accountId: sample.accountId, firstDropAt: sample.at, lastDropAt: sample.at })
+    }
+
+    const insert = db.prepare(`
+      INSERT INTO account_intervals (platform, account_id, email, plan, started_at, ended_at)
+      VALUES ('codex', ?, ?, ?, ?, ?)
+    `)
+    let prevEnd = cutoff
+    for (const [index, span] of spans.entries()) {
+      const start = Math.max(cutoff, prevEnd, span.firstDropAt - DROP_LEAD)
+      if (
+        index === spans.length - 1 &&
+        first?.ended_at === null &&
+        first.account_id === span.accountId &&
+        liveStart - span.lastDropAt <= 30 * MINUTE
+      ) {
+        db.prepare('UPDATE account_intervals SET started_at = ? WHERE id = ?').run(
+          Math.min(liveStart, start),
+          first.id,
+        )
+        break
+      }
+      const end = Math.min(liveStart, span.lastDropAt + 1)
+      if (start < end) {
+        const account = accounts.get(span.accountId)
+        insert.run(span.accountId, account?.email ?? '', account?.plan ?? null, start, end)
+        prevEnd = end
+      }
+    }
+
+    const windowsChanged = this.backfillCodexWindows(db, samples, accounts, cutoff, observedAt)
+    if (spans.length === 0 && !windowsChanged) return
+    return CODEX_BACKFILL_KEY
+  }
+
+  private backfillCodexWindows(
+    db: DatabaseSync,
+    samples: QuotaSample[],
+    accounts: Map<string, CockpitAccountCard>,
+    cutoff: number,
+    observedAt: number,
+  ): boolean {
+    const insert = db.prepare(`
+      INSERT INTO account_window_history
+      VALUES ('codex', ?, ?, ?, '5h', '5h', ?, ?, ?, ?, 0, NULL, 0, ?, ?)
+      ON CONFLICT (platform, account_id, window_id, resets_at) DO NOTHING
+    `)
+    const overlaps = db.prepare(`
+      SELECT 1 FROM account_window_history
+      WHERE platform = 'codex' AND account_id = ? AND window_kind = '5h'
+        AND resets_at > ? AND window_start < ? LIMIT 1
+    `)
+    type ShortCycle = { accountId: string; start: number; used: number }
+    const cycles = new Map<string, ShortCycle>()
+    const previous = new Map<string, QuotaSample>()
+    let changed = false
+    const finish = ({ accountId, start, used }: ShortCycle, at: number) => {
+      const reset = Math.min(start + FIVE_HOURS, at)
+      if (used < 5 || start >= reset || overlaps.get(accountId, start, reset)) return reset
+      const account = accounts.get(accountId)
+      const overlapsLive = account?.windows.some(
+        ({ id, resetsAt }) =>
+          FIVE_HOUR_WINDOWS.includes(id) &&
+          resetsAt != null &&
+          resetsAt > start &&
+          resetsAt - FIVE_HOURS < reset,
+      )
+      if (overlapsLive) return reset
+      const { changes } = insert.run(
+        accountId,
+        account?.email ?? '',
+        account?.plan ?? null,
+        start,
+        reset,
+        reset,
+        used,
+        reset,
+        at,
+      )
+      if (changes) changed = true
+      return reset
+    }
+    for (const sample of samples) {
+      if (sample.short === null) continue
+      const key = sample.accountId
+      const prev = previous.get(key)
+      previous.set(key, sample)
+      let cycle = cycles.get(key)
+      let start = Math.max(cutoff, sample.at - DROP_LEAD, prev?.at ?? cutoff)
+      if (
+        cycle &&
+        (sample.at >= cycle.start + FIVE_HOURS || quotaDropped(prev?.short, sample.short))
+      ) {
+        start = Math.max(start, finish(cycle, sample.at))
+        cycles.delete(key)
+        cycle = undefined
+      }
+      if (quotaDropped(sample.short, prev?.short)) {
+        const used = 100 - sample.short
+        if (cycle) cycle.used = Math.max(cycle.used, used)
+        else cycles.set(key, { accountId: sample.accountId, start, used })
+      }
+    }
+    for (const cycle of cycles.values()) {
+      const reset = cycle.start + FIVE_HOURS
+      if (reset <= observedAt) finish(cycle, reset)
+    }
+    return changed
+  }
+
+  private bootstrapBackdate(
+    db: DatabaseSync,
+    platform: CockpitPlatform,
+    cards: CockpitAccountCard[],
+    cutoff: number,
+  ): string | undefined {
+    const key = `bootstrap_backdate_v1:${platform}`
+    if (db.prepare('SELECT 1 FROM ledger_meta WHERE key = ?').get(key)) return
+    const intervals = db
+      .prepare(
+        'SELECT id, account_id, started_at, ended_at FROM account_intervals WHERE platform = ? LIMIT 2',
+      )
+      .all(platform) as Interval[]
+    if (intervals.length !== 1) return
+    const live = intervals[0]!
+    if (live.ended_at !== null) return
+    const current = cards.find((card) => card.id === live.account_id)
+    if (!current) return
+
+    let otherSwitch = -Infinity
+    for (const card of cards) {
+      if (card !== current) otherSwitch = Math.max(otherSwitch, card.lastSwitchedAt ?? -Infinity)
+    }
+    const currentSwitch = current.lastSwitchedAt ?? -Infinity
+    let safeStart = currentSwitch > otherSwitch ? currentSwitch : Infinity
+    if (safeStart === Infinity) {
+      for (const win of current.windows) {
+        const period = windowPeriod(platform, win)
+        if (!period || win.resetsAt == null) continue
+        if (cards.length > 1 && (period.kind !== '5h' || win.remainingPercent >= 100)) continue
+        const windowStart = win.resetsAt - period.minutes * MINUTE
+        if (windowStart > otherSwitch) safeStart = Math.min(safeStart, windowStart)
+      }
+    }
+    if (safeStart === Infinity) return
+    safeStart = Math.max(cutoff, safeStart)
+    if (safeStart < live.started_at) {
+      db.prepare('UPDATE account_intervals SET started_at = ? WHERE id = ?').run(safeStart, live.id)
+    }
+    return key
   }
 
   private setCurrent(
@@ -295,29 +569,42 @@ export class AccountQuotaLedger {
     )
   }
 
-  private refresh(db: DatabaseSync, now: number, reprice = false): void {
+  private refresh(
+    db: DatabaseSync,
+    now: number,
+    reprice = false,
+    updateIntervals?: () => string[],
+  ): void {
     const cutoff = now - RETENTION_DAYS * DAY
     const { codex, antigravity, 'claude-code': claude, grok } = this.sources()
     const sources = JSON.stringify({ codex, antigravity, 'claude-code': claude, grok })
     const version = this.attachUsage(db)
       ? Number(db.prepare('PRAGMA incoming.data_version').get()?.data_version)
       : null
-    const last = this.lastIngest
-    const full = reprice || !last || sources !== last.sources
-    const ingest =
-      version !== null && (full || version !== last?.version || this.dirtySince !== Infinity)
-    const from = full
-      ? cutoff
-      : Math.max(cutoff, Math.min(last.at - INGEST_OVERLAP, this.dirtySince))
-    transaction(db, () => {
+    const ingested = transaction(db, () => {
+      const completed = updateIntervals?.() ?? []
+      if (completed.length) this.invalidate()
+      const last = this.lastIngest
+      const repriceAll = reprice || completed.length > 0
+      const full = repriceAll || !last || sources !== last.sources
+      const ingest =
+        version !== null && (full || version !== last?.version || this.dirtySince !== Infinity)
+      const from = full
+        ? cutoff
+        : Math.max(cutoff, Math.min(last.at - INGEST_OVERLAP, this.dirtySince))
       db.prepare('DELETE FROM account_usage_events WHERE at < ?').run(cutoff)
       db.prepare('DELETE FROM account_window_history WHERE resets_at < ?').run(cutoff)
       db.prepare('DELETE FROM account_intervals WHERE ended_at <= ?').run(cutoff)
-      if (reprice) this.repriceEvents(db)
+      if (repriceAll) this.repriceEvents(db)
       const changed = ingest && this.ingest(db, from, cutoff, sources)
-      if (changed || reprice) this.repriceWindows(db, cutoff, from)
+      if (changed || repriceAll) this.repriceWindows(db, cutoff, from)
+      if (completed.length) {
+        const mark = db.prepare('INSERT INTO ledger_meta VALUES (?, ?)')
+        for (const key of completed) mark.run(key, '1')
+      }
+      return ingest
     })
-    if (version !== null && ingest) {
+    if (version !== null && ingested) {
       this.lastIngest = { version, sources, at: now }
       this.dirtySince = Infinity
     }
@@ -438,7 +725,7 @@ export class AccountQuotaLedger {
     for (const { id, platform, email, plan, quotaUpdatedAt, windows } of cards) {
       const observedAt = quotaUpdatedAt ?? readAt
       for (const win of windows) {
-        const period = windowPeriod(win)
+        const period = windowPeriod(platform, win)
         if (!period) continue
         const { kind, minutes } = period
         const end = win.resetsAt ?? observedAt
@@ -447,7 +734,14 @@ export class AccountQuotaLedger {
         if (start < cutoff) continue
         // A rolling window without a known reset shares one history entry per nominal period.
         const reset = win.resetsAt ?? (Math.floor(observedAt / duration) + 1) * duration
-        const { actualUsd, tokens } = totals.get(platform, id, start, reset, observedAt) as Totals
+        const { actualUsd, tokens } = totals.get(
+          platform,
+          id,
+          start,
+          reset,
+          observedAt,
+          period.modelGroup ?? null,
+        ) as Totals
         const percent = Math.max(0, Math.min(100, 100 - win.remainingPercent))
         const cap = estimateCap(actualUsd, percent)
         win.cost = {
@@ -462,7 +756,7 @@ export class AccountQuotaLedger {
           id,
           email,
           plan ?? null,
-          win.id,
+          platform === 'grok' ? kind : win.id,
           kind,
           start,
           reset,
@@ -489,7 +783,15 @@ export class AccountQuotaLedger {
       WHERE window_start >= ? AND observed_at >= ? AND window_end >= ?
     `,
       )
-      .all(cutoff, from, from)
+      .all(cutoff, from, from) as {
+      platform: CockpitPlatform
+      account_id: string
+      window_id: string
+      window_start: number
+      through: number
+      resets_at: number
+      max_used_percent: number
+    }[]
     const totals = db.prepare(WINDOW_TOTALS)
     const update = db.prepare(`
       UPDATE account_window_history SET actual_usd = ?, tokens = ?, estimated_cap_usd = ?
@@ -505,15 +807,17 @@ export class AccountQuotaLedger {
         resets_at,
         max_used_percent,
       } = row
+      const period = windowPeriod(platform, { id: window_id })
       const { actualUsd, tokens } = totals.get(
-        platform!,
-        account_id!,
-        window_start!,
-        resets_at!,
-        through!,
+        platform,
+        account_id,
+        window_start,
+        resets_at,
+        through,
+        period?.modelGroup ?? null,
       ) as Totals
-      const { estimatedCapUsd } = estimateCap(actualUsd, Number(max_used_percent))
-      update.run(actualUsd, tokens, estimatedCapUsd, platform!, account_id!, window_id!, resets_at!)
+      const { estimatedCapUsd } = estimateCap(actualUsd, max_used_percent)
+      update.run(actualUsd, tokens, estimatedCapUsd, platform, account_id, window_id, resets_at)
     }
   }
 
