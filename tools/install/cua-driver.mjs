@@ -129,8 +129,12 @@ if (
     await writeFile(archive, await download(`${RELEASE}/${program.asset}`, program.sha256))
     const unpacked = join(work, 'unpacked')
     await mkdir(unpacked)
-    // bsdtar, which macOS and Windows ship as tar, reads the Windows zip too.
-    run('tar', ['-xf', archive, '-C', unpacked, name])
+    // bsdtar, which macOS and Windows ship as tar, reads the Windows zip too; GNU tar on Linux needs unzip.
+    if (program.asset.endsWith('.zip') && process.platform === 'linux') {
+      run('unzip', ['-o', '-q', archive, name, '-d', unpacked])
+    } else {
+      run('tar', ['-xf', archive, '-C', unpacked, name])
+    }
     const extracted = join(unpacked, name)
     if (!(await exists(extracted))) throw new Error(`${program.asset} holds no ${name}`)
     await rm(out, { recursive: true, force: true })
