@@ -76,7 +76,6 @@ export function startUsageService(
     const results: ScanResult[] = []
     let cancelled = false
     try {
-      if (store.refreshPrices(request.home)) changed.call()
       for (const agentId of request.agents) {
         const reader = readers.find((r) => r.agentId === agentId)
         if (!reader) continue
@@ -172,21 +171,23 @@ export function startUsageService(
         })
         return
       case 'summary':
-        answer(() => {
-          store.refreshPrices()
-          return store.summary(
+        answer(() =>
+          store.summary(
             request.dayStarts,
             request.from,
             request.to,
             request.sources,
             request.clock,
-          )
-        })
+          ),
+        )
         return
       case 'totals':
+        answer(() => store.totals(request.from, request.to, request.sources))
+        return
+      case 'setPrices':
         answer(() => {
-          store.refreshPrices()
-          return store.totals(request.from, request.to, request.sources)
+          store.applyPrices(request.prices)
+          return null
         })
         return
       case 'sessionTurnUsage':

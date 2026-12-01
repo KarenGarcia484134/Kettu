@@ -1,6 +1,7 @@
 // Usage in the host: writes Kettu's record, schedules the log scans while Usage on this
 // computer is on, picks the source each agent counts from, and answers the page.
 
+import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { sortAgentIds, type AgentId, type TurnUsage } from '@shared/thread'
 import {
@@ -8,15 +9,28 @@ import {
   type ClockRequest,
   type ScanProgress,
   type UsageLogStatus,
+  type UsagePriceStatus,
   type UsageScope,
   type UsageStatus,
   type UsageSummary,
   type ProjectUsage,
   type UsageTotal,
 } from '@shared/usage'
+import type { Fetch } from '../proxy-fetch'
 import type { LogFn } from '../storage'
 import type { SourceMap, SourceStats, UsageDbStatus } from './db'
-import { PRICES, reloadExternalPrices, type LogReader, type UsageRow } from './model'
+import {
+  commitPrices,
+  getPriceStatus,
+  PriceFiles,
+  PRICE_FILE,
+  PRICES,
+  samePriceRates,
+  type AppliedPrices,
+  type LogReader,
+  type UsageRow,
+} from './model'
+import { syncModelPrices } from './price-sync'
 import type { ScanResult } from './protocol'
 import type { UsageStore } from './store'
 
@@ -36,6 +50,9 @@ export interface UsageManagerDeps {
   fromComputer: boolean
   platform: Platform
   home: string
+  stateDir: string
+  fetchFn: Fetch
+  pricesChanged(): void
   /** The agent's own resolved environment, once it is ready. */
   env(agentId: AgentId): Promise<Record<string, string | undefined>>
   /** Whether a folder is one of Kettu's No project folders. */
@@ -70,6 +87,11 @@ export class UsageManager {
   /** Turning the setting off cancelled `scanning`, so a full scan follows it instead of joining. */
   private scanCancelled = false
   private stopped = false
+  private readonly priceFiles: PriceFiles
+  private appliedPrices: AppliedPrices | null = null
+  private workerPrices: AppliedPrices | null = null
+  private priceRefresh: Promise<void> | null = null
+  private priceSync: Promise<UsagePriceStatus> | null = null
   /** The environments the locations are shown with, by agent; the readers see the same ones. */
   private envs: Partial<Record<AgentId, Record<string, string | undefined>>> = {}
 
@@ -77,6 +99,7 @@ export class UsageManager {
     this.fromComputer = deps.fromComputer
     this.timings = { ...TIMINGS, ...deps.timings }
     this.now = deps.now ?? Date.now
+    this.priceFiles = new PriceFiles(deps.stateDir)
     for (const reader of deps.readers) {
       this.logs.set(reader.agentId, { found: null, syncedAt: null, error: null })
     }
@@ -84,7 +107,7 @@ export class UsageManager {
 
   /** Reads the stored figures, then scans once startup has settled and every interval after. */
   start(): void {
-    reloadExternalPrices(this.deps.home)
+    void this.refreshPricesForUsage()
     const { store } = this.deps
     if (!store) {
       this.unavailable = true
@@ -160,9 +183,64 @@ export class UsageManager {
 
   /** Refreshes prices and reads what is new in the logs if computer usage is enabled. */
   async sync(): Promise<void> {
-    reloadExternalPrices(this.deps.home)
+    await this.refreshPricesForUsage()
     const error = await this.scan()
     if (error) throw error
+  }
+
+  async priceStatus(): Promise<UsagePriceStatus> {
+    await this.refreshPricesForUsage()
+    return getPriceStatus()
+  }
+
+  syncPrices(): Promise<UsagePriceStatus> {
+    this.priceSync ??= (async () => {
+      await syncModelPrices(path.join(this.deps.stateDir, PRICE_FILE), this.deps.fetchFn, this.now)
+      await this.priceRefresh?.catch(() => {})
+      const previous = this.appliedPrices
+      await this.refreshPrices()
+      if (!this.stopped && this.appliedPrices === previous) this.deps.changed()
+      return getPriceStatus()
+    })().finally(() => {
+      this.priceSync = null
+    })
+    return this.priceSync
+  }
+
+  private refreshPricesForUsage(): Promise<void> {
+    return this.refreshPrices().catch((error: unknown) => {
+      this.deps.log('warn', `Could not apply model prices: ${(error as Error).message}`)
+    })
+  }
+
+  private refreshPrices(): Promise<void> {
+    if (this.stopped) return Promise.resolve()
+    this.priceRefresh ??= (async () => {
+      const { store, home, pricesChanged, changed, log } = this.deps
+      const next = this.priceFiles.read(home, (error) => {
+        log('warn', `Could not load external model prices: ${(error as Error).message}`)
+      })
+      if (
+        store &&
+        next !== this.workerPrices &&
+        !this.unavailable &&
+        !unusable(await store.ready)
+      ) {
+        if (this.stopped) return
+        await store.setPrices(next)
+        this.workerPrices = next
+      }
+      if (!this.stopped && next !== this.appliedPrices) {
+        const previous = this.appliedPrices
+        commitPrices(next)
+        if (!previous || !samePriceRates(previous.models, next.models)) pricesChanged()
+        this.appliedPrices = next
+        changed()
+      }
+    })().finally(() => {
+      this.priceRefresh = null
+    })
+    return this.priceRefresh
   }
 
   /** Reads what is new in these agents' logs, after any scan that runs; a failure is logged. */
@@ -195,6 +273,7 @@ export class UsageManager {
       .then(async () => {
         // The setting may have been turned off while this scan waited for the one before.
         if (!this.fromComputer || this.stopped) return null
+        await this.refreshPricesForUsage()
         const scanned = agents ?? this.deps.readers.map((r) => r.agentId)
         const envs = await this.readEnvs(scanned)
         const outcome = await store.scan({
@@ -258,6 +337,7 @@ export class UsageManager {
 
   /** The store restarted its worker, or stopped trying; the page reads again either way. */
   storeStatus(status: UsageDbStatus): void {
+    this.workerPrices = null
     this.unavailable = unusable(status)
     void this.refreshStats().then(() => this.deps.changed())
   }
@@ -316,6 +396,7 @@ export class UsageManager {
     scope: UsageScope,
     clock?: ClockRequest,
   ): Promise<UsageSummary> {
+    await this.refreshPricesForUsage()
     const sources = this.sources(scope)
     const { store } = this.deps
     const first = this.stats
@@ -355,6 +436,7 @@ export class UsageManager {
   }
 
   async total(from: number, to: number): Promise<UsageTotal> {
+    await this.refreshPricesForUsage()
     const { store } = this.deps
     if (!store || this.unavailable) {
       return {

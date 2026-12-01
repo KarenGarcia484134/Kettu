@@ -126,6 +126,13 @@ export interface UsageStatus {
   unavailable: boolean
 }
 
+export interface UsagePriceStatus {
+  asOf: string
+  modelCount: number
+  source: 'synced' | 'quosparr' | 'bundled'
+  syncedAt: number | null
+}
+
 /** A row's total, counting reasoning only where it is reported apart from output. */
 export function partsTotal(parts: TokenParts): number {
   return parts.input + parts.output + parts.reasoning + parts.cacheRead + parts.cacheWrite

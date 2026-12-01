@@ -18,6 +18,72 @@ export interface CockpitQuotaWindow {
   label: string
   remainingPercent: number
   resetsAt?: number | null
+  cost?: CockpitQuotaWindowCost | null
+}
+
+export interface CockpitQuotaWindowCost {
+  actualUsd: number
+  estimatedCapUsd: number | null
+  estimateNote?: 'low_usage' | 'external_usage' | null
+  pricedTokens: number
+  windowStart: number
+  windowMinutes: number
+}
+
+export interface CockpitAccountsAnalyticsParams {
+  days?: 7 | 30 | 60
+  platform?: CockpitPlatform | 'all'
+}
+
+export interface CockpitAccountsAnalytics {
+  days: 7 | 30 | 60
+  platform: CockpitPlatform | 'all'
+  generatedAt: number
+  retentionDays: 60
+  totalActualUsd: number
+  totalTokens: number
+  avgFiveHourCapUsd: number | null
+  avgWeeklyCapUsd: number | null
+  daily: CockpitAnalyticsDayPoint[]
+  accounts: CockpitAnalyticsAccountSummary[]
+  recentWindows: CockpitAnalyticsWindowRecord[]
+}
+
+export interface CockpitAnalyticsDayPoint {
+  day: string
+  actualUsd: number
+  tokens: number
+  byPlatform: Partial<Record<CockpitPlatform, number>>
+}
+
+export interface CockpitAnalyticsAccountSummary {
+  platform: CockpitPlatform
+  accountId: string
+  email: string
+  plan: string | null
+  actualUsd: number
+  tokens: number
+  avgFiveHourCapUsd: number | null
+  fiveHourSamples: number
+  avgWeeklyCapUsd: number | null
+  weeklySamples: number
+  latestFiveHourUsd: number | null
+  latestWeeklyUsd: number | null
+}
+
+export interface CockpitAnalyticsWindowRecord {
+  platform: CockpitPlatform
+  accountId: string
+  email: string
+  windowId: string
+  windowKind: '5h' | 'weekly' | 'other'
+  windowStart: number
+  resetsAt: number
+  maxUsedPercent: number
+  actualUsd: number
+  estimatedCapUsd: number | null
+  tokens: number
+  updatedAt: number
 }
 
 export interface CockpitResetCredits {

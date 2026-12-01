@@ -384,6 +384,20 @@
       "limit": "Tightest plan limit",
       "off": "Nothing"
     },
+    "prices": {
+      "name": "Model prices",
+      "description": "Public API pricing used to estimate usage and account window costs.",
+      "keywords": "pricing models.dev cost sync rates",
+      "button": "Sync latest prices",
+      "syncing": "Syncing…",
+      "synced": "Model prices synced ({{count}} models, as of {{date}})",
+      "summary": "{{count}} models · as of {{date}} · {{source}}",
+      "sources": {
+        "synced": "models.dev",
+        "quosparr": "Quosparr",
+        "bundled": "Bundled"
+      }
+    },
     "clear": {
       "name": "Clear Kettu’s record",
       "description": "Deletes what Kettu counted. Agents’ own logs stay.",

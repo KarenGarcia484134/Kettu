@@ -2,12 +2,15 @@ import { createDecipheriv, randomUUID } from 'node:crypto'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { parse as parseToml } from '@decimalturn/toml-patch'
 import {
   COCKPIT_PLATFORMS,
   isCockpitAccountId,
   type CockpitAccountCard,
   type CockpitAccountSwitchParams,
   type CockpitAccountSwitchResult,
+  type CockpitAccountsAnalytics,
+  type CockpitAccountsAnalyticsParams,
   type CockpitAccountsReadParams,
   type CockpitAccountsSnapshot,
   type CockpitPlatform,
@@ -19,6 +22,7 @@ import {
 } from '@shared/cockpit-accounts'
 import { createExec, type Exec } from '../git/exec'
 import type { Fetch } from '../proxy-fetch'
+import { emptyCockpitAnalytics, type AccountQuotaLedger } from './ledger'
 
 const ACCOUNT_FOLDERS = {
   codex: 'codex_accounts',
@@ -37,6 +41,7 @@ const REFRESH_MS = 45_000
 const CURRENT_ACCOUNT_MS = 1_500
 const CREDIT_CACHE_MS = 6 * 60 * 60_000
 const CREDIT_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
+const CODEX_KEYRING = Symbol('codex keyring')
 const REDEEMED_STATUSES = new Set(['redeemed', 'used', 'consumed', 'expired'])
 const SPEND_CODES: readonly CockpitResetSpendCode[] = [
   'reset',
@@ -79,6 +84,7 @@ interface CockpitAccountsOptions {
     timeoutMs?: number,
   ) => Promise<AutomationReply>
   cliSwitchRunner?: Exec
+  ledger?: AccountQuotaLedger
   log?: (level: 'warn', message: string) => void
 }
 
@@ -92,7 +98,9 @@ interface LocalAccount {
 interface LocalSnapshot {
   available: boolean
   platforms: CockpitPlatform[]
+  readPlatforms: CockpitPlatform[]
   accounts: LocalAccount[]
+  observedAt: number
 }
 
 interface CreditDetails {
@@ -367,19 +375,23 @@ export function accountCard(
   }
 }
 
-async function readJson(file: string): Promise<Fields | undefined> {
+const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT'
+
+// Null means the file is absent. Undefined means its contents could not be read.
+async function readJson(file: string): Promise<Fields | null | undefined> {
   try {
     return record(JSON.parse(await readFile(file, 'utf8')))
-  } catch {
-    return undefined
+  } catch (error) {
+    return isMissing(error) ? null : undefined
   }
 }
 
-async function readQuosparrGrok(homeDir: string): Promise<LocalAccount[]> {
+async function readQuosparrGrok(homeDir: string): Promise<LocalAccount[] | null | undefined> {
   const directory = path.join(homeDir, '.quosparr')
   const index = await readJson(path.join(directory, 'accounts', 'grok-index.json'))
-  const accounts = list(index?.accounts)
-  if (index?.version !== 1 || accounts.length === 0) return []
+  if (!index) return index
+  if (index.version !== 1 || !Array.isArray(index.accounts)) return undefined
+  const accounts = index.accounts
   const widget =
     accounts.length === 1 ? await readJson(path.join(directory, 'widget-snapshot.json')) : undefined
   const grok = list(widget?.providers)
@@ -738,12 +750,38 @@ export class CockpitAccounts {
         }[outcome.status],
       )
     }
+    if (ok) {
+      try {
+        this.options.ledger?.switched(platform, accountId)
+      } catch (error) {
+        this.warn(warnings, `Could not record the account switch: ${(error as Error).message}`)
+      }
+    }
     const snapshot = await this.snapshot(
       await this.readLocal(directory, undefined, port),
       outcome.status === 'ok' || outcome.status === 'rejected',
       [],
+      undefined,
+      false,
+      ok ? platform : undefined,
     )
     return { ok, platform, accountId, effect, warnings, snapshot }
+  }
+
+  async refreshLedger(): Promise<void> {
+    if (!this.options.ledger) return
+    const directory = await this.dataDirectory()
+    const { port } = await this.readServer(directory)
+    const local = await this.readLocal(directory, undefined, port)
+    this.options.ledger.observe(
+      local.accounts.map(({ card }) => card),
+      local.readPlatforms,
+      local.observedAt,
+    )
+  }
+
+  analytics(params: CockpitAccountsAnalyticsParams): CockpitAccountsAnalytics {
+    return this.options.ledger?.analytics(params) ?? emptyCockpitAnalytics(params)
   }
 
   async redeemResetCredit(
@@ -830,7 +868,7 @@ export class CockpitAccounts {
     const preferred = path.join(this.homeDir, '.cockpit_tools')
     const available = await stat(preferred).then(
       (entry) => entry.isDirectory(),
-      () => false,
+      (error: unknown) => !isMissing(error),
     )
     return available ? preferred : path.join(this.homeDir, '.antigravity_cockpit')
   }
@@ -843,7 +881,7 @@ export class CockpitAccounts {
     const local = await this.readCockpitLocal(directory, platform, port)
     if (local.available && platform !== undefined && platform !== 'grok') return local
     const synced = await readQuosparrGrok(this.homeDir)
-    if (platform === undefined || platform === 'grok') {
+    if (synced && (platform === undefined || platform === 'grok')) {
       const grok = local.accounts.filter(({ card }) => card.platform === 'grok')
       local.accounts.push(
         ...synced.filter(
@@ -856,7 +894,8 @@ export class CockpitAccounts {
         ),
       )
     }
-    return { ...local, available: local.available || synced.length > 0 }
+    if (synced === undefined) local.readPlatforms = local.readPlatforms.filter((id) => id !== 'grok')
+    return { ...local, available: local.available || !!synced?.length }
   }
 
   private async readCockpitLocal(
@@ -864,12 +903,21 @@ export class CockpitAccounts {
     platform?: CockpitPlatform,
     port?: number,
   ): Promise<LocalSnapshot> {
+    const observedAt = Date.now()
     const platforms = platform ? [platform] : [...COCKPIT_PLATFORMS]
     const available = await stat(directory).then(
       (entry) => entry.isDirectory(),
-      () => false,
+      (error: unknown) => (isMissing(error) ? null : false),
     )
-    if (!available) return { available, platforms, accounts: [] }
+    if (!available) {
+      return {
+        available: false,
+        platforms,
+        readPlatforms: available === null ? platforms : [],
+        accounts: [],
+        observedAt,
+      }
+    }
     const [key, providers] = await Promise.all([
       readFile(path.join(directory, 'secure-account-storage.key'), 'utf8').then(
         (value) => Buffer.from(value.trim(), 'base64'),
@@ -883,7 +931,9 @@ export class CockpitAccounts {
       platforms.map(async (platform) => {
         const folder = path.join(directory, ACCOUNT_FOLDERS[platform])
         const [entries, index] = await Promise.all([
-          readdir(folder, { withFileTypes: true }).catch(() => []),
+          readdir(folder, { withFileTypes: true }).catch((error: unknown) =>
+            isMissing(error) ? [] : undefined,
+          ),
           readJson(`${folder}.json`),
         ])
         const summaries = new Map(
@@ -892,34 +942,45 @@ export class CockpitAccounts {
             return summary && isCockpitAccountId(summary.id) ? [[summary.id, summary]] : []
           }),
         )
-        const accounts = (
-          await Promise.all(
-            entries.map(async (entry) => {
-              if (!entry.isFile() || !entry.name.endsWith('.json')) return
-              const id = entry.name.slice(0, -5)
-              if (!isCockpitAccountId(id)) return
-              if (platform === 'codex') {
-                const tombstone = await readJson(
-                  path.join(directory, 'codex_account_tombstones', `${id}.json`),
-                )
-                if (tombstone?.deleted === true) return
-              }
-              return this.readAccount(folder, id, summaries.get(id), key, platform, now)
-            }),
-          )
-        ).filter((account) => account !== undefined)
-        if (accounts.length === 0) return accounts
+        let listed = entries !== undefined
+        const results = await Promise.all(
+          (entries ?? []).map(async (entry) => {
+            if (!entry.isFile() || !entry.name.endsWith('.json')) return null
+            const id = entry.name.slice(0, -5)
+            if (!isCockpitAccountId(id)) return null
+            if (platform === 'codex') {
+              const tombstone = await readJson(
+                path.join(directory, 'codex_account_tombstones', `${id}.json`),
+              )
+              if (tombstone?.deleted === true) return null
+              if (tombstone === undefined) listed = false
+            }
+            return this.readAccount(folder, id, summaries.get(id), key, platform, now)
+          }),
+        )
+        const accounts = results.filter((account) => account != null)
+        listed = listed && !results.includes(undefined)
+        if (accounts.length === 0) return { accounts, read: listed }
 
         let currentId = string(index?.current_account_id)
+        let currentRead = index !== undefined
         switch (platform) {
-          case 'codex':
-            currentId = (await this.readCurrentCodex(accounts)) ?? currentId
+          case 'codex': {
+            const authId = await this.readCurrentCodex(accounts)
+            if (authId !== CODEX_KEYRING) {
+              currentRead = authId !== undefined
+              if (authId !== undefined) currentId = authId ?? undefined
+            }
             break
+          }
           case 'antigravity': {
             const wsId = port === undefined ? undefined : await getCurrentAntigravity(port)
-            if (wsId !== undefined) currentId = wsId ?? undefined
-            else if (!accounts.some(({ card }) => card.id === currentId)) {
+            if (wsId !== undefined) {
+              currentId = wsId ?? undefined
+              currentRead = true
+            } else if (!accounts.some(({ card }) => card.id === currentId)) {
               const account = await readJson(path.join(directory, 'current_account.json'))
+              currentRead = currentRead && account !== undefined
               const email = string(account?.email)
               if (email) currentId = accounts.find(({ card }) => card.email === email)?.card.id
             }
@@ -927,9 +988,11 @@ export class CockpitAccounts {
           }
           case 'claude':
             currentId = string(current?.claude ?? current?.claude_code_account) ?? currentId
+            currentRead = currentRead && providers !== undefined
             break
           case 'grok':
             currentId = string(current?.grok) ?? currentId
+            currentRead = currentRead && providers !== undefined
             break
         }
         for (const { card } of accounts) card.isCurrent = card.id === currentId
@@ -939,19 +1002,30 @@ export class CockpitAccounts {
             (b.lastSwitchedAt ?? 0) - (a.lastSwitchedAt ?? 0) ||
             a.email.localeCompare(b.email),
         )
-        return accounts
+        return { accounts, read: listed && currentRead }
       }),
     )
     return {
       available,
       platforms,
-      accounts: accountsByPlatform.flat(),
+      readPlatforms: platforms.filter((_, i) => accountsByPlatform[i]!.read),
+      accounts: accountsByPlatform.flatMap(({ accounts }) => accounts),
+      observedAt,
     }
   }
 
-  private async readCurrentCodex(accounts: LocalAccount[]): Promise<string | undefined> {
-    const auth = await readJson(path.join(this.homeDir, '.codex', 'auth.json'))
-    const tokens = record(auth?.tokens)
+  private async readCurrentCodex(
+    accounts: LocalAccount[],
+  ): Promise<string | null | undefined | typeof CODEX_KEYRING> {
+    const codexHome = process.env.CODEX_HOME
+    const directory = codexHome?.trim() ? codexHome : path.join(this.homeDir, '.codex')
+    const config = await readFile(path.join(directory, 'config.toml'), 'utf8')
+      .then((text) => record(parseToml(text)))
+      .catch(() => undefined)
+    if (config?.cli_auth_credentials_store === 'keyring') return CODEX_KEYRING
+    const auth = await readJson(path.join(directory, 'auth.json'))
+    if (!auth) return auth
+    const tokens = record(auth.tokens)
     const claims = jwtClaims(tokens?.id_token)
     const accountIds = [
       string(tokens?.account_id),
@@ -964,7 +1038,7 @@ export class CockpitAccounts {
       if (match) return match.card.id
     }
     const email = string(claims?.email)
-    return email ? accounts.find(({ card }) => card.email === email)?.card.id : undefined
+    return (email && accounts.find(({ card }) => card.email === email)?.card.id) || null
   }
 
   private async readAccount(
@@ -974,9 +1048,9 @@ export class CockpitAccounts {
     key: Buffer | undefined,
     platform: CockpitPlatform,
     now: number,
-  ): Promise<LocalAccount | undefined> {
+  ): Promise<LocalAccount | null | undefined> {
     const value = await readJson(path.join(folder, `${id}.json`))
-    if (!value) return undefined
+    if (!value) return value
     const detail = decryptAccount(value, key)
     if (!detail) {
       this.options.log?.('warn', 'Could not decrypt a Cockpit Tools account')
@@ -1026,7 +1100,20 @@ export class CockpitAccounts {
     warnings: string[],
     creditRead?: { params: CockpitAccountsReadParams; deadline: number },
     refreshed = false,
+    switchedPlatform?: CockpitPlatform,
   ): Promise<CockpitAccountsSnapshot> {
+    const accounts = local.accounts.map(({ card }) => card)
+    try {
+      this.options.ledger?.observe(
+        accounts,
+        local.readPlatforms,
+        local.observedAt,
+        Date.now(),
+        switchedPlatform,
+      )
+    } catch (error) {
+      this.warn(warnings, `Could not update the account usage ledger: ${(error as Error).message}`)
+    }
     const { params, deadline } = creditRead ?? {}
     const credits = await Promise.all(
       local.accounts.map((account) => {
@@ -1053,7 +1140,7 @@ export class CockpitAccounts {
       available: local.available,
       automationConnected,
       platforms: local.platforms,
-      accounts: local.accounts.map(({ card }) => card),
+      accounts,
       readAt: Date.now(),
       refreshed: refreshed || credits.includes('refreshed'),
       warnings,

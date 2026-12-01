@@ -17,8 +17,11 @@ import { transaction } from '../sqlite'
 import {
   BUNDLED_PRICES,
   commitPrices,
-  loadExternalPrices,
-  PRICES,
+  PriceFiles,
+  priceFor,
+  samePriceRates,
+  type AppliedPrices,
+  type ModelPrice,
   type FileCursor,
   type PriceList,
   type UsageRow,
@@ -159,6 +162,27 @@ const UPGRADE_3 = `
   ALTER TABLE buckets_v4 RENAME TO buckets;
 `
 
+const INSERT_PRICE = `
+  INSERT OR IGNORE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
+  VALUES (?, ?, ?, ?, ?, ?)`
+
+function insertPrice(insert: StatementSync, model: string, price: ModelPrice): void {
+  insert.run(
+    model,
+    price.input,
+    price.output,
+    price.cacheRead,
+    price.cacheWrite,
+    price.cacheWrite1h ?? null,
+  )
+}
+
+function insertVariant(insert: StatementSync, model: string, models: PriceList['models']): void {
+  if (Object.hasOwn(models, model)) return
+  const price = priceFor(model, models)
+  if (price) insertPrice(insert, model, price)
+}
+
 /** The price list the queries join, in a temporary table of this connection. */
 function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS prices (
@@ -171,18 +195,10 @@ function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
   )`)
   transaction(db, () => {
     db.exec('DELETE FROM temp.prices')
-    const insert = db.prepare(`
-      INSERT INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
-      VALUES (?, ?, ?, ?, ?, ?)`)
-    for (const [model, price] of Object.entries(models)) {
-      insert.run(
-        model,
-        price.input,
-        price.output,
-        price.cacheRead,
-        price.cacheWrite,
-        price.cacheWrite1h ?? null,
-      )
+    const insert = db.prepare(INSERT_PRICE)
+    for (const [model, price] of Object.entries(models)) insertPrice(insert, model, price)
+    for (const { model } of db.prepare('SELECT DISTINCT model FROM buckets').iterate()) {
+      insertVariant(insert, String(model), models)
     }
   })
 }
@@ -242,20 +258,7 @@ function parts(row: Row): TokenParts {
   }
 }
 
-/** A price matches a row's model by its name, or by the name without a stored trailing date. */
-const PRICE_JOIN = `
-  LEFT JOIN temp.prices AS p ON p.model = b.model
-  LEFT JOIN temp.prices AS pd ON p.model IS NULL
-    AND pd.model = CASE
-      WHEN b.model GLOB '*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-      THEN substr(b.model, 1, length(b.model) - 9)
-    END`
-const INPUT_PRICE = 'COALESCE(p.input, pd.input)'
-const OUTPUT_PRICE = 'COALESCE(p.output, pd.output)'
-const READ_PRICE = 'COALESCE(p.cache_read, pd.cache_read)'
-const WRITE_PRICE = 'COALESCE(p.cache_write, pd.cache_write)'
-const HOUR_PRICE = `COALESCE(p.cache_write_1h, pd.cache_write_1h, ${WRITE_PRICE})`
-const PRICED = 'COALESCE(p.model, pd.model) IS NOT NULL'
+const PRICE_JOIN = 'LEFT JOIN temp.prices AS p ON p.model = b.model'
 
 const SUMS = `
   SUM(b.rows) AS requests,
@@ -266,16 +269,16 @@ const SUMS = `
   SUM(b.cache_read) AS cache_read,
   SUM(b.cache_write) AS cache_write,
   SUM(CASE WHEN b.reported = 1 THEN b.cost
-    WHEN ${PRICED} THEN
-      b.input * ${INPUT_PRICE}
-      + (b.output + b.reasoning) * ${OUTPUT_PRICE}
-      + b.cache_read * ${READ_PRICE}
-      + (b.cache_write - b.cache_write_1h) * ${WRITE_PRICE}
-      + b.cache_write_1h * ${HOUR_PRICE}
+    WHEN p.model IS NOT NULL THEN
+      b.input * p.input
+      + (b.output + b.reasoning) * p.output
+      + b.cache_read * p.cache_read
+      + (b.cache_write - b.cache_write_1h) * p.cache_write
+      + b.cache_write_1h * COALESCE(p.cache_write_1h, p.cache_write)
     ELSE NULL END) AS cost,
-  SUM(CASE WHEN b.reported = 1 OR ${PRICED} THEN 0
+  SUM(CASE WHEN b.reported = 1 OR p.model IS NOT NULL THEN 0
     ELSE b.input + b.output + b.reasoning + b.cache_read + b.cache_write END) AS unpriced_tokens,
-  SUM(CASE WHEN ${PRICED} THEN b.cache_read * (${INPUT_PRICE} - ${READ_PRICE}) ELSE 0 END)
+  SUM(CASE WHEN p.model IS NOT NULL THEN b.cache_read * (p.input - p.cache_read) ELSE 0 END)
     AS cache_saved`
 
 function prepareAll(db: DatabaseSync) {
@@ -324,6 +327,7 @@ function prepareAll(db: DatabaseSync) {
         tail = excluded.tail,
         state = excluded.state,
         seen_at = excluded.seen_at`),
+    insertPrice: sql(INSERT_PRICE),
     dayBuckets: sql(`
       SELECT b.quarter, b.agent_id, b.source, b.model, ${SUMS} FROM buckets b ${PRICE_JOIN}
       WHERE b.quarter >= ? AND b.quarter < ?
@@ -366,14 +370,17 @@ type Statements = ReturnType<typeof prepareAll>
 export class UsageDb {
   private db: DatabaseSync | null = null
   private sql: Statements | null = null
-  private appliedPrices = { ...PRICES }
+  private appliedPrices = BUNDLED_PRICES
+  private readonly priceFiles: PriceFiles
   status: UsageDbStatus = 'ok'
 
   private constructor(
     private readonly file: string,
     private readonly log: UsageDbLog,
     private readonly now: () => number,
-  ) {}
+  ) {
+    this.priceFiles = new PriceFiles(path.dirname(file))
+  }
 
   /** Opens the file, creating it, or moving a damaged one aside and starting empty. */
   static open(file: string, log: UsageDbLog, now: () => number = Date.now): UsageDb {
@@ -415,9 +422,10 @@ export class UsageDb {
         this.upgrade(db, version)
       }
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;')
-      let next: PriceList
+      db.exec('CREATE INDEX IF NOT EXISTS usage_by_time ON usage (at)')
+      let next: AppliedPrices
       try {
-        next = loadExternalPrices() ?? this.appliedPrices
+        next = this.readPrices()
         fillPrices(db, next.models)
       } catch (error) {
         this.log('warn', `Could not load external model prices: ${(error as Error).message}`)
@@ -489,20 +497,28 @@ export class UsageDb {
     transaction(db, run)
   }
 
+  private readPrices(homeDir?: string): AppliedPrices {
+    return this.priceFiles.read(homeDir, (error) => {
+      this.log('warn', `Could not load external model prices: ${(error as Error).message}`)
+    })
+  }
+
   refreshPrices(homeDir?: string): boolean {
-    const { db } = this
-    if (!db) return false
     try {
-      const next = loadExternalPrices(homeDir)
-      if (!next) return false
-      fillPrices(db, next.models)
-      commitPrices(next)
-      this.appliedPrices = next
-      return true
+      return this.applyPrices(this.readPrices(homeDir))
     } catch (error) {
       this.log('warn', `Could not refresh external model prices: ${(error as Error).message}`)
       return false
     }
+  }
+
+  applyPrices(next: AppliedPrices): boolean {
+    if (!this.db || next === this.appliedPrices) return false
+    const ratesChanged = !samePriceRates(this.appliedPrices.models, next.models)
+    if (ratesChanged) fillPrices(this.db, next.models)
+    this.appliedPrices = next
+    commitPrices(next)
+    return ratesChanged
   }
 
   private bucket(sql: Statements, row: UsageRow, sign: 1 | -1): void {
@@ -541,6 +557,9 @@ export class UsageDb {
     return this.guard((sql, db) => {
       let changed = 0
       this.transaction(db, () => {
+        for (const model of new Set(rows.map((row) => row.model))) {
+          insertVariant(sql.insertPrice, model, this.appliedPrices.models)
+        }
         for (const row of rows) {
           const cost = rowCost(row.cost)
           const stored = sql.row.get(row.key)

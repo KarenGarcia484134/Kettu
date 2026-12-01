@@ -3892,6 +3892,18 @@ export function createValidators(platform: Platform): Validators {
         ...(refresh === undefined ? {} : { refresh }),
       }
     },
+    'cockpit.accounts.analytics': (params) => {
+      const { days, platform } = fields(params)
+      if (days !== undefined && days !== 7 && days !== 30 && days !== 60) {
+        throw invalidParams('days must be 7, 30 or 60')
+      }
+      return {
+        ...(days === undefined ? {} : { days }),
+        ...(platform === undefined
+          ? {}
+          : { platform: platform === 'all' ? platform : cockpitPlatform(platform) }),
+      }
+    },
     'cockpit.accounts.switch': (params) => {
       const o = fields(params)
       return { platform: cockpitPlatform(o.platform), accountId: cockpitAccountId(o) }
@@ -3920,6 +3932,8 @@ export function createValidators(platform: Platform): Validators {
     },
     'usage.total': (params) => range(fields(params)),
     'usage.status': none,
+    'usage.priceStatus': none,
+    'usage.syncPrices': none,
     'usage.sync': none,
     'usage.reimport': agent,
     'usage.clearRecord': none,

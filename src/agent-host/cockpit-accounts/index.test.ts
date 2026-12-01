@@ -22,6 +22,7 @@ let key: Buffer
 
 beforeEach(async () => {
   vi.setSystemTime(NOW)
+  vi.stubEnv('CODEX_HOME', undefined)
   homeDir = await mkdtemp(path.join(os.tmpdir(), 'kettu-cockpit-'))
   directory = path.join(homeDir, '.antigravity_cockpit')
   key = randomBytes(32)
@@ -30,6 +31,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.useRealTimers()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   await rm(homeDir, { recursive: true, force: true })
 })
@@ -38,6 +40,12 @@ async function save(file: string, data: unknown): Promise<void> {
   const target = path.join(directory, file)
   await mkdir(path.dirname(target), { recursive: true })
   await writeFile(target, JSON.stringify(data))
+}
+
+async function saveCodexAuth(tokens: object): Promise<void> {
+  const codexDir = path.join(homeDir, '.codex')
+  await mkdir(codexDir, { recursive: true })
+  await writeFile(path.join(codexDir, 'auth.json'), JSON.stringify({ tokens }))
 }
 
 async function saveEncrypted(file: string, data: unknown): Promise<string> {
@@ -233,6 +241,7 @@ it('reads all four platforms, orders their accounts, and returns only display da
   const c4 = { id: 'codex-a', email: 'a@example.com', last_used: 10 }
   const token = idToken({ auth_provider: 'google' })
   await save('codex_accounts.json', { current_account_id: c1.id, accounts: [c3, c2, c4, c1] })
+  await saveCodexAuth({ id_token: idToken({ email: c1.email }) })
   const ciphertext = await saveEncrypted('codex_accounts/codex-current.json', {
     email: c1.email,
     account_name: 'My Codex',
@@ -445,7 +454,7 @@ it('lists accounts from disk, applies Codex tombstones, and supplements with leg
   })
 })
 
-it('prefers the Codex auth account ID, then JWT identity, then the legacy current ID', async () => {
+it('uses CODEX_HOME and falls back to the legacy Codex ID only for unreadable auth or keyring', async () => {
   await save('codex_accounts.json', { current_account_id: 'old' })
   await save('codex_accounts/old.json', { email: 'old@example.com', auth_mode: 'oauth' })
   await saveEncrypted('codex_accounts/live.json', {
@@ -453,9 +462,14 @@ it('prefers the Codex auth account ID, then JWT identity, then the legacy curren
     email: 'live@example.com',
     tokens: { id_token: idToken({ auth_provider: 'password' }) },
   })
-  const codexDir = path.join(homeDir, '.codex')
+  await saveCodexAuth({ id_token: idToken({ email: 'old@example.com' }) })
+  const codexDir = path.join(homeDir, 'custom-codex')
   await mkdir(codexDir)
+  vi.stubEnv('CODEX_HOME', codexDir)
+  const authFile = path.join(codexDir, 'auth.json')
   const service = new CockpitAccounts({ homeDir })
+  const read = () => service.read({ platform: 'codex' })
+  const current = async () => (await read()).accounts.find(({ isCurrent }) => isCurrent)?.id
   for (const [tokens, expected] of [
     [{ account_id: 'live-account', id_token: idToken({ email: 'old@example.com' }) }, 'live'],
     [
@@ -467,17 +481,21 @@ it('prefers the Codex auth account ID, then JWT identity, then the legacy curren
       'live',
     ],
     [{ id_token: idToken({ email: 'live@example.com' }) }, 'live'],
-    [{ account_id: 'unknown' }, 'old'],
+    [{ account_id: 'unknown' }, undefined],
   ] as const) {
-    await writeFile(path.join(codexDir, 'auth.json'), JSON.stringify({ tokens }))
-    const snapshot = await service.read({ platform: 'codex' })
-    expect(snapshot.accounts.filter(({ isCurrent }) => isCurrent).map(({ id }) => id)).toEqual([
-      expected,
-    ])
+    await writeFile(authFile, JSON.stringify({ tokens }))
+    const snapshot = await read()
+    expect(snapshot.accounts.find(({ isCurrent }) => isCurrent)?.id).toBe(expected)
     expect(snapshot.accounts.find(({ id }) => id === 'old')?.authLabel).toBe('oauth')
     expect(snapshot.accounts.find(({ id }) => id === 'live')?.authLabel).toBe('Password')
     expectPrivate(snapshot)
   }
+  await writeFile(authFile, '{')
+  expect(await current()).toBe('old')
+  await rm(authFile)
+  expect(await current()).toBeUndefined()
+  await writeFile(path.join(codexDir, 'config.toml'), 'cli_auth_credentials_store = "keyring"\n')
+  expect(await current()).toBe('old')
 })
 
 it('fetches and caches the earliest future unused credit, with targeted forced refresh', async () => {
@@ -1183,7 +1201,7 @@ it('shares the refresh deadline across quota waves and credit lookups', async ()
 it('falls back to the Codex CLI on connection failure, with a fresh snapshot and private output', async () => {
   const accounts = [{ id: 'a' }, { id: 'b' }]
   await save('codex_accounts.json', { current_account_id: 'a', accounts })
-  for (const { id } of accounts) await save(`codex_accounts/${id}.json`, {})
+  for (const { id } of accounts) await save(`codex_accounts/${id}.json`, { account_id: id })
   await save('server.json', {
     ws_port: 45123,
     auth_token: SECRETS.auth_token,
@@ -1197,6 +1215,7 @@ it('falls back to the Codex CLI on connection failure, with a fresh snapshot and
       return { code: null, failure: 'not-found', message: details, stdout: '', stderr: details }
     }
     await save('codex_accounts.json', { current_account_id: 'b', accounts })
+    await saveCodexAuth({ account_id: 'b' })
     return { code: 0, failure: null, message: details, stdout: details, stderr: details }
   })
   const service = new CockpitAccounts({ homeDir, automationSender, cliSwitchRunner, log })

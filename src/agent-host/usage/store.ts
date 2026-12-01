@@ -7,7 +7,7 @@ import { isDiskFullText } from '../disk-full'
 import { t } from '../i18n'
 import { notifyStorageWrite, type LogFn } from '../storage'
 import type { DbSummary, SourceMap, SourceStats, UsageDbStatus } from './db'
-import type { UsageRow } from './model'
+import type { AppliedPrices, UsageRow } from './model'
 import type { ScanRequest, UsageReply, UsageRequest } from './protocol'
 import type { ScanOutcome } from './service'
 
@@ -190,6 +190,10 @@ export class UsageStore {
 
   stats(): Promise<SourceStats[]> {
     return this.request({ op: 'stats' })
+  }
+
+  setPrices(prices: AppliedPrices): Promise<void> {
+    return this.request({ op: 'setPrices', prices })
   }
 
   /** Reads what is new in the agents' logs; waits for a scan already running. */

@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SettingsFile } from '@shared/settings'
 import type { AgentId } from '@shared/thread'
+import type { UsagePriceStatus } from '@shared/usage'
 import { RefreshIcon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentTile } from '@renderer/components/agents/agent-mark'
@@ -216,6 +217,66 @@ export function SidebarEnd() {
         onChange={(sidebar) => apply({ usage: { sidebar } })}
       />
     </>
+  )
+}
+
+export function SyncModelPrices() {
+  const { request } = useHostScope()
+  const { t } = useTranslation('usage')
+  const [status, setStatus] = useState<UsagePriceStatus | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const alive = useRef(true)
+
+  useEffect(() => {
+    alive.current = true
+    void request('usage.priceStatus', undefined)
+      .then((next) => {
+        if (alive.current) setStatus(next)
+      })
+      .catch(() => {})
+    return () => {
+      alive.current = false
+    }
+  }, [request])
+
+  const sync = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const next = await request('usage.syncPrices', undefined)
+      if (!alive.current) return
+      setStatus(next)
+      toast(t('settings.prices.synced', { count: next.modelCount, date: next.asOf }))
+    } catch (e) {
+      if (alive.current) setError(errorMessage(e))
+    } finally {
+      if (alive.current) setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-col items-end gap-1.5">
+      <div className="flex items-center gap-2">
+        {status && (
+          <span className="k-muted k-num text-xs">
+            {t('settings.prices.summary', {
+              count: status.modelCount,
+              date: status.asOf,
+              source: t(`settings.prices.sources.${status.source}`),
+            })}
+          </span>
+        )}
+        <SetButton
+          loading={busy}
+          icon={<Icon icon={RefreshIcon} size={14} />}
+          onClick={() => void sync()}
+        >
+          {busy ? t('settings.prices.syncing') : t('settings.prices.button')}
+        </SetButton>
+      </div>
+      <ControlError error={error} />
+    </div>
   )
 }
 

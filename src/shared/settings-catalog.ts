@@ -1678,6 +1678,16 @@ const ENTRIES = {
       choices(['today', 'cost', 'limit', 'off'], (end) => `usage:settings.sidebar.${end}`),
     ),
   },
+  'usage.prices': {
+    section: 'usage',
+    row: 'prices',
+    group: 'usage:settings.groups.display',
+    name: 'usage:settings.prices.name',
+    description: 'usage:settings.prices.description',
+    keywords: 'usage:settings.prices.keywords',
+    part: 'host',
+    kind: 'action',
+  },
   'usage.clear-record': {
     section: 'usage',
     row: 'clear-record',

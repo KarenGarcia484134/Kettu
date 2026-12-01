@@ -357,6 +357,20 @@
       "limit": "最紧的套餐限额",
       "off": "不显示"
     },
+    "prices": {
+      "name": "模型价格表",
+      "description": "用于估算用量与账号窗口金额的公开 API 价格，可从 models.dev 手动拉取最新费率。",
+      "keywords": "价格 模型 费率 同步 models.dev 金额",
+      "button": "同步最新价格",
+      "syncing": "同步中…",
+      "synced": "已同步最新模型价格（{{count}} 个模型，截至 {{date}}）",
+      "summary": "{{count}} 个模型 · 截至 {{date}} · 来源 {{source}}",
+      "sources": {
+        "synced": "models.dev",
+        "quosparr": "Quosparr",
+        "bundled": "内置"
+      }
+    },
     "clear": {
       "name": "清除 Kettu 的记录",
       "description": "删除 Kettu 自己统计的数据。智能体自己的日志不受影响。",

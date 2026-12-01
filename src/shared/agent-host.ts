@@ -170,6 +170,8 @@ import type { QuosparrReadParams, QuosparrReadResult } from './quosparr'
 import type {
   CockpitAccountSwitchParams,
   CockpitAccountSwitchResult,
+  CockpitAccountsAnalytics,
+  CockpitAccountsAnalyticsParams,
   CockpitAccountsReadParams,
   CockpitAccountsSnapshot,
   CockpitResetCreditRedeemParams,
@@ -204,7 +206,14 @@ import type {
   TaskSummary,
   TaskView,
 } from './workflow'
-import type { ClockRequest, UsageScope, UsageStatus, UsageSummary, UsageTotal } from './usage'
+import type {
+  ClockRequest,
+  UsagePriceStatus,
+  UsageScope,
+  UsageStatus,
+  UsageSummary,
+  UsageTotal,
+} from './usage'
 import type {
   AgentId,
   HarnessId,
@@ -2619,6 +2628,10 @@ export interface HostContract {
   }
   'quosparr.read': { params: QuosparrReadParams; result: QuosparrReadResult }
   'cockpit.accounts.read': { params: CockpitAccountsReadParams; result: CockpitAccountsSnapshot }
+  'cockpit.accounts.analytics': {
+    params: CockpitAccountsAnalyticsParams
+    result: CockpitAccountsAnalytics
+  }
   'cockpit.accounts.switch': {
     params: CockpitAccountSwitchParams
     result: CockpitAccountSwitchResult
@@ -2641,6 +2654,8 @@ export interface HostContract {
   }
   'usage.total': { params: { from: number; to: number }; result: UsageTotal }
   'usage.status': { params: void; result: UsageStatus }
+  'usage.priceStatus': { params: void; result: UsagePriceStatus }
+  'usage.syncPrices': { params: void; result: UsagePriceStatus }
   // Resolves once the scan is done; does nothing while Usage on this computer is off.
   'usage.sync': { params: void; result: void }
   'usage.reimport': { params: { agentId: AgentId }; result: void }
@@ -3328,11 +3343,14 @@ export const HOST_METHODS = [
   'media.authorize',
   'quosparr.read',
   'cockpit.accounts.read',
+  'cockpit.accounts.analytics',
   'cockpit.accounts.switch',
   'cockpit.accounts.redeemResetCredit',
   'usage.summary',
   'usage.total',
   'usage.status',
+  'usage.priceStatus',
+  'usage.syncPrices',
   'usage.sync',
   'usage.reimport',
   'usage.clearRecord',

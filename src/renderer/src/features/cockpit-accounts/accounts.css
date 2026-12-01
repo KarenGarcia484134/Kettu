@@ -640,6 +640,244 @@
   border-radius: 14px;
 }
 
+/* Per-window real-time & estimated cap cost line */
+.k-acc__win-cost {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.k-acc__win-cost-actual {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.k-acc__win-cost-est {
+  color: var(--text-secondary);
+}
+
+.k-acc__win-cost-est[data-muted] {
+  color: var(--text-tertiary);
+}
+
+/* 60-day Analytics sub-view */
+.k-acc__analytics {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.k-acc__analytics-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.k-acc__kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.k-acc__kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-surface);
+}
+
+.k-acc__kpi-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.k-acc__kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.k-acc__kpi-sub {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.k-acc__skeleton-kpi {
+  height: 86px;
+  border-radius: 12px;
+}
+
+.k-acc__panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  background: var(--bg-surface);
+}
+
+.k-acc__panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.k-acc__panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.k-acc__panel-meta {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.k-acc__panel-empty {
+  padding: 20px 8px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+
+.k-acc__chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 120px;
+  padding: 6px 2px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.k-acc__chart-bar {
+  flex: 1 1 0;
+  min-width: 3px;
+  border: none;
+  border-radius: 3px 3px 0 0;
+  background: var(--limit-ok);
+  opacity: 0.72;
+  cursor: pointer;
+  padding: 0;
+  transition: opacity var(--duration-fast) ease;
+}
+
+.k-acc__chart-bar[data-zero] {
+  background: var(--border-default);
+  opacity: 0.45;
+}
+
+.k-acc__chart-bar:hover,
+.k-acc__chart-bar[data-picked] {
+  opacity: 1;
+}
+
+.k-acc__chart-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+.k-acc__table-wrap {
+  overflow-x: auto;
+}
+
+.k-acc__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.k-acc__table th {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-tertiary);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.k-acc__table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  vertical-align: middle;
+}
+
+.k-acc__table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.k-acc__table-acc {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.k-acc__table-email {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+  font-weight: 500;
+}
+
+.k-acc__num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.k-acc__win-hist {
+  display: flex;
+  flex-direction: column;
+}
+
+.k-acc__win-hist-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+
+.k-acc__win-hist-row:last-child {
+  border-bottom: none;
+}
+
+.k-acc__win-hist-left,
+.k-acc__win-hist-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .k-acc__kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 680px) {
   .k-acc__grid {
     grid-template-columns: minmax(0, 1fr);

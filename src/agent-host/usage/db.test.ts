@@ -1,10 +1,32 @@
-import { mkdirSync, mkdtempSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { inUsageWorker } from '../testing/usage-worker'
 import { SCHEMA_VERSION, UsageDb } from './db'
-import { estimateRowCost, loadExternalPrices, priceFor, PRICES } from './model'
+import { UsageManager } from './manager'
+import {
+  BUNDLED_PRICES,
+  estimateRowCost,
+  getPriceStatus,
+  MAX_PRICE_FILE_SIZE,
+  PriceFiles,
+  PRICE_FILE,
+  priceFor,
+  PRICES,
+  type UsageRow,
+} from './model'
+import { parseModelsDev, syncModelPrices } from './price-sync'
+import { UsageStore } from './store'
 
 const dirs: string[] = []
 
@@ -92,9 +114,98 @@ describe('priceFor variant matching', () => {
     expect(priceFor('gemini-3-flash-a')).toEqual(priceFor('gemini-3-flash-preview'))
     expect(priceFor('non-existent-model-xyz')).toBeNull()
   })
+
+  it('tries alternate version spelling at each fallback step', () => {
+    const rate = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }
+    expect(priceFor('claude-opus-5.5-extra-high-20261201', { 'claude-opus-5-5': rate })).toBe(rate)
+    expect(priceFor('claude-opus-5-5-fast', { 'claude-opus-5.5-fast': rate })).toBe(rate)
+    expect(priceFor('gemini-3-8-flash-n', { 'gemini-3.8-flash-preview': rate })).toBe(rate)
+    expect(priceFor('gpt-6-sol-low-medium-high-max')).toBeNull()
+  })
+
+  it('prices new and stored SQLite bucket variants while keeping internal routes unpriced', () => {
+    const file = tempFile()
+    let db = UsageDb.open(file, () => {})
+    const models = [
+      'claude-opus-5-5-high',
+      'claude-opus-5.5-high',
+      'gemini-4-argon-d',
+      'gemini-4-hydrogen-tiered-high',
+      'gemini-3.8-flash-tiered',
+      'codex-auto-review',
+      'gemini-flash-worker-agy',
+      'gemini-pro-orchestrator',
+    ]
+    const row: Omit<UsageRow, 'key' | 'model'> = {
+      agentId: 'codex',
+      source: 'log',
+      sessionId: null,
+      project: null,
+      at: 0,
+      input: 1_000_000,
+      output: 0,
+      reasoning: null,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cacheWrite1h: 0,
+      turn: 0,
+    }
+    const verify = () => {
+      const figures = db.summary([0, 900_000], 0, 900_000, { codex: 'log' }).models
+      for (const [i, model] of models.entries()) {
+        const match = figures.find((entry) => entry.model === model)
+        if (i < 5) {
+          expect(match?.cost, model).toBeCloseTo(priceFor(model)!.input * row.input)
+          expect(match?.unpricedTokens, model).toBe(0)
+        } else {
+          expect(match, model).toMatchObject({ cost: null, unpricedTokens: row.input })
+        }
+      }
+    }
+    try {
+      db.write(models.map((model) => ({ ...row, key: model, model })))
+      verify()
+      db.close()
+      db = UsageDb.open(file, () => {})
+      verify()
+    } finally {
+      db.close()
+    }
+  })
 })
 
 describe('usage prices', () => {
+  it('charges the bundled hour cache rate for both Opus version spellings', () => {
+    const db = UsageDb.open(tempFile(), () => {})
+    const rows: UsageRow[] = ['claude-opus-5.5', 'claude-opus-5-5'].map((model) => ({
+      key: model,
+      model,
+      source: 'log',
+      agentId: 'claude-code',
+      sessionId: null,
+      project: null,
+      at: 0,
+      input: 0,
+      output: 0,
+      reasoning: null,
+      cacheRead: 0,
+      cacheWrite: 1_000_000,
+      cacheWrite1h: 1_000_000,
+      turn: 0,
+    }))
+    try {
+      db.write(rows)
+      const { models } = db.summary([0, 900_000], 0, 900_000, { 'claude-code': 'log' })
+      for (const row of rows) {
+        const estimated = estimateRowCost(row)
+        expect(estimated).toEqual({ costUsd: 8, fromPriceList: true })
+        expect(models.find(({ model }) => model === row.model)?.cost).toBe(estimated.costUsd)
+      }
+    } finally {
+      db.close()
+    }
+  })
+
   it.each([
     ['gemini-4-neon', { input: 3e-6, output: 15e-6, cacheRead: 1.5e-7, cacheWrite: 0 }, 18.15],
     ['gpt-6.2-sol', { input: 2e-6, output: 1e-5, cacheRead: 1e-7, cacheWrite: 2.5e-6 }, 14.6],
@@ -140,6 +251,29 @@ describe('usage prices', () => {
     } finally {
       Object.assign(PRICES, baseline)
       db.close()
+    }
+  })
+
+  it('ranks providers across version spellings and inherits the bundled hour rate', () => {
+    const dotted = 'claude-opus-4.6'
+    const hyphenated = 'claude-opus-4-6'
+    const entries = [
+      { providerID: 'reseller', id: hyphenated, rate: { input: 1, output: 2, cache_write: 0 } },
+      { providerID: 'google-vertex-anthropic', id: hyphenated, rate: { input: 3, output: 4 } },
+      { providerID: 'anthropic', id: dotted, rate: { input: 5, output: 6 } },
+      { providerID: 'reseller', id: 'new-model-1.2', rate: { input: 1, output: 2 } },
+      { providerID: 'anthropic', id: 'new-model-1-2', rate: { input: 5, output: 6 } },
+    ]
+    const files = new PriceFiles(tempDir())
+    const expected = { ...BUNDLED_PRICES.models[hyphenated], input: 5e-6, output: 6e-6 }
+    for (const order of [entries, [...entries].reverse()]) {
+      writePriceSnapshot(order)
+      const { models } = files.read()
+      for (const name of [dotted, hyphenated, `${hyphenated}@default`]) {
+        expect(priceFor(name, models)).toEqual(expected)
+        expect(priceFor(name, models)?.cacheWrite1h).toBe(1e-5)
+      }
+      expect(priceFor('new-model-1.2', models)?.input).toBe(5e-6)
     }
   })
 
@@ -240,21 +374,63 @@ describe('usage prices', () => {
     const file = writePriceSnapshot([
       { providerID: 'openai', id: 'external-cache-test', rate: { input: 4, output: 20 } },
     ])
-    const candidate = loadExternalPrices()
+    const read = new PriceFiles(tempDir())
+    const warn = vi.fn()
+    const candidate = read.read(os.homedir(), warn)
     expect(candidate?.asOf).toBe('2026-12-01')
-    expect(loadExternalPrices()).toBeNull()
+    expect(read.read(os.homedir(), warn)).toBe(candidate)
 
     const backup = `${file}.backup`
     renameSync(file, backup)
-    expect(loadExternalPrices()).toBeNull()
+    expect(read.read(os.homedir(), warn)).toBe(BUNDLED_PRICES)
     renameSync(backup, file)
-    expect(loadExternalPrices()).toEqual(candidate)
+    expect(read.read(os.homedir(), warn)).toEqual(candidate)
 
     truncateSync(file, 20 * 1024 * 1024 + 1)
-    expect(() => loadExternalPrices()).toThrow('up to 20 MiB')
+    read.read(os.homedir(), warn)
+    expect(warn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('up to 20 MiB') }),
+    )
     rmSync(file)
     mkdirSync(file)
-    expect(() => loadExternalPrices()).toThrow('regular file')
+    read.read(os.homedir(), warn)
+    expect(warn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('regular file') }),
+    )
+  })
+
+  it('chooses the freshest successful snapshot and falls back when it is removed', () => {
+    const baseline = { ...PRICES }
+    const file = tempFile()
+    const synced = path.join(path.dirname(file), PRICE_FILE)
+    const model = { providerID: 'anthropic', id: 'claude-opus-5-5', rate: { input: 8, output: 22 } }
+    const quosparr = writePriceSnapshot([model], '2026-12-01T01:00:00Z')
+    const db = UsageDb.open(file, () => {})
+    try {
+      expect(getPriceStatus()).toMatchObject({
+        source: 'quosparr',
+        syncedAt: Date.parse('2026-12-01T01:00:00Z'),
+      })
+      const lastSuccess = '2026-12-01T02:00:00Z'
+      writeFileSync(synced, JSON.stringify({ schema: 1, status: { lastSuccess }, models: [model] }))
+      expect(db.refreshPrices()).toBe(false)
+      expect(getPriceStatus()).toMatchObject({
+        source: 'synced',
+        asOf: '2026-12-01',
+        syncedAt: Date.parse(lastSuccess),
+        modelCount: Object.keys(PRICES.models).length,
+      })
+      expect(priceFor('claude-opus-5.5-high')?.input).toBe(8e-6)
+      rmSync(synced)
+      expect(db.refreshPrices()).toBe(false)
+      expect(getPriceStatus().source).toBe('quosparr')
+      rmSync(quosparr)
+      expect(db.refreshPrices()).toBe(true)
+      expect(getPriceStatus()).toMatchObject({ source: 'bundled', syncedAt: null })
+    } finally {
+      Object.assign(PRICES, baseline)
+      db.close()
+    }
   })
 
   it('reprices existing buckets when the local snapshot changes', () => {
@@ -338,7 +514,200 @@ describe('usage prices', () => {
   })
 })
 
+describe('models.dev price sync', () => {
+  const response = {
+    anthropic: {
+      models: {
+        'claude-opus-5-5': { cost: { input: 4, output: 20, cache_read: 0, cache_write: 5 } },
+        unpriced: {},
+        invalid: { cost: { input: 2, output: -1 } },
+      },
+    },
+    google: { models: { gemini: { cost: { input: 1, output: 3 } } } },
+  }
+
+  it('converts provider model prices while preserving explicit zeros and missing cache rates', () => {
+    expect(parseModelsDev(response)).toEqual([
+      {
+        providerID: 'anthropic',
+        id: 'claude-opus-5-5',
+        rate: { input: 4, output: 20, cache_read: 0, cache_write: 5 },
+      },
+      { providerID: 'google', id: 'gemini', rate: { input: 1, output: 3 } },
+    ])
+    expect(() => parseModelsDev({})).toThrow('no valid model prices')
+  })
+
+  it('persists a successful sync, revalidates with ETag, and retains the cache on failure', async () => {
+    const file = path.join(tempDir(), 'state', PRICE_FILE)
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json(response, { headers: { etag: '"pricing-v1"' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 304 }))
+      .mockResolvedValueOnce(new Response(null, { status: 304, headers: { etag: '"pricing-v2"' } }))
+      .mockResolvedValueOnce(Response.json({}))
+    const first = '2026-12-01T02:00:00.000Z'
+    await syncModelPrices(file, fetch, () => Date.parse(first))
+    expect(fetch).toHaveBeenNthCalledWith(1, 'https://models.dev/api.json?type=all', {
+      redirect: 'error',
+      signal: expect.any(AbortSignal),
+    })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({
+      schema: 1,
+      status: { lastSuccess: first, etag: '"pricing-v1"' },
+      models: parseModelsDev(response),
+    })
+    const second = '2026-12-01T03:00:00.000Z'
+    await syncModelPrices(file, fetch, () => Date.parse(second))
+    expect(fetch).toHaveBeenNthCalledWith(2, 'https://models.dev/api.json?type=all', {
+      headers: { 'If-None-Match': '"pricing-v1"' },
+      redirect: 'error',
+      signal: expect.any(AbortSignal),
+    })
+    const cached = readFileSync(file, 'utf8')
+    expect(JSON.parse(cached)).toMatchObject({
+      status: { lastSuccess: second, etag: '"pricing-v1"' },
+      models: parseModelsDev(response),
+    })
+    await expect(syncModelPrices(file, fetch)).rejects.toThrow('different ETag with HTTP 304')
+    expect(readFileSync(file, 'utf8')).toBe(cached)
+    await expect(syncModelPrices(file, fetch)).rejects.toThrow('no valid model prices')
+    expect(readFileSync(file, 'utf8')).toBe(cached)
+  })
+
+  it.each([undefined, '*'])('rejects a 304 with cached ETag %s', async (etag) => {
+    const file = path.join(tempDir(), PRICE_FILE)
+    const cached = JSON.stringify({
+      schema: 1,
+      status: { lastSuccess: '2026-12-01T02:00:00.000Z', etag },
+      models: parseModelsDev(response),
+    })
+    writeFileSync(file, cached)
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValue(new Response(null, { status: 304 }))
+    await expect(syncModelPrices(file, fetch)).rejects.toThrow('HTTP 304')
+    expect(fetch.mock.calls[0]?.[1]?.headers).toBeUndefined()
+    expect(readFileSync(file, 'utf8')).toBe(cached)
+  })
+
+  it('preserves the old snapshot when serialization exceeds the byte limit', async () => {
+    const file = path.join(tempDir(), PRICE_FILE)
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(Response.json(response))
+    await syncModelPrices(file, fetch)
+    const cached = readFileSync(file, 'utf8')
+    const provider = 'é'.repeat(MAX_PRICE_FILE_SIZE / 4)
+    const model = response.anthropic.models['claude-opus-5-5']
+    fetch.mockResolvedValueOnce(Response.json({ [provider]: { models: { a: model, b: model } } }))
+    await expect(syncModelPrices(file, fetch)).rejects.toThrow('exceeds 20 MiB')
+    expect(readFileSync(file, 'utf8')).toBe(cached)
+  })
+
+  it('reprices the worker and ledger only when effective rates change during sync', async () => {
+    const baseline = { ...PRICES }
+    const file = tempFile()
+    const exec = vi.spyOn(DatabaseSync.prototype, 'exec')
+    const store = new UsageStore({
+      file,
+      createWorker: inUsageWorker,
+      log: vi.fn(),
+      onChanged: vi.fn(),
+      onProgress: vi.fn(),
+      onStatus: vi.fn(),
+    })
+    const pricesChanged = vi.fn(() => expect(priceFor('new-public-model-high')?.input).toBe(7e-6))
+    const changed = vi.fn()
+    const models = { 'new-public-model': { cost: { input: 7, output: 20 } } }
+    const fetchFn = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ openai: { models } }, { headers: { etag: '"v1"' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 304, headers: { etag: '"v1"' } }))
+      .mockResolvedValueOnce(Response.json({ reseller: { models }, openai: { models } }))
+    let now = Date.parse('2026-12-01T02:00:00Z')
+    const manager = new UsageManager({
+      store,
+      readers: [],
+      fromComputer: false,
+      platform: 'darwin',
+      home: os.homedir(),
+      stateDir: path.dirname(file),
+      fetchFn,
+      pricesChanged,
+      env: async () => ({}),
+      isScratch: () => false,
+      log: vi.fn(),
+      changed,
+      status: vi.fn(),
+      now: () => now,
+    })
+    try {
+      await store.write([
+        {
+          key: 'sync',
+          source: 'kettu',
+          agentId: 'codex',
+          sessionId: null,
+          project: null,
+          at: 0,
+          model: 'new-public-model-high',
+          input: 1_000_000,
+          output: 0,
+          reasoning: null,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+      ])
+      const totals = () => store.totals(0, 900_000, { codex: 'kettu' })
+      expect((await totals())[0]?.cost).toBeNull()
+      expect(await manager.syncPrices()).toMatchObject({
+        source: 'synced',
+        syncedAt: now,
+      })
+      expect((await totals())[0]?.cost).toBeCloseTo(7)
+      expect(pricesChanged).toHaveBeenCalledTimes(1)
+      expect(changed).toHaveBeenCalledTimes(1)
+      exec.mockClear()
+
+      now++
+      expect(await manager.syncPrices()).toMatchObject({ syncedAt: now })
+      now++
+      expect(await manager.syncPrices()).toMatchObject({ syncedAt: now })
+      expect((await totals())[0]?.cost).toBeCloseTo(7)
+      expect(pricesChanged).toHaveBeenCalledTimes(1)
+      expect(changed).toHaveBeenCalledTimes(3)
+      expect(exec).not.toHaveBeenCalledWith('DELETE FROM temp.prices')
+    } finally {
+      await manager.close()
+      Object.assign(PRICES, baseline)
+    }
+  })
+})
+
 describe('the usage database upgrade to version 4 and reported log costs', () => {
+  it('adds the time index when reopening a version 4 database without changing its version', () => {
+    const file = tempFile()
+    UsageDb.open(file, () => {}).close()
+    const raw = new DatabaseSync(file)
+    try {
+      expect(raw.prepare('PRAGMA user_version').get()?.user_version).toBe(4)
+      raw.exec('DROP INDEX usage_by_time')
+    } finally {
+      raw.close()
+    }
+    UsageDb.open(file, () => {}).close()
+    UsageDb.open(file, () => {}).close()
+    const check = new DatabaseSync(file)
+    try {
+      expect(check.prepare('PRAGMA user_version').get()?.user_version).toBe(4)
+      const columns = check.prepare('PRAGMA index_info(usage_by_time)').all()
+      expect(columns.map(({ name }) => name)).toEqual(['at'])
+    } finally {
+      check.close()
+    }
+  })
+
   it('migrates v3 tables cleanly and preserves existing bucket figures', () => {
     const file = tempFile()
     UsageDb.open(file, () => {}).close()

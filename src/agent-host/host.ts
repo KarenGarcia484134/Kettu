@@ -297,6 +297,7 @@ import { claudeCacheTtl, type CacheTtlReader } from './prompt-cache'
 import { proxyFetch } from './proxy-fetch'
 import { Quosparr } from './quosparr'
 import { CockpitAccounts } from './cockpit-accounts'
+import { AccountQuotaLedger } from './cockpit-accounts/ledger'
 import { claudeModelRequests } from './model-requests/claude'
 import { clineModelRequests } from './model-requests/cline'
 import { antigravityModelRequests } from './model-requests/antigravity'
@@ -984,6 +985,8 @@ export class AgentHost {
   private readonly stopStorageWatch: () => void
   private readonly quosparr: Quosparr
   private readonly cockpitAccounts: CockpitAccounts
+  private readonly accountLedger: AccountQuotaLedger
+  private accountLedgerTimer: NodeJS.Timeout | null = null
   private readonly catalog: readonly AgentDefinition[]
 
   private constructor(private readonly options: HostOptions) {
@@ -1010,10 +1013,13 @@ export class AgentHost {
     this.env.setConfigFolders(configFolders(catalog, options.settings))
     this.execRunner = createExec(() => this.env.agentEnv() as NodeJS.ProcessEnv)
     const net = proxyFetch(() => this.env.agentEnv(), platform)
+    const stateDir = path.join(options.userDataPath, 'state')
+    this.accountLedger = new AccountQuotaLedger(stateDir, () => this.usage.sources('computer'))
     this.cockpitAccounts = new CockpitAccounts({
       homeDir: options.homeDir,
       fetchFn: net,
       cliSwitchRunner: this.execRunner.exec,
+      ledger: this.accountLedger,
       log,
     })
     this.pluginTransport = createHttpsTransport({
@@ -1818,7 +1824,7 @@ export class AgentHost {
     })
     const usageStore = options.usageWorker
       ? new UsageStore({
-          file: path.join(options.userDataPath, 'state', 'usage.db'),
+          file: path.join(stateDir, 'usage.db'),
           createWorker: options.usageWorker,
           log,
           onChanged: () => this.usage.rowsChanged(),
@@ -1832,6 +1838,9 @@ export class AgentHost {
       fromComputer: options.settings.usage.fromComputer,
       platform,
       home: options.homeDir ?? os.homedir(),
+      stateDir,
+      fetchFn: net,
+      pricesChanged: () => this.accountLedger.repriceAll(),
       env: async (agentId) => {
         await this.env.ready()
         const resolved = this.env.agentEnv(agentId)
@@ -2910,6 +2919,7 @@ export class AgentHost {
     host.sendFolders()
     const worktreesChecked = host.sessions.checkWorktrees()
     host.usage.start()
+    host.startAccountLedger()
     const legacyOwners = await readLegacyKettuOwners(options.userDataPath)
     if (legacyOwners.length > 0) {
       await host.artifacts.claimOwners(legacyOwners).catch((error: unknown) => {
@@ -5495,6 +5505,23 @@ export class AgentHost {
     this.options.send({ type: 'host:live-activity', activity })
   }
 
+  private startAccountLedger(): void {
+    const refresh = async (): Promise<void> => {
+      try {
+        await this.usage.priceStatus()
+        if (!this.stopping) await this.cockpitAccounts.refreshLedger()
+      } catch (error) {
+        this.diagnostics.log(
+          'warn',
+          `Could not refresh the account usage ledger: ${logText(error)}`,
+        )
+      }
+    }
+    void refresh()
+    this.accountLedgerTimer = setInterval(() => void refresh(), 5 * 60_000)
+    this.accountLedgerTimer.unref()
+  }
+
   /** Stops every agent with the documented sequence, flushes the state files, then reports. */
   shutdown(): Promise<void> {
     if (this.activityTimer) {
@@ -5503,6 +5530,8 @@ export class AgentHost {
     }
     this.stopping ??= (async () => {
       this.quosparr.stop()
+      if (this.accountLedgerTimer) clearInterval(this.accountLedgerTimer)
+      this.accountLedger.close()
       this.autofix.beginShutdown()
       await this.routines.shutdown()
       await this.bots.dispose()
@@ -6566,6 +6595,10 @@ export class AgentHost {
       },
       'quosparr.read': (params) => this.quosparr.read(params),
       'cockpit.accounts.read': (params) => this.cockpitAccounts.read(params),
+      'cockpit.accounts.analytics': async (params) => {
+        await this.usage.priceStatus()
+        return this.cockpitAccounts.analytics(params)
+      },
       'cockpit.accounts.switch': async (params) => {
         const result = await this.cockpitAccounts.switch(params)
         const { platform } = params
@@ -6588,9 +6621,20 @@ export class AgentHost {
         this.usage.summary(dayStarts, from, to, scope, clock),
       'usage.total': ({ from, to }) => this.usage.total(from, to),
       'usage.status': () => this.usage.status(),
+      'usage.priceStatus': () => this.usage.priceStatus(),
+      'usage.syncPrices': () => this.usage.syncPrices(),
       'usage.sync': () => this.usage.sync(),
-      'usage.reimport': ({ agentId }) => this.usage.reimport(agentId),
-      'usage.clearRecord': () => this.usage.clearRecord(),
+      'usage.reimport': async ({ agentId }) => {
+        try {
+          await this.usage.reimport(agentId)
+        } finally {
+          this.accountLedger.invalidate()
+        }
+      },
+      'usage.clearRecord': async () => {
+        await this.usage.clearRecord()
+        this.accountLedger.invalidate()
+      },
       'artifacts.list': async ({ deleted }) =>
         (await artifacts.list({ deleted: deleted ?? false })).map((artifact) => ({
           ...artifact,

@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
-import type { UsageSource } from '@shared/usage'
+import type { UsagePriceStatus, UsageSource } from '@shared/usage'
 import prices from './prices.json'
 
 export type { UsageSource }
@@ -118,12 +118,37 @@ export interface PriceList {
   models: Record<string, ModelPrice>
 }
 
+const VERSION_SEPARATOR = /(?<=\d)[.-](?=\d)/g
+
 function bundledPrices(): PriceList['models'] {
-  return Object.assign(Object.create(null) as PriceList['models'], prices.models)
+  const models = Object.assign(Object.create(null), prices.models) as PriceList['models']
+  const hourRates = new Map<string, number>()
+  for (const [model, { cacheWrite1h }] of Object.entries(models)) {
+    if (cacheWrite1h !== undefined) {
+      hourRates.set(model.replace(VERSION_SEPARATOR, '-'), cacheWrite1h)
+    }
+  }
+  for (const [model, price] of Object.entries(models)) {
+    const cacheWrite1h = hourRates.get(model.replace(VERSION_SEPARATOR, '-'))
+    if (price.cacheWrite1h === undefined && cacheWrite1h !== undefined) {
+      models[model] = { ...price, cacheWrite1h }
+    }
+  }
+  return models
 }
 
-export const BUNDLED_PRICES: PriceList = { asOf: prices.asOf, models: bundledPrices() }
-export const PRICES: PriceList = { ...BUNDLED_PRICES }
+export type AppliedPrices = PriceList & Pick<UsagePriceStatus, 'source' | 'syncedAt'>
+
+export const BUNDLED_PRICES: AppliedPrices = {
+  asOf: prices.asOf,
+  models: bundledPrices(),
+  source: 'bundled',
+  syncedAt: null,
+}
+export const PRICES: AppliedPrices = { ...BUNDLED_PRICES }
+
+export const PRICE_FILE = 'model-prices-v1.json'
+export const MAX_PRICE_FILE_SIZE = 20 * 1024 * 1024
 
 const OFFICIAL_PROVIDERS = [
   'openai',
@@ -138,53 +163,36 @@ const OFFICIAL_PROVIDERS = [
   'google-vertex-anthropic',
 ]
 
-type ExternalModel = {
-  providerID?: unknown
-  id?: unknown
-  rate?: { input?: unknown; output?: unknown; cache_read?: unknown; cache_write?: unknown }
+export interface ExternalRate {
+  input: number
+  output: number
+  cache_read?: number
+  cache_write?: number
 }
 
-function validRate(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+export interface PriceSnapshot {
+  schema: 1
+  status: { lastSuccess: string; etag?: string }
+  models: { providerID: string; id: string; rate: ExternalRate }[]
 }
 
-const MAX_PRICE_FILE_SIZE = 20 * 1024 * 1024
+export function isExternalRate(value: unknown): value is ExternalRate {
+  const rate = value as Partial<ExternalRate> | null | undefined
+  const valid = (rate: unknown): rate is number =>
+    typeof rate === 'number' && Number.isFinite(rate) && rate >= 0
+  return (
+    valid(rate?.input) &&
+    valid(rate?.output) &&
+    (rate.cache_read === undefined || valid(rate.cache_read)) &&
+    (rate.cache_write === undefined || valid(rate.cache_write))
+  )
+}
+
 // eslint-disable-next-line no-control-regex
 const ASCII_CONTROL = /[\x00-\x1f\x7f]/
-let lastChecked: { filePath: string; mtimeMs: number; size: number } | null = null
 
-/** Reads a changed local Quosparr price snapshot without applying it. */
-export function loadExternalPrices(homeDir = os.homedir()): PriceList | null {
-  const filePath = path.join(homeDir, '.quosparr', 'model-prices-v1.json')
-  let stat
-  try {
-    stat = statSync(filePath, { throwIfNoEntry: false })
-  } catch (error) {
-    lastChecked = null
-    throw error
-  }
-  if (!stat) {
-    lastChecked = null
-    return null
-  }
-  const { mtimeMs, size } = stat
-  if (
-    lastChecked?.filePath === filePath &&
-    lastChecked.mtimeMs === mtimeMs &&
-    lastChecked.size === size
-  ) {
-    return null
-  }
-  lastChecked = { filePath, mtimeMs, size }
-  if (!stat.isFile() || size <= 0 || size > MAX_PRICE_FILE_SIZE) {
-    throw new Error('Quosparr model prices must be a nonempty regular file up to 20 MiB')
-  }
-
-  const snapshot: {
-    schema?: unknown
-    status?: { lastSuccess?: unknown }
-    models?: unknown
-  } | null = JSON.parse(readFileSync(filePath, 'utf8'))
+export function parsePriceSnapshot(value: unknown, source: 'synced' | 'quosparr'): AppliedPrices {
+  const snapshot = value as Partial<PriceSnapshot> | null
   const lastSuccess = snapshot?.status?.lastSuccess
   if (
     snapshot?.schema !== 1 ||
@@ -193,14 +201,21 @@ export function loadExternalPrices(homeDir = os.homedir()): PriceList | null {
     !/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(lastSuccess) ||
     !Number.isFinite(Date.parse(lastSuccess))
   ) {
-    throw new Error('Invalid Quosparr model price snapshot')
+    throw new Error('Invalid model price snapshot')
   }
 
-  const asOf = lastSuccess.slice(0, 10)
-  const models = bundledPrices()
-  const ranks = new Map<string, number>()
-  let hasValidRate = false
-  for (const entry of snapshot.models as (ExternalModel | null)[]) {
+  const models = Object.assign(Object.create(null) as PriceList['models'], BUNDLED_PRICES.models)
+  const canonical = (model: string): string =>
+    model.replace(/@default$/, '').replace(VERSION_SEPARATOR, '-')
+  const bundledAliases = new Map<string, string[]>()
+  for (const model of Object.keys(models)) {
+    const key = canonical(model)
+    const aliases = bundledAliases.get(key)
+    if (aliases) aliases.push(model)
+    else bundledAliases.set(key, [model])
+  }
+  const external = new Map<string, { rank: number; rate: ExternalRate; names: Set<string> }>()
+  for (const entry of snapshot.models) {
     if (
       typeof entry?.providerID !== 'string' ||
       !entry.providerID ||
@@ -210,102 +225,143 @@ export function loadExternalPrices(homeDir = os.homedir()): PriceList | null {
       continue
     }
     const model = normalizeModel(entry.id.trim().replace(/@default$/i, ''))
-    const { input, output, cache_read, cache_write } = entry.rate ?? {}
-    if (
-      !model ||
-      !validRate(input) ||
-      !validRate(output) ||
-      (cache_read !== undefined && !validRate(cache_read)) ||
-      (cache_write !== undefined && !validRate(cache_write))
-    ) {
+    if (!model || !isExternalRate(entry.rate)) continue
+    const key = canonical(model)
+    const official = OFFICIAL_PROVIDERS.indexOf(entry.providerID)
+    const rank = official === -1 ? OFFICIAL_PROVIDERS.length : official
+    const group = external.get(key)
+    if (group) group.names.add(model)
+    if (!group || rank < group.rank) {
+      external.set(key, { rank, rate: entry.rate, names: group?.names ?? new Set([model]) })
+    }
+  }
+  if (external.size === 0 && (source === 'synced' || snapshot.models.length > 0)) {
+    throw new Error('The model price snapshot has no valid model rates')
+  }
+  for (const [key, { rank, rate, names }] of external) {
+    const aliases = bundledAliases.get(key) ?? []
+    const existing = models[key] ?? (aliases.length ? models[aliases[0]!] : undefined)
+    if (rank === OFFICIAL_PROVIDERS.length && existing) {
+      for (const name of names) models[name] ??= existing
       continue
     }
-    hasValidRate = true
-    const official = OFFICIAL_PROVIDERS.indexOf(entry.providerID)
-    if (official === -1 && models[model]) continue
-    const rank = official === -1 ? OFFICIAL_PROVIDERS.length : official
-    if (rank >= (ranks.get(model) ?? Infinity)) continue
-    ranks.set(model, rank)
-    const existing = models[model]
+    const { input, output, cache_read, cache_write } = rate
+    const cacheWrite1h =
+      existing?.cacheWrite1h ??
+      aliases.map((name) => models[name]?.cacheWrite1h).find((cost) => cost !== undefined)
     const price = {
       ...existing,
       input: input / 1_000_000,
       output: output / 1_000_000,
       cacheRead: cache_read === undefined ? (existing?.cacheRead ?? 0) : cache_read / 1_000_000,
       cacheWrite: cache_write === undefined ? (existing?.cacheWrite ?? 0) : cache_write / 1_000_000,
+      ...(cacheWrite1h === undefined ? {} : { cacheWrite1h }),
     }
-    models[model] = price
-    const alias = `${model}@default`
-    if (models[alias]) models[alias] = price
+    models[key] = price
+    for (const name of aliases) models[name] = price
+    for (const name of names) models[name] = price
   }
-  if (!hasValidRate && snapshot.models.length > 0) {
-    throw new Error('The Quosparr model price snapshot has no valid model rates')
+  return { asOf: lastSuccess.slice(0, 10), models, source, syncedAt: Date.parse(lastSuccess) }
+}
+
+/** Keeps the parsed copy of each file until it changes or is removed. */
+export class PriceFiles {
+  private readonly cached = new Map<string, { stamp: string; prices?: AppliedPrices }>()
+
+  constructor(private readonly stateDir: string) {}
+
+  read(homeDir = os.homedir(), warn?: (error: unknown) => void): AppliedPrices {
+    const synced = this.readFile(path.join(this.stateDir, PRICE_FILE), 'synced', warn)
+    const quosparr = this.readFile(path.join(homeDir, '.quosparr', PRICE_FILE), 'quosparr', warn)
+    if (!synced) return quosparr ?? BUNDLED_PRICES
+    return quosparr && quosparr.syncedAt! > synced.syncedAt! ? quosparr : synced
   }
 
-  const entries = Object.entries(models)
-  if (
-    asOf === PRICES.asOf &&
-    entries.length === Object.keys(PRICES.models).length &&
-    entries.every(([model, price]) => {
-      const current = PRICES.models[model]
+  private readFile(
+    file: string,
+    source: 'synced' | 'quosparr',
+    warn?: (error: unknown) => void,
+  ): AppliedPrices | undefined {
+    const cached = this.cached.get(file)
+    try {
+      const stat = statSync(file, { throwIfNoEntry: false })
+      if (!stat) {
+        this.cached.delete(file)
+        return undefined
+      }
+      const stamp = `${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`
+      if (cached?.stamp === stamp) return cached.prices
+      this.cached.set(file, { stamp, prices: cached?.prices })
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_PRICE_FILE_SIZE) {
+        throw new Error('Model prices must be a nonempty regular file up to 20 MiB')
+      }
+      const prices = parsePriceSnapshot(JSON.parse(readFileSync(file, 'utf8')), source)
+      this.cached.set(file, { stamp, prices })
+      return prices
+    } catch (error) {
+      warn?.(error)
+      return cached?.prices
+    }
+  }
+}
+
+export function commitPrices(next: AppliedPrices): void {
+  Object.assign(PRICES, next)
+}
+
+export function samePriceRates(a: PriceList['models'], b: PriceList['models']): boolean {
+  if (a === b) return true
+  const models = Object.keys(a)
+  return (
+    models.length === Object.keys(b).length &&
+    models.every((model) => {
+      if (!Object.hasOwn(b, model)) return false
+      const left = a[model]!
+      const right = b[model]!
       return (
-        current &&
-        price.input === current.input &&
-        price.output === current.output &&
-        price.cacheRead === current.cacheRead &&
-        price.cacheWrite === current.cacheWrite &&
-        price.cacheWrite1h === current.cacheWrite1h
+        left.input === right.input &&
+        left.output === right.output &&
+        left.cacheRead === right.cacheRead &&
+        left.cacheWrite === right.cacheWrite &&
+        (left.cacheWrite1h ?? left.cacheWrite) === (right.cacheWrite1h ?? right.cacheWrite)
       )
     })
-  ) {
-    return null
-  }
-  return { asOf, models }
+  )
 }
 
-export function commitPrices(next: PriceList): void {
-  PRICES.asOf = next.asOf
-  PRICES.models = next.models
+export function getPriceStatus(): UsagePriceStatus {
+  const { asOf, models, source, syncedAt } = PRICES
+  return { asOf, modelCount: Object.keys(models).length, source, syncedAt }
 }
 
-/** Refreshes prices in the Agent Host, which has no usage database connection. */
-export function reloadExternalPrices(homeDir = os.homedir()): boolean {
-  try {
-    const next = loadExternalPrices(homeDir)
-    if (!next) return false
-    commitPrices(next)
-    return true
-  } catch {
-    return false
-  }
-}
+const TRAILING_VARIANT =
+  /-(?:extra-high|minimal|low|medium|high|xhigh|max|thinking|tiered|fast|[a-z])$/
 
-const TRAILING_VARIANT = /-(?:extra-high|minimal|low|medium|high|xhigh|max|thinking|tiered|[a-z])$/
+/** Finds a public list price using the exact name, then its documented variant fallbacks. */
+export function priceFor(model: string, models = PRICES.models): ModelPrice | null {
+  const listed = (name: string): ModelPrice | null =>
+    Object.hasOwn(models, name) ? models[name]! : null
+  const version = (name: string): ModelPrice | null =>
+    listed(name.replace(VERSION_SEPARATOR, '-')) ?? listed(name.replace(VERSION_SEPARATOR, '.'))
 
-/**
- * Finds the public API pricing for a normalized model name: tries exact match, strips trailing
- * date, strips reasoning effort / thinking / routing suffixes, and finally falls back to `-preview`.
- * Returns null for any model not listed in `PRICES`.
- */
-export function priceFor(model: string): ModelPrice | null {
   if (!model) return null
-  const exact = PRICES.models[model]
+  const exact = listed(model)
   if (exact) return exact
 
   const dated = model.replace(/-\d{8}$/, '')
-  if (dated !== model && PRICES.models[dated]) return PRICES.models[dated]!
-
-  // Strip trailing reasoning effort, thinking, or internal routing suffixes (e.g. -high, -n).
+  const names = [dated]
   let base = dated
   for (let i = 0; i < 3; i++) {
     const next = base.replace(TRAILING_VARIANT, '')
     if (next === base) break
+    names.push(next)
     base = next
-    if (PRICES.models[base]) return PRICES.models[base]!
   }
-
-  if (PRICES.models[`${base}-preview`]) return PRICES.models[`${base}-preview`]!
-  return null
+  for (const name of names) {
+    const price = listed(name) ?? version(name)
+    if (price) return price
+  }
+  return listed(`${base}-preview`) ?? version(`${base}-preview`)
 }
 
 /**

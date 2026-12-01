@@ -12,11 +12,14 @@ import {
 import {
   COCKPIT_PLATFORMS,
   type CockpitAccountCard,
+  type CockpitAccountsAnalytics,
   type CockpitAccountsSnapshot,
   type CockpitPlatform,
+  type CockpitQuotaWindowCost,
 } from '@shared/cockpit-accounts'
 import type { AgentId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
 import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
@@ -38,6 +41,7 @@ import { useCornered } from '@renderer/features/shell/corner'
 import { CornerControlsSpace } from '@renderer/features/shell/top-bar'
 import { AwayContent, WindowHostAway } from '@renderer/features/shell/window-host-away'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
+import { tokens as formatTokens } from '@renderer/lib/format'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
 import type { LimitView } from '@renderer/lib/plan-limit'
@@ -47,11 +51,61 @@ import { useWindowHostAway, useWindowScope } from '@renderer/stores/window-host'
 import './accounts.css'
 
 const PLATFORM_STORAGE_KEY = 'kettu.cockpitAccounts.platform'
+const VIEW_STORAGE_KEY = 'kettu.cockpitAccounts.view'
 const AUTO_POLL_MS = 60_000
 const URGENT_RESET_MS = 12 * 60 * 60 * 1000
 const DAY_MS = 86_400_000
 
 type Tone = 'ok' | 'warn' | 'bad'
+type AccountsView = 'accounts' | 'analytics'
+type AnalyticsDays = 7 | 30 | 60
+type AnalyticsPlatform = CockpitPlatform | 'all'
+
+function readSavedView(): AccountsView {
+  try {
+    return localStorage.getItem(VIEW_STORAGE_KEY) === 'analytics' ? 'analytics' : 'accounts'
+  } catch {
+    return 'accounts'
+  }
+}
+
+function formatUsd(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—'
+  if (value >= 100) return `$${value.toFixed(1)}`
+  if (value >= 0.01 || value === 0) return `$${value.toFixed(2)}`
+  return '<$0.01'
+}
+
+function windowCostLabel(cost: CockpitQuotaWindowCost, isZh: boolean): {
+  actual: string
+  estimate: string | null
+  muted?: boolean
+} {
+  const actual = isZh ? `已用 ${formatUsd(cost.actualUsd)}` : `Spent ${formatUsd(cost.actualUsd)}`
+  if (cost.estimatedCapUsd !== null && Number.isFinite(cost.estimatedCapUsd)) {
+    return {
+      actual,
+      estimate: isZh
+        ? `预估满额 ~${formatUsd(cost.estimatedCapUsd)}`
+        : `Est. cap ~${formatUsd(cost.estimatedCapUsd)}`,
+    }
+  }
+  if (cost.estimateNote === 'low_usage') {
+    return {
+      actual,
+      estimate: isZh ? '满额待累积 (<5%)' : 'Est. pending (<5%)',
+      muted: true,
+    }
+  }
+  if (cost.estimateNote === 'external_usage') {
+    return {
+      actual,
+      estimate: isZh ? '含其他设备用量' : 'External usage',
+      muted: true,
+    }
+  }
+  return { actual, estimate: null }
+}
 
 const PLATFORM_LABEL: Record<CockpitPlatform, string> = {
   codex: 'Codex',
@@ -165,8 +219,28 @@ function AccountsContent() {
   const now = useNow()
   const limitView = useLimitView()
 
+  const [view, setView] = useState<AccountsView>(readSavedView)
   const [platform, setPlatform] = useState<CockpitPlatform>(readSavedPlatform)
+  const [analyticsDays, setAnalyticsDays] = useState<AnalyticsDays>(30)
+  const [analyticsPlatform, setAnalyticsPlatform] = useState<AnalyticsPlatform>('all')
+  const analyticsKey = `${analyticsPlatform}:${analyticsDays}`
+  const [analyticsEntry, setAnalyticsEntry] = useState<{
+    key: string
+    data: CockpitAccountsAnalytics
+  } | null>(null)
+  const analytics = analyticsEntry?.key === analyticsKey ? analyticsEntry.data : null
+  const [analyticsLoading, setAnalyticsLoading] = useState(false)
+  const [analyticsErrorEntry, setAnalyticsErrorEntry] = useState<{
+    key: string
+    message: string
+  } | null>(null)
+  const analyticsError =
+    analyticsErrorEntry?.key === analyticsKey ? analyticsErrorEntry.message : null
+  const analyticsPending =
+    analyticsLoading || (view === 'analytics' && !away && analytics === null && analyticsError === null)
+  const analyticsSeq = useRef(0)
   const [snapshot, setSnapshot] = useState<CockpitAccountsSnapshot | null>(null)
+  const [snapshotTick, setSnapshotTick] = useState(0)
   const [loading, setLoading] = useState(true)
   const [refreshingPlatform, setRefreshingPlatform] = useState(false)
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({})
@@ -183,6 +257,65 @@ function AccountsContent() {
       mounted.current = false
     }
   }, [])
+
+  const switchView = (next: AccountsView) => {
+    setView(next)
+    try {
+      localStorage.setItem(VIEW_STORAGE_KEY, next)
+    } catch {
+      // ignore
+    }
+  }
+
+  const loadAnalytics = useCallback(
+    async (opts?: { days?: AnalyticsDays; targetPlatform?: AnalyticsPlatform }) => {
+      if (away) return
+      const days = opts?.days ?? analyticsDays
+      const targetPlatform = opts?.targetPlatform ?? analyticsPlatform
+      const reqKey = `${targetPlatform}:${days}`
+      const seq = ++analyticsSeq.current
+      setAnalyticsLoading(true)
+      setAnalyticsErrorEntry(null)
+      try {
+        const res = await hostAt(hostId, 'cockpit.accounts.analytics', {
+          days,
+          platform: targetPlatform,
+        })
+        if (!mounted.current || seq !== analyticsSeq.current) return
+        setAnalyticsEntry({ key: reqKey, data: res })
+        setAnalyticsErrorEntry(null)
+      } catch (err) {
+        if (!mounted.current || seq !== analyticsSeq.current) return
+        setAnalyticsErrorEntry({ key: reqKey, message: errorMessage(err) })
+      } finally {
+        if (mounted.current && seq === analyticsSeq.current) setAnalyticsLoading(false)
+      }
+    },
+    [analyticsDays, analyticsPlatform, away, hostId],
+  )
+
+  useEffect(() => {
+    if (view !== 'analytics' || away || snapshotTick === 0) return
+    let cancelled = false
+    const reqKey = `${analyticsPlatform}:${analyticsDays}`
+    const seq = ++analyticsSeq.current
+    void hostAt(hostId, 'cockpit.accounts.analytics', {
+      days: analyticsDays,
+      platform: analyticsPlatform,
+    })
+      .then((res) => {
+        if (cancelled || !mounted.current || seq !== analyticsSeq.current) return
+        setAnalyticsEntry({ key: reqKey, data: res })
+        setAnalyticsErrorEntry(null)
+      })
+      .catch((err) => {
+        if (cancelled || !mounted.current || seq !== analyticsSeq.current) return
+        setAnalyticsErrorEntry({ key: reqKey, message: errorMessage(err) })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [analyticsDays, analyticsPlatform, away, hostId, snapshotTick, view])
 
   const selectPlatform = (next: CockpitPlatform) => {
     setPlatform(next)
@@ -221,6 +354,7 @@ function AccountsContent() {
             accounts: [...others, ...result.accounts],
           }
         })
+        setSnapshotTick((n) => n + 1)
         setError(null)
         if (refresh) {
           if (result.warnings.length > 0) {
@@ -260,11 +394,13 @@ function AccountsContent() {
       .then((result) => {
         if (cancelled || seq !== snapshotSeq.current) return
         setSnapshot(result)
+        setSnapshotTick((n) => n + 1)
         setError(null)
       })
       .catch((err) => {
         if (cancelled || seq !== snapshotSeq.current) return
         setError(errorMessage(err))
+        setSnapshotTick((n) => n + 1)
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -352,9 +488,22 @@ function AccountsContent() {
         <span className="k-acc__lead">
           {cornered && <CornerControlsSpace />}
           <h1 className="k-acc__title">{title}</h1>
+          <span className="app-region-no-drag">
+            <SegmentedControl<AccountsView>
+              aria-label={title}
+              variant="tray"
+              size="sm"
+              value={view}
+              onChange={switchView}
+              options={[
+                { value: 'accounts', label: isZh ? '账号' : 'Accounts' },
+                { value: 'analytics', label: isZh ? '额度统计' : 'Analytics' },
+              ]}
+            />
+          </span>
         </span>
         <span className="k-acc__actions">
-          {snapshot && (
+          {view === 'accounts' && snapshot && (
             <span className="k-acc__status">
               <span className="k-acc__dot" data-off={!snapshot.automationConnected || undefined} />
               <span>
@@ -368,16 +517,29 @@ function AccountsContent() {
               </span>
             </span>
           )}
-          <LimitViewSwitch />
+          {view === 'accounts' && <LimitViewSwitch />}
           <button
             type="button"
-            className={`k-acc__btn ${refreshingPlatform ? 'k-acc__spin' : ''}`}
-            disabled={away || refreshingPlatform || !snapshot?.available}
-            onClick={() => void loadAll({ refresh: true, targetPlatform: platform })}
+            className={`k-acc__btn ${(view === 'accounts' ? refreshingPlatform : analyticsLoading) ? 'k-acc__spin' : ''}`}
+            disabled={
+              away ||
+              (view === 'accounts' ? refreshingPlatform || !snapshot?.available : analyticsLoading)
+            }
+            onClick={() =>
+              view === 'accounts'
+                ? void loadAll({ refresh: true, targetPlatform: platform })
+                : void loadAnalytics()
+            }
           >
             <Icon icon={RefreshIcon} size={14} />
             <span>
-              {refreshingPlatform ? (isZh ? '刷新中…' : 'Refreshing…') : isZh ? '刷新' : 'Refresh'}
+              {(view === 'accounts' ? refreshingPlatform : analyticsLoading)
+                ? isZh
+                  ? '刷新中…'
+                  : 'Refreshing…'
+                : isZh
+                  ? '刷新'
+                  : 'Refresh'}
             </span>
           </button>
         </span>
@@ -386,7 +548,20 @@ function AccountsContent() {
       <div className="k-acc__content">
         {away && <WindowHostAway read />}
         <AwayContent away={away}>
-          <div className="k-acc__tabs" role="tablist" aria-label={title}>
+          {view === 'analytics' ? (
+            <AccountsAnalyticsView
+              analytics={analytics}
+              loading={analyticsPending}
+              error={analyticsError}
+              days={analyticsDays}
+              platform={analyticsPlatform}
+              isZh={isZh}
+              onChangeDays={setAnalyticsDays}
+              onChangePlatform={setAnalyticsPlatform}
+            />
+          ) : (
+            <>
+              <div className="k-acc__tabs" role="tablist" aria-label={title}>
             {COCKPIT_PLATFORMS.map((item) => (
               <button
                 key={item}
@@ -491,6 +666,8 @@ function AccountsContent() {
                 />
               ))}
             </div>
+          )}
+            </>
           )}
         </AwayContent>
       </div>
@@ -739,6 +916,22 @@ function AccountCardView({
                       : `${isZh ? '已重置' : 'Reset'} (${formatMonthDayTime(resetMs)})`}
                   </div>
                 )}
+                {win.cost && (() => {
+                  const info = windowCostLabel(win.cost, isZh)
+                  return (
+                    <div className="k-acc__win-cost">
+                      <span className="k-acc__win-cost-actual">{info.actual}</span>
+                      {info.estimate && (
+                        <span
+                          className="k-acc__win-cost-est"
+                          data-muted={info.muted || undefined}
+                        >
+                          · {info.estimate}
+                        </span>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
             )
           })
@@ -825,6 +1018,327 @@ function AccountCardView({
         </div>
       </div>
     </article>
+  )
+}
+
+function AccountsAnalyticsView({
+  analytics,
+  loading,
+  error,
+  days,
+  platform,
+  isZh,
+  onChangeDays,
+  onChangePlatform,
+}: {
+  analytics: CockpitAccountsAnalytics | null
+  loading: boolean
+  error: string | null
+  days: AnalyticsDays
+  platform: AnalyticsPlatform
+  isZh: boolean
+  onChangeDays: (days: AnalyticsDays) => void
+  onChangePlatform: (platform: AnalyticsPlatform) => void
+}) {
+  const [pickedDate, setPickedDate] = useState<string | null>(null)
+  const daily = useMemo(() => analytics?.daily ?? [], [analytics])
+  const maxDayUsd = useMemo(
+    () => Math.max(0.01, ...daily.map((d) => d.actualUsd)),
+    [daily],
+  )
+  const activeDay =
+    (pickedDate !== null ? daily.find((d) => d.day === pickedDate) : undefined) ??
+    daily.findLast((d) => d.actualUsd > 0) ??
+    daily.at(-1) ??
+    null
+
+  return (
+    <div className="k-acc__analytics">
+      <div className="k-acc__analytics-bar">
+        <div className="k-acc__tabs" role="tablist" aria-label={isZh ? '平台筛选' : 'Platform'}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={platform === 'all'}
+            className="k-acc__tab"
+            data-active={platform === 'all' || undefined}
+            onClick={() => onChangePlatform('all')}
+          >
+            <span>{isZh ? '全部' : 'All'}</span>
+          </button>
+          {COCKPIT_PLATFORMS.map((item) => (
+            <button
+              key={item}
+              type="button"
+              role="tab"
+              aria-selected={platform === item}
+              className="k-acc__tab"
+              data-active={platform === item || undefined}
+              onClick={() => onChangePlatform(item)}
+            >
+              <AgentMark agent={PLATFORM_AGENT[item]} size={15} />
+              <span>{PLATFORM_LABEL[item]}</span>
+            </button>
+          ))}
+        </div>
+        <SegmentedControl<'7' | '30' | '60'>
+          aria-label={isZh ? '统计周期' : 'Range'}
+          variant="tray"
+          size="sm"
+          value={String(days) as '7' | '30' | '60'}
+          onChange={(v) => onChangeDays(Number(v) as AnalyticsDays)}
+          options={[
+            { value: '7', label: '7D' },
+            { value: '30', label: '30D' },
+            { value: '60', label: '60D' },
+          ]}
+        />
+      </div>
+
+      {error && (
+        <div className="k-acc__notice">
+          <Icon icon={Alert02Icon} size={15} />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {loading && !analytics ? (
+        <div className="k-acc__kpi-grid">
+          <Skeleton className="k-acc__skeleton-kpi" />
+          <Skeleton className="k-acc__skeleton-kpi" />
+          <Skeleton className="k-acc__skeleton-kpi" />
+          <Skeleton className="k-acc__skeleton-kpi" />
+        </div>
+      ) : !analytics ? (
+        <div className="k-acc__empty">
+          <div className="k-acc__empty-title">
+            {isZh ? '暂无账号额度统计数据' : 'No account quota analytics yet'}
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="k-acc__kpi-grid">
+            <div className="k-acc__kpi">
+              <span className="k-acc__kpi-label">
+                {isZh ? `近 ${analytics.days} 天累计金额` : `Last ${analytics.days}d spend`}
+              </span>
+              <span className="k-acc__kpi-value">{formatUsd(analytics.totalActualUsd)}</span>
+              <span className="k-acc__kpi-sub">
+                {formatTokens(analytics.totalTokens)} tokens
+              </span>
+            </div>
+            <div className="k-acc__kpi">
+              <span className="k-acc__kpi-label">
+                {isZh ? '5h 窗口预估满额均值' : 'Avg 5h cap estimate'}
+              </span>
+              <span className="k-acc__kpi-value">
+                {analytics.avgFiveHourCapUsd !== null
+                  ? `~${formatUsd(analytics.avgFiveHourCapUsd)}`
+                  : '—'}
+              </span>
+              <span className="k-acc__kpi-sub">
+                {isZh ? '仅统计使用率 ≥ 5% 的有效周期' : 'Windows with ≥ 5% used'}
+              </span>
+            </div>
+            <div className="k-acc__kpi">
+              <span className="k-acc__kpi-label">
+                {isZh ? '周限窗口预估满额均值' : 'Avg weekly cap estimate'}
+              </span>
+              <span className="k-acc__kpi-value">
+                {analytics.avgWeeklyCapUsd !== null
+                  ? `~${formatUsd(analytics.avgWeeklyCapUsd)}`
+                  : '—'}
+              </span>
+              <span className="k-acc__kpi-sub">
+                {isZh ? '按公开模型 API 价格折算' : 'At public API list prices'}
+              </span>
+            </div>
+            <div className="k-acc__kpi">
+              <span className="k-acc__kpi-label">
+                {isZh ? '已归因账号' : 'Attributed accounts'}
+              </span>
+              <span className="k-acc__kpi-value">{analytics.accounts.length}</span>
+              <span className="k-acc__kpi-sub">
+                {isZh
+                  ? `自动保留最近 ${analytics.retentionDays} 天`
+                  : `Retained for ${analytics.retentionDays} days`}
+              </span>
+            </div>
+          </div>
+
+          {/* Daily trend chart */}
+          <section className="k-acc__panel">
+            <div className="k-acc__panel-head">
+              <span className="k-acc__panel-title">
+                {isZh ? '每日折算金额趋势（UTC）' : 'Daily estimated spend (UTC)'}
+              </span>
+              {activeDay && (
+                <span className="k-acc__panel-meta">
+                  {activeDay.day} · {formatUsd(activeDay.actualUsd)} ·{' '}
+                  {formatTokens(activeDay.tokens)} tokens
+                </span>
+              )}
+            </div>
+            {daily.every((d) => d.actualUsd === 0) ? (
+              <div className="k-acc__panel-empty">
+                {isZh
+                  ? '暂无该周期内的归因消耗记录。从启用追踪后的新对话和切号周期会自动累计在此。'
+                  : 'No attributed spend recorded in this range yet. New sessions and switches accumulate automatically.'}
+              </div>
+            ) : (
+              <>
+                <div className="k-acc__chart" role="list">
+                  {daily.map((day) => {
+                    const heightPct =
+                      day.actualUsd > 0
+                        ? Math.max(6, Math.round((day.actualUsd / maxDayUsd) * 100))
+                        : 2
+                    return (
+                      <button
+                        key={day.day}
+                        type="button"
+                        className="k-acc__chart-bar"
+                        data-zero={day.actualUsd === 0 || undefined}
+                        data-picked={pickedDate === day.day || undefined}
+                        style={{ height: `${heightPct}%` }}
+                        title={`${day.day}: ${formatUsd(day.actualUsd)} (${formatTokens(day.tokens)} tokens)`}
+                        onMouseEnter={() => setPickedDate(day.day)}
+                        onClick={() => setPickedDate(day.day)}
+                      />
+                    )
+                  })}
+                </div>
+                <div className="k-acc__chart-axis">
+                  <span>{daily[0]?.day ?? ''}</span>
+                  <span>{daily[Math.floor(daily.length / 2)]?.day ?? ''}</span>
+                  <span>{daily.at(-1)?.day ?? ''}</span>
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Per-account summary */}
+          <section className="k-acc__panel">
+            <div className="k-acc__panel-head">
+              <span className="k-acc__panel-title">
+                {isZh ? '各账号 5h / 周限满额与累计统计' : 'Per-account spend & window caps'}
+              </span>
+              <span className="k-acc__panel-meta">
+                {isZh ? `${analytics.accounts.length} 个账号` : `${analytics.accounts.length} accounts`}
+              </span>
+            </div>
+            {analytics.accounts.length === 0 ? (
+              <div className="k-acc__panel-empty">
+                {isZh ? '暂无按账号归因记录' : 'No per-account records yet'}
+              </div>
+            ) : (
+              <div className="k-acc__table-wrap">
+                <table className="k-acc__table">
+                  <thead>
+                    <tr>
+                      <th>{isZh ? '账号' : 'Account'}</th>
+                      <th>{isZh ? '累计金额' : 'Total USD'}</th>
+                      <th>{isZh ? 'Token' : 'Tokens'}</th>
+                      <th>{isZh ? '5h 预估均额' : 'Avg 5h cap'}</th>
+                      <th>{isZh ? '周限预估均额' : 'Avg weekly cap'}</th>
+                      <th>{isZh ? '最近 5h / 周限实耗' : 'Latest 5h / 7d'}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {analytics.accounts.map((acc) => (
+                      <tr key={`${acc.platform}:${acc.accountId}`}>
+                        <td>
+                          <div className="k-acc__table-acc">
+                            <AgentMark agent={PLATFORM_AGENT[acc.platform]} size={15} />
+                            <span className="k-acc__table-email" title={acc.email}>
+                              {acc.email || acc.accountId}
+                            </span>
+                            {acc.plan && <span className="k-acc__pill">{acc.plan}</span>}
+                          </div>
+                        </td>
+                        <td className="k-acc__num">{formatUsd(acc.actualUsd)}</td>
+                        <td className="k-acc__num">{formatTokens(acc.tokens)}</td>
+                        <td className="k-acc__num">
+                          {acc.avgFiveHourCapUsd !== null
+                            ? `~${formatUsd(acc.avgFiveHourCapUsd)} (${acc.fiveHourSamples})`
+                            : '—'}
+                        </td>
+                        <td className="k-acc__num">
+                          {acc.avgWeeklyCapUsd !== null
+                            ? `~${formatUsd(acc.avgWeeklyCapUsd)} (${acc.weeklySamples})`
+                            : '—'}
+                        </td>
+                        <td className="k-acc__num">
+                          {formatUsd(acc.latestFiveHourUsd)} / {formatUsd(acc.latestWeeklyUsd)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Recent window history */}
+          <section className="k-acc__panel">
+            <div className="k-acc__panel-head">
+              <span className="k-acc__panel-title">
+                {isZh ? '历史配额窗口记录' : 'Recent quota windows'}
+              </span>
+              <span className="k-acc__panel-meta">
+                {isZh
+                  ? `最近 ${analytics.recentWindows.length} 条`
+                  : `Latest ${analytics.recentWindows.length}`}
+              </span>
+            </div>
+            {analytics.recentWindows.length === 0 ? (
+              <div className="k-acc__panel-empty">
+                {isZh ? '暂无历史窗口记录' : 'No recorded quota windows yet'}
+              </div>
+            ) : (
+              <div className="k-acc__win-hist">
+                {analytics.recentWindows.slice(0, 30).map((w) => (
+                  <div
+                    key={`${w.platform}:${w.accountId}:${w.windowId}:${w.resetsAt}`}
+                    className="k-acc__win-hist-row"
+                  >
+                    <div className="k-acc__win-hist-left">
+                      <AgentMark agent={PLATFORM_AGENT[w.platform]} size={14} />
+                      <span className="k-acc__pill">
+                        {w.windowKind === '5h'
+                          ? '5h'
+                          : w.windowKind === 'weekly'
+                            ? isZh
+                              ? '周限'
+                              : '7d'
+                            : w.windowId}
+                      </span>
+                      <span className="k-acc__table-email" title={w.email}>
+                        {w.email || w.accountId}
+                      </span>
+                      <span className="k-acc__panel-meta">
+                        {formatMonthDayTime(w.windowStart)} → {formatMonthDayTime(w.resetsAt)}
+                      </span>
+                    </div>
+                    <div className="k-acc__win-hist-right">
+                      <span className="k-acc__num">{Math.round(w.maxUsedPercent)}%</span>
+                      <span className="k-acc__num">{formatUsd(w.actualUsd)}</span>
+                      <span className="k-acc__panel-meta k-acc__num">
+                        {w.estimatedCapUsd !== null
+                          ? isZh
+                            ? `满额 ~${formatUsd(w.estimatedCapUsd)}`
+                            : `Cap ~${formatUsd(w.estimatedCapUsd)}`
+                          : '—'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+    </div>
   )
 }
 

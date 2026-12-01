@@ -911,6 +911,23 @@ describe('createValidators', () => {
     }
   })
 
+  it('validates usage pricing and Cockpit analytics requests', () => {
+    const analytics = posix['cockpit.accounts.analytics']
+    expect(analytics({})).toEqual({})
+    for (const days of [7, 30, 60]) {
+      for (const platform of ['all', 'codex', 'antigravity', 'claude', 'grok']) {
+        expect(analytics({ days, platform, extra: true })).toEqual({ days, platform })
+      }
+    }
+    for (const days of [0, 31, '30', null]) rejects(() => analytics({ days }))
+    rejects(() => analytics({ platform: 'claude-code' }))
+    for (const method of ['usage.priceStatus', 'usage.syncPrices'] as const) {
+      expect(posix[method](undefined)).toBeUndefined()
+      expect(posix[method]({})).toBeUndefined()
+      rejects(() => posix[method]({ url: 'https://example.com' }))
+    }
+  })
+
   it('takes refreshAccount flags only as booleans', () => {
     const refresh = posix['agents.refreshAccount']
     expect(refresh({ agentId: 'antigravity' })).toEqual({ agentId: 'antigravity' })
