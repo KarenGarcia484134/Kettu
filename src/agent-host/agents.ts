@@ -4744,16 +4744,18 @@ export class AgentManager {
       slot.signInEndReportSignedOut = false
       return Promise.resolve()
     }
-    slot.signInEndRun = this.signInEndRead(slot)
+    const run = this.signInEndRead(slot)
       .catch((error: unknown) => {
         const message = (error as Error).message
         this.deps.diagnostics.log('warn', `${slot.name}: its sign-in end was not read: ${message}`)
       })
       .finally(() => {
+        if (slot.signInEndRun !== run) return
         slot.signInEndRun = null
         slot.signInEndReportSignedOut = false
       })
-    return slot.signInEndRun
+    slot.signInEndRun = run
+    return run
   }
 
   private async signInEndRead(slot: Slot): Promise<void> {
@@ -7420,6 +7422,9 @@ export class AgentManager {
   /** The account and limits belong to the old credentials; idle sessions and process go with them. */
   private async credentialsChanged(slot: Slot, options?: { external: true }): Promise<void> {
     slot.credentialsEpoch++
+    slot.signInEndRun = null
+    slot.signInEndReadAt = 0
+    slot.signInEndReportSignedOut = false
     slot.account = null
     slot.limits.clear()
     slot.limitsReadAt = 0
