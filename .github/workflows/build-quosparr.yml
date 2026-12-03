@@ -1,0 +1,191 @@
+name: Build & Release Quosparr Desktop
+
+on:
+  push:
+    branches:
+      - ext/quosparr
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: 'Skip targeted tests before packaging'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-quosparr-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      short_sha: ${{ steps.ver.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - id: ver
+        run: |
+          set -euo pipefail
+          tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo 'v0.1.45')"
+          version="${tag#v}"
+          short_sha="$(git rev-parse --short HEAD)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "Resolved desktop version: ${version} (${short_sha})"
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: [meta]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS-x64
+            os: macos-15-intel
+            target: --mac --x64
+          - label: macOS-arm64
+            os: macos-latest
+            target: --mac --arm64
+          - label: Windows-x64
+            os: windows-latest
+            target: --win --x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set package version
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: npm pkg set "version=${VERSION}"
+
+      - name: Fetch Cua Driver
+        run: node tools/install/cua-driver.mjs
+
+      - name: Build desktop bundles
+        run: pnpm build
+        env:
+          MAIN_VITE_DISABLE_UPDATES: '1'
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Run targeted unit tests
+        if: ${{ !inputs.skip_tests && matrix.label == 'macOS-arm64' }}
+        run: >-
+          pnpm exec vitest run
+          src/agent-host/cockpit-accounts/index.test.ts
+          src/agent-host/cockpit-accounts/ledger.test.ts
+          src/agent-host/cockpit-account-switch.test.ts
+          src/agent-host/quosparr/index.test.ts
+          src/agent-host/validate.test.ts
+          src/main/settings.test.ts
+          src/agent-host/usage/db.test.ts
+          src/agent-host/usage/record.test.ts
+
+      - name: Select Xcode 26 or later (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if [ "$(xcodebuild -version | head -1 | cut -d' ' -f2 | cut -d. -f1)" -lt 26 ]; then
+            xcode26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
+            if [ -n "$xcode26" ]; then
+              sudo xcode-select -s "$xcode26"
+            fi
+          fi
+          xcodebuild -version
+
+      - name: Fetch and build device helpers
+        run: node tools/install/device-helpers.mjs
+
+      - name: Package installer
+        run: pnpm exec electron-builder ${{ matrix.target }} --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Stage release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          shopt -s nullglob
+          for f in dist/*.dmg dist/*-setup.exe; do
+            cp "$f" release-files/
+          done
+          ls -lh release-files
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: release-files/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download all installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate checksums and publish rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > sha256sums.txt
+          ls -lh
+          cd ..
+
+          tag="quosparr-latest"
+          title="Kettu Desktop v${VERSION}-quosparr (${SHORT_SHA})"
+          notes="Built from \`${GITHUB_REF_NAME}\` @ \`${SHORT_SHA}\` (upstream \`v${VERSION}\`, auto-updates disabled).
+
+          Includes macOS Intel (\`x64\`), macOS Apple Silicon (\`arm64\`), and Windows x64 (\`setup.exe\`)."
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            git tag -f "$tag" "$GITHUB_SHA"
+            git push -f origin "refs/tags/${tag}"
+            gh release upload "$tag" release-assets/* --clobber
+            gh release edit "$tag" --title "$title" --notes "$notes"
+          else
+            gh release create "$tag" release-assets/* \
+              --title "$title" \
+              --notes "$notes" \
+              --target "$GITHUB_SHA" \
+              --prerelease
+          fi
