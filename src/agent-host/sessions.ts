@@ -11537,6 +11537,7 @@ export class SessionManager {
     const { status } = live.thread.session
     if (status !== 'ready' && status !== 'closed') return status
     if (live.turn || live.agentTurn) return 'turn'
+    if (live.deliveringInterSession) return 'inter-session'
     if (live.opening || live.attaching) return 'attach'
     if (live.detaching) return 'detach'
     if (live.rewinding) return 'rewind'
@@ -20323,6 +20324,7 @@ export class SessionManager {
         // The user's own queue is not held up by a Bot's message that could not start.
         if (canSend(live.thread.session.status)) this.drainQueue(live)
       }
+      if (live.releaseAfterIdle !== null) this.refreshRelease(live)
       return
     }
     live.routineScope = plan.scope

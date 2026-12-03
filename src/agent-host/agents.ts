@@ -2939,7 +2939,8 @@ export class AgentManager {
         ) {
           continue
         }
-        if (this.antigravityBusy(slot)) {
+        const external = slot.id === 'antigravity' && this.deps.readAntigravityLimits !== undefined
+        if ((!external || slot.agyPlanNeedsRefresh) && this.antigravityBusy(slot)) {
           this.deferAntigravityLimits(slot)
           continue
         }
@@ -5006,7 +5007,7 @@ export class AgentManager {
       slot.limitsDeferred = false
       return
     }
-    if (!force && this.antigravityBusy(slot)) {
+    if (!force && (!external || slot.agyPlanNeedsRefresh) && this.antigravityBusy(slot)) {
       this.deferAntigravityLimits(slot)
       return
     }
