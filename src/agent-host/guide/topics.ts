@@ -5,7 +5,7 @@ import { ARTIFACT_ENTRY, ARTIFACT_RESERVED, VERSION_FILES } from '@shared/artifa
 import { CANVAS_FILE } from '@shared/canvas-doc'
 import { TERMINAL_QUIET_MS, TERMINAL_WAIT_MS } from '@shared/terminal-agent'
 import { DEFAULT_SEND_BACK_LIMIT, MAX_WORKFLOW_STEPS, WORKFLOW_FILE_BYTES } from '@shared/workflow'
-import { DEFAULT_STARTED_LIMITS } from '@shared/started-sessions'
+import { DEFAULT_STARTED_LIMITS, DEFAULT_UNARCHIVED_CHILD_LIMIT } from '@shared/started-sessions'
 import { WORKING_RUNS } from '@shared/routines'
 
 export const GUIDE_TOPICS = [
@@ -187,6 +187,11 @@ A Kettu session is a conversation the user sees in Kettu's sidebar and can open,
 3. Call \`start_session\` with \`prompt\`, and optional \`host\`, \`project\`, \`worktree\`, \`agent\`, \`model\`, \`effort\`, \`service_tier\`, \`mode\`, \`role\`, and \`title\`. Paired computers are interconnected: **omit \`mode\` to inherit your effective permission level (including Full access)**—do not pass \`"auto"\` when you already have Full access, or the child may pause on approval cards while unattended. Only specify a narrower mode (such as \`"read-only"\` for reviews) when intentionally restricting the child, or pass \`"full-access"\` when explicitly requested. Pass \`service_tier\` when the user asks for a specific speed tier (such as \`"fast"\` or \`"1.5x"\` on Codex). The new session sees nothing of this conversation, so write a self-contained first message.
 4. Set \`report\` to false for work whose result you do not need.
 
+## Reusing vs archiving and starting fresh
+
+- **Prefer reusing with \`send_message\`**: when continuing iterative work on the same task with the same agent and configuration, and the child session's context is not too heavy. Reusing keeps accumulated context and avoids piling up idle sessions in the sidebar.
+- **Archive (\`archive_session\`) then start fresh (\`start_session\`)**: when switching to an independent task, needing a fresh review perspective, when the old child's context has grown heavy or drifted, or when changing the model, configuration, or git worktree.
+
 ## Collaborating with existing sessions
 
 You can inspect and coordinate any existing session on this computer or a paired remote computer using the same session tools with \`host\` and \`id\`:
@@ -204,6 +209,7 @@ After you took a session over from another agent, \`read_session_history\` also 
 ## Limits
 
 - Maximum dispatch depth is 1: a session started by another session cannot start further sessions (preventing cross-host loops).
+- At most ${DEFAULT_UNARCHIVED_CHILD_LIMIT} unarchived child sessions may stay open per parent session. When this cap is reached, \`start_session\` refuses and returns summaries of the current idle child sessions (ID, title, agent, and context usage) so you can reuse one with \`send_message\` or archive finished ones with \`archive_session\` before starting a new session.
 - By default, at most ${DEFAULT_STARTED_LIMITS.working} of the sessions you started work at once, and you start at most ${DEFAULT_STARTED_LIMITS.daily} in a local day (local + remote combined); the user can change both in Settings.
 - By default, after ${DEFAULT_STARTED_LIMITS.reports} reports since the user last wrote in your session, further reports no longer reach you.
 
@@ -493,7 +499,7 @@ A Routine is a prompt Kettu sends to an agent on a schedule, each run a new sess
 2. \`create_routine\` with:
    - \`prompt\`: everything a run needs, written for an agent that has not seen this conversation, with the paths, commands and what to report.
    - \`schedule\`, in this computer's local time: \`{"kind":"once","at":"YYYY-MM-DDTHH:mm"}\` for a single run, which turns the Routine off once done; \`{"kind":"weekly","days":[1,2,3,4,5],"time":"09:00"}\`, 0 being Sunday; \`{"kind":"every","minutes":120}\`, 5 to 720 minutes, counted from now; or \`{"kind":"cron","expression":"0 9 * * 1"}\`, five fields, its runs at least 5 minutes apart. Check the date and time with the user's words and the computer's clock; a time already passed fails.
-   - \`agent\`: only Claude Code and Codex agents run Routines, since Kettu can hold only theirs to a Routine's permissions. Without it, your own agent, when it is one of them. \`model\` and \`effort\` take the ids list_agents gives; without them, the ones the user last chose for that agent.
+   - \`agent\`: any installed and enabled agent on this computer (an id list_agents gives). Without it, your own agent. \`model\` and \`effort\` take the ids list_agents gives; without them, the ones the user last chose for that agent.
    - \`project\`: the folder of one of Kettu's projects; without it, this session's project; null for the Routine's own empty folder.
    - \`scope\`: read (read and search the project), edit (also change files inside it) or commands (also run commands), and \`web\` for fetching pages and searching the web. Without them, read only and no web. Pick the narrowest that does the job: a run asks the user for anything beyond it and waits.
    - \`timeLimitMinutes\`: 15, 30, 60, 120 or 240; 60 without it.
@@ -674,7 +680,10 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       'A Kettu Bot is a long-lived coordinator with its own avatar, @handle, role instructions ' +
       '(ROLE.md), Bot memory (layer `bot`, priority `project > bot > global`), external channel ' +
       'switchboard (Telegram/Feishu/GitHub/Routine), offline pending queue, and work ledger.\n\n' +
-      '- Discover Bots and hand off from a normal session: `list_bots`, `handoff_to_bot`.\n' +
+      '- Bots are peers: both regular sessions and a Bot main conversation (or work session) ' +
+      'can discover Bots with `list_bots` and pass work to another Bot with `handoff_to_bot` ' +
+      '(one hop only; handed-off work cannot be handed off again). Who created a Bot is a ' +
+      'record, not authority.\n' +
       '- Dispatch and manage sessions from a Bot main conversation: use the unified session tools ' +
       '(`list_targets`, `list_agents`, `list_sessions`, `start_session`, `get_session`, ' +
       '`read_session_history`, `send_message`, `stop_session`, `archive_session`) plus `read_bot_work` ' +
@@ -688,6 +697,11 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       'them; such a message starts a turn of its own once the session is idle, at the lower of ' +
       "the Bot's grant and the session's mode, and the session stays the user's: a Bot cannot " +
       'stop, archive or rename it, and archived sessions are out of reach.\n' +
+      '- Creating a Bot (`create_bot`): propose a Bot ONLY when the user explicitly asks for one, ' +
+      'for a recurring role. Run one-off work in a work session (`start_session`) instead of ' +
+      'creating a Bot. `create_bot` works only in a turn started by the user’s own message in a ' +
+      "Bot's main chat or a top-level user session; routines, webhooks, external messages, " +
+      'handed-off work and work sessions cannot call it. New Bots start with every entry off.\n' +
       '- Self-management (`create_bot`, `update_bot`, `delete_bot`): ONLY call when the user ' +
       'explicitly asks. Every create, update or delete ALWAYS shows an interactive confirmation ' +
       'card in every permission mode (Full access included), one at a time, and nothing changes ' +

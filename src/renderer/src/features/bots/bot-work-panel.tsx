@@ -6,10 +6,12 @@ import {
   BulbIcon,
   Cancel01Icon,
   CircleIcon,
+  Copy01Icon,
   Delete02Icon,
   MoreHorizontalIcon,
   PlayIcon,
   Search01Icon,
+  StopIcon,
   Task01Icon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
@@ -17,6 +19,7 @@ import type { TFunction } from 'i18next'
 import { Trans, useTranslation } from 'react-i18next'
 import {
   BOT_TERMINAL_STATUSES,
+  DEFAULT_BOT_LIMITS,
   groupBotAttempts,
   type BotHostTarget,
   type BotRequest,
@@ -56,7 +59,9 @@ import { cn } from '@renderer/lib/utils'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useMemoryChanges } from '@renderer/stores/memory'
 import { useSessionsStore } from '@renderer/stores/sessions'
+import { useNamesHosts } from '@renderer/stores/window-host'
 import { botOfPanel, openSession } from '@renderer/stores/view'
+import { CopyWorkSessionDialog } from './copy-work-session-dialog'
 
 const GROUP_BOX =
   'overflow-hidden rounded-card border border-(--border-subtle) bg-(--bg-surface) divide-y divide-(--border-subtle)'
@@ -99,16 +104,35 @@ function SectionHead({ title, count, end }: { title: string; count: number; end?
   )
 }
 
+function liveTargetHostName(
+  request: BotRequest,
+  home: string | null,
+  targets: readonly BotHostTarget[],
+): string {
+  if (home === null) {
+    return (
+      targets.find((target) => target.hostId === request.targetHostId)?.name ??
+      request.targetHostName
+    )
+  }
+  if (request.targetHostId === home) {
+    return targets.find((target) => target.hostId === null)?.name ?? request.targetHostName
+  }
+  return request.targetHostName
+}
+
 function WorkTab({ bot, targets }: { bot: BotView; targets: BotHostTarget[] }) {
   const { t } = useTranslation('bots')
+  const home = useBotsStore((s) => s.homes?.[bot.id] ?? null)
   const requestsById = useBotsStore((s) => s.requestsById)
   const retryPending = useBotsStore((s) => s.retryPending)
   const cancelRequest = useBotsStore((s) => s.cancelRequest)
   const moveRequest = useBotsStore((s) => s.moveRequest)
   const archiveDone = useBotsStore((s) => s.archiveDone)
-  const detachSession = useBotsStore((s) => s.detachSession)
+  const namesHosts = useNamesHosts()
   const [busyId, setBusyId] = useState<string | null>(null)
   const [archiving, setArchiving] = useState(false)
+  const [copyRequest, setCopyRequest] = useState<BotRequest | null>(null)
   const now = useNow()
 
   // Retries of one task show as its latest attempt, with the attempts it superseded under it.
@@ -138,14 +162,6 @@ function WorkTab({ bot, targets }: { bot: BotView; targets: BotHostTarget[] }) {
     }
   }
 
-  const detach = (request: BotRequest) =>
-    act(request.id, async () => {
-      if (!request.sessionId) return
-      if (await detachSession(request.sessionId)) {
-        toast(t('work.detachedToast'), undefined, { tone: 'success' })
-      }
-    })
-
   const archiveAll = async () => {
     setArchiving(true)
     try {
@@ -162,6 +178,8 @@ function WorkTab({ bot, targets }: { bot: BotView; targets: BotHostTarget[] }) {
     <WorkRow
       key={request.id}
       request={request}
+      targetHostName={liveTargetHostName(request, home, targets)}
+      showHost={namesHosts || request.targetHostId !== null}
       earlier={earlier.get(request.id)}
       now={now}
       busy={busyId === request.id}
@@ -172,14 +190,12 @@ function WorkTab({ bot, targets }: { bot: BotView; targets: BotHostTarget[] }) {
           ? () => void act(request.id, () => retryPending(request.id))
           : undefined
       }
-      onCancel={
+      onStop={
         BOT_TERMINAL_STATUSES.has(request.status)
           ? undefined
           : () => void act(request.id, () => cancelRequest(request.id))
       }
-      onDetach={
-        request.sessionId && request.targetHostId === null ? () => void detach(request) : undefined
-      }
+      onCopy={request.sessionId ? () => setCopyRequest(request) : undefined}
     />
   )
 
@@ -222,12 +238,16 @@ function WorkTab({ bot, targets }: { bot: BotView; targets: BotHostTarget[] }) {
             ·
           </span>
           <span className="truncate">
-            {t('work.maxConcurrent', { count: bot.limits.maxConcurrent })}
+            {t('work.maxConcurrent', {
+              count: bot.limits?.maxConcurrent ?? DEFAULT_BOT_LIMITS.maxConcurrent,
+            })}
           </span>
           <span aria-hidden className="text-(--text-disabled)">
             ·
           </span>
-          <span className="truncate">{t('work.maxDaily', { count: bot.limits.maxDaily })}</span>
+          <span className="truncate">
+            {t('work.maxDaily', { count: bot.limits?.maxDaily ?? DEFAULT_BOT_LIMITS.maxDaily })}
+          </span>
         </div>
       </PaneContext>
       {empty ? (
@@ -262,18 +282,33 @@ function WorkTab({ bot, targets }: { bot: BotView; targets: BotHostTarget[] }) {
           </div>
         </div>
       )}
+      {copyRequest?.sessionId && (
+        <CopyWorkSessionDialog
+          open
+          onOpenChange={(open) => !open && setCopyRequest(null)}
+          sessionId={copyRequest.sessionId}
+          botId={bot.id}
+          botName={bot.name}
+          projectName={copyRequest.projectName}
+        />
+      )}
     </PaneBody>
   )
 }
 
 /** What happened between the work and its computer, said after its place. */
-function detailOf(t: TFunction<'bots'>, request: BotRequest, now: number): string {
+function detailOf(
+  t: TFunction<'bots'>,
+  request: BotRequest,
+  targetHostName: string,
+  now: number,
+): string {
   if (request.status === 'waiting_host') return t('work.startsOnline')
   if (request.cutAt !== undefined && request.status === 'running') {
-    return t('work.unreachableShort', { host: request.targetHostName })
+    return t('work.unreachableShort', { host: targetHostName })
   }
   if ((request.interruptions ?? 0) > 1 && request.status === 'waiting_user') {
-    return t('work.interruptedAgainShort', { host: request.targetHostName })
+    return t('work.interruptedAgainShort', { host: targetHostName })
   }
   if (request.status === 'running' && request.startedAt !== null) {
     const minutes = Math.max(1, Math.round((now - request.startedAt) / 60_000))
@@ -286,16 +321,20 @@ function detailOf(t: TFunction<'bots'>, request: BotRequest, now: number): strin
 
 function WorkRow({
   request,
+  targetHostName,
+  showHost,
   earlier,
   now,
   busy,
   moveTargets,
   onMove,
   onRetry,
-  onCancel,
-  onDetach,
+  onStop,
+  onCopy,
 }: {
   request: BotRequest
+  targetHostName: string
+  showHost: boolean
   /** Attempts of the same task this one superseded, newest first. */
   earlier?: BotRequest[]
   now: number
@@ -303,8 +342,8 @@ function WorkRow({
   moveTargets?: BotHostTarget[]
   onMove: (hostId: string | null) => void
   onRetry?: () => void
-  onCancel?: () => void
-  onDetach?: () => void
+  onStop?: () => void
+  onCopy?: () => void
 }) {
   const { t } = useTranslation('bots')
   const place = onHost(request.targetHostId, request.projectPath)
@@ -336,7 +375,7 @@ function WorkRow({
     ) : request.status === 'failed' ? (
       <Glyph icon={Cancel01Icon} size={13} className="text-danger" />
     ) : null
-  const actions = !!(onRetry || onCancel || onDetach || moveTargets)
+  const actions = !!(onRetry || onStop || onCopy || moveTargets)
 
   return (
     <div className="group/work flex flex-col">
@@ -363,7 +402,8 @@ function WorkRow({
               {request.title}
             </span>
             <span className="truncate text-caption text-tertiary">
-              {request.targetHostName} › {request.projectName} · {detailOf(t, request, now)}
+              {showHost ? `${targetHostName} › ` : ''}
+              {request.projectName} · {detailOf(t, request, targetHostName, now)}
             </span>
           </span>
           <span className="grid min-w-4 shrink-0 place-items-center">{end}</span>
@@ -411,19 +451,19 @@ function WorkRow({
                     </DropdownMenuSubContent>
                   </DropdownMenuSub>
                 )}
-                {onDetach && (
-                  <DropdownMenuItem onClick={onDetach}>
-                    <Glyph icon={Add01Icon} size={14} />
-                    <span>{t('work.detachSession')}</span>
+                {onCopy && (
+                  <DropdownMenuItem onClick={onCopy}>
+                    <Glyph icon={Copy01Icon} size={14} />
+                    <span>{t('work.copyAsMySession')}</span>
                   </DropdownMenuItem>
                 )}
               </DropdownMenuGroup>
-              {onCancel && (
+              {onStop && (
                 <>
-                  {(onRetry || moveTargets || onDetach) && <DropdownMenuSeparator />}
-                  <DropdownMenuItem onClick={onCancel}>
-                    <Glyph icon={Cancel01Icon} size={14} />
-                    <span>{t('work.cancel')}</span>
+                  {(onRetry || moveTargets || onCopy) && <DropdownMenuSeparator />}
+                  <DropdownMenuItem variant="destructive" onClick={onStop}>
+                    <Glyph icon={StopIcon} size={14} />
+                    <span>{t('work.stop')}</span>
                   </DropdownMenuItem>
                 </>
               )}
@@ -459,7 +499,8 @@ function WorkRow({
 
 function MemoryTab({ bot }: { bot: BotView }) {
   const { t } = useTranslation('bots')
-  const memoryChanges = useMemoryChanges(null)
+  const home = useBotsStore((s) => s.homes?.[bot.id] ?? null)
+  const memoryChanges = useMemoryChanges(home)
   const [entries, setEntries] = useState<MemoryEntry[]>([])
   const [query, setQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
@@ -491,7 +532,7 @@ function MemoryTab({ bot }: { bot: BotView }) {
     return () => {
       cancelled = true
     }
-  }, [bot.id, memoryChanges])
+  }, [bot.id, home, memoryChanges])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -518,7 +559,7 @@ function MemoryTab({ bot }: { bot: BotView }) {
       setBody('')
       setAdding(false)
       await loadEntries()
-      await useBotsStore.getState().load()
+      await useBotsStore.getState().load(home)
     } catch (error) {
       toast(errorMessage(error), undefined, { tone: 'warning' })
     } finally {
@@ -530,7 +571,7 @@ function MemoryTab({ bot }: { bot: BotView }) {
     try {
       await host('memory.remove', { scope: { layer: 'bot', botId: bot.id }, id })
       await loadEntries()
-      await useBotsStore.getState().load()
+      await useBotsStore.getState().load(home)
     } catch (error) {
       toast(errorMessage(error), undefined, { tone: 'warning' })
     }

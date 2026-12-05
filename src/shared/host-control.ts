@@ -6,6 +6,7 @@ import type { DeviceCall, DeviceCallAnswer } from './device-agent'
 import type { RuntimeAnswer } from './artifact-capabilities'
 import type { ArtifactImportResult } from './artifacts'
 import type { ArtifactExportFormat, ArtifactTypeInfo, ExportedFile } from './artifact-types'
+import type { SheetResults } from './artifact-sheet'
 import type { AttachmentGrant } from './attachments'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from './bots'
 import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from './host-dispatch'
@@ -21,6 +22,7 @@ import type { SshAuditRecord, SshSecretsPush, SshVaultSnapshot } from './ssh-vau
 import type { Locale } from './locale'
 import type { MarketAccount, MarketCall, MarketCallAnswer } from './market-publish'
 import type { MediaGrantRecord } from './media'
+import type { NotificationSoundScenario } from './notification-sounds'
 import type { Platform } from './platform'
 import type { PlanLimitNoticeLevel } from './plan-limits'
 import type { PortError } from './port-rpc'
@@ -37,6 +39,7 @@ import type { HostAdminEvent, HostAdminMethod, JoinedDevice, JoinedVia } from '.
 import type {
   ClientRelayNodes,
   HostPairingState,
+  HostRelayRoute,
   HostStatus,
   SshAddress,
   SshManageAction,
@@ -208,6 +211,10 @@ export type MainToHost =
       id: string
       version: number
       format: ArtifactExportFormat
+      /** For CSV, the sheet to write, from 0. */
+      sheet?: number
+      /** For a workbook, its formula cells' results as a viewer worked them out. */
+      results?: SheetResults
     }
   | { type: 'host:power'; state: 'suspend' | 'resume' }
   // The window's color mode, right after host:init at every start and whenever it changes.
@@ -466,6 +473,8 @@ export type HostToMain =
       agentId?: AgentId
       /** 回合完成时改动的文件总数，供移动端通知副标题精炼呈现。 */
       changedFiles?: number
+      /** Optional sound scenario override (for example, Bot or subtask turn completion). */
+      soundScenario?: NotificationSoundScenario
       title: string
       body: string
       // A request the notification may allow once itself, without opening the session.
@@ -506,6 +515,8 @@ export type HostToMain =
       sessionId?: string
       front?: AttentionFront
     }
+  /** Sound-only notification cue (such as a background subagent finishing without a banner). */
+  | { type: 'host:sound'; scenario: NotificationSoundScenario }
   | { type: 'host:badge'; count: number } // pending permission requests across sessions
   // What waits for the user, by session: the ids of the requests, new sites, apps and setups.
   | { type: 'host:waiting'; sessions: Record<string, string[]> }
@@ -890,6 +901,8 @@ export type MainToRemoteHost =
   | { type: 'remote-host:host-display-name'; id: string; name: string | null }
   // The addresses a known host is tried at, as the owner edited them here.
   | { type: 'remote-host:host-addresses'; id: string; addresses: DirectAddress[] }
+  // Per-host relay route preference ('auto', 'own', or 'official') for a known host.
+  | { type: 'remote-host:host-relay-route'; id: string; route: HostRelayRoute }
   // Forgets a host here; nothing changes on it.
   | { type: 'remote-host:remove-host'; id: string }
   // An action of the page of a host added over SSH, run there over SSH; answered by
@@ -1089,6 +1102,9 @@ export type RemoteHostToMain =
   | { type: 'remote-host:revoke-daemon'; refreshToken: string }
   // 通知 main 刷新账号额度统计（例如 daemon 挂载账号成功后立即更新设备用量）。
   | { type: 'remote-host:account-check' }
+  // An official relay refused the active credential (4401); parent refreshes if still current.
+  // Never logged.
+  | { type: 'remote-host:relay-unauthorized'; token: string }
   | { type: 'remote-host:reset'; requestId: number }
   | { type: 'remote-host:stop-serving'; requestId: number }
   | { type: 'remote-host:stopped' }

@@ -576,6 +576,13 @@ button.avs-bar__switch:hover,
   left: 12px;
   width: min(248px, calc(100% - 24px));
 }
+/* Popped under the page chip at the content's top left, clear of the dock. */
+.avs-card[data-side='left'][data-pop] {
+  top: 50px;
+  bottom: auto;
+  left: 12px;
+  height: min(520px, calc(100% - 112px));
+}
 .avs-card[data-side='right'] {
   right: 12px;
   width: 320px;
@@ -660,6 +667,23 @@ button.avs-bar__switch:hover,
   padding-right: 40px;
 }
 
+/* ---------- Open menus and popovers ---------- */
+
+/* Align inline affectUI popovers and their stacking ancestors with --layer-menu so menus opened
+   from the bar, corners, dock or pill stay above floating cards (.avs-card at z-index: 30). */
+.avs .ui-as-popover,
+.avs .ui-agc__face-tip {
+  z-index: var(--layer-menu);
+}
+.avs :is(.avs-top, .avs-head):has(.ui-as-popover),
+.avs .avs-top:has(.ui-agc__face:is(:hover, :focus-visible)) {
+  position: relative;
+  z-index: var(--layer-menu);
+}
+.avs :is(.avs-float, .avs-dock, .avs-pill):has(.ui-as-popover) {
+  z-index: var(--layer-menu);
+}
+
 /* ---------- The whole artifact's states ---------- */
 
 /* The pill's mark in place of its dot: a deletion's icon. */
@@ -676,11 +700,11 @@ button.avs-bar__switch:hover,
   opacity: 0.55;
   transition: opacity var(--duration-fast) ease;
 }
-/* Opening a page or a document: its picture where its sheet will lie. */
+/* Opening a page or a document: its picture over the whole area it will fill. */
 .avs-stage > .k-vs-cover[data-look='sheet'] {
-  inset: 8px 8px 58px;
+  inset: 0;
   overflow: hidden;
-  border-radius: var(--radius-card);
+  border-radius: inherit;
 }
 /* The dock while the content loads: what it will offer, dimmed and out of reach. */
 .avs-dock__off {

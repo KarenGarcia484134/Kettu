@@ -6,8 +6,8 @@ import {
   Camera01Icon,
   CommandLineIcon,
   ComputerIcon,
-  DashboardSquare02Icon,
   FolderAddIcon,
+  StackStarIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SlashCommand } from '@shared/thread'
@@ -57,13 +57,9 @@ export function useAddMenu({
     // A released tab keeps its address for the pane, with no live page behind it.
     return !!page?.url && !page.tabs.find((tab) => tab.id === page.selected)?.released
   })
-  // Only a page in front draws a frame to capture; the pane shows the main session's.
+  // Only a page in front draws a frame to capture; verify this session's browser is displayed.
   const pageShown = useViewStore(
-    (s) =>
-      sessionId !== null &&
-      shownSidePane(s) === 'browser' &&
-      s.main.kind === 'session' &&
-      s.main.sessionId === sessionId,
+    (s) => sessionId !== null && shownSidePane(s, sessionId) === 'browser',
   )
   const atMost = full ? t('attachments.atMost') : undefined
   const shot = full
@@ -99,7 +95,7 @@ export function useAddMenu({
         {
           id: 'artifact',
           label: t('attachments.attachArtifact'),
-          icon: <Glyph icon={DashboardSquare02Icon} />,
+          icon: <Glyph icon={StackStarIcon} />,
         },
         // The session's own browser tab, which New session and the web client have none of.
         ...(!isWeb && sessionId

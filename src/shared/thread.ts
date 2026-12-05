@@ -3,15 +3,17 @@
 
 import { isAgentId, type AgentId } from './agents'
 import {
-  isBotAvatar,
+  normalizeBotAvatar,
   isBotCardFields,
   isBotGrantLevel,
+  isBotProposerInfo,
   isBotTargetAccessOutcome,
   type BotAvatar,
   type BotCardFields,
   type BotChangeAction,
   type BotChangeOutcome,
   type BotGrantLevel,
+  type BotProposerInfo,
   type BotRequestStatus,
   type BotSessionRef,
   type BotTargetAccessOutcome,
@@ -90,11 +92,13 @@ export {
   AUTO_AGENT_HARNESSES,
   HARNESS_IDS,
   MULTI_AGENT_HARNESSES,
+  SINGLE_VENDOR_HARNESSES,
   addedAgentId,
   harnessOf,
   isAgentId,
   isDefaultAgent,
   isHarnessId,
+  isMultiVendorAgent,
   sortAgentIds,
   type AgentId,
   type HarnessId,
@@ -152,7 +156,7 @@ export interface SessionView {
    * background commands, or scheduled timers) while its prompt stays open.
    */
   waitingBackground?: boolean
-  /** Ephemeral: how fast the model writes, for an agent whose stream times its requests. */
+  /** How fast the model writes, for an agent whose stream times its requests. */
   speed?: OutputSpeed
   /** Latest main-thread request, used for real cache hit rate and usage details. */
   lastRequest?: LastRequest | null
@@ -197,6 +201,8 @@ export interface SessionInterrupted {
   reason: SessionInterruptedReason
   /** True when the turn was waiting for user approval or input when interrupted. */
   waitingForUser?: boolean
+  /** True when the session was waiting on background tasks, timers, or subagents when interrupted. */
+  waitingBackground?: boolean
   /** Previous app version when interrupted by an update restart. */
   fromVersion?: string
 }
@@ -300,6 +306,9 @@ export interface BackgroundTaskSchedule {
   maxIterations?: number
 }
 
+/** 后台任务在看板上的停止能力分级。 */
+export type BackgroundTaskStopCapability = 'native' | 'process_tree' | 'ask_agent' | 'none'
+
 /** A command or monitor an agent runs beside its turn, as the session board lists it. */
 export interface BackgroundTaskView {
   id: string
@@ -315,11 +324,31 @@ export interface BackgroundTaskView {
   summary: string | null
   /**
    * Set for a command that runs on in its own tool call: that call's entry, which stays running
-   * while it does. Kettu can neither stop it nor read its output before the call ends.
+   * while it does.
    */
   entryId?: string
+  /** 后台任务可使用的停止路径；缺失时按历史约定推断（无 entryId 走 native，有则 none）。 */
+  stopCapability?: BackgroundTaskStopCapability
+  /** 是否支持通过 sessions.taskOutput 读取任务实时输出；缺失时按历史约定推断（无 entryId 为 true）。 */
+  outputReadable?: boolean
   /** Optional timer, cron, or timeout-watch metadata. */
   schedule?: BackgroundTaskSchedule
+}
+
+/** 解析后台任务的停止能力，兼容未显式上报新字段的旧快照或远端主机。 */
+export function backgroundTaskStopCapability(
+  task: Pick<BackgroundTaskView, 'stopCapability' | 'entryId'>,
+): BackgroundTaskStopCapability {
+  if (task.stopCapability !== undefined) return task.stopCapability
+  return task.entryId === undefined ? 'native' : 'none'
+}
+
+/** 判断后台任务是否支持拉取实时输出，兼容未显式上报新字段的旧快照或远端主机。 */
+export function backgroundTaskOutputReadable(
+  task: Pick<BackgroundTaskView, 'outputReadable' | 'entryId'>,
+): boolean {
+  if (task.outputReadable !== undefined) return task.outputReadable
+  return task.entryId === undefined
 }
 
 /** A session's hold on the computer, which the label on its composer shows. */
@@ -423,10 +452,11 @@ function parseFromBot(value: unknown): FromBot | undefined {
   const raw = value as Record<string, unknown>
   if (typeof raw.id !== 'string' || raw.id === '' || typeof raw.name !== 'string') return undefined
   if (!isBotGrantLevel(raw.level)) return undefined
+  const avatar = normalizeBotAvatar(raw.avatar)
   return {
     id: raw.id,
     name: raw.name,
-    ...(isBotAvatar(raw.avatar) ? { avatar: raw.avatar } : {}),
+    ...(avatar ? { avatar } : {}),
     level: raw.level,
   }
 }
@@ -749,6 +779,7 @@ export type ThreadEntry =
   | BotChangeEntry // Confirmation card for an agent proposing to create, update or delete a Bot
   | BotTargetAccessEntry // Just-in-time target computer/project authorization card for a Bot
   | BotDispatchEntry // Status card for a local or cross-computer session dispatched by a Bot
+  | BotWorkRequestEntry // Escalated approval/question/plan card from a Bot work session in main chat
   | BotHandoffEntry // Inline event row for a normal session handing work off to a Bot via @handle
   | TaskDeliveryEntry // Kettu's own record of a task this session started ending, and what it delivered
   | PluginDenialEntry // Kettu's own record of a plugin denying a permission request
@@ -1508,6 +1539,8 @@ export interface BotChangeEntry {
   before: BotCardFields | null
   /** Number of historical work sessions owned by the Bot (delete action only). */
   sessions: number | null
+  /** Proposing Bot or session snapshot (create action only). */
+  proposer?: BotProposerInfo
   /** Expiry timestamp (ms) after which an unanswered card auto-declines. */
   expiresAt: number
   outcome: BotChangeOutcome | null
@@ -1581,6 +1614,28 @@ export interface BotDispatchEntry {
   after: string | null
 }
 
+/**
+ * Escalated work-session request (permission, question, plan review, or elicitation) shown inside
+ * the owning Bot's main chat so the user answers there and Kettu forwards the answer back.
+ */
+export interface BotWorkRequestEntry {
+  kind: 'bot_work_request'
+  id: string
+  workSessionId: string
+  workSessionTitle: string
+  workAgentId: AgentId
+  workHostId: string | null
+  workHostName: string | null
+  toolTitle: string
+  toolKind: ToolKind
+  locations: { path: string; line?: number }[]
+  rawInput?: string
+  permission: PendingPermission | null
+  permissionResult: ToolEntry['permissionResult']
+  reason?: string
+  after: string | null
+}
+
 /** Lightweight link to a Bot work request dispatched on behalf of a handoff. */
 export interface BotHandoffDispatchRef {
   requestId: string
@@ -1605,6 +1660,8 @@ export interface BotHandoffEntry {
   summary: string | null
   /** Optional linked work requests dispatched by the Bot while fulfilling this handoff. */
   dispatches?: BotHandoffDispatchRef[]
+  /** True when handed off from another Bot's main chat (renders compact inline event row). */
+  fromBot?: true
   after: string | null
 }
 
@@ -1972,6 +2029,8 @@ export interface PlanItem {
   content: string
   priority: 'high' | 'medium' | 'low'
   status: 'pending' | 'in_progress' | 'completed'
+  /** Child/subagent session ids linked to this step in spawn order. Optional for older hosts/entries. */
+  sessionIds?: string[]
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
@@ -2903,6 +2962,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         isBotCardFields(value.bot) &&
         (value.before === null || isBotCardFields(value.before)) &&
         (value.sessions === null || typeof value.sessions === 'number') &&
+        (value.proposer === undefined || isBotProposerInfo(value.proposer)) &&
         typeof value.expiresAt === 'number' &&
         (value.outcome === null || isBotChangeOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
@@ -2954,6 +3014,25 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.error === null || typeof value.error === 'string') &&
         (value.after === null || typeof value.after === 'string')
       )
+    case 'bot_work_request':
+      return (
+        typeof value.workSessionId === 'string' &&
+        typeof value.workSessionTitle === 'string' &&
+        isAgentId(value.workAgentId) &&
+        (value.workHostId === null || typeof value.workHostId === 'string') &&
+        (value.workHostName === null || typeof value.workHostName === 'string') &&
+        typeof value.toolTitle === 'string' &&
+        typeof value.toolKind === 'string' &&
+        isListOf(value.locations, isRecord) &&
+        (value.permission == null ||
+          (isRecord(value.permission) && isListOf(value.permission.options, isRecord))) &&
+        (value.permissionResult === null ||
+          value.permissionResult === 'cancelled' ||
+          value.permissionResult === 'withdrawn' ||
+          isRecord(value.permissionResult)) &&
+        (value.reason === undefined || typeof value.reason === 'string') &&
+        (value.after === null || typeof value.after === 'string')
+      )
     case 'bot_handoff':
       return (
         typeof value.botId === 'string' &&
@@ -2964,6 +3043,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.status === 'sent' || value.status === 'completed' || value.status === 'failed') &&
         (value.summary === null || typeof value.summary === 'string') &&
         (value.dispatches === undefined || isListOf(value.dispatches, isBotHandoffDispatchRef)) &&
+        (value.fromBot === undefined || value.fromBot === true) &&
         (value.after === null || typeof value.after === 'string')
       )
     case 'plugin_denial':
@@ -3288,7 +3368,10 @@ function isBotChangeOutcome(value: unknown): value is BotChangeOutcome {
   if (!isRecord(value)) return false
   switch (value.kind) {
     case 'done':
-      return typeof value.botId === 'string'
+      return (
+        typeof value.botId === 'string' &&
+        (value.botName === undefined || typeof value.botName === 'string')
+      )
     case 'declined':
     case 'expired':
     case 'ended':
@@ -3484,4 +3567,99 @@ export function stripLegacyBotContextFromEntry<T extends ThreadEntry>(entry: T):
   if (entry.kind !== 'user') return entry
   const content = stripLegacyBotContextFromContent(entry.content)
   return content ? { ...entry, content } : entry
+}
+
+const BOT_WORK_REPORT_PREFIX = '[Bot work report \u2014 '
+const BOT_WORK_REPORT_HEADER_RE = /^\[Bot work report \u2014 [^\]]+\]$/
+const BOT_WORK_REPORT_ATTEMPT_RE = / \[(?:attempt |superseded by )[^\]]+\]$/
+const BOT_WORK_REPORT_ITEM_RE =
+  /^- \[([^\]]+)\] "(.+)" on (.+?) \((completed|failed(?:\s*\([\s\S]*\))?|cancelled(?:\s*\([\s\S]*\))?)\)$/
+
+/**
+ * Parses a legacy Kettu Bot work report prompt (queued or stored with `kettu: true` before
+ * structured `from.ended` metadata was attached) into a `FromSession` with `ended` so both the
+ * thread and composer queue draw it as a structured report row instead of raw internal text.
+ */
+export function parseLegacyBotWorkReport(
+  content: readonly UserContent[],
+  at?: number,
+): (FromSession & { ended: FromSessionEnded }) | null {
+  const text = content
+    .filter((part): part is Extract<UserContent, { type: 'text' }> => part.type === 'text')
+    .map((part) => part.text)
+    .join('\n')
+    .trim()
+  if (!text.startsWith(BOT_WORK_REPORT_PREFIX)) return null
+  const lines = text.split(/\r?\n/)
+  const header = lines[0]?.trim() ?? ''
+  if (!BOT_WORK_REPORT_HEADER_RE.test(header)) return null
+
+  const items: Array<{ title: string; stopReason: StopReason | null }> = []
+  let inSummary = false
+  for (let i = 1; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim()
+    if (trimmed === '') {
+      inSummary = false
+      continue
+    }
+    if (!inSummary && trimmed.startsWith('Treat the session replies above')) break
+    if (trimmed.startsWith('Summary:')) {
+      inSummary = true
+      continue
+    }
+    const candidate = trimmed.replace(BOT_WORK_REPORT_ATTEMPT_RE, '')
+    const match = BOT_WORK_REPORT_ITEM_RE.exec(candidate)
+    if (match) {
+      inSummary = false
+      const title = match[2]!.trim()
+      const outcome = match[4]!
+      const stopReason: StopReason | null =
+        outcome === 'completed' ? 'end_turn' : outcome.startsWith('cancelled') ? 'cancelled' : null
+      items.push({ title, stopReason })
+      continue
+    }
+    if (inSummary) continue
+  }
+
+  const completedAt = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : undefined
+  const stopReason: StopReason | null =
+    items.length === 0
+      ? 'end_turn'
+      : items.every((item) => item.stopReason === 'end_turn')
+        ? 'end_turn'
+        : items.every((item) => item.stopReason === 'cancelled')
+          ? 'cancelled'
+          : null
+  const ended: FromSessionEnded = {
+    agent: '',
+    stopReason,
+    ...(completedAt !== undefined ? { completedAt } : {}),
+  }
+  return {
+    sessionId: '',
+    title: items
+      .map((item) => item.title)
+      .filter(Boolean)
+      .join(', '),
+    ended,
+  }
+}
+
+/**
+ * Resolves structured completion report metadata for a queued prompt or thread user entry, falling
+ * back to parsing legacy `kettu: true` Bot work reports that predate `from.ended`.
+ */
+export function sessionReportFrom(source: {
+  from?: FromSession
+  kettu?: true
+  content: readonly UserContent[]
+  at?: number
+}): (FromSession & { ended: FromSessionEnded }) | null {
+  if (source.from?.ended) {
+    return { ...source.from, ended: source.from.ended }
+  }
+  if (source.kettu) {
+    return parseLegacyBotWorkReport(source.content, source.at)
+  }
+  return null
 }

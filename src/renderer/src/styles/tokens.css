@@ -27,6 +27,20 @@
   --bg-selected: rgb(0 0 0 / 6%);
   /* A selected row and the chosen segment: lifted toward the reader, never darker. */
   --bg-raised: #ffffff;
+  /* Segmented controls: recessed track with a raised cap for the active option. */
+  --segment-track: rgb(0 0 0 / 5.5%);
+  --segment-track-border: rgb(0 0 0 / 6%);
+  --segment-thumb: #ffffff;
+  --segment-thumb-border: rgb(0 0 0 / 8%);
+  --segment-thumb-highlight: transparent;
+  --segment-thumb-shadow:
+    0 0 0 0.5px var(--segment-thumb-border), 0 1px 2px rgb(0 0 0 / 8%), 0 1px 1px rgb(0 0 0 / 5%);
+  --segment-text: rgb(0 0 0 / 60%);
+  --segment-text-hover: rgb(0 0 0 / 80%);
+  --segment-text-active: rgb(0 0 0 / 92%);
+  --segment-icon: rgb(0 0 0 / 48%);
+  --segment-wash: rgb(0 0 0 / 3.5%);
+  --segment-fill: rgb(0 0 0 / 7%);
 
   --border-default: rgb(0 0 0 / 10%);
   --border-subtle: rgb(0 0 0 / 6%);
@@ -120,6 +134,23 @@
   --bot-avatar-cyan-fg: #146375;
   --bot-avatar-plum-bg: #f5effa;
   --bot-avatar-plum-fg: #6b3d96;
+  /* The paper each origami Bot avatar is folded from, one per palette, and the fixed paints its
+     facets mix with (features/bots/bot-figure.css). The same in every theme. */
+  --bot-avatar-fox-paper: #fa5615;
+  --bot-avatar-slate-paper: #5d6e84;
+  --bot-avatar-sage-paper: #2e9e64;
+  --bot-avatar-indigo-paper: #4f5be6;
+  --bot-avatar-amber-paper: #f2a516;
+  --bot-avatar-rose-paper: #e8457a;
+  --bot-avatar-cyan-paper: #169cb8;
+  --bot-avatar-plum-paper: #9455d0;
+  --bot-figure-light: #ffffff;
+  --bot-figure-warm: #fff3c4;
+  --bot-figure-ink: #1c1b18;
+  --bot-figure-paper: #fffaf4;
+  --bot-figure-paper-2: #efe5da;
+  --bot-figure-spout: #8fb5ff;
+  --bot-figure-beak: #f5b000;
   /* Kettu's own MCP server's tile in Settings, in the fox's orange. */
   --brand-kettu-tile: linear-gradient(180deg, #ff7a3d, #e8540f);
   /* Running work, in the ink's grays: blue is kept for data and code. */
@@ -487,6 +518,11 @@
   --kind-canvas: #7653c9;
   /* The dots of a canvas's ground in the artifact viewer. */
   --canvas-dot: #d2d2d6;
+  /* The canvas viewer's stage, and the hairline and lift of a frame on it. */
+  --canvas-stage: var(--bg-app);
+  --canvas-frame-shadow:
+    0 0 0 1px rgb(17 17 20 / 10%), 0 1px 2px rgb(0 0 0 / 5%), 0 6px 16px rgb(0 0 0 / 5%);
+  --canvas-frame-lift: 0 8px 22px rgb(0 0 0 / 8%);
   --kind-canvas-tint: #f1edfb;
   --kind-document: #2f6bd1;
   --kind-document-tint: #e8f0fc;
@@ -494,15 +530,15 @@
   --kind-slides-tint: #fcefe5;
   --kind-sheet: #1f7a4d;
   --kind-sheet-tint: #e5f3eb;
-  /* The glow behind an artifact card's page: each kind's light color, bright enough to glow on the
-     card's panel in either theme, at the strength the theme gives it. */
+  /* The glow behind an artifact card's page: each kind's light color, faint in light and none in
+     dark, where it muddied the page. */
   --kind-web-glow: #6cc0d2;
   --kind-canvas-glow: #a88beb;
   --kind-document-glow: #7fa9f2;
   --kind-slides-glow: #f2a066;
   --kind-sheet-glow: #74cf9c;
-  --artifact-glow: 0.62;
-  --artifact-glow-hover: 0.82;
+  --artifact-glow: 0.34;
+  --artifact-glow-hover: 0.5;
   --artifact-card-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 12px 32px rgb(0 0 0 / 6%);
   --artifact-card-shadow-hover: 0 1px 2px rgb(0 0 0 / 6%), 0 16px 36px rgb(0 0 0 / 9%);
   --artifact-page-lift:
@@ -545,15 +581,15 @@
   --ansi-blue: #2f5d9c;
   --ansi-magenta: #5b5bd6;
   --ansi-cyan: #1988b4;
-  --ansi-white: #737373;
-  --ansi-bright-black: #b7b7b7;
+  --ansi-white: #5c616a;
+  --ansi-bright-black: #737780;
   --ansi-bright-red: #d4473c;
   --ansi-bright-green: #3a9160;
   --ansi-bright-yellow: #b07c00;
   --ansi-bright-blue: #3d72b8;
   --ansi-bright-magenta: #a24f98;
   --ansi-bright-cyan: #358597;
-  --ansi-bright-white: #9a9a9a;
+  --ansi-bright-white: #8c919b;
 
   /* The main area and the panes are sheets on the desk: a ring and a long, soft drop. */
   --elevation-sheet: 0 0 #0000;
@@ -566,6 +602,14 @@
   /* panes: the side panel's terminal, browser, devices and files. The terminal's prompt colors
      above, the fox that marks an agent at work there, the running and changed marks. */
   --terminal-selection-tint: rgb(242 88 27 / 22%);
+  --terminal-selection-inactive: rgb(0 0 0 / 10%);
+  --terminal-scrollbar: rgb(0 0 0 / 16%);
+  --terminal-scrollbar-hover: rgb(0 0 0 / 32%);
+  --terminal-scrollbar-active: rgb(0 0 0 / 46%);
+  --terminal-match: #fde68a;
+  --terminal-match-fg: #1c1917;
+  --terminal-match-active: #f2581b;
+  --terminal-match-active-fg: #ffffff;
   --pane-fox: var(--send);
   /* An icon at rest in a pane's head and the session's pane buttons, as affectUI's shell draws it. */
   --pane-muted: rgb(0 0 0 / 52%);
@@ -584,6 +628,19 @@
   --pane-you-ink: #0369a1;
   --pane-breath: 16%;
   --pane-breath-glow: 45%;
+  /* Browser-integrated side-panel and bottom-dock tab strip (well, seam, dividers and ink). */
+  --pane-tab-well: #ededef;
+  --pane-tab-hover: #e2e2e5;
+  --pane-tab-divider: rgb(0 0 0 / 13%);
+  --pane-tab-seam: #e0e0e4;
+  --pane-tab-ink: var(--text-secondary);
+  --pane-tab-ink-active: var(--fill-ink);
+  --pane-tab-icon: #737378;
+  --pane-tab-icon-active: var(--text-primary);
+  --pane-tab-tool-hover: rgb(0 0 0 / 6.5%);
+  --pane-tab-x-hover: rgb(0 0 0 / 9%);
+  --pane-tab-active-shadow: 0 -0.5px 0 0 rgb(0 0 0 / 3%), 0 1px 2px 0 rgb(0 0 0 / 3%);
+  --pane-tab-drag-shadow: 0 4px 12px -2px rgb(0 0 0 / 16%), 0 0 0 1px var(--border-default);
 
   /* shell: the window frame, AffectUI's App Shell: its rows, cards, lines and shadows. */
   --shell-tray: #f4f4f4;
@@ -805,6 +862,21 @@
     --bg-hover: rgb(255 255 255 / 6%);
     --bg-selected: rgb(255 255 255 / 8%);
     --bg-raised: #2a2a2d;
+    /* Segmented controls: recessed well with an elevated cap so selection reads clearly in dark. */
+    --segment-track: rgb(0 0 0 / 32%);
+    --segment-track-border: rgb(255 255 255 / 9%);
+    --segment-thumb: #3f3f45;
+    --segment-thumb-border: rgb(255 255 255 / 18%);
+    --segment-thumb-highlight: rgb(255 255 255 / 12%);
+    --segment-thumb-shadow:
+      inset 0 0 0 1px var(--segment-thumb-border), inset 0 1px 0 var(--segment-thumb-highlight),
+      0 1px 2px rgb(0 0 0 / 50%);
+    --segment-text: rgb(255 255 255 / 58%);
+    --segment-text-hover: rgb(255 255 255 / 84%);
+    --segment-text-active: rgb(255 255 255 / 96%);
+    --segment-icon: rgb(255 255 255 / 50%);
+    --segment-wash: rgb(255 255 255 / 7%);
+    --segment-fill: rgb(255 255 255 / 14%);
 
     --border-default: rgb(255 255 255 / 12%);
     --border-subtle: rgb(255 255 255 / 8%);
@@ -1029,6 +1101,9 @@
     --kind-web-tint: #1e3236;
     --kind-canvas: #a88beb;
     --canvas-dot: #3a3a40;
+    --canvas-stage: color-mix(in srgb, #000000 22%, #141416);
+    --canvas-frame-shadow: 0 0 0 1px rgb(255 255 255 / 10%), 0 8px 22px rgb(0 0 0 / 40%);
+    --canvas-frame-lift: 0 8px 22px rgb(0 0 0 / 40%);
     --kind-canvas-tint: #2b2540;
     --kind-document: #7fa9f2;
     --kind-document-tint: #1f2a3d;
@@ -1036,8 +1111,8 @@
     --kind-slides-tint: #3a271b;
     --kind-sheet: #74cf9c;
     --kind-sheet-tint: #1b2f25;
-    --artifact-glow: 0.46;
-    --artifact-glow-hover: 0.64;
+    --artifact-glow: 0;
+    --artifact-glow-hover: 0;
     --artifact-card-shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 12px 32px rgb(0 0 0 / 30%);
     --artifact-card-shadow-hover: 0 1px 2px rgb(0 0 0 / 45%), 0 16px 36px rgb(0 0 0 / 40%);
     --artifact-page-lift:
@@ -1065,7 +1140,7 @@
     --context-6: #69727d;
     --context-7: #4f5761;
 
-    --ansi-black: #3a3a3a;
+    --ansi-black: #43454a;
     --ansi-red: #f07167;
     --ansi-green: #4ade80;
     --ansi-yellow: #f2a65a;
@@ -1073,7 +1148,7 @@
     --ansi-magenta: #a5a5ff;
     --ansi-cyan: #5fc8e8;
     --ansi-white: #d4d4d4;
-    --ansi-bright-black: #5c5c5f;
+    --ansi-bright-black: #74767c;
     --ansi-bright-red: #f4948c;
     --ansi-bright-green: #7fcca4;
     --ansi-bright-yellow: #e5bd6a;
@@ -1088,6 +1163,14 @@
 
     /* panes */
     --terminal-selection-tint: rgb(242 88 27 / 22%);
+    --terminal-selection-inactive: rgb(255 255 255 / 12%);
+    --terminal-scrollbar: rgb(255 255 255 / 18%);
+    --terminal-scrollbar-hover: rgb(255 255 255 / 34%);
+    --terminal-scrollbar-active: rgb(255 255 255 / 48%);
+    --terminal-match: #5c4814;
+    --terminal-match-fg: #fef3c7;
+    --terminal-match-active: #ff6a2b;
+    --terminal-match-active-fg: #111113;
     --pane-fox: var(--send);
     --pane-muted: rgb(255 255 255 / 54%);
     --pane-live: #22a06b;
@@ -1103,6 +1186,18 @@
     --pane-you-ink: #a5e0fb;
     --pane-breath: 18%;
     --pane-breath-glow: 55%;
+    --pane-tab-well: #09090b;
+    --pane-tab-hover: #121216;
+    --pane-tab-divider: rgb(255 255 255 / 13%);
+    --pane-tab-seam: #26262b;
+    --pane-tab-ink: #9898a1;
+    --pane-tab-ink-active: #f2f2f5;
+    --pane-tab-icon: #7a7a84;
+    --pane-tab-icon-active: #dcdce2;
+    --pane-tab-tool-hover: rgb(255 255 255 / 8%);
+    --pane-tab-x-hover: rgb(255 255 255 / 12%);
+    --pane-tab-active-shadow: inset 0 1px 0 0 rgb(255 255 255 / 6%);
+    --pane-tab-drag-shadow: 0 4px 12px -2px rgb(0 0 0 / 48%), 0 0 0 1px var(--border-default);
 
     /* shell: the window frame, AffectUI's App Shell: its rows, cards, lines and shadows. */
     --shell-tray: #1d1d20;
@@ -1281,6 +1376,21 @@
   --bg-hover: rgb(255 255 255 / 6%);
   --bg-selected: rgb(255 255 255 / 8%);
   --bg-raised: #2a2a2d;
+  /* Segmented controls: recessed well with an elevated cap so selection reads clearly in dark. */
+  --segment-track: rgb(0 0 0 / 32%);
+  --segment-track-border: rgb(255 255 255 / 9%);
+  --segment-thumb: #3f3f45;
+  --segment-thumb-border: rgb(255 255 255 / 18%);
+  --segment-thumb-highlight: rgb(255 255 255 / 12%);
+  --segment-thumb-shadow:
+    inset 0 0 0 1px var(--segment-thumb-border), inset 0 1px 0 var(--segment-thumb-highlight),
+    0 1px 2px rgb(0 0 0 / 50%);
+  --segment-text: rgb(255 255 255 / 58%);
+  --segment-text-hover: rgb(255 255 255 / 84%);
+  --segment-text-active: rgb(255 255 255 / 96%);
+  --segment-icon: rgb(255 255 255 / 50%);
+  --segment-wash: rgb(255 255 255 / 7%);
+  --segment-fill: rgb(255 255 255 / 14%);
 
   --border-default: rgb(255 255 255 / 12%);
   --border-subtle: rgb(255 255 255 / 8%);
@@ -1504,6 +1614,9 @@
   --kind-web-tint: #1e3236;
   --kind-canvas: #a88beb;
   --canvas-dot: #3a3a40;
+  --canvas-stage: color-mix(in srgb, #000000 22%, #141416);
+  --canvas-frame-shadow: 0 0 0 1px rgb(255 255 255 / 10%), 0 8px 22px rgb(0 0 0 / 40%);
+  --canvas-frame-lift: 0 8px 22px rgb(0 0 0 / 40%);
   --kind-canvas-tint: #2b2540;
   --kind-document: #7fa9f2;
   --kind-document-tint: #1f2a3d;
@@ -1511,8 +1624,8 @@
   --kind-slides-tint: #3a271b;
   --kind-sheet: #74cf9c;
   --kind-sheet-tint: #1b2f25;
-  --artifact-glow: 0.46;
-  --artifact-glow-hover: 0.64;
+  --artifact-glow: 0;
+  --artifact-glow-hover: 0;
   --artifact-card-shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 12px 32px rgb(0 0 0 / 30%);
   --artifact-card-shadow-hover: 0 1px 2px rgb(0 0 0 / 45%), 0 16px 36px rgb(0 0 0 / 40%);
   --artifact-page-lift:
@@ -1540,7 +1653,7 @@
   --context-6: #69727d;
   --context-7: #4f5761;
 
-  --ansi-black: #3a3a3a;
+  --ansi-black: #43454a;
   --ansi-red: #f07167;
   --ansi-green: #4ade80;
   --ansi-yellow: #f2a65a;
@@ -1548,7 +1661,7 @@
   --ansi-magenta: #a5a5ff;
   --ansi-cyan: #5fc8e8;
   --ansi-white: #d4d4d4;
-  --ansi-bright-black: #5c5c5f;
+  --ansi-bright-black: #74767c;
   --ansi-bright-red: #f4948c;
   --ansi-bright-green: #7fcca4;
   --ansi-bright-yellow: #e5bd6a;
@@ -1563,6 +1676,14 @@
 
   /* panes */
   --terminal-selection-tint: rgb(242 88 27 / 22%);
+  --terminal-selection-inactive: rgb(255 255 255 / 12%);
+  --terminal-scrollbar: rgb(255 255 255 / 18%);
+  --terminal-scrollbar-hover: rgb(255 255 255 / 34%);
+  --terminal-scrollbar-active: rgb(255 255 255 / 48%);
+  --terminal-match: #5c4814;
+  --terminal-match-fg: #fef3c7;
+  --terminal-match-active: #ff6a2b;
+  --terminal-match-active-fg: #111113;
   --pane-fox: var(--send);
   --pane-muted: rgb(255 255 255 / 54%);
   --pane-live: #22a06b;
@@ -1578,6 +1699,18 @@
   --pane-you-ink: #a5e0fb;
   --pane-breath: 18%;
   --pane-breath-glow: 55%;
+  --pane-tab-well: #09090b;
+  --pane-tab-hover: #121216;
+  --pane-tab-divider: rgb(255 255 255 / 13%);
+  --pane-tab-seam: #26262b;
+  --pane-tab-ink: #9898a1;
+  --pane-tab-ink-active: #f2f2f5;
+  --pane-tab-icon: #7a7a84;
+  --pane-tab-icon-active: #dcdce2;
+  --pane-tab-tool-hover: rgb(255 255 255 / 8%);
+  --pane-tab-x-hover: rgb(255 255 255 / 12%);
+  --pane-tab-active-shadow: inset 0 1px 0 0 rgb(255 255 255 / 6%);
+  --pane-tab-drag-shadow: 0 4px 12px -2px rgb(0 0 0 / 48%), 0 0 0 1px var(--border-default);
 
   /* shell: the window frame, AffectUI's App Shell: its rows, cards, lines and shadows. */
   --shell-tray: #1d1d20;
@@ -1774,6 +1907,18 @@
   --terminal-selection-tint: var(--selection);
   --pane-muted: var(--icon-default);
   --pane-live: var(--success);
+  --pane-tab-well: color-mix(in srgb, var(--bg-subtle) 85%, var(--bg-sidebar));
+  --pane-tab-hover: color-mix(in srgb, var(--fill-ink) 6%, var(--pane-tab-well));
+  --pane-tab-divider: var(--border-default);
+  --pane-tab-seam: var(--border-subtle);
+  --pane-tab-ink: var(--text-secondary);
+  --pane-tab-ink-active: var(--text-primary);
+  --pane-tab-icon: var(--text-tertiary);
+  --pane-tab-icon-active: var(--text-primary);
+  --pane-tab-tool-hover: var(--bg-hover);
+  --pane-tab-x-hover: var(--bg-selected);
+  --pane-tab-active-shadow: none;
+  --pane-tab-drag-shadow: var(--elevation-float);
 
   --shell-tray: var(--bg-subtle);
   --shell-line-soft: color-mix(in srgb, var(--border-subtle) 66%, transparent);
@@ -1873,6 +2018,24 @@
   --composer-waiting: var(--attention);
   --composer-waiting-dot: var(--attention-dot);
   --composer-waiting-halo: var(--attention-halo);
+
+  --segment-track: light-dark(var(--bg-hover), rgb(0 0 0 / 32%));
+  --segment-track-border: var(--border-subtle);
+  --segment-thumb: light-dark(
+    var(--bg-raised),
+    color-mix(in srgb, var(--bg-raised) 95%, var(--text-primary))
+  );
+  --segment-thumb-border: light-dark(var(--border-default), var(--border-strong));
+  --segment-thumb-highlight: light-dark(transparent, rgb(255 255 255 / 10%));
+  --segment-thumb-shadow:
+    inset 0 0 0 1px var(--segment-thumb-border), inset 0 1px 0 var(--segment-thumb-highlight),
+    var(--elevation-card);
+  --segment-text: var(--text-secondary);
+  --segment-text-hover: var(--text-primary);
+  --segment-text-active: var(--text-primary);
+  --segment-icon: var(--icon-default);
+  --segment-wash: var(--bg-hover);
+  --segment-fill: var(--bg-selected);
 }
 
 /* Roles built from the tokens above. They sit on every theme scope, so a subtree with a theme of
@@ -1934,8 +2097,6 @@
 
   /* Neutral fills of controls. */
   --tile: var(--bg-subtle);
-  --segment-track: var(--bg-subtle);
-  --segment-thumb: var(--bg-surface);
   --pressed: var(--bg-selected);
   --pressed-hover: color-mix(in srgb, var(--bg-selected), var(--fill-ink) 5%);
   /* The edge of the queued card right behind the front one, halfway there. */
@@ -2106,7 +2267,7 @@
     0 0 0 var(--hairline) color-mix(in srgb, var(--danger) 28%, transparent), var(--elevation-card);
   /* A selected row and the chosen segment, raised from what they sit on. */
   --raised-ring: 0 0 0 var(--hairline) var(--sheet-line), var(--elevation-raised);
-  --segment-ring: var(--raised-ring);
+  --segment-ring: var(--segment-thumb-shadow);
   --thumb-shadow: var(--elevation-thumb);
   /* A sheet's ring, and a raised row's, a shade fainter than the subtle line. */
   --sheet-line: color-mix(in srgb, var(--border-subtle) 87.5%, transparent);

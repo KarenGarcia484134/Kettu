@@ -13,12 +13,13 @@ import {
   type UsageScope,
   type UsageStatus,
   type UsageSummary,
+  type UsageSummaryFilter,
   type ProjectUsage,
   type UsageTotal,
 } from '@shared/usage'
 import type { Fetch } from '../proxy-fetch'
 import type { LogFn } from '../storage'
-import type { SourceMap, SourceStats, UsageDbStatus } from './db'
+import type { DbSummaryFilter, SourceMap, SourceStats, UsageDbStatus } from './db'
 import {
   commitPrices,
   getPriceStatus,
@@ -138,6 +139,10 @@ export class UsageManager {
     if (this.interval) clearInterval(this.interval)
     this.firstTimer = null
     this.interval = null
+    if (this.scanning) {
+      this.scanCancelled = true
+      void this.deps.store?.cancel().catch(() => {})
+    }
   }
 
   /** The setting changed: turning it on starts the first import, off stops a scan. */
@@ -395,6 +400,7 @@ export class UsageManager {
     to: number,
     scope: UsageScope,
     clock?: ClockRequest,
+    filter?: UsageSummaryFilter,
   ): Promise<UsageSummary> {
     await this.refreshPricesForUsage()
     const sources = this.sources(scope)
@@ -403,19 +409,39 @@ export class UsageManager {
       .filter((s) => sources[s.agentId] === s.source)
       .reduce<number | null>((min, s) => (min === null || s.first < min ? s.first : min), null)
     const agents = this.agentsWithUsage()
+    const empty: UsageSummary = {
+      days: [],
+      clock: [],
+      models: [],
+      projects: [],
+      sources,
+      first,
+      agents,
+      pricesAsOf: PRICES.asOf,
+    }
     if (!store || this.unavailable) {
-      return {
-        days: [],
-        clock: [],
-        models: [],
-        projects: [],
-        sources,
-        first,
-        agents,
-        pricesAsOf: PRICES.asOf,
+      return empty
+    }
+    let dbFilter: DbSummaryFilter | undefined
+    if (filter && (filter.model !== undefined || filter.project !== undefined)) {
+      dbFilter = {}
+      if (filter.model !== undefined) dbFilter.model = filter.model
+      if (filter.project !== undefined) {
+        const stored = await store.projects()
+        const matched =
+          filter.project === ''
+            ? stored.filter((raw) => raw === '' || this.deps.isScratch(raw))
+            : stored.filter(
+                (raw) =>
+                  raw !== '' &&
+                  !this.deps.isScratch(raw) &&
+                  (this.deps.worktreeProject?.(raw) || raw) === filter.project,
+              )
+        if (matched.length === 0) return empty
+        dbFilter.projects = matched
       }
     }
-    const summary = await store.summary(dayStarts, from, to, sources, clock)
+    const summary = await store.summary(dayStarts, from, to, sources, clock, dbFilter)
     const projects = mergeProjects(
       summary.projects.map((p) => ({
         ...p,

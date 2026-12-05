@@ -27,30 +27,44 @@ import { Dropdown, Icon, Popover } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { toast } from '@renderer/components/ui/toast'
 import { TopBar } from '@renderer/features/shell/top-bar'
-import { errorMessage } from '@renderer/lib/host'
+import { resolveHostDefaultAgent } from '@renderer/features/session/new-session/default-agent'
+import { back } from '@renderer/app/history'
+import { errorMessage, hostAt } from '@renderer/lib/host'
+import { useAgentsStore } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
+import { useHostDefaultAgent } from '@renderer/stores/host-scope'
 import { isAway, otherHosts, useHostsStore } from '@renderer/stores/hosts'
-import { openBot, openBotEditor, openNewSession } from '@renderer/stores/view'
+import {
+  openBot,
+  openBotEditor,
+  openNewSession,
+  useViewStore,
+  type BotPrefillDraft,
+} from '@renderer/stores/view'
+import { AgentModelPicker, type AgentChoice } from './agent-model-picker'
 import { AvatarPicker, type PendingAvatarUpload } from './avatar-picker'
 import { BotAvatar } from './bot-avatar'
 import { BotSettingsStyles } from './bot-settings-styles'
 import {
   mergeGrants,
   summaryOf,
-  useBotAgents,
+  useBotAgentChoices,
   useBotTargets,
   useSshServers,
 } from './bot-page-model'
 import { AddGrantRow, GrantRow, GrantsCard } from './grant-rows'
 import './bot-pages.css'
 
-const DEFAULT_AVATAR: BotAvatarSpec = { kind: 'preset', preset: 'architect', palette: 'fox' }
+const DEFAULT_AVATAR: BotAvatarSpec = { kind: 'preset', preset: 'fox', palette: 'fox' }
 
 export default function NewBotPage({
   example,
+  prefill = null,
   hostId: home = null,
 }: {
   example?: BotExampleId | null
+  /** Draft fields filled in when opened from "Edit first" on a create_bot proposal card. */
+  prefill?: BotPrefillDraft | null
   /** The host a new Bot is made on, null being this computer. */
   hostId?: string | null
 }) {
@@ -59,34 +73,54 @@ export default function NewBotPage({
   const uploadAvatar = useBotsStore((s) => s.uploadAvatar)
   const targets = useBotTargets(home)
   const servers = useSshServers(home)
-  const agents = useBotAgents(home)
+  const agents = useBotAgentChoices(home)
+  const selfName = useHostsStore((s) => s.status?.self.name?.trim() || null)
   const others = useHostsStore(
     useShallow((s) => otherHosts(s).filter((h) => !isAway(h.connection))),
   )
 
   const start = example ? BOT_EXAMPLES.find((e) => e.id === example) : undefined
-  const [name, setName] = useState(start ? t(`examples.${start.id}.name`) : '')
-  const [handle, setHandle] = useState(start?.defaultHandle ?? '')
-  const [handleEdited, setHandleEdited] = useState(Boolean(start))
-  const [avatar, setAvatar] = useState<BotAvatarSpec>(start?.avatar ?? DEFAULT_AVATAR)
+  const [name, setName] = useState(
+    prefill ? prefill.name : start ? t(`examples.${start.id}.name`) : '',
+  )
+  const [handle, setHandle] = useState(prefill ? prefill.handle : (start?.defaultHandle ?? ''))
+  const [handleEdited, setHandleEdited] = useState(Boolean(prefill || start))
+  const [avatar, setAvatar] = useState<BotAvatarSpec>(
+    prefill?.avatar ?? start?.avatar ?? DEFAULT_AVATAR,
+  )
   const [upload, setUpload] = useState<PendingAvatarUpload | null>(null)
-  const [role, setRole] = useState(start ? t(`examples.${start.id}.role`) : '')
-  const [limits, setLimits] = useState<BotLimits>(start?.limits ?? DEFAULT_BOT_LIMITS)
-  const [grants, setGrants] = useState<BotGrant[]>([])
+  const [role, setRole] = useState(
+    prefill ? prefill.roleMarkdown : start ? t(`examples.${start.id}.role`) : '',
+  )
+  const [limits, setLimits] = useState<BotLimits>(
+    prefill?.limits ?? start?.limits ?? DEFAULT_BOT_LIMITS,
+  )
+  const [grants, setGrants] = useState<BotGrant[]>(prefill?.grants ?? [])
   const [avatarOpen, setAvatarOpen] = useState(false)
   const [saving, setSaving] = useState(false)
+  // New session's default agent on the home host, on its own model, until the user picks another.
+  const hostDefault = useHostDefaultAgent(home)
+  const defaultAgent = useAgentsStore((s) => resolveHostDefaultAgent(home, s, hostDefault))
+  const [picked, setPicked] = useState<AgentChoice | null>(
+    prefill ? { agentId: prefill.agentId, model: prefill.model, effort: prefill.effort } : null,
+  )
+  const startAgent = agents.find((a) => a.id === defaultAgent) ?? agents[0]
+  const choice: AgentChoice | null =
+    picked ?? (startAgent ? { agentId: startAgent.id, model: null, effort: null } : null)
 
   const shownHandle = (handle.trim() || slugifyBotHandle(name)).toLowerCase()
   const handleOk = BOT_HANDLE_RE.test(shownHandle)
   const homeName =
     targets.find((h) => h.hostId === null)?.name ??
-    (home === null ? t('thisComputer') : (others.find((h) => h.id === home)?.name ?? ''))
+    (home === null
+      ? (selfName ?? t('thisComputer'))
+      : (others.find((h) => h.id === home)?.name ?? ''))
   const displayName = name.trim() || t('create.namePlaceholder')
   const problem = !name.trim()
     ? t('create.missingName')
     : !handleOk
       ? t('create.badHandle')
-      : agents.length === 0
+      : !choice
         ? t('create.noAgent')
         : null
 
@@ -101,11 +135,16 @@ export default function NewBotPage({
     setLimits(spec?.limits ?? DEFAULT_BOT_LIMITS)
   }
 
-  const leave = () => openNewSession(null, null)
+  const leave = () => {
+    if (prefill?.proposal && useViewStore.getState().history.back.length > 0) {
+      back()
+      return
+    }
+    openNewSession(null, null)
+  }
 
   const create = async () => {
-    if (problem || saving) return
-    const agent = agents[0]!
+    if (problem || saving || !choice) return
     setSaving(true)
     try {
       let bot = await createBot(
@@ -115,15 +154,25 @@ export default function NewBotPage({
           description: summaryOf(role),
           // An uploaded image is sent once the Bot exists; it starts on the default preset.
           avatar: avatar.kind === 'image' ? DEFAULT_AVATAR : avatar,
-          agentId: agent.id,
-          model: null,
+          agentId: choice.agentId,
+          model: choice.model,
+          effort: choice.effort,
           grants,
           limits,
           roleMarkdown: role,
+          ...(prefill?.createdBy ? { createdBy: prefill.createdBy } : {}),
         },
         home,
       )
       if (upload) bot = await uploadAvatar(bot.id, upload.mimeType, upload.dataBase64)
+      if (prefill?.proposal && prefill.proposal.hostId === home) {
+        await hostAt(prefill.proposal.hostId, 'bots.answerChange', {
+          sessionId: prefill.proposal.sessionId,
+          entryId: prefill.proposal.entryId,
+          decision: 'confirm',
+          createdBotId: bot.id,
+        }).catch(() => undefined)
+      }
       openBot(bot.id)
     } catch (error) {
       toast(errorMessage(error), undefined, { tone: 'warning' })
@@ -133,7 +182,7 @@ export default function NewBotPage({
   }
 
   const homes: { id: string | null; name: string; platform?: string }[] = [
-    { id: null, name: home === null ? homeName : t('thisComputer') },
+    { id: null, name: home === null ? homeName : (selfName ?? t('thisComputer')) },
     ...others.map((h) => ({ id: h.id, name: h.name, platform: h.platform })),
   ]
 
@@ -243,6 +292,22 @@ export default function NewBotPage({
                     </button>
                   )}
                 />
+                {choice && (
+                  <>
+                    <span className="kbn-ident__dot" aria-hidden>
+                      ·
+                    </span>
+                    <AgentModelPicker
+                      hostId={home}
+                      owner={name.trim() || t('create.namePlaceholder')}
+                      value={choice}
+                      onChange={setPicked}
+                      side="bottom"
+                      align="start"
+                      className="kbn-ident__agent"
+                    />
+                  </>
+                )}
               </div>
             </div>
           </div>

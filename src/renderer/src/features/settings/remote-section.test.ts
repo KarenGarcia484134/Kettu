@@ -303,6 +303,19 @@ describe('Remote access settings UI trust boundary', () => {
       expect(html).toContain('Change…')
       expect(html).toContain('Replace…')
       expect(html).not.toContain('can only be changed on')
+      // Host-side relay regions are automatic and read-only (no manual checkboxes or radios).
+      const regionsRow = html.slice(
+        html.indexOf('data-setting-row="relay-regions"'),
+        html.indexOf('data-setting-row="own-relay"'),
+      )
+      expect(regionsRow).toContain('Guangzhou')
+      expect(regionsRow).toContain('Show status')
+      expect(regionsRow).toContain('For phones or other computers to reach this computer.')
+      expect(regionsRow).toContain('data-latency-tier="low"')
+      expect(regionsRow).not.toContain('role="checkbox"')
+      expect(regionsRow).not.toContain('role="radio"')
+      expect(regionsRow).not.toContain('gz-1.relay.kettu.sh')
+      expect(regionsRow).toContain('Test speed')
 
       const deviceHtml = renderDevicePage(localScope, OTHER_DEVICE_ID)
       expect(deviceHtml).toContain('Remove')
@@ -313,10 +326,12 @@ describe('Remote access settings UI trust boundary', () => {
       const scope = makeScope('remote-mac', makeHostInfo({ remoteSwitch: true }))
       const html = renderRemoteSection(scope)
 
-      // Host name remains editable and official relay regions stay measurable/selectable.
+      // Host name remains editable and official relay regions stay readable/measurable (read-only).
       expect(html).toContain('value="Studio Mac"')
       expect(html).toContain('Guangzhou')
-      expect(html).toContain('role="checkbox"')
+      expect(html).toContain('For phones or other computers to reach Studio Mac.')
+      expect(html).not.toContain('role="checkbox"')
+      expect(html).not.toContain('role="radio"')
 
       // Security-sensitive controls are strictly read-only: no switches, no pairing, no reset, no direct/own-relay editors.
       expect(html).not.toContain('role="switch"')
@@ -349,12 +364,13 @@ describe('Remote access settings UI trust boundary', () => {
       // Chinese localized copy.
       void i18nMod.i18n.changeLanguage('zh-CN')
       const zhHtml = renderRemoteSection(scope)
+      expect(zhHtml).toContain('供手机或其他电脑连入 Studio Mac。')
       expect(zhHtml).toContain('远程访问设置、设备配对和设备管理只能在 Studio Mac 上更改。')
       expect(zhHtml).toContain('要添加或移除其他设备，请在 Studio Mac 上打开 设置 › 远程访问。')
       expect(zhHtml).not.toContain('role="switch"')
     })
 
-    it('mentions kettu pair for daemon remote hosts without actionable pairing or removal controls', () => {
+    it('mentions kettu pair for older daemon remote hosts without remotePair capability', () => {
       const scope = makeScope('remote-daemon', makeHostInfo({ remoteSwitch: false }))
       const html = renderRemoteSection(scope)
 
@@ -362,6 +378,28 @@ describe('Remote access settings UI trust boundary', () => {
       expect(html).toContain('Build Linux')
       expect(html).not.toContain('Prevent idle sleep')
       expect(html).not.toContain('Add device…')
+      expect(html).not.toContain('Reset…')
+      expect(html).not.toContain('role="switch"')
+
+      const deviceHtml = renderDevicePage(scope, OTHER_DEVICE_ID)
+      expect(deviceHtml).toContain(
+        'Manage or remove other devices on Build Linux using the kettu CLI.',
+      )
+      expect(deviceHtml).not.toContain('ui-sg-danger')
+    })
+
+    it('enables Add device for daemon remote hosts advertising remotePair while keeping other settings read-only', () => {
+      const scope = makeScope(
+        'remote-daemon',
+        makeHostInfo({ remoteSwitch: false, remotePair: true }),
+      )
+      const html = renderRemoteSection(scope)
+
+      expect(html).toContain('Build Linux')
+      expect(html).toContain('Add device…')
+      expect(html).toContain('You can add new devices to Build Linux right from here.')
+      expect(html).toContain('You can pair new devices to Build Linux here.')
+      expect(html).not.toContain('Prevent idle sleep')
       expect(html).not.toContain('Reset…')
       expect(html).not.toContain('role="switch"')
 
@@ -516,6 +554,177 @@ describe('Remote access settings UI trust boundary', () => {
       )
       expect(otherHtml).toContain('Other devices can only be removed on Studio Mac.')
       expect(otherHtml).not.toContain('ui-sg-danger')
+    })
+  })
+
+  describe('dual-relay offline-device warning (D3) and automatic region summary (D2)', () => {
+    it('warns before disabling either official or own relay when both are enabled and offline devices exist', async () => {
+      const { relayDisableWarning, summarizeHostRegions } = await import('./relay-ui-model')
+
+      const devices = [
+        { id: 'd1', name: 'iPhone 16 Pro' },
+        { id: 'd2', name: 'Work Studio Mac' },
+      ]
+
+      // Both relays enabled + 1 offline device: turning off official MUST warn.
+      expect(
+        relayDisableWarning({
+          target: 'official',
+          officialEnabled: true,
+          ownEnabled: true,
+          dualRelay: true,
+          devices,
+          onlineIds: ['d1'],
+        }),
+      ).toEqual({
+        target: 'official',
+        leavesNone: false,
+        affectedCount: 1,
+        offlineNames: ['Work Studio Mac'],
+      })
+
+      // Both relays enabled + 1 offline device: turning off own MUST also warn.
+      expect(
+        relayDisableWarning({
+          target: 'own',
+          officialEnabled: true,
+          ownEnabled: true,
+          dualRelay: true,
+          devices,
+          onlineIds: ['d1'],
+        }),
+      ).toEqual({
+        target: 'own',
+        leavesNone: false,
+        affectedCount: 1,
+        offlineNames: ['Work Studio Mac'],
+      })
+
+      // Both relays enabled + all devices online: no offline-device warning needed.
+      expect(
+        relayDisableWarning({
+          target: 'official',
+          officialEnabled: true,
+          ownEnabled: true,
+          dualRelay: true,
+          devices,
+          onlineIds: ['d1', 'd2'],
+        }),
+      ).toBeNull()
+
+      // Only one relay enabled + online device: disabling the last relay warns for all paired devices.
+      expect(
+        relayDisableWarning({
+          target: 'official',
+          officialEnabled: true,
+          ownEnabled: false,
+          dualRelay: true,
+          devices,
+          onlineIds: ['d1', 'd2'],
+        }),
+      ).toEqual({
+        target: 'official',
+        leavesNone: true,
+        affectedCount: 2,
+        offlineNames: [],
+      })
+
+      // No paired devices: never warns.
+      expect(
+        relayDisableWarning({
+          target: 'own',
+          officialEnabled: true,
+          ownEnabled: true,
+          dualRelay: true,
+          devices: [],
+          onlineIds: [],
+        }),
+      ).toBeNull()
+
+      // Host automatic region summary keeps main + connected regions and hides standby clutter by default.
+      const chips = summarizeHostRegions([
+        { id: 'main', url: 'https://relay.kettu.sh', connection: { state: 'connected' }, rtt: 180 },
+        {
+          id: 'sh-1',
+          url: 'https://sh-1.relay.kettu.sh',
+          name: 'Shanghai',
+          connection: { state: 'connected' },
+          rtt: 16,
+        },
+        {
+          id: 'sg-1',
+          url: 'https://sg-1.relay.kettu.sh',
+          name: 'Singapore',
+          connection: { state: 'standby' },
+          rtt: 220,
+        },
+      ])
+      expect(chips.map((entry) => entry.id)).toEqual(['main', 'sh-1'])
+    })
+
+    it('renders unified relayLatencyTier color tokens in RegionPill for connected and standby regions', async () => {
+      const { RegionPill } = await import('./remote-relay')
+
+      const cases = [
+        {
+          id: 'gz-1',
+          url: 'https://gz-1.relay.kettu.sh',
+          connection: { state: 'connected' as const },
+          rtt: 26,
+          tone: 'ok',
+          tier: 'low',
+          ms: '26 ms',
+        },
+        {
+          id: 'main',
+          url: 'https://relay.kettu.sh',
+          connection: { state: 'connected' as const },
+          rtt: 154,
+          tone: 'ok',
+          tier: 'medium',
+          ms: '154 ms',
+        },
+        {
+          id: 'us-1',
+          url: 'https://us-1.relay.kettu.sh',
+          connection: { state: 'standby' as const },
+          rtt: 312,
+          tone: null,
+          tier: 'high',
+          ms: '312 ms',
+        },
+      ]
+
+      for (const sample of cases) {
+        const html = renderToStaticMarkup(
+          createElement(RegionPill, {
+            relay: {
+              id: sample.id,
+              url: sample.url,
+              connection: sample.connection,
+              rtt: sample.rtt,
+            },
+          }),
+        )
+        if (sample.tone) expect(html).toContain(`data-tone="${sample.tone}"`)
+        else expect(html).not.toContain('data-tone=')
+        expect(html).toContain(
+          `<span class="k-num k-relay-node__latency" data-latency-tier="${sample.tier}">${sample.ms}</span>`,
+        )
+      }
+
+      const unmeasuredHtml = renderToStaticMarkup(
+        createElement(RegionPill, {
+          relay: {
+            id: 'sg-1',
+            url: 'https://sg-1.relay.kettu.sh',
+            connection: { state: 'standby' },
+            rtt: null,
+          },
+        }),
+      )
+      expect(unmeasuredHtml).not.toContain('data-latency-tier')
+      expect(unmeasuredHtml).not.toContain('k-relay-node__latency')
     })
   })
 })

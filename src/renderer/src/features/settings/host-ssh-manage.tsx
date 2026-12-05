@@ -109,6 +109,15 @@ function failureText(
       return t('hosts.failed.unknown_host', values)
     case 'busy':
       return t('hosts.page.ssh.busy', values)
+    case 'update_foreground':
+      return (
+        <Trans
+          t={t}
+          i18nKey="hosts.page.kettu.foreground"
+          values={values}
+          components={{ code: <code className="k-code" /> }}
+        />
+      )
     case 'uninstall_foreign':
       return t('hosts.page.uninstall.foreign', { ...values, path: detail ?? '~/.local/bin/kettu' })
     case 'uninstall_running':
@@ -213,6 +222,7 @@ export function KettuRow({
   const legacyWaiting = useFleetUpdatesStore((s) => s.legacySshWaiting[host.id] ?? null)
   const remoteStatus = useFleetUpdatesStore((s) => s.remoteStatuses[host.id] ?? null)
   const restartSession = useFleetUpdatesStore((s) => s.restartSessions[host.id] ?? null)
+  const localError = useFleetUpdatesStore((s) => s.localErrors[host.id] ?? null)
   const [asking, setAsking] = useState(false)
   const [confirming, setConfirming] = useState<HostWork | null>(null)
   const older = compareVersions(host.version, version) < 0
@@ -223,6 +233,7 @@ export function KettuRow({
     (remoteStatus?.restartWhenIdle ?? null) !== null
   const updatingRemote =
     !waitingIdle &&
+    !localError &&
     (restartSession !== null ||
       remoteStatus?.phase === 'accepted' ||
       remoteStatus?.phase === 'downloading' ||

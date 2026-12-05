@@ -2,7 +2,7 @@
 // the media scheme, and the same files found for a device's remote host to stream.
 
 import { addLogSecret } from '@shared/log/process-log'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { open, realpath, stat, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
@@ -23,6 +23,7 @@ import {
   type MediaVideoType,
   XLS_TYPE,
   XLSX_TYPE,
+  PPTX_TYPE,
 } from '@shared/media'
 import type { Platform } from '@shared/platform'
 import { readBytes } from './files'
@@ -259,10 +260,11 @@ const ZIP_END_SEARCH_BYTES = 22 + 0xffff
 /** The most of a central directory read; an Office file lists far fewer entries than this holds. */
 const ZIP_DIRECTORY_MAX_BYTES = 1024 * 1024
 
-/** The entry that makes an archive a Word or an Excel file, for the names that nominate them. */
+/** The entry that makes an archive a Word, Excel or PowerPoint file, for the names nominating it. */
 const OFFICE_ENTRY = {
   docx: { name: /\.docx$/i, mimeType: DOCX_TYPE, entry: 'word/document.xml' },
   xlsx: { name: /\.xlsx$/i, mimeType: XLSX_TYPE, entry: 'xl/workbook.xml' },
+  pptx: { name: /\.pptx$/i, mimeType: PPTX_TYPE, entry: 'ppt/presentation.xml' },
 } as const
 
 /** The names of the entries in the archive at `file`, by its central directory; null if unreadable. */
@@ -466,10 +468,14 @@ export class MediaService {
     else if (nominated) type = avType(head, name)
     else type = await documentType(real, info.size, head, name)
     if (!type) return null
+    const headHash = createHash('sha256').update(head).digest('hex').slice(0, 16)
+    const version = `${info.size}:${info.mtimeMs}:${info.ctimeMs}:${headHash}`
     return {
       name,
       ...type,
       size: info.size,
+      mtimeMs: info.mtimeMs,
+      version,
       ...(type.kind === 'image' ? (pixelSize(type.mimeType, head) ?? {}) : {}),
     }
   }

@@ -2,7 +2,7 @@
 // runs on, and creates, changes, deletes or runs one for the user. Listing never asks; the other
 // four always wait for the user's answer in a card, in Full access too, since a Routine later runs
 // on its own while nobody watches and spends the user's plan. They keep the rules of the Routines
-// page: only Claude Code, Codex and Pi agents, a schedule that runs, and its defaults where none is
+// page: any installed and enabled agent, a schedule that runs, and its defaults where none is
 // named.
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
@@ -20,6 +20,7 @@ import {
   DEFAULT_TIME_LIMIT,
   isTimeLimit,
   PROMPT_CHARS,
+  ROUTINE_HARNESSES as SHARED_ROUTINE_HARNESSES,
   ROUTINE_ID,
   ROUTINE_NAME_CHARS,
   ROUTINE_NAME_FROM_PROMPT,
@@ -64,8 +65,8 @@ export const ROUTINE_TOOL_NAMES = [
 export const ROUTINE_ASKING_TOOLS = [CREATE_ROUTINE, UPDATE_ROUTINE, DELETE_ROUTINE, RUN_ROUTINE]
 /** How long a card waits before nothing happens. */
 export const ROUTINE_WAIT_MS = 10 * 60_000
-/** The harnesses Kettu can hold to a Routine's permissions, and so the only ones that run one. */
-export const ROUTINE_HARNESSES: readonly HarnessId[] = ['claude-code', 'codex', 'pi']
+/** Every harness Kettu supports can run Routines. */
+export const ROUTINE_HARNESSES: readonly HarnessId[] = SHARED_ROUTINE_HARNESSES
 
 const AGENT_CHARS = 120
 const OPTION_CHARS = 200
@@ -124,7 +125,7 @@ const SETTINGS: Record<string, object> = {
     type: 'string',
     maxLength: AGENT_CHARS,
     description:
-      'The agent its runs start, an id list_agents gives; only Claude Code, Codex and Pi agents ' +
+      'The agent its runs start, an id list_agents gives; any installed and enabled agent can ' +
       'run Routines. Without it on create, your own agent.',
   },
   model: {
@@ -292,6 +293,8 @@ export interface RoutineToolsDeps {
   agents(): readonly AgentStatus[]
   /** The agent's cached options, which list its models and efforts; null before a read. */
   agentOptions(agentId: AgentId): AgentOptions | null
+  /** Whether the agent's cached options are stale due to an external config change. */
+  optionsStale?(agentId: AgentId): Promise<boolean>
   /** Reads the agent's options in a hidden session, as New session does for a new agent. */
   readOptions(agentId: AgentId): Promise<void>
   sessionAgent(sessionId: string): AgentId | null
@@ -694,8 +697,7 @@ export class RoutineTools {
     }
     if (!ROUTINE_HARNESSES.includes(harnessOf(status.id))) {
       throw new Refusal(
-        `Nothing was done: ${status.name} cannot run Routines. Only Claude Code, Codex and Pi ` +
-          `agents do, since Kettu can hold only theirs to a Routine's permissions. ${this.eligibleText()}`,
+        `Nothing was done: ${status.name} cannot run Routines. ${this.eligibleText()}`,
       )
     }
     if (harnessOf(status.id) === 'pi' && status.capabilities?.mcpHttp === false) {
@@ -720,26 +722,30 @@ export class RoutineTools {
           s.registered !== false &&
           !s.uninstalled &&
           !s.disabled &&
+          harnessOf(s.id) !== 'fake-agent' &&
           ROUTINE_HARNESSES.includes(harnessOf(s.id)) &&
           !(harnessOf(s.id) === 'pi' && s.capabilities?.mcpHttp === false),
       )
     return eligible.length === 0
-      ? 'This computer has no Claude Code, Codex or Pi agent turned on.'
+      ? 'This computer has no enabled agent available to run Routines.'
       : `Agents that run Routines here: ${eligible.map((s) => `${s.id} (${s.name})`).join(', ')}.`
   }
 
   /** The agent's options, read first when Kettu has none and a model or effort is asked for. */
   private async optionsOf(agentId: AgentId, pick: StartPick): Promise<AgentOptions | null> {
     const cached = this.deps.agentOptions(agentId)
-    if (cached || (pick.model === undefined && pick.effort === undefined)) return cached
+    if (pick.model === undefined && pick.effort === undefined) return cached
+    if (cached && !((await this.deps.optionsStale?.(agentId)) ?? false)) return cached
     const name = this.agentName(agentId)
     try {
       await this.deps.readOptions(agentId)
     } catch (error) {
-      throw new Refusal(
-        `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
-          'Leave model and effort out, or try again.',
-      )
+      if (!cached) {
+        throw new Refusal(
+          `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
+            'Leave model and effort out, or try again.',
+        )
+      }
     }
     const options = this.deps.agentOptions(agentId)
     if (!options) {

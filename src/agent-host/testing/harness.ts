@@ -395,6 +395,8 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
       continueAfterLimit: true,
       agentPasswords: false,
       lightModel: { mode: 'small' },
+      localizeUpstreamTitles: true,
+      sessionTitleConstraints: '',
       thinkingTranslationModel: { mode: 'follow' },
       initialSetupDone: true,
       defaultAgent: null,
@@ -426,6 +428,15 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
             result: { file: DEFAULT_SETTINGS, desktop: false, facts: {} },
           }),
         )
+      }
+      // Single-host tests have no paired remote computers unless a test injects a bridge.
+      if (message.type === 'host:bot-remote-call' && message.call.kind === 'list_targets') {
+        const { callId } = message
+        queueMicrotask(() => started?.botRemoteResult(callId, { ok: true, data: [] }))
+      }
+      if (message.type === 'host:bridge-call' && message.call.kind === 'list_targets') {
+        const { callId } = message
+        queueMicrotask(() => started?.hostBridgeResult(callId, { ok: true, data: [] }))
       }
     },
     git: options.git ?? null,

@@ -32,6 +32,7 @@ import {
   type ExportedFile,
   isArtifactTypeName,
 } from '@shared/artifact-types'
+import type { SheetResults } from '@shared/artifact-sheet'
 import type {
   ArtifactBrief,
   ArtifactContentResult,
@@ -55,6 +56,10 @@ import {
 import { isControlOutcome, type ControlOutcome } from '@shared/control'
 import type { MarketAccount, MarketCall, MarketCallAnswer } from '@shared/market-publish'
 import { isMediaType, MEDIA_TOKEN, type MediaGrantRecord } from '@shared/media'
+import {
+  isNotificationSoundScenario,
+  type NotificationSoundScenario,
+} from '@shared/notification-sounds'
 import { electronNodeRuntime } from '@shared/node-runtime'
 import type { PortDevice } from '@shared/remote/device'
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
@@ -153,6 +158,7 @@ export interface AgentHostDeps {
   /** The themes plugins bring changed, so main reads them again. */
   onPluginThemes?(): void
   onAttention(message: Extract<HostToMain, { type: 'host:attention' }>): void
+  onSound?(scenario: NotificationSoundScenario): void
   /** What waits for the user by session, and a session seen, for the devices' notifications. */
   onWaiting?(sessions: Record<string, string[]>): void
   onLiveActivity?(activity: Extract<HostToMain, { type: 'host:live-activity' }>['activity']): void
@@ -904,6 +910,8 @@ export class AgentHost {
     id: string,
     version: number,
     format: ArtifactExportFormat,
+    sheet?: number,
+    results?: unknown,
   ): Promise<ArtifactExportResult> {
     if (this.host.state !== 'ready') return Promise.resolve(failedExport())
     const requestId = this.nextExportId++
@@ -918,7 +926,15 @@ export class AgentHost {
         resolve(result)
       })
       if (
-        !this.host.post({ type: 'host:artifact-export-request', requestId, id, version, format })
+        !this.host.post({
+          type: 'host:artifact-export-request',
+          requestId,
+          id,
+          version,
+          format,
+          ...(sheet !== undefined && { sheet }),
+          ...(results !== undefined && { results: results as SheetResults }),
+        })
       ) {
         this.exportRequests.get(requestId)?.(failedExport())
         this.exportRequests.delete(requestId)
@@ -1174,6 +1190,9 @@ export class AgentHost {
       }
       case 'host:attention':
         this.deps.onAttention(message)
+        break
+      case 'host:sound':
+        if (isNotificationSoundScenario(message.scenario)) this.deps.onSound?.(message.scenario)
         break
       case 'host:badge':
         if (typeof message.count === 'number') this.deps.onBadge(message.count)

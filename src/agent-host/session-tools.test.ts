@@ -1,14 +1,31 @@
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv'
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { describe, expect, it, vi } from 'vitest'
-import type { AgentOptions, AgentStatus, KettuRole, RunningWork } from '@shared/agent-host'
-import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from '@shared/started-sessions'
-import type { ConfigOption, ThreadEntry } from '@shared/thread'
+import type {
+  AgentOptions,
+  AgentStatus,
+  KettuRole,
+  RunningWork,
+  SessionUsageItem,
+} from '@shared/agent-host'
+import type { BotHostTarget } from '@shared/bots'
+import type { HostBridgeTarget } from '@shared/host-dispatch'
+import {
+  DEFAULT_STARTED_LIMITS,
+  DEFAULT_UNARCHIVED_CHILD_LIMIT,
+  type StartedSessionLimits,
+} from '@shared/started-sessions'
+import type { ConfigOption, SessionUsage, ThreadEntry } from '@shared/thread'
 import type { Caller } from './artifacts/tools'
 import { threadTurns, type RenderedTurn } from './carried-context'
 import {
   canStop,
+  reportText,
+  SESSION_TOOLS,
   SessionTools,
   sessionToolsForRole,
   sliceReply,
+  startLimit,
   type SessionToolsDeps,
   type ToolDelivery,
   type ToolMode,
@@ -257,6 +274,7 @@ function starting(
     roles?: KettuRole[]
     others?: { id: string; name: string }[]
     started?: ToolSession[]
+    usages?: Record<string, SessionUsage | null> | (() => Promise<SessionUsageItem[]>)
     limits?: StartedSessionLimits
   } = {},
 ) {
@@ -300,6 +318,18 @@ function starting(
   const deps = {
     info: (id: string) => sessions.find((item) => item.id === id) ?? null,
     started: () => opts.started ?? [],
+    ...(opts.usages !== undefined
+      ? {
+          usages:
+            typeof opts.usages === 'function'
+              ? opts.usages
+              : async (ids: readonly string[]) =>
+                  ids.map((sessionId) => ({
+                    sessionId,
+                    usage: (opts.usages as Record<string, SessionUsage | null>)[sessionId] ?? null,
+                  })),
+        }
+      : {}),
     limits: () => opts.limits ?? DEFAULT_STARTED_LIMITS,
     now: () => NOW,
     agents: () => [status, ...others],
@@ -343,8 +373,17 @@ describe('start_session limits', () => {
     Array.from({ length: count }, (_, i) => ({
       ...session(`d${i}`, 'starter'),
       status: 'ready' as const,
+      archived: true,
       createdAt: NOW - 60_000,
     }))
+  const child = (id: string, extra: Partial<ToolSession> = {}): ToolSession => ({
+    ...session(id, 'starter'),
+    status: 'ready',
+    archived: false,
+    createdAt: NOW - 86_400_000,
+    updatedAt: NOW - 3_600_000,
+    ...extra,
+  })
   const limits = (change: Partial<StartedSessionLimits>) => ({
     ...DEFAULT_STARTED_LIMITS,
     ...change,
@@ -376,6 +415,218 @@ describe('start_session limits', () => {
     const raised = starting({ started: today(20), limits: limits({ daily: 21 }) })
     const ok = await raised.tools.call(caller, 'start_session', { prompt: 'x' })
     expect(ok.isError).toBeUndefined()
+  })
+
+  it('caps unarchived child sessions at the default limit and returns idle summaries with context usage', async () => {
+    const children: ToolSession[] = [
+      child('c-old', {
+        title: 'Old closed task',
+        agentId: 'codex',
+        status: 'closed',
+        updatedAt: NOW - 7_200_000,
+      }),
+      child('c-mid', {
+        title: 'API audit',
+        agentId: 'claude-code',
+        status: 'ready',
+        updatedAt: NOW - 1_800_000,
+      }),
+      child('c-new', {
+        title: 'Auth refactor',
+        agentId: 'codex',
+        status: 'ready',
+        updatedAt: NOW - 60_000,
+      }),
+      child('c-pending', {
+        title: 'Compacted worker',
+        agentId: 'codex',
+        status: 'ready',
+        updatedAt: NOW - 120_000,
+      }),
+      child('c-nosize', {
+        title: 'No window reported',
+        agentId: 'codex',
+        status: 'failed',
+        updatedAt: NOW - 300_000,
+      }),
+      child('c-untitled', {
+        title: null,
+        agentId: 'codex',
+        status: 'ready',
+        updatedAt: NOW - 600_000,
+      }),
+      child('c-busy-1', {
+        title: 'Still running',
+        agentId: 'codex',
+        status: 'running',
+        updatedAt: NOW - 10_000,
+      }),
+      child('c-busy-2', {
+        title: 'Awaiting approval',
+        agentId: 'claude-code',
+        status: 'awaiting_permission',
+        updatedAt: NOW - 20_000,
+      }),
+      // Archived sessions, other parents' sessions, and subagents must not count or appear.
+      child('c-archived', { title: 'Done yesterday', archived: true, updatedAt: NOW - 5_000 }),
+      child('c-other-parent', { startedBy: 'someone-else', updatedAt: NOW - 5_000 }),
+      child('c-subagent', { origin: 'subagent', updatedAt: NOW - 5_000 }),
+    ]
+
+    const usageOf = (used: number, size: number, pending = false): SessionUsage => ({
+      used,
+      size,
+      cost: null,
+      tokens: null,
+      ...(pending ? { pending: true } : {}),
+    })
+
+    const capped = starting({
+      started: children,
+      usages: {
+        'c-new': usageOf(48_000, 200_000),
+        'c-pending': usageOf(0, 200_000, true),
+        'c-nosize': usageOf(12_400, 0),
+        'c-mid': usageOf(164_000, 200_000),
+        'c-old': null,
+      },
+    })
+
+    const out = await capped.tools.call(caller, 'start_session', { prompt: 'Start another' })
+    expect(out.isError).toBe(true)
+    expect(capped.start).not.toHaveBeenCalled()
+
+    const msg = text(out)
+    expect(msg).toContain(`8 unarchived child sessions (limit: ${DEFAULT_UNARCHIVED_CHILD_LIMIT}`)
+    expect(msg).toContain('send_message')
+    expect(msg).toContain('archive_session')
+    expect(msg).toContain(
+      'c-new "Auth refactor" (agent: codex, status: ready, context: 24% (48k/200k tokens))',
+    )
+    expect(msg).toContain(
+      'c-pending "Compacted worker" (agent: codex, status: ready, context: unknown)',
+    )
+    expect(msg).toContain(
+      'c-nosize "No window reported" (agent: codex, status: failed, context: 12k tokens)',
+    )
+    expect(msg).toContain(
+      'c-untitled "Untitled session" (agent: codex, status: ready, context: unknown)',
+    )
+    expect(msg).toContain(
+      'c-mid "API audit" (agent: claude-code, status: ready, context: 82% (164k/200k tokens))',
+    )
+    expect(msg).toContain(
+      'c-old "Old closed task" (agent: codex, status: closed, context: unknown)',
+    )
+    expect(msg).not.toContain('c-busy-1')
+    expect(msg).not.toContain('c-busy-2')
+    expect(msg).not.toContain('c-archived')
+    expect(msg).not.toContain('c-other-parent')
+    expect(msg).not.toContain('c-subagent')
+
+    const payload = out.structuredContent as {
+      code: string
+      limit: number
+      unarchived_count: number
+      idle_children: {
+        id: string
+        title: string
+        agent: string
+        status: string
+        context_usage: { used: number; size: number | null; percent: number | null } | null
+      }[]
+    }
+    expect(payload.code).toBe('limit')
+    expect(payload.limit).toBe(DEFAULT_UNARCHIVED_CHILD_LIMIT)
+    expect(payload.unarchived_count).toBe(8)
+    // Ordered newest first, excluding working, archived, subagent, and foreign sessions.
+    expect(payload.idle_children.map((item) => item.id)).toEqual([
+      'c-new',
+      'c-pending',
+      'c-nosize',
+      'c-untitled',
+      'c-mid',
+      'c-old',
+    ])
+    expect(payload.idle_children[0]).toMatchObject({
+      id: 'c-new',
+      title: 'Auth refactor',
+      agent: 'codex',
+      status: 'ready',
+      context_usage: { used: 48_000, size: 200_000, percent: 24 },
+    })
+    expect(payload.idle_children[1]!.context_usage).toBeNull()
+    expect(payload.idle_children[2]!.context_usage).toEqual({
+      used: 12_400,
+      size: null,
+      percent: null,
+    })
+  })
+
+  it('allows starting once unarchived children drop below the cap via archiving', async () => {
+    const sevenUnarchived = [
+      ...Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT - 1 }, (_, i) => child(`u${i}`)),
+      ...Array.from({ length: 4 }, (_, i) => child(`a${i}`, { archived: true })),
+    ]
+    const allowed = starting({ started: sevenUnarchived })
+    const ok = await allowed.tools.call(caller, 'start_session', { prompt: 'x' })
+    expect(ok.isError).toBeUndefined()
+    expect(allowed.start).toHaveBeenCalled()
+  })
+
+  it('handles all unarchived children currently working and tolerates usage lookup errors', async () => {
+    const allWorking = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, i) =>
+      child(`w${i}`, { status: 'running' }),
+    )
+    const busy = starting({
+      started: allWorking,
+      limits: limits({ working: DEFAULT_UNARCHIVED_CHILD_LIMIT + 2 }),
+    })
+    const busyOut = await busy.tools.call(caller, 'start_session', { prompt: 'x' })
+    expect(busyOut.isError).toBe(true)
+    expect(text(busyOut)).toContain('all of them are currently working')
+    expect(text(busyOut)).toContain('stop_session')
+    expect(busyOut.structuredContent).toMatchObject({
+      code: 'limit',
+      limit: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+      unarchived_count: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+      idle_children: [],
+    })
+
+    const eightIdle = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, i) =>
+      child(`i${i}`),
+    )
+    const failingUsage = starting({
+      started: eightIdle,
+      usages: async () => {
+        throw new Error('db unavailable')
+      },
+    })
+    const fallbackOut = await failingUsage.tools.call(caller, 'start_session', { prompt: 'x' })
+    expect(fallbackOut.isError).toBe(true)
+    expect(text(fallbackOut)).toContain('context: unknown')
+    const fallbackPayload = fallbackOut.structuredContent as {
+      idle_children: { context_usage: unknown }[]
+    }
+    expect(fallbackPayload.idle_children).toHaveLength(DEFAULT_UNARCHIVED_CHILD_LIMIT)
+    expect(fallbackPayload.idle_children.every((item) => item.context_usage === null)).toBe(true)
+  })
+
+  it('only enforces the unarchived cap in startLimit when configured', () => {
+    const eightIdle = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, i) =>
+      child(`i${i}`),
+    )
+    expect(startLimit('starter', eightIdle, NOW, DEFAULT_STARTED_LIMITS)).toBeNull()
+    expect(
+      startLimit('starter', eightIdle, NOW, {
+        ...DEFAULT_STARTED_LIMITS,
+        unarchived: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+      }),
+    ).toEqual({
+      kind: 'unarchived',
+      limit: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+      count: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+    })
   })
 })
 
@@ -1406,6 +1657,109 @@ describe('stop_session', () => {
     // 与环无关的普通会话可正常安全终止遍历并放行。
     expect(canStop(a, 'starter', (id) => map.get(id) ?? null)).toBe(true)
   })
+
+  it('invokes stop lifecycle hooks and drops queued reports on stop_session, rolling back on failure (#3953)', async () => {
+    const order: string[] = []
+    const sessions = [
+      session('starter', null),
+      { ...session('child-1', 'starter'), title: 'Worker', status: 'running' as const },
+    ]
+    const byId = new Map(sessions.map((s) => [s.id, s]))
+    const beginStop = vi.fn(() => {
+      order.push('beginStop')
+      return 'stop-token-1'
+    })
+    const finishStop = vi.fn(async () => {
+      order.push('finishStop')
+    })
+    const cancelStop = vi.fn(() => {
+      order.push('cancelStop')
+    })
+    const dropPendingReports = vi.fn(() => {
+      order.push('dropPendingReports')
+      return 1
+    })
+    const stop = vi.fn(async () => {
+      order.push('stop')
+      return {
+        stoppedTurn: true,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [{ id: 'grandchild-1', title: 'Nested' }],
+        stoppedTasks: [],
+        alreadyIdle: false,
+      }
+    })
+    const t = new SessionTools({
+      info: (id) => byId.get(id) ?? null,
+      list: () => sessions,
+      lastReply: async () => null,
+      rename: async () => {},
+      work: () => [],
+      archiveAfterTurn: () => {},
+      archiveNow: async () => {},
+      start: async () => 'x',
+      carried: () => ({}),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      send: async () => ({ delivered: 'sent' }),
+      stop,
+      beginStop,
+      finishStop,
+      cancelStop,
+      dropPendingReports,
+      started: () => [],
+      limits: () => DEFAULT_STARTED_LIMITS,
+      name: (id) => byId.get(id)?.title ?? id,
+      agentName: () => 'Claude Code',
+      agentLabel: () => 'Claude Code',
+      agents: () => [],
+      roles: async () => [],
+      role: async () => null,
+      history: async () => [],
+      mode: async () => null,
+      starterRank: () => null,
+      startMode: () => undefined,
+    })
+
+    const ok = await t.call(caller, 'stop_session', { id: 'child-1' })
+    expect(ok.isError).toBeUndefined()
+    expect(order).toEqual(['beginStop', 'stop', 'finishStop', 'dropPendingReports'])
+    expect(beginStop).toHaveBeenCalledWith({
+      callerSessionId: 'starter',
+      targetHostId: null,
+      sessionId: 'child-1',
+      cascade: true,
+    })
+    expect(finishStop).toHaveBeenCalledWith({
+      stopId: 'stop-token-1',
+      callerSessionId: 'starter',
+      targetHostId: null,
+      sessionIds: ['child-1', 'grandchild-1'],
+      cascade: true,
+    })
+    expect(dropPendingReports).toHaveBeenCalledWith('starter', ['child-1', 'grandchild-1'], null)
+    expect(cancelStop).not.toHaveBeenCalled()
+
+    // If stop throws, cancelStop rolls back the guard and finishStop does not run.
+    order.length = 0
+    stop.mockImplementationOnce(async () => {
+      order.push('stop')
+      throw new Error('stop failed')
+    })
+    await expect(t.call(caller, 'stop_session', { id: 'child-1' })).rejects.toThrow('stop failed')
+    expect(order).toEqual(['beginStop', 'stop', 'cancelStop'])
+    expect(cancelStop).toHaveBeenCalledWith('stop-token-1')
+  })
+
+  it('marks cancelled reportText explicitly as stopped/partial and non-actionable (#3953)', () => {
+    const cancelled = reportText('Claude Code', 'child-1', 'cancelled', 2)
+    expect(cancelled).toContain('was stopped (cancelled; partial/incomplete)')
+    expect(cancelled).toContain('Do not treat it as completed')
+    expect(cancelled).not.toContain('has ended')
+  })
 })
 
 describe('unified hop limit, cross-project listing, and Bot main dispatch', () => {
@@ -2180,5 +2534,362 @@ describe("a Bot's reach into the user's sessions", () => {
     const out = await t.call(botCaller, 'list_sessions', { project: '*' })
     const ids = (out.structuredContent as { sessions: { id: string }[] }).sessions.map((s) => s.id)
     expect(ids.sort()).toEqual(['bot-main', 'mine', 'sub', 'user-a'])
+  })
+})
+
+describe('SESSION_TOOLS outputSchema validation', () => {
+  const schemaValidator = new AjvJsonSchemaValidator()
+  const validators = new Map(
+    SESSION_TOOLS.map((tool) => [
+      tool.name,
+      schemaValidator.getValidator(tool.outputSchema as Record<string, unknown>),
+    ]),
+  )
+
+  function expectValidOutput(toolName: string, out: CallToolResult): void {
+    const validate = validators.get(toolName)
+    expect(validate, `missing outputSchema validator for ${toolName}`).toBeDefined()
+    expect(out.structuredContent, `missing structuredContent for ${toolName}`).toBeDefined()
+    const check = validate!(out.structuredContent)
+    expect(check.errorMessage, `${toolName}: ${check.errorMessage}`).toBeUndefined()
+    expect(check.valid).toBe(true)
+  }
+
+  it('validates send_message structured output for sent, steered, interrupted, queued, remote, Bot-sent, and errors', async () => {
+    for (const [delivery, now] of [
+      [{ delivered: 'sent' }, false],
+      [{ delivered: 'steered' }, true],
+      [{ delivered: 'interrupted' }, true],
+      [{ delivered: 'queued' }, false],
+      [{ delivered: 'queued', reason: 'its turn was ending' }, true],
+    ] as [ToolDelivery, boolean][]) {
+      const { tools: t } = tools(delivery)
+      const out = await t.call(caller, 'send_message', { id: 'started', text: 'hello', now })
+      expect(out.isError).toBeUndefined()
+      expectValidOutput('send_message', out)
+    }
+
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'remote-1',
+      name: 'Build Box',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/srv/app', name: 'app' }],
+      agents: [],
+      load: { cpuPct: 10, memPct: 20, workingSessions: 1 },
+    }
+    const remoteDeliveries: ToolDelivery[] = [
+      { delivered: 'sent' },
+      { delivered: 'queued', reason: 'waiting for turn end' },
+    ]
+    const sendRemoteFromTool = vi.fn(async () => remoteDeliveries.shift() ?? { delivered: 'sent' })
+    const remoteSessions: ToolSession[] = [
+      { ...session('bot-main', null), projectPath: '/bot', origin: 'bot_main', botId: 'b1' },
+      { ...session('user-a', null), projectPath: '/granted', origin: 'user', botId: null },
+      session('starter', null),
+    ]
+    const sendFromBot = vi.fn<NonNullable<SessionToolsDeps['sendFromBot']>>(async () => ({
+      delivered: 'sent',
+    }))
+    const t = new SessionTools({
+      info: (id: string) => remoteSessions.find((s) => s.id === id) ?? null,
+      name: () => 'Starter',
+      starterRank: () => 4,
+      send: async () => ({ delivered: 'sent' }),
+      sendFromBot,
+      botIdOfSession: (id: string) => remoteSessions.find((s) => s.id === id)?.botId ?? null,
+      botUserSessionLevel: (_caller: string, target: { projectPath: string }) =>
+        target.projectPath === '/granted' ? 'commands' : null,
+      botSender: () => ({ name: 'Dev' }),
+      dispatcher: {
+        resolveHost: async () => remoteHost,
+        sendRemoteFromTool,
+        inspectRemoteSession: async () => ({
+          summary: {
+            id: 'remote-user',
+            title: 'Remote user session',
+            agentId: 'codex',
+            status: 'ready',
+            updatedAt: 0,
+            createdAt: 0,
+            parentId: null,
+            archivedAt: null,
+            projectPath: '/granted',
+            origin: 'user',
+          },
+          lastReply: null,
+          mode: null,
+          choices: { model: null, effort: null },
+          held: false,
+        }),
+        isRemoteStartedBy: () => false,
+      },
+    } as unknown as SessionToolsDeps)
+
+    const remoteSent = await t.call(caller, 'send_message', {
+      id: 'remote-s1',
+      host: 'remote-1',
+      text: 'run build',
+    })
+    expect(remoteSent.isError).toBeUndefined()
+    expectValidOutput('send_message', remoteSent)
+
+    const remoteQueued = await t.call(caller, 'send_message', {
+      id: 'remote-s1',
+      host: 'remote-1',
+      text: 'run build',
+      now: true,
+    })
+    expect(remoteQueued.isError).toBeUndefined()
+    expectValidOutput('send_message', remoteQueued)
+
+    const botCaller: Caller = { sessionId: 'bot-main', project: '/bot' }
+    const botSent = await t.call(botCaller, 'send_message', { id: 'user-a', text: 'check status' })
+    expect(botSent.isError).toBeUndefined()
+    expectValidOutput('send_message', botSent)
+
+    sendFromBot.mockResolvedValueOnce({ delivered: 'queued' })
+    const botUrgentQueued = await t.call(botCaller, 'send_message', {
+      id: 'user-a',
+      text: 'check now',
+      now: true,
+    })
+    expect(botUrgentQueued.isError).toBeUndefined()
+    expectValidOutput('send_message', botUrgentQueued)
+
+    const botRemoteSent = await t.call(botCaller, 'send_message', {
+      id: 'remote-user',
+      host: 'remote-1',
+      text: 'ping',
+    })
+    expect(botRemoteSent.isError).toBeUndefined()
+    expectValidOutput('send_message', botRemoteSent)
+
+    const selfErr = await t.call(caller, 'send_message', { id: 'starter', text: 'loop' })
+    expect(selfErr.isError).toBe(true)
+    expectValidOutput('send_message', selfErr)
+  })
+
+  it('validates list_targets structured output for normal and Bot callers', async () => {
+    const botMain: ToolSession = {
+      ...session('bot-main', null),
+      projectPath: '/bot',
+      origin: 'bot_main',
+      botId: 'b1',
+    }
+    const botTargets: BotHostTarget[] = [
+      {
+        hostId: null,
+        name: 'This computer',
+        platform: 'darwin',
+        online: true,
+        self: true,
+        projects: [{ path: '/repo', name: 'repo' }],
+        extraFolders: [
+          { path: '/docs/notes', name: 'notes', access: 'read' },
+          { path: '/data/logs', name: 'logs', access: 'write' },
+        ],
+        agents: [
+          { id: 'codex', name: 'Codex', ready: true, mcp: true },
+          { id: 'claude-code', name: 'Claude Code', ready: false, mcp: true },
+        ],
+        load: { cpuPct: null, memPct: null, workingSessions: 1 },
+      },
+    ]
+    const t = new SessionTools({
+      info: (id: string) =>
+        id === 'bot-main' ? botMain : id === 'starter' ? session('starter', null) : null,
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      botIdOfSession: (id: string) => (id === 'bot-main' ? 'b1' : null),
+      botTargets: async () => botTargets,
+    } as unknown as SessionToolsDeps)
+
+    const normalOut = await t.call(caller, 'list_targets', {})
+    expect(normalOut.isError).toBeUndefined()
+    expectValidOutput('list_targets', normalOut)
+
+    const botOut = await t.call({ sessionId: 'bot-main', project: '/bot' }, 'list_targets', {})
+    expect(botOut.isError).toBeUndefined()
+    expectValidOutput('list_targets', botOut)
+  })
+
+  it('validates list_agents structured output including service_tiers with descriptions', async () => {
+    const optionsWithSpeed: AgentOptions = {
+      agentId: 'codex',
+      config: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'gpt-5.4',
+          choices: [{ value: 'gpt-5.4', name: 'GPT-5.4' }],
+        },
+        {
+          id: 'fast-mode',
+          name: 'Fast mode',
+          description: 'Uses faster inference tier',
+          category: 'model_config',
+          type: 'boolean',
+          value: false,
+        },
+      ],
+      levels: {},
+      remembered: {},
+      observedAt: 0,
+    }
+    const t = new SessionTools({
+      info: () => session('starter', null),
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      agentOptions: () => optionsWithSpeed,
+      readOptions: async () => {},
+      roles: async () => [
+        {
+          ref: 'reviewer',
+          title: 'Reviewer',
+          description: 'Reviews changes',
+          suggests: { agent: 'codex', model: 'gpt-5.4' },
+          origin: 'user',
+        } as unknown as KettuRole,
+      ],
+    } as unknown as SessionToolsDeps)
+
+    const out = await t.call(caller, 'list_agents', {})
+    expect(out.isError).toBeUndefined()
+    expectValidOutput('list_agents', out)
+  })
+
+  it('validates remaining SESSION_TOOLS structured outputs against their declared outputSchemas', async () => {
+    const startedChild: ToolSession = { ...session('child-1', 'starter'), status: 'ready' }
+    const idleChildren = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, idx) => ({
+      ...session(`idle-${idx + 1}`, 'starter'),
+      status: 'ready' as const,
+      updatedAt: 1_000 + idx,
+    }))
+    const allSessions: ToolSession[] = [session('starter', null), startedChild]
+    const lastReplies = new Map<string, string | null>([
+      ['starter', null],
+      ['child-1', 'short reply'],
+    ])
+    const t = new SessionTools({
+      info: (id: string) => allSessions.find((s) => s.id === id) ?? null,
+      list: () => allSessions,
+      lastReply: async (id: string) => lastReplies.get(id) ?? null,
+      history: async (): Promise<RenderedTurn[]> => [
+        {
+          number: 1,
+          agentId: 'codex',
+          user: 'hello',
+          assistant: 'world',
+        },
+      ],
+      rename: (id: string, nextTitle: string) => {
+        const target = allSessions.find((s) => s.id === id)
+        if (target) target.title = nextTitle
+      },
+      work: () => [],
+      archiveAfterTurn: () => {},
+      archiveNow: async () => {},
+      start: async () => 'child-1',
+      carried: () => ({}),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      choices: async () => ({ model: { id: 'gpt-5.4', name: 'GPT-5.4' }, effort: null }),
+      held: () => false,
+      stop: async (): Promise<ToolStopResult> => ({
+        stoppedTurn: false,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [],
+        stoppedTasks: [],
+        alreadyIdle: true,
+      }),
+      started: () => [],
+      usages: async (): Promise<SessionUsageItem[]> => [
+        { sessionId: 'idle-1', usage: { used: 1000, size: 10000, cost: null, tokens: null } },
+      ],
+      limits: () => DEFAULT_STARTED_LIMITS,
+      name: () => 'Starter',
+      agentName: () => 'Codex',
+      agentLabel: () => 'Codex',
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      roles: async () => [],
+      role: async () => null,
+      mode: async () => ({ id: 'agent-full-access', name: 'Full access' }),
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      now: () => 1_700_000_000_000,
+    } as unknown as SessionToolsDeps)
+
+    expectValidOutput('list_sessions', await t.call(caller, 'list_sessions', {}))
+    expectValidOutput('get_session', await t.call(caller, 'get_session', { id: 'starter' }))
+    expectValidOutput('get_session', await t.call(caller, 'get_session', { id: 'child-1' }))
+    expectValidOutput(
+      'get_session',
+      await t.call(caller, 'get_session', { id: 'child-1', reply_limit: 5 }),
+    )
+    expectValidOutput(
+      'rename_session',
+      await t.call(caller, 'rename_session', { id: 'child-1', title: 'Renamed child' }),
+    )
+    expectValidOutput('archive_session', await t.call(caller, 'archive_session', {}))
+    expectValidOutput('archive_session', await t.call(caller, 'archive_session', { id: 'child-1' }))
+    expectValidOutput('start_session', await t.call(caller, 'start_session', { prompt: 'work' }))
+    expectValidOutput(
+      'read_session_history',
+      await t.call(caller, 'read_session_history', { id: 'child-1' }),
+    )
+    expectValidOutput('stop_session', await t.call(caller, 'stop_session', { id: 'child-1' }))
+
+    // Unarchived child limit error matches UNARCHIVED_LIMIT_ERROR branch of start_session.
+    const limited = new SessionTools({
+      info: (id: string) =>
+        id === 'starter'
+          ? session('starter', null)
+          : (idleChildren.find((c) => c.id === id) ?? null),
+      started: () => idleChildren,
+      usages: async (): Promise<SessionUsageItem[]> => [
+        { sessionId: 'idle-1', usage: { used: 1000, size: 10000, cost: null, tokens: null } },
+      ],
+      limits: () => DEFAULT_STARTED_LIMITS,
+      now: () => 1_700_000_000_000,
+    } as unknown as SessionToolsDeps)
+    const limitErr = await limited.call(caller, 'start_session', { prompt: 'another' })
+    expect(limitErr.isError).toBe(true)
+    expectValidOutput('start_session', limitErr)
   })
 })

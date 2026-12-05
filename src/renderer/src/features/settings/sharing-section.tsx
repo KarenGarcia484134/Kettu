@@ -37,25 +37,17 @@ import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { mediumAgo, storageBytes } from '@renderer/lib/format'
 import { useHostContext } from '@renderer/lib/host-features'
-import { hostPlatform, isWeb } from '@renderer/lib/platform'
+import { useHostPlatform } from '@renderer/lib/host-platform'
+import { isWeb } from '@renderer/lib/platform'
 import { limitLevel, LIMIT_TEXT } from '@renderer/lib/plan-limit'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { signIn, useAccountStore } from '@renderer/stores/account'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { canChange } from '@renderer/stores/sharing'
-import {
-  CONFIRM,
-  ControlError,
-  Masked,
-  Pill,
-  SetButton,
-  SetInput,
-  SettingSwitch,
-  Skel,
-} from './controls'
+import { CONFIRM, ControlError, Masked, Pill, SetButton, SetInput, SettingSwitch } from './controls'
 import { useCloudOffHere } from './use-cloud-off-here'
-import { BlockLine, EmptyCard, ItemLine, Notice, RowText, Thing } from './rows'
+import { BlockLine, EmptyCard, ItemLine, Notice, PendingCard, RowText, Thing } from './rows'
 
 type Failure = Extract<SharingResult, { failed: string }>
 
@@ -71,15 +63,7 @@ export function NoSharing() {
 
 /** The account's place while the web client has not heard whether its host publishes. */
 export function SharingPending() {
-  return (
-    <div className="ui-sg-card k-pending">
-      <div className="ui-sg-row">
-        <Thing mark={<Skel width={24} className="k-skel--mark" />} name={<Skel width={160} />}>
-          <Skel width={220} />
-        </Thing>
-      </div>
-    </div>
-  )
+  return <PendingCard />
 }
 
 /**
@@ -271,7 +255,7 @@ function ConnectForm({ focus }: { focus: boolean }) {
   const { t } = useTranslation(['settings', 'artifacts'])
   const onHost = useHostContext()
   // The token is kept on the host, encrypted where its system has a keyring.
-  const keyring = ['darwin', 'win32'].includes(hostPlatform())
+  const keyring = ['darwin', 'win32'].includes(useHostPlatform())
   const hidden = useSettingsStore((s) => s.settings.privacy.hideAccount)
   const [token, setToken] = useState('')
   const [checking, setChecking] = useState(false)

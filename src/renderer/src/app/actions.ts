@@ -3,14 +3,19 @@ import {
   type ReturnedMessage,
   type SessionSummary,
 } from '@shared/agent-host'
+import type { BrowserElementAnnotation } from '@shared/browser'
+import type { PluginMentionRef } from '@shared/plugin-refs'
 import { stripLegacyBotContext, type AgentId, type UserContent } from '@shared/thread'
 import {
   clearDraft,
   draftedSessions,
   flushDraft,
   NEW_SESSION_DRAFT,
+  newSessionDraftId,
   readDraft,
   writeDraft,
+  type DelegateTarget,
+  type DraftQuote,
 } from '@renderer/features/session/composer/drafts'
 import {
   draftArtifactAttachments,
@@ -27,6 +32,22 @@ import {
   setDraftBrowserAnnotations,
   splitBrowserAnnotationsPrompt,
 } from '@renderer/features/session/composer/browser-annotations'
+import {
+  draftDelegateTarget,
+  restoreDraftDelegateTarget,
+  setDraftDelegateTarget,
+} from '@renderer/features/session/composer/delegation'
+import {
+  draftQuotes,
+  restoreDraftQuotes,
+  serializeComposerQuotes,
+  setDraftQuotes,
+} from '@renderer/features/session/composer/draft-quotes'
+import {
+  draftMentions,
+  restoreDraftMentions,
+  setDraftMentions,
+} from '@renderer/features/session/composer/plugin-mentions'
 import {
   attachmentContent,
   contentAttachments,
@@ -78,6 +99,7 @@ import {
   type TerminalState,
 } from '@renderer/stores/terminals'
 import { allPanes, isSplit, paneWithSession } from '@renderer/features/split/layout'
+import { newSessionPaneDraft } from '@renderer/features/split/new-session-project'
 import { focusSession, forgetSession } from '@renderer/stores/threads'
 import {
   chooseNewSessionHost,
@@ -95,6 +117,18 @@ import { emitAppEvent } from './events'
 import { goneHosts, hostListed } from './host-sessions'
 import { writeSlug } from '@renderer/stores/worktree-choice'
 
+/** Identifies the New session draft that originated a session's first prompt. */
+export interface SubmittedNewSessionDraft {
+  /** Scoped New session draft key in `drafts.ts`. */
+  draft: string
+  /**
+   * The user's composed draft text (with attached artifact refs, without synthetic prompt wrappers
+   * such as AI workflow-generation instructions) used to verify and clear the draft on launch and
+   * restore it cleanly if creation fails.
+   */
+  text: string
+}
+
 /** A session being created: shown in place of the thread until `session/new` answers. */
 export interface PendingSession {
   /** The pane that showed New session and shows the session, wherever the focus goes. */
@@ -110,6 +144,10 @@ export interface PendingSession {
   options: OptionValues | null
   /** The role New session chose, by its reference. */
   role?: string
+  /** New session draft metadata captured when the session was started, kept across retries. */
+  submittedDraft?: SubmittedNewSessionDraft | null
+  /** Wall-clock timestamp when creation started, for the elapsed timer. */
+  startedAt: number
   error: { message: string; code: string | null } | null
 }
 
@@ -199,19 +237,29 @@ function newSessionStart(
 const promptText = (content: readonly UserContent[]): string =>
   content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n\n')
 
+/** Draft key for the currently shown or remembered New session target. */
+export function currentNewSessionDraft(): string {
+  const { main, newSessionDraft, projectPath } = useViewStore.getState()
+  const projects = useProjectsStore.getState().projects
+  const view = main.kind === 'new' ? { ...main, projectPath } : newSessionDraft
+  if (view?.kind === 'new') return newSessionPaneDraft(view, projectPath, projects)
+  return newSessionDraftId({ projectPath })
+}
+
 /**
  * Whether New session's draft still is this first message, its text and its attachments; one that
  * could not be added is left out of the message, so it is left out here too.
  */
-function draftIsPrompt(prompt: readonly UserContent[]): boolean {
+function draftIsPrompt(
+  prompt: readonly UserContent[],
+  draft: string,
+  expectedText: string = promptText(prompt),
+): boolean {
   const ids = contentAttachments(prompt).map((a) => a.id)
-  const items = draftAttachments(NEW_SESSION_DRAFT).filter((item) => item.status !== 'failed')
-  const composed = formatAttachedArtifactsPrompt(
-    readDraft(NEW_SESSION_DRAFT),
-    draftArtifactAttachments(NEW_SESSION_DRAFT),
-  )
+  const items = draftAttachments(draft).filter((item) => item.status !== 'failed')
+  const composed = formatAttachedArtifactsPrompt(readDraft(draft), draftArtifactAttachments(draft))
   return (
-    composed.trim() === promptText(prompt).trim() &&
+    composed.trim() === expectedText.trim() &&
     items.length === ids.length &&
     items.every((item, i) => item.attachment?.id === ids[i])
   )
@@ -253,9 +301,20 @@ export async function createSession(
   worktree: { base: string; branch?: string; repositories?: string[] } | null = null,
   role: string | null = null,
   targetHostId: string | null = null,
+  submittedDraft: SubmittedNewSessionDraft | null = null,
 ): Promise<void> {
   const hostId =
     projectPath !== null ? hostOfPath(projectPath) : parentId ? sessionHost(parentId) : targetHostId
+  const draftKey =
+    submittedDraft?.draft ??
+    newSessionDraftId({
+      projectPath,
+      noProject: !parentId && projectPath === null,
+      hostId,
+      parentId,
+    })
+  const expectedDraftText = submittedDraft?.text ?? (prompt !== null ? promptText(prompt) : '')
+  const startedAt = Date.now()
   usePendingSession.setState({
     pending: {
       paneId,
@@ -266,6 +325,8 @@ export async function createSession(
       prompt,
       options,
       ...(role ? { role } : {}),
+      ...(submittedDraft ? { submittedDraft } : {}),
+      startedAt,
       error: null,
     },
   })
@@ -280,13 +341,26 @@ export async function createSession(
   let held: DraftAttachment[] | null = null
   let heldText = ''
   let heldArtifacts: readonly AttachedArtifact[] = []
-  if (prompt !== null && draftIsPrompt(prompt)) {
-    heldText = readDraft(NEW_SESSION_DRAFT)
-    held = draftAttachments(NEW_SESSION_DRAFT)
-    heldArtifacts = draftArtifactAttachments(NEW_SESSION_DRAFT)
-    clearDraft(NEW_SESSION_DRAFT)
-    setDraftAttachments(NEW_SESSION_DRAFT, [])
-    setDraftArtifactAttachments(NEW_SESSION_DRAFT, [])
+  let heldMentions: readonly PluginMentionRef[] = []
+  let heldQuotes: readonly DraftQuote[] = []
+  let heldBrowserAnnotations: readonly BrowserElementAnnotation[] = []
+  let heldDelegateTarget: DelegateTarget | null = null
+  if (prompt !== null && draftIsPrompt(prompt, draftKey, expectedDraftText)) {
+    heldText = readDraft(draftKey)
+    held = draftAttachments(draftKey)
+    heldArtifacts = draftArtifactAttachments(draftKey)
+    heldMentions = draftMentions(draftKey)
+    heldQuotes = draftQuotes(draftKey)
+    heldBrowserAnnotations = draftBrowserAnnotations(draftKey)
+    heldDelegateTarget = draftDelegateTarget(draftKey)
+    setDraftAttachments(draftKey, [])
+    setDraftArtifactAttachments(draftKey, [])
+    setDraftMentions(draftKey, [])
+    setDraftQuotes(draftKey, [])
+    setDraftBrowserAnnotations(draftKey, [])
+    setDraftDelegateTarget(draftKey, null)
+    clearDraft(draftKey)
+    emitAppEvent({ kind: 'draft-written', draft: draftKey })
   }
   try {
     const language = i18n.language || undefined
@@ -330,19 +404,25 @@ export async function createSession(
     // since a quit can close the window before a later write. The tiles it left with keep their
     // pixel sizes; a retry that left a draft written since alone puts back only into an empty one.
     if (prompt !== null && held) {
-      putBackDraft(NEW_SESSION_DRAFT, heldText, held)
+      restoreDraftQuotes(draftKey, heldQuotes)
+      putBackDraft(draftKey, heldText, held)
+      restoreDraftMentions(draftKey, heldMentions)
       if (heldArtifacts.length > 0) {
-        restoreDraftArtifactAttachments(NEW_SESSION_DRAFT, heldArtifacts)
+        restoreDraftArtifactAttachments(draftKey, heldArtifacts)
       }
-    } else if (prompt !== null && draftIsEmpty()) {
-      const raw = promptText(prompt)
+      restoreDraftBrowserAnnotations(draftKey, heldBrowserAnnotations)
+      restoreDraftDelegateTarget(draftKey, heldDelegateTarget)
+      flushDraft(draftKey)
+    } else if (prompt !== null && draftIsEmpty(draftKey)) {
+      const raw = expectedDraftText
       const parsed = splitAttachedArtifactsPrompt(raw)
-      writeDraft(NEW_SESSION_DRAFT, parsed ? parsed.text : raw)
+      writeDraft(draftKey, parsed ? parsed.text : raw)
       if (parsed && parsed.artifacts.length > 0) {
-        restoreDraftArtifactAttachments(NEW_SESSION_DRAFT, parsed.artifacts)
+        restoreDraftArtifactAttachments(draftKey, parsed.artifacts)
       }
-      restoreAttachments(NEW_SESSION_DRAFT, prompt)
-      flushDraft(NEW_SESSION_DRAFT)
+      restoreAttachments(draftKey, prompt)
+      flushDraft(draftKey)
+      emitAppEvent({ kind: 'draft-written', draft: draftKey })
     }
     // Deleted, or its project removed, while it started: nothing is left to show.
     if (removedWhileStarting(error)) {
@@ -362,6 +442,8 @@ export async function createSession(
         prompt,
         options,
         ...(role ? { role } : {}),
+        ...(submittedDraft ? { submittedDraft } : {}),
+        startedAt,
         error: { message: errorMessage(error), code: errorCode(error) },
       },
     })
@@ -417,6 +499,7 @@ export async function putBackRewound(sessionId: string): Promise<void> {
   writeDraft(sessionId, parsedBrowser ? parsedBrowser.text : afterArtifacts)
   setDraftArtifactAttachments(sessionId, parsedArtifacts ? parsedArtifacts.artifacts : [])
   setDraftBrowserAnnotations(sessionId, parsedBrowser ? parsedBrowser.annotations : [])
+  setDraftQuotes(sessionId, [])
   resetAttachments(sessionId, draft)
   flushDraft(sessionId)
   emitAppEvent({ kind: 'draft-written', draft: sessionId })
@@ -431,14 +514,18 @@ export async function retryTurn(sessionId: string, content: readonly UserContent
   const ids = new Set(contentAttachments(content).map((a) => a.id))
   const items = draftAttachments(sessionId)
   const composed = formatAttachedArtifactsPrompt(
-    formatBrowserAnnotationsPrompt(readDraft(sessionId), draftBrowserAnnotations(sessionId)),
+    formatBrowserAnnotationsPrompt(
+      serializeComposerQuotes(readDraft(sessionId), draftQuotes(sessionId)),
+      draftBrowserAnnotations(sessionId),
+    ),
     draftArtifactAttachments(sessionId),
   )
   if (draftIsEmpty(sessionId) || composed.trim() !== promptText(content).trim()) return
   if (!items.every((item) => item.attachment && ids.has(item.attachment.id))) return
-  clearDraft(sessionId)
   setDraftArtifactAttachments(sessionId, [])
   setDraftBrowserAnnotations(sessionId, [])
+  setDraftQuotes(sessionId, [])
+  clearDraft(sessionId)
   releaseResent(sessionId, content)
   emitAppEvent({ kind: 'draft-written', draft: sessionId })
 }
@@ -463,7 +550,7 @@ export async function takeReturnedMessages(
     return
   }
   for (const { sessionId, content } of messages) {
-    const draft = sessionId ?? NEW_SESSION_DRAFT
+    const draft = sessionId ?? currentNewSessionDraft()
     const raw = stripLegacyBotContext(promptText(content))
     const parsedArtifacts = splitAttachedArtifactsPrompt(raw)
     const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : raw
@@ -497,6 +584,8 @@ export function startNewSession(
   worktree: { base: string; branch?: string; repositories?: string[] } | null = null,
   role: string | null = null,
   hostId: string | null = null,
+  paneId?: string | null,
+  submittedDraft: SubmittedNewSessionDraft | null = null,
 ): Promise<void> {
   const { main } = useViewStore.getState()
   const parent =
@@ -511,9 +600,11 @@ export function startNewSession(
         prompt,
         options,
         preparedId,
-        undefined,
+        paneId ?? undefined,
         null,
         role,
+        null,
+        submittedDraft,
       )
     : createSession(
         agentId,
@@ -522,10 +613,11 @@ export function startNewSession(
         prompt,
         options,
         preparedId,
-        undefined,
+        paneId ?? undefined,
         worktree,
         role,
         hostId,
+        submittedDraft,
       )
 }
 
@@ -572,6 +664,7 @@ export function retryPendingSession(): void {
       null,
       pending.role ?? null,
       pending.hostId ?? null,
+      pending.submittedDraft ?? null,
     )
   }
 }
@@ -671,6 +764,26 @@ export async function renameSession(sessionId: string, title: string | null): Pr
 }
 
 /**
+ * Regenerates a session's title with the host's configured lightweight model using its latest
+ * conversation context and the client's current UI language.
+ */
+export async function regenerateSessionTitle(sessionId: string): Promise<string | null> {
+  const store = useSessionsStore.getState()
+  if (store.regeneratingTitles[sessionId]) return null
+  store.setRegeneratingTitle(sessionId, true)
+  const language = i18n.language || undefined
+  try {
+    const result = await host('sessions.regenerateTitle', {
+      sessionId,
+      ...(language ? { language } : {}),
+    })
+    return result.title
+  } finally {
+    useSessionsStore.getState().setRegeneratingTitle(sessionId, false)
+  }
+}
+
+/**
  * Deletes the session and its descendants. Its row leaves at once, and its view with it through
  * `followShownSession`; the host deletes it behind, and a failure brings it back.
  */
@@ -690,9 +803,10 @@ export async function deleteSession(
   settle(true)
   for (const id of removed) {
     forgetSession(id)
-    clearDraft(id)
     setDraftArtifactAttachments(id, [])
     setDraftBrowserAnnotations(id, [])
+    setDraftQuotes(id, [])
+    clearDraft(id)
     dropAttachments(id)
     closeSessionInSplit(id)
   }
@@ -702,9 +816,10 @@ export async function deleteSession(
 export function sessionRemoved(sessionId: string): void {
   useSessionsStore.getState().remove(sessionId)
   forgetSession(sessionId)
-  clearDraft(sessionId)
   setDraftArtifactAttachments(sessionId, [])
   setDraftBrowserAnnotations(sessionId, [])
+  setDraftQuotes(sessionId, [])
+  clearDraft(sessionId)
   dropAttachments(sessionId)
   closeSessionInSplit(sessionId)
 }

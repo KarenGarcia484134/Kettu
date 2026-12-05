@@ -42,6 +42,7 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   stageRewind?: Optional<'stageRewind'>
   unstageRewind?: Optional<'unstageRewind'>
   stopTask?: Optional<'stopTask'>
+  cancelTaskPrompt?: Optional<'cancelTaskPrompt'>
   taskOutput?: Optional<'taskOutput'>
   sideQuestion?: Optional<'sideQuestion'>
   injectHistory?: Optional<'injectHistory'>
@@ -51,7 +52,7 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
   readContext?: Optional<'readContext'>
   readContextEstimates?: Optional<'readContextEstimates'>
   protected readonly held: C
-  private open: C | null = null
+  protected open: C | null = null
   private opening: Promise<C> | null = null
   private appVersion = ''
   /** Which connection runs each session the host opened through this one. */
@@ -79,6 +80,9 @@ export class FolderConnections<C extends AgentConnection> implements AgentConnec
     if (held.stageRewind) this.stageRewind = (id, ...a) => this.of(id).stageRewind!(id, ...a)
     if (held.unstageRewind) this.unstageRewind = (id, ...a) => this.of(id).unstageRewind!(id, ...a)
     if (held.stopTask) this.stopTask = (id, ...a) => this.of(id).stopTask!(id, ...a)
+    if (held.cancelTaskPrompt) {
+      this.cancelTaskPrompt = (id, ...a) => this.of(id).cancelTaskPrompt!(id, ...a)
+    }
     if (held.taskOutput) this.taskOutput = (id, ...a) => this.of(id).taskOutput!(id, ...a)
     if (held.sideQuestion) this.sideQuestion = (id, ...a) => this.of(id).sideQuestion!(id, ...a)
     if (held.injectHistory) this.injectHistory = (id, ...a) => this.of(id).injectHistory!(id, ...a)

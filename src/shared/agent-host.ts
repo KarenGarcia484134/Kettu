@@ -22,8 +22,15 @@ import type { DeviceAccessDecision } from './device-agent'
 import type { SshAccessLease, SshLeaseDurationMinutes, SshTestResult } from './ssh-vault'
 import type { GenUiState } from './genui'
 import type { ArtifactChanges } from './artifact-changes'
+import type { OfficeSummary } from './artifact-office-file'
 import type { ArtifactConsentAsk, ArtifactConsentRow, RuntimeAnswer } from './artifact-capabilities'
-import type { ArtifactContent, ArtifactSession, ArtifactSummary, VersionSummary } from './artifacts'
+import type {
+  ArtifactContent,
+  ArtifactSession,
+  ArtifactSummary,
+  ArtifactWritingPlace,
+  VersionSummary,
+} from './artifacts'
 import type { CommentAnchor, CommentThread } from './artifact-comments'
 import type { CanvasEvent, CanvasState } from './artifact-canvas'
 import type { CanvasOp } from './canvas-doc'
@@ -31,6 +38,7 @@ import type { ParamValue } from './artifact-params'
 import type { ArtifactPosition } from './artifact-positions'
 import type { PreviewStyle } from './artifact-runtime/page-messages'
 import type { ArtifactExportFormat, ArtifactTypeInfo } from './artifact-types'
+import type { SheetResults } from './artifact-sheet'
 import type {
   BotAvatarMimeType,
   BotChannelBinding,
@@ -264,6 +272,7 @@ import type {
   CommandOrigin,
   StopReason,
   ThreadEntry,
+  ToolEntry,
   ToolKind,
   UserContent,
 } from './thread'
@@ -1029,6 +1038,33 @@ export interface EnvironmentInfo {
   npmPath: string | null
 }
 
+/** How a project or No project group orders its top-level sessions and tasks. */
+export const SESSION_SORT_MODES = ['activity', 'created', 'name', 'custom'] as const
+export type SessionSortMode = (typeof SESSION_SORT_MODES)[number]
+
+/** How the sidebar's Pinned group orders its pinned sessions and tasks. */
+export const PINNED_SESSION_SORT_MODES = ['pin', ...SESSION_SORT_MODES] as const
+export type PinnedSessionSortMode = (typeof PINNED_SESSION_SORT_MODES)[number]
+
+/** Maximum number of row IDs kept in a single custom session order list. */
+export const MAX_SESSION_ORDER = 5000
+
+/** Maximum number of pinned folder keys kept in the custom pinned project order list. */
+export const MAX_PINNED_PROJECT_ORDER = 500
+
+/** Key representing the local host's No project group in `pinnedProjectOrder`. */
+export const PINNED_NO_PROJECT_KEY = 'no-project'
+
+export function isSessionSortMode(value: unknown): value is SessionSortMode {
+  return typeof value === 'string' && (SESSION_SORT_MODES as readonly string[]).includes(value)
+}
+
+export function isPinnedSessionSortMode(value: unknown): value is PinnedSessionSortMode {
+  return (
+    typeof value === 'string' && (PINNED_SESSION_SORT_MODES as readonly string[]).includes(value)
+  )
+}
+
 export interface Project {
   path: string
   name: string
@@ -1050,6 +1086,10 @@ export interface Project {
   // Its place in the host's order: null until the user moves a project there, absent on hosts
   // that cannot reorder projects. `projects.list` already gives them in this order.
   order?: number | null
+  /** How this project's sessions and tasks are ordered; absent on hosts that lack session sorting. */
+  sessionSort?: SessionSortMode
+  /** Ordered row IDs (sessions and tasks) kept for `custom` sort (absent until custom-ordered). */
+  sessionOrder?: string[]
   /**
    * The project folder, the repositories found inside it and the added folders, each once; the
    * project's repositories are the ones with `git`. Absent on older hosts and until the host has
@@ -1118,6 +1158,19 @@ export interface ProjectAddRepositoryResult {
 /** The sidebar's No project group, which holds the sessions started without a project. */
 export interface NoProject {
   pinnedAt: number | null
+  /** How the No project group's sessions are ordered; absent on older hosts. */
+  sessionSort?: SessionSortMode
+  /** Ordered row IDs kept for the No project group's `custom` sort. */
+  sessionOrder?: string[]
+  /** How the Pinned group's sessions and tasks are ordered; absent on older hosts. */
+  pinnedSessionSort?: PinnedSessionSortMode
+  /** Ordered row IDs kept for the Pinned group's `custom` sort. */
+  pinnedSessionOrder?: string[]
+  /**
+   * Ordered pinned folder keys (project paths or No project keys) once the user reorders the
+   * Pinned group; null until reordered, absent on older hosts that cannot reorder pinned projects.
+   */
+  pinnedProjectOrder?: string[] | null
 }
 
 export type SessionAttention = 'none' | 'permission' | 'unread' | 'error'
@@ -1201,8 +1254,8 @@ export interface SessionSummary {
   phase?: TurnPhase['phase'] | null
   // How its last turn ended; null while a turn runs and before any ended; absent from older hosts
   lastTurn?: LastTurn | null
-  // What runs on after its turn ended; null while a turn runs or nothing does; absent from older
-  // hosts
+  // Background work currently running for this session (between turns and during active turns);
+  // null when nothing runs in the background; absent from older hosts
   stillRunning?: StillRunning | null
   // Set on a Bot's session between turns while sub-sessions it started, its subagents or reports
   // owed to it still run, so its work is not done yet; absent otherwise and from older hosts
@@ -1213,10 +1266,10 @@ export interface SessionSummary {
 }
 
 /**
- * What a session's agent still runs between turns, by its own reports: the background tasks the
- * session board lists and the subagents at work. Agents that list no tasks count subagents alone,
- * or mark `unnamed` when waiting on background work without listed commands or sub-agents (such
- * as scheduled timers).
+ * What a session's agent currently runs in the background, by its own reports: the background
+ * tasks the session board lists and the subagents at work. Agents that list no tasks count
+ * subagents alone, or mark `unnamed` when idle-waiting on background work without listed commands
+ * or sub-agents (such as scheduled timers).
  */
 export interface StillRunning {
   commands: number
@@ -1851,6 +1904,19 @@ export interface HostContract {
   'projects.pin': { params: { path: string | null; pinned: boolean }; result: void }
   // Puts a project just before another of the same host, or last with a null `before`.
   'projects.move': { params: { path: string; before: string | null }; result: void }
+  // Saves the custom order of pinned projects and No project groups in the sidebar's Pinned group.
+  'projects.setPinnedOrder': { params: { order: string[] }; result: void }
+  // Updates how a project, No project (`path: null`), or the Pinned group (`pinned: true`)
+  // sorts its sessions and tasks, optionally saving a custom row order.
+  'projects.setSessionSort': {
+    params: {
+      path?: string | null
+      pinned?: boolean
+      sort: PinnedSessionSortMode
+      order?: string[]
+    }
+    result: void
+  }
   'projects.noProject': { params: void; result: NoProject }
   // How the project names and prepares its sessions' worktrees.
   'projects.worktreeSettings': { params: { path: string }; result: ProjectWorktreeSettings }
@@ -1939,6 +2005,7 @@ export interface HostContract {
   'bots.show': { params: { botId: string | null }; result: void }
   'bots.create': { params: BotDraft; result: BotView }
   'bots.update': { params: { botId: string; changes: BotChanges }; result: BotView }
+  /** Deletes a Bot along with all of its main and work sessions (`keepSessions` is accepted for legacy clients and ignored). */
   'bots.delete': { params: { botId: string; keepSessions?: boolean }; result: void }
   'bots.setPaused': { params: { botId: string; paused: boolean }; result: BotView }
   'bots.sendMain': {
@@ -1982,9 +2049,13 @@ export interface HostContract {
       entryId: string
       decision: 'confirm' | 'decline'
       keepSessions?: boolean
+      /** Set when the user edited the proposal on New Bot and created it there. */
+      createdBotId?: string
     }
     result: void
   }
+  /** Marks the named idle Bots dismissed until they work and go idle for 30 days again. */
+  'bots.dismissIdle': { params: { botIds: string[] }; result: { dismissed: number } }
   'bots.uploadAvatar': {
     params: {
       botId: string
@@ -2012,6 +2083,11 @@ export interface HostContract {
   }
   /** Detaches a single Bot work session and promotes it to a regular user project session. */
   'bots.detachSession': { params: { sessionId: string }; result: { ok: boolean } }
+  /** Stops a Bot work session and copies its full conversation into a new user session in the project. */
+  'bots.copyAsMySession': {
+    params: { sessionId: string }
+    result: { session: SessionSummary; hostId: string | null }
+  }
   /** Lists all installed Bot channel plugins with shared config and live connection status. */
   'bots.channelsList': { params: void; result: BotChannelView[] }
   /** Updates host-level shared config (enabled, defaultBotId, ownerIds, group rules) for a channel plugin. */
@@ -2540,6 +2616,38 @@ export interface HostContract {
     params: { sessionId: string; cascade?: boolean }
     result: RemoteToolStopResult
   }
+  /** Internal tool/Bot archive RPC for remote work sessions without bypassing user read-only guards. */
+  'sessions.toolArchive': {
+    params: { sessionId: string; subSessions?: boolean }
+    result: void
+  }
+  /** Internal tool/Bot rename RPC for remote work sessions without bypassing user read-only guards. */
+  'sessions.toolRename': {
+    params: { sessionId: string; title: string | null }
+    result: void
+  }
+  /** Internal Bot RPC forwarding a Bot or escalated user decision back to a remote work session. */
+  'sessions.toolRespondPermission': {
+    params: {
+      sessionId: string
+      requestId: string
+      optionId?: string
+      note?: string
+      answers?: QuestionAnswer[]
+      values?: FormValues
+    }
+    result: { permissionResult: NonNullable<ToolEntry['permissionResult']> }
+  }
+  /** Copies a local Bot work session into a normal user session in the same project, stopping the original. */
+  'sessions.copyBotWork': {
+    params: { sessionId: string }
+    result: { session: SessionSummary }
+  }
+  /** Permanently deletes a local Bot work session without bypassing user read-only guards for regular callers. */
+  'sessions.deleteBotWork': {
+    params: { sessionId: string }
+    result: void
+  }
   // 主机侧统一手动跨机委派入口（收编原前端 localStorage 跨机委派逻辑）。
   'sessions.dispatchRemote': {
     params: RemoteDispatchParams
@@ -2566,7 +2674,18 @@ export interface HostContract {
     params: { sessionId: string; command: string; notify: boolean }
     result: { terminalId: string; notified: boolean }
   }
-  'sessions.unqueue': { params: { sessionId: string; itemId: string }; result: void }
+  'sessions.unqueue': {
+    params: { sessionId: string; itemId: string; holdForUndo?: boolean }
+    result: void
+  }
+  'sessions.restoreUnqueued': {
+    params: { sessionId: string; itemId: string }
+    result: { restored: boolean }
+  }
+  'sessions.discardUnqueued': {
+    params: { sessionId: string; itemId: string }
+    result: void
+  }
   'sessions.steer': { params: { sessionId: string; itemId: string }; result: void }
   // Steers where the agent can; otherwise stops the turn and sends the prompt as the next one.
   'sessions.sendNow': { params: { sessionId: string; itemId: string }; result: void }
@@ -2593,6 +2712,12 @@ export interface HostContract {
   }
   // title null: back to the agent's title.
   'sessions.rename': { params: { sessionId: string; title: string | null }; result: void }
+  // Regenerates the session's title with the configured lightweight model from its conversation
+  // context in `language` (or the host's UI language when omitted), overriding any previous title.
+  'sessions.regenerateTitle': {
+    params: { sessionId: string; language?: string }
+    result: { title: string }
+  }
   'sessions.close': { params: { sessionId: string }; result: void }
   'sessions.pin': { params: { sessionId: string; pinned: boolean }; result: void }
   /**
@@ -2837,6 +2962,7 @@ export interface HostContract {
   }
   // `dayStarts`: the periods to sum, local days or a day's hours, as n + 1 ascending boundaries.
   // `clock`: a range to sum by hour of the day as well.
+  // `model` / `project`: optional drill-down filters ('' stands for unknown model / no project).
   'usage.summary': {
     params: {
       dayStarts: number[]
@@ -2844,6 +2970,8 @@ export interface HostContract {
       to: number
       scope: UsageScope
       clock?: ClockRequest
+      model?: string
+      project?: string
     }
     result: UsageSummary
   }
@@ -2888,6 +3016,36 @@ export interface HostContract {
     result: { changes: ArtifactChanges | null }
   }
   'artifacts.rename': { params: { id: string; title: string }; result: void }
+  // A document's version written into its project as `path`, a `.md` file relative to the
+  // project, with its pictures under `images/` beside it; `conflict` when a file is there and
+  // `replace` is false. With `sync`, every later version is written there too. The answer is the
+  // path written.
+  'artifacts.saveToProject': {
+    params: { id: string; version: number; path: string; sync: boolean; replace: boolean }
+    result: { path: string }
+  }
+  // Stops writing new versions to the file `projectFile` names, or `officeFile`; the file stays.
+  'artifacts.stopSync': { params: { id: string }; result: void }
+  // A Word, PowerPoint, Excel or CSV file of the project at `projectPath` opened as a document,
+  // slides or sheet artifact in that project, linked to the file as its `officeFile`; with `sync`
+  // every version is written back to it. The answer is the new artifact.
+  'artifacts.openOfficeFile': {
+    params: { projectPath: string; path: string; sync: boolean }
+    result: { id: string }
+  }
+  // What an Office file of the project at `projectPath` holds, counted by the conversion
+  // `artifacts.openOfficeFile` runs, so the user sees what comes in before it is opened.
+  'artifacts.officeSummary': {
+    params: { projectPath: string; path: string }
+    result: OfficeSummary
+  }
+  // A version written over the `officeFile` it was opened from, in that file's format; `sync` and
+  // `ask` change how later saves go where given. The answer is the path written. A file changed
+  // outside Kettu since it was opened or last written is `conflict` unless `replace`.
+  'artifacts.saveBack': {
+    params: { id: string; version: number; sync?: boolean; ask?: boolean; replace?: boolean }
+    result: { path: string }
+  }
   // Permanently only from Recently deleted.
   'artifacts.delete': { params: { id: string; permanently?: boolean }; result: void }
   'artifacts.undelete': { params: { id: string }; result: void }
@@ -2962,6 +3120,12 @@ export interface HostContract {
     params: { id: string; ops: CanvasOp[]; client: string; clientSeq: number }
     result: { seq: number }
   }
+  // Converts an old canvas, still one `index.html`, into the canvas format as a new version;
+  // `from` is the version converted, null when it already was a canvas document.
+  'artifacts.canvasConvert': {
+    params: { id: string }
+    result: { version: number; from: number | null }
+  }
   // The user's direct edit of one element as a new version; `conflict` when the file changed since
   // `baseVersion`. `style` sets properties of its start tag's style; `text` replaces the text of an
   // element that holds text alone.
@@ -2992,7 +3156,15 @@ export interface HostContract {
   // A typed version converted on the host to one of its type's formats: one file, or Markdown with
   // its pictures under their paths. A deck's PDF is printed by a desktop app instead.
   'artifacts.export': {
-    params: { id: string; version: number; format: ArtifactExportFormat }
+    // `sheet`: for CSV, the workbook's sheet to write, from 0; the first when left out. `results`:
+    // a workbook's formula cells' results as a viewer worked them out, checked against the version.
+    params: {
+      id: string
+      version: number
+      format: ArtifactExportFormat
+      sheet?: number
+      results?: SheetResults
+    }
     result: { title: string; files: { path: string; bytes: ArrayBuffer }[] }
   }
   // A desktop app's side of the browser calls the host sent its port, as main's is for the host's
@@ -3356,6 +3528,8 @@ export const HOST_METHODS = [
   'projects.touch',
   'projects.pin',
   'projects.move',
+  'projects.setPinnedOrder',
+  'projects.setSessionSort',
   'projects.noProject',
   'projects.worktreeSettings',
   'projects.setWorktreeSettings',
@@ -3425,12 +3599,19 @@ export const HOST_METHODS = [
   'sessions.toolSend',
   'sessions.botSend',
   'sessions.toolStop',
+  'sessions.toolArchive',
+  'sessions.toolRename',
+  'sessions.toolRespondPermission',
+  'sessions.copyBotWork',
+  'sessions.deleteBotWork',
   'sessions.dispatchRemote',
   'sessions.context',
   'sessions.contextEstimates',
   'sessions.queue',
   'sessions.runCommand',
   'sessions.unqueue',
+  'sessions.restoreUnqueued',
+  'sessions.discardUnqueued',
   'sessions.steer',
   'sessions.sendNow',
   'sessions.resumeQueue',
@@ -3441,6 +3622,7 @@ export const HOST_METHODS = [
   'sessions.mcpServers',
   'sessions.mcpServer',
   'sessions.rename',
+  'sessions.regenerateTitle',
   'sessions.close',
   'sessions.pin',
   'sessions.archive',
@@ -3477,12 +3659,14 @@ export const HOST_METHODS = [
   'bots.moveIn',
   'bots.archiveDone',
   'bots.answerChange',
+  'bots.dismissIdle',
   'bots.uploadAvatar',
   'bots.readAvatar',
   'bots.listTargets',
   'bots.checkFolder',
   'bots.handoff',
   'bots.detachSession',
+  'bots.copyAsMySession',
   'bots.channelsList',
   'bots.channelConfigure',
   'bots.channelBind',
@@ -3628,6 +3812,11 @@ export const HOST_METHODS = [
   'artifacts.versions',
   'artifacts.changes',
   'artifacts.rename',
+  'artifacts.saveToProject',
+  'artifacts.stopSync',
+  'artifacts.openOfficeFile',
+  'artifacts.officeSummary',
+  'artifacts.saveBack',
   'artifacts.delete',
   'artifacts.undelete',
   'artifacts.restoreVersion',
@@ -3649,6 +3838,7 @@ export const HOST_METHODS = [
   'artifacts.setParams',
   'artifacts.canvas',
   'artifacts.canvasOps',
+  'artifacts.canvasConvert',
   'artifacts.runtime',
   'artifacts.consent',
   'artifacts.consents',
@@ -3769,6 +3959,11 @@ export type HostEvent =
   | { type: 'artifacts.version'; id: string; version: number }
   // To every port: the owner's seen version of the artifact moved, as `artifacts.seen` recorded it.
   | { type: 'artifacts.seen'; id: string; version: number }
+  // Syncing an Office file stopped on its own: the file changed outside Kettu
+  | { type: 'artifacts.syncStopped'; id: string; path: string }
+  // To every port: where agents write the artifact now, null once none does. Hearing it does not
+  // count as showing the artifact.
+  | { type: 'artifacts.writing'; id: string; writing: ArtifactWritingPlace | null }
   // `clients` are the other clients showing it, as `session.viewers` names them for the receiver.
   | {
       type: 'artifacts.activity'
@@ -3801,6 +3996,7 @@ export type HostEvent =
   | { type: 'bot.removed'; botId: string }
   | { type: 'bot.request'; request: BotRequest } // Dispatched work or offline pending item updated
   | { type: 'bot.channelsChanged'; channels: BotChannelView[] } // Plugin Bot channel states or config changed
+  | { type: 'bot.targetsChanged' } // This computer's target metadata (such as its display name) changed
   // To the port of the desktop app that sent the turn: a call for its main to run on the session's
   // page, answered by `browser.answer`.
   | { type: 'browser.call'; call: BrowserDeviceCall }

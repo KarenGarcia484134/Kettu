@@ -4,6 +4,13 @@ import type { McpConfigSource } from '@shared/mcp-discovery'
 import { isStartMode, START_MODE_CHARS, takesStartMode } from '@shared/agents'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import {
+  isNotificationSoundPreset,
+  isNotificationSoundScenario,
+  normalizeNotificationSounds,
+  NOTIFICATION_SOUND_PRESETS,
+  NOTIFICATION_SOUND_TIMINGS,
+} from '@shared/notification-sounds'
+import {
   AGENT_NAME_CHARS,
   APP_ICONS,
   AUTO_EXPAND_DEPTHS,
@@ -19,11 +26,13 @@ import {
   normalizeAppIcon,
   isFontFamilyName,
   isLinkSite,
+  isSessionTitleConstraints,
   isSidebarPage,
   readSidebarOrder,
   readSidebarPages,
   LIGHT_MODEL_CHARS,
   MAX_LINK_SITES,
+  MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
   NEW_SESSION_LISTS,
   ONBOARDING_STEPS,
   RUNNING_SENDS,
@@ -142,6 +151,11 @@ const isVerboseUntil: Check = (value, path) =>
 
 const isAgentChoice: Check = (value, path) =>
   value === null || isAgentId(value) ? null : `"${path}" must be an agent id or null`
+
+const isSessionTitleConstraintsValue: Check = (value, path) =>
+  isSessionTitleConstraints(value)
+    ? null
+    : `"${path}" must be a single-line trimmed string of at most ${MAX_SESSION_TITLE_CONSTRAINTS_CHARS} characters without control characters`
 
 /** One of the three choices, a pinned one with an agent id and a model id and nothing else. */
 const isLightModel: Check = (value, path) => {
@@ -264,6 +278,25 @@ const isUserFonts: Check = (value, path) => {
   return null
 }
 
+const SOUND_PRESET_LIST = NOTIFICATION_SOUND_PRESETS.map((preset) => JSON.stringify(preset)).join(
+  ', ',
+)
+
+const isNotificationSoundMap: Check = (value, path) => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return `"${path}" must be an object`
+  }
+  for (const [scenario, preset] of Object.entries(value)) {
+    if (!isNotificationSoundScenario(scenario)) {
+      return `"${path}" names an unknown scenario "${scenario}"`
+    }
+    if (!isNotificationSoundPreset(preset)) {
+      return `"${path}.${scenario}" must be one of ${SOUND_PRESET_LIST}`
+    }
+  }
+  return null
+}
+
 const PAGES_LIST = SIDEBAR_PAGES.map((page) => JSON.stringify(page)).join(', ')
 
 /** Pages of the sidebar, each at most once. */
@@ -318,7 +351,10 @@ const SECTION_FIELDS = {
     promptSuggestions: isBoolean,
     continueAfterLimit: isBoolean,
     agentPasswords: isBoolean,
+    documentProjectFiles: isBoolean,
     lightModel: isLightModel,
+    localizeUpstreamTitles: isBoolean,
+    sessionTitleConstraints: isSessionTitleConstraintsValue,
     thinkingTranslationModel: isThinkingTranslationModel,
   },
   thread: {
@@ -328,6 +364,7 @@ const SECTION_FIELDS = {
     autoExpandTools: oneOf(...AUTO_EXPAND_TOOLS),
     autoExpandDepth: oneOf(...AUTO_EXPAND_DEPTHS),
     thoughtExpand: oneOf(...THOUGHT_EXPAND_MODES),
+    autoCollapseAfterTurn: isBoolean,
     confirmLinks: isBoolean,
     openLinksIn: oneOf('browser', 'session', 'ask'),
     alwaysOpenIn: isLinkSites,
@@ -359,6 +396,8 @@ const SECTION_FIELDS = {
     updates: isBoolean,
     planLimits: isBoolean,
     sound: isBoolean,
+    soundTiming: oneOf(...NOTIFICATION_SOUND_TIMINGS),
+    sounds: isNotificationSoundMap,
     badge: isBoolean,
     island: isBoolean,
   },
@@ -1471,11 +1510,18 @@ function holdForRemote(settings: SettingsFile): void {
   if (!settings.remote.relay && !hasOwn) settings.remote.direct.enabled = true
 }
 
-/** The direct connections as the remote host applies them: on as well while no relay is active. */
-export function effectiveDirect(settings: SettingsFile, signedIn: boolean): DirectSettings {
+/**
+ * The direct connections as the remote host applies them: held on while no usable relay is active
+ * (official relay requires sign-in; own relay requires both a saved relay and its access key).
+ */
+export function effectiveDirect(
+  settings: SettingsFile,
+  signedIn: boolean,
+  hasOwnRelayKey = false,
+): DirectSettings {
   const { enabled, relay, ownRelayEnabled, ownRelay, direct } = settings.remote
   const hasOfficial = relay && signedIn
-  const hasOwn = ownRelayEnabled && ownRelay !== null
+  const hasOwn = ownRelayEnabled && ownRelay !== null && hasOwnRelayKey
   const held = enabled && !hasOfficial && !hasOwn
   return held && !direct.enabled ? { ...direct, enabled: true } : direct
 }
@@ -1550,6 +1596,12 @@ export function mergeSettings(
   for (const section of FIELD_SECTIONS) {
     const changes = patch[section]
     if (changes) Object.assign(next[section], changes)
+  }
+  if (patch.notifications?.sounds) {
+    next.notifications.sounds = {
+      ...current.notifications.sounds,
+      ...patch.notifications.sounds,
+    }
   }
   const normalizedAppIcon = normalizeAppIcon(next.appearance.appIcon)
   if (normalizedAppIcon) next.appearance.appIcon = normalizedAppIcon
@@ -1905,6 +1957,7 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   }
   const normalizedAppIcon = normalizeAppIcon(settings.appearance.appIcon)
   if (normalizedAppIcon) settings.appearance.appIcon = normalizedAppIcon
+  settings.notifications.sounds = normalizeNotificationSounds(settings.notifications.sounds)
   if (raw.agents !== undefined) {
     if (!isRecord(raw.agents)) problems.push('"agents" must be an object')
     else {
@@ -2233,6 +2286,7 @@ function readStartModes(raw: unknown, problems: string[]): SettingsFile['startMo
 export function hostSettings(settings: SettingsFile, systemLocale: Locale): HostSettings {
   return {
     locale: resolveLocale(settings.general.language, systemLocale),
+    hostName: settings.remote.name?.trim() || null,
     initialSetupDone: settings.initialSetup.done,
     agents: structuredClone(settings.agents),
     addedAgents: structuredClone(settings.addedAgents),
@@ -2253,7 +2307,10 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     promptSuggestions: settings.general.promptSuggestions,
     continueAfterLimit: settings.general.continueAfterLimit,
     agentPasswords: settings.general.agentPasswords,
+    documentProjectFiles: settings.general.documentProjectFiles,
     lightModel: structuredClone(settings.general.lightModel),
+    localizeUpstreamTitles: settings.general.localizeUpstreamTitles,
+    sessionTitleConstraints: settings.general.sessionTitleConstraints,
     thinkingTranslationModel: structuredClone(settings.general.thinkingTranslationModel),
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
@@ -2292,6 +2349,7 @@ const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'computerUse',
   'cloud',
   'updates',
+  'remote',
 ])
 
 /** Whether a change touches what the agent host is sent; a language change is checked apart. */

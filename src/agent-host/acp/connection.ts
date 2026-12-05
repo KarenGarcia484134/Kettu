@@ -62,6 +62,12 @@ import { agentEntryBefore } from '../artifacts/entries'
 import type { LaunchSpec, MovedAccounts } from '../catalog'
 import type { AgentTransport, MessageTransport } from '../driver'
 import type { Env } from '../find-command'
+import {
+  processControl,
+  stopCommandInTree,
+  type ProcessControl,
+  type ProcessId,
+} from '../process-tree'
 import { withHome } from '../shell-env'
 import { t } from '../i18n'
 import {
@@ -76,6 +82,7 @@ import {
   isStopReason,
   mergeConfig,
   type MapperContext,
+  type MapperEffect,
   type MapperOutput,
 } from '../session-updates'
 import { compareVersions } from '../versions'
@@ -182,7 +189,8 @@ import {
   sessionMeta,
   type Removal,
 } from './hidden-sessions'
-import { askedCall, mcpNaming, ownCall, type McpNaming } from './kettu-calls'
+import { askedCall, mcpNaming, ownCall, streamedWrite, type McpNaming } from './kettu-calls'
+import { OmpBackgroundWait } from './omp-background-wait'
 import { ownTitles } from './own-titles'
 import { DELEGATED_SIGN_IN, delegatedSignInStart, requestUrlElicitation } from './sign-in'
 
@@ -270,6 +278,12 @@ export interface AcpOptions {
   spec?: LaunchSpec
   /** 启动该代理时的环境变量。 */
   env?: Env
+  /** 宿主操作系统平台。 */
+  platform?: Platform
+  /** 启动该代理主进程时的 PID 与启动时间，用于定位后台子进程。 */
+  process?: ProcessId
+  /** 可选进程控制注入，便于单元测试模拟进程树终止。 */
+  processControl?: ProcessControl
   /**
    * An added agy agent's own folder, given to its process with `--gemini-dir`: agy's files are
    * read under it, and its print mode runs with it as the home folder.
@@ -283,6 +297,8 @@ export interface AcpOptions {
   agyTailReader?: AgyTailReader | null
   /** Optional settle delay (ms) for agy background-wait detection, injectable for tests. */
   agyWaitSettleMs?: number
+  /** Optional settle delay (ms) for OMP background-wait detection, injectable for tests. */
+  ompWaitSettleMs?: number
   /** Optional fallback quiet delay (ms) for agy background-wait detection, injectable for tests. */
   agyWaitFallbackMs?: number
   /** Optional transcript-flush retry delays (ms) for agy background-wait detection, injectable for tests. */
@@ -647,10 +663,14 @@ export class AcpConnection implements AgentConnection {
   private readonly agyMetrics: AgyMetrics | null = null
   /** Detects when agy finished replying and is idle waiting on background work. */
   private agyWait: AgyBackgroundWait | null = null
+  /** Detects when OMP finished replying and is held open waiting on async background jobs. */
+  private ompWait: OmpBackgroundWait | null = null
   /** Per-session streaming strippers for agy's hidden `<!--kettu-next: ...-->` marker. */
   private readonly agySuggestions = new Map<string, AgySuggestionState>()
   /** Trailing inline warning notice observed during the current agy prompt (`id` is null while suppressed for auto-retry). */
   private readonly agyTurnNotice = new Map<string, { id: string | null; message: string }>()
+  /** agy sessions whose current prompt or steered segment is a `/compact` awaiting completion. */
+  private readonly agyPendingCompact = new Set<string>()
   /** Active per-turn transient 404 retry budget and backoff timer for each agy session. */
   private readonly agyNotFoundRetry = new Map<string, AgyNotFoundRetryState>()
   /** agy sessions resumed right after Kettu's own clean idle release, cleared after the first prompt. */
@@ -678,6 +698,10 @@ export class AcpConnection implements AgentConnection {
   ) => Promise<ContextBreakdown | null>
   /** 仅在 Antigravity 连接上挂载：估算当前会话可加载的 Skills 与 MCP 工具定义大小。 */
   readonly readContextEstimates?: (sessionId: string, cwd: string) => Promise<ContextEstimates>
+  /** 仅在 Antigravity 连接上挂载：通过宿主进程树安全终止单个后台命令子进程。 */
+  readonly stopTask?: (sessionId: string, taskId: string) => Promise<void>
+  /** 仅在 Antigravity 连接上挂载：为无独立 OS 进程的定时任务生成取消指令文本。 */
+  readonly cancelTaskPrompt?: (sessionId: string, taskId: string) => string | null
 
   private constructor(
     private readonly transport: AcpTransport,
@@ -776,6 +800,7 @@ export class AcpConnection implements AgentConnection {
           else options.unshift(sessionOption)
         }
         this.agyWait?.onCardStart(ctx.params.sessionId)
+        this.ompWait?.onCardStart(ctx.params.sessionId)
         let answer: PermissionAnswer
         try {
           answer = await target.requestPermission(
@@ -795,6 +820,7 @@ export class AcpConnection implements AgentConnection {
           )
         } finally {
           this.agyWait?.onCardEnd(ctx.params.sessionId)
+          this.ompWait?.onCardEnd(ctx.params.sessionId)
         }
         const picked = optionAnswer(answer)
         if (picked === 'cancelled') return { outcome: { outcome: 'cancelled' } }
@@ -946,6 +972,51 @@ export class AcpConnection implements AgentConnection {
         const opened = this.agyOpened.get(sessionId)
         return estimator.read(cwd, opened?.options.mcpServers ?? [])
       }
+      this.cancelTaskPrompt = (sessionId, taskId) =>
+        this.agyCommands.get(sessionId)?.cancelPrompt(taskId) ?? null
+      this.stopTask = async (sessionId, taskId) => {
+        const commands = this.agyCommands.get(sessionId)
+        const task = commands?.inspect(taskId)
+        if (!commands || !task) {
+          throw new AgentRequestError('agent_error', t('session.noBackgroundTask'))
+        }
+        if (task.status !== 'running') {
+          throw new AgentRequestError('agent_error', t('session.backgroundTaskEnded'))
+        }
+        if (task.entryKind !== 'command') {
+          throw new AgentRequestError(
+            'agent_error',
+            t('session.backgroundTaskNotStoppable', {
+              agent: this.hooks.name ?? t('agent.theAgent'),
+            }),
+          )
+        }
+        const root = this.hooks.process
+        if (!root) {
+          throw new AgentRequestError('agent_error', t('session.backgroundTaskProcessMissing'))
+        }
+        const control = this.hooks.processControl ?? processControl(this.hooks.platform ?? platform)
+        const outcome = await stopCommandInTree(control, root, task.command, task.startedAt)
+        if (outcome.status === 'missing') {
+          throw new AgentRequestError('agent_error', t('session.backgroundTaskProcessMissing'))
+        }
+        if (outcome.status === 'ambiguous') {
+          throw new AgentRequestError('agent_error', t('session.backgroundTaskProcessAmbiguous'))
+        }
+        if (outcome.failures.length > 0 && outcome.failures.length >= outcome.pids.length) {
+          throw new AgentRequestError('agent_error', outcome.failures[0]!.error)
+        }
+        this.hooks.log(
+          'info',
+          `Stopped agy background command ${taskId} (pids: ${outcome.pids.join(', ')})`,
+        )
+        commands.markStopped(taskId, t('session.backgroundTaskStoppedByUser'))
+        const target = this.targets.get(sessionId)
+        if (target) this.showCommands(target, commands)
+        if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
+          void this.switchPending(sessionId)
+        }
+      }
     }
   }
 
@@ -1044,6 +1115,10 @@ export class AcpConnection implements AgentConnection {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'codebuddy'
   }
 
+  private get omp(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'omp'
+  }
+
   private map(sessionId: string, update: SessionUpdate, ctx: MapperContext): MapperOutput {
     if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') {
       if (this.agy && update.sessionUpdate === 'available_commands_update') {
@@ -1082,7 +1157,11 @@ export class AcpConnection implements AgentConnection {
           ? fromCodeMode(update)
           : update
     const call = ownCall(shaped, this.naming, ctx)
-    return call ? mapSessionUpdate(call, ctx) : { patches: [], effects: [] }
+    const out = call ? mapSessionUpdate(call, ctx) : { patches: [], effects: [] }
+    const write =
+      this.hooks.agentId === 'fake-agent' && !ctx.replaying ? streamedWrite(update) : null
+    if (write) out.effects.push(write)
+    return out
   }
 
   private agySuggestionOf(sessionId: string): AgySuggestionState {
@@ -1279,7 +1358,24 @@ export class AcpConnection implements AgentConnection {
     if (AGENT_MESSAGE_BOUNDARIES.has(update.sessionUpdate)) {
       this.flushAgySuggestionBoundary(sessionId, target, !target.context().replaying)
     }
-    target.apply(this.withAccess(sessionId, this.map(sessionId, update, target.context())))
+    const replaying = target.context().replaying
+    const mapped = this.withAccess(sessionId, this.map(sessionId, update, target.context()))
+    target.apply(mapped)
+    if (
+      !replaying &&
+      this.prompting.has(sessionId) &&
+      update.sessionUpdate === 'notice' &&
+      update.severity === 'error'
+    ) {
+      const added = mapped.patches.find(
+        (patch): patch is Extract<typeof patch, { op: 'entry.add' }> =>
+          patch.op === 'entry.add' && patch.entry.kind === 'notice',
+      )
+      const message = update.description ? `${update.title}: ${update.description}` : update.title
+      if (message.trim()) {
+        this.agyTurnNotice.set(sessionId, { id: added?.entry.id ?? null, message })
+      }
+    }
   }
 
   private deliver(sessionId: string, update: SessionUpdate): void {
@@ -1292,10 +1388,16 @@ export class AcpConnection implements AgentConnection {
       const replaying = target.context().replaying
       const isAgyWarning =
         this.agy &&
-        update.sessionUpdate === 'agent_message_chunk' &&
-        update.content.type === 'text' &&
-        parseAgyInlineWarning(update.content.text) !== null
-      if (!isAgyWarning) this.agyWait?.onUpdate(sessionId, update, replaying)
+        ((update.sessionUpdate === 'agent_message_chunk' &&
+          update.content.type === 'text' &&
+          parseAgyInlineWarning(update.content.text) !== null) ||
+          (update.sessionUpdate === 'notice' && update.severity === 'error'))
+      if (isAgyWarning) {
+        if (!replaying) this.agyWait?.onWarning(sessionId)
+      } else {
+        this.agyWait?.onUpdate(sessionId, update, replaying)
+      }
+      this.ompWait?.onUpdate(sessionId, update, replaying)
       this.applyUpdate(sessionId, update, target)
       this.noteCommand(sessionId, update, target)
       this.subagents?.noted(sessionId, update, replaying)
@@ -1400,8 +1502,10 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.delete(sessionId)
     this.agyMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
+    this.ompWait?.forget(sessionId)
     this.agyWindows.delete(sessionId)
     this.agySuggestions.delete(sessionId)
+    this.agyPendingCompact.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
     this.unregistered.add(sessionId)
     if (this.unregistered.size > CLOSED_SESSIONS) {
@@ -1426,6 +1530,10 @@ export class AcpConnection implements AgentConnection {
     return this.appendsSystemPrompt
   }
 
+  get reportsBack(): boolean {
+    return this.agy
+  }
+
   close(): void {
     this.configQueues.clear()
     this.prompting.clear()
@@ -1433,8 +1541,10 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.clear()
     this.agyMetrics?.stop()
     this.agyWait?.stop()
+    this.ompWait?.stop()
     this.agyWindows.clear()
     this.agySuggestions.clear()
+    this.agyPendingCompact.clear()
     for (const retry of this.agyNotFoundRetry.values()) retry.close()
     this.agyNotFoundRetry.clear()
     this.agyCleanResumes.clear()
@@ -1611,7 +1721,12 @@ export class AcpConnection implements AgentConnection {
             onWaitingChange: (sessionId, waiting, reason) => {
               const target = this.targets.get(sessionId)
               if (!target) return
-              if (waiting) this.flushAgySuggestionBoundary(sessionId, target, true)
+              if (waiting) {
+                this.flushAgySuggestionBoundary(sessionId, target, true)
+                if (this.agyPendingCompact.delete(sessionId) && compactsAgy(this.version)) {
+                  this.showCompaction(sessionId)
+                }
+              }
               const commands = this.agyCommands.get(sessionId)
               if (commands) {
                 const now = Date.now()
@@ -1631,6 +1746,44 @@ export class AcpConnection implements AgentConnection {
         : null
     if (this.agyWait) {
       const wait = this.agyWait
+      void this.connection.closed.then(() => wait.stop())
+    }
+    this.ompWait?.stop()
+    this.ompWait = this.omp
+      ? new OmpBackgroundWait({
+          settleMs: this.hooks.ompWaitSettleMs,
+          onTasksChange: (sessionId, tasks, running) => {
+            const target = this.targets.get(sessionId)
+            if (!target) return
+            target.apply({
+              patches: [],
+              effects: [
+                { kind: 'tasks', tasks },
+                { kind: 'backgroundRunning', running, listed: false },
+              ],
+            })
+          },
+          onWaitingChange: (sessionId, waiting) => {
+            const target = this.targets.get(sessionId)
+            if (!target) return
+            const effects: MapperEffect[] = []
+            if (waiting) {
+              effects.push(
+                { kind: 'tasks', tasks: this.ompWait?.tasksOf(sessionId) ?? [] },
+                {
+                  kind: 'backgroundRunning',
+                  running: this.ompWait?.runningOf(sessionId) === true,
+                  listed: false,
+                },
+              )
+            }
+            effects.push({ kind: 'waitingBackground', waiting })
+            target.apply({ patches: [], effects })
+          },
+        })
+      : null
+    if (this.ompWait) {
+      const wait = this.ompWait
       void this.connection.closed.then(() => wait.stop())
     }
     return result
@@ -1917,12 +2070,21 @@ export class AcpConnection implements AgentConnection {
   private openedAgy(sessionId: string, cwd: string, options: SessionOptions): void {
     if (!this.agy) return
     this.agyOpened.set(sessionId, { cwd, options })
-    if (this.agySkillNames.has(cwd)) return
+    const cached = this.agySkillNames.get(cwd)
+    if (cached) {
+      this.agySkillNames.delete(cwd)
+      this.agySkillNames.set(cwd, cached)
+      return
+    }
     const home = this.hooks.home ?? os.homedir()
     void scanAgySkillsOnDisk(cwd, home)
       .then((entries) => {
         const names = new Set(entries.map((entry) => entry.name))
+        this.agySkillNames.delete(cwd)
         this.agySkillNames.set(cwd, names)
+        while (this.agySkillNames.size > 64) {
+          this.agySkillNames.delete(this.agySkillNames.keys().next().value!)
+        }
         if (names.size === 0 || this.isClosed) return
         for (const [id, raw] of this.agyRawCommands) {
           if (this.agyOpened.get(this.agyRootOf(id))?.cwd !== cwd) continue
@@ -1966,21 +2128,34 @@ export class AcpConnection implements AgentConnection {
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    await this.call(() => this.connection.agent.request(methods.agent.session.close, { sessionId }))
-    this.forgetSession(sessionId)
+    try {
+      await this.call(() =>
+        this.connection.agent.request(methods.agent.session.close, { sessionId }),
+      )
+    } finally {
+      this.forgetSession(sessionId)
+    }
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    await this.call(() =>
-      this.connection.agent.request(methods.agent.session.delete, { sessionId }),
-    )
-    this.forgetSession(sessionId)
+    try {
+      await this.call(() =>
+        this.connection.agent.request(methods.agent.session.delete, { sessionId }),
+      )
+    } finally {
+      this.forgetSession(sessionId)
+    }
   }
 
   private forgetSession(sessionId: string): void {
+    this.pending.delete(sessionId)
     this.prompting.delete(sessionId)
+    this.unprompted.delete(sessionId)
+    this.muted.delete(sessionId)
     this.autoAllowed.delete(sessionId)
     this.agyAccess.delete(sessionId)
+    this.agyPlans.delete(sessionId)
+    this.agyBuildModes.delete(sessionId)
     this.agyWindows.delete(sessionId)
     this.configQueues.delete(sessionId)
     this.agyAppDataDirs.delete(sessionId)
@@ -1989,12 +2164,15 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.delete(sessionId)
     this.agyOpened.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
+    this.agySuppressedMessages.delete(sessionId)
     this.subagentParents.delete(sessionId)
     this.subagents?.forget(sessionId)
     this.agyMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
+    this.ompWait?.forget(sessionId)
     this.agySuggestions.delete(sessionId)
     this.agyTurnNotice.delete(sessionId)
+    this.agyPendingCompact.delete(sessionId)
     this.agyNotFoundRetry.get(sessionId)?.close()
     this.agyNotFoundRetry.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
@@ -2043,7 +2221,10 @@ export class AcpConnection implements AgentConnection {
       state.messageId = null
       state.pendingMarker = null
       state.hadReplyText = false
-      state.isCompact = sentCompact(prompt)
+      const isCompact = sentCompact(prompt)
+      state.isCompact = isCompact
+      if (isCompact) this.agyPendingCompact.add(sessionId)
+      else this.agyPendingCompact.delete(sessionId)
     }
     const promptToken = Symbol('prompt')
     this.prompting.set(sessionId, promptToken)
@@ -2058,6 +2239,7 @@ export class AcpConnection implements AgentConnection {
       sessionId,
       this.targets.get(sessionId)?.context().thread.session.usage?.used ?? null,
     )
+    this.ompWait?.onPromptStart(sessionId)
     this.chunkUsage.delete(sessionId)
     this.gooseCalls.delete(sessionId)
     let answer: ChainAnswer | null = null
@@ -2065,6 +2247,7 @@ export class AcpConnection implements AgentConnection {
     let chunked: TokenTotals | null = null
     let called: TokenTotals | null = null
     let failed = false
+    let ranCompact = false
     let totalTokens: TokenTotals | null = null
     let totalModels: ModelTokens[] = []
     let nextPrompt: readonly PromptBlock[] = prompt
@@ -2217,12 +2400,14 @@ export class AcpConnection implements AgentConnection {
       throw error
     } finally {
       if (this.prompting.get(sessionId) === promptToken) {
+        ranCompact = this.agyPendingCompact.delete(sessionId)
         this.agyTurnNotice.delete(sessionId)
         this.agyNotFoundRetry.get(sessionId)?.close()
         this.agyNotFoundRetry.delete(sessionId)
         this.clearAgyCleanResume(sessionId)
         this.prompting.delete(sessionId)
         this.agyWait?.onPromptEnd(sessionId)
+        this.ompWait?.onPromptEnd(sessionId)
         chunked = this.chunkUsage.get(sessionId) ?? null
         this.chunkUsage.delete(sessionId)
         called = this.gooseCalls.get(sessionId)?.tokens ?? null
@@ -2245,7 +2430,7 @@ export class AcpConnection implements AgentConnection {
     this.agyMetrics?.onPromptEnd(sessionId, result.stopReason)
     if (planning && result.stopReason === 'end_turn') await this.showPlan(sessionId)
     if (this.agy && result.stopReason === 'end_turn' && compactsAgy(this.version)) {
-      if (sentCompact(prompt)) this.showCompaction(sessionId)
+      if (ranCompact) this.showCompaction(sessionId)
     }
     return result
   }
@@ -2512,10 +2697,19 @@ export class AcpConnection implements AgentConnection {
         this.agyNotFoundRetry.get(sessionId)?.noteProgress()
         this.agyWait?.onSteered(sessionId, before)
         const state = this.agySuggestions.get(sessionId)
-        if (state && !sentCompact(prompt)) state.isCompact = false
+        if (sentCompact(prompt)) {
+          this.agyPendingCompact.add(sessionId)
+          if (state) state.isCompact = true
+        } else {
+          if (this.agyPendingCompact.delete(sessionId) && compactsAgy(this.version)) {
+            this.showCompaction(sessionId)
+          }
+          if (state) state.isCompact = false
+        }
       }
       return outcome
     }
+    const before = this.ompWait?.generationOf(sessionId)
     const response = await this.call(() =>
       this.connection.agent.request<{ outcome?: unknown }>('_session/steering', {
         sessionId,
@@ -2523,7 +2717,11 @@ export class AcpConnection implements AgentConnection {
         _meta: { steering: { idleBehavior: 'promptRequired' } },
       }),
     )
-    if (response?.outcome === 'injected' || response?.outcome === 'promptRequired') {
+    if (response?.outcome === 'injected') {
+      this.ompWait?.onSteered(sessionId, before)
+      return response.outcome
+    }
+    if (response?.outcome === 'promptRequired') {
       return response.outcome
     }
     throw new AgentRequestError(
@@ -2534,6 +2732,7 @@ export class AcpConnection implements AgentConnection {
 
   async cancel(sessionId: string): Promise<void> {
     if (this.agy) {
+      this.agyPendingCompact.delete(sessionId)
       this.agyNotFoundRetry.get(sessionId)?.cancel()
       this.finishAgySuggestion(sessionId, this.targets.get(sessionId), 'abort')
     }

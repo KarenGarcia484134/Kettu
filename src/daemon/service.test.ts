@@ -1,0 +1,625 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import {
+  installService,
+  restartService,
+  runTool,
+  SERVICE_STOP_TIMEOUT_MS,
+  serviceFile,
+  ServiceError,
+  SYSTEMD_STOP_TIMEOUT_S,
+  SYSTEMD_UNIT,
+  systemdUnit,
+  systemdUserEnv,
+  uninstallService,
+  type CommandResult,
+  type RunToolOptions,
+  type ServiceCommand,
+  type ServiceDeps,
+} from './service'
+
+// Unix sockets and systemd user directories do not apply on Windows, where the daemon does not run.
+const describeUnix = describe.skipIf(process.platform === 'win32')
+
+interface RecordedCall {
+  command: string
+  args: string[]
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+}
+
+const OK: CommandResult = { code: 0, stdout: '', stderr: '' }
+const BUS_ERR: CommandResult = {
+  code: 1,
+  stdout: '',
+  stderr: 'Failed to connect to bus: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined\n',
+}
+
+const COMMAND: ServiceCommand = {
+  program: '/home/alice/.local/share/kettu/versions/0.1.47/bin/node',
+  args: ['/home/alice/.local/share/kettu/versions/0.1.47/daemon/main.cjs', 'run'],
+  env: { KETTU_DAEMON_SERVICE: '1' },
+}
+
+let root = ''
+let servers: net.Server[] = []
+
+async function listenSocket(socketPath: string): Promise<void> {
+  const server = net.createServer()
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  servers.push(server)
+}
+
+beforeEach(async () => {
+  root = await mkdtemp(path.join(os.tmpdir(), 'kettu-svc-'))
+  servers = []
+})
+
+afterEach(async () => {
+  await Promise.all(
+    servers.splice(0).map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve())
+        }),
+    ),
+  )
+  await rm(root, { recursive: true, force: true })
+})
+
+function makeDeps(
+  overrides: Partial<ServiceDeps> = {},
+  handler?: (call: RecordedCall) => CommandResult | Promise<CommandResult>,
+) {
+  const calls: RecordedCall[] = []
+  const dir = overrides.dir ?? path.join(root, 'systemd-user')
+  const runtimeRoot = overrides.runtimeRoot ?? path.join(root, 'run-user')
+  const lingerDir = overrides.lingerDir ?? path.join(root, 'linger')
+  const deps: ServiceDeps = {
+    platform: 'linux',
+    home: path.join(root, 'home'),
+    env: { PATH: '/usr/bin:/bin' },
+    uid: 1000,
+    username: 'alice',
+    dir,
+    runtimeRoot,
+    lingerDir,
+    run: async (command, args, options?: RunToolOptions) => {
+      const call: RecordedCall = {
+        command,
+        args,
+        env: options?.env,
+        timeoutMs: options?.timeoutMs,
+      }
+      calls.push(call)
+      return handler ? handler(call) : OK
+    },
+    ...overrides,
+  }
+  return { deps, calls, dir, runtimeRoot, lingerDir }
+}
+
+describeUnix('systemdUserEnv', () => {
+  it('derives XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS when unset and paths exist', async () => {
+    const { deps, runtimeRoot } = makeDeps({
+      env: { PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: '  ' },
+    })
+    const userRuntime = path.join(runtimeRoot, '1000')
+    await mkdir(userRuntime, { recursive: true })
+    const bus = path.join(userRuntime, 'bus')
+    await listenSocket(bus)
+
+    const env = await systemdUserEnv(deps)
+    expect(env.PATH).toBe('/usr/bin:/bin')
+    expect(env.XDG_RUNTIME_DIR).toBe(userRuntime)
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${bus}`)
+  })
+
+  it('derives only XDG_RUNTIME_DIR when the runtime folder has no bus socket', async () => {
+    const { deps, runtimeRoot } = makeDeps()
+    const userRuntime = path.join(runtimeRoot, '1000')
+    await mkdir(userRuntime, { recursive: true })
+    // A regular file named bus is not a Unix domain socket.
+    await writeFile(path.join(userRuntime, 'bus'), 'not-a-socket')
+
+    const env = await systemdUserEnv(deps)
+    expect(env.XDG_RUNTIME_DIR).toBe(userRuntime)
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+  })
+
+  it('derives DBUS_SESSION_BUS_ADDRESS from an existing XDG_RUNTIME_DIR', async () => {
+    const customRuntime = path.join(root, 'custom-run')
+    await mkdir(customRuntime, { recursive: true })
+    const bus = path.join(customRuntime, 'bus')
+    await listenSocket(bus)
+    const { deps } = makeDeps({ env: { XDG_RUNTIME_DIR: customRuntime } })
+
+    const env = await systemdUserEnv(deps)
+    expect(env.XDG_RUNTIME_DIR).toBe(customRuntime)
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${bus}`)
+  })
+
+  it('preserves caller-provided XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS', async () => {
+    const { deps, runtimeRoot } = makeDeps({
+      env: {
+        XDG_RUNTIME_DIR: '/custom/runtime',
+        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/custom/bus',
+      },
+    })
+    const userRuntime = path.join(runtimeRoot, '1000')
+    await mkdir(userRuntime, { recursive: true })
+    await listenSocket(path.join(userRuntime, 'bus'))
+
+    const env = await systemdUserEnv(deps)
+    expect(env.XDG_RUNTIME_DIR).toBe('/custom/runtime')
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe('unix:path=/custom/bus')
+  })
+
+  it('leaves both variables unset when the runtime directory does not exist', async () => {
+    const { deps } = makeDeps()
+    const env = await systemdUserEnv(deps)
+    expect(env.XDG_RUNTIME_DIR).toBeUndefined()
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+  })
+
+  it('supports uid 0 when /run/user/0 exists', async () => {
+    const { deps, runtimeRoot } = makeDeps({ uid: 0 })
+    const rootRuntime = path.join(runtimeRoot, '0')
+    await mkdir(rootRuntime, { recursive: true })
+    const bus = path.join(rootRuntime, 'bus')
+    await listenSocket(bus)
+
+    const env = await systemdUserEnv(deps)
+    expect(env.XDG_RUNTIME_DIR).toBe(rootRuntime)
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${bus}`)
+  })
+})
+
+describeUnix('Linux systemd service operations', () => {
+  it('installService injects derived runtime and D-Bus env into every systemctl --user call', async () => {
+    const { deps, calls, runtimeRoot } = makeDeps({ env: { PATH: '/usr/bin:/bin' } })
+    const userRuntime = path.join(runtimeRoot, '1000')
+    await mkdir(userRuntime, { recursive: true })
+    const bus = path.join(userRuntime, 'bus')
+    await listenSocket(bus)
+
+    const installed = await installService(deps, COMMAND, path.join(root, 'data'))
+    expect(installed.file).toBe(serviceFile(deps))
+    expect(installed.warning).toBeNull()
+
+    const systemctlCalls = calls.filter((call) => call.command === 'systemctl')
+    expect(systemctlCalls.map((call) => call.args)).toEqual([
+      ['--user', 'daemon-reload'],
+      ['--user', 'enable', SYSTEMD_UNIT],
+      ['--user', 'restart', SYSTEMD_UNIT],
+    ])
+    for (const call of systemctlCalls) {
+      expect(call.env?.XDG_RUNTIME_DIR).toBe(userRuntime)
+      expect(call.env?.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${bus}`)
+    }
+  })
+
+  it('installService falls back to --machine=<user>@.host when the local user bus fails', async () => {
+    const { deps, calls } = makeDeps(
+      { env: { USER: 'alice' }, username: undefined },
+      ({ command, args }) => {
+        if (command === 'systemctl' && !args[0]?.startsWith('--machine=')) {
+          return {
+            code: 1,
+            stdout: '',
+            stderr: 'Failed to connect to user scope bus via local transport: No medium found\n',
+          }
+        }
+        return OK
+      },
+    )
+
+    await installService(deps, COMMAND, path.join(root, 'data'))
+    const systemctlArgs = calls
+      .filter((call) => call.command === 'systemctl')
+      .map((call) => call.args)
+    expect(systemctlArgs).toEqual([
+      ['--user', 'daemon-reload'],
+      ['--machine=alice@.host', '--user', 'daemon-reload'],
+      ['--machine=alice@.host', '--user', 'enable', SYSTEMD_UNIT],
+      ['--machine=alice@.host', '--user', 'restart', SYSTEMD_UNIT],
+    ])
+  })
+
+  it('installService restores the previous unit file and surfaces a clear error when systemctl fails', async () => {
+    const { deps, calls } = makeDeps({}, ({ command, args }) => {
+      if (command === 'systemctl' && args[0]?.startsWith('--machine=')) {
+        return { code: 1, stdout: '', stderr: 'Failed to connect to bus: Host is down\n' }
+      }
+      if (command === 'systemctl') return BUS_ERR
+      return OK
+    })
+    const unit = serviceFile(deps)
+    const oldContent = '[Unit]\nDescription=Old Kettu daemon\n'
+    await mkdir(path.dirname(unit), { recursive: true })
+    await writeFile(unit, oldContent)
+
+    const error = await installService(deps, COMMAND, path.join(root, 'data')).catch(
+      (err: unknown) => err,
+    )
+    expect(error).toBeInstanceOf(ServiceError)
+    expect((error as Error).message).toContain('systemctl --user daemon-reload failed with 1')
+    expect((error as Error).message).toContain('--machine=alice@.host also failed')
+    expect((error as Error).message).toContain('sudo loginctl enable-linger alice')
+    expect(await readFile(unit, 'utf8')).toBe(oldContent)
+    // daemon-reload never succeeded, so no extra rollback daemon-reload is run.
+    expect(calls.filter((call) => call.command === 'systemctl')).toHaveLength(2)
+  })
+
+  it('installService restores and reloads the previous unit when restart fails after daemon-reload', async () => {
+    const { deps, calls } = makeDeps({}, ({ command, args }) => {
+      if (command === 'systemctl' && args.includes('restart')) {
+        return { code: 1, stdout: '', stderr: 'Job for kettu.service failed.\n' }
+      }
+      return OK
+    })
+    const unit = serviceFile(deps)
+    const oldContent = '[Unit]\nDescription=Previous Kettu daemon\n'
+    await mkdir(path.dirname(unit), { recursive: true })
+    await writeFile(unit, oldContent)
+
+    await expect(installService(deps, COMMAND, path.join(root, 'data'))).rejects.toThrow(
+      /systemctl --user restart kettu\.service failed with 1: Job for kettu\.service failed/,
+    )
+    expect(await readFile(unit, 'utf8')).toBe(oldContent)
+    // Non-bus failure must not try --machine, and rollback reloads the restored unit.
+    expect(calls.map((call) => [call.command, ...call.args])).toEqual([
+      ['systemctl', '--user', 'daemon-reload'],
+      ['systemctl', '--user', 'enable', SYSTEMD_UNIT],
+      ['systemctl', '--user', 'restart', SYSTEMD_UNIT],
+      ['systemctl', '--user', 'daemon-reload'],
+    ])
+  })
+
+  it('installService removes the newly written unit file when a fresh install fails systemctl', async () => {
+    const { deps } = makeDeps({}, ({ command }) => (command === 'systemctl' ? BUS_ERR : OK))
+    const unit = serviceFile(deps)
+
+    await expect(installService(deps, COMMAND, path.join(root, 'data'))).rejects.toBeInstanceOf(
+      ServiceError,
+    )
+    await expect(readFile(unit, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('restartService propagates derived env, falls back to --machine, and fails loudly on error', async () => {
+    const { deps, calls, runtimeRoot } = makeDeps()
+    const userRuntime = path.join(runtimeRoot, '1000')
+    await mkdir(userRuntime, { recursive: true })
+    const bus = path.join(userRuntime, 'bus')
+    await listenSocket(bus)
+    const unit = serviceFile(deps)
+    await mkdir(path.dirname(unit), { recursive: true })
+    await writeFile(unit, '[Unit]\n')
+
+    expect(await restartService(deps)).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.args).toEqual(['--user', 'restart', SYSTEMD_UNIT])
+    expect(calls[0]?.env?.XDG_RUNTIME_DIR).toBe(userRuntime)
+    expect(calls[0]?.env?.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${bus}`)
+
+    const failing = makeDeps({ dir: deps.dir }, ({ command }) =>
+      command === 'systemctl' ? BUS_ERR : OK,
+    )
+    await expect(restartService(failing.deps)).rejects.toThrow(
+      /systemctl --user restart kettu\.service failed with 1/,
+    )
+    expect(failing.calls.map((call) => call.args)).toEqual([
+      ['--user', 'restart', SYSTEMD_UNIT],
+      ['--machine=alice@.host', '--user', 'restart', SYSTEMD_UNIT],
+    ])
+  })
+
+  it('uninstallService propagates derived env, supports --machine fallback, and keeps unit on failure', async () => {
+    const { deps, calls, runtimeRoot } = makeDeps({}, ({ command, args }) => {
+      if (command === 'systemctl' && !args[0]?.startsWith('--machine=')) return BUS_ERR
+      return OK
+    })
+    const userRuntime = path.join(runtimeRoot, '1000')
+    await mkdir(userRuntime, { recursive: true })
+    const bus = path.join(userRuntime, 'bus')
+    await listenSocket(bus)
+    const unit = serviceFile(deps)
+    await mkdir(path.dirname(unit), { recursive: true })
+    await writeFile(unit, '[Unit]\n')
+
+    expect(await uninstallService(deps)).toBe(true)
+    expect(calls.map((call) => call.args)).toEqual([
+      ['--user', 'disable', '--now', SYSTEMD_UNIT],
+      ['--machine=alice@.host', '--user', 'disable', '--now', SYSTEMD_UNIT],
+      ['--machine=alice@.host', '--user', 'daemon-reload'],
+    ])
+    for (const call of calls) {
+      expect(call.env?.XDG_RUNTIME_DIR).toBe(userRuntime)
+      expect(call.env?.DBUS_SESSION_BUS_ADDRESS).toBe(`unix:path=${bus}`)
+    }
+    await expect(readFile(unit, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // When disable fails, the unit file must remain on disk and an error must be thrown.
+    await writeFile(unit, '[Unit]\n')
+    const failDisable = makeDeps({ dir: deps.dir }, ({ command }) =>
+      command === 'systemctl' ? BUS_ERR : OK,
+    )
+    await expect(uninstallService(failDisable.deps)).rejects.toBeInstanceOf(ServiceError)
+    expect(await readFile(unit, 'utf8')).toBe('[Unit]\n')
+  })
+
+  it('systemdUnit configures an explicit TimeoutStopSec shorter than the stop tool timeout', () => {
+    const unit = systemdUnit(COMMAND)
+    expect(unit).toContain('KillMode=mixed')
+    expect(unit).toContain(`TimeoutStopSec=${SYSTEMD_STOP_TIMEOUT_S}s`)
+    expect(SERVICE_STOP_TIMEOUT_MS).toBeGreaterThan(SYSTEMD_STOP_TIMEOUT_S * 1000)
+    // Also exceeds systemd's 90s default in case an older unit or drop-in overrides TimeoutStopSec.
+    expect(SERVICE_STOP_TIMEOUT_MS).toBeGreaterThan(90_000)
+  })
+
+  it('passes SERVICE_STOP_TIMEOUT_MS to systemctl restart and disable --now calls', async () => {
+    const { deps, calls } = makeDeps()
+    await installService(deps, COMMAND, path.join(root, 'data'))
+    const installRestart = calls.find(
+      (call) => call.command === 'systemctl' && call.args.includes('restart'),
+    )
+    const installReload = calls.find(
+      (call) => call.command === 'systemctl' && call.args.includes('daemon-reload'),
+    )
+    expect(installRestart?.timeoutMs).toBe(SERVICE_STOP_TIMEOUT_MS)
+    expect(installReload?.timeoutMs).toBeUndefined()
+
+    calls.length = 0
+    await restartService(deps)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.args).toEqual(['--user', 'restart', SYSTEMD_UNIT])
+    expect(calls[0]?.timeoutMs).toBe(SERVICE_STOP_TIMEOUT_MS)
+
+    calls.length = 0
+    await uninstallService(deps)
+    const disableCall = calls.find(
+      (call) => call.command === 'systemctl' && call.args.includes('disable'),
+    )
+    expect(disableCall?.args).toEqual(['--user', 'disable', '--now', SYSTEMD_UNIT])
+    expect(disableCall?.timeoutMs).toBe(SERVICE_STOP_TIMEOUT_MS)
+  })
+
+  it('surfaces timeout and signal failures clearly without misreporting exit code 127 or retrying --machine', async () => {
+    const timedOut = makeDeps({}, ({ command, args }) => {
+      if (command === 'systemctl' && args.includes('restart')) {
+        return {
+          code: null,
+          stdout: '',
+          stderr: '',
+          signal: 'SIGTERM',
+          timedOut: true,
+          timeoutMs: SERVICE_STOP_TIMEOUT_MS,
+        }
+      }
+      return OK
+    })
+    const unit = serviceFile(timedOut.deps)
+    await mkdir(path.dirname(unit), { recursive: true })
+    await writeFile(unit, '[Unit]\nDescription=Existing\n')
+
+    const timeoutErr = await installService(timedOut.deps, COMMAND, path.join(root, 'data')).catch(
+      (err: unknown) => err,
+    )
+    expect(timeoutErr).toBeInstanceOf(ServiceError)
+    expect((timeoutErr as Error).message).toBe(
+      `systemctl --user restart ${SYSTEMD_UNIT} timed out after ${SERVICE_STOP_TIMEOUT_MS / 1000}s`,
+    )
+    expect((timeoutErr as Error).message).not.toContain('127')
+    expect(
+      timedOut.calls.some((call) => call.args.some((arg) => arg.startsWith('--machine='))),
+    ).toBe(false)
+
+    const signaled = makeDeps({ dir: timedOut.deps.dir }, ({ command, args }) => {
+      if (command === 'systemctl' && args.includes('restart')) {
+        return {
+          code: null,
+          stdout: '',
+          stderr: '',
+          signal: 'SIGKILL',
+        }
+      }
+      return OK
+    })
+    const signalErr = await restartService(signaled.deps).catch((err: unknown) => err)
+    expect(signalErr).toBeInstanceOf(ServiceError)
+    expect((signalErr as Error).message).toBe(
+      `systemctl --user restart ${SYSTEMD_UNIT} terminated by signal SIGKILL`,
+    )
+    expect((signalErr as Error).message).not.toContain('127')
+    expect(signaled.calls).toHaveLength(1)
+  })
+
+  it('installService skips loginctl enable-linger when loginctl show-user reports linger is enabled', async () => {
+    const { deps, calls } = makeDeps({}, ({ command, args }) => {
+      if (
+        command === 'loginctl' &&
+        args[0] === 'show-user' &&
+        args[1] === 'alice' &&
+        args[2] === '-p' &&
+        args[3] === 'Linger' &&
+        args[4] === '--value'
+      ) {
+        return { code: 0, stdout: 'yes\n', stderr: '' }
+      }
+      if (command === 'loginctl' && args[0] === 'enable-linger') {
+        return { code: 1, stdout: '', stderr: 'Should not have been called\n' }
+      }
+      return OK
+    })
+
+    const installed = await installService(deps, COMMAND, path.join(root, 'data'))
+    expect(installed.warning).toBeNull()
+    expect(calls.filter((call) => call.command === 'loginctl').map((call) => call.args)).toEqual([
+      ['show-user', 'alice', '-p', 'Linger', '--value'],
+    ])
+  })
+
+  it('installService skips loginctl enable-linger when the linger marker file exists and show-user fails', async () => {
+    const { deps, calls, lingerDir } = makeDeps({}, ({ command, args }) => {
+      if (command === 'loginctl' && args[0] === 'show-user') {
+        return { code: 1, stdout: '', stderr: 'User alice not logged in or lingering\n' }
+      }
+      if (command === 'loginctl' && args[0] === 'enable-linger') {
+        return {
+          code: 1,
+          stdout: '',
+          stderr: 'Could not enable linger: No such device or address\n',
+        }
+      }
+      return OK
+    })
+    await mkdir(lingerDir, { recursive: true })
+    await writeFile(path.join(lingerDir, 'alice'), '')
+
+    const installed = await installService(deps, COMMAND, path.join(root, 'data'))
+    expect(installed.warning).toBeNull()
+    expect(calls.filter((call) => call.command === 'loginctl').map((call) => call.args)).toEqual([
+      ['show-user', 'alice', '-p', 'Linger', '--value'],
+    ])
+  })
+
+  it('installService passes the resolved username to loginctl enable-linger in non-systemd cgroups', async () => {
+    const { deps, calls } = makeDeps({}, ({ command, args }) => {
+      if (command === 'loginctl' && args[0] === 'show-user') {
+        return { code: 1, stdout: '', stderr: 'User alice not logged in or lingering\n' }
+      }
+      // Simulate WSL2 / non-systemd cgroup: argumentless enable-linger fails while explicit user succeeds.
+      if (command === 'loginctl' && args.length === 1 && args[0] === 'enable-linger') {
+        return {
+          code: 1,
+          stdout: '',
+          stderr: 'Could not enable linger: No such device or address\n',
+        }
+      }
+      return OK
+    })
+
+    const installed = await installService(deps, COMMAND, path.join(root, 'data'))
+    expect(installed.warning).toBeNull()
+    expect(calls.filter((call) => call.command === 'loginctl').map((call) => call.args)).toEqual([
+      ['show-user', 'alice', '-p', 'Linger', '--value'],
+      ['enable-linger', 'alice'],
+    ])
+
+    // Also resolve username from env.LOGNAME when username and env.USER are unset or blank.
+    const fromEnv = makeDeps(
+      { username: undefined, env: { USER: '  ', LOGNAME: ' bob ' } },
+      ({ command, args }) => {
+        if (command === 'loginctl' && args[0] === 'show-user') {
+          return { code: 0, stdout: 'no\n', stderr: '' }
+        }
+        return OK
+      },
+    )
+    const installedFromEnv = await installService(fromEnv.deps, COMMAND, path.join(root, 'data'))
+    expect(installedFromEnv.warning).toBeNull()
+    expect(
+      fromEnv.calls.filter((call) => call.command === 'loginctl').map((call) => call.args),
+    ).toEqual([
+      ['show-user', 'bob', '-p', 'Linger', '--value'],
+      ['enable-linger', 'bob'],
+    ])
+  })
+
+  it('installService falls back to argumentless loginctl enable-linger when no username is known', async () => {
+    const okCase = makeDeps({ username: undefined, env: { USER: '  ', LOGNAME: '' } })
+    const installedOk = await installService(okCase.deps, COMMAND, path.join(root, 'data'))
+    expect(installedOk.warning).toBeNull()
+    expect(
+      okCase.calls.filter((call) => call.command === 'loginctl').map((call) => call.args),
+    ).toEqual([['enable-linger']])
+
+    const failCase = makeDeps({ username: undefined, env: {} }, ({ command, args }) => {
+      if (command === 'loginctl' && args[0] === 'enable-linger') {
+        return {
+          code: 1,
+          stdout: '',
+          stderr: 'Could not enable linger: No such device or address\n',
+        }
+      }
+      return OK
+    })
+    const installedFail = await installService(failCase.deps, COMMAND, path.join(root, 'data'))
+    expect(installedFail.warning).toContain(
+      'loginctl enable-linger failed with 1: Could not enable linger: No such device or address',
+    )
+    expect(installedFail.warning).toContain('sudo loginctl enable-linger $USER')
+    expect(
+      failCase.calls.filter((call) => call.command === 'loginctl').map((call) => call.args),
+    ).toEqual([['enable-linger']])
+  })
+
+  it('installService returns a clear warning when loginctl enable-linger <user> fails', async () => {
+    const { deps, calls } = makeDeps({}, ({ command, args }) => {
+      if (command === 'loginctl' && args[0] === 'show-user') {
+        return { code: 0, stdout: 'no\n', stderr: '' }
+      }
+      if (command === 'loginctl' && args[0] === 'enable-linger') {
+        return { code: 1, stdout: '', stderr: 'Could not enable linger: Access denied\n' }
+      }
+      return OK
+    })
+
+    const installed = await installService(deps, COMMAND, path.join(root, 'data'))
+    expect(installed.warning).toBe(
+      'loginctl enable-linger alice failed with 1: Could not enable linger: Access denied\n' +
+        'The service stops when you log out until linger is on: sudo loginctl enable-linger alice',
+    )
+    expect(calls.filter((call) => call.command === 'loginctl').map((call) => call.args)).toEqual([
+      ['show-user', 'alice', '-p', 'Linger', '--value'],
+      ['enable-linger', 'alice'],
+    ])
+  })
+})
+
+describeUnix('runTool', () => {
+  it('captures zero and non-zero exit codes accurately', async () => {
+    const ok = await runTool(process.execPath, ['-e', 'process.stdout.write("hello")'])
+    expect(ok).toEqual({ code: 0, stdout: 'hello', stderr: '' })
+
+    const failed = await runTool(process.execPath, [
+      '-e',
+      'process.stderr.write("bad"); process.exit(42)',
+    ])
+    expect(failed).toEqual({ code: 42, stdout: '', stderr: 'bad' })
+  })
+
+  it('reports timed-out commands with timedOut=true and code=null rather than 127', async () => {
+    const result = await runTool(process.execPath, ['-e', 'setTimeout(() => {}, 10_000)'], {
+      timeoutMs: 100,
+    })
+    expect(result.code).toBeNull()
+    expect(result.timedOut).toBe(true)
+    expect(result.timeoutMs).toBe(100)
+    expect(result.signal).toBe('SIGTERM')
+  })
+
+  it('reports signal-terminated commands with signal and code=null rather than 127', async () => {
+    const result = await runTool(process.execPath, ['-e', 'process.kill(process.pid, "SIGKILL")'])
+    expect(result.code).toBeNull()
+    expect(result.timedOut).toBeUndefined()
+    expect(result.signal).toBe('SIGKILL')
+  })
+
+  it('reports ENOENT as exit code 127 with the spawn error', async () => {
+    const result = await runTool(path.join(root, 'does-not-exist-tool'), [])
+    expect(result.code).toBe(127)
+    expect(result.timedOut).toBeUndefined()
+    expect(result.signal).toBeUndefined()
+    expect(result.stderr).toContain('ENOENT')
+  })
+})

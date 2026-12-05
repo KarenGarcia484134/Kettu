@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
   GitBranchIcon,
@@ -72,7 +72,7 @@ import {
   usePlanReadings,
 } from '@renderer/stores/agents'
 import { loadProjectRepositories, useGitStore } from '@renderer/stores/git'
-import { needsRepositorySummaries } from '@renderer/stores/project-repos'
+import { needsRepositorySummaries, sameRepoPath } from '@renderer/stores/project-repos'
 import { useHostDefaultAgent } from '@renderer/stores/host-scope'
 import { shownHosts, useOtherHosts } from '@renderer/stores/hosts'
 import {
@@ -111,7 +111,7 @@ import { draftMentions } from './composer/plugin-mentions'
 import { mentionSurfacesOf } from './composer/mention-surfaces'
 import {
   hasMessage,
-  NEW_SESSION_DRAFT,
+  newSessionDraftId,
   readDraft,
   readDraftArtifacts,
   readDraftAttachments,
@@ -179,6 +179,8 @@ import {
 } from './new-session/worktree-base'
 import {
   resolveSelectedWorktreeRepos,
+  resolveWorktreeBaseInfo,
+  resolveWorktreeBaseRepo,
   shouldUseMultiRepoWorktree,
 } from './new-session/worktree-repos'
 import { WorktreeMenu, WorktreeNote } from './new-session/worktree-menu'
@@ -231,16 +233,37 @@ export function NewSessionView({
     return !!status && canStart(status)
   })
   const agentId = installed ? chosenId : null
+  const draftKey = newSessionDraftId({
+    projectPath: startPath,
+    noProject: noProject || !!parent?.scratch,
+    hostId,
+    parentId,
+  })
   // From the kept draft, so a draft left on an earlier visit hides Pick up from the start.
-  const [holdsMessage, setHoldsMessage] = useState(() =>
-    hasMessage(
-      readDraft(NEW_SESSION_DRAFT),
-      readDraftAttachments(NEW_SESSION_DRAFT),
-      readDraftArtifacts(NEW_SESSION_DRAFT),
-    ),
+  const [holdsMessageState, setHoldsMessageState] = useState<{ key: string; holds: boolean }>(
+    () => ({
+      key: draftKey,
+      holds: hasMessage(
+        readDraft(draftKey),
+        readDraftAttachments(draftKey),
+        readDraftArtifacts(draftKey),
+      ),
+    }),
+  )
+  const holdsMessage =
+    holdsMessageState.key === draftKey
+      ? holdsMessageState.holds
+      : hasMessage(
+          readDraft(draftKey),
+          readDraftAttachments(draftKey),
+          readDraftArtifacts(draftKey),
+        )
+  const handleInput = useCallback(
+    (holds: boolean) => setHoldsMessageState({ key: draftKey, holds }),
+    [draftKey],
   )
 
-  const drop = useFileDrop(NEW_SESSION_DRAFT, false)
+  const drop = useFileDrop(draftKey, false)
   const cornered = usePane()?.cornered
 
   useEffect(() => {
@@ -284,6 +307,8 @@ export function NewSessionView({
           <StartStyles />
           <WelcomeHeading />
           <DraftComposer
+            key={draftKey}
+            draftKey={draftKey}
             paneId={paneId}
             agentId={agentId}
             hostId={hostId}
@@ -291,7 +316,7 @@ export function NewSessionView({
             folder={folder}
             noProject={noProject}
             parent={parent}
-            onInput={setHoldsMessage}
+            onInput={handleInput}
           >
             {!inWorkflowMode && <StartList hidden={holdsMessage} />}
           </DraftComposer>
@@ -338,6 +363,7 @@ function WelcomeHeading() {
 const NO_COMMANDS: SlashCommand[] = []
 
 function DraftComposer({
+  draftKey,
   paneId,
   agentId,
   hostId,
@@ -348,6 +374,7 @@ function DraftComposer({
   onInput,
   children,
 }: {
+  draftKey: string
   paneId: string | null
   agentId: AgentId | null
   /** The other host the session will be on, null for this computer. */
@@ -398,19 +425,21 @@ function DraftComposer({
   const projectPath = parent?.projectPath ?? (noProject ? null : (folder ?? project?.path ?? null))
   const folderMissing =
     !inScratch && !!project && !!projectPath && isFolderMissing(project, projectPath)
+  const sending = useRef(false)
+  const [submitting, setSubmitting] = useState(false)
   const box = usePromptBox({
-    draft: NEW_SESSION_DRAFT,
+    draft: draftKey,
     sessionId: null,
     projectPath,
     noProject: inScratch,
     hostId,
-    disabled: false,
+    disabled: submitting,
     onActivity: noteActivity,
   })
   const { attachments, artifacts, editor } = box
   useEffect(() => {
-    keepHostArtifactAttachments(NEW_SESSION_DRAFT, hostId)
-  }, [hostId])
+    keepHostArtifactAttachments(draftKey, hostId)
+  }, [draftKey, hostId])
   const ready = inScratch || (!!project && !folderMissing)
   // Read as values, so typing renders New session only when one of them changes.
   const heldBy = useBoxText(box, (text) => attachmentsBlock(attachments, text)?.message ?? null)
@@ -436,6 +465,16 @@ function DraftComposer({
         : [],
     [multiRepoWorktree, repoCandidates, userPickedRepos, defaultRepoSetting],
   )
+  const worktreeBaseRepo = useMemo(
+    () =>
+      resolveWorktreeBaseRepo({
+        projectPath: workingPath,
+        multiRepo: multiRepoWorktree,
+        selectedRepos: selectedWorktreeRepos,
+      }),
+    [workingPath, multiRepoWorktree, selectedWorktreeRepos],
+  )
+  const worktreeBaseStatus = useWorktreeStatus(worktreeBaseRepo ?? '')
   const canUseWorktree = !!gitStatus || (multiRepoWorktree && repoCandidates.length > 0)
   const plainProjectRoot =
     multiRepoWorktree &&
@@ -501,18 +540,20 @@ function DraftComposer({
   const libraryPendingApproval =
     selection?.kind === 'library' &&
     workflows.entries.some((e) => e.id === selection.workflowId && !usableWorkflow(e))
-  const canSend = workflowMode
-    ? aiGenerateMode
-      ? !!effectiveWorkflowAgentId && !!taskProject && holdsMessage && !held
-      : !!effectiveWorkflowAgentId &&
-        !!taskProject &&
-        (!!workflow || !!marketTarget) &&
-        !libraryPendingApproval &&
-        holdsMessage &&
-        !held &&
-        attachments.length === 0 &&
-        !firstOff
-    : !!agentId && ready && holdsMessage && !held && !branchHeld && !noWorktreeRepos
+  const canSend =
+    !submitting &&
+    (workflowMode
+      ? aiGenerateMode
+        ? !!effectiveWorkflowAgentId && !!taskProject && holdsMessage && !held
+        : !!effectiveWorkflowAgentId &&
+          !!taskProject &&
+          (!!workflow || !!marketTarget) &&
+          !libraryPendingApproval &&
+          holdsMessage &&
+          !held &&
+          attachments.length === 0 &&
+          !firstOff
+      : !!agentId && ready && holdsMessage && !held && !branchHeld && !noWorktreeRepos)
   const parentConfig = useSessionView(parent?.id ?? '')?.config
   const cachedEntry = useAgentOptionsStore((s) =>
     agentId ? optionsOn(s, hostId)[agentId] : undefined,
@@ -542,7 +583,6 @@ function DraftComposer({
   // A used-up window of another model does not hold the picked one back.
   const tightest = limits ? tightestLimit(limitsForModel(limits, model), now) : null
   const reached = tightest?.state === 'reached' ? tightest : null
-  const sending = useRef(false)
   // An agent that must sign in first opens no session until it has, which is known once this
   // computer's agents are read after launch.
   const agentsRead = useAgentsStore((s) => hostId !== null || s.loaded)
@@ -643,6 +683,7 @@ function DraftComposer({
     const activeAgentId = workflowMode ? effectiveWorkflowAgentId : agentId
     if (!canSend || !activeAgentId || sending.current) return
     sending.current = true
+    setSubmitting(true)
     try {
       try {
         await settleOptions(hostId, activeAgentId)
@@ -728,18 +769,31 @@ function DraftComposer({
           type: 'ref' as const,
           ref,
         })),
-        ...pluginRefs(
-          rawText,
-          mentionResolver([], null, NO_SURFACES, draftMentions(NEW_SESSION_DRAFT)),
-        ).map((ref) => ({ type: 'ref' as const, ref: { kind: 'plugin' as const, ...ref } })),
+        ...pluginRefs(rawText, mentionResolver([], null, NO_SURFACES, draftMentions(draftKey))).map(
+          (ref) => ({ type: 'ref' as const, ref: { kind: 'plugin' as const, ...ref } }),
+        ),
       ]
       // A worktree chosen before the project's status is read is still a worktree.
+      const resolvedBaseStatus =
+        worktreeBaseRepo && sameRepoPath(worktreeBaseRepo, workingPath)
+          ? (gitStatus ?? worktreeBaseStatus)
+          : worktreeBaseStatus
+      const defaultWorktreeBase = multiRepoWorktree
+        ? resolveWorktreeBaseInfo({
+            repoPath: worktreeBaseRepo,
+            status: resolvedBaseStatus,
+            candidates: repoCandidates,
+          }).current
+        : gitStatus
+          ? currentBase(gitStatus)
+          : null
       const worktree =
         workingPath && !inScratch
           ? worktreeRequest(
               workingPath,
-              gitStatus ? currentBase(gitStatus) : null,
+              defaultWorktreeBase,
               multiRepoWorktree ? selectedWorktreeRepos : undefined,
+              worktreeBaseRepo,
             )
           : null
       void startNewSession(
@@ -751,9 +805,12 @@ function DraftComposer({
         worktree,
         role?.ref ?? null,
         hostId,
+        paneId,
+        { draft: draftKey, text: baseText },
       )
     } finally {
       sending.current = false
+      setSubmitting(false)
     }
   }
 
@@ -949,7 +1006,7 @@ function DraftComposer({
       <div
         className="ui-as-start__composer kettu-composer"
         data-composer=""
-        data-composer-session={NEW_SESSION_DRAFT}
+        data-composer-session={draftKey}
         data-variant="new"
       >
         <ChatComposer
@@ -1026,6 +1083,7 @@ function DraftComposer({
                   <button
                     type="button"
                     disabled={!canSend}
+                    aria-busy={submitting || undefined}
                     onClick={() => void send()}
                     className={cn(
                       'kettu-workflow-send inline-flex h-7 items-center gap-1.5 rounded-full text-meta font-medium transition-colors',
@@ -1034,13 +1092,19 @@ function DraftComposer({
                         : 'bg-subtle text-tertiary opacity-60',
                     )}
                   >
-                    <Glyph icon={aiGenerateMode ? SparklesIcon : PlayIcon} size={12} />
+                    {submitting ? (
+                      <TurnDots phase="working" />
+                    ) : (
+                      <Glyph icon={aiGenerateMode ? SparklesIcon : PlayIcon} size={12} />
+                    )}
                     <span>
-                      {aiGenerateMode
-                        ? t('newSession.workflow.ctaGenerate')
-                        : marketTarget
-                          ? t('newSession.workflow.ctaAddAndStart')
-                          : t('newSession.workflow.ctaStart')}
+                      {submitting
+                        ? t('agentStart.sending')
+                        : aiGenerateMode
+                          ? t('newSession.workflow.ctaGenerate')
+                          : marketTarget
+                            ? t('newSession.workflow.ctaAddAndStart')
+                            : t('newSession.workflow.ctaStart')}
                     </span>
                   </button>
                 </TooltipTrigger>
@@ -1051,6 +1115,7 @@ function DraftComposer({
                 <TooltipTrigger render={<span className="kettu-send-wrap" />}>
                   <SendButton
                     disabled={!canSend}
+                    busy={submitting}
                     label={t('newSession.send')}
                     onClick={() => void send()}
                   />
@@ -1162,6 +1227,19 @@ function DraftComposer({
         </div>
       )}
       <div className="kettu-start__notes">
+        {submitting && (
+          <div role="status" className="ks-status mt-0 px-[11px]">
+            <TurnDots phase="working" />
+            <span className="ks-status__label ks-status__label--shimmer min-w-0 truncate">
+              {t('agentStart.sending')}
+              <span
+                className="ks-status__glint"
+                aria-hidden="true"
+                data-text={t('agentStart.sending')}
+              />
+            </span>
+          </div>
+        )}
         {(projectError || folderMissing) && (
           <p className="kettu-start__error" title={projectError ?? undefined}>
             {projectError ?? t('newSession.missingLine')}

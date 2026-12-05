@@ -10,15 +10,22 @@ import {
   type BotDraft,
   type BotView,
 } from '@shared/bots'
+import { CONTROL_WAIT_MS } from '@shared/control'
 import {
   BOT_TOOLS,
+  botToolsForRole,
   BotTools,
   CREATE_BOT,
   DELETE_BOT,
+  HANDOFF_TO_BOT,
+  isBotToolAllowedForRole,
   LIST_BOTS,
+  REQUEST_BOT_TARGET_ACCESS,
   UPDATE_BOT,
   type BotAnswer,
   type BotAsk,
+  type BotTargetAccessAnswer,
+  type BotTargetAccessAsk,
   type BotToolsDeps,
 } from './tools'
 
@@ -39,7 +46,7 @@ function makeBotView(overrides: Partial<BotView> = {}): BotView {
     name: 'Dev Bot',
     handle: 'dev',
     description: 'Handles dev tasks',
-    avatar: { kind: 'preset', preset: 'architect', palette: 'fox' },
+    avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
     agentId: 'claude-code',
     model: 'claude-sonnet-4-5',
     effort: 'medium',
@@ -79,7 +86,7 @@ function createHarness(initialBot?: BotView) {
       name: draft.name,
       handle: draft.handle ?? 'bot',
       description: draft.description ?? '',
-      avatar: draft.avatar ?? { kind: 'preset', preset: 'architect', palette: 'fox' },
+      avatar: draft.avatar ?? { kind: 'preset', preset: 'fox', palette: 'fox' },
       agentId: draft.agentId,
       model: draft.model ?? null,
       effort: draft.effort ?? null,
@@ -314,10 +321,10 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
 
     const badDelete = await h.tools.call(h.caller, DELETE_BOT, {
       bot: '@dev',
-      keepSessions: 'no',
+      keepSessions: true,
     })
     expect(badDelete.isError).toBe(true)
-    expect(resultText(badDelete)).toContain('keepSessions must be a boolean')
+    expect(resultText(badDelete)).toContain('Unknown argument(s) for delete_bot')
 
     expect(h.asks).toHaveLength(0)
     expect(h.updateSpy).not.toHaveBeenCalled()
@@ -340,7 +347,7 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
       agent: 'claude-code',
       model: 'claude-sonnet-4-5',
       effort: 'medium',
-      avatarPreset: 'architect',
+      avatarPreset: 'fox',
       avatarPalette: 'fox',
       grants: [],
       maxConcurrent: DEFAULT_BOT_LIMITS.maxConcurrent,
@@ -423,7 +430,7 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
       maxConcurrent: 2,
       maxDaily: 40,
       timeLimitMinutes: 30,
-      avatarPreset: 'sentinel',
+      avatarPreset: 'penguin',
       avatarPalette: 'amber',
     })
     await new Promise((r) => setTimeout(r, 0))
@@ -440,7 +447,369 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
       agentId: 'codex',
       grants: [{ kind: 'computer', hostId: null, level: 'write' }],
       limits: { maxConcurrent: 2, maxDaily: 40, timeLimitMinutes: 30 },
-      avatar: { kind: 'preset', preset: 'sentinel', palette: 'amber' },
+      avatar: { kind: 'preset', preset: 'penguin', palette: 'amber' },
     })
+  })
+})
+
+describe('request_bot_target_access post-turn survival and late-answer handoff (#3825)', () => {
+  function createTargetHarness() {
+    const bot = makeBotView({ mainSessionId: 'main-1' })
+    const asks: BotTargetAccessAsk[] = []
+    const applied: Array<{
+      decision: 'allow_once' | 'allow_permanent'
+      oneDispatch?: boolean
+      projectMode: string
+      projectPaths: string[]
+      level?: string
+    }> = []
+    const told: Array<{ sessionId: string; text: string }> = []
+    let resolveCard: ((answer: BotTargetAccessAnswer) => void) | null = null
+
+    const tools = new BotTools({
+      list: async () => ({ bots: [bot], requests: [], channels: [] }),
+      get: async () => bot,
+      findByHandle: () => bot,
+      create: async () => bot,
+      update: async () => bot,
+      delete: async () => undefined,
+      inspectTargetAccess: async ({ hostId, projectPath, reason, level }) => ({
+        kind: 'ask',
+        card: {
+          botId: bot.id,
+          botName: bot.name,
+          botHandle: bot.handle,
+          hostId,
+          hostName: hostId ?? 'win11',
+          platform: 'win32',
+          online: true,
+          alreadyAuthorizedHost: false,
+          requestedProjectPath: projectPath ?? null,
+          requestedProjectName: projectPath ? 'app' : null,
+          availableProjects: [{ path: 'C:\\repo\\app', name: 'app' }],
+          existingProjects: [],
+          reason,
+          level: level ?? 'read',
+        },
+      }),
+      applyTargetAccessGrant: async (params) => {
+        applied.push({
+          decision: params.decision,
+          oneDispatch: params.oneDispatch,
+          projectMode: params.projectMode,
+          projectPaths: params.projectPaths,
+          level: params.level,
+        })
+        return {
+          host: {
+            hostId: params.hostId,
+            name: params.hostId ?? 'win11',
+            platform: 'win32',
+            online: true,
+            self: params.hostId === null,
+            projects: [{ path: 'C:\\repo\\app', name: 'app' }],
+            agents: [],
+            load: null,
+          },
+          projectMode: params.projectMode,
+          unlockedProjects: [{ path: 'C:\\repo\\app', name: 'app' }],
+          level: params.level ?? 'read',
+        }
+      },
+      workOf: async () => [],
+      handoff: async () => ({ botSessionId: 'main-1', entryId: 'e1' }),
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: (sid) => (sid === 'main-1' ? bot.id : null),
+      sessionAgent: () => 'codex',
+      agents: () => [makeAgent('codex')],
+      ask: () => null,
+      settle: () => {},
+      askTargetAccess: (_sessionId, ask) => {
+        asks.push(ask)
+        const answer = new Promise<BotTargetAccessAnswer>((resolve) => {
+          resolveCard = resolve
+        })
+        return { entryId: `target-${asks.length}`, answer }
+      },
+      tell: (sessionId, text) => {
+        told.push({ sessionId, text })
+      },
+    })
+
+    return {
+      tools,
+      asks,
+      applied,
+      told,
+      caller: { sessionId: 'main-1', project: 'C:\\bots\\dev' },
+      answer: (given: BotTargetAccessAnswer) => {
+        const fn = resolveCard
+        resolveCard = null
+        fn?.(given)
+      },
+    }
+  }
+
+  it('keeps the card alive past turnEnded, tells the session once answered, and lets later targets ask cleanly', async () => {
+    vi.useFakeTimers()
+    try {
+      const h = createTargetHarness()
+      const firstCall = h.tools.call(h.caller, REQUEST_BOT_TARGET_ACCESS, {
+        hostId: null,
+        level: 'write',
+        reason: 'Access win11 workspace',
+      })
+      await vi.advanceTimersByTimeAsync(CONTROL_WAIT_MS)
+      const waited = await firstCall
+      expect(waited.isError).toBeUndefined()
+      expect((waited.structuredContent as { outcome?: string }).outcome).toBe('waiting')
+      expect(h.asks).toHaveLength(1)
+
+      // Agent finishes its turn while waiting for the user; card stays open.
+      h.tools.turnEnded('main-1')
+      expect(h.told).toEqual([])
+
+      // User answers the card after the turn ended -> grant applies and session is told.
+      h.answer({
+        decision: 'allow_permanent',
+        projectMode: 'selected_projects',
+        projectPaths: ['C:\\repo\\app'],
+        level: 'write',
+      })
+      await vi.waitFor(() => expect(h.told).toHaveLength(1))
+      expect(h.applied).toHaveLength(1)
+      expect(h.applied[0]).toMatchObject({ decision: 'allow_permanent', level: 'write' })
+      expect(h.told[0]!.sessionId).toBe('main-1')
+      expect(h.told[0]!.text).toContain('win11')
+
+      // Calling again with the same args during the woken turn returns the outcome without a duplicate card.
+      const repeated = await h.tools.call(h.caller, REQUEST_BOT_TARGET_ACCESS, {
+        hostId: null,
+        level: 'write',
+        reason: 'Access win11 workspace',
+      })
+      expect((repeated.structuredContent as { outcome?: string }).outcome).toBe('allow_permanent')
+      expect(h.asks).toHaveLength(1)
+
+      // Requesting a different target after the earlier card settled is NOT blocked by the settled job.
+      const otherHost = h.tools.call(h.caller, REQUEST_BOT_TARGET_ACCESS, {
+        hostId: 'host-linux',
+        level: 'read',
+        reason: 'Inspect Linux logs',
+      })
+      await vi.waitFor(() => expect(h.asks).toHaveLength(2))
+      h.answer({ decision: 'decline' })
+      const declined = await otherHost
+      expect((declined.structuredContent as { outcome?: string }).outcome).toBe('decline')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('persists a session temporary grant (not oneDispatch-only) when a dispatch grant card is answered allow_once after turn end, and stays silent on session close', async () => {
+    vi.useFakeTimers()
+    try {
+      const h = createTargetHarness()
+      const dispatchCall = h.tools.requestForDispatch(h.caller, {
+        hostId: null,
+        projectPath: 'C:\\repo\\app',
+        level: 'commands',
+        reason: 'Start "Fix bug"',
+      })
+      await vi.advanceTimersByTimeAsync(CONTROL_WAIT_MS)
+      expect(await dispatchCall).toMatchObject({ kind: 'not_granted', waiting: true })
+
+      h.tools.turnEnded('main-1')
+      h.answer({
+        decision: 'allow_once',
+        projectMode: 'selected_projects',
+        projectPaths: ['C:\\repo\\app'],
+        level: 'commands',
+      })
+      await vi.waitFor(() => expect(h.told).toHaveLength(1))
+      // Late answer must store a session-scoped grant (oneDispatch omitted) so the woken retry works.
+      expect(h.applied[0]?.oneDispatch).toBeUndefined()
+
+      // Ending the woken turn clears the told job, and a card closed with `ended` never calls tell.
+      h.tools.turnEnded('main-1')
+      const nextCall = h.tools.call(h.caller, REQUEST_BOT_TARGET_ACCESS, {
+        hostId: null,
+        level: 'read',
+        reason: 'Re-check access',
+      })
+      await vi.advanceTimersByTimeAsync(CONTROL_WAIT_MS)
+      await nextCall
+      h.tools.turnEnded('main-1')
+      h.answer({ decision: 'ended' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(h.told).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('Bot peer handoff and on-request Bot creation (#3905)', () => {
+  it('exposes handoff_to_bot in Bot main chat and hides create_bot from work, routine and subagent sessions', () => {
+    const mainNames = botToolsForRole({ origin: 'bot_main', isDerived: false }).map((t) => t.name)
+    expect(mainNames).toContain(HANDOFF_TO_BOT)
+    expect(mainNames).toContain(CREATE_BOT)
+
+    const workNames = botToolsForRole({ origin: 'bot_work', isDerived: false }).map((t) => t.name)
+    expect(workNames).not.toContain(CREATE_BOT)
+    expect(workNames).toContain(HANDOFF_TO_BOT)
+
+    expect(isBotToolAllowedForRole(CREATE_BOT, { origin: 'routine', isDerived: false })).toBe(false)
+    expect(isBotToolAllowedForRole(CREATE_BOT, { origin: 'subagent', isDerived: true })).toBe(false)
+    expect(isBotToolAllowedForRole(CREATE_BOT, { origin: 'user', isDerived: false })).toBe(true)
+    expect(isBotToolAllowedForRole(HANDOFF_TO_BOT, { origin: 'bot_main', isDerived: false })).toBe(
+      true,
+    )
+  })
+
+  it('refuses self-handoff when a Bot tries to hand off work to itself', async () => {
+    const devBot = makeBotView({ id: 'bot-dev-1', handle: 'dev', name: 'Dev' })
+    const handoffSpy = vi.fn()
+    const deps: BotToolsDeps = {
+      list: async () => ({ bots: [devBot], requests: [], channels: [] }),
+      get: async () => devBot,
+      findByHandle: (h) => (h === 'dev' ? devBot : null),
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+      workOf: async () => [],
+      handoff: handoffSpy,
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => devBot.id,
+      sessionAgent: () => 'claude-code',
+      agents: () => [makeAgent('claude-code')],
+      ask: () => null,
+      settle: () => {},
+    }
+    const tools = new BotTools(deps)
+    const res = await tools.call({ sessionId: 'main-dev', project: '/tmp/ws' }, HANDOFF_TO_BOT, {
+      bot: 'dev',
+      text: 'Do this for me',
+    })
+    expect(res.isError).toBe(true)
+    expect(resultText(res)).toContain('cannot hand off work to itself')
+    expect(handoffSpy).not.toHaveBeenCalled()
+  })
+
+  it('blocks create_bot when the turn was not started by the user', async () => {
+    const devBot = makeBotView()
+    const askSpy = vi.fn()
+    const deps: BotToolsDeps = {
+      list: async () => ({ bots: [devBot], requests: [], channels: [] }),
+      get: async () => devBot,
+      findByHandle: () => null,
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+      workOf: async () => [],
+      handoff: vi.fn(),
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => devBot.id,
+      canCreateBot: () => false,
+      sessionAgent: () => 'claude-code',
+      agents: () => [makeAgent('claude-code')],
+      ask: askSpy,
+      settle: () => {},
+    }
+    const tools = new BotTools(deps)
+    const res = await tools.call({ sessionId: 'main-dev', project: '/tmp/ws' }, CREATE_BOT, {
+      name: 'Docs',
+      handle: 'docs',
+      roleMarkdown: 'Keep docs updated.',
+    })
+    expect(res.isError).toBe(true)
+    expect(resultText(res)).toContain("user's own message")
+    expect(askSpy).not.toHaveBeenCalled()
+  })
+
+  it('attaches proposer info and widerGrantIndices on create_bot and settles Edit first without duplicate create', async () => {
+    const devBot = makeBotView({ id: 'bot-dev-1', name: 'Dev', handle: 'dev' })
+    const editedBot = makeBotView({ id: 'bot-edited-99', name: 'Docs Edited', handle: 'docs' })
+    const asks: BotAsk[] = []
+    const settled: Array<{ entryId: string; outcome: unknown }> = []
+    let resolveCard: ((answer: BotAnswer) => void) | null = null
+    const createSpy = vi.fn()
+    const deps: BotToolsDeps = {
+      list: async () => ({ bots: [devBot], requests: [], channels: [] }),
+      get: async (id) => {
+        if (id === editedBot.id) return editedBot
+        return devBot
+      },
+      findByHandle: () => null,
+      create: createSpy,
+      update: vi.fn(),
+      delete: vi.fn(),
+      workOf: async () => [],
+      handoff: vi.fn(),
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => devBot.id,
+      canCreateBot: () => true,
+      createProposer: async (_sessionId, grants) => ({
+        grants: grants.map((g) => ({ ...g, name: g.kind === 'project' ? 'website' : undefined })),
+        proposer: {
+          botId: devBot.id,
+          botName: devBot.name,
+          avatar: devBot.avatar,
+          widerGrantIndices: [0],
+          createdBy: {
+            kind: 'bot',
+            at: 1_700_000_000_000,
+            botId: devBot.id,
+            botName: devBot.name,
+            request: 'Make a Docs Bot',
+          },
+        },
+      }),
+      sessionAgent: () => 'claude-code',
+      agents: () => [makeAgent('claude-code')],
+      ask: (_sid, ask) => {
+        asks.push(ask)
+        return {
+          entryId: 'card-create-1',
+          answer: new Promise<BotAnswer>((resolve) => {
+            resolveCard = resolve
+          }),
+        }
+      },
+      settle: (_sid, entryId, outcome) => {
+        settled.push({ entryId, outcome })
+      },
+    }
+
+    const tools = new BotTools(deps)
+    const pending = tools.call({ sessionId: 'main-dev', project: '/tmp/ws' }, CREATE_BOT, {
+      name: 'Docs',
+      handle: 'docs',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/website', level: 'write' }],
+      roleMarkdown: 'Keep docs accurate.',
+    })
+    await vi.waitFor(() => expect(asks).toHaveLength(1))
+    expect(asks[0]!.proposer).toMatchObject({
+      botId: devBot.id,
+      botName: 'Dev',
+      widerGrantIndices: [0],
+      createdBy: { kind: 'bot', botId: devBot.id, request: 'Make a Docs Bot' },
+    })
+
+    // User clicked "Edit first" and saved via New Bot page -> createdBotId passed back.
+    resolveCard!({ decision: 'confirm', createdBotId: editedBot.id })
+    const result = await pending
+    expect(result.isError).toBeUndefined()
+    expect(createSpy).not.toHaveBeenCalled()
+    expect(settled).toEqual([
+      {
+        entryId: 'card-create-1',
+        outcome: { kind: 'done', botId: editedBot.id, botName: 'Docs Edited' },
+      },
+    ])
   })
 })

@@ -10,11 +10,14 @@ import type {
   RoleSuggests,
   RunningWork,
   SessionSummary,
+  SessionUsageItem,
 } from '@shared/agent-host'
 import { harnessOf, START_MODE_CHARS } from '@shared/agents'
 import { longer } from '@shared/artifacts'
 import { callerLevelOfRank } from '@shared/bot-grants'
 import {
+  BOT_FOLDER_ACCESS_LEVELS,
+  BOT_GRANT_LEVELS,
   botProjectBasename,
   normalizeBotProjectPath,
   type BotAvatar,
@@ -27,13 +30,14 @@ import type {
   RemoteHistoryTurn,
 } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
-import type { StartedSessionLimits } from '@shared/started-sessions'
+import { DEFAULT_UNARCHIVED_CHILD_LIMIT, type StartedSessionLimits } from '@shared/started-sessions'
 import {
   isAgentId,
   type AgentId,
   type FromBot,
   type FromSession,
   type SessionStatus,
+  type SessionUsage,
   type StopReason,
 } from '@shared/thread'
 import { folded, type Caller } from './artifacts/tools'
@@ -80,6 +84,8 @@ const HISTORY_DEFAULT = 5
 /** One turn, and one page, of the history tool at most. */
 const HISTORY_TURN_BYTES = 24 * 1024
 const HISTORY_PAGE_BYTES = 64 * 1024
+/** Caps idle child summaries returned when hitting the unarchived child limit. */
+const MAX_IDLE_CHILD_SUMMARIES = 20
 
 /** A session's permission mode as the tools show it. */
 export interface ToolMode {
@@ -175,6 +181,8 @@ export interface SessionToolsDeps {
   carried(callerId: string, agentId: AgentId): Record<string, string | boolean>
   /** The agent's cached options, which list its models and their efforts; null before a read. */
   agentOptions(agentId: AgentId): AgentOptions | null
+  /** Whether the agent's cached options are stale due to an external config change. */
+  optionsStale?(agentId: AgentId): Promise<boolean>
   /** Reads the agent's options in a hidden session, as New session does for a new agent. */
   readOptions(agentId: AgentId): Promise<void>
   /** A session's model and effort, from memory or its stored thread. */
@@ -192,8 +200,39 @@ export interface SessionToolsDeps {
    * immediately afterward.
    */
   stop(sessionId: string, cascade: boolean): Promise<ToolStopResult>
+  /** Notifies work tracking that `stop_session` is starting for a local or remote target. */
+  beginStop?(params: {
+    callerSessionId: string
+    targetHostId: string | null
+    sessionId: string
+    cascade: boolean
+  }): string
+  /**
+   * Finalizes work tracking once `stop_session` succeeds, cancelling matching work requests and
+   * suppressing pending or queued completion reports.
+   */
+  finishStop?(params: {
+    stopId?: string
+    callerSessionId: string
+    targetHostId: string | null
+    sessionIds: readonly string[]
+    cascade: boolean
+  }): Promise<void>
+  /** Releases a `beginStop` guard if `stop_session` fails before stopping the target. */
+  cancelStop?(stopId: string): void
+  /**
+   * Removes already-queued completion reports from `stoppedSessionIds` waiting in
+   * `targetSessionId`'s inter-session channel or composer queue.
+   */
+  dropPendingReports?(
+    targetSessionId: string,
+    stoppedSessionIds: readonly string[],
+    hostId?: string | null,
+  ): number
   /** The sessions the caller started, for the limits. */
   started(callerId: string): ToolSession[]
+  /** Live or stored context usage for sessions, for idle child summaries on limit refusal. */
+  usages?(sessionIds: readonly string[]): Promise<SessionUsageItem[]>
   /** The limits the host's settings set now. */
   limits(): StartedSessionLimits
   /** The caller's title for a label in another thread, "Untitled session" when it has none. */
@@ -442,10 +481,28 @@ export interface StartCandidate {
   status: SessionStatus
   createdAt: number
   startedBy: string | null
+  archived?: boolean
 }
 
 export type StartLimitInfo =
-  { kind: 'working'; limit: number } | { kind: 'day'; limit: number; resetsAt: number }
+  | { kind: 'working'; limit: number }
+  | { kind: 'day'; limit: number; resetsAt: number }
+  | { kind: 'unarchived'; limit: number; count: number }
+
+export interface IdleChildContextUsage {
+  used: number
+  size: number | null
+  percent: number | null
+}
+
+export interface IdleChildSummary {
+  id: string
+  title: string
+  agent: AgentId
+  status: ToolSessionStatus
+  updated_at: string
+  context_usage: IdleChildContextUsage | null
+}
 
 function localMidnight(now: number): number {
   const date = new Date(now)
@@ -460,12 +517,12 @@ function nextLocalMidnight(now: number): number {
   return date.getTime()
 }
 
-/** Which limit the caller is past, if any: too many of its sessions working, or started today. */
+/** Which limit the caller is past, if any: working, started today, or unarchived children. */
 export function startLimit(
   callerId: string,
   sessions: readonly StartCandidate[],
   now: number,
-  limits: Pick<StartedSessionLimits, 'working' | 'daily'>,
+  limits: Pick<StartedSessionLimits, 'working' | 'daily'> & { unarchived?: number },
 ): StartLimitInfo | null {
   const started = sessions.filter((session) => session.startedBy === callerId)
   const working = started.filter((session) => WORKING.has(session.status)).length
@@ -476,6 +533,12 @@ export function startLimit(
     (session) => session.createdAt >= dayStart && session.createdAt < dayEnd,
   ).length
   if (today >= limits.daily) return { kind: 'day', limit: limits.daily, resetsAt: dayEnd }
+  if (limits.unarchived !== undefined) {
+    const unarchived = started.filter((session) => session.archived === false).length
+    if (unarchived >= limits.unarchived) {
+      return { kind: 'unarchived', limit: limits.unarchived, count: unarchived }
+    }
+  }
   return null
 }
 
@@ -486,6 +549,7 @@ export class SessionToolError extends Error {
   constructor(
     readonly code: SessionToolErrorCode,
     message: string,
+    readonly details?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'SessionToolError'
@@ -633,6 +697,40 @@ const ERROR = object({ code: { type: 'string', enum: ERROR_CODES }, message: { t
   'message',
 ])
 
+const CONTEXT_USAGE: Schema = {
+  type: ['object', 'null'],
+  properties: {
+    used: { type: 'integer', minimum: 0 },
+    size: { type: ['integer', 'null'], minimum: 0 },
+    percent: { type: ['integer', 'null'], minimum: 0 },
+  },
+  required: ['used', 'size', 'percent'],
+  additionalProperties: false,
+}
+
+const IDLE_CHILD_SUMMARY = object(
+  {
+    id: ID,
+    title: { type: 'string' },
+    agent: { type: 'string' },
+    status: { type: 'string', enum: [...TOOL_STATUSES] },
+    updated_at: TIME,
+    context_usage: CONTEXT_USAGE,
+  },
+  ['id', 'title', 'agent', 'status', 'updated_at', 'context_usage'],
+)
+
+const UNARCHIVED_LIMIT_ERROR = object(
+  {
+    code: { type: 'string', enum: ['limit'] },
+    message: { type: 'string' },
+    limit: { type: 'integer', minimum: 1 },
+    unarchived_count: { type: 'integer', minimum: 1 },
+    idle_children: { type: 'array', items: IDLE_CHILD_SUMMARY },
+  },
+  ['code', 'message', 'limit', 'unarchived_count', 'idle_children'],
+)
+
 function output(
   properties: Record<string, Schema>,
   required: string[] = Object.keys(properties),
@@ -698,6 +796,17 @@ export const SESSION_TOOLS: Tool[] = [
                 'name',
               ]),
             },
+            extra_folders: {
+              type: 'array',
+              items: object(
+                {
+                  path: { type: 'string' },
+                  name: { type: 'string' },
+                  access: { type: 'string', enum: [...BOT_FOLDER_ACCESS_LEVELS] },
+                },
+                ['path', 'name', 'access'],
+              ),
+            },
             agents: {
               type: 'array',
               items: object(
@@ -705,9 +814,9 @@ export const SESSION_TOOLS: Tool[] = [
                   id: { type: 'string' },
                   name: { type: 'string' },
                   harness: { type: 'string' },
-                  status: { type: 'string', enum: [...AGENT_STATUSES] },
+                  status: { type: 'string', enum: [...AGENT_STATUSES, 'unavailable'] },
                 },
-                ['id', 'name', 'harness', 'status'],
+                ['id', 'name', 'status'],
               ),
             },
           },
@@ -757,7 +866,14 @@ export const SESSION_TOOLS: Tool[] = [
             efforts: EFFORTS,
             service_tiers: {
               type: ['array', 'null'],
-              items: object({ id: { type: 'string' }, name: { type: 'string' } }, ['id', 'name']),
+              items: object(
+                {
+                  id: { type: 'string' },
+                  name: { type: 'string' },
+                  description: { type: 'string' },
+                },
+                ['id', 'name'],
+              ),
             },
           },
           ['id', 'name', 'harness', 'is_you', 'status', 'modes', 'models', 'efforts'],
@@ -888,16 +1004,23 @@ export const SESSION_TOOLS: Tool[] = [
       },
       ['prompt'],
     ),
-    outputSchema: output(
-      {
-        ...INFO,
-        mode_lowered: { type: 'boolean' },
-        held: { type: 'boolean' },
-        role: { type: 'string' },
-        request_id: { type: 'string' },
-      },
-      INFO_REQUIRED,
-    ),
+    outputSchema: {
+      type: 'object',
+      anyOf: [
+        object(
+          {
+            ...INFO,
+            mode_lowered: { type: 'boolean' },
+            held: { type: 'boolean' },
+            role: { type: 'string' },
+            request_id: { type: 'string' },
+          },
+          INFO_REQUIRED,
+        ),
+        UNARCHIVED_LIMIT_ERROR,
+        ERROR,
+      ],
+    },
     annotations: { destructiveHint: false, openWorldHint: true },
     // Claude Code defers MCP tools behind a search; an entry tool must be listed from the start.
     _meta: { 'anthropic/alwaysLoad': true },
@@ -941,11 +1064,15 @@ export const SESSION_TOOLS: Tool[] = [
       'id',
       'text',
     ]),
-    outputSchema: output({
-      id: ID,
-      delivered: { type: 'string', enum: ['sent', 'queued', 'steered', 'interrupted'] },
-      reason: { type: 'string' },
-    }),
+    outputSchema: output(
+      {
+        id: ID,
+        delivered: { type: 'string', enum: ['sent', 'queued', 'steered', 'interrupted'] },
+        reason: { type: 'string' },
+        level: { type: 'string', enum: [...BOT_GRANT_LEVELS] },
+      },
+      ['id', 'delivered'],
+    ),
     annotations: { destructiveHint: false, openWorldHint: true },
   },
   {
@@ -1100,7 +1227,7 @@ function listed(items: readonly string[]): string {
   return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
 }
 
-function limitError(limit: StartLimitInfo): SessionToolError {
+function limitError(limit: Exclude<StartLimitInfo, { kind: 'unarchived' }>): SessionToolError {
   return new SessionToolError(
     'limit',
     limit.kind === 'working'
@@ -1108,6 +1235,37 @@ function limitError(limit: StartLimitInfo): SessionToolError {
           'You can start another when one of them ends.'
       : `You started ${limit.limit} sessions today, the most in a local day. ` +
           'You can start another after midnight.',
+  )
+}
+
+function contextUsageOf(usage: SessionUsage | null | undefined): IdleChildContextUsage | null {
+  if (!usage || usage.pending) return null
+  const used = Number.isFinite(usage.used) ? Math.max(0, Math.round(usage.used)) : 0
+  const size = Number.isFinite(usage.size) ? Math.max(0, Math.round(usage.size)) : 0
+  if (size > 0) return { used, size, percent: Math.round((used / size) * 100) }
+  if (used > 0) return { used, size: null, percent: null }
+  return null
+}
+
+function formatTokenCount(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (tokens >= 10_000) return `${Math.round(tokens / 1_000)}k`
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+  return `${tokens}`
+}
+
+function formatContextUsage(usage: IdleChildContextUsage | null): string {
+  if (!usage) return 'unknown'
+  if (usage.size !== null && usage.percent !== null) {
+    return `${usage.percent}% (${formatTokenCount(usage.used)}/${formatTokenCount(usage.size)} tokens)`
+  }
+  return `${formatTokenCount(usage.used)} tokens`
+}
+
+function idleChildLine(child: IdleChildSummary): string {
+  return (
+    `- ${child.id} "${child.title}" ` +
+    `(agent: ${child.agent}, status: ${child.status}, context: ${formatContextUsage(child.context_usage)})`
   )
 }
 
@@ -1308,7 +1466,7 @@ function result(text: string, value: Record<string, unknown>): CallToolResult {
 function failure(error: SessionToolError): CallToolResult {
   return {
     content: [{ type: 'text', text: error.message }],
-    structuredContent: { code: error.code, message: error.message },
+    structuredContent: { code: error.code, message: error.message, ...(error.details ?? {}) },
     isError: true,
   }
 }
@@ -1769,9 +1927,13 @@ export class SessionTools {
         `No agent ${only} can be started here. list_agents without agent lists the ones that can.`,
       )
     }
-    const first = listed[0]
-    if (only !== undefined && first?.state === 'ready' && !this.deps.agentOptions(only)) {
-      await this.deps.readOptions(only).catch(() => {})
+    for (const { status, state } of listed) {
+      if (state !== 'ready') continue
+      const missing = only !== undefined && !this.deps.agentOptions(status.id)
+      const stale = !missing && ((await this.deps.optionsStale?.(status.id)) ?? false)
+      if (missing || stale) {
+        await this.deps.readOptions(status.id).catch(() => {})
+      }
     }
     const agents = await Promise.all(
       listed.map(async ({ status, state }) => {
@@ -1917,15 +2079,17 @@ export class SessionTools {
     pick: StartPick,
   ): Promise<Record<string, string | boolean>> {
     const name = this.deps.agents().find((status) => status.id === agentId)?.name ?? agentId
-    if (!this.deps.agentOptions(agentId)) {
+    if (!this.deps.agentOptions(agentId) || (await this.deps.optionsStale?.(agentId))) {
       try {
         await this.deps.readOptions(agentId)
       } catch (error) {
-        throw new SessionToolError(
-          'not_allowed',
-          `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
-            'Leave model and effort out, or try again.',
-        )
+        if (!this.deps.agentOptions(agentId)) {
+          throw new SessionToolError(
+            'not_allowed',
+            `Kettu could not read the models of ${name}: ${(error as Error).message.replace(/\.$/, '')}. ` +
+              'Leave model and effort out, or try again.',
+          )
+        }
       }
     }
     const options = this.deps.agentOptions(agentId)
@@ -2049,7 +2213,7 @@ export class SessionTools {
     const harness = harnessOf(agentId)
     const name = this.deps.agents().find((status) => status.id === agentId)?.name ?? agentId
     if (!isRanked(harness)) {
-      if (!this.deps.agentOptions(agentId)) {
+      if (!this.deps.agentOptions(agentId) || (await this.deps.optionsStale?.(agentId))) {
         await this.deps.readOptions(agentId).catch(() => {})
       }
       const unranked = unrankedModesOf(this.deps.agentOptions(agentId))
@@ -2483,13 +2647,24 @@ export class SessionTools {
       )
     }
 
-    // 并发与本地自然日上限：本地子会话与跨机派生会话统一合并计数。
+    // Enforce concurrency, daily, and per-parent unarchived child limits.
+    const localStarted = this.deps
+      .started(caller.sessionId)
+      .filter((session) => session.startedBy === caller.sessionId && session.origin !== 'subagent')
     const candidates: StartCandidate[] = [
-      ...this.deps.started(caller.sessionId),
+      ...localStarted,
       ...(this.deps.dispatcher?.remoteStartedCandidates(caller.sessionId) ?? []),
     ]
-    const limit = startLimit(caller.sessionId, candidates, this.now(), this.deps.limits())
-    if (limit) throw limitError(limit)
+    const limit = startLimit(caller.sessionId, candidates, this.now(), {
+      ...this.deps.limits(),
+      unarchived: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+    })
+    if (limit) {
+      if (limit.kind === 'unarchived') {
+        throw await this.unarchivedLimitError(localStarted, limit)
+      }
+      throw limitError(limit)
+    }
 
     if (remoteHost && remoteHost.hostId) {
       return this.startRemote(caller, callerInfo, remoteHost, {
@@ -2617,6 +2792,59 @@ export class SessionTools {
         ...(role ? { role: role.title } : {}),
       },
     )
+  }
+
+  /** Builds a limit error with idle child summaries so the parent can reuse or archive one. */
+  private async unarchivedLimitError(
+    localStarted: readonly ToolSession[],
+    limit: Extract<StartLimitInfo, { kind: 'unarchived' }>,
+  ): Promise<SessionToolError> {
+    const idleAll = localStarted
+      .filter((session) => !session.archived && !WORKING.has(session.status))
+      .sort(
+        (a, b) =>
+          b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id),
+      )
+    const shown = idleAll.slice(0, MAX_IDLE_CHILD_SUMMARIES)
+    const usageById = new Map<string, SessionUsage | null>()
+    if (shown.length > 0 && this.deps.usages) {
+      const items = await this.deps.usages(shown.map((session) => session.id)).catch(() => [])
+      for (const item of items) usageById.set(item.sessionId, item.usage)
+    }
+    const idleChildren: IdleChildSummary[] = shown.map((session) => ({
+      id: session.id,
+      title: titleOf(session),
+      agent: session.agentId,
+      status: toolStatus(session.status),
+      updated_at: iso(session.updatedAt),
+      context_usage: contextUsageOf(usageById.get(session.id)),
+    }))
+    const message =
+      idleChildren.length === 0
+        ? `You already have ${count(limit.count, 'unarchived child session', 'unarchived child sessions')} ` +
+          `(limit: ${limit.limit} per parent session), and all of them are currently working. ` +
+          'Wait for one to finish (or stop one with stop_session), then reuse it with send_message ' +
+          'or archive it with archive_session before calling start_session again.'
+        : [
+            `You already have ${count(limit.count, 'unarchived child session', 'unarchived child sessions')} ` +
+              `(limit: ${limit.limit} per parent session). ` +
+              'Reuse an idle child with send_message (same task, same agent/config, manageable context) ' +
+              'or archive finished children with archive_session before calling start_session again ' +
+              '(independent task, fresh review perspective, heavy/drifted context, or different model/worktree).',
+            '',
+            'Idle child sessions (newest first):',
+            ...idleChildren.map(idleChildLine),
+            ...(idleAll.length > shown.length
+              ? [
+                  `...and ${idleAll.length - shown.length} more idle child sessions (call list_sessions to see all).`,
+                ]
+              : []),
+          ].join('\n')
+    return new SessionToolError('limit', message, {
+      limit: limit.limit,
+      unarchived_count: limit.count,
+      idle_children: idleChildren,
+    })
   }
 
   /** Dispatches `start_session` from a Bot main conversation through BotManager. */
@@ -2940,7 +3168,9 @@ export class SessionTools {
     const set: string[] = []
     const left: string[] = []
     if (suggests.model === undefined && suggests.effort === undefined) return { pick, set, left }
-    if (!this.deps.agentOptions(agentId)) await this.deps.readOptions(agentId).catch(() => {})
+    if (!this.deps.agentOptions(agentId) || (await this.deps.optionsStale?.(agentId))) {
+      await this.deps.readOptions(agentId).catch(() => {})
+    }
     const offer = offered(this.deps.agentOptions(agentId))
     let chosen: OfferedModel | undefined
     if (pick.model === undefined && suggests.model !== undefined) {
@@ -3244,21 +3474,38 @@ export class SessionTools {
       let outcome: ToolStopResult
       let updatedTitle = targetId
       let updatedStatus: ToolSessionStatus = 'ready'
+      const stopId = this.deps.beginStop?.({
+        callerSessionId: caller.sessionId,
+        targetHostId: remoteHost.hostId,
+        sessionId: targetId,
+        cascade,
+      })
       try {
         outcome = await this.deps.dispatcher!.stopRemoteSession(
           remoteHost.hostId,
           targetId,
           cascade,
+          caller.sessionId,
         )
-        const inspected = await this.deps
-          .dispatcher!.inspectRemoteSession(remoteHost.hostId, targetId)
-          .catch(() => null)
-        if (inspected) {
-          updatedTitle = inspected.summary.title ?? targetId
-          updatedStatus = toolStatus(inspected.summary.status)
-        }
       } catch (error) {
+        if (stopId !== undefined) this.deps.cancelStop?.(stopId)
         mapHostError(error)
+      }
+      const stoppedIds = [targetId, ...outcome.stoppedSessions.map((item) => item.id)]
+      await this.deps.finishStop?.({
+        ...(stopId !== undefined ? { stopId } : {}),
+        callerSessionId: caller.sessionId,
+        targetHostId: remoteHost.hostId,
+        sessionIds: stoppedIds,
+        cascade,
+      })
+      this.deps.dropPendingReports?.(caller.sessionId, stoppedIds, remoteHost.hostId)
+      const inspected = await this.deps
+        .dispatcher!.inspectRemoteSession(remoteHost.hostId, targetId)
+        .catch(() => null)
+      if (inspected) {
+        updatedTitle = inspected.summary.title ?? targetId
+        updatedStatus = toolStatus(inspected.summary.status)
       }
       return this.formatStopResult(
         targetId,
@@ -3281,7 +3528,28 @@ export class SessionTools {
       )
     }
     if (botId) await this.guardBot(caller, botId, session, null, 'manage')
-    const outcome = await this.deps.stop(session.id, cascade)
+    const stopId = this.deps.beginStop?.({
+      callerSessionId: caller.sessionId,
+      targetHostId: null,
+      sessionId: session.id,
+      cascade,
+    })
+    let outcome: ToolStopResult
+    try {
+      outcome = await this.deps.stop(session.id, cascade)
+    } catch (error) {
+      if (stopId !== undefined) this.deps.cancelStop?.(stopId)
+      throw error
+    }
+    const stoppedIds = [session.id, ...outcome.stoppedSessions.map((item) => item.id)]
+    await this.deps.finishStop?.({
+      ...(stopId !== undefined ? { stopId } : {}),
+      callerSessionId: caller.sessionId,
+      targetHostId: null,
+      sessionIds: stoppedIds,
+      cascade,
+    })
+    this.deps.dropPendingReports?.(caller.sessionId, stoppedIds, null)
     const updated = this.deps.info(session.id) ?? session
     return this.formatStopResult(
       updated.id,
@@ -3354,20 +3622,24 @@ export function reportText(
   stopReason: StopReason | null,
   round?: number,
 ): string {
-  const how =
-    stopReason === 'end_turn'
-      ? 'has ended'
-      : stopReason === 'cancelled'
-        ? 'was stopped'
-        : stopReason === 'refusal'
-          ? 'ended in a refusal'
-          : stopReason === null
-            ? 'failed'
-            : 'ended at a limit'
   const turnLabel =
     typeof round === 'number' && Number.isSafeInteger(round) && round >= 1
       ? `the turn (round ${round})`
       : 'the turn'
+  if (stopReason === 'cancelled') {
+    return (
+      `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for was stopped (cancelled; partial/incomplete). ` +
+      'Do not treat it as completed or start duplicate follow-up work unless needed; inspect with get_session if relevant.'
+    )
+  }
+  const how =
+    stopReason === 'end_turn'
+      ? 'has ended'
+      : stopReason === 'refusal'
+        ? 'ended in a refusal'
+        : stopReason === null
+          ? 'failed'
+          : 'ended at a limit'
   return (
     `Kettu: ${turnLabel} you asked the ${agent} session ${sessionId} for ${how}. ` +
     'Read its reply with get_session.'

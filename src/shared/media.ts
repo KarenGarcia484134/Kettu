@@ -43,9 +43,16 @@ export type MediaVideoType = (typeof MEDIA_VIDEO_TYPES)[number]
 export const DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 export const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 export const XLS_TYPE = 'application/vnd.ms-excel'
+export const PPTX_TYPE = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 
 /** Documents the Files pane shows; the conversation never grants them. */
-export const MEDIA_DOCUMENT_TYPES = ['application/pdf', DOCX_TYPE, XLSX_TYPE, XLS_TYPE] as const
+export const MEDIA_DOCUMENT_TYPES = [
+  'application/pdf',
+  DOCX_TYPE,
+  XLSX_TYPE,
+  XLS_TYPE,
+  PPTX_TYPE,
+] as const
 
 export type MediaDocumentType = (typeof MEDIA_DOCUMENT_TYPES)[number]
 
@@ -70,9 +77,9 @@ export const MEDIA_IMAGE_NAME = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i
 export const MEDIA_AUDIO_NAME = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|weba)$/i
 export const MEDIA_VIDEO_NAME = /\.(mp4|m4v|webm|mov|mkv)$/i
 /** A name that nominates a document; apart from `mediaKindOfName`, so no thread names one. */
-export const MEDIA_DOCUMENT_NAME = /\.(pdf|docx|xlsx|xls)$/i
+export const MEDIA_DOCUMENT_NAME = /\.(pdf|docx|xlsx|xls|pptx)$/i
 
-/** Word and Excel files over this are not parsed, so a large one cannot freeze the window. */
+/** Office files over this are not parsed, so a large one cannot freeze the window. */
 export const OFFICE_PREVIEW_LIMIT = 25_000_000
 
 /** The kind a file's name nominates it as, or null when it names no media. */
@@ -116,6 +123,10 @@ export interface MediaGrant {
   kind: MediaKind
   mimeType: MediaType // from the first bytes, never the name
   size: number // bytes
+  /** Last modified time on disk (ms), when known. */
+  mtimeMs?: number
+  /** Opaque content/stat fingerprint that changes when the file is overwritten in place. */
+  version?: string
   width?: number // pixels, when the header holds them
   height?: number
   /** Too large for this client to show; it offers the file for saving instead. */
@@ -139,6 +150,10 @@ export interface MediaFile {
   kind: MediaKind
   mimeType: MediaType // from the first bytes, never the name
   size: number // bytes
+  /** Last modified time on disk (ms), when known. */
+  mtimeMs?: number
+  /** Opaque content/stat fingerprint that changes when the file is overwritten in place. */
+  version?: string
   width?: number // pixels, when the header holds them
   height?: number
 }
@@ -167,6 +182,37 @@ export function mediaUrlToken(url: string): string | null {
 
 export function mediaUrl(token: string, name: string, mtimeMs: number): string {
   return `${MEDIA_SCHEME}://${token}/${encodeURIComponent(name)}?v=${Math.trunc(mtimeMs)}`
+}
+
+/** A media URL without its scheme/host or web `/media/<token>` prefix. */
+export function mediaUrlVersion(url: string): string {
+  if (url.startsWith('/media/')) return url.replace(/^\/media\/[^/]+/, '')
+  return url.replace(/^[^:]*:\/\/[^/]*/, '')
+}
+
+/**
+ * A version key for a grant that stays equal across re-grants of an unchanged file and changes
+ * when the file is overwritten in place.
+ */
+export function mediaGrantVersion(grant: MediaGrant): string {
+  if (grant.version !== undefined) return `${grant.mimeType}\0${grant.version}`
+  if (grant.mtimeMs !== undefined) {
+    return `${grant.mimeType}\0${grant.size}\0${grant.mtimeMs}\0${grant.width ?? ''}\0${grant.height ?? ''}`
+  }
+  return `${grant.mimeType}\0${grant.size}\0${grant.width ?? ''}\0${grant.height ?? ''}\0${mediaUrlVersion(grant.url)}`
+}
+
+/** Whether two grants describe the same unchanged version of a file on disk. */
+export function sameMediaGrant(a: MediaGrant, b: MediaGrant): boolean {
+  return (
+    a.kind === b.kind &&
+    a.mimeType === b.mimeType &&
+    a.size === b.size &&
+    a.width === b.width &&
+    a.height === b.height &&
+    Boolean(a.tooLarge) === Boolean(b.tooLarge) &&
+    mediaGrantVersion(a) === mediaGrantVersion(b)
+  )
 }
 
 /** The most bytes of carried media main takes for one copy or save. */

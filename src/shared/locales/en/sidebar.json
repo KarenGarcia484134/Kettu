@@ -132,6 +132,7 @@
       "unpin": "Unpin project",
       "pinNoProject": "Pin",
       "unpinNoProject": "Unpin",
+      "sortBy": "Sort by",
       "openInTerminal": "Open in terminal",
       "showIn": "Show in {{name}}",
       "showArchived": "Show archived",
@@ -299,6 +300,8 @@
     "subSessions_other": "{{count}} sub-sessions",
     "rename": "Rename…",
     "renameTitle": "Rename session",
+    "regenerateTitle": "Regenerate title with AI",
+    "regeneratingTitle": "Regenerating title…",
     "newSubSession": "New sub-session",
     "subagents": "Sub-agents",
     "delete": "Delete",
@@ -558,7 +561,17 @@
     "daysHours": "{{days}}d {{hours}}h"
   },
   "pinned": {
-    "label": "Pinned"
+    "label": "Pinned",
+    "sortLabel": "Sort pinned items"
+  },
+  "sort": {
+    "pin": "Pin order",
+    "activity": "Recent activity",
+    "created": "Date created",
+    "name": "Name",
+    "custom": "Custom order",
+    "switchedToCustom": "Switched {{name}} to custom order",
+    "undo": "Undo"
   },
   "needsYou": {
     "label": "Needs you"

@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState, type DragEvent, type KeyboardEvent } from
 import {
   Attachment01Icon,
   Cancel01Icon,
-  DashboardSquare02Icon,
   Search01Icon,
   SquareArrowExpand01Icon,
+  StackStarIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { ArtifactSummary } from '@shared/artifacts'
@@ -20,7 +20,7 @@ import {
   attachArtifactToDraft,
   toAttachedArtifact,
 } from '@renderer/features/session/composer/artifact-attachments'
-import { NEW_SESSION_DRAFT } from '@renderer/features/session/composer/drafts'
+import { newSessionDraftId } from '@renderer/features/session/composer/drafts'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { formatMonthHeading } from '@renderer/features/settings/archived-model'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
@@ -178,7 +178,8 @@ export default function ArtifactsListPane({
             artifacts: group.artifacts,
           }))
 
-  const draft = sessionId ?? NEW_SESSION_DRAFT
+  const draft =
+    sessionId ?? newSessionDraftId({ projectPath: newSessionPanelPath(panel) ?? projectPath })
   const reference = (artifact: ArtifactSummary): void => {
     attachArtifactToDraft(draft, toAttachedArtifact(artifact))
   }
@@ -295,7 +296,7 @@ export default function ArtifactsListPane({
           </div>
         ) : inScope.length === 0 ? (
           <div className="k-al-empty">
-            <Glyph icon={DashboardSquare02Icon} size={22} />
+            <Glyph icon={StackStarIcon} size={22} />
             <b>{t(`sideList.empty.${scope}.title`)}</b>
             <span>{t(`sideList.empty.${scope}.body`)}</span>
             {scope === 'session' && projectCount > 0 && (

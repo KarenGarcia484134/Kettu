@@ -10,6 +10,7 @@ import {
   parseHostStatus,
   parseKnownHost,
   parseSshAddress,
+  parseSshManageResult,
   parseSshPort,
   sameSshAddress,
   type KnownHost,
@@ -164,6 +165,16 @@ describe('parseKnownHost with an SSH route', () => {
       expect(parseKnownHost({ ...host, displayName: bad })).toBeNull()
     }
   })
+
+  it('keeps a valid per-host relayRoute and rejects unknown values while keeping omitted backward compatible', () => {
+    expect(parseKnownHost(host)).toEqual(host)
+    for (const relayRoute of ['auto', 'own', 'official'] as const) {
+      expect(parseKnownHost({ ...host, relayRoute })).toEqual({ ...host, relayRoute })
+    }
+    for (const bad of ['', 'direct', 'kettu', 'main', 123, null]) {
+      expect(parseKnownHost({ ...host, relayRoute: bad })).toBeNull()
+    }
+  })
 })
 
 describe('hostDisplayName and normalizeHostDisplayName', () => {
@@ -316,5 +327,21 @@ describe('parseHostPairingState', () => {
     for (const bad of ['12345', '1234567', 'abcdef', 123456, null]) {
       expect(parseHostPairingState({ state: 'confirm', code: bad })).toBeNull()
     }
+  })
+})
+
+describe('parseSshManageResult', () => {
+  it('accepts update_foreground and rejects unknown failure reasons', () => {
+    expect(parseSshManageResult({ ok: true })).toEqual({ ok: true })
+    expect(parseSshManageResult({ ok: false, reason: 'update_foreground' })).toEqual({
+      ok: false,
+      reason: 'update_foreground',
+    })
+    expect(parseSshManageResult({ ok: false, reason: 'ssh_install', detail: 'failed' })).toEqual({
+      ok: false,
+      reason: 'ssh_install',
+      detail: 'failed',
+    })
+    expect(parseSshManageResult({ ok: false, reason: 'not_a_reason' })).toBeNull()
   })
 })

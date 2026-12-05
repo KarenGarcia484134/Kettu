@@ -11,16 +11,19 @@ import {
 } from 'react'
 import { ArrowUpRight01Icon } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
-import type { DiscoveredHost } from '@shared/remote/discovery'
 import type { HostPairingState, HostStatus, SshAddFailure, SshAddress } from '@shared/remote/hosts'
-import { parsePairingLink } from '@shared/remote/pairing'
+import {
+  isShortPairingCode,
+  normalizeShortPairingCode,
+  parsePairingLink,
+} from '@shared/remote/pairing'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
-import { useCloudOff } from '@renderer/lib/cloud'
+import { TurnDots } from '@renderer/features/session/turn-dots'
 import { useAccountStore } from '@renderer/stores/account'
 import { openSettingsItem } from '@renderer/stores/view'
-import { LinkButton, Segmented, SetButton, Spin } from './controls'
-import { AccountHostsPicker, AccountPairAllFlow, AccountPairFlow, PairCode } from './host-account'
+import { LinkButton, Segmented, SetButton } from './controls'
+import { PairCode } from './host-account'
 import { Added } from './host-added'
 import { SshListBody, SshManualBody } from './host-add-ssh'
 import { closeRequest } from './pair-close'
@@ -35,8 +38,8 @@ import { useSshAdding, type AddHostFailure } from './ssh-adding'
 
 export type { AddHostFailure } from './ssh-adding'
 
-/** Why a pasted link added no host. */
-type LinkFailure = Exclude<AddHostFailure, SshAddFailure>
+/** Why a pasted link or 8-character short code added no host. */
+type LinkFailure = Exclude<AddHostFailure, SshAddFailure> | 'code_not_found' | 'code_rate_limited'
 
 export type AddHostStep =
   | { kind: 'paste'; invalid: boolean }
@@ -117,9 +120,6 @@ function AddHostFlow({
   pairingRef: RefObject<boolean>
   onDone: (added: HostStatus | null) => void
 }) {
-  // One of the account's hosts, once its Connect was chosen.
-  const [account, setAccount] = useState<DiscoveredHost | DiscoveredHost[] | null>(null)
-  const cloudOff = useCloudOff()
   const [tab, setTab] = useState<AddHostTab>(sshTarget ? 'ssh' : 'link')
   const [step, setStep] = useState<AddHostStep>({ kind: 'paste', invalid: false })
   const [draft, setDraft] = useState('')
@@ -187,24 +187,51 @@ function AddHostFlow({
 
   const start = (text: string): void => {
     const trimmed = text.trim()
-    if (!parsePairingLink(trimmed)) {
+    const directLink = parsePairingLink(trimmed) ? trimmed : null
+    const shortCode = directLink ? null : normalizeShortPairingCode(trimmed)
+    if (!directLink && !shortCode) {
       setStep({ kind: 'paste', invalid: true })
       return
     }
     closeLink()
     const run = ++linkAttempt.current
-    setLink(trimmed)
+    setLink(shortCode ?? trimmed)
     setStep({ kind: 'connecting' })
-    window.kettu.hosts.pair(trimmed).then(
-      (started) => {
-        if (run !== linkAttempt.current) {
-          if (started.kind === 'pairing') void window.kettu.hosts.closePairing(started.pairId)
-          return
+    const startPair = (resolvedLink: string): void => {
+      window.kettu.hosts.pair(resolvedLink).then(
+        (started) => {
+          if (run !== linkAttempt.current) {
+            if (started.kind === 'pairing') void window.kettu.hosts.closePairing(started.pairId)
+            return
+          }
+          if (started.kind === 'invalid') return setStep({ kind: 'paste', invalid: true })
+          if (started.kind !== 'pairing') return setStep({ kind: 'failed', reason: started.kind })
+          linkPairing.current = started.pairId
+          caughtUp(started.pairId, takeLink)
+        },
+        () => {
+          if (run === linkAttempt.current) setStep({ kind: 'failed', reason: 'unreachable' })
+        },
+      )
+    }
+    if (directLink) {
+      startPair(directLink)
+      return
+    }
+    window.kettu.remote.redeemShortCode(shortCode!).then(
+      (redeemed) => {
+        if (run !== linkAttempt.current) return
+        if (!redeemed.ok) {
+          if (redeemed.reason === 'invalid') return setStep({ kind: 'paste', invalid: true })
+          if (redeemed.reason === 'not_found') {
+            return setStep({ kind: 'failed', reason: 'code_not_found' })
+          }
+          if (redeemed.reason === 'rate_limited') {
+            return setStep({ kind: 'failed', reason: 'code_rate_limited' })
+          }
+          return setStep({ kind: 'failed', reason: 'unreachable' })
         }
-        if (started.kind === 'invalid') return setStep({ kind: 'paste', invalid: true })
-        if (started.kind !== 'pairing') return setStep({ kind: 'failed', reason: started.kind })
-        linkPairing.current = started.pairId
-        caughtUp(started.pairId, takeLink)
+        startPair(redeemed.link)
       },
       () => {
         if (run === linkAttempt.current) setStep({ kind: 'failed', reason: 'unreachable' })
@@ -222,48 +249,12 @@ function AddHostFlow({
 
   // While machines are being added over SSH, a click outside keeps the dialog.
   useEffect(() => {
-    if (!account) pairingRef.current = ssh.busy
-  }, [account, ssh.busy, pairingRef])
+    pairingRef.current = ssh.busy
+  }, [ssh.busy, pairingRef])
 
-  if (account && !cloudOff) {
-    return (
-      <SettingsDialogContent finalFocus={finalFocus}>
-        {Array.isArray(account) ? (
-          <AccountPairAllFlow
-            hosts={account}
-            open={open}
-            activeRef={pairingRef}
-            onDone={onDone}
-            onBack={() => setAccount(null)}
-          />
-        ) : (
-          <AccountPairFlow
-            host={account}
-            open={open}
-            activeRef={pairingRef}
-            onDone={onDone}
-            onBack={() => setAccount(null)}
-          />
-        )}
-      </SettingsDialogContent>
-    )
-  }
-
-  const sshIdle = Object.keys(ssh.runs).length === 0 && ssh.manual.kind === 'enter'
-  const choosing = tab === 'ssh' ? sshIdle : step.kind === 'paste'
-  const tabs = (
-    <>
-      {choosing && !cloudOff && (
-        <AccountHostsPicker
-          onConnect={(host) => {
-            abandon()
-            setAccount(host)
-          }}
-        />
-      )}
-      <AddHostTabs tab={tab} onTab={setTab} />
-    </>
-  )
+  // Account-discovered computers live directly on Settings › Computers; this dialog handles only
+  // pairing links and SSH.
+  const tabs = <AddHostTabs tab={tab} onTab={setTab} />
   return (
     <SettingsDialogContent finalFocus={finalFocus}>
       {ssh.manual.kind === 'added' ? (
@@ -445,7 +436,7 @@ export function AddHostBody({
         start={
           (step.kind === 'connecting' || step.kind === 'confirm') && (
             <span role="status" className="kettu-sd__status">
-              <Spin />
+              <TurnDots phase="working" className="size-3" />
               {t(step.kind === 'connecting' ? 'hosts.add.connecting' : 'hosts.add.waiting')}
             </span>
           )
@@ -456,7 +447,9 @@ export function AddHostBody({
             <DialogClose render={<SetButton size="md" variant="ghost" />}>
               {t('common:actions.close')}
             </DialogClose>
-            {failure === 'unreachable' || failure === 'device_limit' ? (
+            {failure === 'unreachable' ||
+            failure === 'device_limit' ||
+            failure === 'code_rate_limited' ? (
               <SetButton size="md" variant="primary" onClick={onRetry}>
                 {t('hosts.add.retry')}
               </SetButton>
@@ -475,7 +468,7 @@ export function AddHostBody({
               <SetButton
                 size="md"
                 variant="primary"
-                disabled={!parsePairingLink(draft.trim())}
+                disabled={!parsePairingLink(draft.trim()) && !isShortPairingCode(draft.trim())}
                 onClick={() => onSubmit(draft)}
               >
                 {submitLabel ?? t('hosts.add.add')}

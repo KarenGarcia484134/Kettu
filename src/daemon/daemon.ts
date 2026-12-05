@@ -48,6 +48,7 @@ import { SshAuditLog, sshAuditFile } from '../main/ssh-audit'
 import { SshSecretsStore, sshSecretsFile } from '../main/ssh-secrets'
 import { SshVault, sshVaultFile } from '../main/ssh-vault'
 import { installDiscoveredMcp } from '../main/mcp-install'
+import { watchClockJump } from '../main/clock-jump'
 import { RelayFeatures, RelayToken, readRelayFeatures } from '../main/relay-token'
 import { nodeSystemNameForRun, nodeSystemReleaseForRun } from '../main/system-name'
 import type { RemoteIdentity } from '../main/remote-identity'
@@ -209,7 +210,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   }
   // Only the connection that opened a code may answer for it.
   const codeOwners = new Map<number, ControlConnection>()
-  // 只有发起出向主机配对的控制连接才能确认核对码，断开时自动关闭未完成配对。
+  // Connections watching live account discovery requests (`kettu pair` and `kettu requests --watch`).
+  const requestWatchers = new Set<ControlConnection>()
+  // Only the control connection that initiated outbound host pairing can confirm its code.
   const hostPairOwners = new Map<number, ControlConnection>()
   const openHostPairing = (
     connection: ControlConnection,
@@ -243,6 +246,13 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     'devices.list': async () => starting().devices(),
     'requests.get': async () => {
       const running = starting()
+      const event = running.pendingDiscovery()
+      return event && { event, added: running.discoveryAdded() }
+    },
+    'requests.subscribe': async (_, connection) => {
+      const running = starting()
+      requestWatchers.add(connection)
+      connection.onClose(() => requestWatchers.delete(connection))
       const event = running.pendingDiscovery()
       return event && { event, added: running.discoveryAdded() }
     },
@@ -388,9 +398,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       if (device) await running.addDevice(device)
       return {
         ...info,
-        name: settings.get().remote.name ?? os.hostname(),
+        name: settings.get().remote.name?.trim() || os.hostname(),
         platform: process.platform,
         version: options.version,
+        service: options.env[SERVICE_ENV] === '1',
       }
     },
   }
@@ -471,7 +482,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     log.error(`The account cannot be used: ${(error as Error).message}`)
   }
   // `kettu login` writes the sign-in; the daemon refreshes its tokens for the relay from it.
-  const hostName = (): string => settings.get().remote.name ?? os.hostname()
+  const hostName = (): string => settings.get().remote.name?.trim() || os.hostname()
   let account: Account | null = null
   let relayToken: RelayToken | null = null
   if (accountBase) {
@@ -688,6 +699,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         : { error: { code: 'unavailable', message: t('hostAdmin.starting') } },
     discoveryChanged: (event) => {
       admin?.discoveryChanged(event)
+      for (const watcher of requestWatchers) watcher.notify({ type: 'discovery', event })
       if (event.request.state === 'confirm' && !event.request.deviceConfirmed) {
         log.info('A device of the account asks to be added; see "kettu requests"')
       }
@@ -696,13 +708,14 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       admin?.deviceJoined(device, via)
       log.info(`Device ${device.id} joined (${via})`)
     },
+    relayUnauthorized: (token) => relayToken?.unauthorized(token),
   })
   hosts = running
   if (account) {
     const signed = account
     const mainRelay = new RelayFeatures(() => readRelayFeatures(relayUrl))
     relayToken = new RelayToken({
-      current: () => signed.currentToken(),
+      current: (refused) => signed.currentToken(refused),
       exchange: async () =>
         (await mainRelay.has(RELAY_TOKENS_FEATURE)) ? signed.relayToken() : null,
       signedIn,
@@ -820,6 +833,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   running.start()
   if (signedIn()) void account?.syncClientName()
   relayToken?.update()
+  const clockJump = watchClockJump((jumpMs) => {
+    log.info(`Wall clock jumped forward by ${Math.round(jumpMs / 1000)}s; resuming connections`)
+    relayToken?.resume()
+    running.resume()
+  })
   // A container names its relay in the environment, checked and applied at every start.
   const relayLink = options.env[RELAY_LINK_ENV]?.trim()
   if (relayLink) void applyRelayLink(relayLink)
@@ -892,6 +910,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       stopped ??= (async () => {
         stopping = true
         log.info('Stopping')
+        clockJump.stop()
         updater.stop()
         relayToken?.stop()
         account?.stop()

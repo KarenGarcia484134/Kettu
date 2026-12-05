@@ -12,6 +12,7 @@ import type { SessionSummary } from '@shared/agent-host'
 import { botSessionTitle } from '@shared/bots'
 import { subagentRunning } from '@shared/session-groups'
 import { pinSession } from '@renderer/app/actions'
+import { emitAppEvent } from '@renderer/app/events'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import {
@@ -26,6 +27,7 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { TurnDots } from '@renderer/features/session/turn-dots'
 import { isMac, isMod } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import {
@@ -52,9 +54,11 @@ import {
   type SessionNode,
 } from '@renderer/stores/sessions'
 import { useSessionDragSource } from '@renderer/features/split/session-drag-model'
+import { useSidebarRowSortState } from '@renderer/features/split/sidebar-reorder'
 import { allPanes, paneWithSession } from '@renderer/features/split/layout'
 import { useBotsStore } from '@renderer/stores/bots'
-import { openSession, useViewStore } from '@renderer/stores/view'
+import { openBot, openSession, useViewStore } from '@renderer/stores/view'
+import { firstWaiting } from '@renderer/features/session/waiting-card'
 import { RenameHints } from './rename-hints'
 import { useRenameHints } from './rename-scope'
 import { isReturning, rowVariants } from './row-exit'
@@ -105,6 +109,7 @@ export const SessionRow = memo(function SessionRow({
   indent = false,
   branch,
   asBot = false,
+  sortGroupKey,
 }: {
   node: SessionNode
   /** The id of the list's one Tab stop, which the row it names takes. */
@@ -123,6 +128,8 @@ export const SessionRow = memo(function SessionRow({
   branch?: 'middle' | 'last'
   /** A Bot's session shows as the Bot's, its avatar and "Dev · title", in a list across Bots. */
   asBot?: boolean
+  /** Sortable sidebar group key when this top-level row can be reordered by dragging. */
+  sortGroupKey?: string
 }) {
   const { t } = useTranslation('sidebar')
   const { summary, children } = node
@@ -135,7 +142,11 @@ export const SessionRow = memo(function SessionRow({
   // A sub-agent has no row, so its parent's stands for it while it shows. Selecting a boolean
   // directly avoids re-rendering every sidebar row whenever the active session changes.
   const current = useViewStore((s) => {
-    if (s.main.kind !== 'session' || s.settings.open) return false
+    if (s.settings.open) return false
+    if (summary.origin === 'bot_main' && summary.bot?.botId) {
+      return s.main.kind === 'bot' && s.main.botId === summary.bot.botId
+    }
+    if (s.main.kind !== 'session') return false
     const shownId = s.main.sessionId
     return shownId === summary.id || node.subagents.some((agent) => agent.id === shownId)
   })
@@ -217,7 +228,9 @@ export const SessionRow = memo(function SessionRow({
   }
   const row = useRef<HTMLDivElement>(null)
   const rename = useRenaming(() => row.current?.querySelector<HTMLElement>('[data-sidebar-row]'))
-  const drag = useSessionDragSource(summary.id, rename.renaming)
+  const reorderGroup = branch ? undefined : sortGroupKey
+  const drag = useSessionDragSource(summary.id, rename.renaming, reorderGroup)
+  const sortState = useSidebarRowSortState(reorderGroup, summary.id)
   const ownHints = useRenameHints(rename.renaming)
   const base = indent ? INDENT_PAD : ROW_PAD
   const pad = branch ? base + NESTED_STEP : base
@@ -227,6 +240,7 @@ export const SessionRow = memo(function SessionRow({
   // Collapsed, a parent speaks for its sub-sessions: their count and the loudest status.
   const status = rowStatus(node, hasChildren && !expanded)
   const owner = useBotsStore((s) => (asBot && summary.bot ? s.byId[summary.bot.botId] : undefined))
+  const regeneratingTitle = useSessionsStore((s) => Boolean(s.regeneratingTitles?.[summary.id]))
   const title = asBot
     ? botSessionTitle(summary.bot, sessionTitle(summary), owner?.name)
     : sessionTitle(summary)
@@ -316,9 +330,20 @@ export const SessionRow = memo(function SessionRow({
   const rowBody = (
     <RowBody>
       {mark}
-      <span className="ui-as-side__text" dir="auto">
-        {title}
-      </span>
+      {regeneratingTitle ? (
+        <span
+          data-regenerating-title=""
+          aria-live="polite"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-tertiary"
+        >
+          <TurnDots phase="working" className="size-3 shrink-0" />
+          <span className="min-w-0 truncate">{t('row.regeneratingTitle')}</span>
+        </span>
+      ) : (
+        <span className="ui-as-side__text" dir="auto">
+          {title}
+        </span>
+      )}
       {summary.worktree && (
         <WorktreeRowMark
           worktree={summary.worktree}
@@ -421,7 +446,17 @@ export const SessionRow = memo(function SessionRow({
         setMenuOpen(false)
         setMoreOpen(false)
         setCardOpen(false)
-        openSession(summary.id, summary.projectPath)
+        if (summary.origin === 'bot_main' && summary.bot?.botId) {
+          openBot(summary.bot.botId)
+          const waitingId = firstWaiting(summary.id)
+          if (waitingId) {
+            requestAnimationFrame(() =>
+              emitAppEvent({ kind: 'reveal-entry', sessionId: summary.id, entryId: waitingId }),
+            )
+          }
+        } else {
+          openSession(summary.id, summary.projectPath)
+        }
         onOpen?.(summary)
       }}
       onDoubleClick={rename.start}
@@ -493,7 +528,11 @@ export const SessionRow = memo(function SessionRow({
   const pinned = !!summary.pinnedAt
   return (
     <motion.li
-      className="flex flex-col"
+      className={cn('flex flex-col', reorderGroup && 'kettu-sort-row')}
+      data-sort-row-id={reorderGroup ? summary.id : undefined}
+      data-indent={reorderGroup && indent ? '' : undefined}
+      data-dragging={sortState.dragging ? '' : undefined}
+      data-drop={sortState.drop ?? undefined}
       variants={variants}
       initial={isReturning(summary.id) ? 'hidden' : false}
       animate="shown"
@@ -538,11 +577,11 @@ export const SessionRow = memo(function SessionRow({
             >
               {/* A trigger's render must take its props, so the card's Root wraps the menu trigger. */}
               <HoverCard
-                open={cardOpen}
+                open={cardOpen && !sortState.dragging}
                 // A badge's own card stands in for the row's, so only one shows at a time.
                 onOpenChange={(open) => {
                   if (open) outputsPrefetch.cancel()
-                  setCardOpen(open && !badgeInUse(row.current))
+                  setCardOpen(open && !sortState.dragging && !badgeInUse(row.current))
                 }}
                 onOpenChangeComplete={(open) => {
                   if (!open) setCardMounted(false)

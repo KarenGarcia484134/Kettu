@@ -76,6 +76,27 @@ const ownBots = new Set<string>()
 /** The other host a Bot's work request is kept on: its Bot's. */
 const botRequestHosts = new Map<string, string>()
 
+/**
+ * The Bot whose workspace lives at a normalized raw path on a remote host. Lookups resolve through
+ * `botHost(botId)` so local Bots and disconnected hosts never route away.
+ */
+const botWorkspaces = new Map<string, string>()
+
+/** Normalized workspace paths owned by local Bots, which no other host may claim. */
+const ownBotWorkspaces = new Set<string>()
+
+const WINDOWS_DRIVE_PATH = /^[a-z]:\//i
+const WINDOWS_UNC_PATH = /^\/\/[^/]/
+
+function normalizeWorkspacePath(rawPath: string): string {
+  const unwrapped = hostPath(rawPath)
+  const slashed = unwrapped.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (WINDOWS_DRIVE_PATH.test(slashed) || WINDOWS_UNC_PATH.test(slashed)) {
+    return slashed.toLowerCase()
+  }
+  return slashed
+}
+
 /** The other hosts that last heard which of their sessions the window shows. */
 let showing = new Set<string>()
 
@@ -116,6 +137,9 @@ export function forgetHostSessions(hostId: string): void {
   }
   for (const [id, on] of routineHosts) if (on === hostId) routineHosts.delete(id)
   for (const [id, on] of taskHosts) if (on === hostId) taskHosts.delete(id)
+  for (const [workspace, botId] of botWorkspaces) {
+    if (botHosts.get(botId) === hostId) botWorkspaces.delete(workspace)
+  }
   for (const [id, on] of botHosts) if (on === hostId) botHosts.delete(id)
   for (const [id, on] of botRequestHosts) if (on === hostId) botRequestHosts.delete(id)
   showing.delete(hostId)
@@ -143,6 +167,18 @@ export function learnArtifactHost(id: string, hostId: string | null): void {
     artifactHosts.set(id, hostId)
     saveArtifactHosts()
   }
+}
+
+/**
+ * Hints which remote host keeps an artifact seen in a session context. A null host (local or not
+ * yet synced) never marks the artifact local or clears a known remote owner, and a remote hint
+ * never overrides an owner already known for the artifact.
+ */
+export function hintArtifactHost(id: string, hostId: string | null): void {
+  if (hostId === null) return
+  if (ownArtifacts.has(id) || artifactHosts.has(id)) return
+  artifactHosts.set(id, hostId)
+  saveArtifactHosts()
 }
 
 /** The other host a routine is kept on, or null for this computer's and the unknown. */
@@ -202,6 +238,44 @@ function learnBotRequestHost(id: string, hostId: string | null): void {
   else botRequestHosts.set(id, hostId)
 }
 
+/**
+ * Remembers where a Bot's workspace directory lives: on this computer when `hostId` is null. A
+ * workspace owned by a local Bot stays local whatever another host claims.
+ */
+export function learnBotWorkspaceHost(
+  botId: string,
+  workspacePath: string,
+  hostId: string | null,
+): void {
+  const normalized = normalizeWorkspacePath(workspacePath)
+  if (!normalized) return
+  if (!learnBotHost(botId, hostId)) return
+  if (hostId === null) {
+    ownBotWorkspaces.add(normalized)
+    botWorkspaces.delete(normalized)
+    return
+  }
+  if (ownBotWorkspaces.has(normalized)) return
+  botWorkspaces.set(normalized, botId)
+}
+
+/** The other host whose Bot owns `rawPath` (workspace root or a path inside it), or null. */
+export function botWorkspaceHost(rawPath: string): string | null {
+  const normalized = normalizeWorkspacePath(rawPath)
+  if (!normalized || ownBotWorkspaces.has(normalized)) return null
+  const direct = botWorkspaces.get(normalized)
+  if (direct !== undefined) return botHost(direct)
+  for (const [root, botId] of botWorkspaces) {
+    if (normalized.startsWith(`${root}/`)) return botHost(botId)
+  }
+  return null
+}
+
+/** The other host `path` belongs to: its explicit host prefix, or a learned remote Bot workspace. */
+function pathHost(path: string): string | null {
+  return hostOfPath(path) ?? botWorkspaceHost(path)
+}
+
 /** How main names the artifact: its id, with its host before it when another host keeps it. */
 export function artifactRefOf(id: string): string {
   return artifactRef(artifactHost(id), id)
@@ -229,6 +303,19 @@ export function routeOf(method: string, params: unknown): string | null {
     if (typeof fields.botId === 'string') return botHost(fields.botId)
     if (typeof fields.requestId === 'string') return botRequestHosts.get(fields.requestId) ?? null
   }
+  if (method.startsWith('memory.')) {
+    const scope = fields.scope
+    if (typeof scope === 'object' && scope !== null) {
+      const { layer, botId, project } = scope as {
+        layer?: unknown
+        botId?: unknown
+        project?: unknown
+      }
+      if (layer === 'bot' && typeof botId === 'string') return botHost(botId)
+      if (layer === 'project' && typeof project === 'string') return pathHost(project)
+    }
+    if (typeof fields.project === 'string') return pathHost(fields.project)
+  }
   if (typeof fields.sessionId === 'string') return sessionHost(fields.sessionId)
   if (method.startsWith('attachments.') && typeof fields.id === 'string') {
     return attachmentHosts.get(fields.id) ?? null
@@ -236,12 +323,12 @@ export function routeOf(method: string, params: unknown): string | null {
   if (typeof fields.parentId === 'string' && sessionHost(fields.parentId) !== null) {
     return sessionHost(fields.parentId)
   }
-  if (typeof fields.projectPath === 'string') return hostOfPath(fields.projectPath)
+  if (typeof fields.projectPath === 'string') return pathHost(fields.projectPath)
   if (method.startsWith('projects.') && typeof fields.path === 'string') {
-    return hostOfPath(fields.path)
+    return pathHost(fields.path)
   }
   const source = fields.source as Record<string, unknown> | undefined
-  if (typeof source?.projectPath === 'string') return hostOfPath(source.projectPath)
+  if (typeof source?.projectPath === 'string') return pathHost(source.projectPath)
   return null
 }
 
@@ -267,7 +354,17 @@ export function hostAt<M extends HostMethod>(
   method: M,
   params: HostParams<M>,
 ): Promise<HostResult<M>> {
-  if (hostId === null) return window.kettu.agents.request(method, params)
+  if (hostId === null) {
+    return window.kettu.agents.request(method, params).then((result) => {
+      if (method === 'bots.workspaceList' && typeof result === 'object' && result !== null) {
+        const record = result as { botId?: unknown; displayPath?: unknown }
+        if (typeof record.botId === 'string' && typeof record.displayPath === 'string') {
+          learnBotWorkspaceHost(record.botId, record.displayPath, null)
+        }
+      }
+      return result
+    })
+  }
   return window.kettu.hosts
     .request(hostId, method, toHost(method, params, 0))
     .then((result) => fromHost(hostId, method, result) as HostResult<M>)
@@ -301,6 +398,7 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
     if (
       typeof value === 'string' &&
       (key === 'projectPath' ||
+        (key === 'project' && method.startsWith('memory.')) ||
         ((key === 'path' || key === 'before') && isProjectCall(method)) ||
         (key === 'repositoryPath' &&
           (method === 'worktrees.addRepository' || method === 'projects.addRepository')))
@@ -372,6 +470,13 @@ export function fromHost(hostId: string, method: string, result: unknown): unkno
   }
   const added = (result as { id?: unknown } | null)?.id
   if (method === 'attachments.add' && typeof added === 'string') attachmentHosts.set(added, hostId)
+  if (method === 'artifacts.openOfficeFile' && typeof added === 'string') {
+    learnArtifactHost(added, hostId)
+  }
+  const promoted = (result as { artifactId?: unknown } | null)?.artifactId
+  if (method === 'genui.promote' && typeof promoted === 'string') {
+    learnArtifactHost(promoted, hostId)
+  }
   qualify(hostId, result, 0)
   return result
 }
@@ -428,6 +533,8 @@ function learnBots(hostId: string, value: unknown): void {
   const record = value as {
     bot?: unknown
     bots?: unknown
+    botId?: unknown
+    displayPath?: unknown
     request?: unknown
     requests?: unknown
     sessionId?: unknown
@@ -435,16 +542,41 @@ function learnBots(hostId: string, value: unknown): void {
   }
   const bots = Array.isArray(record.bots) ? record.bots : [record.bot ?? value]
   for (const bot of bots) {
-    const item = bot as { id?: unknown; handle?: unknown; mainSessionId?: unknown } | null
+    const item = bot as {
+      id?: unknown
+      handle?: unknown
+      mainSessionId?: unknown
+      workspacePath?: unknown
+    } | null
     if (typeof item?.id !== 'string' || typeof item.handle !== 'string') continue
     learnBotHost(item.id, hostId)
     if (typeof item.mainSessionId === 'string') sessionHosts.set(item.mainSessionId, hostId)
+    if (typeof item.workspacePath === 'string') {
+      learnBotWorkspaceHost(item.id, item.workspacePath, hostId)
+    }
+  }
+  if (typeof record.botId === 'string' && typeof record.displayPath === 'string') {
+    learnBotWorkspaceHost(record.botId, record.displayPath, hostId)
   }
   const requests = Array.isArray(record.requests) ? record.requests : [record.request ?? value]
   for (const request of requests) {
-    const item = request as { id?: unknown; botId?: unknown; prompt?: unknown } | null
+    const item = request as {
+      id?: unknown
+      botId?: unknown
+      prompt?: unknown
+      workspace?: unknown
+      targetHostId?: unknown
+      projectPath?: unknown
+    } | null
     if (typeof item?.id !== 'string' || typeof item.botId !== 'string') continue
     if (typeof item.prompt === 'string') learnBotRequestHost(item.id, hostId)
+    if (
+      item.workspace === true &&
+      item.targetHostId === null &&
+      typeof item.projectPath === 'string'
+    ) {
+      learnBotWorkspaceHost(item.botId, item.projectPath, hostId)
+    }
   }
   if (typeof record.botSessionId === 'string') sessionHosts.set(record.botSessionId, hostId)
   if (typeof record.sessionId === 'string' && record.bot) sessionHosts.set(record.sessionId, hostId)
@@ -521,8 +653,12 @@ function qualifySession(hostId: string, value: unknown): void {
     projectPath?: unknown
     projectOwner?: unknown
     folders?: unknown
+    origin?: unknown
+    bot?: unknown
   } | null
   if (!record || typeof record.id !== 'string' || typeof record.agentId !== 'string') return
+  const rawProjectPath =
+    typeof record.projectPath === 'string' ? hostPath(record.projectPath) : null
   if (typeof record.projectPath === 'string' && hostOfPath(record.projectPath) === null) {
     record.projectPath = onHost(hostId, record.projectPath)
   }
@@ -535,6 +671,11 @@ function qualifySession(hostId: string, value: unknown): void {
     )
   }
   sessionHosts.set(record.id, hostId)
+  const bot = record.bot as { botId?: unknown; role?: unknown } | null | undefined
+  if (typeof bot?.botId === 'string' && (record.origin === 'bot_main' || bot.role === 'main')) {
+    if (rawProjectPath) learnBotWorkspaceHost(bot.botId, rawProjectPath, hostId)
+    else learnBotHost(bot.botId, hostId)
+  }
 }
 
 function qualifySessions(hostId: string, value: unknown): void {
@@ -600,6 +741,9 @@ function qualify(hostId: string, value: unknown, depth: number): void {
     return
   }
   const record = value as Record<string, unknown>
+  if (record.kind === 'artifact' && typeof record.artifactId === 'string') {
+    hintArtifactHost(record.artifactId, hostId)
+  }
   if (typeof record.id === 'string' && typeof record.agentId === 'string') {
     qualifySession(hostId, record)
   } else {
@@ -639,7 +783,7 @@ export function terminals<M extends TerminalMethod>(
     typeof id === 'string'
       ? terminalHost(id)
       : typeof projectPath === 'string'
-        ? hostOfPath(projectPath)
+        ? pathHost(projectPath)
         : null
   return terminalsAt(hostId, method, params)
 }
@@ -655,6 +799,29 @@ export function terminalsAt<M extends TerminalMethod>(
     learnTerminals(hostId, result)
     return result as TerminalResult<M>
   })
+}
+
+/**
+ * Fire-and-forget terminal message (input, flow-control acks). Uses the direct one-way port path
+ * on this computer to avoid per-keystroke RPC round-trips, falling back to a normal request for
+ * remote hosts or clients without `notify`.
+ */
+export function notifyTerminal<M extends TerminalMethod>(
+  method: M,
+  params: TerminalParams<M>,
+): void {
+  const { id, projectPath } = (params ?? {}) as { id?: unknown; projectPath?: unknown }
+  const hostId =
+    typeof id === 'string'
+      ? terminalHost(id)
+      : typeof projectPath === 'string'
+        ? pathHost(projectPath)
+        : null
+  if (hostId === null && window.kettu.terminals.notify) {
+    window.kettu.terminals.notify(method, params)
+    return
+  }
+  void terminalsAt(hostId, method, params).catch(() => undefined)
 }
 
 /** A host's terminal event as the window names folders, with the terminal it names learned. */

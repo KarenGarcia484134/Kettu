@@ -22,7 +22,7 @@ import {
   BOT_SSH_GRANT_LEVELS,
   deriveLegacyTargetsFromAuthorizedHosts,
   isBotAvatarPalette,
-  isBotAvatarPreset,
+  botAvatarPreset,
   isBotGrant,
   isBotGrantLevel,
   isBotHandle,
@@ -40,9 +40,11 @@ import {
   type BotHostTarget,
   type BotLimits,
   type BotList,
+  type BotProposerInfo,
   type BotRequest,
   type BotTargetAccessOutcome,
   type BotView,
+  type BotWorkPermissionAnswer,
 } from '@shared/bots'
 import {
   authorizedHostsFromGrants,
@@ -53,13 +55,15 @@ import {
 } from '@shared/bot-grants'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import { isTimeLimit, TIME_LIMITS } from '@shared/routines'
-import type { BotChangeEntry, BotTargetAccessEntry } from '@shared/thread'
+import type { BotChangeEntry, BotTargetAccessEntry, QuestionAnswer } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import { MAX_REPLY_LIMIT, sliceReply } from '../session-tools'
 
 export const LIST_BOTS = 'list_bots'
 export const REQUEST_BOT_TARGET_ACCESS = 'request_bot_target_access'
 export const READ_BOT_WORK = 'read_bot_work'
+export const ANSWER_WORK_REQUEST = 'answer_work_request'
+export const ESCALATE_WORK_REQUEST = 'escalate_work_request'
 export const HANDOFF_TO_BOT = 'handoff_to_bot'
 export const CREATE_BOT = 'create_bot'
 export const UPDATE_BOT = 'update_bot'
@@ -69,6 +73,8 @@ export const BOT_TOOL_NAMES = [
   LIST_BOTS,
   REQUEST_BOT_TARGET_ACCESS,
   READ_BOT_WORK,
+  ANSWER_WORK_REQUEST,
+  ESCALATE_WORK_REQUEST,
   HANDOFF_TO_BOT,
   CREATE_BOT,
   UPDATE_BOT,
@@ -97,10 +103,13 @@ const USER_SESSION_BOT_TOOLS: ReadonlySet<string> = new Set([
   DELETE_BOT,
 ])
 
-/** Bot 主对话可见的 Bot 专属工具：派发与会话控制统一复用 SESSION_TOOLS，不再双轨混发。 */
+/** Bot main-chat MCP tools: session dispatch uses SESSION_TOOLS; peers hand work via handoff_to_bot. */
 const BOT_MAIN_BOT_TOOLS: ReadonlySet<string> = new Set([
   LIST_BOTS,
   READ_BOT_WORK,
+  HANDOFF_TO_BOT,
+  ANSWER_WORK_REQUEST,
+  ESCALATE_WORK_REQUEST,
   REQUEST_BOT_TARGET_ACCESS,
   CREATE_BOT,
   UPDATE_BOT,
@@ -235,7 +244,7 @@ const BOT_FIELDS_SCHEMA: Record<string, object> = {
   avatarPreset: {
     type: 'string',
     enum: [...BOT_AVATAR_PRESETS],
-    description: 'Built-in illustrated Bot avatar preset.',
+    description: 'Built-in Bot avatar: one of twelve origami animals.',
   },
   avatarPalette: {
     type: 'string',
@@ -298,7 +307,8 @@ export const BOT_TOOLS: Tool[] = [
       'level. Use it when the work needs a project, computer or level the Bot is not granted; ' +
       'start_session to an ungranted target asks with the same card. Nothing is disclosed or ' +
       'changed until the user answers. If this call returns saying the user has not answered ' +
-      'yet, call it again with the exact same arguments to keep waiting for the same card.',
+      'yet, call it again with the exact same arguments to keep waiting for the same card, or ' +
+      'end your turn and wait for Kettu to report the answer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -371,11 +381,96 @@ export const BOT_TOOLS: Tool[] = [
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
   {
+    name: ANSWER_WORK_REQUEST,
+    title: 'Answer a pending work session request',
+    description:
+      "Answers a pending question or plan review from one of this Bot's work sessions, or " +
+      'rejects a pending permission request. You cannot approve tool permission requests that are ' +
+      'risky, outside scope, above your grant, or MCP elicitations — write one brief sentence ' +
+      'explaining why and call escalate_work_request instead so the user can decide.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Work session id that has the pending request.',
+        },
+        requestId: {
+          type: 'string',
+          description: 'Pending request id reported by Kettu.',
+        },
+        optionId: {
+          type: 'string',
+          description: 'Option id to pick (e.g. a plan option or reject_once).',
+        },
+        note: {
+          type: 'string',
+          maxLength: 4_000,
+          description:
+            'Optional short note accompanying optionId (only when the option accepts one).',
+        },
+        answers: {
+          type: 'array',
+          description: 'Answers to a pending question request.',
+          items: {
+            type: 'object',
+            properties: {
+              question: { type: 'integer', minimum: 0 },
+              choices: { type: 'array', items: { type: 'integer', minimum: 0 } },
+              text: { type: 'string', maxLength: 10_000 },
+            },
+            required: ['question', 'choices'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['sessionId', 'requestId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: ESCALATE_WORK_REQUEST,
+    title: 'Escalate a work session request to the user',
+    description:
+      "Shows a pending permission, question, plan review, or elicitation from one of this Bot's " +
+      'work sessions as an interactive card right here in this chat for the user to decide. ' +
+      'Write one brief sentence explaining why it needs their decision, then call this tool.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Work session id that has the pending request.',
+        },
+        requestId: {
+          type: 'string',
+          description: 'Pending request id reported by Kettu.',
+        },
+        title: {
+          type: 'string',
+          maxLength: 120,
+          description:
+            'Short 3-6 word summary shown in the sidebar Needs-you line (e.g. "Allow a test run").',
+        },
+        reason: {
+          type: 'string',
+          maxLength: 500,
+          description: 'Optional concise reason attached to the escalated card.',
+        },
+      },
+      required: ['sessionId', 'requestId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
     name: HANDOFF_TO_BOT,
     title: 'Hand off work to a Bot',
     description:
-      'Hands off a task from the current session to a Kettu Bot (by botId or @handle). ' +
-      'Requires Settings › Bots › allowAgentHandoff to be enabled.',
+      'Hands off a task from the current session or Bot main chat to another Kettu Bot ' +
+      '(by botId or @handle). One hop only: work that was already handed off to a Bot cannot ' +
+      'be handed off again. Requires Settings › Bots › allowAgentHandoff to be enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -401,10 +496,13 @@ export const BOT_TOOLS: Tool[] = [
     name: CREATE_BOT,
     title: 'Create a Bot',
     description:
-      'Proposes creating a new Kettu Bot on this Home Host when the user asks. ' +
-      'Pass what it may touch as grants, and limits as flat top-level arguments: maxConcurrent, ' +
-      'maxDaily and timeLimitMinutes (not nested objects). Unknown keys and invalid field types ' +
-      `are refused. ${WAITS}`,
+      'Proposes creating a new Kettu Bot on this Home Host ONLY when the user explicitly asks ' +
+      'for one, for a recurring role (run one-off work in a work session instead). Works only ' +
+      "in a turn started by the user's own message in a Bot's main chat or a top-level user " +
+      'session; routines, webhooks, external messages, handed-off work and work sessions cannot ' +
+      'call it. New Bots start with every entry off. Pass what it may touch as grants, and limits ' +
+      'as flat top-level arguments: maxConcurrent, maxDaily and timeLimitMinutes (not nested ' +
+      `objects). Unknown keys and invalid field types are refused. ${WAITS}`,
     inputSchema: {
       type: 'object',
       properties: BOT_FIELDS_SCHEMA,
@@ -436,16 +534,12 @@ export const BOT_TOOLS: Tool[] = [
     name: DELETE_BOT,
     title: 'Delete a Bot',
     description:
-      'Proposes deleting a Bot on this Home Host when the user asks. By default, historical ' +
-      `work sessions are preserved as regular sessions (keepSessions: true). ${WAITS}`,
+      'Proposes permanently deleting a Bot and all of its main and work sessions on this Home Host ' +
+      `when the user asks. ${WAITS}`,
     inputSchema: {
       type: 'object',
       properties: {
         bot: { type: 'string', description: 'Bot id or @handle to delete.' },
-        keepSessions: {
-          type: 'boolean',
-          description: 'Keep historical work sessions as normal sessions (default true).',
-        },
       },
       required: ['bot'],
       additionalProperties: false,
@@ -454,10 +548,14 @@ export const BOT_TOOLS: Tool[] = [
   },
 ]
 
-export type BotAsk = Pick<BotChangeEntry, 'action' | 'botId' | 'bot' | 'before' | 'sessions'>
+export type BotAsk = Pick<
+  BotChangeEntry,
+  'action' | 'botId' | 'bot' | 'before' | 'sessions' | 'proposer'
+>
 
 export type BotAnswer =
-  { decision: 'confirm'; keepSessions?: boolean } | { decision: 'decline' | 'expired' | 'ended' }
+  | { decision: 'confirm'; keepSessions?: boolean; createdBotId?: string }
+  | { decision: 'decline' | 'expired' | 'ended' }
 
 export type BotTargetAccessAsk = Pick<
   BotTargetAccessEntry,
@@ -492,7 +590,7 @@ export interface BotToolsDeps {
   findByHandle(handle: string): BotView | null
   create(draft: BotDraft): Promise<BotView>
   update(botId: string, changes: BotChanges): Promise<BotView>
-  delete(botId: string, keepSessions: boolean): Promise<void>
+  delete(botId: string): Promise<void>
   inspectTargetAccess?(params: {
     botId: string
     sessionId: string
@@ -528,6 +626,19 @@ export interface BotToolsDeps {
   accessWaitMs?(sessionId: string): number
   workOf(botId: string): Promise<BotRequest[]>
   readWorkReply?(botId: string, requestId: string): Promise<string | null>
+  answerWorkRequest?(params: {
+    botId: string
+    workSessionId: string
+    requestId: string
+    answer: BotWorkPermissionAnswer
+  }): Promise<{ message: string; data?: Record<string, unknown> }>
+  escalateWorkRequest?(params: {
+    botId: string
+    workSessionId: string
+    requestId: string
+    title?: string
+    reason?: string
+  }): Promise<{ entryId: string; title: string }>
   handoff(params: {
     botId: string
     sessionId: string
@@ -536,6 +647,19 @@ export interface BotToolsDeps {
   }): Promise<{ botSessionId: string; entryId: string }>
   countSessions(botId: string): number
   allowAgentHandoff(): boolean
+  /**
+   * Whether `sessionId` is currently running a turn started by the user's own message in a
+   * Bot main chat or top-level user session (gates `create_bot`).
+   */
+  canCreateBot?(sessionId: string): boolean
+  /**
+   * Enriches proposed grants with display names, marks grants the proposing Bot does not itself
+   * hold, and captures provenance (`createdBy`) for the create card and created Bot.
+   */
+  createProposer?(
+    sessionId: string,
+    grants: readonly BotGrant[],
+  ): Promise<{ grants: BotGrant[]; proposer: BotProposerInfo }>
   botIdOfSession(sessionId: string): string | null
   sessionAgent(sessionId: string): AgentId | null
   agents(): readonly AgentStatus[]
@@ -551,13 +675,31 @@ export interface BotToolsDeps {
     waitMs: number,
   ): { entryId: string; answer: Promise<BotTargetAccessAnswer> } | null
   settleTargetAccess?(sessionId: string, entryId: string, outcome: BotTargetAccessOutcome): void
+  /** Delivers a post-turn target authorization card outcome back to the session that asked. */
+  tell?(sessionId: string, text: string): void
 }
 
 interface CardJob {
   key: string
-  action: BotChangeAction | 'target_access'
+  action: BotChangeAction
   name: string
   result: Promise<CallToolResult>
+}
+
+interface TargetAccessJob {
+  key: string
+  name: string
+  result: Promise<CallToolResult>
+  /** Turns ended since this card opened; > 0 means its originating turn already finished. */
+  turn: number
+  /** Tool calls of the current turn currently awaiting this card. */
+  waiting: number
+  /** Outcome text once settled, kept to tell a session whose turn ended before the user answered. */
+  came: string | null
+  /** True when the card ended because its session closed or stopped. */
+  ended: boolean
+  /** True once the outcome has been delivered back to the session via `tell`. */
+  told: boolean
 }
 
 class Refusal extends Error {
@@ -580,6 +722,10 @@ function errResult(message: string): CallToolResult {
     structuredContent: { code: 'refused', message },
     isError: true,
   }
+}
+
+function resultText(result: CallToolResult): string {
+  return result.content.flatMap((item) => (item.type === 'text' ? [item.text] : [])).join('\n')
 }
 
 /** A card's grants with the computer list and scope clients that predate grants still draw. */
@@ -605,7 +751,7 @@ function legacyCardFields(
   }
 }
 
-function toCardFields(view: BotView, keepSessions?: boolean): BotCardFields {
+function toCardFields(view: BotView): BotCardFields {
   return {
     name: view.name,
     handle: view.handle,
@@ -617,7 +763,6 @@ function toCardFields(view: BotView, keepSessions?: boolean): BotCardFields {
     ...legacyCardFields(view.grants),
     limits: view.limits,
     roleMarkdown: view.roleMarkdown,
-    ...(keepSessions !== undefined ? { keepSessions } : {}),
   }
 }
 
@@ -680,18 +825,14 @@ function parseToolArgs(name: string, input: unknown): Record<string, unknown> {
 
 function parseAvatarArg(o: Record<string, unknown>, fallback: BotAvatar): BotAvatar {
   if (o.avatarPreset === undefined && o.avatarPalette === undefined) return fallback
-  if (o.avatarPreset !== undefined && !isBotAvatarPreset(o.avatarPreset)) {
+  const asked = o.avatarPreset === undefined ? null : botAvatarPreset(o.avatarPreset)
+  if (o.avatarPreset !== undefined && !asked) {
     throw new Refusal(`avatarPreset must be one of: ${BOT_AVATAR_PRESETS.join(', ')}.`)
   }
   if (o.avatarPalette !== undefined && !isBotAvatarPalette(o.avatarPalette)) {
     throw new Refusal(`avatarPalette must be one of: ${BOT_AVATAR_PALETTES.join(', ')}.`)
   }
-  const preset =
-    o.avatarPreset !== undefined
-      ? o.avatarPreset
-      : fallback.kind === 'preset'
-        ? fallback.preset
-        : 'architect'
+  const preset = asked ?? (fallback.kind === 'preset' ? fallback.preset : 'fox')
   const palette =
     o.avatarPalette !== undefined
       ? o.avatarPalette
@@ -831,9 +972,26 @@ function parseOptionalHostIdArg(value: unknown): string | null {
 
 export class BotTools {
   private readonly jobs = new Map<string, CardJob>()
-  private readonly targetJobs = new Map<string, CardJob>()
+  private readonly targetJobs = new Map<string, TargetAccessJob>()
 
   constructor(private readonly deps: BotToolsDeps) {}
+
+  /**
+   * The session's turn ended: any pending target authorization card stays open for its own wait
+   * window, and an outcome no call took is reported back to the session. A card already reported
+   * clears once the turn it woke ends.
+   */
+  turnEnded(sessionId: string): void {
+    const job = this.targetJobs.get(sessionId)
+    if (!job) return
+    if (job.told) {
+      this.clearTargetJob(sessionId, job)
+      return
+    }
+    job.turn++
+    job.waiting = 0
+    if (job.came !== null) this.tellTarget(sessionId, job)
+  }
 
   async call(caller: Caller, name: string, input: unknown): Promise<CallToolResult> {
     if (!isBotToolName(name)) throw new Error(`Unknown Bot tool ${name}`)
@@ -846,6 +1004,10 @@ export class BotTools {
           return await this.requestTargetAccess(caller, o)
         case READ_BOT_WORK:
           return await this.readWork(caller, o)
+        case ANSWER_WORK_REQUEST:
+          return await this.answerWorkRequest(caller, o)
+        case ESCALATE_WORK_REQUEST:
+          return await this.escalateWorkRequest(caller, o)
         case HANDOFF_TO_BOT:
           return await this.handoff(caller, o)
         case CREATE_BOT:
@@ -1001,10 +1163,11 @@ export class BotTools {
     const key = `target_access:${botId}:${hostId ?? 'local'}:${projectPath ?? ''}:${level}`
     const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
     return this.runTargetAccessCard(caller, key, inspected.card, waitMs, {
-      onApproved: async (grant) => {
+      onApproved: async (grant, { late }) => {
         // The user may only lower the level the card asked for.
         const allowed =
           grant.level && grantLevelRank(grant.level) < grantLevelRank(level) ? grant.level : level
+        const oneDispatch = forDispatch && !late
         const applied = await this.deps.applyTargetAccessGrant!({
           botId,
           sessionId: caller.sessionId,
@@ -1013,7 +1176,7 @@ export class BotTools {
           projectMode: grant.projectMode,
           projectPaths: grant.projectPaths,
           level: allowed,
-          ...(forDispatch ? { oneDispatch: true } : {}),
+          ...(oneDispatch ? { oneDispatch: true } : {}),
         })
         const scopeDesc =
           applied.projectMode === 'all_projects'
@@ -1022,7 +1185,7 @@ export class BotTools {
         const durationDesc =
           grant.decision === 'allow_permanent'
             ? 'added to the grants of'
-            : forDispatch
+            : oneDispatch
               ? 'allowed just this once for this work'
               : 'allowed just this once for this session on'
         const list =
@@ -1045,7 +1208,7 @@ export class BotTools {
             ? `The user declined access to "${inspected.card.hostName}". Do not attempt to access this target.`
             : decision === 'expired'
               ? `No answer arrived in time for "${inspected.card.hostName}"; access was not granted.`
-              : `The turn ended before the user answered for "${inspected.card.hostName}"; access was not granted.`
+              : `The session ended before the user answered for "${inspected.card.hostName}"; access was not granted.`
         return okResult(msg, { outcome: decision, authorized: false })
       },
     })
@@ -1155,11 +1318,120 @@ export class BotTools {
     return okResult(lines.join('\n'), { requests: items.slice(0, 30) })
   }
 
+  private async answerWorkRequest(
+    caller: Caller,
+    o: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (!this.deps.answerWorkRequest) {
+      throw new Refusal('Answering work session requests is unavailable in this session.')
+    }
+    const botId = this.resolveCallerBotId(caller, undefined)
+    if (typeof o.sessionId !== 'string' || !o.sessionId.trim()) {
+      throw new Refusal('sessionId is required.')
+    }
+    if (typeof o.requestId !== 'string' || !o.requestId.trim()) {
+      throw new Refusal('requestId is required.')
+    }
+    const hasOption = o.optionId !== undefined
+    const hasAnswers = o.answers !== undefined
+    if (Number(hasOption) + Number(hasAnswers) !== 1) {
+      throw new Refusal('Provide exactly one of optionId or answers.')
+    }
+    if (o.note !== undefined && !hasOption) {
+      throw new Refusal('note can only be passed with optionId.')
+    }
+    let answer: BotWorkPermissionAnswer
+    if (hasOption) {
+      if (typeof o.optionId !== 'string' || !o.optionId.trim()) {
+        throw new Refusal('optionId must be a non-empty string.')
+      }
+      if (o.note !== undefined && typeof o.note !== 'string') {
+        throw new Refusal('note must be a string.')
+      }
+      answer = {
+        optionId: o.optionId.trim(),
+        ...(typeof o.note === 'string' && o.note.trim() ? { note: o.note.trim() } : {}),
+      }
+    } else {
+      if (!Array.isArray(o.answers) || o.answers.length === 0) {
+        throw new Refusal('answers must be a non-empty array.')
+      }
+      const parsed: QuestionAnswer[] = o.answers.map((item, idx) => {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+          throw new Refusal(`answers[${idx}] must be an object.`)
+        }
+        const r = item as Record<string, unknown>
+        if (typeof r.question !== 'number' || !Number.isInteger(r.question) || r.question < 0) {
+          throw new Refusal(`answers[${idx}].question must be a non-negative integer.`)
+        }
+        if (
+          !Array.isArray(r.choices) ||
+          !r.choices.every((c) => typeof c === 'number' && Number.isInteger(c) && c >= 0)
+        ) {
+          throw new Refusal(`answers[${idx}].choices must be an array of non-negative integers.`)
+        }
+        if (r.text !== undefined && typeof r.text !== 'string') {
+          throw new Refusal(`answers[${idx}].text must be a string.`)
+        }
+        return {
+          question: r.question,
+          choices: [...(r.choices as number[])],
+          ...(typeof r.text === 'string' ? { text: r.text } : {}),
+        }
+      })
+      answer = { answers: parsed }
+    }
+    const res = await this.deps.answerWorkRequest({
+      botId,
+      workSessionId: o.sessionId.trim(),
+      requestId: o.requestId.trim(),
+      answer,
+    })
+    return okResult(res.message, res.data)
+  }
+
+  private async escalateWorkRequest(
+    caller: Caller,
+    o: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (!this.deps.escalateWorkRequest) {
+      throw new Refusal('Escalating work session requests is unavailable in this session.')
+    }
+    const botId = this.resolveCallerBotId(caller, undefined)
+    if (typeof o.sessionId !== 'string' || !o.sessionId.trim()) {
+      throw new Refusal('sessionId is required.')
+    }
+    if (typeof o.requestId !== 'string' || !o.requestId.trim()) {
+      throw new Refusal('requestId is required.')
+    }
+    if (o.title !== undefined && typeof o.title !== 'string') {
+      throw new Refusal('title must be a string.')
+    }
+    if (o.reason !== undefined && typeof o.reason !== 'string') {
+      throw new Refusal('reason must be a string.')
+    }
+    const res = await this.deps.escalateWorkRequest({
+      botId,
+      workSessionId: o.sessionId.trim(),
+      requestId: o.requestId.trim(),
+      ...(typeof o.title === 'string' && o.title.trim() ? { title: o.title.trim() } : {}),
+      ...(typeof o.reason === 'string' && o.reason.trim() ? { reason: o.reason.trim() } : {}),
+    })
+    return okResult(
+      `Escalated to the user in this chat ("${res.title}"). Wait for their decision.`,
+      { entryId: res.entryId, title: res.title },
+    )
+  }
+
   private async handoff(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
     if (!this.deps.allowAgentHandoff()) {
       throw new Refusal('Agent handoff to Bots is turned off in Settings.')
     }
     const target = await this.resolveBot(o.bot)
+    const ownBotId = this.deps.botIdOfSession(caller.sessionId)
+    if (ownBotId && ownBotId === target.id) {
+      throw new Refusal('A Bot cannot hand off work to itself.')
+    }
     if (typeof o.text !== 'string' || !o.text.trim()) throw new Refusal('text is required.')
     if (o.contextSummary !== undefined && typeof o.contextSummary !== 'string') {
       throw new Refusal('contextSummary must be a string.')
@@ -1177,6 +1449,13 @@ export class BotTools {
   }
 
   private async proposeCreate(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
+    if (this.deps.canCreateBot && !this.deps.canCreateBot(caller.sessionId)) {
+      throw new Refusal(
+        "create_bot only works in a turn started by the user's own message in a Bot main chat " +
+          'or a top-level user session; routines, webhooks, external messages, handed-off work ' +
+          'and work sessions cannot call it.',
+      )
+    }
     const name = parseNameArg(o.name)
     const handle = o.handle !== undefined ? parseHandleArg(o.handle) : slugifyBotHandle(name)
     if (!isBotHandle(handle)) {
@@ -1190,10 +1469,15 @@ export class BotTools {
     const description = o.description !== undefined ? parseDescriptionArg(o.description) : ''
     const model = o.model !== undefined ? parseNullableStringArg(o.model, 'model') : null
     const effort = o.effort !== undefined ? parseNullableStringArg(o.effort, 'effort') : null
-    const grants = o.grants !== undefined ? parseGrantsArg(o.grants) : []
+    const parsedGrants = o.grants !== undefined ? parseGrantsArg(o.grants) : []
     const limits = normalizeBotLimits(parseLimitsOverrideArgs(o))
-    const avatar = parseAvatarArg(o, { kind: 'preset', preset: 'architect', palette: 'fox' })
+    const avatar = parseAvatarArg(o, { kind: 'preset', preset: 'fox', palette: 'fox' })
     const roleMarkdown = o.roleMarkdown !== undefined ? parseRoleMarkdownArg(o.roleMarkdown) : ''
+    const enriched = this.deps.createProposer
+      ? await this.deps.createProposer(caller.sessionId, parsedGrants)
+      : null
+    const grants = enriched ? enriched.grants : parsedGrants
+    const proposer = enriched?.proposer
     const draft: BotDraft = {
       name,
       handle,
@@ -1205,6 +1489,7 @@ export class BotTools {
       grants,
       limits,
       roleMarkdown,
+      ...(proposer?.createdBy ? { createdBy: proposer.createdBy } : {}),
     }
     const cardFields: BotCardFields = {
       name: draft.name,
@@ -1219,11 +1504,28 @@ export class BotTools {
       roleMarkdown: draft.roleMarkdown,
     }
     return this.runCard(caller, `create:${JSON.stringify(cardFields)}`, {
-      ask: { action: 'create', botId: null, bot: cardFields, before: null, sessions: null },
-      apply: async () => {
+      ask: {
+        action: 'create',
+        botId: null,
+        bot: cardFields,
+        before: null,
+        sessions: null,
+        ...(proposer ? { proposer } : {}),
+      },
+      apply: async (answer) => {
+        if (answer.createdBotId) {
+          const created = await this.deps.get(answer.createdBotId)
+          return {
+            botId: created.id,
+            botName: created.name,
+            text: `Created Bot "${created.name}" (@${created.handle}, id=${created.id}).`,
+            data: { bot: created },
+          }
+        }
         const created = await this.deps.create(draft)
         return {
           botId: created.id,
+          botName: created.name,
           text: `Created Bot "${created.name}" (@${created.handle}, id=${created.id}).`,
           data: { bot: created },
         }
@@ -1327,21 +1629,16 @@ export class BotTools {
 
   private async proposeDelete(caller: Caller, o: Record<string, unknown>): Promise<CallToolResult> {
     const existing = await this.resolveBot(o.bot)
-    if (o.keepSessions !== undefined && typeof o.keepSessions !== 'boolean') {
-      throw new Refusal('keepSessions must be a boolean (true or false).')
-    }
-    const keepSessions = o.keepSessions !== false
     const sessions = this.deps.countSessions(existing.id)
-    const fields = toCardFields(existing, keepSessions)
-    return this.runCard(caller, `delete:${existing.id}:${keepSessions}`, {
+    const fields = toCardFields(existing)
+    return this.runCard(caller, `delete:${existing.id}`, {
       ask: { action: 'delete', botId: existing.id, bot: fields, before: null, sessions },
-      apply: async (answer) => {
-        const finalKeep = answer.keepSessions ?? keepSessions
-        await this.deps.delete(existing.id, finalKeep)
+      apply: async () => {
+        await this.deps.delete(existing.id)
         return {
           botId: existing.id,
-          text: `Deleted Bot "${existing.name}" (@${existing.handle}). Historical sessions were ${finalKeep ? 'kept as regular sessions' : 'removed'}.`,
-          data: { botId: existing.id, keepSessions: finalKeep },
+          text: `Deleted Bot "${existing.name}" (@${existing.handle}) and removed its sessions.`,
+          data: { botId: existing.id },
         }
       },
     })
@@ -1353,8 +1650,9 @@ export class BotTools {
     key: string,
     plan: {
       ask: BotAsk
-      apply(answer: { keepSessions?: boolean }): Promise<{
+      apply(answer: { keepSessions?: boolean; createdBotId?: string }): Promise<{
         botId: string
+        botName?: string
         text: string
         data: Record<string, unknown>
       }>
@@ -1388,8 +1686,15 @@ export class BotTools {
           return okResult(reason, { outcome: answer.decision })
         }
         try {
-          const applied = await plan.apply({ keepSessions: answer.keepSessions })
-          this.deps.settle(caller.sessionId, asked.entryId, { kind: 'done', botId: applied.botId })
+          const applied = await plan.apply({
+            keepSessions: answer.keepSessions,
+            createdBotId: answer.createdBotId,
+          })
+          this.deps.settle(caller.sessionId, asked.entryId, {
+            kind: 'done',
+            botId: applied.botId,
+            ...(applied.botName ? { botName: applied.botName } : {}),
+          })
           return okResult(applied.text, { outcome: 'done', ...applied.data })
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
@@ -1420,24 +1725,30 @@ export class BotTools {
     ask: BotTargetAccessAsk,
     waitMs: number,
     handlers: {
-      onApproved(answer: {
-        decision: 'allow_once' | 'allow_permanent'
-        projectMode: BotHostProjectMode
-        projectPaths: string[]
-        level?: BotGrantLevel
-      }): Promise<CallToolResult>
+      onApproved(
+        answer: {
+          decision: 'allow_once' | 'allow_permanent'
+          projectMode: BotHostProjectMode
+          projectPaths: string[]
+          level?: BotGrantLevel
+        },
+        context: { late: boolean },
+      ): Promise<CallToolResult>
       onRejected(decision: 'decline' | 'expired' | 'ended'): CallToolResult
     },
   ): Promise<CallToolResult> {
     const existing = this.targetJobs.get(caller.sessionId)
     if (existing) {
-      if (existing.key !== key) {
+      if (existing.ended || (existing.came !== null && existing.key !== key)) {
+        this.clearTargetJob(caller.sessionId, existing)
+      } else if (existing.key !== key) {
         return errResult(
           `A target authorization card for "${existing.name}" is already waiting in this session. ` +
             'Wait for the user to answer it before requesting access to another target.',
         )
+      } else {
+        return this.followTargetJob(caller.sessionId, existing)
       }
-      return this.waitForJob(existing)
     }
 
     const asked = this.deps.askTargetAccess?.(caller.sessionId, ask, waitMs) ?? null
@@ -1445,32 +1756,98 @@ export class BotTools {
       return errResult('This session cannot display a target authorization card right now.')
     }
 
-    const result = asked.answer.then<CallToolResult>(async (answer) => {
+    const job: TargetAccessJob = {
+      key,
+      name: ask.hostName,
+      result: null!,
+      turn: 0,
+      waiting: 0,
+      came: null,
+      ended: false,
+      told: false,
+    }
+
+    job.result = asked.answer.then<CallToolResult>(async (answer) => {
+      job.ended = answer.decision === 'ended'
+      if (answer.decision !== 'allow_once' && answer.decision !== 'allow_permanent') {
+        return handlers.onRejected(answer.decision)
+      }
       try {
-        if (answer.decision !== 'allow_once' && answer.decision !== 'allow_permanent') {
-          return handlers.onRejected(answer.decision)
-        }
-        try {
-          return await handlers.onApproved(answer)
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          return errResult(message)
-        }
-      } finally {
-        if (this.targetJobs.get(caller.sessionId)?.key === key) {
-          this.targetJobs.delete(caller.sessionId)
-        }
+        // An answer arriving after the originating call stopped waiting stores a session temporary
+        // grant rather than a one-dispatch-only grant so the woken turn can retry immediately.
+        const late = job.turn > 0 || job.waiting === 0
+        return await handlers.onApproved(answer, { late })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return errResult(message)
       }
     })
+    void job.result.then(
+      (res) => this.targetCame(caller.sessionId, job, resultText(res)),
+      (error: unknown) =>
+        this.targetCame(
+          caller.sessionId,
+          job,
+          error instanceof Error ? error.message : String(error),
+        ),
+    )
 
-    const job: CardJob = {
-      key,
-      action: 'target_access',
-      name: ask.hostName,
-      result,
-    }
     this.targetJobs.set(caller.sessionId, job)
-    return this.waitForJob(job)
+    return this.followTargetJob(caller.sessionId, job)
+  }
+
+  private targetCame(sessionId: string, job: TargetAccessJob, text: string): void {
+    job.came = text
+    if (job.ended) {
+      this.clearTargetJob(sessionId, job)
+      return
+    }
+    if (job.waiting === 0 && job.turn > 0) this.tellTarget(sessionId, job)
+  }
+
+  private tellTarget(sessionId: string, job: TargetAccessJob): void {
+    if (job.told || job.came === null) return
+    job.told = true
+    if (job.ended || !this.deps.tell) {
+      this.clearTargetJob(sessionId, job)
+      return
+    }
+    this.deps.tell(
+      sessionId,
+      `What became of the target access request for "${job.name}", which an earlier turn of yours opened: ${job.came}`,
+    )
+  }
+
+  private async followTargetJob(sessionId: string, job: TargetAccessJob): Promise<CallToolResult> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), CONTROL_WAIT_MS)
+    })
+    const turn = job.turn
+    job.waiting++
+    const taken = () => job.turn === turn && !job.told
+    try {
+      const res = await Promise.race([job.result, late])
+      if (res === null) {
+        return okResult(
+          `Still waiting for the user to answer the confirmation card for "${job.name}". ` +
+            'Call this tool again with the exact same arguments to keep waiting without creating a second card. ' +
+            'If your turn ends first, the card stays open and Kettu will tell you once the user answers.',
+          { outcome: 'waiting' },
+        )
+      }
+      if (taken()) this.clearTargetJob(sessionId, job)
+      return res
+    } finally {
+      if (job.turn === turn) job.waiting--
+      clearTimeout(timer)
+    }
+  }
+
+  private clearTargetJob(sessionId: string, job: TargetAccessJob): void {
+    if (this.targetJobs.get(sessionId) === job) {
+      this.targetJobs.delete(sessionId)
+    }
   }
 
   private waitForJob(job: CardJob): Promise<CallToolResult> {

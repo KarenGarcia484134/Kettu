@@ -19,7 +19,12 @@ import {
   samePageSize,
   SIZE_LINE_ROOM,
   type BrowserBounds,
+  type BrowserConsoleError,
+  type BrowserConsoleErrorsEvent,
+  type BrowserDevToolsMode,
   type BrowserElementAnnotatedEvent,
+  type BrowserFindOptions,
+  type BrowserFindResult,
   type BrowserNotice,
   type BrowserOriginAnswer,
   type BrowserOriginDecision,
@@ -49,6 +54,7 @@ import {
   parseBindingMessage,
   sanitizeAnnotatedPayload,
 } from './annotate'
+import { appendConsoleError, parseCdpConsoleError } from './console-errors'
 import { originOf, BrowserOrigins, type BrowserOriginStore } from './origins'
 import { PageOverlay, type OverlayParent } from './overlay'
 import { BrowserPolicy, isAllowedNavigation, isHttp } from './policy'
@@ -86,6 +92,37 @@ export const THAW_PAINT_TIMEOUT_MS = 48
 
 /** How long a page may take to confirm its size before what waits on it goes on. */
 const SIZE_MS = 2_000
+
+/** Grace window pairing a user pointer/touch activation with the resulting WebContents focus event. */
+const USER_FOCUS_GRACE_MS = 250
+
+/** Minimum docked DevTools slot side (in window pixels) before placing the native DevTools view. */
+const MIN_DEVTOOLS_FRAME_SIDE = 40
+
+/** Coalescing interval for pushing captured console errors from main to the renderer. */
+const CONSOLE_ERROR_FLUSH_MS = 100
+
+/** WebPreferences for built-in browser DevTools views and detached windows. */
+const DEVTOOLS_WEB_PREFERENCES: Electron.WebPreferences = {
+  sandbox: true,
+  contextIsolation: true,
+  nodeIntegration: false,
+  focusOnNavigation: false,
+}
+
+/**
+ * WebPreferences shared by every built-in browser tab and adopted popup. `focusOnNavigation: false`
+ * stops Electron's `ReadyToCommitNavigation` hook from calling `SetInitialFocus()` on reloads, HMR,
+ * or hidden-tab navigations while the user is typing in the main window.
+ */
+const BROWSER_WEB_PREFERENCES: Electron.WebPreferences = {
+  partition: BROWSER_PARTITION,
+  sandbox: true,
+  contextIsolation: true,
+  nodeIntegration: false,
+  webSecurity: true,
+  focusOnNavigation: false,
+}
 
 /** Thrown when an operation requires a live desktop window to host browser views, but none exists. */
 export class NoBrowserWindowError extends Error {
@@ -166,6 +203,33 @@ interface Tab {
   annotateContextId: number | null
   /** Monotonic counter preventing stale async annotate enable calls from activating after disable. */
   annotateOp: number
+  /** Timestamp of the last non-injected user pointer or touch activation on this tab. */
+  lastUserInputAt: number
+  /** Pending deferred check returning unsolicited focus from this tab to the host window. */
+  focusRestoreTimer: ReturnType<typeof setTimeout> | null
+  /** Whether Electron's findInPage currently has active highlights on this tab. */
+  findActive: boolean
+  /** Current DevTools display mode for this tab. */
+  devtoolsMode: BrowserDevToolsMode
+  /** Native view hosting Chromium DevTools, reparented between docked and detached modes. */
+  devtoolsView: WebContentsView | null
+  /** Standalone window hosting `devtoolsView` while detached. */
+  devtoolsWindow: BrowserWindow | null
+  /** Window that currently mounts `devtoolsView` as a child view. */
+  devtoolsHostWindow: BrowserWindow | null
+  /** Recent console errors and uncaught exceptions captured over CDP. */
+  consoleErrors: BrowserConsoleError[]
+  /** Monotonic id counter for console errors captured on this tab. */
+  consoleErrorSeq: number
+  /** Throttled timer flushing updated console errors to the renderer. */
+  consoleErrorFlushTimer: ReturnType<typeof setTimeout> | null
+}
+
+/** Tracks whether a host window's own renderer (e.g. composer) currently owns keyboard focus. */
+interface HostFocusState {
+  rendererFocused: boolean
+  rendererFocusedAt: number
+  dispose(): void
 }
 
 /** A still of a page that its overlay draws over it while its screenshots are taken. */
@@ -221,6 +285,10 @@ interface Browser {
   abortThaw: (() => void) | null
   /** The session's agent, as the pane names it, for the overlay's pill. */
   agent: ControlAgent | null
+  /** True when this browser belongs to a read-only Bot work session. */
+  readOnly: boolean
+  /** Reported frame of the docked DevTools body slot below the page, or null when closed/detached. */
+  devtoolsBounds: BrowserBounds | null
 }
 
 /**
@@ -233,15 +301,34 @@ export function isHeldMouse(type: string): boolean {
   )
 }
 
+/** Input event types that represent an explicit user pointer or touch activation of a page. */
+export function isUserActivationInput(type: string): boolean {
+  return (
+    type === 'mouseDown' ||
+    type === 'contextMenu' ||
+    type === 'touchStart' ||
+    type === 'pointerDown' ||
+    type === 'gestureTapDown' ||
+    type === 'gestureTap'
+  )
+}
+
 /**
- * The page's own keys: `Mod+[`, `Mod+]`, `Mod+R` and `Mod+T`, and outside macOS `Alt+Left` and
- * `Alt+Right` as well, the platform's back and forward in a browser.
+ * The page's own keys: `Mod+[`, `Mod+]`, `Mod+R`, `Mod+T`, `Mod+F`, `Alt+Cmd+I` / `Ctrl+Shift+I`,
+ * and outside macOS `Alt+Left` and `Alt+Right` as well, the platform's back and forward in a browser.
  */
 export function pageKey(
   input: Input,
   platform: NodeJS.Platform,
-): 'back' | 'forward' | 'reload' | 'new-tab' | null {
+): 'back' | 'forward' | 'reload' | 'new-tab' | 'find' | 'devtools' | null {
   if (input.type !== 'keyDown' || input.isAutoRepeat) return null
+  const key = input.key.toLowerCase()
+  const isKeyI = input.code === 'KeyI' || key === 'i'
+  if (platform === 'darwin') {
+    if (input.meta && input.alt && !input.control && !input.shift && isKeyI) return 'devtools'
+  } else {
+    if (input.control && input.shift && !input.alt && !input.meta && isKeyI) return 'devtools'
+  }
   if (input.alt) {
     if (platform === 'darwin' || input.control || input.meta || input.shift) return null
     return input.code === 'ArrowLeft' ? 'back' : input.code === 'ArrowRight' ? 'forward' : null
@@ -249,8 +336,8 @@ export function pageKey(
   if (!(platform === 'darwin' ? input.meta : input.control)) return null
   if (input.key === '[') return 'back'
   if (input.key === ']') return 'forward'
-  const key = input.key.toLowerCase()
   if (key === 't' && !input.shift) return 'new-tab'
+  if ((input.code === 'KeyF' || key === 'f') && !input.shift) return 'find'
   return key === 'r' ? 'reload' : null
 }
 
@@ -300,6 +387,12 @@ export interface BrowserViewsDeps {
   siteOpened?(pageUrl: string, favicons?: string[]): void
   /** The user picked an element in a tab while annotation mode was active. */
   annotated?(event: BrowserElementAnnotatedEvent): void
+  /** Electron's findInPage reported match updates or cleared find on a tab. */
+  findResult?(result: BrowserFindResult): void
+  /** Captured console errors updated for a session's selected tab. */
+  consoleErrors?(event: BrowserConsoleErrorsEvent): void
+  /** Creates a standalone window to host popped-out built-in browser DevTools. */
+  createDevToolsWindow?(title: string): BrowserWindow | null
   /** How long a new origin waits for the user; set only by tests, which cannot wait 2 minutes. */
   originWaitMs?: number
 }
@@ -397,6 +490,8 @@ export class BrowserViews {
   private lastBounds: BrowserBounds | null = null
   /** 桌面无可见窗口时按需创建的隐藏宿主窗口 */
   private hiddenHostWindow: BrowserWindow | null = null
+  /** Focus ownership tracked per visible host window so background/reloading views never steal focus. */
+  private readonly hostFocus = new WeakMap<BrowserWindow, HostFocusState>()
 
   constructor(private readonly deps: BrowserViewsDeps) {
     this.policy = new BrowserPolicy(this.browserSession, {
@@ -420,7 +515,7 @@ export class BrowserViews {
       zoom: () => deps.settings?.().appearance.zoom ?? 1,
       request: (sessionId, request) => {
         if (request.type === 'wheel') this.wheel(sessionId, request)
-        else deps.overlayRequest?.(sessionId, request)
+        else if (!this.isReadOnly(sessionId)) deps.overlayRequest?.(sessionId, request)
       },
       key: (sessionId, input) => this.appKey(sessionId, input),
     })
@@ -471,9 +566,14 @@ export class BrowserViews {
     return this.origins.flush()
   }
 
-  show(sessionId: string, agent: ControlAgent | null = null): void {
+  isReadOnly(sessionId: string): boolean {
+    return this.browsers.get(sessionId)?.readOnly === true
+  }
+
+  show(sessionId: string, agent: ControlAgent | null = null, readOnly = false): void {
     const browser = this.browser(sessionId)
     browser.agent = agent
+    browser.readOnly = readOnly
     for (const other of this.browsers.values()) {
       if (other !== browser && other.shown) {
         other.shown = false
@@ -490,6 +590,7 @@ export class BrowserViews {
     this.syncThrottling(browser)
     this.present(browser)
     this.emit(browser)
+    this.emitConsoleErrorsForBrowser(browser)
     this.syncOverlay()
   }
 
@@ -539,6 +640,7 @@ export class BrowserViews {
     this.origins.close(sessionId)
     this.deps.ended?.(sessionId)
     this.emit(browser)
+    this.emitConsoleErrorsForBrowser(browser)
     this.syncOverlay()
   }
 
@@ -546,12 +648,15 @@ export class BrowserViews {
   newTab(sessionId: string): string | null {
     const browser = this.browser(sessionId)
     if (browser.strip.size >= MAX_SESSION_TABS) return null
+    const previous = this.selectedTab(browser)
+    if (previous?.findActive) this.clearFind(previous, true)
     this.cancelFreeze(browser)
     this.disableBrowserAnnotate(browser)
     const tab = this.addTab(browser, { select: true, agent: false })
     this.syncThrottling(browser)
     this.present(browser)
     this.emit(browser)
+    this.emitConsoleErrorsForBrowser(browser)
     this.syncOverlay()
     return tab.id
   }
@@ -559,12 +664,17 @@ export class BrowserViews {
   /** The user picked a tab: the pane shows it, and the agent keeps its own. */
   selectTab(sessionId: string, tabId: string): void {
     const browser = this.browsers.get(sessionId)
+    const previous = browser ? this.selectedTab(browser) : null
     if (!browser?.strip.select(tabId)) return
+    if (previous && previous.id !== tabId && previous.findActive) {
+      this.clearFind(previous, true)
+    }
     this.cancelFreeze(browser)
     this.syncThrottling(browser)
     this.disableBrowserAnnotate(browser)
     this.present(browser)
     this.emit(browser)
+    this.emitConsoleErrorsForBrowser(browser)
     this.syncOverlay()
   }
 
@@ -589,6 +699,7 @@ export class BrowserViews {
     }
     this.present(browser)
     this.emit(browser)
+    this.emitConsoleErrorsForBrowser(browser)
     this.syncOverlay()
   }
 
@@ -696,9 +807,13 @@ export class BrowserViews {
     return this.contentsOf(this.tabs.get(tabId))
   }
 
-  /** Whether the contents is one of the session pages. */
+  /** Whether the contents is one of the session pages or a docked DevTools view. */
   owns(contents: WebContents): boolean {
-    return [...this.tabs.values()].some((tab) => tab.view?.webContents === contents)
+    return [...this.tabs.values()].some(
+      (tab) =>
+        tab.view?.webContents === contents ||
+        (tab.devtoolsMode === 'docked' && tab.devtoolsView?.webContents === contents),
+    )
   }
 
   /**
@@ -715,9 +830,7 @@ export class BrowserViews {
   /** 判断当前是否存在或可按需创建承载内置浏览器的宿主窗口 */
   hasWindow(): boolean {
     return (
-      this.visibleWindow() !== null ||
-      this.liveHiddenWindow() !== null ||
-      this.canCreateHidden()
+      this.visibleWindow() !== null || this.liveHiddenWindow() !== null || this.canCreateHidden()
     )
   }
 
@@ -738,10 +851,7 @@ export class BrowserViews {
 
   /** 当前是否允许按需创建后台隐藏宿主窗口 */
   private canCreateHidden(): boolean {
-    return (
-      typeof this.deps.ensureWindow === 'function' &&
-      (this.deps.canEnsureWindow?.() ?? true)
-    )
+    return typeof this.deps.ensureWindow === 'function' && (this.deps.canEnsureWindow?.() ?? true)
   }
 
   /** 创建或复用后台隐藏宿主窗口 */
@@ -794,17 +904,34 @@ export class BrowserViews {
    */
   attachWindow(window: BrowserWindow): void {
     if (window.isDestroyed()) return
+    this.syncHostFocus(window)
     let moved = false
-    for (const tab of this.tabs.values()) {
-      if (!tab.view || tab.hostWindow === window) continue
-      const prev = tab.hostWindow
-      if (prev && !prev.isDestroyed()) prev.contentView.removeChildView(tab.view)
-      window.contentView.addChildView(tab.view)
-      tab.hostWindow = window
-      this.place(tab)
-      this.setVisible(tab, this.isShown(tab))
-      moved = true
-    }
+    this.preservingHostFocus(window, () => {
+      for (const tab of this.tabs.values()) {
+        if (!tab.view || tab.hostWindow === window) continue
+        const prev = tab.hostWindow
+        if (prev && !prev.isDestroyed()) prev.contentView.removeChildView(tab.view)
+        tab.hostWindow = window
+        this.setVisible(tab, this.isShown(tab))
+        window.contentView.addChildView(tab.view)
+        this.place(tab)
+        if (
+          tab.devtoolsMode === 'docked' &&
+          tab.devtoolsView &&
+          tab.devtoolsHostWindow !== window
+        ) {
+          const prevDtHost = tab.devtoolsHostWindow
+          if (prevDtHost && !prevDtHost.isDestroyed()) {
+            prevDtHost.contentView.removeChildView(tab.devtoolsView)
+          }
+          tab.devtoolsHostWindow = window
+          window.contentView.addChildView(tab.devtoolsView)
+          this.placeDevTools(tab)
+          this.setDevToolsVisible(tab, this.isDevToolsShown(tab))
+        }
+        moved = true
+      }
+    })
     if (this.hiddenHostWindow && this.hiddenHostWindow !== window) {
       this.disposeHiddenWindow()
     }
@@ -839,8 +966,20 @@ export class BrowserViews {
       if (!closingWindow.isDestroyed()) closingWindow.contentView.removeChildView(view)
       hidden.contentView.addChildView(view)
       tab.hostWindow = hidden
+      if (
+        tab.devtoolsMode === 'docked' &&
+        tab.devtoolsView &&
+        tab.devtoolsHostWindow === closingWindow
+      ) {
+        if (!closingWindow.isDestroyed())
+          closingWindow.contentView.removeChildView(tab.devtoolsView)
+        hidden.contentView.addChildView(tab.devtoolsView)
+        tab.devtoolsHostWindow = hidden
+        this.setDevToolsVisible(tab, false)
+      }
       browser.shown = false
       browser.framed = false
+      browser.devtoolsBounds = null
       this.setVisible(tab, false)
     }
     this.syncOverlay()
@@ -850,6 +989,8 @@ export class BrowserViews {
    * 可见窗口关闭后清理仍绑定在该窗口上的非驱动浏览器，保留已停靠在隐藏宿主窗口的后台会话。
    */
   detachWindow(closedWindow: BrowserWindow): void {
+    this.hostFocus.get(closedWindow)?.dispose()
+    this.hostFocus.delete(closedWindow)
     const hidden = this.liveHiddenWindow()
     for (const [sessionId, browser] of [...this.browsers]) {
       const keptInHidden =
@@ -858,8 +999,12 @@ export class BrowserViews {
       if (keptInHidden) {
         browser.shown = false
         browser.framed = false
+        browser.devtoolsBounds = null
         for (const tab of this.tabsOf(browser)) {
           if (tab.view && tab.hostWindow === closedWindow) this.destroy(tab)
+          else if (tab.devtoolsMode === 'docked' && tab.devtoolsHostWindow === closedWindow) {
+            this.closeDevToolsForTab(tab, false)
+          }
         }
       } else {
         this.removeBrowser(sessionId, browser, false)
@@ -1293,6 +1438,181 @@ export class BrowserViews {
     }
   }
 
+  /** Starts or steps Electron's in-page find on the selected tab; returns the request id or 0. */
+  findInPage(sessionId: string, text: string, options?: BrowserFindOptions): number {
+    const tab = this.selected(sessionId)
+    const contents = this.contentsOf(tab)
+    if (!tab || !contents || contents.isCrashed()) return 0
+    if (text.length === 0) {
+      this.clearFind(tab, false)
+      return 0
+    }
+    if (typeof contents.findInPage !== 'function') return 0
+    const requestId = contents.findInPage(text, {
+      forward: options?.forward ?? true,
+      findNext: options?.findNext ?? false,
+      matchCase: options?.matchCase ?? false,
+    })
+    tab.findActive = true
+    return requestId
+  }
+
+  /** Stops in-page find and clears match highlights on the selected tab. */
+  stopFindInPage(sessionId: string): void {
+    const tab = this.selected(sessionId)
+    if (tab) this.clearFind(tab, false)
+  }
+
+  /** Returns keyboard focus to the selected tab's page when visible and not agent-controlled. */
+  focusPage(sessionId: string): void {
+    const tab = this.selected(sessionId)
+    const contents = this.contentsOf(tab)
+    if (!tab || !contents || contents.isCrashed()) return
+    if (!this.isShown(tab) || this.holdsInput(tab)) return
+    if (!this.isHostWindowFocused(tab.hostWindow)) return
+    this.noteUserActivation(tab)
+    if (typeof contents.focus === 'function') contents.focus()
+  }
+
+  /**
+   * Opens, detaches, redocks, or closes DevTools for the selected tab. Reuses the same DevTools
+   * WebContentsView when moving between docked and detached modes so Console/Network history stays intact.
+   */
+  setDevTools(sessionId: string, mode: BrowserDevToolsMode): BrowserDevToolsMode {
+    const browser = this.browsers.get(sessionId)
+    const tab = browser ? this.selectedTab(browser) : null
+    if (!browser || !tab) return 'closed'
+    if (mode === 'closed') {
+      this.closeDevToolsForTab(tab)
+      return 'closed'
+    }
+    const contents = this.contentsOf(tab)
+    if (!contents || contents.isCrashed()) {
+      this.closeDevToolsForTab(tab)
+      return 'closed'
+    }
+    if (mode === 'docked') {
+      const hostWindow = this.resolveHostWindow(false)
+      if (!hostWindow || hostWindow.isDestroyed()) return tab.devtoolsMode
+      if (tab.devtoolsMode === 'docked' && tab.devtoolsView) {
+        this.placeDevTools(tab)
+        this.setDevToolsVisible(tab, this.isDevToolsShown(tab))
+        return 'docked'
+      }
+      if (tab.devtoolsView) {
+        this.reparentDevToolsToWindow(tab, hostWindow)
+        this.closeDetachedDevToolsWindow(tab)
+        tab.devtoolsMode = 'docked'
+        this.placeDevTools(tab)
+        this.setDevToolsVisible(tab, this.isDevToolsShown(tab))
+        this.emitTab(tab)
+        return 'docked'
+      }
+      const dtView = this.createDevToolsView(tab)
+      this.mountDevToolsView(tab, dtView, hostWindow)
+      tab.devtoolsMode = 'docked'
+      this.placeDevTools(tab)
+      this.setDevToolsVisible(tab, this.isDevToolsShown(tab))
+      this.attachDevToolsContents(contents, dtView)
+      this.emitTab(tab)
+      return 'docked'
+    }
+    // Detached standalone window mode.
+    if (
+      tab.devtoolsMode === 'detached' &&
+      tab.devtoolsWindow &&
+      !tab.devtoolsWindow.isDestroyed()
+    ) {
+      if (typeof tab.devtoolsWindow.focus === 'function') tab.devtoolsWindow.focus()
+      return 'detached'
+    }
+    const popup = this.openDetachedDevToolsWindow(tab)
+    if (!popup) return tab.devtoolsMode
+    const hadView = tab.devtoolsView !== null
+    const dtView = tab.devtoolsView ?? this.createDevToolsView(tab)
+    if (hadView) {
+      this.reparentDevToolsToWindow(tab, popup)
+    } else {
+      this.mountDevToolsView(tab, dtView, popup)
+    }
+    tab.devtoolsWindow = popup
+    tab.devtoolsMode = 'detached'
+    this.fitDevToolsInWindow(dtView, popup)
+    this.setDevToolsVisible(tab, true)
+    if (!hadView) this.attachDevToolsContents(contents, dtView)
+    if (typeof popup.show === 'function') popup.show()
+    this.emitTab(tab)
+    return 'detached'
+  }
+
+  /** Toggles DevTools for the selected tab (closed -> docked, open -> closed). */
+  toggleDevTools(sessionId: string): BrowserDevToolsMode {
+    const tab = this.selected(sessionId)
+    if (!tab) return 'closed'
+    return this.setDevTools(sessionId, tab.devtoolsMode === 'closed' ? 'docked' : 'closed')
+  }
+
+  /**
+   * Toggles DevTools for whichever built-in browser page or DevTools view currently holds focus;
+   * returns true when a built-in browser view handled the shortcut.
+   */
+  toggleFocusedDevTools(focused: WebContents | null): boolean {
+    if (!focused) return false
+    for (const tab of this.tabs.values()) {
+      if (tab.view?.webContents === focused || tab.devtoolsView?.webContents === focused) {
+        const next = tab.devtoolsMode === 'closed' ? 'docked' : 'closed'
+        const browser = this.browsers.get(tab.sessionId)
+        if (browser && browser.strip.selected === tab.id) {
+          this.setDevTools(tab.sessionId, next)
+        } else if (next === 'closed') {
+          this.closeDevToolsForTab(tab)
+        }
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Updates the docked DevTools body rectangle reported by the browser pane. */
+  setDevToolsBounds(sessionId: string, bounds: BrowserBounds | null): void {
+    const browser = this.browsers.get(sessionId)
+    if (!browser) return
+    if (bounds === null) {
+      browser.devtoolsBounds = null
+      for (const tab of this.tabsOf(browser)) {
+        if (tab.devtoolsMode === 'docked') this.setDevToolsVisible(tab, false)
+      }
+      return
+    }
+    if (
+      !Number.isFinite(bounds.width) ||
+      !Number.isFinite(bounds.height) ||
+      bounds.width < MIN_DEVTOOLS_FRAME_SIDE ||
+      bounds.height < MIN_DEVTOOLS_FRAME_SIDE
+    ) {
+      return
+    }
+    browser.devtoolsBounds = bounds
+    const selected = this.selectedTab(browser)
+    if (selected && selected.devtoolsMode === 'docked') {
+      this.placeDevTools(selected)
+      this.setDevToolsVisible(selected, this.isDevToolsShown(selected))
+    }
+  }
+
+  /** Returns recent console errors captured on the selected tab. */
+  consoleErrors(sessionId: string): BrowserConsoleError[] {
+    const tab = this.selected(sessionId)
+    return tab ? [...tab.consoleErrors] : []
+  }
+
+  /** Clears captured console errors on the selected tab and notifies the renderer. */
+  clearConsoleErrors(sessionId: string): void {
+    const tab = this.selected(sessionId)
+    if (!tab) return
+    this.resetConsoleErrors(tab)
+  }
+
   /** An agent's `browser_resize` on its tab, whose page keeps the size from then on. */
   async resizeAgentTab(tabId: string, size: PageSize): Promise<PageSize> {
     const tab = this.tabs.get(tabId)
@@ -1472,8 +1792,11 @@ export class BrowserViews {
       browser.frozen = false
       browser.frozenStill = null
       this.syncThrottling(browser)
-      this.present(browser)
-      this.syncOverlay()
+      this.syncHostFocus(this.visibleWindow())
+      this.preservingHostFocus(this.visibleWindow(), () => {
+        this.present(browser)
+        this.syncOverlay()
+      })
     } finally {
       endSubscription()
     }
@@ -1572,6 +1895,8 @@ export class BrowserViews {
         frozenStill: null,
         abortThaw: null,
         agent: null,
+        readOnly: false,
+        devtoolsBounds: null,
       }
       this.browsers.set(sessionId, browser)
     }
@@ -1661,6 +1986,16 @@ export class BrowserViews {
       annotateToken: null,
       annotateContextId: null,
       annotateOp: 0,
+      lastUserInputAt: 0,
+      focusRestoreTimer: null,
+      findActive: false,
+      devtoolsMode: 'closed',
+      devtoolsView: null,
+      devtoolsWindow: null,
+      devtoolsHostWindow: null,
+      consoleErrors: [],
+      consoleErrorSeq: 0,
+      consoleErrorFlushTimer: null,
     }
     this.tabs.set(tab.id, tab)
     browser.strip.add(tab.id, how)
@@ -1683,18 +2018,27 @@ export class BrowserViews {
   private present(browser: Browser): void {
     const selected = browser.strip.selected
     const visible = browser.shown && !browser.frozen && browser.framed
-    for (const tab of this.tabsOf(browser)) {
-      const on = visible && tab.id === selected
-      if (on) {
-        tab.lastShown = Date.now()
-        if (tab.released && !tab.view && tab.lastUrl) {
-          this.open(tab, tab.lastUrl)
-          continue
+    const window = this.visibleWindow()
+    this.syncHostFocus(window)
+    this.preservingHostFocus(window, () => {
+      for (const tab of this.tabsOf(browser)) {
+        const on = visible && tab.id === selected
+        if (on) {
+          tab.lastShown = Date.now()
+          if (tab.released && !tab.view && tab.lastUrl) {
+            this.open(tab, tab.lastUrl)
+            continue
+          }
+          this.place(tab)
         }
-        this.place(tab)
+        this.setVisible(tab, on)
+        if (tab.devtoolsMode === 'docked') {
+          const dtOn = on && browser.devtoolsBounds !== null
+          if (dtOn) this.placeDevTools(tab)
+          this.setDevToolsVisible(tab, dtOn)
+        }
       }
-      this.setVisible(tab, on)
-    }
+    })
   }
 
   /** Loads `url` in the tab, making its page when it has none, and waits for its end. */
@@ -1840,6 +2184,7 @@ export class BrowserViews {
   }
 
   private reloadTab(tab: Tab): void {
+    this.syncHostFocus(tab.hostWindow)
     void this.disableAnnotate(tab)
     tab.notice = null
     if (tab.view) tab.view.webContents.reload()
@@ -1851,6 +2196,7 @@ export class BrowserViews {
   private open(tab: Tab, url: string): void {
     void this.disableAnnotate(tab)
     const view = tab.view ?? this.create(tab)
+    this.syncHostFocus(tab.hostWindow)
     tab.lastUrl = url
     tab.lastTitle = null
     tab.notice = null
@@ -1882,21 +2228,16 @@ export class BrowserViews {
     this.releaseFor(tab)
     const view = adopt
       ? new WebContentsView({ webContents: adopt })
-      : new WebContentsView({
-          webPreferences: {
-            partition: BROWSER_PARTITION,
-            sandbox: true,
-            contextIsolation: true,
-            nodeIntegration: false,
-            webSecurity: true,
-          },
-        })
+      : new WebContentsView({ webPreferences: BROWSER_WEB_PREFERENCES })
     tab.view = view
     tab.hostWindow = window
     tab.released = false
-    window.contentView.addChildView(view)
-    this.place(tab)
-    this.setVisible(tab, this.isShown(tab))
+    this.syncHostFocus(window)
+    this.preservingHostFocus(window, () => {
+      this.setVisible(tab, this.isShown(tab))
+      window.contentView.addChildView(view)
+      this.place(tab)
+    })
     this.wire(tab, view)
     // A popup's page has its frame already; a new page takes its size once its renderer made it.
     tab.told = null
@@ -2188,6 +2529,8 @@ export class BrowserViews {
       }
       // Electron preserves existing `message` listeners across detach/attach; only re-enable domains.
       void debuggerSession.sendCommand('Page.enable').catch(() => {})
+      void debuggerSession.sendCommand('Runtime.enable').catch(() => {})
+      void debuggerSession.sendCommand('Log.enable').catch(() => {})
       this.deps.reattached?.(tab.id, contents)
       // Detach clears Chromium-side device metrics, touch, and mobile UA overrides.
       tab.told = null
@@ -2249,12 +2592,140 @@ export class BrowserViews {
     this.overlay.dropStill()
   }
 
+  private isHostWindowFocused(window: BrowserWindow | null): window is BrowserWindow {
+    if (!window || window.isDestroyed() || window !== this.visibleWindow()) return false
+    if (typeof window.isFocused === 'function' && !window.isFocused()) return false
+    if (typeof window.webContents.isDestroyed === 'function' && window.webContents.isDestroyed()) {
+      return false
+    }
+    return true
+  }
+
+  private isHostRendererFocused(window: BrowserWindow | null): boolean {
+    if (!this.isHostWindowFocused(window)) return false
+    return typeof window.webContents.isFocused === 'function' && window.webContents.isFocused()
+  }
+
+  private isContentsFocused(contents: WebContents | null): boolean {
+    if (!contents || contents.isDestroyed()) return false
+    return typeof contents.isFocused === 'function' && contents.isFocused()
+  }
+
+  /** Watches the visible host window's renderer focus transitions without leaking destroyed windows. */
+  private watchHostWindow(window: BrowserWindow): HostFocusState | null {
+    if (window.isDestroyed() || window !== this.visibleWindow()) return null
+    const existing = this.hostFocus.get(window)
+    if (existing) return existing
+    const contents = window.webContents
+    const rendererFocused = this.isHostRendererFocused(window)
+    const state: HostFocusState = {
+      rendererFocused,
+      rendererFocusedAt: rendererFocused ? Date.now() : 0,
+      dispose: () => {},
+    }
+    const onRendererFocus = (): void => {
+      state.rendererFocused = true
+      state.rendererFocusedAt = Date.now()
+    }
+    const onClosed = (): void => {
+      state.dispose()
+      this.hostFocus.delete(window)
+    }
+    if (typeof contents.on === 'function') contents.on('focus', onRendererFocus)
+    if (typeof window.once === 'function') window.once('closed', onClosed)
+    state.dispose = () => {
+      if (
+        !(typeof contents.isDestroyed === 'function' && contents.isDestroyed()) &&
+        typeof contents.off === 'function'
+      ) {
+        contents.off('focus', onRendererFocus)
+      }
+      if (!window.isDestroyed() && typeof window.off === 'function') {
+        window.off('closed', onClosed)
+      }
+    }
+    this.hostFocus.set(window, state)
+    return state
+  }
+
+  private syncHostFocus(window: BrowserWindow | null): void {
+    if (!window) return
+    const state = this.watchHostWindow(window)
+    if (state && this.isHostRendererFocused(window)) {
+      if (!state.rendererFocused) state.rendererFocusedAt = Date.now()
+      state.rendererFocused = true
+    }
+  }
+
+  /**
+   * Returns keyboard focus to the host window's renderer only while the host window itself is
+   * active, so background operations never steal OS focus from other applications.
+   */
+  private restoreHostFocus(window: BrowserWindow | null): void {
+    if (!this.isHostWindowFocused(window)) return
+    if (typeof window.webContents.isFocused === 'function' && window.webContents.isFocused()) {
+      return
+    }
+    window.webContents.focus()
+  }
+
+  private preservingHostFocus(window: BrowserWindow | null, run: () => void): void {
+    const keep = this.isHostRendererFocused(window)
+    run()
+    if (keep) this.restoreHostFocus(window)
+  }
+
+  private clearFocusRestore(tab: Tab): void {
+    if (tab.focusRestoreTimer !== null) {
+      clearTimeout(tab.focusRestoreTimer)
+      tab.focusRestoreTimer = null
+    }
+  }
+
+  private isAgentControlled(tab: Tab): boolean {
+    return (
+      Boolean(this.deps.isInjecting?.(tab.id)) ||
+      (this.browsers.get(tab.sessionId)?.strip.agent === tab.id && this.agentDrives(tab.sessionId))
+    )
+  }
+
+  private noteUserActivation(tab: Tab): void {
+    if (!this.isShown(tab) || this.deps.isInjecting?.(tab.id) || this.holdsInput(tab)) return
+    tab.lastUserInputAt = Date.now()
+    this.clearFocusRestore(tab)
+    const hostState = tab.hostWindow ? this.hostFocus.get(tab.hostWindow) : undefined
+    if (hostState) hostState.rendererFocused = false
+  }
+
+  private shouldSuppressFocus(tab: Tab, focusAt: number): boolean {
+    if (!this.isShown(tab)) return true
+    if (this.isAgentControlled(tab)) return true
+    const hostState = tab.hostWindow ? this.hostFocus.get(tab.hostWindow) : undefined
+    if (!hostState?.rendererFocused) return false
+    if (tab.lastUserInputAt < hostState.rendererFocusedAt) return true
+    return focusAt - tab.lastUserInputAt > USER_FOCUS_GRACE_MS
+  }
+
   private setVisible(tab: Tab, visible: boolean): void {
-    if (!visible) this.dropCover(tab.id)
-    tab.view?.setVisible(visible)
+    if (!visible) {
+      this.dropCover(tab.id)
+      this.clearFocusRestore(tab)
+    }
+    const view = tab.view
+    if (!view) return
+    const hostWindow = tab.hostWindow
+    const keepHostFocus = this.isHostRendererFocused(hostWindow)
+    const wasTabFocused = !visible && this.isContentsFocused(this.contentsOf(tab))
+    view.setVisible(visible)
+    if (keepHostFocus || wasTabFocused) this.restoreHostFocus(hostWindow)
   }
 
   private destroy(tab: Tab): void {
+    this.clearFocusRestore(tab)
+    this.clearConsoleErrorFlush(tab)
+    this.closeDevToolsForTab(tab, false)
+    tab.findActive = false
+    tab.consoleErrors = []
     if (this.overlayTab === tab.id) {
       this.overlay.hide()
       this.overlayTab = null
@@ -2263,6 +2734,8 @@ export class BrowserViews {
     tab.frameSubscribers.clear()
     const view = tab.view
     const hostWindow = tab.hostWindow ?? this.visibleWindow()
+    const keepHostFocus = this.isHostRendererFocused(hostWindow)
+    const wasTabFocused = view ? this.isContentsFocused(view.webContents) : false
     tab.view = null
     tab.hostWindow = null
     tab.loading = false
@@ -2275,6 +2748,7 @@ export class BrowserViews {
     if (!view) return
     if (hostWindow && !hostWindow.isDestroyed()) hostWindow.contentView.removeChildView(view)
     if (!view.webContents.isDestroyed()) view.webContents.close()
+    if (keepHostFocus || wasTabFocused) this.restoreHostFocus(hostWindow)
     this.deps.closed?.(tab.id)
     this.reclaimHiddenWindowIfIdle()
   }
@@ -2310,6 +2784,9 @@ export class BrowserViews {
       action: 'allow',
       // The popup stays when its opener tab closes, as in a browser.
       outlivesOpener: true,
+      overrideBrowserWindowOptions: {
+        webPreferences: BROWSER_WEB_PREFERENCES,
+      },
       createWindow: (options) => {
         const tab = this.addTab(browser, {
           after: opener.id,
@@ -2358,6 +2835,7 @@ export class BrowserViews {
     const contents = view.webContents
     const emit = () => this.emitTab(tab)
     contents.on('did-start-loading', () => {
+      this.syncHostFocus(tab.hostWindow)
       tab.loading = true
       emit()
     })
@@ -2378,13 +2856,17 @@ export class BrowserViews {
     })
     contents.on('did-start-navigation', (details) => {
       if (!details.isMainFrame) return
+      this.syncHostFocus(tab.hostWindow)
       void this.disableAnnotate(tab, details.isSameDocument)
       tab.notice = null
       emit()
     })
     contents.on('did-navigate', (_event, url, code) => {
       void this.disableAnnotate(tab, false)
+      if (tab.findActive) this.clearFind(tab, true)
+      if (tab.consoleErrors.length > 0) this.resetConsoleErrors(tab, false)
       if (isAllowedNavigation(url)) tab.lastUrl = url
+      this.syncDevToolsWindowTitle(tab)
       // A page that failed to load commits too, with no response.
       if (code > 0 && isHttp(url)) this.deps.siteOpened?.(url)
       emit()
@@ -2396,11 +2878,30 @@ export class BrowserViews {
     contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
       if (isMainFrame) void this.disableAnnotate(tab, true)
       if (isMainFrame && isAllowedNavigation(url)) tab.lastUrl = url
+      if (isMainFrame) this.syncDevToolsWindowTitle(tab)
       emit()
     })
     contents.on('page-title-updated', (_event, title) => {
       tab.lastTitle = title
+      this.syncDevToolsWindowTitle(tab)
       emit()
+    })
+    contents.on('found-in-page', (_event, result) => {
+      if (tab.view?.webContents !== contents) return
+      this.deps.findResult?.({
+        sessionId: tab.sessionId,
+        tabId: tab.id,
+        requestId: result.requestId,
+        activeMatchOrdinal: result.activeMatchOrdinal,
+        matches: result.matches,
+        finalUpdate: result.finalUpdate,
+      })
+    })
+    contents.on('devtools-closed', () => {
+      if (tab.view?.webContents !== contents) return
+      if (tab.devtoolsMode !== 'closed') {
+        this.closeDevToolsForTab(tab)
+      }
     })
     contents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
       // -3 is ERR_ABORTED, which a cancelled or replaced navigation reports.
@@ -2455,10 +2956,21 @@ export class BrowserViews {
     contents.on('will-prevent-unload', (event) => event.preventDefault())
     contents.setWindowOpenHandler((details) => this.windowOpen(tab, details))
     contents.on('before-input-event', (event, input) => {
-      // A new tab is the user's own, whoever has this one.
-      if (pageKey(input, process.platform) === 'new-tab') {
+      // A new tab, find bar, and DevTools toggle are the user's own, whoever has this tab.
+      const key = pageKey(input, process.platform)
+      if (key === 'new-tab') {
         event.preventDefault()
         this.newTabFromKey(tab.sessionId)
+        return
+      }
+      if (key === 'find') {
+        event.preventDefault()
+        this.openFindFromKey(tab.sessionId)
+        return
+      }
+      if (key === 'devtools') {
+        event.preventDefault()
+        this.toggleDevTools(tab.sessionId)
         return
       }
       // The overlay takes the keyboard while the agent has the page; a key that still reaches the
@@ -2473,6 +2985,17 @@ export class BrowserViews {
       ) {
         event.preventDefault()
         void this.disableAnnotate(tab)
+        return
+      }
+      if (
+        !held &&
+        tab.findActive &&
+        input.type === 'keyDown' &&
+        !input.isAutoRepeat &&
+        input.key === 'Escape'
+      ) {
+        event.preventDefault()
+        this.clearFind(tab, true)
         return
       }
       if (!held && this.shortcut(tab, input)) {
@@ -2491,17 +3014,49 @@ export class BrowserViews {
       }
     })
     contents.on('before-mouse-event', (event, mouse) => {
+      if (isUserActivationInput(mouse.type)) this.noteUserActivation(tab)
       if (!isHeldMouse(mouse.type) || !this.holdsInput(tab)) return
       event.preventDefault()
       if (mouse.type === 'mouseDown') this.held(tab, this.toOverlay(tab, mouse, 1))
+    })
+    contents.on('input-event', (_event, input) => {
+      if (isUserActivationInput(input.type)) this.noteUserActivation(tab)
+    })
+    contents.on('focus', () => {
+      if (tab.view?.webContents !== contents) return
+      const focusAt = Date.now()
+      const hostWindow = tab.hostWindow
+      if (!this.isHostWindowFocused(hostWindow)) return
+      if (!this.shouldSuppressFocus(tab, focusAt)) return
+      this.clearFocusRestore(tab)
+      // Defer one tick so a paired mouseDown/touchStart from the same native click cancels the
+      // restore and to avoid re-entering Chromium's focus manager synchronously.
+      tab.focusRestoreTimer = setTimeout(() => {
+        tab.focusRestoreTimer = null
+        if (tab.view?.webContents !== contents || contents.isDestroyed()) return
+        if (!this.isHostWindowFocused(hostWindow)) return
+        if (!this.shouldSuppressFocus(tab, focusAt)) return
+        if (typeof contents.isFocused === 'function' && !contents.isFocused()) return
+        this.restoreHostFocus(hostWindow)
+      }, 0)
+    })
+    contents.on('blur', () => {
+      this.clearFocusRestore(tab)
     })
     this.silenceDialogs(tab.id, contents)
     contents.once('destroyed', () => {
       // The view drops its contents once they are destroyed, so it is compared itself.
       if (tab.view !== view) return
+      this.clearFocusRestore(tab)
+      this.clearConsoleErrorFlush(tab)
+      this.closeDevToolsForTab(tab, false)
+      tab.findActive = false
+      tab.consoleErrors = []
       const browser = this.browsers.get(tab.sessionId)
       if (browser && browser.strip.selected === tab.id) this.cancelFreeze(browser)
       const hostWindow = tab.hostWindow ?? this.visibleWindow()
+      const keepHostFocus = this.isHostRendererFocused(hostWindow)
+      const wasTabFocused = this.isContentsFocused(contents)
       if (hostWindow && !hostWindow.isDestroyed()) hostWindow.contentView.removeChildView(view)
       if (this.overlayTab === tab.id) {
         this.overlay.hide()
@@ -2518,6 +3073,7 @@ export class BrowserViews {
       tab.annotateToken = null
       tab.annotateContextId = null
       tab.annotateOp += 1
+      if (keepHostFocus || wasTabFocused) this.restoreHostFocus(hostWindow)
       this.endNavigation(tab, { ok: false, error: 'The page closed.' })
       this.deps.closed?.(tab.id)
       // Nothing of Kettu's closed it, so the page did: `window.close()`.
@@ -2533,14 +3089,285 @@ export class BrowserViews {
     if (window && !window.isDestroyed()) window.webContents.focus()
   }
 
+  /** Mod+F typed in a page or its overlay: return focus to the window and open the find bar. */
+  private openFindFromKey(sessionId: string): void {
+    const window = this.deps.window()
+    if (!window || window.isDestroyed()) return
+    window.webContents.focus()
+    sendEvent(window.webContents, 'app:shortcut', {
+      key: 'f',
+      code: 'KeyF',
+      shiftKey: false,
+      ctrlKey: process.platform !== 'darwin',
+      metaKey: process.platform === 'darwin',
+      altKey: false,
+      browserSession: sessionId,
+    })
+  }
+
+  private clearFind(tab: Tab, notifyClose: boolean): void {
+    const wasActive = tab.findActive
+    tab.findActive = false
+    const contents = this.contentsOf(tab)
+    if (contents && typeof contents.stopFindInPage === 'function') {
+      try {
+        contents.stopFindInPage('clearSelection')
+      } catch {
+        // Ignore teardown errors when the page is already closing.
+      }
+    }
+    if (notifyClose && wasActive) {
+      this.deps.findResult?.({
+        sessionId: tab.sessionId,
+        tabId: tab.id,
+        requestId: 0,
+        activeMatchOrdinal: 0,
+        matches: 0,
+        finalUpdate: true,
+        closed: true,
+      })
+    }
+  }
+
+  private devtoolsTitleOf(tab: Tab): string {
+    const label = tab.lastTitle || this.urlOf(tab) || 'Browser'
+    return `DevTools - ${label}`
+  }
+
+  private syncDevToolsWindowTitle(tab: Tab): void {
+    const popup = tab.devtoolsWindow
+    if (!popup || popup.isDestroyed() || typeof popup.setTitle !== 'function') return
+    popup.setTitle(this.devtoolsTitleOf(tab))
+  }
+
+  private isDevToolsShown(tab: Tab): boolean {
+    const browser = this.browsers.get(tab.sessionId)
+    return (
+      !!browser &&
+      tab.devtoolsMode === 'docked' &&
+      browser.devtoolsBounds !== null &&
+      this.isShown(tab)
+    )
+  }
+
+  private placeDevTools(tab: Tab): void {
+    const dtView = tab.devtoolsView
+    const browser = this.browsers.get(tab.sessionId)
+    const bounds = browser?.devtoolsBounds
+    if (!dtView || !bounds || tab.devtoolsMode !== 'docked') return
+    dtView.setBounds({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height })
+    dtView.setBorderRadius(bounds.radius)
+  }
+
+  private setDevToolsVisible(tab: Tab, visible: boolean): void {
+    const dtView = tab.devtoolsView
+    if (!dtView) return
+    const hostWindow = tab.devtoolsHostWindow
+    const keepHostFocus = tab.devtoolsMode === 'docked' && this.isHostRendererFocused(hostWindow)
+    const wasFocused = !visible && this.isContentsFocused(dtView.webContents)
+    dtView.setVisible(visible)
+    if (keepHostFocus || wasFocused) this.restoreHostFocus(hostWindow)
+  }
+
+  private createDevToolsView(tab: Tab): WebContentsView {
+    const dtView = new WebContentsView({ webPreferences: DEVTOOLS_WEB_PREFERENCES })
+    const dtContents = dtView.webContents
+    if (typeof dtContents.setWindowOpenHandler === 'function') {
+      dtContents.setWindowOpenHandler(({ url }) => {
+        if (url && isHttp(url)) void shell.openExternal(url)
+        return { action: 'deny' }
+      })
+    }
+    dtContents.on('before-input-event', (event, input) => {
+      if (pageKey(input, process.platform) === 'devtools') {
+        event.preventDefault()
+        this.closeDevToolsForTab(tab)
+      }
+    })
+    dtContents.once('destroyed', () => {
+      if (tab.devtoolsView !== dtView) return
+      const host = tab.devtoolsHostWindow
+      tab.devtoolsView = null
+      tab.devtoolsHostWindow = null
+      if (host && !host.isDestroyed()) host.contentView.removeChildView(dtView)
+      this.closeDetachedDevToolsWindow(tab)
+      if (tab.devtoolsMode !== 'closed') {
+        tab.devtoolsMode = 'closed'
+        this.emitTab(tab)
+      }
+    })
+    return dtView
+  }
+
+  private mountDevToolsView(tab: Tab, dtView: WebContentsView, hostWindow: BrowserWindow): void {
+    tab.devtoolsView = dtView
+    tab.devtoolsHostWindow = hostWindow
+    this.preservingHostFocus(hostWindow, () => {
+      hostWindow.contentView.addChildView(dtView)
+    })
+  }
+
+  private reparentDevToolsToWindow(tab: Tab, targetWindow: BrowserWindow): void {
+    const dtView = tab.devtoolsView
+    if (!dtView || tab.devtoolsHostWindow === targetWindow) return
+    const previous = tab.devtoolsHostWindow
+    if (previous && !previous.isDestroyed()) previous.contentView.removeChildView(dtView)
+    tab.devtoolsHostWindow = targetWindow
+    targetWindow.contentView.addChildView(dtView)
+  }
+
+  private attachDevToolsContents(pageContents: WebContents, dtView: WebContentsView): void {
+    if (typeof pageContents.setDevToolsWebContents === 'function') {
+      pageContents.setDevToolsWebContents(dtView.webContents)
+    }
+    if (typeof pageContents.openDevTools === 'function') {
+      pageContents.openDevTools({ mode: 'detach', activate: false })
+    }
+  }
+
+  private fitDevToolsInWindow(dtView: WebContentsView, popup: BrowserWindow): void {
+    if (popup.isDestroyed()) return
+    const rect =
+      typeof popup.getContentBounds === 'function'
+        ? popup.getContentBounds()
+        : { width: 960, height: 680 }
+    dtView.setBounds({
+      x: 0,
+      y: 0,
+      width: Math.max(1, rect.width),
+      height: Math.max(1, rect.height),
+    })
+    dtView.setBorderRadius(0)
+  }
+
+  private openDetachedDevToolsWindow(tab: Tab): BrowserWindow | null {
+    const title = this.devtoolsTitleOf(tab)
+    const popup = this.deps.createDevToolsWindow
+      ? this.deps.createDevToolsWindow(title)
+      : new BrowserWindow({
+          title,
+          width: 960,
+          height: 680,
+          minWidth: 420,
+          minHeight: 300,
+          autoHideMenuBar: true,
+          webPreferences: DEVTOOLS_WEB_PREFERENCES,
+        })
+    if (!popup || (typeof popup.isDestroyed === 'function' && popup.isDestroyed())) return null
+    if (typeof popup.on === 'function') {
+      popup.on('resize', () => {
+        if (tab.devtoolsWindow === popup && tab.devtoolsView) {
+          this.fitDevToolsInWindow(tab.devtoolsView, popup)
+        }
+      })
+    }
+    if (typeof popup.once === 'function') {
+      popup.once('closed', () => {
+        if (tab.devtoolsWindow !== popup) return
+        tab.devtoolsWindow = null
+        this.closeDevToolsForTab(tab)
+      })
+    }
+    return popup
+  }
+
+  private closeDetachedDevToolsWindow(tab: Tab): void {
+    const popup = tab.devtoolsWindow
+    tab.devtoolsWindow = null
+    if (popup && !popup.isDestroyed() && typeof popup.close === 'function') {
+      popup.close()
+    }
+  }
+
+  private closeDevToolsForTab(tab: Tab, notify = true): void {
+    const wasOpen =
+      tab.devtoolsMode !== 'closed' || tab.devtoolsView !== null || tab.devtoolsWindow !== null
+    tab.devtoolsMode = 'closed'
+    const contents = this.contentsOf(tab)
+    if (contents && typeof contents.closeDevTools === 'function') {
+      try {
+        contents.closeDevTools()
+      } catch {
+        // Ignore teardown errors when the inspected contents are already closing.
+      }
+    }
+    const dtView = tab.devtoolsView
+    const dtHost = tab.devtoolsHostWindow
+    tab.devtoolsView = null
+    tab.devtoolsHostWindow = null
+    if (dtView) {
+      const keepHostFocus =
+        dtHost !== null && dtHost === this.visibleWindow() && this.isHostRendererFocused(dtHost)
+      const wasFocused = this.isContentsFocused(dtView.webContents)
+      if (dtHost && !dtHost.isDestroyed()) dtHost.contentView.removeChildView(dtView)
+      if (!dtView.webContents.isDestroyed()) dtView.webContents.close()
+      if (keepHostFocus || wasFocused) this.restoreHostFocus(this.visibleWindow())
+    }
+    this.closeDetachedDevToolsWindow(tab)
+    if (wasOpen && notify) this.emitTab(tab)
+  }
+
+  private clearConsoleErrorFlush(tab: Tab): void {
+    if (tab.consoleErrorFlushTimer !== null) {
+      clearTimeout(tab.consoleErrorFlushTimer)
+      tab.consoleErrorFlushTimer = null
+    }
+  }
+
+  private recordConsoleError(tabId: string, entry: BrowserConsoleError): void {
+    const tab = this.tabs.get(tabId)
+    if (!tab) return
+    const prevLength = tab.consoleErrors.length
+    tab.consoleErrors = appendConsoleError(tab.consoleErrors, entry)
+    if (tab.consoleErrors.length !== prevLength) this.emitTab(tab)
+    if (tab.consoleErrorFlushTimer !== null) return
+    tab.consoleErrorFlushTimer = setTimeout(() => {
+      tab.consoleErrorFlushTimer = null
+      const browser = this.browsers.get(tab.sessionId)
+      if (browser && browser.strip.selected === tab.id) {
+        this.emitConsoleErrorsForBrowser(browser)
+      }
+    }, CONSOLE_ERROR_FLUSH_MS)
+  }
+
+  private resetConsoleErrors(tab: Tab, notifyState = true): void {
+    this.clearConsoleErrorFlush(tab)
+    const hadErrors = tab.consoleErrors.length > 0
+    tab.consoleErrors = []
+    if (!hadErrors) return
+    if (notifyState) this.emitTab(tab)
+    const browser = this.browsers.get(tab.sessionId)
+    if (browser && browser.strip.selected === tab.id) {
+      this.emitConsoleErrorsForBrowser(browser)
+    }
+  }
+
+  private emitConsoleErrorsForBrowser(browser: Browser): void {
+    const selected = this.selectedTab(browser)
+    this.deps.consoleErrors?.({
+      sessionId: browser.sessionId,
+      tabId: selected?.id ?? null,
+      errors: selected ? [...selected.consoleErrors] : [],
+    })
+  }
+
   /** Back, forward and reload while the page has focus; the app keeps the rest. */
   private shortcut(tab: Tab, input: Input): boolean {
     const key = pageKey(input, process.platform)
     const history = tab.view?.webContents.navigationHistory
-    if (key === 'back' && history?.canGoBack()) history.goBack()
-    else if (key === 'forward' && history?.canGoForward()) history.goForward()
-    else if (key === 'reload') this.reloadTab(tab)
-    return key !== null
+    if (key === 'back') {
+      if (history?.canGoBack()) history.goBack()
+      return true
+    }
+    if (key === 'forward') {
+      if (history?.canGoForward()) history.goForward()
+      return true
+    }
+    if (key === 'reload') {
+      this.reloadTab(tab)
+      return true
+    }
+    return false
   }
 
   /**
@@ -2563,6 +3390,23 @@ export class BrowserViews {
         }
         return
       }
+      if (
+        method === 'Runtime.exceptionThrown' ||
+        method === 'Runtime.consoleAPICalled' ||
+        method === 'Log.entryAdded'
+      ) {
+        const tab = this.tabs.get(tabId)
+        if (tab) {
+          const parsed = parseCdpConsoleError(
+            method,
+            (params ?? {}) as Record<string, unknown>,
+            tabId,
+            () => `${tabId}:err:${++tab.consoleErrorSeq}`,
+          )
+          if (parsed) this.recordConsoleError(tabId, parsed)
+        }
+        return
+      }
       if (method !== 'Page.javascriptDialogOpening') return
       const type = (params as { type?: string }).type
       const accepted = type === 'alert'
@@ -2572,6 +3416,8 @@ export class BrowserViews {
       this.deps.dialogOpened?.(tabId, type ?? 'alert', accepted)
     })
     void debuggerSession.sendCommand('Page.enable').catch(() => {})
+    void debuggerSession.sendCommand('Runtime.enable').catch(() => {})
+    void debuggerSession.sendCommand('Log.enable').catch(() => {})
   }
 
   /** Whether `tab` can enter element annotation mode right now. */
@@ -2651,6 +3497,7 @@ export class BrowserViews {
    * the agent does not have it; then they nudge its pill instead. True when they may act.
    */
   paneControl(sessionId: string): boolean {
+    if (this.isReadOnly(sessionId)) return false
     const tab = this.selected(sessionId)
     if (!tab || !this.holdsInput(tab)) return true
     this.held(tab, null)
@@ -2662,6 +3509,7 @@ export class BrowserViews {
     sessionId: string,
     request: Extract<ControlOverlayRequest, { type: 'take-over' | 'hand-back' | 'answer' }>,
   ): void {
+    if (this.isReadOnly(sessionId)) return
     this.deps.overlayRequest?.(sessionId, request)
   }
 
@@ -2681,10 +3529,11 @@ export class BrowserViews {
     this.overlay.lookChanged()
   }
 
-  /** Whether the user's clicks and keys on a tab are held back now: only the agent's, in turn. */
+  /** Whether the user's clicks and keys on a tab are held back now: only the agent's, in turn, or read-only Bot work sessions. */
   private holdsInput(tab: Tab): boolean {
-    if (this.browsers.get(tab.sessionId)?.strip.agent !== tab.id) return false
     if (this.deps.isInjecting?.(tab.id)) return false
+    if (this.isReadOnly(tab.sessionId)) return true
+    if (this.browsers.get(tab.sessionId)?.strip.agent !== tab.id) return false
     return this.deps.control?.(tab.sessionId).kind === 'agent'
   }
 
@@ -2700,8 +3549,17 @@ export class BrowserViews {
 
   /** An app shortcut typed in the page or its overlay goes to the window; true when it was one. */
   private appKey(sessionId: string, input: Input): boolean {
-    if (pageKey(input, process.platform) === 'new-tab') {
+    const keyKind = pageKey(input, process.platform)
+    if (keyKind === 'new-tab') {
       this.newTabFromKey(sessionId)
+      return true
+    }
+    if (keyKind === 'find') {
+      this.openFindFromKey(sessionId)
+      return true
+    }
+    if (keyKind === 'devtools') {
+      this.toggleDevTools(sessionId)
       return true
     }
     // The app's shortcuts still work while the page has focus, as in an artifact's frame.
@@ -2788,8 +3646,9 @@ export class BrowserViews {
         control,
         agent: browser!.agent,
         scope: 'tab',
-        layout: control.kind === 'agent' ? 'full' : 'pill',
+        layout: browser!.readOnly || control.kind === 'agent' ? 'full' : 'pill',
         radius: at.radius,
+        ...(browser!.readOnly ? { readOnly: true } : {}),
       })
       return
     }
@@ -2884,6 +3743,8 @@ export class BrowserViews {
       control: this.deps.control?.(browser.sessionId) ?? IDLE_CONTROL,
       originRequest: this.origins.requestOf(browser.sessionId),
       annotating: selected?.annotating ?? false,
+      devtoolsMode: selected?.devtoolsMode ?? 'closed',
+      consoleErrorCount: selected?.consoleErrors.length ?? 0,
     })
   }
 

@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import {
   isActivelyRunning,
   type NoProject,
+  type PinnedSessionSortMode,
   type Project,
   type SessionSummary,
 } from '@shared/agent-host'
@@ -17,9 +18,14 @@ import {
   isProjectArchived,
   isSessionInArchivedProject,
   noProjectPinned,
+  noProjectSessionOrder,
+  noProjectSessionSort,
   pinnedFolders,
+  pinnedSessionOrder,
+  pinnedSessionSort,
   projectFolders,
   projectOwnsPath,
+  projectSessionSort,
   type PinnedFolder,
 } from './projects'
 import { listedTasks, needingTasks, pinnedTasks, startedSteps, taskExpanded } from './tasks'
@@ -27,6 +33,8 @@ import { NO_PROJECT_GROUP, PINNED_GROUP, THIS_COMPUTER, type MainView } from './
 
 interface SessionsStore {
   byId: Record<string, SessionSummary>
+  /** Session IDs currently regenerating their title with the lightweight model. */
+  regeneratingTitles: Record<string, true>
   /** Whether this computer's list came; another host's sessions come with its connection. */
   loaded: boolean
   /** Why this computer's list could not be read, until it is. */
@@ -35,6 +43,7 @@ interface SessionsStore {
   setAll(summaries: SessionSummary[], hostId?: string | null): void
   upsert(summary: SessionSummary): void
   remove(sessionId: string): void
+  setRegeneratingTitle(sessionId: string, active: boolean): void
   refresh(): Promise<void>
   /**
    * Shows the session archived before the host has closed it, with the sub-sessions it leaves in
@@ -441,6 +450,7 @@ function updateIndexForUpsert(
 
 export const useSessionsStore = create<SessionsStore>()((set, get) => ({
   byId: {},
+  regeneratingTitles: {},
   loaded: false,
   error: null,
   setAll(summaries, hostId = null) {
@@ -489,10 +499,31 @@ export const useSessionsStore = create<SessionsStore>()((set, get) => ({
   remove(sessionId) {
     deleting.delete(sessionId)
     set((state) => {
-      if (!(sessionId in state.byId)) return state
-      const byId = { ...state.byId }
-      delete byId[sessionId]
-      return { byId }
+      const hasSummary = sessionId in state.byId
+      const hasRegenerating = sessionId in state.regeneratingTitles
+      if (!hasSummary && !hasRegenerating) return state
+      const next: Partial<SessionsStore> = {}
+      if (hasSummary) {
+        const byId = { ...state.byId }
+        delete byId[sessionId]
+        next.byId = byId
+      }
+      if (hasRegenerating) {
+        const regeneratingTitles = { ...state.regeneratingTitles }
+        delete regeneratingTitles[sessionId]
+        next.regeneratingTitles = regeneratingTitles
+      }
+      return next
+    })
+  },
+  setRegeneratingTitle(sessionId, active) {
+    set((state) => {
+      const current = Boolean(state.regeneratingTitles[sessionId])
+      if (current === active) return state
+      const regeneratingTitles = { ...state.regeneratingTitles }
+      if (active) regeneratingTitles[sessionId] = true
+      else delete regeneratingTitles[sessionId]
+      return { regeneratingTitles }
     })
   },
   async refresh() {
@@ -816,7 +847,12 @@ export function needsYouTree(byId: Record<string, SessionSummary>): SessionNode[
     (s) => listedOrigin(s) || s.origin === 'bot_work' || s.origin === 'bot_main',
     (s) => !s.archivedAt,
   )
-    .filter((node) => node.permissionCount > 0 || node.summary.attention === 'error')
+    .filter((node) => {
+      // Bot work session permissions are handled by the Bot or escalated into its main chat, so
+      // only escalated main chats (and failed work sessions) surface in Needs you.
+      if (node.summary.origin === 'bot_work') return node.summary.attention === 'error'
+      return node.permissionCount > 0 || node.summary.attention === 'error'
+    })
     // The row stands for the whole tree, so it shows what its sub-sessions wait for as its own.
     .map((node) => ({
       ...node,
@@ -841,6 +877,23 @@ export function liveTree(byId: Record<string, SessionSummary>): readonly Session
       (s) => !s.archivedAt,
     )
     liveTrees.set(byId, tree)
+  }
+  return tree
+}
+
+const overviewTrees = new WeakMap<Record<string, SessionSummary>, SessionNode[]>()
+
+/** Every non-archived user session and Bot work session on any host, for the Overview page. */
+export function overviewTree(byId: Record<string, SessionSummary>): readonly SessionNode[] {
+  let tree = overviewTrees.get(byId)
+  if (!tree) {
+    tree = buildTree(
+      byId,
+      Object.values(byId),
+      (s) => listedOrigin(s) || s.origin === 'bot_work',
+      (s) => !s.archivedAt,
+    )
+    overviewTrees.set(byId, tree)
   }
   return tree
 }
@@ -1076,14 +1129,122 @@ export function sidebarRows(
 }
 
 /** Latest activity first, as a project's group lists its rows; a task counts its conversation's. */
-export const byActivity = (row: SidebarRow): number =>
-  -(row.kind === 'session'
-    ? row.node.summary.updatedAt
-    : Math.max(row.task.updatedAt, row.origin?.summary.updatedAt ?? 0))
+export const byActivity = (row: SidebarRow): number => -rowUpdatedAt(row)
 
 /** In the order they were pinned, as Pinned lists its rows. */
-export const byPin = (row: SidebarRow): number =>
-  (row.kind === 'session' ? row.node.summary.pinnedAt : row.task.pinnedAt) ?? 0
+export const byPin = (row: SidebarRow): number => rowPinnedAt(row)
+
+function rowUpdatedAt(row: SidebarRow): number {
+  return row.kind === 'session'
+    ? row.node.summary.updatedAt
+    : Math.max(row.task.updatedAt, row.origin?.summary.updatedAt ?? 0)
+}
+
+function rowCreatedAt(row: SidebarRow): number {
+  return row.kind === 'session' ? row.node.summary.createdAt : row.task.createdAt
+}
+
+function rowPinnedAt(row: SidebarRow): number {
+  return (row.kind === 'session' ? row.node.summary.pinnedAt : row.task.pinnedAt) ?? 0
+}
+
+function rowTitle(row: SidebarRow): string {
+  return row.kind === 'session'
+    ? sessionTitle(row.node.summary)
+    : row.task.title?.trim() || row.task.id
+}
+
+/**
+ * Comparator for sidebar group rows under a chosen sort mode.
+ *
+ * In `custom` mode:
+ * - For project and No project groups (`unlistedPlacement = 'top'`), newly created rows not yet
+ *   present in `customOrder` appear at the top (newest first) while ordered rows stay fixed.
+ * - For the Pinned group (`unlistedPlacement = 'bottom'`), newly pinned rows not yet present in
+ *   `customOrder` append at the bottom in pin order.
+ */
+export function compareSidebarRows(
+  mode: PinnedSessionSortMode,
+  customOrder?: readonly string[],
+  unlistedPlacement: 'top' | 'bottom' = 'top',
+  locale?: string,
+): (a: SidebarRow, b: SidebarRow) => number {
+  const byIdTie = (a: SidebarRow, b: SidebarRow) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  if (mode === 'pin') {
+    return (a, b) => rowPinnedAt(a) - rowPinnedAt(b) || byIdTie(a, b)
+  }
+  if (mode === 'created') {
+    return (a, b) =>
+      rowCreatedAt(b) - rowCreatedAt(a) || rowUpdatedAt(b) - rowUpdatedAt(a) || byIdTie(a, b)
+  }
+  if (mode === 'name') {
+    const loc = locale ?? (i18n.language || undefined)
+    return (a, b) =>
+      rowTitle(a).localeCompare(rowTitle(b), loc, { numeric: true, sensitivity: 'base' }) ||
+      rowUpdatedAt(b) - rowUpdatedAt(a) ||
+      byIdTie(a, b)
+  }
+  if (mode === 'custom') {
+    const rank = new Map<string, number>()
+    if (customOrder) {
+      for (let i = 0; i < customOrder.length; i++) {
+        const id = customOrder[i]
+        if (id !== undefined && !rank.has(id)) rank.set(id, i)
+      }
+    }
+    return (a, b) => {
+      const ra = rank.get(a.id)
+      const rb = rank.get(b.id)
+      if (ra !== undefined && rb !== undefined) return ra - rb
+      if (ra !== undefined) return unlistedPlacement === 'top' ? 1 : -1
+      if (rb !== undefined) return unlistedPlacement === 'top' ? -1 : 1
+      if (unlistedPlacement === 'bottom') {
+        return rowPinnedAt(a) - rowPinnedAt(b) || byIdTie(a, b)
+      }
+      return rowCreatedAt(b) - rowCreatedAt(a) || rowUpdatedAt(b) - rowUpdatedAt(a) || byIdTie(a, b)
+    }
+  }
+  return (a, b) =>
+    rowUpdatedAt(b) - rowUpdatedAt(a) || rowCreatedAt(b) - rowCreatedAt(a) || byIdTie(a, b)
+}
+
+/**
+ * Builds a sidebar group's combined session and task rows sorted by `mode` and optional
+ * `customOrder`.
+ */
+export function sortedSidebarRows(
+  nodes: readonly SessionNode[],
+  tasks: readonly TaskSummary[],
+  mode: PinnedSessionSortMode,
+  customOrder?: readonly string[],
+  unlistedPlacement: 'top' | 'bottom' = 'top',
+  locale?: string,
+): SidebarRow[] {
+  const rows = sidebarRows(nodes, tasks, () => 0)
+  return rows.sort(compareSidebarRows(mode, customOrder, unlistedPlacement, locale))
+}
+
+/**
+ * Computes the next ordered ID list after moving `movedId` before or after `targetId`.
+ * Returns null when the move is invalid or leaves the order unchanged.
+ */
+export function reorderRowIds(
+  currentIds: readonly string[],
+  movedId: string,
+  targetId: string,
+  position: 'before' | 'after',
+): string[] | null {
+  if (movedId === targetId) return null
+  const from = currentIds.indexOf(movedId)
+  if (from < 0 || !currentIds.includes(targetId)) return null
+  const next = currentIds.filter((id) => id !== movedId)
+  const targetAt = next.indexOf(targetId)
+  if (targetAt < 0) return null
+  const insertAt = position === 'after' ? targetAt + 1 : targetAt
+  next.splice(insertAt, 0, movedId)
+  if (next.length === currentIds.length && next.every((id, i) => id === currentIds[i])) return null
+  return next
+}
 
 /** The sessions in sidebar order, flattened, for Mod+Shift+[ and ]. */
 export function flattenTree(nodes: SessionNode[], expanded: (id: string) => boolean): string[] {
@@ -1168,16 +1329,26 @@ export function visibleOrder(
     view.collapsedProjects[project.path]
       ? []
       : flatten(
-          sidebarRows(
+          sortedSidebarRows(
             projectSessionTree(byId, project, projects),
             listedTasks(tasks, projectFolders(project)),
-            byActivity,
+            projectSessionSort(project),
+            project.sessionOrder,
+            'top',
           ),
         )
   const noProjectRows = (hostId: string | null): string[] =>
     view.collapsedProjects[noProjectGroup(hostId)]
       ? []
-      : flattenTree(sessionTree(byId, null, hostId), expanded)
+      : flatten(
+          sortedSidebarRows(
+            sessionTree(byId, null, hostId),
+            [],
+            noProjectSessionSort(noProjects, hostId),
+            noProjectSessionOrder(noProjects, hostId),
+            'top',
+          ),
+        )
   const folderRows = (folder: PinnedFolder): string[] =>
     folder.project ? projectRows(folder.project) : noProjectRows(folder.hostId)
   const order = [
@@ -1196,10 +1367,12 @@ export function visibleOrder(
       : [
           ...pinnedFolders(visibleProjects, noProjects, hosts).flatMap(folderRows),
           ...flatten(
-            sidebarRows(
+            sortedSidebarRows(
               pinnedTree(byId).filter(shown),
               pinnedTasks(tasks).filter(shownTask),
-              byPin,
+              pinnedSessionSort(noProjects),
+              pinnedSessionOrder(noProjects),
+              'bottom',
             ),
           ),
         ]),

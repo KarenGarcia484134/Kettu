@@ -122,6 +122,14 @@ export interface ControlCalls {
     params: undefined
     result: { event: DiscoveryRequestEvent; added: boolean } | null
   }
+  /**
+   * Subscribes this connection to live account discovery requests, returning any pending request
+   * now so the CLI never misses one that arrived before subscribing.
+   */
+  'requests.subscribe': {
+    params: undefined
+    result: { event: DiscoveryRequestEvent; added: boolean } | null
+  }
   /** Answers it; `gone` when it was answered elsewhere first, or ended. */
   'requests.answer': {
     params: { requestId: number; add: boolean; name: string }
@@ -201,12 +209,15 @@ export interface SshSetup {
   version: string
   /** The port it takes channels from SSH on, on 127.0.0.1 alone. */
   port: number
+  /** Whether the daemon runs under its installed service, not in the foreground. */
+  service?: boolean
 }
 
 /** What the daemon tells a connection unasked. */
 export type ControlEvent =
   | { type: 'pairing'; codeId: number; pairing: PairingState }
   | { type: 'host-pairing'; pairId: number; pairing: HostPairingState }
+  | { type: 'discovery'; event: DiscoveryRequestEvent }
 
 /** One client's connection, as a handler sees it. */
 export interface ControlConnection {
@@ -301,6 +312,7 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     return { id }
   },
   'requests.get': none,
+  'requests.subscribe': none,
   'requests.answer': (raw) => {
     const { requestId, add, name } = record(raw)
     if (!Number.isSafeInteger(requestId)) {

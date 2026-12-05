@@ -26,9 +26,10 @@ import { errorMessage } from '@renderer/lib/host'
 import { useHostContext } from '@renderer/lib/host-features'
 import { useSeconds } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { TurnDots } from '@renderer/features/session/turn-dots'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useCloudOffHere } from './use-cloud-off-here'
-import { Segmented, SetButton, SettingSelect, Spin } from './controls'
+import { Segmented, SetButton, SettingSelect } from './controls'
 import { PairCode } from './host-account'
 import { closeRequest } from './pair-close'
 import { HOSTED_WEB_URL } from '@shared/remote/pairing'
@@ -97,7 +98,8 @@ export function PairDialog({
   )
 }
 
-function PairFlow({
+/** Local or scoped pairing flow: QR code + link while waiting, confirmation form once scanned. */
+export function PairFlow({
   open,
   confirmRef,
   onNewCode,
@@ -204,9 +206,14 @@ function PairFlow({
 
 function PairHeader() {
   const { t } = useTranslation('settings')
+  const { hostId } = useHostScope()
   const onHost = useHostContext()
+  const title =
+    hostId !== null && onHost.host
+      ? t('remote.pair.titleFor', { host: onHost.host })
+      : t('remote.pair.title')
   return (
-    <SettingsDialogHeader title={t('remote.pair.title')}>
+    <SettingsDialogHeader title={title}>
       {t('remote.pair.description', onHost)}
     </SettingsDialogHeader>
   )
@@ -217,17 +224,42 @@ function PairHeader() {
  * or for a browser, which opens the web client at one of this computer's addresses.
  */
 export function CodeBody({ shown, link: appLink }: { shown: Shown; link: string | null }) {
-  const { useSettingsStore, useRemoteStore } = useHostScope()
+  const { api, useSettingsStore, useRemoteStore } = useHostScope()
   const { t } = useTranslation('settings')
   const pairing = shown.kind === 'pairing' ? shown.pairing : null
   const end = pairing?.state === 'void' ? pairing.reason : null
   const waiting = pairing?.state === 'waiting' ? pairing : null
   const [target, setTarget] = useState<'app' | 'browser'>('app')
   const [chosen, setChosen] = useState<string | null>(null)
+  const [minted, setMinted] = useState<{ link: string; code: string } | null>(null)
   const own = useSettingsStore((s) => s.settings.remote.direct.addresses)
   const directWeb = useSettingsStore((s) => s.settings.remote.direct.web)
   const ownRelay = useRemoteStore((s) => s.status?.relay?.own ?? null)
   const cloudOff = useCloudOffHere()
+  const waitingLink = target === 'app' && !cloudOff && waiting ? waiting.link : null
+  const waitingExpires = waiting?.expiresAt ?? null
+
+  useEffect(() => {
+    if (!waitingLink || waitingExpires === null) return
+    let live = true
+    let createdCode: string | null = null
+    void api.remote.createShortCode(waitingLink, waitingExpires).then((result) => {
+      if (!result) return
+      if (!live) {
+        void api.remote.revokeShortCode(result.code)
+        return
+      }
+      createdCode = result.code
+      setMinted({ link: waitingLink, code: result.code })
+    })
+    return () => {
+      live = false
+      if (createdCode) void api.remote.revokeShortCode(createdCode)
+    }
+  }, [api, waitingLink, waitingExpires])
+
+  const shortCode =
+    target === 'app' && !cloudOff && appLink && minted?.link === appLink ? minted.code : null
   const browsers = browserLinks(appLink, own, !cloudOff, ownRelay, directWeb)
   const browser = browsers.find((b) => b.address === chosen) ?? browsers[0] ?? null
   const browserUnavailable = target === 'browser' && appLink !== null && browsers.length === 0
@@ -258,7 +290,7 @@ export function CodeBody({ shown, link: appLink }: { shown: Shown; link: string 
           )}
           {!link && !end && (
             <div className="kettu-sd__qr-end">
-              <Spin />
+              <TurnDots phase="working" className="size-3.5" />
             </div>
           )}
         </div>
@@ -301,10 +333,11 @@ export function CodeBody({ shown, link: appLink }: { shown: Shown; link: string 
           </p>
         )}
       </div>
+      {shortCode && <ShortCodeBox code={shortCode} disabled={!waiting} />}
       {!browserUnavailable && <LinkBox link={link} disabled={!waiting} />}
       {waiting && (
         <div className="kettu-sd__waiting">
-          <Spin />
+          <TurnDots phase="working" className="size-3" />
           <span role="status" className="kettu-sd__waiting-text">
             {t('remote.pair.waiting')}
           </span>
@@ -335,6 +368,39 @@ function EndText({ end }: { end: PairingEnd }) {
       </p>
       <p className="kettu-sd__hint">{t(`remote.pair.ends.${key}.body`)}</p>
     </>
+  )
+}
+
+/** The 8-character short pairing code, which copies; greyed out once its code is void. */
+function ShortCodeBox({ code, disabled }: { code: string; disabled: boolean }) {
+  const { t } = useTranslation('settings')
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(false), 1500)
+    return () => clearTimeout(timer)
+  }, [copied])
+  return (
+    <div className="kettu-sd__inline kettu-sd__linkbox">
+      <code
+        aria-label={t('remote.pair.shortCodeLabel', { code })}
+        className="ui-sg-input kettu-sd__input kettu-sd__input--mono kettu-sd__link font-semibold tracking-[0.08em]"
+        data-disabled={disabled || undefined}
+        data-selectable=""
+      >
+        {code}
+      </code>
+      <SetButton
+        size="md"
+        disabled={disabled}
+        icon={<Icon icon={copied ? Tick02Icon : Copy01Icon} size={14} />}
+        onClick={() => {
+          void navigator.clipboard.writeText(code).then(() => setCopied(true))
+        }}
+      >
+        {copied ? t('remote.pair.copied') : t('remote.pair.copyCode')}
+      </SetButton>
+    </div>
   )
 }
 
@@ -392,6 +458,8 @@ export function Confirm({
   ref?: Ref<ConfirmHandle>
 }) {
   const { t } = useTranslation('settings')
+  const { hostId } = useHostScope()
+  const onHost = useHostContext()
   const { device } = pairing
   const [name, setName] = useState(device.name)
   const [answered, setAnswered] = useState(false)
@@ -413,11 +481,17 @@ export function Confirm({
   ]
     .filter(Boolean)
     .join(' · ')
+  const title =
+    hostId !== null && onHost.host
+      ? t('remote.pair.confirm.titleFor', { host: onHost.host })
+      : t('remote.pair.confirm.title')
+  const body =
+    hostId !== null && onHost.host
+      ? t('remote.pair.confirm.bodyFor', { host: onHost.host })
+      : t('remote.pair.confirm.body')
   return (
     <form className="contents" onSubmit={submit}>
-      <SettingsDialogHeader title={t('remote.pair.confirm.title')}>
-        {t('remote.pair.confirm.body')}
-      </SettingsDialogHeader>
+      <SettingsDialogHeader title={title}>{body}</SettingsDialogHeader>
       <SettingsDialogBody>
         <div className="k-inset kettu-sd__row">
           <DeviceTile large icon={<DeviceIcon device={device} />} />

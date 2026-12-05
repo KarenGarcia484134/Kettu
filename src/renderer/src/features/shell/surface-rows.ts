@@ -11,11 +11,13 @@ import {
   GitBranchIcon,
   GitForkIcon,
   ShapesIcon,
+  StackStarIcon,
   Task01Icon,
 } from '@hugeicons/core-free-icons'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import { isBotWorkSession } from '@shared/bots'
 import { KIND_ICON } from '@renderer/features/artifacts/kinds'
 import { languageText } from '@renderer/features/plugin-views/plugin-text'
 import { artifactKind } from '@renderer/features/artifacts/model'
@@ -23,7 +25,7 @@ import { threadArtifacts, type BoardArtifact } from '@renderer/features/board/bo
 import { REQUESTS_ICON } from '@renderer/features/requests/icon'
 import { readsModelRequests } from '@renderer/features/requests/support'
 import { useSessionView } from '@renderer/features/session/use-thread'
-import { learnArtifactHost, sessionHost } from '@renderer/lib/host'
+import { hintArtifactHost, sessionHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { formatShortcut, isWeb } from '@renderer/lib/platform'
 import { artifactStanding, useArtifactsStore } from '@renderer/stores/artifacts'
@@ -72,7 +74,7 @@ export const SURFACE_ICON: Record<SurfaceRowId | SingleTab, IconSvgElement> = {
   git: GitBranchIcon,
   gitGraph: GitForkIcon,
   board: DashboardSquare02Icon,
-  artifacts: DashboardSquare02Icon,
+  artifacts: StackStarIcon,
   sideChat: BubbleChatQuestionIcon,
   requests: REQUESTS_ICON,
   computer: ComputerIcon,
@@ -153,6 +155,8 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
   const boardFloating = useViewStore((s) => isBoardFloatingNow(s, panel, phone))
   // A sub-agent's page shows its parent's work: it has no board and no side chat of its own.
   const subagent = summary?.origin === 'subagent'
+  // A Bot work session is read-only: users inspect its existing surfaces without creating new ones.
+  const botWork = isBotWorkSession(summary)
   // A Bot's page lists its work and memory too: before its main chat, and in it.
   const bot = botOfPanel(panel) !== null || summary?.origin === 'bot_main'
 
@@ -184,6 +188,11 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
     (row) =>
       (bot || (row.id !== 'botWork' && row.id !== 'botMemory')) &&
       (!subagent || (row.id !== 'board' && row.id !== 'sideChat')) &&
+      (!botWork ||
+        (row.id !== 'terminal' &&
+          row.id !== 'browser' &&
+          row.id !== 'devices' &&
+          row.id !== 'sideChat')) &&
       !(boardFloating && row.id === 'board'),
   ).map((row) => ({
     ...row,
@@ -219,6 +228,14 @@ export function useArtifactChoices(panel: string): ArtifactChoice[] {
       })
     }),
   )
+  const sessionSummaryHost = useSessionsStore((s) => {
+    const session = sessionId ? s.byId[sessionId] : undefined
+    return session ? hostOfSession(session) : null
+  })
+  const sessionHostId = sessionId ? (sessionHost(sessionId) ?? sessionSummaryHost) : null
+  if (sessionHostId !== null) {
+    for (const artifact of written) hintArtifactHost(artifact.artifactId, sessionHostId)
+  }
   const live = useArtifactsStore(
     useShallow((s) =>
       written.flatMap((artifact, index) => {
@@ -232,8 +249,6 @@ export function useArtifactChoices(panel: string): ArtifactChoice[] {
   return live.slice(0, LISTED_ARTIFACTS).map((line) => {
     const [index, title, kind] = line.split('\n')
     const artifact = written[Number(index)]!
-    // A session's artifacts are kept where it runs, which every request for one goes by.
-    if (sessionId) learnArtifactHost(artifact.artifactId, sessionHost(sessionId))
     return {
       id: artifact.artifactId,
       title: title || titles[Number(index)] || '',
@@ -286,17 +301,19 @@ export function startArtifact(panel: string, id: string): void {
 /** Opens the row: a new terminal or page, the devices tab's list, or the kind's one tab. */
 export function startSurface(panel: string, projectPath: string, id: SurfaceRowId): void {
   const sessionId = panelSession(panel)
+  const botWork = sessionId ? isBotWorkSession(useSessionsStore.getState().byId[sessionId]) : false
   if (id === 'terminal') {
+    if (botWork) return
     toggleTerminal(panel, true)
     void createTerminal(projectPath, panel)
   } else if (id === 'browser') {
-    if (!sessionId) return
+    if (!sessionId || botWork) return
     toggleSidePane(panel, 'browser', true)
     void window.kettu.browser
       .newTab(sessionId)
       .catch((error: unknown) => console.error('Could not open a tab', error))
   } else if (id === 'sideChat') {
-    if (sessionId) openSideChat(sessionId)
+    if (sessionId && !botWork) openSideChat(sessionId)
   } else if (id === 'board') {
     toggleBoard(panel, true)
   } else toggleSidePane(panel, id, true)

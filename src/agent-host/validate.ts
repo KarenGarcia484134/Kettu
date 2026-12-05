@@ -4,11 +4,17 @@ import type { McpImportChoice } from '@shared/mcp-discovery'
 
 import { START_MODE_CHARS } from '@shared/agents'
 import {
+  isPinnedSessionSortMode,
+  isSessionSortMode,
   MAX_PINNED_MODELS,
+  MAX_PINNED_PROJECT_ORDER,
+  MAX_SESSION_ORDER,
+  PINNED_NO_PROJECT_KEY,
   THOUGHT_TRANSLATE_MAX_CHARS,
   type AgentInstallMethod,
   type HostMethod,
   type HostParams,
+  type PinnedSessionSortMode,
 } from '@shared/agent-host'
 import { MAX_TERMINAL_COMMAND, replyCommandProblem } from '@shared/terminal-agent'
 import { COMMENT_CHARS, THREAD_ID, type CommentAnchor } from '@shared/artifact-comments'
@@ -24,6 +30,8 @@ import { EXPORT_FORMATS, type ArtifactExportFormat } from '@shared/artifact-type
 import { CanvasError, parseCanvasOps, type CanvasOp } from '@shared/canvas-doc'
 import { PARAMS_MAX, type ParamValue } from '@shared/artifact-params'
 import { parseArtifactPosition } from '@shared/artifact-positions'
+import { projectFileProblem } from '@shared/artifact-project-file'
+import { officeFileProblem } from '@shared/artifact-office-file'
 import {
   BOT_AVATAR_MIME_TYPES,
   BOT_DESCRIPTION_CHARS,
@@ -39,7 +47,7 @@ import {
   isBotAuthorizedHost,
   isBotGrant,
   isBotGrantLevel,
-  isBotAvatar,
+  normalizeBotAvatar,
   isBotHandle,
   isBotHostProjectMode,
   isBotSessionRef,
@@ -48,6 +56,7 @@ import {
   isBotUnassignedTargetPolicy,
   normalizeBotChannelConfig,
   normalizeBotChannels,
+  normalizeBotCreatedBy,
   normalizeBotLimits,
   type BotAvatarMimeType,
   type BotChannelBinding,
@@ -213,6 +222,7 @@ import { TITLE_CHARS } from './session-tools'
 import { MAX_WORKTREE_COPY_PATHS, MAX_WORKTREE_REPOSITORIES } from './storage'
 import { checkIncludeEntry } from './worktrees/copy'
 import { branchFromTemplate, checkWorktreeBranch } from './worktrees/names'
+import { SHEET_LIMITS, type SheetResults } from '@shared/artifact-sheet'
 
 const ID_CHARS = 256
 const ACP_ID_CHARS = 1_024
@@ -286,6 +296,16 @@ function string(o: Fields, key: string, max: number): string {
 
 function optionalString(o: Fields, key: string, max: number): string | undefined {
   return o[key] === undefined ? undefined : string(o, key, max)
+}
+
+/** Optional usage drill-down filter: allows '' (unknown model / no project), rejects NUL. */
+function optionalUsageFilterValue(o: Fields, key: string, max: number): string | undefined {
+  const value = o[key]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') throw invalidParams(`${key} must be a string`)
+  if (value.length > max) throw invalidParams(t('validate.tooLong', { key, max }))
+  if (value.includes('\0')) throw invalidParams(`${key} must not contain a NUL character`)
+  return value
 }
 
 const LANGUAGE_TAG = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/
@@ -1260,6 +1280,14 @@ function webhookId(o: Fields): string {
   return value
 }
 
+/** Highest grant level an external entry (webhook or channel) may reach. */
+function externalMaxLevel(value: unknown): Exclude<BotGrantLevel, 'full'> {
+  if (value !== 'read' && value !== 'write' && value !== 'commands') {
+    throw invalidParams('maxLevel must be read, write or commands')
+  }
+  return value
+}
+
 /** A webhook entry's fields; `partial` lets each be left out, as a change does. */
 function botWebhookInput(raw: unknown, partial: boolean): Partial<BotWebhookInput> {
   const o = fields(raw)
@@ -1268,12 +1296,7 @@ function botWebhookInput(raw: unknown, partial: boolean): Partial<BotWebhookInpu
   if (!partial || o.instruction !== undefined) {
     out.instruction = string(o, 'instruction', BOT_WEBHOOK_INSTRUCTION_CHARS)
   }
-  if (o.maxLevel !== undefined) {
-    if (o.maxLevel !== 'read' && o.maxLevel !== 'write' && o.maxLevel !== 'commands') {
-      throw invalidParams('maxLevel must be read, write or commands')
-    }
-    out.maxLevel = o.maxLevel
-  }
+  if (o.maxLevel !== undefined) out.maxLevel = externalMaxLevel(o.maxLevel)
   if (o.callbackUrl !== undefined) {
     out.callbackUrl =
       o.callbackUrl === null ? null : boundedText(o, 'callbackUrl', BOT_WEBHOOK_URL_CHARS)
@@ -1304,9 +1327,8 @@ function botDraft(value: unknown): BotDraft {
   }
   const description =
     o.description === undefined ? undefined : boundedText(o, 'description', BOT_DESCRIPTION_CHARS)
-  if (o.avatar !== undefined && !isBotAvatar(o.avatar)) {
-    throw invalidParams('avatar is invalid')
-  }
+  const avatar = o.avatar === undefined ? undefined : normalizeBotAvatar(o.avatar)
+  if (avatar === null) throw invalidParams('avatar is invalid')
   if (
     o.authorizedHosts !== undefined &&
     (!Array.isArray(o.authorizedHosts) ||
@@ -1353,11 +1375,15 @@ function botDraft(value: unknown): BotDraft {
       : normalizeBotLimits(fields(o.limits) as Partial<BotDraft['limits']>)
   const roleMarkdown =
     o.roleMarkdown === undefined ? undefined : boundedText(o, 'roleMarkdown', BOT_ROLE_CHARS)
+  const createdBy = o.createdBy === undefined ? undefined : normalizeBotCreatedBy(o.createdBy)
+  if (o.createdBy !== undefined && !createdBy) {
+    throw invalidParams('createdBy is invalid')
+  }
   return {
     name,
     handle,
     ...(description === undefined ? {} : { description }),
-    ...(o.avatar === undefined ? {} : { avatar: o.avatar }),
+    ...(avatar ? { avatar } : {}),
     agentId: agentId(o),
     ...(o.model === undefined ? {} : { model: o.model === null ? null : string(o, 'model', 200) }),
     ...(o.effort === undefined
@@ -1374,6 +1400,7 @@ function botDraft(value: unknown): BotDraft {
     ...(ownerPermissionMode === undefined ? {} : { ownerPermissionMode }),
     ...(limits === undefined ? {} : { limits }),
     ...(roleMarkdown === undefined ? {} : { roleMarkdown }),
+    ...(createdBy ? { createdBy } : {}),
   }
 }
 
@@ -1415,8 +1442,9 @@ function botChanges(value: unknown): BotChanges {
     changes.description = boundedText(o, 'description', BOT_DESCRIPTION_CHARS)
   }
   if (o.avatar !== undefined) {
-    if (!isBotAvatar(o.avatar)) throw invalidParams('avatar is invalid')
-    changes.avatar = o.avatar
+    const avatar = normalizeBotAvatar(o.avatar)
+    if (!avatar) throw invalidParams('avatar is invalid')
+    changes.avatar = avatar
   }
   if (o.agentId !== undefined) changes.agentId = agentId(o)
   if (o.model !== undefined) {
@@ -1485,6 +1513,26 @@ function botChanges(value: unknown): BotChanges {
 
 function sessionId(o: Fields): string {
   return string(o, 'sessionId', ID_CHARS)
+}
+
+function permissionResponseParams(params: unknown): HostParams<'permissions.respond'> {
+  const o = fields(params)
+  const base = { sessionId: sessionId(o), requestId: string(o, 'requestId', ID_CHARS) }
+  const given = [o.optionId, o.answers, o.values].filter((value) => value !== undefined)
+  if (given.length !== 1) throw invalidParams('Give one of optionId, answers and values')
+  if (o.note !== undefined && o.optionId === undefined) {
+    throw invalidParams('note goes only with optionId')
+  }
+  if (o.optionId !== undefined) {
+    return {
+      ...base,
+      optionId: string(o, 'optionId', ID_CHARS),
+      ...(o.note === undefined ? {} : { note: noteText(o.note) }),
+    }
+  }
+  return o.answers !== undefined
+    ? { ...base, answers: questionAnswers(o.answers) }
+    : { ...base, values: formValues(o.values) }
 }
 
 function optionalFlag(o: Fields, key: string): boolean | undefined {
@@ -2911,6 +2959,80 @@ export function createValidators(platform: Platform): Validators {
         before: o.before === null ? null : absolutePath(o, 'before', platform),
       }
     },
+    'projects.setPinnedOrder': (params) => {
+      const o = fields(params)
+      if (!Array.isArray(o.order) || o.order.length > MAX_PINNED_PROJECT_ORDER) {
+        throw invalidParams(`order must be an array of at most ${MAX_PINNED_PROJECT_ORDER} entries`)
+      }
+      const seen = new Set<string>()
+      const order: string[] = []
+      for (const entry of o.order) {
+        if (
+          typeof entry !== 'string' ||
+          entry.length === 0 ||
+          entry.length > PATH_CHARS ||
+          entry.includes('\0')
+        ) {
+          throw invalidParams('each order entry must be a valid pinned project key')
+        }
+        const valid =
+          entry === PINNED_NO_PROJECT_KEY ||
+          /^no-project:[0-9a-f]{32}$/.test(entry) ||
+          /^kettu-host:[0-9a-f]{32}:[\s\S]+$/.test(entry) ||
+          isAbsolutePath(entry, platform)
+        if (!valid) {
+          throw invalidParams('each order entry must be an absolute path or pinned folder key')
+        }
+        if (!seen.has(entry)) {
+          seen.add(entry)
+          order.push(entry)
+        }
+      }
+      return { order }
+    },
+    'projects.setSessionSort': (params) => {
+      const o = fields(params)
+      const pinned = o.pinned === undefined ? undefined : flag(o, 'pinned')
+      const rawSort = o.sort
+      let sort: PinnedSessionSortMode
+      let path: string | null | undefined
+      if (pinned === true) {
+        if (o.path !== undefined) throw invalidParams('path must be omitted when pinned is true')
+        if (!isPinnedSessionSortMode(rawSort)) {
+          throw invalidParams('sort must be one of pin, activity, created, name, custom')
+        }
+        sort = rawSort
+      } else {
+        if (!isSessionSortMode(rawSort)) {
+          throw invalidParams('sort must be one of activity, created, name, custom')
+        }
+        sort = rawSort
+        path = o.path === null ? null : absolutePath(o, 'path', platform)
+      }
+      let order: string[] | undefined
+      if (o.order !== undefined) {
+        if (!Array.isArray(o.order) || o.order.length > MAX_SESSION_ORDER) {
+          throw invalidParams(`order must be an array of at most ${MAX_SESSION_ORDER} ids`)
+        }
+        const seen = new Set<string>()
+        order = []
+        for (const entry of o.order) {
+          if (typeof entry !== 'string' || entry.length === 0 || entry.length > 200) {
+            throw invalidParams('each order entry must be a non-empty string up to 200 chars')
+          }
+          if (!seen.has(entry)) {
+            seen.add(entry)
+            order.push(entry)
+          }
+        }
+      }
+      return {
+        ...(path !== undefined ? { path } : {}),
+        ...(pinned !== undefined ? { pinned } : {}),
+        sort,
+        ...(order !== undefined ? { order } : {}),
+      }
+    },
     'projects.noProject': none,
     'projects.worktreeSettings': folder,
     'projects.setWorktreeSettings': (params) => {
@@ -3448,6 +3570,18 @@ export function createValidators(platform: Platform): Validators {
         ...(o.cascade !== undefined ? { cascade: o.cascade } : {}),
       }
     },
+    'sessions.toolArchive': (params) => {
+      const o = fields(params)
+      const subSessions = optionalFlag(o, 'subSessions')
+      return { sessionId: sessionId(o), ...(subSessions === undefined ? {} : { subSessions }) }
+    },
+    'sessions.toolRename': (params) => {
+      const o = fields(params)
+      return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
+    },
+    'sessions.toolRespondPermission': (params) => permissionResponseParams(params),
+    'sessions.copyBotWork': session,
+    'sessions.deleteBotWork': session,
     'sessions.dispatchRemote': (params) => {
       const o = fields(params)
       const originSessionId = string(o, 'originSessionId', ID_CHARS)
@@ -3517,7 +3651,19 @@ export function createValidators(platform: Platform): Validators {
       if (problem) throw invalidParams(`command cannot run: ${problem}`)
       return { sessionId: sessionId(o), command, notify: flag(o, 'notify') }
     },
-    'sessions.unqueue': queueItem,
+    'sessions.unqueue': (params) => {
+      const o = fields(params)
+      if (o.holdForUndo !== undefined && typeof o.holdForUndo !== 'boolean') {
+        throw invalidParams('holdForUndo must be a boolean')
+      }
+      return {
+        sessionId: sessionId(o),
+        itemId: string(o, 'itemId', ID_CHARS),
+        ...(o.holdForUndo === true ? { holdForUndo: true } : {}),
+      }
+    },
+    'sessions.restoreUnqueued': queueItem,
+    'sessions.discardUnqueued': queueItem,
     'sessions.steer': queueItem,
     'sessions.sendNow': queueItem,
     'sessions.resumeQueue': session,
@@ -3552,6 +3698,11 @@ export function createValidators(platform: Platform): Validators {
     'sessions.rename': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), title: o.title === null ? null : string(o, 'title', 200) }
+    },
+    'sessions.regenerateTitle': (params) => {
+      const o = fields(params)
+      const language = optionalLanguageTag(o)
+      return { sessionId: sessionId(o), ...(language === undefined ? {} : { language }) }
     },
     'sessions.close': session,
     'sessions.pin': (params) => {
@@ -3721,7 +3872,24 @@ export function createValidators(platform: Platform): Validators {
         entryId: string(o, 'entryId', ID_CHARS),
         decision: o.decision,
         ...(o.keepSessions === undefined ? {} : { keepSessions: flag(o, 'keepSessions') }),
+        ...(o.createdBotId === undefined
+          ? {}
+          : { createdBotId: string(o, 'createdBotId', ID_CHARS) }),
       }
+    },
+    'bots.dismissIdle': (params) => {
+      const o = fields(params)
+      if (!Array.isArray(o.botIds) || o.botIds.length > 200) {
+        throw invalidParams('botIds must be an array of at most 200 Bot IDs')
+      }
+      const botIds: string[] = []
+      for (const item of o.botIds) {
+        if (typeof item !== 'string' || item.trim().length === 0 || item.length > ID_CHARS) {
+          throw invalidParams('Each botId must be a non-empty string')
+        }
+        botIds.push(item.trim())
+      }
+      return { botIds }
     },
     'bots.uploadAvatar': (params) => {
       const o = fields(params)
@@ -3785,6 +3953,7 @@ export function createValidators(platform: Platform): Validators {
       }
     },
     'bots.detachSession': (params) => ({ sessionId: sessionId(fields(params)) }),
+    'bots.copyAsMySession': (params) => ({ sessionId: sessionId(fields(params)) }),
     'bots.channelsList': none,
     'bots.channelConfigure': (params) => {
       const o = fields(params)
@@ -3824,6 +3993,7 @@ export function createValidators(platform: Platform): Validators {
         })
         binding.scope = normalized[channelKey]?.scope ?? []
       }
+      if (raw.maxLevel !== undefined) binding.maxLevel = externalMaxLevel(raw.maxLevel)
       return { botId, channelKey, binding }
     },
     'bots.channelTest': (params) => {
@@ -4046,25 +4216,7 @@ export function createValidators(platform: Platform): Validators {
         ...(unread === undefined ? {} : { unread }),
       }
     },
-    'permissions.respond': (params) => {
-      const o = fields(params)
-      const base = { sessionId: sessionId(o), requestId: string(o, 'requestId', ID_CHARS) }
-      const given = [o.optionId, o.answers, o.values].filter((value) => value !== undefined)
-      if (given.length !== 1) throw invalidParams('Give one of optionId, answers and values')
-      if (o.note !== undefined && o.optionId === undefined) {
-        throw invalidParams('note goes only with optionId')
-      }
-      if (o.optionId !== undefined) {
-        return {
-          ...base,
-          optionId: string(o, 'optionId', ID_CHARS),
-          ...(o.note === undefined ? {} : { note: noteText(o.note) }),
-        }
-      }
-      return o.answers !== undefined
-        ? { ...base, answers: questionAnswers(o.answers) }
-        : { ...base, values: formValues(o.values) }
-    },
+    'permissions.respond': (params) => permissionResponseParams(params),
     'git.status': watching,
     'git.repositories': project,
     'git.unwatch': watching,
@@ -4380,11 +4532,15 @@ export function createValidators(platform: Platform): Validators {
       if (o.scope !== 'computer' && o.scope !== 'kettu') {
         throw invalidParams('scope must be computer or kettu')
       }
+      const model = optionalUsageFilterValue(o, 'model', 512)
+      const project = optionalUsageFilterValue(o, 'project', PATH_CHARS)
       return {
         dayStarts: dayStarts(o),
         ...range(o),
         scope: o.scope,
         ...(o.clock === undefined ? {} : { clock: clock(o.clock) }),
+        ...(model === undefined ? {} : { model }),
+        ...(project === undefined ? {} : { project }),
       }
     },
     'usage.total': (params) => range(fields(params)),
@@ -4590,6 +4746,51 @@ export function createValidators(platform: Platform): Validators {
       }
       return { id: artifactId(o), title }
     },
+    'artifacts.saveToProject': (params) => {
+      const o = fields(params)
+      const path = o.path
+      const problem = typeof path === 'string' ? projectFileProblem(path) : 'must be a string'
+      if (problem !== null) throw invalidParams(`path ${problem}`)
+      return {
+        id: artifactId(o),
+        version: version(o, 'version'),
+        path: path as string,
+        sync: flag(o, 'sync'),
+        replace: flag(o, 'replace'),
+      }
+    },
+    'artifacts.stopSync': artifact,
+    'artifacts.openOfficeFile': (params) => {
+      const o = fields(params)
+      const path = relativePath(o, 'path', platform)
+      const problem = officeFileProblem(path)
+      if (problem !== null) throw invalidParams(`path ${problem}`)
+      return {
+        projectPath: absolutePath(o, 'projectPath', platform),
+        path,
+        sync: flag(o, 'sync'),
+      }
+    },
+    'artifacts.officeSummary': (params) => {
+      const o = fields(params)
+      const path = relativePath(o, 'path', platform)
+      const problem = officeFileProblem(path)
+      if (problem !== null) throw invalidParams(`path ${problem}`)
+      return { projectPath: absolutePath(o, 'projectPath', platform), path }
+    },
+    'artifacts.saveBack': (params) => {
+      const o = fields(params)
+      const sync = optionalFlag(o, 'sync')
+      const ask = optionalFlag(o, 'ask')
+      const replace = optionalFlag(o, 'replace')
+      return {
+        id: artifactId(o),
+        version: version(o, 'version'),
+        ...(sync === undefined ? {} : { sync }),
+        ...(ask === undefined ? {} : { ask }),
+        ...(replace === undefined ? {} : { replace }),
+      }
+    },
     'artifacts.delete': (params) => {
       const o = fields(params)
       const permanently = optionalFlag(o, 'permanently')
@@ -4713,6 +4914,7 @@ export function createValidators(platform: Platform): Validators {
       }
     },
     'artifacts.canvas': artifact,
+    'artifacts.canvasConvert': artifact,
     'artifacts.canvasOps': (params) => {
       const o = fields(params)
       let ops: CanvasOp[]
@@ -4751,10 +4953,31 @@ export function createValidators(platform: Platform): Validators {
       if (!formats.has(format)) {
         throw invalidParams(`format must be one of ${[...formats].join(', ')}`)
       }
+      const sheet = o.sheet
+      if (
+        sheet !== undefined &&
+        (!Number.isSafeInteger(sheet) ||
+          (sheet as number) < 0 ||
+          (sheet as number) >= SHEET_LIMITS.sheets)
+      ) {
+        throw invalidParams(`sheet must be a sheet's index from 0 to ${SHEET_LIMITS.sheets - 1}`)
+      }
+      const results = o.results
+      if (
+        results !== undefined &&
+        (!Array.isArray(results) ||
+          results.length > SHEET_LIMITS.sheets ||
+          !results.every((r) => typeof r === 'object' && r !== null && !Array.isArray(r)))
+      ) {
+        throw invalidParams("results must be a list of each sheet's results by cell")
+      }
       return {
         id: artifactId(o),
         version: version(o, 'version'),
         format: format as ArtifactExportFormat,
+        ...(sheet !== undefined && { sheet: sheet as number }),
+        // Each result is checked against the version's own formula cells when it is written.
+        ...(results !== undefined && { results: results as SheetResults }),
       }
     },
     // The host checks the answer's shape as it checks main's.

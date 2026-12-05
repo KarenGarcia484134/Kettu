@@ -1,6 +1,16 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -105,15 +115,19 @@ afterEach(() => {
  * A release folder laid out as GitHub's that holds only the package, which reports version 0.2.0,
  * and a HOME with nothing installed; `sums` is the checksum file, when the folder serves one.
  */
-function setup(sums?: (hash: string) => string) {
+function setup(
+  sums?: (hash: string) => string,
+  kettuScript = '#!/bin/sh\necho 0.2.0\n',
+  version = '0.2.0',
+) {
   const root = mkdtempSync(path.join(tmpdir(), 'kettu-install-'))
   folders.push(root)
   const home = path.join(root, 'home')
   mkdirSync(home)
   const source = path.join(root, 'package', system.name, 'bin')
   mkdirSync(source, { recursive: true })
-  writeFileSync(path.join(source, 'kettu'), '#!/bin/sh\necho 0.2.0\n', { mode: 0o755 })
-  const folder = path.join(root, 'releases', 'download', 'v0.2.0')
+  writeFileSync(path.join(source, 'kettu'), kettuScript, { mode: 0o755 })
+  const folder = path.join(root, 'releases', 'download', `v${version}`)
   mkdirSync(folder, { recursive: true })
   const file = `${system.name}.tar.gz`
   const tar = spawnSync('tar', [
@@ -129,12 +143,36 @@ function setup(sums?: (hash: string) => string) {
     .digest('hex')
   if (sums) writeFileSync(path.join(folder, 'kettu-daemon-sha256sums.txt'), sums(hash))
   return {
+    root,
     home,
     hash,
     file,
     releases: `file://${path.join(root, 'releases')}`,
+    versionsDir: path.join(home, '.local', 'share', 'kettu', 'versions'),
+    linkPath: path.join(home, '.local', 'bin', 'kettu'),
     linked: () => existsSync(path.join(home, '.local', 'bin', 'kettu')),
   }
+}
+
+/** Places an already-installed Kettu version under `home` and links `~/.local/bin/kettu` to it. */
+function installPrevious(
+  home: string,
+  version: string,
+  script: string,
+  extraVersions: string[] = [],
+) {
+  const versionsDir = path.join(home, '.local', 'share', 'kettu', 'versions')
+  for (const extra of extraVersions) {
+    mkdirSync(path.join(versionsDir, extra, 'bin'), { recursive: true })
+  }
+  const prevBin = path.join(versionsDir, version, 'bin')
+  mkdirSync(prevBin, { recursive: true })
+  const prevExe = path.join(prevBin, 'kettu')
+  writeFileSync(prevExe, script, { mode: 0o755 })
+  const binDir = path.join(home, '.local', 'bin')
+  mkdirSync(binDir, { recursive: true })
+  symlinkSync(prevExe, path.join(binDir, 'kettu'))
+  return { prevExe }
 }
 
 const sh = (input: string | null, args: string[], home: string, env: Record<string, string>) =>
@@ -195,3 +233,190 @@ describe.skipIf(!system.supported)('the install script without checksums given',
     expect(t.linked()).toBe(false)
   })
 })
+
+describe.skipIf(!system.supported)('the install script rollback when service install fails', () => {
+  it('rolls back the new version and keeps the previous symlink when a foreground daemon blocks service install', () => {
+    const newKettu = [
+      '#!/bin/sh',
+      'case $1 in',
+      '  --version) echo 0.2.0 ;;',
+      "  status) echo 'Kettu daemon 0.1.37 is running in the foreground (pid 42)' ;;",
+      "  service) echo 'kettu: A Kettu daemon runs in the foreground on this data folder (pid 42)' >&2; exit 1 ;;",
+      'esac',
+      '',
+    ].join('\n')
+    const prevKettu = [
+      '#!/bin/sh',
+      'case $1 in',
+      '  --version) echo 0.1.37 ;;',
+      "  status) echo 'Kettu daemon 0.1.37 is running in the foreground (pid 42)' ;;",
+      'esac',
+      '',
+    ].join('\n')
+    const t = setup(undefined, newKettu)
+    const { prevExe } = installPrevious(t.home, '0.1.37', prevKettu, ['0.1.36'])
+    const script = installRun('0.2.0', `${t.hash}  ${t.file}\n`, { [RELEASES_ENV]: t.releases })
+    const run = sh(script, [], t.home, {})
+
+    expect(run.status).toBe(1)
+    expect(run.stdout).toContain('Could not set up the service for 0.2.0; kept 0.1.37')
+    expect(readlinkSync(t.linkPath)).toBe(prevExe)
+    expect(existsSync(path.join(t.versionsDir, '0.2.0'))).toBe(false)
+    expect(existsSync(path.join(t.versionsDir, '0.1.36'))).toBe(true)
+  })
+
+  it('restores the replaced folder when reinstalling the same version fails service install', () => {
+    const newKettu = [
+      '#!/bin/sh',
+      'case $1 in',
+      '  --version) echo 0.2.0 ;;',
+      "  status) echo 'Kettu daemon 0.2.0 is running as a service (pid 42)' ;;",
+      '  service) exit 1 ;;',
+      'esac',
+      '',
+    ].join('\n')
+    const prevKettu = [
+      '#!/bin/sh',
+      '# original-0.2.0',
+      'case $1 in',
+      '  --version) echo 0.2.0 ;;',
+      "  status) echo 'Kettu daemon 0.2.0 is running as a service (pid 42)' ;;",
+      'esac',
+      '',
+    ].join('\n')
+    const t = setup(undefined, newKettu)
+    const { prevExe } = installPrevious(t.home, '0.2.0', prevKettu)
+    const script = installRun('0.2.0', `${t.hash}  ${t.file}\n`, { [RELEASES_ENV]: t.releases })
+    const run = sh(script, [], t.home, {})
+
+    expect(run.status).toBe(1)
+    expect(run.stdout).toContain('Could not set up the service for 0.2.0; kept 0.2.0')
+    expect(readlinkSync(t.linkPath)).toBe(prevExe)
+    expect(readFileSync(prevExe, 'utf8')).toContain('# original-0.2.0')
+  })
+
+  it('keeps the new version linked when service install exits non-zero only after starting the new service', () => {
+    const newKettu = [
+      '#!/bin/sh',
+      'case $1 in',
+      '  --version) echo 0.2.0 ;;',
+      "  status) echo 'Kettu daemon 0.2.0 is running as a service (pid 99)' ;;",
+      "  service) echo 'kettu: loginctl enable-linger failed' >&2; exit 1 ;;",
+      'esac',
+      '',
+    ].join('\n')
+    const prevKettu = [
+      '#!/bin/sh',
+      'case $1 in',
+      '  --version) echo 0.1.37 ;;',
+      "  status) echo 'Kettu daemon 0.1.37 is running as a service (pid 42)' ;;",
+      'esac',
+      '',
+    ].join('\n')
+    const t = setup(undefined, newKettu)
+    installPrevious(t.home, '0.1.37', prevKettu)
+    const script = installRun('0.2.0', `${t.hash}  ${t.file}\n`, { [RELEASES_ENV]: t.releases })
+    const run = sh(script, [], t.home, {})
+
+    expect(run.status).toBe(1)
+    expect(run.stdout).toContain('service setup reported a warning')
+    expect(readlinkSync(t.linkPath)).toBe(path.join(t.versionsDir, '0.2.0', 'bin', 'kettu'))
+    expect(existsSync(path.join(t.versionsDir, '0.2.0'))).toBe(true)
+  })
+
+  it('restores the previous service when a failed upgrade stopped the old service without starting the new one', () => {
+    const t = setup(
+      undefined,
+      [
+        '#!/bin/sh',
+        'case $1 in',
+        '  --version) echo 0.2.0 ;;',
+        "  status) echo 'Kettu daemon is not running'; exit 3 ;;",
+        '  service) exit 1 ;;',
+        'esac',
+        '',
+      ].join('\n'),
+    )
+    const restoredFlag = path.join(t.root, 'restored')
+    const prevKettu = [
+      '#!/bin/sh',
+      'case $1 in',
+      '  --version) echo 0.1.37 ;;',
+      "  status) echo 'Kettu daemon 0.1.37 is running as a service (pid 42)' ;;",
+      `  service) printf '%s\\n' "$*" > '${restoredFlag}' ;;`,
+      'esac',
+      '',
+    ].join('\n')
+    const { prevExe } = installPrevious(t.home, '0.1.37', prevKettu)
+    const script = installRun('0.2.0', `${t.hash}  ${t.file}\n`, { [RELEASES_ENV]: t.releases })
+    const run = sh(script, [], t.home, {})
+
+    expect(run.status).toBe(1)
+    expect(readlinkSync(t.linkPath)).toBe(prevExe)
+    expect(existsSync(path.join(t.versionsDir, '0.2.0'))).toBe(false)
+    expect(readFileSync(restoredFlag, 'utf8').trim()).toBe('service install')
+  })
+
+  it('keeps the installed binary on a fresh install when service install fails', () => {
+    const newKettu = [
+      '#!/bin/sh',
+      'case $1 in',
+      '  --version) echo 0.2.0 ;;',
+      '  service) exit 1 ;;',
+      'esac',
+      '',
+    ].join('\n')
+    const t = setup(undefined, newKettu)
+    const script = installRun('0.2.0', `${t.hash}  ${t.file}\n`, { [RELEASES_ENV]: t.releases })
+    const run = sh(script, [], t.home, {})
+
+    expect(run.status).toBe(1)
+    expect(run.stdout).toContain('The daemon is installed, but its service is not set up')
+    expect(t.linked()).toBe(true)
+  })
+})
+
+describe.skipIf(!system.supported || process.platform !== 'linux')(
+  'the install script systemd user bus environment on Linux',
+  () => {
+    it('exports DBUS_SESSION_BUS_ADDRESS from XDG_RUNTIME_DIR/bus before service install when unset', async () => {
+      const envOut = path.join(mkdtempSync(path.join(tmpdir(), 'kettu-install-env-')), 'env')
+      folders.push(path.dirname(envOut))
+      const runtimeDir = path.join(path.dirname(envOut), 'run')
+      mkdirSync(runtimeDir, { recursive: true })
+      const busPath = path.join(runtimeDir, 'bus')
+      const server = net.createServer()
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(busPath, () => {
+          server.off('error', reject)
+          resolve()
+        })
+      })
+      try {
+        const newKettu = [
+          '#!/bin/sh',
+          'case $1 in',
+          '  --version) echo 0.2.0 ;;',
+          `  service) printf '%s\\n' "XDG=$XDG_RUNTIME_DIR" "DBUS=$DBUS_SESSION_BUS_ADDRESS" > '${envOut}' ;;`,
+          'esac',
+          '',
+        ].join('\n')
+        const t = setup(undefined, newKettu)
+        const script = installRun('0.2.0', `${t.hash}  ${t.file}\n`, { [RELEASES_ENV]: t.releases })
+        const run = sh(script, [], t.home, { XDG_RUNTIME_DIR: runtimeDir })
+        expect(run.status).toBe(0)
+        expect(readFileSync(envOut, 'utf8')).toBe(`XDG=${runtimeDir}\nDBUS=unix:path=${busPath}\n`)
+
+        const preserved = sh(script, [], t.home, {
+          XDG_RUNTIME_DIR: runtimeDir,
+          DBUS_SESSION_BUS_ADDRESS: 'unix:path=/custom/bus',
+        })
+        expect(preserved.status).toBe(0)
+        expect(readFileSync(envOut, 'utf8')).toBe(`XDG=${runtimeDir}\nDBUS=unix:path=/custom/bus\n`)
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    })
+  },
+)

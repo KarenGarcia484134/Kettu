@@ -18,13 +18,15 @@ const answers = vi.hoisted(() => ({
   pingRtt: {} as Record<string, number>,
   pings: [] as string[],
   onPing: null as ((url: string) => Promise<void> | void) | null,
+  failMain: false,
+  regionRequests: [] as { url: string; pin?: string }[],
 }))
 
 vi.mock('./relay-net', () => ({
   jsonOf: (text: string) => JSON.parse(text) as unknown,
   relayRequest: async (
     url: string,
-    request: { method?: string; headers?: Record<string, string>; body?: string },
+    request: { method?: string; headers?: Record<string, string>; body?: string; pin?: string },
   ) => {
     const { origin, pathname } = new URL(url)
     const reply = (status: number, body: unknown = null) => ({
@@ -32,10 +34,16 @@ vi.mock('./relay-net', () => ({
       header: (name: string) => (name === 'etag' ? '"42"' : null),
       text: JSON.stringify(body),
     })
+    if (answers.failMain && origin === vectors.regions.main) {
+      throw new Error('main relay unreachable')
+    }
     if (pathname === '/v1') {
       return reply(200, { relay: 'kettu', protocol: 1, regions: [], features: answers.features })
     }
-    if (pathname === '/v1/regions') return reply(200, answers.signedList ?? vectors.regions.signed)
+    if (pathname === '/v1/regions') {
+      answers.regionRequests.push({ url, pin: request.pin })
+      return reply(200, answers.signedList ?? vectors.regions.signed)
+    }
     if (pathname === '/v1/ping') {
       answers.pings.push(origin)
       await answers.onPing?.(origin)
@@ -103,6 +111,8 @@ afterEach(async () => {
   answers.pingRtt = {}
   answers.pings.length = 0
   answers.onPing = null
+  answers.failMain = false
+  answers.regionRequests.length = 0
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
@@ -112,6 +122,7 @@ async function regions(options: {
   device?: boolean
   selectedRegions?: readonly string[] | null
   hostLegRtt?: (url: string) => number | null
+  measureHostLegs?: () => Promise<void>
   statusChanged?: () => void
   now?: () => number
 }) {
@@ -134,6 +145,7 @@ async function regions(options: {
     timesChanged: () => {},
     ...(options.selectedRegions !== undefined ? { selectedRegions: options.selectedRegions } : {}),
     ...(options.hostLegRtt ? { hostLegRtt: options.hostLegRtt } : {}),
+    ...(options.measureHostLegs ? { measureHostLegs: options.measureHostLegs } : {}),
     ...(options.statusChanged ? { statusChanged: options.statusChanged } : {}),
     log: () => {},
     ...(options.now ? { now: options.now } : {}),
@@ -232,6 +244,87 @@ describe('the remote host’s relay regions', () => {
     // the device to send it again from its own newer list.
     await t.regions.preferred(OTHER, { type: 'relay.prefer', regions: [], list: signedList(44) })
     expect(t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'hk-1', 'sh-1'])
+  })
+
+  it('preserves offline device preferences across unrelated serial bumps when still active in own list', async () => {
+    const LA = 'https://la-1.relay.kettu.sh'
+    const HK = 'https://hk-1.relay.kettu.sh'
+    const GZ = 'https://203.0.113.8:7443'
+    const SH = 'https://203.0.113.7:7443'
+    const PIN_OLD = vectors.regions.list.regions[1]!.pin!
+    const PIN_NEW = 'Q'.repeat(43)
+    const now = Date.now()
+
+    const list10 = signedList(10, [
+      { id: 'main', name: 'Global', url: MAIN, state: 'active' },
+      { id: 'la-1', name: 'Los Angeles', url: LA, state: 'active' },
+      { id: 'hk-1', name: 'Hong Kong', url: HK, state: 'active' },
+      { id: 'gz-1', name: 'Guangzhou', url: GZ, pin: PIN_OLD, state: 'active' },
+      { id: 'sh-1', name: 'Shanghai', url: SH, pin: PIN_OLD, state: 'active' },
+    ])
+    answers.signedList = list10
+    const t = await regions({
+      features: ['regions', 'relay-tokens'],
+      relayToken: 'relay-token',
+      now: () => now,
+    })
+    await expect.poll(() => t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'la-1', 'hk-1'])
+
+    // Offline phone prefers gz-1 (with old pin on serial 10).
+    await t.regions.preferred(DEVICE, { type: 'relay.prefer', regions: ['gz-1'], list: list10 })
+    expect(t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'la-1', 'hk-1', 'gz-1'])
+
+    // Host refreshes to serial 11: unrelated node added and gz-1 rotated its certificate pin,
+    // while sh-1 became a probe region.
+    answers.signedList = signedList(11, [
+      { id: 'main', name: 'Global', url: MAIN, state: 'active' },
+      { id: 'la-1', name: 'Los Angeles', url: LA, state: 'active' },
+      { id: 'hk-1', name: 'Hong Kong', url: HK, state: 'active' },
+      { id: 'gz-1', name: 'Guangzhou', url: GZ, pin: PIN_NEW, state: 'active' },
+      { id: 'sh-1', name: 'Shanghai', url: SH, pin: PIN_NEW, state: 'probe' },
+      { id: 'tyo-1', name: 'Tokyo', url: 'https://tyo-1.relay.kettu.sh', state: 'active' },
+    ])
+    await t.regions.source.refresh()
+
+    // gz-1 survives the serial bump and picks up the rotated pin from own.regions.
+    const latest = t.plans.at(-1)!
+    expect(latest.map((r) => r.id)).toEqual(['main', 'la-1', 'hk-1', 'gz-1'])
+    expect(latest.find((r) => r.id === 'gz-1')?.pin).toBe(PIN_NEW)
+
+    // activeRegions() returns verified active regions with pins only while relayToken is held.
+    expect(t.regions.activeRegions().find((r) => r.id === 'gz-1')?.pin).toBe(PIN_NEW)
+    expect(t.regions.activeRegions().some((r) => r.id === 'sh-1')).toBe(false)
+    t.setRelayToken(null)
+    expect(t.regions.activeRegions()).toEqual([])
+  })
+
+  it('refreshes the signed region list from cached pinned regional nodes when main is unreachable', async () => {
+    const SH = 'https://203.0.113.7:7443'
+    const PIN = vectors.regions.list.regions[1]!.pin!
+    const now = Date.now()
+    const list42 = signedList(42, [
+      { id: 'main', name: 'Global', url: MAIN, state: 'active' },
+      { id: 'sh-1', name: 'Shanghai', url: SH, pin: PIN, state: 'active' },
+    ])
+    answers.signedList = list42
+    const t = await regions({
+      features: ['regions', 'relay-tokens'],
+      relayToken: 'relay-token',
+      now: () => now,
+    })
+    await expect.poll(() => t.regions.source.list?.serial).toBe(42)
+
+    // Now main becomes unreachable and serial bumps to 43 on the regional node.
+    answers.failMain = true
+    answers.regionRequests.length = 0
+    answers.signedList = signedList(43, [
+      { id: 'main', name: 'Global', url: MAIN, state: 'active' },
+      { id: 'sh-1', name: 'Shanghai', url: SH, pin: PIN, state: 'active' },
+      { id: 'hk-1', name: 'Hong Kong', url: 'https://hk-1.relay.kettu.sh', state: 'active' },
+    ])
+    await t.regions.source.refresh()
+    expect(t.regions.source.list?.serial).toBe(43)
+    expect(answers.regionRequests).toContainEqual({ url: `${SH}/v1/regions`, pin: PIN })
   })
 
   it('reports the day before once, with the relay token, to a main relay that takes reports', async () => {
@@ -372,11 +465,10 @@ describe('the remote host’s relay regions', () => {
       'zh-CN': '广州',
     })
 
-    // Manual selection overrides automatic RTT picks and keeps main as baseline.
+    // Legacy manual selection is ignored so host planning stays automatic and never fights clients.
     t.regions.setSelectedRegions(['hk-1'])
-    expect(t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'hk-1'])
+    expect(t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'gz-1', 'sh-1'])
 
-    // Clearing manual selection returns to automatic mode.
     t.regions.setSelectedRegions(null)
     expect(t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'gz-1', 'sh-1'])
 
@@ -389,5 +481,140 @@ describe('the remote host’s relay regions', () => {
     await measuring
     expect(statusChanges).toBeGreaterThan(beforeStatus)
     expect(t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'hk-1', 'sh-1'])
+  })
+
+  it('keeps officialNodes and availableRegions RTTs identical on the same host and refreshes both on speed tests', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    vi.setSystemTime(new Date(2026, 10, 28, 12))
+
+    const GZ = 'https://gz-1.relay.kettu.sh'
+    const SH = 'https://sh-1.relay.kettu.sh'
+    const HK = 'https://hk-1.relay.kettu.sh'
+    answers.signedList = signedList(12, [
+      { id: 'main', name: 'Global', url: MAIN, state: 'active' },
+      { id: 'gz-1', name: 'Guangzhou', url: GZ, state: 'active' },
+      { id: 'sh-1', name: 'Shanghai', url: SH, state: 'active' },
+      { id: 'hk-1', name: 'Hong Kong', url: HK, state: 'active' },
+    ])
+
+    // Simulate a cold startup HTTP spike on MAIN (806 ms) while the live control socket measures 154 ms.
+    const httpRtt: Record<string, number> = {
+      [MAIN]: 806,
+      [GZ]: 27,
+      [SH]: 15,
+      [HK]: 158,
+    }
+    const liveLegRtt = new Map<string, number>([
+      [MAIN, 154],
+      [GZ, 26],
+    ])
+    answers.onPing = (origin) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, httpRtt[origin] ?? 50)
+      })
+
+    let statusChanges = 0
+    let hostLegMeasures = 0
+    const t = await regions({
+      features: ['regions', 'relay-tokens'],
+      relayToken: 'relay-token',
+      device: true,
+      hostLegRtt: (url) => liveLegRtt.get(url) ?? null,
+      measureHostLegs: async () => {
+        hostLegMeasures++
+        // Fresh control-socket probe reflects updated live latencies.
+        liveLegRtt.set(MAIN, httpRtt[MAIN]!)
+        liveLegRtt.set(GZ, httpRtt[GZ]!)
+      },
+      statusChanged: () => {
+        statusChanges++
+      },
+    })
+
+    await waitForCondition(() => t.regions.source.list !== null)
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    const connectedStatus = () => [
+      {
+        id: 'main',
+        url: MAIN,
+        connection: { state: 'connected' as const },
+        rtt: liveLegRtt.get(MAIN) ?? null,
+      },
+      {
+        id: 'gz-1',
+        url: GZ,
+        name: 'Guangzhou',
+        connection: { state: 'connected' as const },
+        rtt: liveLegRtt.get(GZ) ?? null,
+      },
+      // Retrying control keeps a stale status.rtt; both views must fall back to probed HTTP RTT instead.
+      {
+        id: 'sh-1',
+        url: SH,
+        name: 'Shanghai',
+        connection: { state: 'retrying' as const, error: 'unreachable' as const },
+        rtt: 999,
+      },
+    ]
+    const connectedLegs = () => [
+      { id: 'main', url: MAIN, hostRtt: liveLegRtt.get(MAIN) ?? null },
+      { id: 'gz-1', url: GZ, name: 'Guangzhou', hostRtt: liveLegRtt.get(GZ) ?? null },
+    ]
+
+    const officialBefore = t.regions.officialNodes()
+    const availableBefore = t.regions.availableRegions(connectedStatus(), connectedLegs())
+
+    expect(officialBefore.map((r) => [r.id, r.rtt])).toEqual([
+      ['main', 154],
+      ['gz-1', 26],
+      ['sh-1', 15],
+      ['hk-1', 158],
+    ])
+    expect(availableBefore.map((r) => [r.id, r.rtt])).toEqual(
+      officialBefore.map((r) => [r.id, r.rtt]),
+    )
+
+    // Speed test from Remote access (measureNow) re-probes host control sockets and replans.
+    httpRtt[MAIN] = 112
+    httpRtt[GZ] = 190
+    httpRtt[HK] = 12
+    const statusBeforeNow = statusChanges
+    const nowProbe = t.regions.measureNow()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await nowProbe
+
+    expect(hostLegMeasures).toBe(1)
+    expect(statusChanges).toBeGreaterThan(statusBeforeNow)
+    expect(t.plans.at(-1)?.map((r) => r.id)).toEqual(['main', 'hk-1', 'sh-1'])
+    expect(t.regions.officialNodes().map((r) => [r.id, r.rtt])).toEqual([
+      ['main', 112],
+      ['gz-1', 190],
+      ['sh-1', 15],
+      ['hk-1', 12],
+    ])
+    expect(
+      t.regions.availableRegions(connectedStatus(), connectedLegs()).map((r) => [r.id, r.rtt]),
+    ).toEqual(t.regions.officialNodes().map((r) => [r.id, r.rtt]))
+
+    // Speed test from Computers (measureClientRelays) also re-probes host control sockets and refreshes status.
+    httpRtt[MAIN] = 88
+    httpRtt[GZ] = 22
+    const statusBeforeClient = statusChanges
+    const clientProbe = t.regions.measureClientRelays()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await clientProbe
+
+    expect(hostLegMeasures).toBe(2)
+    expect(statusChanges).toBeGreaterThan(statusBeforeClient)
+    expect(t.regions.officialNodes().map((r) => [r.id, r.rtt])).toEqual([
+      ['main', 88],
+      ['gz-1', 22],
+      ['sh-1', 15],
+      ['hk-1', 12],
+    ])
+    expect(
+      t.regions.availableRegions(connectedStatus(), connectedLegs()).map((r) => [r.id, r.rtt]),
+    ).toEqual(t.regions.officialNodes().map((r) => [r.id, r.rtt]))
   })
 })

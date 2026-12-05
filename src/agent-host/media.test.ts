@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import JSZip from 'jszip'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { sameMediaGrant } from '@shared/media'
 import { MediaService } from './media'
 
 const PNG = Buffer.from('\x89PNG\r\n\x1a\n', 'latin1')
@@ -71,6 +72,43 @@ describe('MediaService.open', () => {
     thread = `Saved in \`${base + path.sep}\`: \`before.png\`.`
     const result = await service().open(root, path.join(outside, 'before.png'), 's')
     expect(result.kind).toBe('forbidden')
+  })
+
+  it('produces matching versions for an unchanged file and distinct versions after in-place overwrites', async () => {
+    const file = path.join(root, 'inside.png')
+    const pngA = Buffer.concat([PNG, Buffer.from('aaaa')])
+    const pngB = Buffer.concat([PNG, Buffer.from('bbbb')])
+    const fixedTime = new Date(1_700_000_000_000)
+
+    await writeFile(file, pngA)
+    await utimes(file, fixedTime, fixedTime)
+
+    const first = await service().open(root, 'inside.png', 's')
+    const again = await service().open(root, 'inside.png', 's')
+    expect(first.kind).toBe('granted')
+    expect(again.kind).toBe('granted')
+    if (first.kind !== 'granted' || again.kind !== 'granted') return
+    expect(first.grant.mtimeMs).toBeTypeOf('number')
+    expect(first.grant.version).toBeTypeOf('string')
+    expect(sameMediaGrant(first.grant, again.grant)).toBe(true)
+
+    // Overwrite in place with identical byte length and identical mtime: head hash still invalidates.
+    await writeFile(file, pngB)
+    await utimes(file, fixedTime, fixedTime)
+    const overwrittenSameMeta = await service().open(root, 'inside.png', 's')
+    expect(overwrittenSameMeta.kind).toBe('granted')
+    if (overwrittenSameMeta.kind !== 'granted') return
+    expect(sameMediaGrant(first.grant, overwrittenSameMeta.grant)).toBe(false)
+    expect(overwrittenSameMeta.grant.url).not.toBe(first.grant.url)
+
+    // Overwrite in place with a newer mtime: version and URL query parameter both advance.
+    const newerTime = new Date(1_700_000_005_000)
+    await utimes(file, newerTime, newerTime)
+    const overwrittenNewer = await service().open(root, 'inside.png', 's')
+    expect(overwrittenNewer.kind).toBe('granted')
+    if (overwrittenNewer.kind !== 'granted') return
+    expect(sameMediaGrant(overwrittenSameMeta.grant, overwrittenNewer.grant)).toBe(false)
+    expect(overwrittenNewer.grant.url).toContain(`?v=${newerTime.getTime()}`)
   })
 })
 
@@ -179,6 +217,7 @@ describe('documents', () => {
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 const XLS = 'application/vnd.ms-excel'
+const PPTX = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 const OLE2 = Buffer.concat([
   Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
   Buffer.alloc(512),
@@ -225,6 +264,12 @@ describe('Word and Excel documents', () => {
     const sheet = await zip({ '[Content_Types].xml': '<Types/>', 'xl/workbook.xml': '<wb/>' })
     await put('report.docx', word)
     await put('numbers.xlsx', sheet)
+    await put(
+      'deck.pptx',
+      await zip({ '[Content_Types].xml': '<Types/>', 'ppt/presentation.xml': '<p/>' }),
+    )
+    await put('fake.pptx', 'just text, not a deck')
+    await put('other.pptx', await zip({ 'word/document.xml': '<w/>' }))
     await put('old.xls', OLE2)
     await put('protected.docx', OLE2)
     await put('protected.xlsx', OLE2)
@@ -263,7 +308,11 @@ describe('Word and Excel documents', () => {
       kind: 'document',
       mimeType: XLS,
     })
-    expect(granted).toEqual([DOCX, XLSX, XLS])
+    expect(await grantFile(path.join(root, 'deck.pptx'), null, true)).toMatchObject({
+      kind: 'document',
+      mimeType: PPTX,
+    })
+    expect(granted).toEqual([DOCX, XLSX, XLS, PPTX])
   })
 
   it('grants a protected file, which is stored as an OLE2 container, as its name says', async () => {
@@ -277,7 +326,7 @@ describe('Word and Excel documents', () => {
   })
 
   it('refuses a name whose bytes are of another kind', async () => {
-    for (const name of ['fake.docx', 'fake.xlsx', 'fake.xls', 'zipped.xls']) {
+    for (const name of ['fake.docx', 'fake.xlsx', 'fake.xls', 'zipped.xls', 'fake.pptx']) {
       expect(await grantFile(path.join(root, name), null, true)).toBeNull()
     }
     expect(granted).toEqual([])
@@ -289,7 +338,7 @@ describe('Word and Excel documents', () => {
   })
 
   it('refuses an archive that holds another kind of file', async () => {
-    for (const name of ['other.docx', 'other.xlsx', 'plain.xlsx']) {
+    for (const name of ['other.docx', 'other.xlsx', 'plain.xlsx', 'other.pptx']) {
       expect(await grantFile(path.join(root, name), null, true)).toBeNull()
     }
   })

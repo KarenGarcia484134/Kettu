@@ -14,7 +14,11 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { FleetNodeSnapshot, FleetUpdateStrategy } from '@shared/fleet-updates'
+import {
+  FLEET_RESTART_INCOMPLETE_ERROR,
+  type FleetNodeSnapshot,
+  type FleetUpdateStrategy,
+} from '@shared/fleet-updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { BrandIcon } from '@renderer/components/brand'
 import { Button } from '@renderer/components/ui/button'
@@ -720,7 +724,11 @@ function FleetNodeRow({
             <Glyph icon={AlertCircleIcon} size={14} className="mt-0.5 shrink-0 text-danger" />
             <div className="min-w-0 flex-1">
               <div className="font-medium text-(--shell-ink)">
-                {node.error || t('fleet.failedGeneric')}
+                {node.error === 'update_foreground'
+                  ? t('fleet.failedForeground')
+                  : node.error === FLEET_RESTART_INCOMPLETE_ERROR
+                    ? t('fleet.failedRestartIncomplete')
+                    : node.error || t('fleet.failedGeneric')}
               </div>
               <div className="mt-0.5 text-secondary">{t('fleet.failedIsolated')}</div>
             </div>

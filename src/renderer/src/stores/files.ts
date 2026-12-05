@@ -4,14 +4,22 @@ import type { EditorView } from '@codemirror/view'
 import type { AgentId } from '@shared/agents'
 import type { FileContent, FolderList } from '@shared/files'
 import type { FileDiff } from '@shared/git'
+import { mediaUrlVersion, sameMediaGrant } from '@shared/media'
 import { errorCode, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { sessionFolder } from '@renderer/lib/session-folder'
 import { readJson, writeJson } from '@renderer/lib/storage'
+import { invalidateFilePreviewCache } from '@renderer/features/files/file-hover-cache'
 import { insideAny, isWithin, movedPath } from '@renderer/features/files/paths'
 import { parseRootFileTabId, rootFileTabId } from '@renderer/features/files/multi-root'
+import {
+  invalidateAllMedia,
+  invalidateMediaForProject,
+} from '@renderer/features/session/media/grants'
 import { useGitStore } from './git'
 import { isPathWithinRepo } from './project-repos'
 import { useProjectsStore } from './projects'
+import { useSessionsStore } from './sessions'
 import {
   changeDocs,
   closeDoc,
@@ -24,11 +32,13 @@ import {
   panelOf,
   shownDoc,
   shownFileTab,
+  shownPanel,
+  taskPanel,
   useViewStore,
   type DocTab,
   type OpenDocOptions,
 } from './view'
-import { focusedPane } from '@renderer/features/split/layout'
+import { allPanes, focusedPane } from '@renderer/features/split/layout'
 
 export interface ProjectFiles {
   paths: string[]
@@ -48,8 +58,10 @@ export interface ProjectFiles {
 export type FolderRead =
   { status: 'loading' } | ({ status: 'read' } & FolderList) | { status: 'failed'; error: string }
 
-/** Files and folders cut or copied in a project's tree, for pasting in the same project. */
+/** Files and folders cut or copied in a project's tree, for pasting in the same project and host. */
 export interface FileClipboard {
+  /** The host owning `projectPath`: a remote host id, or null for this computer. */
+  hostId: string | null
   projectPath: string
   paths: string[]
   cut: boolean
@@ -151,6 +163,14 @@ export const useFilesStore = create<FilesStore>()(() => ({
 export function setHideIgnored(hide: boolean): void {
   useFilesStore.setState({ hideIgnored: hide })
   writeJson(HIDE_IGNORED_KEY, hide)
+}
+
+/** Clears the file clipboard when it belongs to `hostId`, as when that host is forgotten. */
+export function clearHostFileClipboard(hostId: string | null): void {
+  const clipboard = useFilesStore.getState().clipboard
+  if (clipboard && clipboard.hostId === hostId) {
+    useFilesStore.setState({ clipboard: null })
+  }
 }
 
 const isWebClient = (): boolean =>
@@ -470,6 +490,8 @@ export function watchFiles(projectPath: string): () => void {
  * while disconnected.
  */
 export function rewatchFiles(hostId: string | null = null): void {
+  invalidateAllMedia()
+  invalidateFilePreviewCache()
   for (const projectPath of watchers.keys()) {
     if (hostOfPath(projectPath) === hostId) {
       watchOnHost(projectPath)
@@ -480,6 +502,8 @@ export function rewatchFiles(hostId: string | null = null): void {
 
 /** Refreshes every currently watched project root, for window focus in multi-root or non-git workspaces. */
 export function refreshWatchedFiles(): void {
+  invalidateAllMedia()
+  invalidateFilePreviewCache()
   for (const projectPath of watchers.keys()) refreshFiles(projectPath)
 }
 
@@ -521,13 +545,41 @@ function heldElsewhere(projectPath: string, key: string, except: string): boolea
   )
 }
 
-/** The side panel in view, when the pane in focus works in `projectPath`. */
-function panelIn(projectPath: string): string | null {
+/** The side panel in view, when the target view works in `projectPath`. */
+function panelIn(projectPath: string, fromPanel = false): string | null {
   const state = useViewStore.getState()
   const projects = useProjectsStore.getState().projects
+  if (state.main.kind === 'bot') {
+    const panel = shownPanel(state, projects)
+    if (!panel) return null
+    if (panelProjects.get(panel) === projectPath) return panel
+    const summary = useSessionsStore.getState().byId[panel]
+    return summary && sessionFolder(summary) === projectPath ? panel : null
+  }
+  if (state.main.kind === 'task') {
+    const panel = taskPanel(state.main.taskId)
+    return panelProjects.get(panel) === projectPath ? panel : null
+  }
+  if (fromPanel) {
+    // Interactions inside the side panel (such as the file tree or Git pane) target the displayed
+    // side panel, which in split view may belong to an unfocused pane kept open beside the focus.
+    const displayed = shownPanel(state, projects)
+    if (displayed) {
+      if (panelProjects.get(displayed) === projectPath) return displayed
+      const owner = allPanes(state.layout).find(
+        (candidate) => panelOf(candidate.view, state.projectPath, projects) === displayed,
+      )
+      if (owner && paneProjectPath(owner.view, state.projectPath, projects) === projectPath) {
+        return displayed
+      }
+    }
+  }
   const view = focusedPane(state.layout).view
-  return paneProjectPath(view, state.projectPath, projects) === projectPath
-    ? panelOf(view, state.projectPath, projects)
+  const panel = panelOf(view, state.projectPath, projects)
+  if (!panel) return null
+  return paneProjectPath(view, state.projectPath, projects) === projectPath ||
+    panelProjects.get(panel) === projectPath
+    ? panel
     : null
 }
 
@@ -603,7 +655,7 @@ export function openFile(
   line: number | null = null,
   options: OpenDocOptions & { agent?: OpenFile['agent']; root?: string } = {},
 ): void {
-  const panel = panelIn(projectPath)
+  const panel = panelIn(projectPath, options.fromPanel === true)
   if (!panel) return
   notePanel(panel, projectPath)
   const { agent, root, ...place } = options
@@ -779,17 +831,11 @@ export function showMarkdownRendered(projectPath: string, path: string): void {
 }
 
 /** A media URL without its token: the file's name and the time it was granted at. */
-export const mediaVersion = (url: string): string => url.replace(/^[^:]*:\/\/[^/]*/, '')
+export const mediaVersion = (url: string): string => mediaUrlVersion(url)
 
 /** A read of the media file shown, unchanged since: only its grant's token differs. */
 function sameMedia(shown: FileContent | null, read: FileContent): boolean {
-  return (
-    shown?.kind === 'media' &&
-    read.kind === 'media' &&
-    shown.grant.mimeType === read.grant.mimeType &&
-    shown.grant.size === read.grant.size &&
-    mediaVersion(shown.grant.url) === mediaVersion(read.grant.url)
-  )
+  return shown?.kind === 'media' && read.kind === 'media' && sameMediaGrant(shown.grant, read.grant)
 }
 
 export const isSvgFile = (path: string) => /\.svg$/i.test(path)
@@ -900,6 +946,8 @@ export async function saveFile(projectPath: string, path: string): Promise<boole
       }),
     })
     if (picture) void readOpenFile(projectPath, path)
+    invalidateMediaForProject(targetProject)
+    invalidateFilePreviewCache({ projectPath: targetProject })
     return true
   } catch (error) {
     if (errorCode(error) === 'conflict') {
@@ -969,11 +1017,14 @@ export function refreshFiles(projectPath: string): void {
     if (fileTab)
       shown.set(`${projectPath}\0${docKey(fileTab)}`, { owner: projectPath, tab: fileTab })
   }
-  // Also refresh file tabs opened from this root inside another panel of a multi-folder project.
+  // Also refresh file and diff tabs opened from this root inside another panel of a multi-folder project.
   for (const [panel, owner] of panelProjects) {
     if (owner === projectPath) continue
     const tab = shownDoc(view, panel)
-    if (tab?.kind === 'file' && tab.root === projectPath) {
+    if (
+      (tab?.kind === 'file' && tab.root === projectPath) ||
+      (tab?.kind === 'diff' && tab.repoPath === projectPath)
+    ) {
       shown.set(`${owner}\0${docKey(tab)}`, { owner, tab })
     }
     const fileTab = shownFileTab(view, panel)
@@ -1027,7 +1078,7 @@ export function showOpenDiff(projectPath: string, target: DiffTarget): void {
  * `preview` open the preview tab's place, else a new tab.
  */
 export function openDiff(projectPath: string, target: DiffTarget, options?: OpenDocOptions): void {
-  const panel = panelIn(projectPath)
+  const panel = panelIn(projectPath, options?.fromPanel === true)
   if (!panel) return
   notePanel(panel, projectPath)
   const { path, oldPath, ref, projectFile, repoPath } = target
@@ -1071,6 +1122,8 @@ function refreshSoon(projectPath: string, delay: number): void {
 
 /** The host saw the project's folder change on disk, in a repository or not. */
 export function filesChanged(projectPath: string): void {
+  invalidateMediaForProject(projectPath)
+  invalidateFilePreviewCache({ projectPath })
   refreshSoon(projectPath, CHANGED_DELAY_MS)
 }
 
@@ -1086,7 +1139,11 @@ function notifyGitPathChanged(repoPath: string): void {
   for (const loading of inFlight.keys()) {
     if (isPathWithinRepo(repoPath, loading)) targets.add(loading)
   }
-  for (const target of targets) refreshSoon(target, REFRESH_DELAY_MS)
+  for (const target of targets) {
+    invalidateMediaForProject(target)
+    invalidateFilePreviewCache({ projectPath: target })
+    refreshSoon(target, REFRESH_DELAY_MS)
+  }
 }
 
 // A new git status means the working tree changed, after an agent's edit as after one of yours,

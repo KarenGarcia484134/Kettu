@@ -2,16 +2,25 @@
 // after the user logs out, or as a LaunchAgent on macOS. Either one runs `kettu run` and starts it
 // again whenever it exits.
 
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { DATA_ENV, logPath } from './paths'
 
 export const LAUNCH_AGENT_LABEL = 'sh.kettu.daemon'
 export const SYSTEMD_UNIT = 'kettu.service'
+const DEFAULT_LINGER_DIR = '/var/lib/systemd/linger'
 
 // launchd kills an agent 5 s after SIGTERM unless told otherwise; the daemon may take 6 s for a
 // host to stop and 2 s more to kill it, then lets the control socket go.
 const EXIT_TIMEOUT_S = 20
+// systemd defaults to 90 s; 45 s gives a busy daemon and its cgroup time to stop cleanly without
+// stalling an upgrade for a minute and a half if a child wedges.
+export const SYSTEMD_STOP_TIMEOUT_S = 45
+export const DEFAULT_TOOL_TIMEOUT_MS = 30_000
+// Exceeds both SYSTEMD_STOP_TIMEOUT_S and systemd's 90 s default (for existing units or drop-ins)
+// plus startup overhead, so runTool never aborts a slow restart or stop mid-flight.
+export const SERVICE_STOP_TIMEOUT_MS = 120_000
 
 /** The command line the service runs, and the variables it sets. */
 export interface ServiceCommand {
@@ -20,10 +29,77 @@ export interface ServiceCommand {
   env: Record<string, string>
 }
 
+export interface RunToolOptions {
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+}
+
 export interface CommandResult {
-  code: number
+  /** Process exit code, or null when terminated by a timeout, signal, or non-numeric exec error. */
+  code: number | null
   stdout: string
   stderr: string
+  /** Signal that terminated the process, when killed by a signal or timeout. */
+  signal?: NodeJS.Signals | null
+  /** True when the tool exceeded its timeout and was killed. */
+  timedOut?: boolean
+  /** Timeout in milliseconds that elapsed when timedOut is true. */
+  timeoutMs?: number
+}
+
+/** Runs a system tool and captures exit status, timeout, or signal termination without throwing. */
+export function runTool(
+  command: string,
+  args: string[],
+  options?: RunToolOptions,
+): Promise<CommandResult> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      args,
+      { timeout: timeoutMs, ...(options?.env ? { env: options.env } : {}) },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolve({ code: 0, stdout, stderr })
+          return
+        }
+        if (error.killed && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+          resolve({
+            code: null,
+            stdout,
+            stderr,
+            signal: error.signal ?? null,
+            timedOut: true,
+            timeoutMs,
+          })
+          return
+        }
+        if (error.signal) {
+          resolve({
+            code: null,
+            stdout,
+            stderr,
+            signal: error.signal,
+          })
+          return
+        }
+        if (typeof error.code === 'number') {
+          resolve({ code: error.code, stdout, stderr })
+          return
+        }
+        if (error.code === 'ENOENT') {
+          resolve({ code: 127, stdout, stderr: stderr || error.message })
+          return
+        }
+        if (error.code === 'EACCES') {
+          resolve({ code: 126, stdout, stderr: stderr || error.message })
+          return
+        }
+        resolve({ code: null, stdout, stderr: stderr || error.message })
+      },
+    )
+  })
 }
 
 export interface ServiceDeps {
@@ -31,10 +107,16 @@ export interface ServiceDeps {
   home: string
   env: NodeJS.ProcessEnv
   uid: number
+  /** Login name for this uid, when known; used for systemd bus fallback and hints. */
+  username?: string
   /** Runs a system tool, such as systemctl or launchctl, and never throws for its exit code. */
-  run(command: string, args: string[]): Promise<CommandResult>
+  run(command: string, args: string[], options?: RunToolOptions): Promise<CommandResult>
   /** Where the service file goes, when a test names a folder of its own. */
   dir?: string
+  /** Base folder for Linux runtime directories (/run/user by default), for tests. */
+  runtimeRoot?: string
+  /** Base folder for systemd linger marker files (/var/lib/systemd/linger by default), for tests. */
+  lingerDir?: string
 }
 
 export class ServiceError extends Error {
@@ -97,6 +179,7 @@ Restart=always
 RestartSec=2
 # SIGTERM to the daemon alone, which stops its hosts in order; SIGKILL to what is left at the end.
 KillMode=mixed
+TimeoutStopSec=${SYSTEMD_STOP_TIMEOUT_S}s
 
 [Install]
 WantedBy=default.target
@@ -147,13 +230,36 @@ ${env}
 `
 }
 
-function failure(what: string, result: CommandResult): ServiceError {
-  const output = (result.stderr || result.stdout).trim()
-  return new ServiceError(`${what} failed with ${result.code}${output ? `: ${output}` : ''}`)
+function formatTimeout(ms: number): string {
+  return ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`
 }
 
-async function must(deps: ServiceDeps, command: string, args: string[]): Promise<void> {
-  const result = await deps.run(command, args)
+function resultDetail(result: CommandResult): string {
+  const output = (result.stderr || result.stdout).trim()
+  if (result.timedOut) {
+    const after = result.timeoutMs ? ` after ${formatTimeout(result.timeoutMs)}` : ''
+    return `timed out${after}${output ? `: ${output}` : ''}`
+  }
+  if (result.signal) {
+    return `terminated by signal ${result.signal}${output ? `: ${output}` : ''}`
+  }
+  if (result.code === null) {
+    return output ? `failed: ${output}` : 'failed'
+  }
+  return `failed with ${result.code}${output ? `: ${output}` : ''}`
+}
+
+function failure(what: string, result: CommandResult): ServiceError {
+  return new ServiceError(`${what} ${resultDetail(result)}`)
+}
+
+async function must(
+  deps: ServiceDeps,
+  command: string,
+  args: string[],
+  options?: RunToolOptions,
+): Promise<void> {
+  const result = await deps.run(command, args, options)
   if (result.code !== 0) throw failure(`${command} ${args.join(' ')}`, result)
 }
 
@@ -165,6 +271,184 @@ async function exists(file: string): Promise<boolean> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
     throw error
   }
+}
+
+async function readOptionalFile(file: string): Promise<string | null> {
+  try {
+    return await readFile(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function isFile(target: string): Promise<boolean> {
+  try {
+    return (await stat(target)).isFile()
+  } catch {
+    return false
+  }
+}
+
+async function isDirectory(target: string): Promise<boolean> {
+  try {
+    return (await stat(target)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+async function isSocket(target: string): Promise<boolean> {
+  try {
+    return (await stat(target)).isSocket()
+  } catch {
+    return false
+  }
+}
+
+function dbusUnixPath(socketPath: string): string {
+  const encoded = socketPath.replace(/[^0-9A-Za-z_./-]/g, (ch) =>
+    Array.from(
+      Buffer.from(ch, 'utf8'),
+      (byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`,
+    ).join(''),
+  )
+  return `unix:path=${encoded}`
+}
+
+/**
+ * Derives the environment for `systemctl --user` on Linux. Non-interactive SSH exec channels
+ * often omit `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` even while the user's systemd
+ * manager is active under `/run/user/<uid>`, so missing entries are filled when those paths exist.
+ */
+export async function systemdUserEnv(deps: ServiceDeps): Promise<NodeJS.ProcessEnv> {
+  const env: NodeJS.ProcessEnv = { ...deps.env }
+  let runtimeDir = env.XDG_RUNTIME_DIR?.trim() || ''
+  if (!runtimeDir && Number.isInteger(deps.uid) && deps.uid >= 0) {
+    const candidate = path.join(deps.runtimeRoot ?? '/run/user', String(deps.uid))
+    if (await isDirectory(candidate)) {
+      runtimeDir = candidate
+      env.XDG_RUNTIME_DIR = runtimeDir
+    }
+  }
+  const busAddress = env.DBUS_SESSION_BUS_ADDRESS?.trim() || ''
+  if (!busAddress && runtimeDir) {
+    const busSocket = path.join(runtimeDir, 'bus')
+    if (await isSocket(busSocket)) {
+      env.DBUS_SESSION_BUS_ADDRESS = dbusUnixPath(busSocket)
+    }
+  }
+  return env
+}
+
+const BUS_CONNECT_ERROR =
+  /failed to connect to (?:user scope )?bus|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR/i
+
+function systemdUserName(deps: ServiceDeps): string | null {
+  const candidate = deps.username?.trim() || deps.env.USER?.trim() || deps.env.LOGNAME?.trim()
+  if (
+    !candidate ||
+    candidate === '.' ||
+    candidate === '..' ||
+    candidate.startsWith('-') ||
+    /[\s@/\\]/.test(candidate)
+  ) {
+    return null
+  }
+  return candidate
+}
+
+async function isLingerEnabled(deps: ServiceDeps, username: string): Promise<boolean> {
+  const status = await deps.run('loginctl', ['show-user', username, '-p', 'Linger', '--value'])
+  if (status.code === 0) {
+    const value = status.stdout.trim().toLowerCase()
+    if (value === 'yes') return true
+    if (value === 'no') return false
+  }
+  // Fall back to systemd-logind's linger marker file when `loginctl show-user` cannot answer
+  // (for example, from a non-systemd cgroup or an older loginctl without --value).
+  return isFile(path.join(deps.lingerDir ?? DEFAULT_LINGER_DIR, username))
+}
+
+function isBusConnectionError(result: CommandResult): boolean {
+  return BUS_CONNECT_ERROR.test(`${result.stderr}\n${result.stdout}`)
+}
+
+function systemdFailure(
+  deps: ServiceDeps,
+  args: string[],
+  result: CommandResult,
+  fallbackResult?: CommandResult,
+): ServiceError {
+  const base = failure(`systemctl ${args.join(' ')}`, result)
+  if (!isBusConnectionError(result)) return base
+  const user = systemdUserName(deps) ?? '$USER'
+  const fallbackOutput = fallbackResult
+    ? (fallbackResult.stderr || fallbackResult.stdout).trim() ||
+      (fallbackResult.timedOut || fallbackResult.signal ? resultDetail(fallbackResult) : '')
+    : ''
+  const extra = fallbackOutput ? ` (--machine=${user}@.host also failed: ${fallbackOutput})` : ''
+  const hint =
+    'Could not connect to the systemd user service manager; ensure a systemd user session is ' +
+    `running (for example, enable linger with \`sudo loginctl enable-linger ${user}\` or set ` +
+    `XDG_RUNTIME_DIR=/run/user/${deps.uid}).`
+  return new ServiceError(`${base.message}${extra}\n${hint}`)
+}
+
+async function createSystemctlRunner(deps: ServiceDeps): Promise<{
+  run(subArgs: string[], timeoutMs?: number): Promise<void>
+  tryRun(subArgs: string[], timeoutMs?: number): Promise<CommandResult>
+}> {
+  const env = await systemdUserEnv(deps)
+  const user = systemdUserName(deps)
+  let useMachine = false
+
+  const callOptions = (timeoutMs?: number): RunToolOptions =>
+    timeoutMs === undefined ? { env } : { env, timeoutMs }
+
+  const tryRun = async (subArgs: string[], timeoutMs?: number): Promise<CommandResult> => {
+    const options = callOptions(timeoutMs)
+    if (useMachine && user) {
+      return deps.run('systemctl', [`--machine=${user}@.host`, '--user', ...subArgs], options)
+    }
+    const direct = await deps.run('systemctl', ['--user', ...subArgs], options)
+    if (direct.code === 0 || !user || !isBusConnectionError(direct)) return direct
+    const machine = await deps.run(
+      'systemctl',
+      [`--machine=${user}@.host`, '--user', ...subArgs],
+      options,
+    )
+    if (machine.code === 0) {
+      useMachine = true
+      return machine
+    }
+    return direct
+  }
+
+  const run = async (subArgs: string[], timeoutMs?: number): Promise<void> => {
+    const options = callOptions(timeoutMs)
+    if (useMachine && user) {
+      const machineArgs = [`--machine=${user}@.host`, '--user', ...subArgs]
+      const result = await deps.run('systemctl', machineArgs, options)
+      if (result.code !== 0) throw systemdFailure(deps, machineArgs, result)
+      return
+    }
+    const directArgs = ['--user', ...subArgs]
+    const direct = await deps.run('systemctl', directArgs, options)
+    if (direct.code === 0) return
+    if (user && isBusConnectionError(direct)) {
+      const machineArgs = [`--machine=${user}@.host`, '--user', ...subArgs]
+      const machine = await deps.run('systemctl', machineArgs, options)
+      if (machine.code === 0) {
+        useMachine = true
+        return
+      }
+      throw systemdFailure(deps, directArgs, direct, machine)
+    }
+    throw systemdFailure(deps, directArgs, direct)
+  }
+
+  return { run, tryRun }
 }
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
@@ -199,7 +483,7 @@ export async function installService(
     await writeFile(file, launchAgent(command, log))
     const target = `${domain}/${LAUNCH_AGENT_LABEL}`
     // A service already running stops first, so it starts from the file just written.
-    await deps.run('launchctl', ['bootout', target])
+    await deps.run('launchctl', ['bootout', target], { timeoutMs: SERVICE_STOP_TIMEOUT_MS })
     await must(deps, 'launchctl', ['enable', target])
     // bootout can return before the old process is gone, which fails bootstrap for a moment.
     let result = await deps.run('launchctl', ['bootstrap', domain, file])
@@ -211,23 +495,49 @@ export async function installService(
     return { file, log, warning: null }
   }
 
+  const systemctl = await createSystemctlRunner(deps)
   await mkdir(path.dirname(file), { recursive: true })
+  const previousUnit = await readOptionalFile(file)
+  let reloaded = false
   await writeFile(file, systemdUnit(command))
-  await must(deps, 'systemctl', ['--user', 'daemon-reload'])
-  await must(deps, 'systemctl', ['--user', 'enable', SYSTEMD_UNIT])
-  await must(deps, 'systemctl', ['--user', 'restart', SYSTEMD_UNIT])
+  try {
+    await systemctl.run(['daemon-reload'])
+    reloaded = true
+    await systemctl.run(['enable', SYSTEMD_UNIT])
+    await systemctl.run(['restart', SYSTEMD_UNIT], SERVICE_STOP_TIMEOUT_MS)
+  } catch (error) {
+    // Keep the unit file on disk consistent with the running daemon if systemctl failed.
+    try {
+      if (previousUnit === null) {
+        await rm(file, { force: true })
+      } else {
+        await writeFile(file, previousUnit)
+      }
+      if (reloaded) await systemctl.tryRun(['daemon-reload'])
+    } catch {
+      // Preserve the original systemctl failure.
+    }
+    throw error
+  }
   // Without linger, systemd stops the user's services when their last session ends.
-  const linger = await deps.run('loginctl', ['enable-linger'])
-  const user = deps.env.USER || deps.env.LOGNAME || '$USER'
+  const username = systemdUserName(deps)
+  if (username && (await isLingerEnabled(deps, username))) {
+    return { file, log: null, warning: null }
+  }
+  // Pass the username explicitly so loginctl resolves the UID via NSS instead of requiring
+  // the caller's process to belong to a systemd-logind session cgroup (e.g. WSL2 terminals).
+  const lingerArgs = username ? ['enable-linger', username] : ['enable-linger']
+  const linger = await deps.run('loginctl', lingerArgs)
+  const userLabel = username ?? '$USER'
   return {
     file,
     log: null,
     warning:
       linger.code === 0
         ? null
-        : `${failure('loginctl enable-linger', linger).message}\n` +
+        : `${failure(`loginctl ${lingerArgs.join(' ')}`, linger).message}\n` +
           'The service stops when you log out until linger is on: ' +
-          `sudo loginctl enable-linger ${user}`,
+          `sudo loginctl enable-linger ${userLabel}`,
   }
 }
 
@@ -236,7 +546,11 @@ export async function uninstallService(deps: ServiceDeps): Promise<boolean> {
   const file = serviceFile(deps)
   const installed = await exists(file)
   if (deps.platform === 'darwin') {
-    const result = await deps.run('launchctl', ['bootout', `gui/${deps.uid}/${LAUNCH_AGENT_LABEL}`])
+    const result = await deps.run(
+      'launchctl',
+      ['bootout', `gui/${deps.uid}/${LAUNCH_AGENT_LABEL}`],
+      { timeoutMs: SERVICE_STOP_TIMEOUT_MS },
+    )
     // 3 and 113 mean no such service is loaded.
     if (result.code !== 0 && result.code !== 3 && result.code !== 113 && installed) {
       throw failure(`launchctl bootout gui/${deps.uid}/${LAUNCH_AGENT_LABEL}`, result)
@@ -245,11 +559,11 @@ export async function uninstallService(deps: ServiceDeps): Promise<boolean> {
     return installed
   }
   if (!installed) return false
+  const systemctl = await createSystemctlRunner(deps)
   // Linger stays on: other services of the user may need it.
-  const result = await deps.run('systemctl', ['--user', 'disable', '--now', SYSTEMD_UNIT])
-  if (result.code !== 0) throw failure(`systemctl --user disable --now ${SYSTEMD_UNIT}`, result)
+  await systemctl.run(['disable', '--now', SYSTEMD_UNIT], SERVICE_STOP_TIMEOUT_MS)
   await rm(file, { force: true })
-  await must(deps, 'systemctl', ['--user', 'daemon-reload'])
+  await systemctl.run(['daemon-reload'])
   return true
 }
 
@@ -258,9 +572,12 @@ export async function restartService(deps: ServiceDeps): Promise<boolean> {
   if (!(await exists(serviceFile(deps)))) return false
   if (deps.platform === 'darwin') {
     // -k stops the running daemon first; launchd waits for it as it does at logout.
-    await must(deps, 'launchctl', ['kickstart', '-k', `gui/${deps.uid}/${LAUNCH_AGENT_LABEL}`])
+    await must(deps, 'launchctl', ['kickstart', '-k', `gui/${deps.uid}/${LAUNCH_AGENT_LABEL}`], {
+      timeoutMs: SERVICE_STOP_TIMEOUT_MS,
+    })
   } else {
-    await must(deps, 'systemctl', ['--user', 'restart', SYSTEMD_UNIT])
+    const systemctl = await createSystemctlRunner(deps)
+    await systemctl.run(['restart', SYSTEMD_UNIT], SERVICE_STOP_TIMEOUT_MS)
   }
   return true
 }

@@ -4,24 +4,40 @@
 
 import { create } from 'zustand'
 import type { SessionSummary } from '@shared/agent-host'
-import type { UserContent } from '@shared/thread'
-import type {
-  BotAvatarMimeType,
-  BotChannelBinding,
-  BotChannelConfig,
-  BotChannelView,
-  BotChanges,
-  BotCheckFolderResult,
-  BotDraft,
-  BotHostTarget,
-  BotPairingCode,
-  BotRequest,
-  BotView,
-  BotWebhookInput,
-  BotWorkspaceFileContent,
-  BotWorkspaceList,
+import {
+  authorizedHostsFromGrants,
+  grantLevelOfScope,
+  grantsFromAuthorizedHosts,
+} from '@shared/bot-grants'
+import {
+  effectiveAuthorizedHosts,
+  isBotAvatarPalette,
+  isBotLimits,
+  normalizeBotAvatar,
+  normalizeBotLimits,
+  type BotAvatar,
+  type BotAvatarMimeType,
+  type BotChannelBinding,
+  type BotChannelConfig,
+  type BotChannelView,
+  type BotChanges,
+  type BotCheckFolderResult,
+  type BotDraft,
+  type BotGrant,
+  type BotGrantLevel,
+  type BotHostTarget,
+  type BotPairingCode,
+  type BotRequest,
+  type BotStatus,
+  type BotView,
+  type BotWebhookInput,
+  type BotWorkspaceFileContent,
+  type BotWorkspaceList,
 } from '@shared/bots'
-import { botHost, errorMessage, host, hostAt, learnBotHost } from '@renderer/lib/host'
+import { isPermissionScope } from '@shared/routines'
+import type { UserContent } from '@shared/thread'
+import { botHost, errorMessage, fromHost, host, hostAt, learnBotHost } from '@renderer/lib/host'
+import { useSessionsStore } from './sessions'
 
 /**
  * Grace window (ms) during which a previously connected external channel keeps its
@@ -121,8 +137,12 @@ interface BotsStore {
   channels: BotChannelView[]
   channelGrace: BotChannelGraceMap
   targets: BotHostTarget[]
+  /** The home host `targets` was fetched from, null being this computer. */
+  targetsHome: string | null
   /** Cached custom image avatar data URLs keyed by `${botId}:${file}`. */
   avatars: Record<string, string>
+  /** First main-chat prompt currently being sent for a Bot whose main session has not opened yet. */
+  pendingMain: Record<string, { content: UserContent[]; startedAt: number }>
   /** This computer's read, as the rest of the window waits for it. */
   loaded: boolean
   error: string | null
@@ -131,6 +151,8 @@ interface BotsStore {
   load(hostId?: string | null): Promise<void>
   /** Reads the computers a Bot can work on, as the home host named sees them. */
   refreshTargets(home?: string | null): Promise<BotHostTarget[]>
+  /** Updates cached target display names in place when the matching home host's names change. */
+  syncTargetNames(home: string | null, names: ReadonlyMap<string | null, string>): void
   checkFolder(
     hostId: string | null,
     path: string,
@@ -140,7 +162,8 @@ interface BotsStore {
   /** Creates the Bot on the host named, null being this computer. */
   create(draft: BotDraft, hostId?: string | null): Promise<BotView>
   update(botId: string, changes: BotChanges): Promise<BotView>
-  remove(botId: string, keepSessions?: boolean): Promise<void>
+  remove(botId: string): Promise<void>
+  dismissIdle(botIds: readonly string[]): Promise<void>
   setPaused(botId: string, paused: boolean): Promise<BotView>
   resetMain(botId: string): Promise<BotView>
   sendMain(
@@ -168,6 +191,7 @@ interface BotsStore {
   moveHome(botId: string, hostId: string): Promise<void>
   archiveDone(botId: string): Promise<number>
   detachSession(sessionId: string): Promise<boolean>
+  copyAsMySession(sessionId: string, botId?: string | null): Promise<SessionSummary>
   configureChannel(channelKey: string, config: Partial<BotChannelConfig>): Promise<BotChannelView>
   bindChannel(
     botId: string,
@@ -279,6 +303,130 @@ function seenFrom(home: string | null, request: BotRequest): BotRequest {
   return connectsTo(target) ? request : { ...request, targetHostId: null }
 }
 
+const FALLBACK_BOT_AVATAR: BotAvatar = { kind: 'preset', preset: 'fox', palette: 'fox' }
+
+function isBotStatus(value: unknown): value is BotStatus {
+  return value === 'needs_you' || value === 'running' || value === 'paused' || value === 'idle'
+}
+
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function resolveAvatar(raw: unknown): BotAvatar {
+  const normalized = normalizeBotAvatar(raw)
+  if (normalized) return normalized
+  if (typeof raw === 'object' && raw !== null) {
+    const palette = (raw as Record<string, unknown>).palette
+    if (isBotAvatarPalette(palette)) return { kind: 'preset', preset: 'fox', palette }
+  }
+  return FALLBACK_BOT_AVATAR
+}
+
+function resolveLegacyGrants(raw: BotView): BotGrant[] {
+  const fallbackLevel: BotGrantLevel =
+    raw.ownerPermissionMode === 'full-access'
+      ? 'full'
+      : isPermissionScope(raw.scope)
+        ? grantLevelOfScope(raw.scope.level)
+        : 'read'
+  const hosts = effectiveAuthorizedHosts({
+    authorizedHosts: Array.isArray(raw.authorizedHosts) ? raw.authorizedHosts : undefined,
+    targetMode: raw.targetMode,
+    targets: Array.isArray(raw.targets) ? raw.targets : undefined,
+  })
+  return grantsFromAuthorizedHosts(hosts, fallbackLevel)
+}
+
+/**
+ * Normalizes an incoming `BotView` payload from local or older paired remote hosts so missing
+ * fields (such as `grants` from pre-grant daemons, legacy avatar presets, or partial `limits`)
+ * never crash the renderer. Returns `raw` unchanged when already well-formed.
+ */
+export function normalizeBotView(raw: BotView): BotView {
+  const avatarNormalized = normalizeBotAvatar(raw.avatar)
+  const avatarChanged =
+    avatarNormalized === null ||
+    (raw.avatar?.kind === 'preset' &&
+      avatarNormalized.kind === 'preset' &&
+      avatarNormalized.preset !== raw.avatar.preset)
+  const needsGrants = !Array.isArray(raw.grants)
+  const needsLimits = !isBotLimits(raw.limits)
+  const needsDescription = typeof raw.description !== 'string'
+  const needsRole = typeof raw.roleMarkdown !== 'string'
+  const needsName = typeof raw.name !== 'string'
+  const needsHandle = typeof raw.handle !== 'string'
+  const needsMain =
+    raw.mainSessionId !== null &&
+    (typeof raw.mainSessionId !== 'string' || raw.mainSessionId.length === 0)
+  const needsHosts = !Array.isArray(raw.authorizedHosts)
+  const needsTargets = !Array.isArray(raw.targets)
+  const needsScope = !isPermissionScope(raw.scope)
+  const needsStatus = !isBotStatus(raw.status)
+  const needsCounts =
+    typeof raw.paused !== 'boolean' ||
+    typeof raw.unread !== 'boolean' ||
+    !Number.isFinite(raw.activeCount) ||
+    !Number.isFinite(raw.needsYouCount) ||
+    !Number.isFinite(raw.pendingHostCount) ||
+    !Number.isFinite(raw.todayCount) ||
+    !Number.isFinite(raw.memoryCount) ||
+    !Number.isFinite(raw.createdAt) ||
+    !Number.isFinite(raw.updatedAt) ||
+    (raw.lastActivityAt !== null && !Number.isFinite(raw.lastActivityAt))
+
+  if (
+    !avatarChanged &&
+    !needsGrants &&
+    !needsLimits &&
+    !needsDescription &&
+    !needsRole &&
+    !needsName &&
+    !needsHandle &&
+    !needsMain &&
+    !needsHosts &&
+    !needsTargets &&
+    !needsScope &&
+    !needsStatus &&
+    !needsCounts
+  ) {
+    return raw
+  }
+
+  const grants = needsGrants ? resolveLegacyGrants(raw) : raw.grants
+  const paused = raw.paused === true
+  return {
+    ...raw,
+    name: needsName ? '' : raw.name,
+    handle: needsHandle ? 'bot' : raw.handle,
+    description: needsDescription ? '' : raw.description,
+    roleMarkdown: needsRole ? '' : raw.roleMarkdown,
+    avatar: avatarChanged ? resolveAvatar(raw.avatar) : raw.avatar,
+    grants,
+    authorizedHosts: needsHosts ? authorizedHostsFromGrants(grants) : raw.authorizedHosts,
+    targets: needsTargets ? [] : raw.targets,
+    scope: needsScope ? { level: 'read', web: true } : raw.scope,
+    limits: needsLimits ? normalizeBotLimits(raw.limits) : raw.limits,
+    paused,
+    unread: raw.unread === true,
+    status: needsStatus ? (paused ? 'paused' : 'idle') : raw.status,
+    mainSessionId: needsMain ? null : raw.mainSessionId,
+    activeCount: finiteNumber(raw.activeCount, 0),
+    needsYouCount: finiteNumber(raw.needsYouCount, 0),
+    pendingHostCount: finiteNumber(raw.pendingHostCount, 0),
+    todayCount: finiteNumber(raw.todayCount, 0),
+    memoryCount: finiteNumber(raw.memoryCount, 0),
+    createdAt: finiteNumber(raw.createdAt, 0),
+    updatedAt: finiteNumber(raw.updatedAt, 0),
+    lastActivityAt:
+      typeof raw.lastActivityAt === 'number' && Number.isFinite(raw.lastActivityAt)
+        ? raw.lastActivityAt
+        : null,
+  }
+}
+
+let targetsSeq = 0
+
 export const useBotsStore = create<BotsStore>()((set, get) => ({
   byId: {},
   homes: {},
@@ -286,16 +434,22 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   channels: [],
   channelGrace: {},
   targets: [],
+  targetsHome: null,
   avatars: {},
+  pendingMain: {},
   loaded: false,
   error: null,
 
   async load(hostId = null) {
     try {
       const list = await hostAt(hostId, 'bots.list', undefined)
-      const bots = list.bots.filter((bot) => learnBotHost(bot.id, hostId))
+      const rawBots = Array.isArray(list?.bots) ? list.bots : []
+      const rawRequests = Array.isArray(list?.requests) ? list.requests : []
+      const bots = rawBots
+        .filter((bot) => learnBotHost(bot.id, hostId))
+        .map((bot) => normalizeBotView(bot))
       const ids = new Set(bots.map((bot) => bot.id))
-      const requests = list.requests
+      const requests = rawRequests
         .filter((req) => ids.has(req.botId))
         .map((req) => seenFrom(hostId, req))
       set((state) => {
@@ -330,13 +484,28 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   },
 
   async refreshTargets(home = null) {
+    const seq = ++targetsSeq
     try {
       const res = await hostAt(home, 'bots.listTargets', undefined)
-      set({ targets: res.targets })
+      if (seq === targetsSeq) set({ targets: res.targets, targetsHome: home })
       return res.targets
     } catch {
       return get().targets
     }
+  },
+
+  syncTargetNames(home, names) {
+    set((state) => {
+      if (state.targetsHome !== home || state.targets.length === 0) return state
+      let changed = false
+      const next = state.targets.map((target) => {
+        const updated = names.get(target.hostId)?.trim()
+        if (!updated || updated === target.name) return target
+        changed = true
+        return { ...target, name: updated }
+      })
+      return changed ? { targets: next } : state
+    })
   },
 
   async checkFolder(hostId, path, home = null) {
@@ -365,10 +534,37 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     return bot
   },
 
-  async remove(botId, keepSessions = true) {
+  async remove(botId) {
     const home = botHost(botId)
-    await host('bots.delete', { botId, keepSessions })
+    // Pass keepSessions: false so older remote hosts also delete owned sessions instead of detaching them.
+    await host('bots.delete', { botId, keepSessions: false })
     get().receiveRemoved(botId, home)
+  },
+
+  async dismissIdle(botIds) {
+    if (botIds.length === 0) return
+    const now = Date.now()
+    const { homes } = get()
+    const byHost = new Map<string | null, string[]>()
+    for (const botId of botIds) {
+      const home = homes[botId] ?? null
+      const list = byHost.get(home)
+      if (list) list.push(botId)
+      else byHost.set(home, [botId])
+    }
+    set((state) => {
+      const byId = { ...state.byId }
+      for (const botId of botIds) {
+        const existing = byId[botId]
+        if (existing) byId[botId] = { ...existing, idleDismissedAt: now }
+      }
+      return { byId }
+    })
+    await Promise.all(
+      [...byHost.entries()].map(([home, ids]) =>
+        hostAt(home, 'bots.dismissIdle', { botIds: ids }).catch(() => undefined),
+      ),
+    )
   },
 
   async setPaused(botId, paused) {
@@ -384,15 +580,44 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   },
 
   async sendMain(botId, text, options) {
-    const res = await host('bots.sendMain', {
-      botId,
-      text,
-      ...(options?.content ? { content: options.content } : {}),
-      ...(options?.sourceSessionId ? { sourceSessionId: options.sourceSessionId } : {}),
-      ...(options?.sourceHostId !== undefined ? { sourceHostId: options.sourceHostId } : {}),
-    })
-    get().receiveBot(res.bot)
-    return res
+    const existing = get().byId[botId]
+    const startingFirst = !existing?.mainSessionId
+    if (startingFirst) {
+      const content: UserContent[] =
+        options?.content && options.content.length > 0
+          ? options.content
+          : text.trim()
+            ? [{ type: 'text', text }]
+            : []
+      if (content.length > 0) {
+        set((state) => ({
+          pendingMain: {
+            ...state.pendingMain,
+            [botId]: { content, startedAt: Date.now() },
+          },
+        }))
+      }
+    }
+    try {
+      const res = await host('bots.sendMain', {
+        botId,
+        text,
+        ...(options?.content ? { content: options.content } : {}),
+        ...(options?.sourceSessionId ? { sourceSessionId: options.sourceSessionId } : {}),
+        ...(options?.sourceHostId !== undefined ? { sourceHostId: options.sourceHostId } : {}),
+      })
+      get().receiveBot(res.bot)
+      return res
+    } finally {
+      if (startingFirst && botId in get().pendingMain) {
+        set((state) => {
+          if (!(botId in state.pendingMain)) return state
+          const pendingMain = { ...state.pendingMain }
+          delete pendingMain[botId]
+          return { pendingMain }
+        })
+      }
+    }
   },
 
   async dispatch(params) {
@@ -435,6 +660,23 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     const res = await host('bots.detachSession', { sessionId })
     await get().load()
     return res.ok
+  },
+
+  async copyAsMySession(sessionId, botId) {
+    const homeHost = botId ? botHost(botId) : null
+    const res = await hostAt(homeHost, 'bots.copyAsMySession', { sessionId })
+    const targetHost = homeHost === null ? res.hostId : res.hostId === null ? homeHost : res.hostId
+    const copied =
+      targetHost !== null
+        ? (fromHost(
+            targetHost,
+            'sessions.copyBotWork',
+            structuredClone(res.session),
+          ) as SessionSummary)
+        : res.session
+    useSessionsStore.getState().upsert(copied)
+    await get().load(homeHost)
+    return copied
   },
 
   async configureChannel(channelKey, config) {
@@ -535,12 +777,19 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     return host('bots.workspaceReveal', { botId, ...(path ? { path } : {}) })
   },
 
-  receiveBot(bot, hostId = botHost(bot.id)) {
+  receiveBot(rawBot, hostId = botHost(rawBot.id)) {
+    const bot = normalizeBotView(rawBot)
     if (!learnBotHost(bot.id, hostId)) return
-    set((state) => ({
-      byId: { ...state.byId, [bot.id]: bot },
-      homes: state.homes[bot.id] === hostId ? state.homes : { ...state.homes, [bot.id]: hostId },
-    }))
+    set((state) => {
+      const clearPending = bot.mainSessionId !== null && bot.id in state.pendingMain
+      const pendingMain = clearPending ? { ...state.pendingMain } : state.pendingMain
+      if (clearPending) delete pendingMain[bot.id]
+      return {
+        byId: { ...state.byId, [bot.id]: bot },
+        homes: state.homes[bot.id] === hostId ? state.homes : { ...state.homes, [bot.id]: hostId },
+        ...(clearPending ? { pendingMain } : {}),
+      }
+    })
   },
 
   receiveRemoved(botId, hostId = null) {
@@ -551,10 +800,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
       delete byId[botId]
       const homes = { ...state.homes }
       delete homes[botId]
+      const pendingMain = { ...state.pendingMain }
+      delete pendingMain[botId]
       const requestsById = Object.fromEntries(
         Object.entries(state.requestsById).filter(([, req]) => req.botId !== botId),
       )
-      return { byId, homes, requestsById }
+      return { byId, homes, pendingMain, requestsById }
     })
   },
 

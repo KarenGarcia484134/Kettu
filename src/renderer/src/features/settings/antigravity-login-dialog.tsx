@@ -18,23 +18,25 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { AgentStatus, AgyKeychainProbe } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
 import { agentColor } from '@shared/settings'
 import { AgentTile } from '@renderer/components/agents/agent-mark'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Dialog, DialogClose, DialogDescription, DialogTitle } from '@renderer/components/ui/dialog'
 import { signInTerminal } from '@renderer/features/agents/sign-in-terminal'
 import { errorMessage } from '@renderer/lib/host'
+import { useHostPlatform } from '@renderer/lib/host-platform'
 import { openSignInPage } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openHarnessSettings } from '@renderer/stores/view'
-import { CommandLine, Segmented, SetButton, Skel, Spin } from './controls'
+import { CommandLine, LoadingDots, Segmented, SetButton, Skel } from './controls'
 import { SettingsDialogContent } from './settings-dialog'
 
 type AuxDrawer = 'keychain' | 'file' | 'terminal' | null
 type FallbackShell = 'posix' | 'powershell' | 'cmd'
 
-function defaultFallbackShell(): FallbackShell {
-  return window.kettu.hostPlatform() === 'win32' ? 'powershell' : 'posix'
+function defaultFallbackShell(targetPlatform: Platform): FallbackShell {
+  return targetPlatform === 'win32' ? 'powershell' : 'posix'
 }
 
 /** Splits an OAuth URL into a highlighted origin host and truncated path for safe display. */
@@ -88,6 +90,7 @@ function AntigravityLoginDialogBody({
   onClose: () => void
 }) {
   const { api, hostId, request, useSettingsStore } = useHostScope()
+  const targetPlatform = useHostPlatform()
   const { t } = useTranslation(['settings', 'common'])
   const dot = useSettingsStore((s) =>
     status.color ? agentColor(s.settings.addedAgents, status.id) : null,
@@ -102,7 +105,7 @@ function AntigravityLoginDialogBody({
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [drawer, setDrawer] = useState<AuxDrawer>(null)
-  const [shell, setShell] = useState<FallbackShell>(() => defaultFallbackShell())
+  const [shell, setShell] = useState<FallbackShell>(() => defaultFallbackShell(targetPlatform))
   const [keychain, setKeychain] = useState<AgyKeychainProbe | null>(null)
   const [probingKeychain, setProbingKeychain] = useState(false)
   const [importing, setImporting] = useState(false)
@@ -338,7 +341,7 @@ function AntigravityLoginDialogBody({
                 <div className="k-agy-skel-box">
                   <div className="k-agy-slot">
                     <div className="k-agy-slot__lead">
-                      <Spin />
+                      <LoadingDots decorative className="size-3.5" />
                       <div className="k-agy-slot__text">
                         <span className="k-agy-slot__title">
                           {t('agents.antigravity.loginDialog.starting')}
@@ -350,12 +353,12 @@ function AntigravityLoginDialogBody({
                     </div>
                   </div>
                   <div className="k-agy-guide">
-                    <Skel width="34%" />
-                    <Skel width="100%" className="h-9 rounded-lg" />
+                    <Skel width="34%" className="bg-hover" />
+                    <Skel width="100%" className="h-9 rounded-lg bg-hover" />
                   </div>
                   <div className="k-agy-guide">
-                    <Skel width="38%" />
-                    <Skel width="100%" className="h-9 rounded-lg" />
+                    <Skel width="38%" className="bg-hover" />
+                    <Skel width="100%" className="h-9 rounded-lg bg-hover" />
                   </div>
                 </div>
               )}
@@ -545,7 +548,11 @@ function AntigravityLoginDialogBody({
                 <div className="k-agy-aux-panel">
                   <div className="flex items-center justify-between gap-3">
                     <div className="k-agy-slot__lead">
-                      {probingKeychain ? <Spin /> : <Icon icon={Key01Icon} size={15} />}
+                      {probingKeychain ? (
+                        <LoadingDots decorative className="size-3.5" />
+                      ) : (
+                        <Icon icon={Key01Icon} size={15} />
+                      )}
                       <div className="k-agy-slot__text">
                         <span className="k-agy-slot__title">
                           {probingKeychain

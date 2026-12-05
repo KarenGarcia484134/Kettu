@@ -17,6 +17,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import type { NotificationToggleKey } from '@shared/attention'
 import { originLabel } from '@shared/browser'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { LOCALES, LOCALE_NAMES, type LanguageSetting } from '@shared/locale'
@@ -26,7 +27,9 @@ import {
   AUTO_EXPAND_TOOLS,
   CODE_SIZES,
   DEFAULT_SETTINGS,
+  MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
   NEW_SESSION_LISTS,
+  normalizeSessionTitleConstraints,
   RUNNING_SENDS,
   THOUGHT_EXPAND_MODES,
   ZOOM_LEVELS,
@@ -73,9 +76,10 @@ import { splitChoiceName } from '@renderer/features/session/composer/model-list'
 import { forgetSite } from '@renderer/features/session/link-open'
 import { terminalFontStack } from '@renderer/features/terminal/font-stack'
 import { errorMessage } from '@renderer/lib/host'
+import { useHostPlatform } from '@renderer/lib/host-platform'
 import { systemLocale } from '@renderer/lib/i18n'
 import { basename } from '@renderer/lib/format'
-import { formatShortcut, hostPlatform, isMac, isWeb, isWindows } from '@renderer/lib/platform'
+import { formatShortcut, isMac, isWeb } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import { agentKey, optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
@@ -99,6 +103,7 @@ import {
   ControlError,
   CopyAction,
   DangerButton,
+  LoadingDots,
   Masked,
   Pill,
   RevealButton,
@@ -109,12 +114,11 @@ import {
   SettingSelect,
   SettingSwitch,
   Skel,
-  Spin,
 } from './controls'
 import type { AllowedSite } from './allowed-sites'
 import { LanguageFlag } from './language-flag'
 import { modelGroups, modelName, pinnedValue } from './model-picker-options'
-import { BlockLine, FlashMark, GroupNote, ItemLine, Notice, Thing } from './rows'
+import { BlockLine, FlashMark, GroupNote, ItemLine, Notice, PendingItemRow, Thing } from './rows'
 import { useApply } from './use-apply'
 
 /** The settings of the host the section shows, this computer's own keys among them. */
@@ -216,9 +220,11 @@ export function GeneralSwitch({
     | 'restoreLastSession'
     | 'confirmQuitWhileRunning'
     | 'sessionTitles'
+    | 'localizeUpstreamTitles'
     | 'continueAfterLimit'
     | 'promptSuggestions'
     | 'agentPasswords'
+    | 'documentProjectFiles'
     | 'background'
   label: string
   disabled?: boolean
@@ -470,6 +476,59 @@ export function LightModelChoice({ label }: { label: string }) {
   )
 }
 
+/** Optional custom naming constraints appended to lightweight session title prompts. */
+export function SessionTitleConstraintsField({ text, label }: { text: ReactNode; label: string }) {
+  const { t } = useTranslation('settings')
+  // A host older than the setting leaves it out, and works as its default.
+  const stored =
+    useSettings().general.sessionTitleConstraints ??
+    DEFAULT_SETTINGS.general.sessionTitleConstraints
+  const [draft, setDraft] = useState<string | null>(null)
+  const cancelled = useRef(false)
+  const [apply, error] = useApply()
+  const commit = (): void => {
+    if (cancelled.current) {
+      cancelled.current = false
+      setDraft(null)
+      return
+    }
+    if (draft === null) return
+    const next = normalizeSessionTitleConstraints(draft)
+    setDraft(null)
+    if (next !== stored) apply({ general: { sessionTitleConstraints: next } })
+  }
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (isComposing(event)) return
+    if (event.key === 'Enter') event.currentTarget.blur()
+    else if (event.key === 'Escape') {
+      event.stopPropagation()
+      cancelled.current = true
+      setDraft(null)
+      event.currentTarget.blur()
+    }
+  }
+  return (
+    <>
+      <BlockLine text={text}>{error && <ControlError error={error} />}</BlockLine>
+      <SetInput
+        aria-label={label}
+        value={draft ?? stored}
+        placeholder={t('general.sessionTitleConstraints.placeholder')}
+        maxLength={MAX_SESSION_TITLE_CONSTRAINTS_CHARS}
+        autoComplete="off"
+        className="k-input--full"
+        onFocus={() => {
+          cancelled.current = false
+          setDraft(stored)
+        }}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={onKeyDown}
+      />
+    </>
+  )
+}
+
 /** Optional dedicated model override for thinking summary translations (defaults to lightModel). */
 export function ThinkingTranslationModelChoice({
   label,
@@ -694,6 +753,22 @@ export function AutoExpandDepthChoice({ label }: { label: string }) {
           label: t(`general.autoExpandDepth.${depth}`),
         }))}
         onChange={(v) => apply({ thread: { autoExpandDepth: v } })}
+      />
+    </>
+  )
+}
+
+export function AutoCollapseAfterTurn({ label }: { label: string }) {
+  const checked =
+    useSettings().thread.autoCollapseAfterTurn ?? DEFAULT_SETTINGS.thread.autoCollapseAfterTurn
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ thread: { autoCollapseAfterTurn: v } })}
       />
     </>
   )
@@ -1091,6 +1166,7 @@ export function CloseSidePanelWithLastTab({ label }: { label: string }) {
 export function ShellPicker() {
   const { t } = useTranslation('settings')
   const { api } = useHostScope()
+  const hostIsWindows = useHostPlatform() === 'win32'
   const shellPath = useSettings().terminal.shellPath
   const [apply, error] = useApply()
   const [pickError, setPickError] = useState<string | null>(null)
@@ -1103,8 +1179,8 @@ export function ShellPicker() {
     }
   }
   // A program's name is mono; "Login shell" is a label and stays in the interface font.
-  const isProgram = !!shellPath || isWindows
-  const program = isWindows ? 'PowerShell' : t('terminal.shell.loginShell')
+  const isProgram = !!shellPath || hostIsWindows
+  const program = hostIsWindows ? 'PowerShell' : t('terminal.shell.loginShell')
   return (
     <>
       <ControlError error={error ?? pickError} />
@@ -1185,7 +1261,7 @@ function ToolsPending() {
   const { t } = useTranslation()
   const { useGitStore, loadGitTools } = useHostScope()
   const error = useGitStore((s) => s.toolsError)
-  if (!error) return <Spin />
+  if (!error) return <LoadingDots className="size-3" />
   return (
     <>
       <ControlError error={error} />
@@ -1277,6 +1353,7 @@ export function WorktreeLocation() {
   const { t } = useTranslation('settings')
   const { hostId } = useHostScope()
   const other = useOtherHost(hostId)
+  const targetPlatform = useHostPlatform()
   const root = useSettings().git.worktreeRoot
   const [apply, error] = useApply()
   const [pickError, setPickError] = useState<string | null>(null)
@@ -1286,11 +1363,12 @@ export function WorktreeLocation() {
       let path: string | null
       if (hostId === null && !isWeb) path = await window.kettu.dialogs.openProject()
       else {
-        const platform = hostId === null ? hostPlatform() : (other?.platform ?? 'linux')
         path = await askHostPath({
           purpose: 'worktreeRoot',
-          initial: root ?? homeStart(platform),
-          ...(hostId === null ? {} : { on: { hostId, name: other?.name ?? '', platform } }),
+          initial: root ?? homeStart(targetPlatform),
+          ...(hostId === null
+            ? {}
+            : { on: { hostId, name: other?.name ?? '', platform: targetPlatform } }),
         })
       }
       if (path) apply({ git: { worktreeRoot: path } })
@@ -1388,7 +1466,7 @@ export function NotificationSwitch({
   field,
   label,
 }: {
-  field: keyof SettingsFile['notifications']
+  field: NotificationToggleKey
   label: string
 }) {
   const checked = useSettings().notifications[field]
@@ -1943,12 +2021,7 @@ export function AllowedSitesState({
     )
   }
   if (loading) {
-    return (
-      <div className="k-block">
-        <Skel width={160} />
-        <Skel width={128} />
-      </div>
-    )
+    return <PendingItemRow nameWidth={160} detailWidth={128} />
   }
   return <p className="ui-ss-empty">{t('browser.allowedSites.empty')}</p>
 }

@@ -64,7 +64,10 @@ export const HOST_SETTING_KEYS = {
     'promptSuggestions',
     'continueAfterLimit',
     'agentPasswords',
+    'documentProjectFiles',
     'lightModel',
+    'localizeUpstreamTitles',
+    'sessionTitleConstraints',
     'thinkingTranslationModel',
   ],
   agents: 'all',
@@ -110,8 +113,14 @@ export interface HostSettingsPart {
     SettingsFile['general'],
     'sessionTitles' | 'promptSuggestions' | 'continueAfterLimit' | 'agentPasswords' | 'lightModel'
   > & {
+    /** Absent from older hosts, which save no document into its project by themselves. */
+    documentProjectFiles?: SettingsFile['general']['documentProjectFiles']
     /** Default agent for new sessions on this host; absent from older hosts, which ask each time. */
     defaultAgent?: SettingsFile['general']['defaultAgent']
+    /** Whether to localize upstream English titles for non-English UI; absent from older hosts. */
+    localizeUpstreamTitles?: SettingsFile['general']['localizeUpstreamTitles']
+    /** Optional custom naming constraints appended to session title prompts; absent from older hosts. */
+    sessionTitleConstraints?: SettingsFile['general']['sessionTitleConstraints']
     /** Dedicated model override for thinking translations; absent from older hosts, which follow lightModel. */
     thinkingTranslationModel?: SettingsFile['general']['thinkingTranslationModel']
   }
@@ -355,6 +364,10 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         lightModel: hostGeneral.lightModel
           ? structuredClone(hostGeneral.lightModel)
           : structuredClone(DEFAULT_SETTINGS.general.lightModel),
+        localizeUpstreamTitles:
+          hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
+        sessionTitleConstraints:
+          hostGeneral.sessionTitleConstraints ?? DEFAULT_SETTINGS.general.sessionTitleConstraints,
         thinkingTranslationModel: hostGeneral.thinkingTranslationModel
           ? structuredClone(hostGeneral.thinkingTranslationModel)
           : structuredClone(DEFAULT_SETTINGS.general.thinkingTranslationModel),
@@ -484,6 +497,11 @@ export interface HostInfo extends AppInfo {
    * it, so it always serves it.
    */
   remoteSwitch: boolean
+  /**
+   * Opening pairing codes remotely from a paired native desktop app, which headless daemons allow
+   * so users can pair phones without running `kettu pair` over SSH; absent from older hosts.
+   */
+  remotePair?: boolean
   /** Resetting remote access to a new identity, which both hosts have; false from older daemons. */
   remoteReset: boolean
   /** Capturing artifact previews, which the desktop app does and the daemon cannot. */
@@ -537,7 +555,9 @@ export interface HostInfo extends AppInfo {
  * threads anchor on a document's blocks in its Markdown, and the page script passes on what the
  * document viewer reports of its layout. `repin`: `artifacts.repin`. `deleteComment`:
  * `artifacts.deleteComment`. `deleteCommentMessage`: `artifacts.deleteCommentMessage` and
- * per-message `n` / `sentAt` fields on `ArtifactComment`.
+ * per-message `n` / `sentAt` fields on `ArtifactComment`. `projectFiles`:
+ * `artifacts.saveToProject`, `artifacts.stopSync` and `projectFile` in summaries. `officeFiles`:
+ * `artifacts.openOfficeFile`, `artifacts.saveBack` and `officeFile` in summaries.
  */
 export const ARTIFACT_RECORDS = [
   'seen',
@@ -549,6 +569,8 @@ export const ARTIFACT_RECORDS = [
   'repin',
   'deleteComment',
   'deleteCommentMessage',
+  'projectFiles',
+  'officeFiles',
 ] as const
 export type ArtifactRecord = (typeof ARTIFACT_RECORDS)[number]
 

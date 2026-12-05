@@ -27,7 +27,12 @@ import { DEVICE_ID, type PortDevice } from '@shared/remote/device'
 import { isHostAdminEvent, type HostAdminMethod } from '@shared/remote/host-admin'
 import { isAccountId, type WelcomeDaemonClientInfo } from '@shared/remote/protocol'
 import { importKeyPair } from '@shared/remote/noise'
-import { parseSshAddress, parseSshManageAction, type SshManageResult } from '@shared/remote/hosts'
+import {
+  isHostRelayRoute,
+  parseSshAddress,
+  parseSshManageAction,
+  type SshManageResult,
+} from '@shared/remote/hosts'
 import { parsePairingLink } from '@shared/remote/pairing'
 import { PUSH_URL } from '@shared/remote/push'
 import {
@@ -105,13 +110,15 @@ async function fetchRelayInfo(url: string, pin?: string): Promise<unknown> {
   return jsonOf(response.text)
 }
 
-/** Reads JSON from a relay, with the relay's token as a bearer token when given. */
+/** Reads JSON from a relay, with the relay's token as a bearer token and optional cert pin. */
 async function fetchRelayJson(
   url: string,
   token?: string,
+  pin?: string,
 ): Promise<{ status: number; body: unknown }> {
   const response = await relayRequest(url, {
     headers: token ? { authorization: `Bearer ${token}` } : {},
+    ...(pin ? { pin } : {}),
     timeoutMs: RELAY_HOSTS_TIMEOUT_MS,
   })
   return { status: response.status, body: jsonOf(response.text) }
@@ -196,6 +203,11 @@ export function startRemoteHost(
   /** What the relays get: the relay token, or the access token where they take no other. */
   const relayCredential = (): string | null =>
     relayToken === null ? null : (relayOnlyToken ?? relayToken)
+  /** Tells the parent when an official relay refuses the current credential (4401). */
+  const reportRelayUnauthorized = (token: string): void => {
+    if (token.length === 0 || token !== relayCredential()) return
+    send({ type: 'remote-host:relay-unauthorized', token })
+  }
   /** This host's signed-in client id (`token_family.id`), from its current relay token. */
   const hostClientId = (): string | null =>
     account === null || relayToken === null ? null : relayTokenFamily(relayOnlyToken)
@@ -218,6 +230,14 @@ export function startRemoteHost(
   let regions: RemoteRegions | null = null
   // What serves devices now, for the regions to reach.
   let live: Serving | null = null
+  // Serialized snapshot last sent in `remote-host:hosts`, to skip no-op relay-node broadcasts.
+  let lastRelayNodesKey = ''
+  /** Pushes an updated client relay-node snapshot when shared official relay RTTs changed. */
+  const notifyRelayNodes = (force = false): void => {
+    if (!client) return
+    if (!force && JSON.stringify(client.relayNodes()) === lastRelayNodesKey) return
+    client.relayNodesChanged()
+  }
   // The push gateway, what waits for the user now and whether they are at the desktop app, which
   // a server starting later begins with.
   let pushUrl = PUSH_URL
@@ -477,14 +497,19 @@ export function startRemoteHost(
           discovery.on
             ? hostProfile(staticKey.publicKey, server.options.host.name, platform)
             : null,
-        changed,
+        changed: () => {
+          changed()
+          notifyRelayNodes()
+        },
         drained: () => regions?.hostDrained(),
         failed: () => regions?.regionFailed(),
         connected: (region, ok) => regions?.hostConnected(region, ok),
+        unauthorized: (_region, token) => reportRelayUnauthorized(token),
         measured: (region, rtt) => regions?.hostMeasured(region, rtt),
         legsChanged: () => {
           changed()
           server.regionsChanged()
+          notifyRelayNodes()
         },
         log,
       })
@@ -635,6 +660,7 @@ export function startRemoteHost(
         applyDiscovery(current)
         current.server.ownRelayChanged()
         current.server.options.changed()
+        notifyRelayNodes()
       })
       .catch((error: unknown) => log('error', `Cannot move the relay: ${(error as Error).message}`))
     return relayMoves
@@ -675,6 +701,7 @@ export function startRemoteHost(
     current.direct.stop()
     current.loopback?.stop()
     await current.server.stop(reason)
+    notifyRelayNodes()
     return null
   }
 
@@ -701,16 +728,19 @@ export function startRemoteHost(
               token: relayCredential,
               openSocket: openRelaySocket,
               fetchJson: fetchRelayJson,
+              unauthorized: reportRelayUnauthorized,
               ...(regions ? { regions } : {}),
             },
           }
         : {}),
       changed: () => {
         if (ready) {
+          const relayNodes = started.relayNodes()
+          lastRelayNodesKey = JSON.stringify(relayNodes)
           send({
             type: 'remote-host:hosts',
             hosts: started.list(),
-            relayNodes: started.relayNodes(),
+            relayNodes,
           })
         }
       },
@@ -751,10 +781,12 @@ export function startRemoteHost(
     started.start()
     const report = (): void => {
       ready = true
+      const relayNodes = started.relayNodes()
+      lastRelayNodesKey = JSON.stringify(relayNodes)
       send({
         type: 'remote-host:hosts',
         hosts: started.list(),
-        relayNodes: started.relayNodes(),
+        relayNodes,
       })
     }
     return { client: started, report }
@@ -845,8 +877,16 @@ export function startRemoteHost(
         selectedRegions: relayRegions,
         relayPreference,
         hostLegRtt: (url) =>
-          live?.relay.current?.legs().find((leg) => leg.url === url)?.hostRtt ?? null,
-        statusChanged: () => live?.server.options.changed(),
+          relayEnabled && relayCredential()
+            ? (live?.relay.current?.legs().find((leg) => leg.url === url)?.hostRtt ?? null)
+            : null,
+        measureHostLegs: async () => {
+          if (relayEnabled && relayCredential()) await live?.relay.current?.measure()
+        },
+        statusChanged: () => {
+          live?.server.options.changed()
+          notifyRelayNodes()
+        },
         log,
       })
     } catch (error) {
@@ -1023,15 +1063,22 @@ export function startRemoteHost(
         relayToken = typeof message.token === 'string' ? message.token : null
         relayOnlyToken = relayToken && typeof message.relay === 'string' ? message.relay : null
         const now = relayCredential()
+        // Only broadcast relayMoved when official relay availability actually toggled (signed in
+        // <-> signed out), never on periodic relay token refreshes.
+        const officialAvailabilityChanged =
+          relayEnabled && relayUrl !== null && (had !== null) !== (now !== null)
         withRunning(() => regions?.update())
         withServing((current) => {
           // Only the official relay takes account/relay tokens; the own relay keeps its own key.
           current.relay.current?.setToken(relayEnabled ? now : null)
           applyDiscovery(current)
-          if (ownRelay) void current.server.relayMoved(nextRelay(current))
+          if (ownRelay && officialAvailabilityChanged) {
+            void current.server.relayMoved(nextRelay(current))
+          }
         })
-        // Hosts not reached for want of a sign-in are tried now.
+        // Hosts not reached for want of a sign-in (or after a stale token was refused) are tried now.
         if (!had && now) withRunning(() => client?.resume())
+        else if (had && now && now !== had) withRunning(() => client?.retryOffline())
         // Without a token the relay may not be used, so links through it end too.
         if (had && !now) withRunning(() => client?.leaveRelay())
         break
@@ -1057,6 +1104,7 @@ export function startRemoteHost(
         const started = withRunning(async () => {
           try {
             await regions?.measureNow()
+            notifyRelayNodes(true)
           } finally {
             done()
           }
@@ -1095,7 +1143,11 @@ export function startRemoteHost(
         break
       }
       case 'remote-host:resume':
-        withServing(({ direct }) => direct.checkAddresses())
+        withServing(({ direct, relay, ownSwitch }) => {
+          direct.checkAddresses()
+          relay.current?.resume()
+          ownSwitch.current?.resume()
+        })
         withRunning(() => client?.resume())
         break
       case 'remote-host:rename-device':
@@ -1361,6 +1413,11 @@ export function startRemoteHost(
       case 'remote-host:host-addresses':
         if (typeof message.id === 'string' && Array.isArray(message.addresses)) {
           withClient((c) => c.setAddresses(message.id, uniqueAddresses(message.addresses)))
+        }
+        break
+      case 'remote-host:host-relay-route':
+        if (typeof message.id === 'string' && isHostRelayRoute(message.route)) {
+          withClient((c) => c.setHostRelayRoute(message.id, message.route))
         }
         break
       case 'remote-host:remove-host':

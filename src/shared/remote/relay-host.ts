@@ -134,6 +134,8 @@ export interface RelayHostOptions {
   failed?(region: RelayRegion): void
   /** A sign-in to a region was made or failed, for the day's report. */
   connected?(region: RelayRegion, ok: boolean): void
+  /** A relay refused the active credential (4401); `token` is the credential that was refused. */
+  unauthorized?(region: RelayRegion, token: string): void
   /** A round trip timed on a region's control socket, in milliseconds. */
   measured?(region: RelayRegion, rtt: number): void
   /** The host's leg to a region changed, or the regions it is signed in to did. */
@@ -167,9 +169,16 @@ class Control {
   private sentProfile: string | null = null
   /** Whether the socket now open has signed in. */
   private ready = false
+  /** The credential last sent on the current socket (sign-in or token renewal). */
+  private sentToken: string | null = null
+  /** Wall-clock timestamp (ms) when the current socket started opening. */
+  private openedAt = 0
   /** When the ping waiting for its `pong` went out. */
   private pingAt: number | null = null
   private readonly rtts: number[] = []
+  private resetRttsOnPong = false
+  private measureWaiters: (() => void)[] = []
+  private measureTimer: ReturnType<typeof setTimeout> | null = null
   /** Left out of the regions to sign in to: closes once no device is joined through it. */
   leaving = false
   private leaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -206,8 +215,55 @@ class Control {
 
   /** A fresh access token: sent to a relay signed in, or the reason to sign in now. */
   renewed(token: string): void {
-    if (this.connection.state === 'connected') this.sendJson({ type: 'token', token })
-    else if (!this.socket && this.connection.state !== 'conflict') this.retry()
+    if (this.connection.state === 'connected') {
+      this.sentToken = token
+      this.sendJson({ type: 'token', token })
+    } else if (!this.socket && this.connection.state !== 'conflict') {
+      this.retry()
+    }
+  }
+
+  /**
+   * The system woke from sleep or the wall clock jumped: retry sockets waiting in backoff now,
+   * probe connected sockets so half-open links fail fast, and drop stale pre-suspend handshakes.
+   */
+  resume(): void {
+    if (this.closed || !this.host.token || this.connection.state === 'conflict') return
+    if (!this.socket) {
+      this.retry()
+      return
+    }
+    if (this.connection.state === 'connected') {
+      this.probe()
+      return
+    }
+    if (this.host.now() - this.openedAt >= SIGN_IN_TIMEOUT_MS) {
+      this.dropped(this.socket, 'no_answer')
+    }
+  }
+
+  /**
+   * Forces a fresh ping/pong on a connected control socket and replaces the rolling RTT window
+   * with the fresh sample once its pong arrives. Resolves immediately when not connected.
+   */
+  measure(): Promise<void> {
+    if (this.closed || !this.socket || this.connection.state !== 'connected') {
+      return Promise.resolve()
+    }
+    this.resetRttsOnPong = true
+    const done = new Promise<void>((resolve) => {
+      this.measureWaiters.push(resolve)
+    })
+    // Reuse an in-flight ping so its original send timestamp stays accurate; otherwise probe now.
+    // Probe before arming the safety timer so pong timeout drops the socket before measure resolves.
+    if (this.pingAt === null) this.probe()
+    if (this.measureWaiters.length > 0 && this.measureTimer === null) {
+      this.measureTimer = setTimeout(() => {
+        this.measureTimer = null
+        this.resolveMeasures()
+      }, this.timings.pongMs)
+    }
+    return done
   }
 
   /** The host's leg: the median of the last round trips timed, null before the first. */
@@ -264,6 +320,7 @@ class Control {
     const socket = this.socket
     this.socket = null
     this.sentProfile = null
+    this.sentToken = null
     this.ready = false
     if (socket) closeSocket(socket, 1000)
   }
@@ -272,6 +329,8 @@ class Control {
     const url = relaySocketUrl(this.region.url, hostSocketPath(this.options.id))
     let socket: WebSocket
     this.ready = false
+    this.sentToken = null
+    this.openedAt = this.host.now()
     try {
       socket = this.options.openSocket(url, this.region.pin)
     } catch (error) {
@@ -324,24 +383,38 @@ class Control {
     })
     socket.addEventListener('close', (event) => {
       if (this.socket !== socket) return
+      const refusedToken = this.sentToken ?? this.host.token
       this.socket = null
       this.sentProfile = null
+      this.sentToken = null
       this.clearTimer()
       this.stopPings()
       const code = (event as CloseEvent).code
-      this.ended(opened ? (relayRefusal(code) ?? 'closed') : 'unreachable', code)
+      this.ended(opened ? (relayRefusal(code) ?? 'closed') : 'unreachable', code, refusedToken)
     })
   }
 
   /** A `pong`: the round trip of the ping waiting for it. */
   private timed(): void {
-    if (this.pingAt === null) return
+    if (this.pingAt === null) {
+      this.resolveMeasures()
+      return
+    }
     const rtt = Math.max(0, Math.round(this.host.now() - this.pingAt))
     this.pingAt = null
+    const reset = this.resetRttsOnPong
+    // Discard implausible RTTs (e.g. a wall-clock jump during an in-flight ping) so status
+    // validation (`isValidRtt`) never drops subsequent reports.
+    if (rtt > MAX_VALID_RTT_MS) {
+      this.resolveMeasures()
+      return
+    }
+    if (reset) this.rtts.length = 0
     this.rtts.push(rtt)
     if (this.rtts.length > this.timings.rttSamples) this.rtts.shift()
     this.options.measured?.(this.region, rtt)
     this.host.legsChanged()
+    this.resolveMeasures()
   }
 
   /**
@@ -382,7 +455,10 @@ class Control {
         nonce,
         token,
       )
-      if (this.socket === socket) this.sendJson(message)
+      if (this.socket === socket) {
+        this.sentToken = token
+        this.sendJson(message)
+      }
     } catch (error) {
       this.options.log('error', `Cannot sign in to the relay: ${(error as Error).message}`)
       this.dropped(socket, 'closed')
@@ -417,7 +493,7 @@ class Control {
     socket.addEventListener('close', failed, { once: true })
   }
 
-  private ended(error: RelayHostError, code: number): void {
+  private ended(error: RelayHostError, code: number, refusedToken: string | null): void {
     const wasReady = this.ready
     this.ready = false
     if (this.closed || !this.host.token) return
@@ -435,7 +511,13 @@ class Control {
       }
       return this.wait({ state: 'retrying', error }, this.timings.refusedMs)
     }
-    if (code === RELAY_CLOSE.unauthorized || code === RELAY_CLOSE.tooMany) {
+    if (code === RELAY_CLOSE.unauthorized) {
+      // A newer token arrived while this attempt was in flight: retry now with it.
+      if (refusedToken && this.host.token !== refusedToken) return this.retry()
+      if (refusedToken) this.options.unauthorized?.(this.region, refusedToken)
+      return this.wait({ state: 'refused', error }, this.timings.refusedMs)
+    }
+    if (code === RELAY_CLOSE.tooMany) {
       return this.wait({ state: 'refused', error }, this.timings.refusedMs)
     }
     this.failed(error)
@@ -470,6 +552,7 @@ class Control {
     const wasReady = this.ready
     this.socket = null
     this.sentProfile = null
+    this.sentToken = null
     this.ready = false
     this.clearTimer()
     this.stopPings()
@@ -484,15 +567,18 @@ class Control {
     this.sendText(PING)
   }
 
+  private probe(): void {
+    const socket = this.socket
+    if (!socket) return
+    if (this.pingTimer) clearTimeout(this.pingTimer)
+    this.sendPing()
+    this.pingTimer = setTimeout(() => this.dropped(socket, 'no_answer'), this.timings.pongMs)
+  }
+
   private schedulePing(): void {
     // A ping in flight keeps its time: its pong still counts.
     if (this.pingTimer) clearTimeout(this.pingTimer)
-    this.pingTimer = setTimeout(() => {
-      const socket = this.socket
-      if (!socket) return
-      this.sendPing()
-      this.pingTimer = setTimeout(() => this.dropped(socket, 'no_answer'), this.timings.pongMs)
-    }, this.timings.pingMs)
+    this.pingTimer = setTimeout(() => this.probe(), this.timings.pingMs)
   }
 
   /** Anything from the relay answers a ping. */
@@ -504,6 +590,17 @@ class Control {
     if (this.pingTimer) clearTimeout(this.pingTimer)
     this.pingTimer = null
     this.pingAt = null
+    this.resolveMeasures()
+  }
+
+  private resolveMeasures(): void {
+    this.resetRttsOnPong = false
+    if (this.measureTimer) clearTimeout(this.measureTimer)
+    this.measureTimer = null
+    if (this.measureWaiters.length === 0) return
+    const waiters = this.measureWaiters
+    this.measureWaiters = []
+    for (const resolve of waiters) resolve()
   }
 
   private clearTimer(): void {
@@ -628,6 +725,18 @@ export class RelayHost {
   /** Tries every relay now, as Retry does after a conflict or an error. */
   retry(): void {
     for (const control of this.controls) control.retry()
+  }
+
+  /** The system resumed from sleep or the wall clock jumped: probe or retry every relay now. */
+  resume(): void {
+    if (this.stopped) return
+    for (const control of this.controls) control.resume()
+  }
+
+  /** Forces a fresh ping/pong RTT sample on every currently connected control socket. */
+  async measure(): Promise<void> {
+    if (this.stopped) return
+    await Promise.all(this.controls.map((control) => control.measure()))
   }
 
   stop(): void {
@@ -763,8 +872,13 @@ const ERRORS: readonly string[] = [
   'no_answer',
 ]
 
+const MAX_VALID_RTT_MS = 60_000
+
 const isValidRtt = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 60_000
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= 0 &&
+  value <= MAX_VALID_RTT_MS
 
 /** The relays as the remote host reports them, checked where they cross a process; null if not. */
 export function parseRelayStatuses(value: unknown): RelayStatus[] | null {

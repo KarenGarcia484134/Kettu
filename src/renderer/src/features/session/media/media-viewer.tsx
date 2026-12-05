@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotionConfig } from 'motion/react'
 import {
   Alert02Icon,
   ArrowLeft01Icon,
@@ -37,8 +37,9 @@ import {
   type ViewerRequest,
 } from '@renderer/stores/viewer'
 import { openAttachmentPath } from '../attachments/open-attachment'
+import { BackgroundDots } from '../turn-dots'
 import { base64Bytes } from './carried'
-import { openMedia } from './grants'
+import { openMedia, subscribeMedia, type OpenMediaOptions } from './grants'
 import { handleZoomKeys, type PictureControls } from './picture-zoom'
 import { showFileAction } from './show-file'
 import { placeOf } from './viewer-motion'
@@ -66,11 +67,15 @@ type Source =
 
 // Main decodes these when it copies a picture; any other is drawn here and handed over as PNG.
 const MAIN_DECODES = new Set(['image/png', 'image/jpeg'])
-const COPIED_MS = 1500
-const SAVED_MS = 2500
+const ACTION_DONE_MS = 1800
+const COPY_BUSY_DELAY_MS = 120
+const NOTICE_DONE_MS = 2500
 
-/** What the last action came to, said over the stage: a save that went through, or a failure. */
+type ActionFeedback = 'idle' | 'busy' | 'done'
+
+/** What the last action came to, said over the stage: a copy/save confirmation, or a failure. */
 interface Notice {
+  id: number
   tone: 'done' | 'failed'
   text: string
   /** What the system said of a failure. */
@@ -126,10 +131,7 @@ async function drawnAsPng(source: string | Blob, size: Size | null): Promise<Uin
   }
 }
 
-async function fileSource(path: string, request: ViewerRequest, fresh: boolean): Promise<Source> {
-  const { projectPath, sessionId } = request
-  if (!projectPath || !sessionId) return { state: 'gone' }
-  const result = await openMedia(projectPath, path, sessionId, fresh)
+function sourceFromResult(result: Awaited<ReturnType<typeof openMedia>>): Source {
   if (result.kind !== 'granted') return { state: 'gone' }
   const { grant } = result
   // A file too large to show is saved from its place in the thread instead; a document never is.
@@ -147,6 +149,16 @@ async function fileSource(path: string, request: ViewerRequest, fresh: boolean):
   }
 }
 
+async function fileSource(
+  path: string,
+  request: ViewerRequest,
+  options: boolean | OpenMediaOptions,
+): Promise<Source> {
+  const { projectPath, sessionId } = request
+  if (!projectPath || !sessionId) return { state: 'gone' }
+  return sourceFromResult(await openMedia(projectPath, path, sessionId, options))
+}
+
 /**
  * The viewer over the window: the bar with the item's name and what is done with its file, and the
  * stage with the item and, under it, the steps and the zoom. It holds the session's images and
@@ -154,6 +166,7 @@ async function fileSource(path: string, request: ViewerRequest, fresh: boolean):
  */
 function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: boolean }) {
   const { t } = useTranslation(['session', 'common'])
+  const reduceMotion = useReducedMotionConfig()
   const thread = useThreadsStore((s) =>
     request.sessionId ? (s.replicas[request.sessionId]?.state ?? null) : null,
   )
@@ -205,16 +218,55 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
   const source = sourceOf(item)
 
   // Every file the thread names asks for its grant, so the count leaves out what cannot show.
+  // The item currently opened revalidates against disk so edits made in place show immediately.
   useEffect(() => {
     for (const each of all) {
       if (each.source.kind !== 'file' || asked.current.has(each.key)) continue
       asked.current.add(each.key)
-      fileSource(each.source.path, request, false).then(
+      fileSource(
+        each.source.path,
+        request,
+        each.key === request.item.key ? { revalidate: true } : false,
+      ).then(
         (found) => setSource(each.key, found),
         (error: unknown) => setSource(each.key, { state: 'failed', message: errorMessage(error) }),
       )
     }
   }, [all, request, setSource])
+
+  // Revalidate when stepping to another file item, and stay subscribed to live grant updates.
+  const currentItemKey = item.key
+  const currentFilePath = item.source.kind === 'file' ? item.source.path : null
+  useEffect(() => {
+    const { projectPath, sessionId } = request
+    if (!projectPath || !sessionId || currentFilePath === null) return
+    let active = true
+    const applySource = (next: Source) => {
+      if (!active) return
+      setSources((map) => {
+        const prev = map.get(currentItemKey)
+        if (
+          prev?.state === 'ready' &&
+          next.state === 'ready' &&
+          prev.src === next.src &&
+          prev.size === next.size
+        ) {
+          return map
+        }
+        return new Map(map).set(currentItemKey, next)
+      })
+    }
+    const unsubscribe = subscribeMedia(projectPath, currentFilePath, sessionId, (result) => {
+      applySource(sourceFromResult(result))
+    })
+    if (stepped) {
+      void fileSource(currentFilePath, request, { revalidate: true }).then(applySource, () => {})
+    }
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [currentItemKey, currentFilePath, request, setSource, stepped])
 
   // An attachment's bytes, and a stored picture's, are read as it comes near: the item shown and
   // those beside it.
@@ -326,19 +378,54 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
 
   const [notice, setNotice] = useState<Notice | null>(null)
   const noticeTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
-  const [copied, setCopied] = useState(false)
+  const noticeSeq = useRef(0)
+  const [copyFeedback, setCopyFeedback] = useState<ActionFeedback>('idle')
+  const [copyTick, setCopyTick] = useState(0)
+  const copyRunning = useRef(false)
+  const copySeq = useRef(0)
+  const copyBusyTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const copiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
-  useEffect(
-    () => () => {
+  const [saveFeedback, setSaveFeedback] = useState<ActionFeedback>('idle')
+  const [saveTick, setSaveTick] = useState(0)
+  const saveRunning = useRef(false)
+  const saveSeq = useRef(0)
+  const savedTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      clearTimeout(copyBusyTimer.current)
       clearTimeout(copiedTimer.current)
+      clearTimeout(savedTimer.current)
       clearTimeout(noticeTimer.current)
-    },
-    [],
-  )
-  const say = (next: Notice | null) => {
+    }
+  }, [])
+  const say = (next: Omit<Notice, 'id'> | null) => {
     clearTimeout(noticeTimer.current)
-    setNotice(next)
-    if (next?.tone === 'done') noticeTimer.current = setTimeout(() => setNotice(null), SAVED_MS)
+    if (!next) {
+      setNotice(null)
+      return
+    }
+    const id = ++noticeSeq.current
+    setNotice({ id, ...next })
+    if (next.tone === 'done') {
+      noticeTimer.current = setTimeout(() => {
+        if (mounted.current && noticeSeq.current === id) setNotice(null)
+      }, NOTICE_DONE_MS)
+    }
+  }
+
+  const resetActionFeedback = () => {
+    copySeq.current += 1
+    saveSeq.current += 1
+    copyRunning.current = false
+    saveRunning.current = false
+    clearTimeout(copyBusyTimer.current)
+    clearTimeout(copiedTimer.current)
+    clearTimeout(savedTimer.current)
+    setCopyFeedback('idle')
+    setSaveFeedback('idle')
   }
 
   const stepTo = (at: number) => {
@@ -350,7 +437,7 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
     setCurrent(next)
     setView({ pixels: null, zoom: null })
     say(null)
-    setCopied(false)
+    resetActionFeedback()
   }
 
   const ready = source.state === 'ready' ? source : null
@@ -373,43 +460,92 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
     action().catch((e: unknown) => say({ tone: 'failed', text: failure, detail: errorMessage(e) }))
   }
   const copy = () => {
-    if (!ready || !isPicture) return
-    run(t('viewer.copyFailed'), async () => {
-      const media = ready.url ?? carried()
-      if (MAIN_DECODES.has(ready.mimeType)) {
-        await window.kettu.media.copyImage(media)
-      } else {
-        // An SVG at the size the viewer fits it to; any other picture at its own pixels.
-        const fitted =
-          ready.mimeType === 'image/svg+xml' && view.pixels && view.zoom
-            ? {
-                width: view.pixels.width * view.zoom.fit,
-                height: view.pixels.height * view.zoom.fit,
-              }
-            : null
-        const source =
-          typeof media === 'string'
-            ? media
-            : new Blob([new Uint8Array(media.bytes)], { type: media.mimeType })
-        await window.kettu.media.copyImage({
-          bytes: await drawnAsPng(source, fitted),
-          mimeType: 'image/png',
-          name,
-        })
+    if (!ready || !isPicture || copyRunning.current) return
+    const key = item.key
+    const seq = ++copySeq.current
+    copyRunning.current = true
+    setNotice((prev) => (prev?.tone === 'failed' ? null : prev))
+    clearTimeout(copiedTimer.current)
+    clearTimeout(copyBusyTimer.current)
+    // Delay the busy dots briefly so fast local copies switch straight to the check without flicker.
+    copyBusyTimer.current = setTimeout(() => {
+      if (mounted.current && copySeq.current === seq && viewing.current === key) {
+        say(null)
+        setCopyFeedback('busy')
       }
-      setCopied(true)
-      clearTimeout(copiedTimer.current)
-      copiedTimer.current = setTimeout(() => setCopied(false), COPIED_MS)
-    })
+    }, COPY_BUSY_DELAY_MS)
+    void (async () => {
+      try {
+        const media = ready.url ?? carried()
+        if (MAIN_DECODES.has(ready.mimeType)) {
+          await window.kettu.media.copyImage(media)
+        } else {
+          // An SVG at the size the viewer fits it to; any other picture at its own pixels.
+          const fitted =
+            ready.mimeType === 'image/svg+xml' && view.pixels && view.zoom
+              ? {
+                  width: view.pixels.width * view.zoom.fit,
+                  height: view.pixels.height * view.zoom.fit,
+                }
+              : null
+          const source =
+            typeof media === 'string'
+              ? media
+              : new Blob([new Uint8Array(media.bytes)], { type: media.mimeType })
+          await window.kettu.media.copyImage({
+            bytes: await drawnAsPng(source, fitted),
+            mimeType: 'image/png',
+            name,
+          })
+        }
+        if (!mounted.current || copySeq.current !== seq || viewing.current !== key) return
+        setCopyFeedback('done')
+        setCopyTick((n) => n + 1)
+        say({ tone: 'done', text: t('viewer.copiedToClipboard') })
+        copiedTimer.current = setTimeout(() => {
+          if (mounted.current && copySeq.current === seq) setCopyFeedback('idle')
+        }, ACTION_DONE_MS)
+      } catch (e: unknown) {
+        if (!mounted.current || copySeq.current !== seq || viewing.current !== key) return
+        setCopyFeedback('idle')
+        say({ tone: 'failed', text: t('viewer.copyFailed'), detail: errorMessage(e) })
+      } finally {
+        clearTimeout(copyBusyTimer.current)
+        if (copySeq.current === seq) copyRunning.current = false
+      }
+    })()
   }
   const save = () => {
-    if (!ready) return
-    run(t('viewer.saveFailed'), async () => {
-      // False when the save dialog was cancelled, which needs no word.
-      if (await window.kettu.media.saveAs(ready.url ?? carried())) {
-        say({ tone: 'done', text: t('viewer.saved') })
+    if (!ready || saveRunning.current) return
+    const key = item.key
+    const seq = ++saveSeq.current
+    saveRunning.current = true
+    say(null)
+    clearTimeout(savedTimer.current)
+    setSaveFeedback('busy')
+    void (async () => {
+      try {
+        // False when the save dialog was cancelled, which needs no word.
+        const saved = await window.kettu.media.saveAs(ready.url ?? carried())
+        if (!mounted.current || saveSeq.current !== seq || viewing.current !== key) return
+        if (saved) {
+          setSaveFeedback('done')
+          setSaveTick((n) => n + 1)
+          say({ tone: 'done', text: t('viewer.saved') })
+          savedTimer.current = setTimeout(() => {
+            if (mounted.current && saveSeq.current === seq) setSaveFeedback('idle')
+          }, ACTION_DONE_MS)
+        } else {
+          setSaveFeedback('idle')
+        }
+      } catch (e: unknown) {
+        if (!mounted.current || saveSeq.current !== seq || viewing.current !== key) return
+        setSaveFeedback('idle')
+        say({ tone: 'failed', text: t('viewer.saveFailed'), detail: errorMessage(e) })
+      } finally {
+        if (saveSeq.current === seq) saveRunning.current = false
       }
-    })
+    })()
   }
 
   // A project file opens in the Files pane, which the viewer then uncovers; any other file shows
@@ -593,28 +729,70 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
           <div className="flex shrink-0 items-center gap-0.5">
             {isPicture && (
               <PanelButton
-                label={copied ? t('viewer.copied') : t('viewer.copy')}
+                label={
+                  copyFeedback === 'done'
+                    ? t('viewer.copied')
+                    : copyFeedback === 'busy'
+                      ? t('viewer.copying')
+                      : t('viewer.copy')
+                }
                 shortcut={formatShortcut('Mod+C')}
+                busy={copyFeedback === 'busy'}
+                className={
+                  copyFeedback === 'done'
+                    ? 'kp-tool--done'
+                    : copyFeedback === 'busy'
+                      ? 'kp-tool--busy'
+                      : undefined
+                }
                 onClick={copy}
               >
-                {copied ? (
+                {copyFeedback === 'done' ? (
                   <PaneIcon
+                    key={copyTick}
                     icon={Tick02Icon}
                     size={16}
-                    className="animate-in text-foreground animation-duration-(--duration-fast) fade-in zoom-in-75"
+                    className="animate-in animation-duration-(--duration-fast) fade-in zoom-in-75"
                   />
+                ) : copyFeedback === 'busy' ? (
+                  <BackgroundDots className="size-3.5 text-current" />
                 ) : (
                   <PaneIcon icon={Copy01Icon} size={16} />
                 )}
               </PanelButton>
             )}
             <PanelButton
-              label={t('viewer.saveAs')}
+              label={
+                saveFeedback === 'done'
+                  ? t('viewer.saved')
+                  : saveFeedback === 'busy'
+                    ? t('viewer.saving')
+                    : t('viewer.saveAs')
+              }
               shortcut={formatShortcut('Mod+S')}
               disabled={!ready}
+              busy={saveFeedback === 'busy'}
+              className={
+                saveFeedback === 'done'
+                  ? 'kp-tool--done'
+                  : saveFeedback === 'busy'
+                    ? 'kp-tool--busy'
+                    : undefined
+              }
               onClick={save}
             >
-              <PaneIcon icon={Download01Icon} size={16} />
+              {saveFeedback === 'done' ? (
+                <PaneIcon
+                  key={saveTick}
+                  icon={Tick02Icon}
+                  size={16}
+                  className="animate-in animation-duration-(--duration-fast) fade-in zoom-in-75"
+                />
+              ) : saveFeedback === 'busy' ? (
+                <BackgroundDots className="size-3.5 text-current" />
+              ) : (
+                <PaneIcon icon={Download01Icon} size={16} />
+              )}
             </PanelButton>
             {showFile && (
               <PanelButton
@@ -671,22 +849,53 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
               closing && '*:pointer-events-none',
             )}
           >
-            {notice && (
-              <div
-                role={notice.tone === 'failed' ? 'alert' : 'status'}
-                className="pointer-events-auto flex max-w-xl items-start gap-1.5 rounded-lg bg-popover py-1.5 pr-3 pl-2.5 text-meta text-popover-foreground shadow-md ring-1 ring-border animate-in animation-duration-(--duration-fast) fade-in"
-              >
-                <PaneIcon
-                  icon={notice.tone === 'failed' ? Alert02Icon : Tick02Icon}
-                  size={14}
-                  className={cn('mt-px', notice.tone === 'failed' && 'text-danger')}
-                />
-                <span className="line-clamp-2 min-w-0 break-words">
-                  {notice.text}
-                  {notice.detail && <span className="text-muted-foreground"> {notice.detail}</span>}
-                </span>
-              </div>
-            )}
+            <AnimatePresence>
+              {notice && (
+                <motion.div
+                  key="viewer-notice"
+                  role={notice.tone === 'failed' ? 'alert' : 'status'}
+                  initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.96 }}
+                  animate={reduceMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+                  exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.97 }}
+                  transition={{ duration: 0.16, ease: [0.2, 0.8, 0.2, 1] }}
+                  className={cn(
+                    'pointer-events-auto max-w-xl rounded-xl bg-popover py-2 pr-3.5 pl-2.5 text-meta font-medium text-popover-foreground shadow-float ring-1',
+                    notice.tone === 'failed' ? 'ring-danger/35' : 'ring-success/30',
+                    !(several || zoom) && 'mb-2',
+                  )}
+                >
+                  <div
+                    key={notice.id}
+                    className={cn(
+                      'flex gap-2 animate-in animation-duration-(--duration-fast) fade-in',
+                      notice.detail ? 'items-start' : 'items-center',
+                    )}
+                  >
+                    <span
+                      aria-hidden
+                      className={cn(
+                        'grid size-4.5 shrink-0 place-items-center rounded-full',
+                        notice.detail && 'mt-px',
+                        notice.tone === 'failed'
+                          ? 'bg-danger/16 text-danger'
+                          : 'bg-success/16 text-success',
+                      )}
+                    >
+                      <PaneIcon
+                        icon={notice.tone === 'failed' ? Alert02Icon : Tick02Icon}
+                        size={12}
+                      />
+                    </span>
+                    <span className="line-clamp-2 min-w-0 break-words">
+                      {notice.text}
+                      {notice.detail && (
+                        <span className="font-normal text-muted-foreground"> {notice.detail}</span>
+                      )}
+                    </span>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
             {(several || zoom) && (
               <div
                 role="toolbar"
@@ -728,9 +937,6 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
               </div>
             )}
           </motion.div>
-          <span aria-live="polite" className="sr-only">
-            {copied ? t('viewer.copied') : ''}
-          </span>
         </div>
       </DialogPrimitive.Popup>
     </DialogPortal>

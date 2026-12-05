@@ -1,14 +1,15 @@
 // What the Overview page lists: the tasks and top-level sessions that have something to say, each
-// in one of four states, with its steps as every view draws them.
+// in one of five states, with its steps as every view draws them.
 
-import type { SessionOutputs } from '@shared/agent-host'
+import { isActivelyRunning, isWaitingBackground, type SessionOutputs } from '@shared/agent-host'
 import type { AgentId } from '@shared/thread'
 import type { StepState, TaskSummary } from '@shared/workflow'
+import { joinBackground, type Background } from '@renderer/features/sidebar/row-status'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import type { SessionNode } from '@renderer/stores/sessions'
 
 /** In the order the page lists them: what is done and waits to be taken comes first. */
-export const STATES = ['ready', 'you', 'running', 'stopped'] as const
+export const STATES = ['ready', 'you', 'running', 'waiting', 'stopped'] as const
 export type OverviewState = (typeof STATES)[number]
 
 export type StepLook = 'done' | 'running' | 'you' | 'error' | 'waiting' | 'todo'
@@ -43,13 +44,84 @@ function taskState(task: TaskSummary): OverviewState | null {
   return 'running'
 }
 
-function sessionState(node: SessionNode): OverviewState | null {
+function activeSubagentCount(node: SessionNode): number {
+  let count = 0
+  for (const agent of node.subagents) {
+    if (agent.archivedAt) continue
+    if (
+      isActivelyRunning(agent) ||
+      agent.status === 'starting' ||
+      isWaitingBackground(agent) ||
+      Boolean(agent.stillRunning)
+    ) {
+      count++
+    }
+  }
+  return count
+}
+
+/**
+ * Background work still running on a session or its non-archived sub-sessions (monitors, commands,
+ * schedules, sub-agents, or idle waiting_background), or null when none runs.
+ */
+export function sessionBackground(node: SessionNode): Background | null {
+  const members = [node, ...node.children.filter((c) => !c.summary.archivedAt)]
+  const joined = joinBackground(members.map((m) => m.summary.stillRunning))
+  const liveSubagents = members.reduce((sum, m) => sum + activeSubagentCount(m), 0)
+  const subagents = Math.max(joined?.subagents ?? 0, liveSubagents)
+  const commands = joined?.commands ?? 0
+  const monitors = joined?.monitors ?? 0
+  const scheduled = joined?.scheduled ?? 0
+  if (commands + subagents + monitors + scheduled > 0) {
+    return {
+      commands,
+      subagents,
+      ...(monitors > 0 ? { monitors } : {}),
+      ...(scheduled > 0 ? { scheduled } : {}),
+    }
+  }
+  const waitingBg = joined?.unnamed === true || members.some((m) => isWaitingBackground(m.summary))
+  return waitingBg ? { commands: 0, subagents: 0, unnamed: true } : null
+}
+
+/** State for an expanded sub-session row in Overview; null when idle. */
+export function childSessionState(node: SessionNode): Exclude<OverviewState, 'ready'> | null {
   const { summary } = node
   if (node.permissionCount > 0) return 'you'
   if (summary.attention === 'error' || summary.status === 'failed') return 'stopped'
   if (node.running || summary.status === 'starting') return 'running'
+  if (sessionBackground(node) !== null) return 'waiting'
+  return null
+}
+
+function sessionState(
+  node: SessionNode,
+  escalatedWorkIds?: ReadonlySet<string>,
+): OverviewState | null {
+  const { summary } = node
+  if (summary.origin === 'bot_work') {
+    if (escalatedWorkIds ? escalatedWorkIds.has(summary.id) : node.permissionCount > 0) return 'you'
+    if (summary.attention === 'error' || summary.status === 'failed') return 'stopped'
+    const starting =
+      summary.status === 'starting' ||
+      node.children.some((c) => !c.summary.archivedAt && c.summary.status === 'starting')
+    if (node.running || starting || node.permissionCount > 0) return 'running'
+    if (sessionBackground(node) !== null) return 'waiting'
+    const unread =
+      summary.attention === 'unread' ||
+      node.children.some((c) => !c.summary.archivedAt && c.summary.attention === 'unread')
+    return unread ? 'ready' : null
+  }
+  if (node.permissionCount > 0) return 'you'
+  if (summary.attention === 'error' || summary.status === 'failed') return 'stopped'
+  const starting =
+    summary.status === 'starting' ||
+    node.children.some((c) => !c.summary.archivedAt && c.summary.status === 'starting')
+  if (node.running || starting) return 'running'
+  if (sessionBackground(node) !== null) return 'waiting'
   const unread =
-    summary.attention === 'unread' || node.children.some((c) => c.summary.attention === 'unread')
+    summary.attention === 'unread' ||
+    node.children.some((c) => !c.summary.archivedAt && c.summary.attention === 'unread')
   return unread ? 'ready' : null
 }
 
@@ -57,6 +129,7 @@ function sessionState(node: SessionNode): OverviewState | null {
 export function overviewRows(
   tasks: Record<string, TaskSummary>,
   sessions: readonly SessionNode[],
+  escalatedWorkIds?: ReadonlySet<string>,
 ): OverviewRow[] {
   const rows: OverviewRow[] = []
   for (const task of Object.values(tasks)) {
@@ -73,7 +146,7 @@ export function overviewRows(
     })
   }
   for (const node of sessions) {
-    const state = sessionState(node)
+    const state = sessionState(node, escalatedWorkIds)
     if (!state) continue
     rows.push({
       kind: 'session',
@@ -91,7 +164,13 @@ export function overviewRows(
 }
 
 export function countByState(rows: readonly OverviewRow[]): Record<OverviewState, number> {
-  const counts: Record<OverviewState, number> = { ready: 0, you: 0, running: 0, stopped: 0 }
+  const counts: Record<OverviewState, number> = {
+    ready: 0,
+    you: 0,
+    running: 0,
+    waiting: 0,
+    stopped: 0,
+  }
   for (const row of rows) counts[row.state]++
   return counts
 }
@@ -229,7 +308,7 @@ export function taskBars(steps: readonly OverviewStep[], now: number): TimelineB
   })
 }
 
-/** A session's running turn, or its last ended one, as a bar. */
+/** A session's running or waiting period, or its last ended turn, as a bar. */
 export function sessionBars(
   state: OverviewState,
   updatedAt: number,
@@ -237,11 +316,10 @@ export function sessionBars(
   name: string,
   now: number,
 ): TimelineBar[] {
-  if (state === 'running' || state === 'you') {
-    const from = outputs?.turnStartedAt ?? updatedAt
-    return [
-      { key: 'turn', name, look: state === 'you' ? 'you' : 'running', from, to: now, open: true },
-    ]
+  if (state === 'running' || state === 'you' || state === 'waiting') {
+    const from = state === 'waiting' ? updatedAt : (outputs?.turnStartedAt ?? updatedAt)
+    const look: StepLook = state === 'you' ? 'you' : state === 'running' ? 'running' : 'waiting'
+    return [{ key: 'turn', name, look, from, to: now, open: true }]
   }
   const ms = outputs?.turnMs ?? 0
   return [

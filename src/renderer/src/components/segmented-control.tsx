@@ -134,6 +134,8 @@ export function SegmentedControl<T extends string>({
         {thumb}
       </SegmentThumb>
       {segments.map((s, i) => {
+        const content = typeof s.label === 'function' ? s.label(i === active) : s.label
+        const plain = typeof content === 'string' || typeof content === 'number'
         const item = (
           <ToggleGroupItem
             key={s.value}
@@ -148,13 +150,15 @@ export function SegmentedControl<T extends string>({
               wrap && 'max-w-full min-w-0 flex-[1_0_auto]',
               size === 'small' && 'rounded-md',
               s.disabled &&
-                'cursor-not-allowed opacity-40 hover:text-(--shell-text) focus-visible:opacity-60',
+                'cursor-not-allowed opacity-40 hover:bg-transparent hover:text-(--segment-text) focus-visible:opacity-60',
               itemClassName,
             )}
           >
-            <span className="truncate">
-              {typeof s.label === 'function' ? s.label(i === active) : s.label}
-            </span>
+            {plain ? (
+              <span className="truncate">{content}</span>
+            ) : (
+              <span className="flex min-w-0 items-center">{content}</span>
+            )}
           </ToggleGroupItem>
         )
         if (!s.tooltip) return item

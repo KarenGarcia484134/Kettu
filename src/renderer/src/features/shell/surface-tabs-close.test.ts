@@ -23,14 +23,23 @@ describe('surface, bottom terminal, and file tab close button layout (#3084)', (
     expect(affectCss).not.toContain('--stab-wait')
   })
 
-  it('places .kp-stab__x on the right edge and keeps it hidden at rest (even on selected tabs)', () => {
+  it('places .kp-stab__x on the right edge, softly visible on active tabs without status dots and hover/focus-revealed on inactive tabs', () => {
     const closeBase = extractRuleBody(affectCss, /^\.kp-stab__x/)
     expect(closeBase).not.toBeNull()
-    expect(closeBase).toMatch(/\bright:\s*4px;/)
+    expect(closeBase).toMatch(/\bright:\s*5px;/)
     expect(closeBase).not.toMatch(/\bleft:\s*\d/)
     expect(closeBase).toMatch(/\bopacity:\s*0;/)
     expect(closeBase).toMatch(/\bvisibility:\s*hidden;/)
     expect(closeBase).toMatch(/\bpointer-events:\s*none;/)
+
+    const activeRestReveal = extractRuleBody(
+      affectCss,
+      /^\.kp-stab\[data-selected\]:not\(\[data-editing\],\s*\[data-dragging\]\):not\(:has\(\.kp-stab__dot\)\)\s+\.kp-stab__x/,
+    )
+    expect(activeRestReveal).not.toBeNull()
+    expect(activeRestReveal).toMatch(/\bopacity:\s*0\.54;/)
+    expect(activeRestReveal).toMatch(/\bvisibility:\s*visible;/)
+    expect(activeRestReveal).toMatch(/\bpointer-events:\s*auto;/)
 
     const closeReveal = extractRuleBody(
       affectCss,
@@ -41,18 +50,45 @@ describe('surface, bottom terminal, and file tab close button layout (#3084)', (
     expect(closeReveal).toMatch(/\bvisibility:\s*visible;/)
     expect(closeReveal).toMatch(/\bpointer-events:\s*auto;/)
 
-    // Never reveal .kp-stab__x solely from [data-selected] or :focus-within.
-    expect(affectCss).not.toMatch(/\.kp-stab\[data-selected\]\s+\.kp-stab__x\s*\{/)
+    // Never reveal .kp-stab__x from :focus-within alone (mouse click focus would stick).
     expect(affectCss).not.toMatch(/\.kp-stab:focus-within\s+\.kp-stab__x/)
   })
 
-  it('reserves the right-side close slot on closable and editing tabs so hover and rename do not shift text', () => {
+  it('reserves the full right-side close slot on all closable and editing tabs so hover and switching never shift text', () => {
     const slotRule = extractRuleBody(
       affectCss,
       /^\.kp-stab:is\(:has\(\.kp-stab__x\),\s*\[data-editing\]\)\s+\.kp-stab__btn/,
     )
     expect(slotRule).not.toBeNull()
-    expect(slotRule).toMatch(/\bpadding-right:\s*24px;/)
+    expect(slotRule).toMatch(/\bpadding:\s*0 28px 0 10px;/)
+
+    // Never cover short tab labels with a solid close-button backdrop or shadow smudge.
+    expect(affectCss).not.toContain('--pane-tab-hover-solid')
+    expect(affectCss).not.toMatch(/\.kp-stab:not\(\[data-selected\]\)[^\n{]*\.kp-stab__x\s*\{/)
+  })
+
+  it('matches unselected tab hover to the browser-integrated silhouette beneath the seam with working close hover', () => {
+    const seamRule = extractRuleBody(affectCss, /^\.kp-head--tabs::after/)
+    expect(seamRule).not.toBeNull()
+    expect(seamRule).toMatch(/\bz-index:\s*2;/)
+
+    // Unselected tabs stay full height (no 4 px bottom offset) so baseline never shifts on click.
+    expect(affectCss).not.toMatch(
+      /^\.kp-stab:not\(\[data-selected\]\):not\(\[data-control\]\)\s*\{[^}]*margin-bottom:\s*4px;/m,
+    )
+
+    const hoverFillets = extractRuleBody(
+      affectCss,
+      /^\.kp-stab:not\(\[data-selected\]\):not\(\[data-control\]\):not\(\[data-dragging\]\):not\(\[data-editing\]\)::before,\s*\.kp-stab:not\(\[data-selected\]\):not\(\[data-control\]\):not\(\[data-dragging\]\):not\(\[data-editing\]\)::after/,
+    )
+    expect(hoverFillets).not.toBeNull()
+    expect(hoverFillets).toMatch(/\bz-index:\s*1;/)
+    expect(hoverFillets).toMatch(/\bbackground:\s*var\(--pane-tab-hover\);/)
+
+    const closeHover = extractRuleBody(affectCss, /^\.kp-stab__x:hover/)
+    expect(closeHover).not.toBeNull()
+    expect(closeHover).toMatch(/\bbackground:\s*var\(--pane-tab-x-hover\);/)
+    expect(closeHover).toMatch(/\bcolor:\s*var\(--pane-tab-ink-active\);/)
   })
 
   it('aligns .kp-stab__dot in the right close slot and cross-fades it out on hover or keyboard focus', () => {
@@ -76,7 +112,7 @@ describe('surface, bottom terminal, and file tab close button layout (#3084)', (
       /^\.kp-stabs\[data-tight\]:not\(\[data-measuring\]\)\s+\.kp-stab:not\(\[data-selected\]\)\s+\.kp-stab__btn/,
     )
     expect(tightPadding).not.toBeNull()
-    expect(tightPadding).toMatch(/\bpadding:\s*0 5px;/)
+    expect(tightPadding).toMatch(/\bpadding:\s*0 7px;/)
 
     const tightHidden = extractRuleBody(
       affectCss,
@@ -131,6 +167,7 @@ describe('surface, bottom terminal, and file tab close button layout (#3084)', (
 
   it('preserves middle-click close, stopPropagation on close, editing, and dragging across tab components', () => {
     for (const source of [surfaceTabs, bottomDock]) {
+      expect(source).toContain('kp-head--tabs')
       expect(source).toContain('onAuxClick={(event) => event.button === 1 && onClose()}')
       expect(source).toContain('data-editing={editing || undefined}')
       expect(source).toContain('data-dragging={isDragging || undefined}')

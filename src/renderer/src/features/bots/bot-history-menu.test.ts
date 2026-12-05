@@ -157,13 +157,17 @@ vi.mock('@renderer/stores/view', () => ({
   openRoutine: vi.fn(),
   openSession: vi.fn(),
   openBotManage: vi.fn(),
+  closeBotManage: vi.fn(),
   botPanel: (botId: string) => `bot:${botId}`,
-  addSideTab: vi.fn(),
-  toggleSidePane: vi.fn(),
+  seedBotSidePanel: vi.fn(),
 }))
 
 vi.mock('@renderer/features/shell/header-tools', () => ({
   SidePanelButton: () => null,
+}))
+
+vi.mock('./agent-model-picker', () => ({
+  AgentModelPicker: () => null,
 }))
 
 vi.mock('@renderer/features/shell/side-panel-area', () => ({
@@ -197,7 +201,7 @@ function makeBotView(overrides: Partial<BotView> = {}): BotView {
     name: 'Release Coordinator',
     handle: 'release',
     description: 'Tracks releases',
-    avatar: { kind: 'preset', preset: 'architect', palette: 'fox' },
+    avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
     agentId: 'claude-code',
     model: null,
     effort: null,
@@ -305,6 +309,19 @@ describe('BotWorkbench main conversation history menu (#3394)', () => {
     forceMenusOpen = true
     const withoutHistoryHtml = renderToStaticMarkup(topBar(makeBotView()))
     expect(withoutHistoryHtml).not.toContain(`aria-label="${enBots.workbench.mainHistory}"`)
-    expect(withoutHistoryHtml).toContain(enBots.page.manage)
+    expect(withoutHistoryHtml).toContain(`aria-label="${enBots.page.settings}"`)
+  })
+
+  it('hides New topic on a fresh Bot without a main conversation and separates top-bar actions cleanly', () => {
+    mockArchivedMainThreads = []
+    const freshHtml = renderToStaticMarkup(topBar(makeBotView({ mainSessionId: null })))
+    expect(freshHtml).toContain('class="app-region-no-drag flex items-center kbw-bar-actions"')
+    expect(freshHtml).not.toContain('kp-bar-tools')
+    expect(freshHtml).not.toContain(enBots.resetMain)
+    expect(freshHtml).toContain(`aria-label="${enBots.page.settings}"`)
+
+    const activeHtml = renderToStaticMarkup(topBar(makeBotView()))
+    expect(activeHtml).toContain(enBots.resetMain)
+    expect(activeHtml).toContain(`aria-label="${enBots.page.settings}"`)
   })
 })
