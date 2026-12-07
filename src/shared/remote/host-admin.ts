@@ -10,6 +10,7 @@ import type { AppInfo, RemotePairingEvent, ReportRecording } from '../ipc'
 import type { MarketKeysPatch, MarketKeyState } from '../marketplace'
 import {
   DEFAULT_SETTINGS,
+  isEffortControl,
   isRemotePreventSleep,
   type AgentColor,
   type RelayChoice,
@@ -70,6 +71,7 @@ export const HOST_SETTING_KEYS = {
     'sessionTitleConstraints',
     'thinkingTranslationModel',
   ],
+  appearance: ['effortControl'],
   agents: 'all',
   addedAgents: 'all',
   disabledAgents: 'all',
@@ -124,6 +126,8 @@ export interface HostSettingsPart {
     /** Dedicated model override for thinking translations; absent from older hosts, which follow lightModel. */
     thinkingTranslationModel?: SettingsFile['general']['thinkingTranslationModel']
   }
+  /** 模型与智能体菜单中的思考强度控件样式；旧版主机缺省时回退为分段选择器。 */
+  appearance?: Pick<SettingsFile['appearance'], 'effortControl'>
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
   disabledAgents: SettingsFile['disabledAgents']
@@ -135,8 +139,14 @@ export interface HostSettingsPart {
   startModes: SettingsFile['startModes']
   idleSessions: SettingsFile['idleSessions']
   workflow: Pick<SettingsFile['workflow'], 'maxWorkingSteps'> & {
-    /** Default agent strategy for unpinned workflow steps; absent from older hosts, which use auto. */
+    /** Workflow 功能总开关；旧版宿主缺省时默认开启。 */
+    enabled?: SettingsFile['workflow']['enabled']
+    /** Default agent strategy for unpinned workflow steps; absent from older hosts, which use session. */
     defaultStepAgent?: SettingsFile['workflow']['defaultStepAgent']
+    /** 各 Agent 自定义/中转模型 ID 列表；旧版宿主缺省时为空对象。 */
+    customModels?: SettingsFile['workflow']['customModels']
+    /** 自定义模型能力档位映射；旧版宿主缺省时为空对象。 */
+    customModelTiers?: SettingsFile['workflow']['customModelTiers']
   }
   startedSessions: SettingsFile['startedSessions']
   updates: SettingsFile['updates']
@@ -371,6 +381,16 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         thinkingTranslationModel: hostGeneral.thinkingTranslationModel
           ? structuredClone(hostGeneral.thinkingTranslationModel)
           : structuredClone(DEFAULT_SETTINGS.general.thinkingTranslationModel),
+      }
+      continue
+    }
+    if (section === 'appearance') {
+      const hostAppearance = value as Partial<HostSettingsPart['appearance']> | undefined
+      next.appearance = {
+        ...own,
+        effortControl: isEffortControl(hostAppearance?.effortControl)
+          ? hostAppearance.effortControl
+          : DEFAULT_SETTINGS.appearance.effortControl,
       }
       continue
     }

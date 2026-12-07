@@ -26,6 +26,8 @@ export interface ExecOptions {
   /** Merged over the base environment. */
   env?: NodeJS.ProcessEnv
   maxBuffer?: number
+  /** 可选取消信号，排队阶段与运行阶段均立即生效。 */
+  signal?: AbortSignal
 }
 
 /** Never rejects: every outcome is in the result. */
@@ -53,6 +55,33 @@ export const CHILD_ENV: NodeJS.ProcessEnv = {
 }
 
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024
+/** 默认本地 git 并发上限，避免瞬时并发大量子进程争抢 CPU 与磁盘 IO。 */
+export const DEFAULT_EXEC_MAX_CONCURRENCY = 8
+const LOCAL_GIT_POOL_LIMIT = 6
+const NETWORK_GIT_POOL_LIMIT = 2
+const GH_POOL_LIMIT = 3
+
+const NETWORK_GIT_SUBCOMMANDS = new Set(['fetch', 'pull', 'push', 'ls-remote', 'clone'])
+
+type ExecPoolKind = 'local' | 'network' | 'gh'
+
+/** 按命令类别分池，防止慢速网络命令（gh / git fetch）占满槽位饿死本地 git status。 */
+function classifyExecPool(file: string, args: readonly string[]): ExecPoolKind {
+  const base = file.replace(/^.*[\\/]/, '').toLowerCase()
+  if (base === 'gh' || base === 'gh.exe') return 'gh'
+  if (base === 'git' || base === 'git.exe') {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!
+      if (arg === '-C' || arg === '-c' || arg === '--git-dir' || arg === '--work-tree') {
+        i++
+        continue
+      }
+      if (arg.startsWith('-')) continue
+      return NETWORK_GIT_SUBCOMMANDS.has(arg) ? 'network' : 'local'
+    }
+  }
+  return 'local'
+}
 
 export interface CreateExecOptions {
   platform?: NodeJS.Platform
@@ -60,6 +89,8 @@ export interface CreateExecOptions {
   find?: (name: string, env: NodeJS.ProcessEnv) => Promise<string | null>
   /** Lists and ends processes, for a command that runs out of time. */
   control?: ProcessControl
+  /** 子进程并发信号量上限，默认 8；传 <= 0 时自动回退默认值。 */
+  maxConcurrency?: number
 }
 
 /**
@@ -89,11 +120,134 @@ export function createExec(
     platform = process.platform,
     find = findWindowsExecutable,
     control = processControl(platform as Platform),
+    maxConcurrency,
   }: CreateExecOptions = {},
 ): ExecRunner {
+  const explicitLimit =
+    typeof maxConcurrency === 'number' && Number.isFinite(maxConcurrency) && maxConcurrency >= 1
+      ? Math.trunc(maxConcurrency)
+      : null
   const children = new Set<ChildProcess>()
   const resolved = new Map<string, string>()
   let stopped = false
+
+  interface SlotWaiter {
+    settled: boolean
+    grant(): void
+    cancel(result: ExecResult): void
+  }
+
+  interface ExecPool {
+    limit: number
+    active: number
+    waiters: SlotWaiter[]
+  }
+
+  const singlePool: ExecPool | null =
+    explicitLimit !== null ? { limit: explicitLimit, active: 0, waiters: [] } : null
+  const pools: Record<ExecPoolKind, ExecPool> = {
+    local: singlePool ?? { limit: LOCAL_GIT_POOL_LIMIT, active: 0, waiters: [] },
+    network: singlePool ?? { limit: NETWORK_GIT_POOL_LIMIT, active: 0, waiters: [] },
+    gh: singlePool ?? { limit: GH_POOL_LIMIT, active: 0, waiters: [] },
+  }
+  const allPools: ExecPool[] = singlePool ? [singlePool] : [pools.local, pools.network, pools.gh]
+
+  function releaseSlot(pool: ExecPool): void {
+    if (pool.active > 0) pool.active -= 1
+    while (pool.active < pool.limit && pool.waiters.length > 0) {
+      const next = pool.waiters.shift()!
+      if (next.settled) continue
+      pool.active += 1
+      next.grant()
+      return
+    }
+  }
+
+  /**
+   * 申请一个并发槽位；若队列已满则异步等待，等待期间完整响应 `signal`、总超时与 `killAll()`，
+   * 确保任何异常路径都不会泄漏槽位或死锁。
+   */
+  function acquireSlot(
+    pool: ExecPool,
+    timeoutMs: number,
+    deadline: number,
+    signal: AbortSignal | undefined,
+  ): Promise<{ granted: true; release(): void } | { granted: false; result: ExecResult }> {
+    if (stopped) {
+      return Promise.resolve({
+        granted: false,
+        result: failed('killed', 'The git service was disposed'),
+      })
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({
+        granted: false,
+        result: failed('killed', 'The command was aborted'),
+      })
+    }
+    const makeRelease = (): (() => void) => {
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        releaseSlot(pool)
+      }
+    }
+    if (pool.active < pool.limit) {
+      pool.active += 1
+      return Promise.resolve({ granted: true, release: makeRelease() })
+    }
+    const waitMs = deadline - Date.now()
+    if (waitMs <= 0) {
+      return Promise.resolve({
+        granted: false,
+        result: failed('timeout', `timed out after ${timeoutMs} ms`),
+      })
+    }
+
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const removeFromQueue = (): void => {
+        const idx = pool.waiters.indexOf(waiter)
+        if (idx >= 0) pool.waiters.splice(idx, 1)
+      }
+      const waiter: SlotWaiter = {
+        settled: false,
+        grant() {
+          if (waiter.settled) {
+            releaseSlot(pool)
+            return
+          }
+          waiter.settled = true
+          cleanup()
+          resolve({ granted: true, release: makeRelease() })
+        },
+        cancel(result) {
+          if (waiter.settled) return
+          waiter.settled = true
+          cleanup()
+          removeFromQueue()
+          resolve({ granted: false, result })
+        },
+      }
+      const onAbort = (): void => {
+        waiter.cancel(failed('killed', 'The command was aborted'))
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      timer = setTimeout(() => {
+        waiter.cancel(failed('timeout', `timed out after ${timeoutMs} ms`))
+      }, waitMs)
+      timer.unref?.()
+      pool.waiters.push(waiter)
+    })
+  }
 
   // On Windows the command is found here, because CreateProcess looks in the working
   // directory first and the working directory is a repository we do not trust.
@@ -110,71 +264,127 @@ export function createExec(
 
   const exec: Exec = async (file, args, options) => {
     if (stopped) return failed('killed', 'The git service was disposed')
+    if (options.signal?.aborted) return failed('killed', 'The command was aborted')
+    const deadline = Date.now() + options.timeoutMs
     const env = { ...getEnv(), ...CHILD_ENV, ...options.env }
     const command = await commandPath(file, env)
     if (command === null) return failed('not-found', `${file} was not found on PATH`)
     if (stopped) return failed('killed', 'The git service was disposed')
-    return new Promise<ExecResult>((resolve) => {
-      let child: ChildProcess
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let timedOut = false
-      try {
-        child = execFile(
-          command,
-          [...args],
-          {
-            cwd: options.cwd,
-            env,
-            maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
-            windowsHide: true,
-            encoding: 'utf8',
-          },
-          (error, stdout, stderr) => {
-            clearTimeout(timer)
-            children.delete(child)
-            if (!error) {
-              resolve({ code: 0, stdout, stderr, failure: null, message: '' })
-              return
-            }
-            if (timedOut) {
-              const message = `timed out after ${options.timeoutMs} ms`
-              resolve({ code: null, stdout, stderr, failure: 'timeout', message })
-              return
-            }
-            const code: unknown = error.code
-            if (typeof code === 'number') {
-              resolve({ code, stdout, stderr, failure: null, message: error.message })
-              return
-            }
-            void classify(error, options.cwd).then((failure) => {
-              // The cached location may be stale, such as after an uninstall.
-              if (failure === 'not-found') resolved.clear()
-              resolve({ code: null, stdout, stderr, failure, message: error.message })
-            })
-          },
-        )
-      } catch (error) {
-        resolve(failed('spawn', error instanceof Error ? error.message : String(error)))
-        return
+    if (options.signal?.aborted) return failed('killed', 'The command was aborted')
+
+    const pool = pools[classifyExecPool(file, args)]
+    const slot = await acquireSlot(pool, options.timeoutMs, deadline, options.signal)
+    if (!slot.granted) return slot.result
+
+    try {
+      if (stopped) return failed('killed', 'The git service was disposed')
+      if (options.signal?.aborted) return failed('killed', 'The command was aborted')
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) {
+        return failed('timeout', `timed out after ${options.timeoutMs} ms`)
       }
-      children.add(child)
-      const pid = child.pid
-      if (pid !== undefined) {
-        timer = setTimeout(() => {
-          timedOut = true
-          void stopTree(control, pid)
-        }, options.timeoutMs)
-      }
-      // Nothing here reads input; a closed stdin makes a stray prompt fail instead of hang.
-      child.stdin?.on('error', () => {})
-      child.stdin?.end()
-    })
+      // 拿到槽位后再给予至少一半超时窗口，避免排队耗时过长导致刚启动进程即被误杀。
+      const execTimeoutMs = Math.max(
+        remainingMs,
+        Math.min(options.timeoutMs, Math.ceil(options.timeoutMs * 0.5)),
+      )
+
+      return await new Promise<ExecResult>((resolve) => {
+        let child: ChildProcess
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let timedOut = false
+        let aborted = false
+        const onAbort = (): void => {
+          aborted = true
+          if (child?.pid !== undefined) {
+            void stopTree(control, child.pid)
+          } else {
+            child?.kill()
+          }
+        }
+        try {
+          child = execFile(
+            command,
+            [...args],
+            {
+              cwd: options.cwd,
+              env,
+              maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
+              windowsHide: true,
+              encoding: 'utf8',
+            },
+            (error, stdout, stderr) => {
+              clearTimeout(timer)
+              options.signal?.removeEventListener('abort', onAbort)
+              children.delete(child)
+              if (aborted) {
+                resolve({
+                  code: null,
+                  stdout,
+                  stderr,
+                  failure: 'killed',
+                  message: 'The command was aborted',
+                })
+                return
+              }
+              if (!error) {
+                resolve({ code: 0, stdout, stderr, failure: null, message: '' })
+                return
+              }
+              if (timedOut) {
+                const message = `timed out after ${options.timeoutMs} ms`
+                resolve({ code: null, stdout, stderr, failure: 'timeout', message })
+                return
+              }
+              const code: unknown = error.code
+              if (typeof code === 'number') {
+                resolve({ code, stdout, stderr, failure: null, message: error.message })
+                return
+              }
+              void classify(error, options.cwd).then((failure) => {
+                // The cached location may be stale, such as after an uninstall.
+                if (failure === 'not-found') resolved.clear()
+                resolve({ code: null, stdout, stderr, failure, message: error.message })
+              })
+            },
+          )
+        } catch (error) {
+          resolve(failed('spawn', error instanceof Error ? error.message : String(error)))
+          return
+        }
+        children.add(child)
+        const pid = child.pid
+        if (options.signal) {
+          if (options.signal.aborted) {
+            onAbort()
+          } else {
+            options.signal.addEventListener('abort', onAbort, { once: true })
+          }
+        }
+        if (pid !== undefined) {
+          timer = setTimeout(() => {
+            timedOut = true
+            void stopTree(control, pid)
+          }, execTimeoutMs)
+        }
+        // Nothing here reads input; a closed stdin makes a stray prompt fail instead of hang.
+        child.stdin?.on('error', () => {})
+        child.stdin?.end()
+      })
+    } finally {
+      slot.release()
+    }
   }
 
   return {
     exec,
     killAll() {
       stopped = true
+      for (const pool of allPools) {
+        for (const waiter of pool.waiters.splice(0)) {
+          waiter.cancel(failed('killed', 'The git service was disposed'))
+        }
+      }
       for (const child of children) child.kill()
       children.clear()
     },

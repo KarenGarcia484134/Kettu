@@ -59,8 +59,9 @@ import { ArtifactLink } from './artifact-link'
 import { INCOMPLETE_LINK, localTarget, unopenedTarget } from './local-links'
 import { bareReferenceNumber } from './github-refs'
 import { preprocessMarkdown } from './preprocess'
+import { useSmoothStream } from './smooth-stream'
 import { rehypePlugins } from './rehype'
-import { cjkPlugin, remarkPlugins } from './remark'
+import { cjkPlugin, remarkDocumentPlugins, remarkPlugins } from './remark'
 import { BlockCode } from './code-frame'
 import { MarkdownTable } from './markdown-table'
 import { LiveContext } from './live'
@@ -366,24 +367,30 @@ function MarkdownImpl({
   className,
   components: customComponents,
   remarkPlugins: customRemarkPlugins,
+  hardBreaks = true,
 }: MarkdownProps) {
+  // 高低 TPS 自适应平滑器：将突发大块熨平为 ~40Hz 均匀水流，消除整段跳行与高速特效脱节。
+  const { text: smoothText, draining, pace } = useSmoothStream(markdown, streaming)
+  const activeStreaming = streaming || draining
   // Finishing re-renders every code block and table to enable their controls; deferring it lets
   // React split that work across frames instead of blocking one.
-  const live = useDeferredValue(streaming)
-  const chunks = useChunks(usePreprocessedMarkdown(markdown, live))
+  const live = useDeferredValue(activeStreaming)
+  const chunks = useChunks(usePreprocessedMarkdown(smoothText, live))
   const [named] = useState(() => new NamedMedia())
   return (
     <div className={cn('markdown', className)}>
       <NamedMediaContext value={named}>
         {chunks.map((chunk, i) => (
           // By position: when the tail settles, the chunk in its place keeps its rendered blocks.
+          // 高 TPS（pace === 'fast'）下由 useSmoothStream 保持 31Hz 匀速顺滑流淌，同时关闭逐词 span 动画净降 DOM 与 CPU 开销。
           <Chunk
             key={i}
             markdown={chunk}
             live={live}
-            reveal={live && i === chunks.length - 1}
+            reveal={live && pace === 'normal' && i === chunks.length - 1}
             components={customComponents}
             remarkPlugins={customRemarkPlugins}
+            hardBreaks={hardBreaks}
           />
         ))}
       </NamedMediaContext>
@@ -392,18 +399,15 @@ function MarkdownImpl({
 }
 
 /**
- * affectUI's answer: streamed words rise out of a soft blur. A short stagger and backlog keep the
- * words up with an agent's pace; Streamdown's 40 ms per word falls behind any real stream. Its
- * 4 ms floor per word is patched out, so text that arrives at once all starts within the backlog
- * instead of leaving the rest blank for seconds (each CJK character is a word).
+ * 常规/中低流速下的纯合成器渐显参数（零高斯模糊滤镜）；高 TPS 档直接关闭逐字 span 包装。
  */
 const REVEAL = {
-  animation: 'blurIn',
-  duration: 280,
+  animation: 'fadeIn',
+  duration: 180,
   easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
   sep: 'word',
-  stagger: 6,
-  maxBacklogMs: 60,
+  stagger: 3,
+  maxBacklogMs: 36,
 } as const
 
 /** Whether the chunk still shows the text it mounted with, which was there before it. */
@@ -433,7 +437,8 @@ const Chunk = memo(function Chunk({
   reveal,
   components: customComponents,
   remarkPlugins: customRemarkPlugins,
-}: Pick<MarkdownProps, 'components' | 'remarkPlugins'> & {
+  hardBreaks = true,
+}: Pick<MarkdownProps, 'components' | 'remarkPlugins' | 'hardBreaks'> & {
   markdown: string
   live: boolean
   reveal: boolean
@@ -442,9 +447,11 @@ const Chunk = memo(function Chunk({
     () => (customComponents ? { ...components, ...customComponents } : components),
     [customComponents],
   )
+  const baseRemarkPlugins = hardBreaks ? remarkPlugins : remarkDocumentPlugins
   const mergedRemarkPlugins = useMemo(
-    () => (customRemarkPlugins ? [...remarkPlugins, ...customRemarkPlugins] : remarkPlugins),
-    [customRemarkPlugins],
+    () =>
+      customRemarkPlugins ? [...baseRemarkPlugins, ...customRemarkPlugins] : baseRemarkPlugins,
+    [baseRemarkPlugins, customRemarkPlugins],
   )
   const source = useMemo(() => spacedImages(markdown), [markdown])
   const themes = useCodeThemes()

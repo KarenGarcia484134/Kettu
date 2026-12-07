@@ -369,7 +369,7 @@
   border-radius: 999px;
   background: var(--limit-ok);
   transform-origin: left center;
-  transition: transform var(--duration-normal) ease;
+  transition: transform var(--duration-base) ease;
 }
 
 .k-q__fill[data-tone='warn'] {

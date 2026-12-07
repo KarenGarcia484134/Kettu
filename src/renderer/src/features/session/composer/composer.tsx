@@ -2,7 +2,14 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } 
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { isFullAccessMode } from '@shared/agents'
-import { parseLeadingBotMention } from '@shared/bots'
+import {
+  botChatCeiling,
+  botChatOfSession,
+  isBotDefaultChat,
+  isBotOutsideChat,
+  parseLeadingBotMention,
+} from '@shared/bots'
+import { botModeAllowedByCeiling } from '@shared/permission-modes'
 import { cacheExpiry, knownExpiry, shouldShowCacheDropNotice } from '@shared/prompt-cache'
 import { DEFAULT_SETTINGS } from '@shared/settings'
 import {
@@ -36,7 +43,7 @@ import {
 import { agentsOn, useAgentsStore, usePlanReadings } from '@renderer/stores/agents'
 import { useHostsStore } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
-import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
+import { hostOfSession, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { taskFrom, useTasksStore } from '@renderer/stores/tasks'
 import { useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
@@ -47,7 +54,7 @@ import { runningWorkOf, workItems, type WorkItem } from '@renderer/features/side
 import { setPaneSelection, useArtifactsStore } from '@renderer/stores/artifacts'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { showSending, suppressSuggestion, useThreadsStore } from '@renderer/stores/threads'
-import { artifactShown, useViewStore } from '@renderer/stores/view'
+import { artifactShown, openBotManage, useViewStore } from '@renderer/stores/view'
 import { askSide, openSideChat, sideQuestionOf } from '@renderer/stores/side-chat'
 import {
   commentsOf,
@@ -91,7 +98,7 @@ import { builtinCommands } from './builtin-commands'
 import { PromptBox } from './prompt-box'
 import { CACHE_NOTICE_MIN_TOKENS, CacheDropNotice, CacheNotice } from './cache-notice'
 import { QueueButton, SendButton, StopButton } from './send-button'
-import { BotLevelLink, SessionPlace } from './session-place'
+import { SessionPlace } from './session-place'
 import { SwitchConfirm } from './switch-confirm'
 import { SwitchStrip } from './switch-strip'
 import { WorkflowEditStrip } from './workflow-edit-strip'
@@ -141,14 +148,11 @@ export function Composer({
   session,
   agentName: ownName,
   mustSwitch = false,
-  floatingBoardVisible = false,
   top,
 }: {
   session: SessionView
   agentName: string
   mustSwitch?: boolean
-  /** True while the floating right-hand board is open (not closed, not Side mode, not phone). */
-  floatingBoardVisible?: boolean
   /** Rows in the tray above the input: the queue and who is operating. */
   top?: ReactNode
 }) {
@@ -157,7 +161,6 @@ export function Composer({
   const { t: tBots } = useTranslation('bots')
   const sessionId = session.id
   const isBotMain = session.origin === 'bot_main'
-  const hideTrayPlace = floatingBoardVisible
   const botsById = useBotsStore((s) => s.byId)
   // A task this conversation started still runs; what is said here goes to this agent alone.
   const taskRunning = useTasksStore((s) => taskFrom(s.summaries, sessionId)?.status === 'running')
@@ -210,8 +213,13 @@ export function Composer({
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
   const runningSend = useSettingsStore((s) => s.settings.general.runningSend)
   const agent = useAgentsStore((s) => agentsOn(s, hostId).byId[session.agentId])
+  // 待切换智能体（或原智能体已移除）时，套餐限额与账号信息跟随即将接手的目标智能体，避免与新模型错配。
+  const limitAgentId = pending?.agentId ?? (mustSwitch ? null : session.agentId)
+  const limitAgent = useAgentsStore((s) =>
+    limitAgentId ? agentsOn(s, hostId).byId[limitAgentId] : undefined,
+  )
   const readings = usePlanReadings()
-  const limits = agent ? newestLimits(readings, agent) : undefined
+  const limits = limitAgent ? newestLimits(readings, limitAgent) : undefined
   const steering = !!agent?.capabilities.steering
   const steerDefault = steering && runningSend === 'steer'
   // A phone has no keys to name.
@@ -454,8 +462,9 @@ export function Composer({
   const modelLimits = limitsForModel(limits ?? [], limitModel)
   const heldLimit = holdingLimit(limits ?? [], limitModel, now)
   const reached = heldLimit?.reached ? heldLimit.limit : undefined
-  // The host carries the session on by itself once the window that stopped it resets.
+  // 待切换智能体或必须切换时，不沿用旧智能体上次回合留下的限额自动续跑倒计时。
   const continuesAt = useSessionsStore((s) => {
+    if (pending || mustSwitch) return undefined
     const turn = s.byId[sessionId]?.lastTurn
     return turn?.reason === 'limit' ? turn.continuesAt : undefined
   })
@@ -484,7 +493,51 @@ export function Composer({
       },
     )
   }
-  const modeControl = useModeControl(mode, set)
+  const ownBot = isBotMain && session.bot ? botsById[session.bot.botId] : undefined
+  const botName = isBotMain ? (ownBot?.name ?? session.bot?.botName ?? '') : ''
+  const botChat = ownBot ? botChatOfSession(ownBot, sessionId) : null
+  // Bot 对话复用原生权限模式选择器；外部群聊按入口上限置灰，并在菜单底部提示资源/入口护栏。
+  const botCeiling = ownBot ? botChatCeiling(ownBot, botChat) : 'full'
+  const botOutside = isBotOutsideChat(botChat)
+  const modeAgentId = pending?.agentId ?? session.agentId
+  const botModeOptions =
+    isBotMain && ownBot
+      ? {
+          ...(botCeiling !== 'full'
+            ? {
+                isDisabled: (choice: string) =>
+                  !botModeAllowedByCeiling(modeAgentId, choice, botCeiling),
+              }
+            : {}),
+          foot:
+            botOutside && botCeiling !== 'full' ? (
+              <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
+                {tBots('chats.modeNoteGroup', { level: tBots(`grants.levels.${botCeiling}`) })}{' '}
+                <button
+                  type="button"
+                  className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
+                  onClick={() => openBotManage(ownBot.id, 'triggers')}
+                >
+                  {tBots('chats.modeNoteGroupLink')}
+                </button>
+                {tBots('chats.modeNoteEnd')}
+              </span>
+            ) : (
+              <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
+                {tBots('chats.modeNote')}{' '}
+                <button
+                  type="button"
+                  className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
+                  onClick={() => openBotManage(ownBot.id, 'access')}
+                >
+                  {tBots('chats.modeNoteLink')}
+                </button>
+                {tBots('chats.modeNoteEnd')}
+              </span>
+            ),
+        }
+      : undefined
+  const modeControl = useModeControl(mode, set, botModeOptions)
 
   // A session shown, started or done with its turn focuses its composer, in the pane in focus
   // only, when the focus is nowhere else, as after New session's composer gave way to it.
@@ -898,12 +951,13 @@ export function Composer({
   }
 
   // The idle line, which the agent's guess at the next message takes the place of.
-  const botName = isBotMain
-    ? ((session.bot ? botsById[session.bot.botId]?.name : undefined) ?? session.bot?.botName ?? '')
-    : ''
-  const idleLine = isBotMain
-    ? tBots('page.placeholder', { name: botName })
-    : t('prompt.placeholder.ask')
+  const idleLine = !isBotMain
+    ? t('prompt.placeholder.ask')
+    : ownBot && botChat && !isBotDefaultChat(ownBot, botChat)
+      ? tBots(botChat.kind === 'channel' ? 'chats.placeholderChannel' : 'chats.placeholderIn', {
+          title: botChat.title || sessionTitle(session),
+        })
+      : tBots('page.placeholder', { name: botName })
   const placeholder = starting
     ? t('prompt.placeholder.starting', { agent: agentName })
     : activeDelegate && delegateName
@@ -1216,6 +1270,9 @@ export function Composer({
             <AgentMenu
               agentId={pending?.agentId ?? (mustSwitch ? null : session.agentId)}
               values={pending ? pending.values : valuesOf(session.config)}
+              liveConfig={
+                !pending && !mustSwitch && session.config.length > 0 ? session.config : undefined
+              }
               onValues={(optionId, value) => void set(optionId, value)}
               onChoose={chooseAgent}
               hostId={hostId}
@@ -1256,32 +1313,21 @@ export function Composer({
         foot={
           <div className="ui-as-composer__tray kettu-tray">
             <TrayStyles />
-            {!hideTrayPlace && (
-              <span className="kettu-tray__group">
-                <SessionPlace sessionId={sessionId} projectPath={session.projectPath} />
-                {isBotMain ? (
-                  <BotLevelLink />
-                ) : (
-                  <BranchTrayLink projectPath={folder} sessionId={sessionId} />
-                )}
-              </span>
-            )}
+            <span className="kettu-tray__group">
+              <SessionPlace sessionId={sessionId} projectPath={session.projectPath} />
+              {!isBotMain && <BranchTrayLink projectPath={folder} sessionId={sessionId} />}
+            </span>
             {shownError && (
               <p className="kettu-tray__error" role="alert" title={shownError}>
                 {shownError}
               </p>
             )}
-            <span
-              className={
-                hideTrayPlace
-                  ? 'kettu-tray__group kettu-tray__group--end ml-auto'
-                  : 'kettu-tray__group kettu-tray__group--end'
-              }
-            >
+            <span className="kettu-tray__group kettu-tray__group--end">
               <SpeedButton speed={session.speed} />
               <CacheButton
                 cache={timed}
                 lastRequest={session.lastRequest}
+                turnCache={session.turnCache}
                 running={activeRunning}
                 used={session.usage?.used ?? 0}
               />
@@ -1289,6 +1335,7 @@ export function Composer({
                 <ContextButton
                   sessionId={sessionId}
                   agentId={session.agentId}
+                  limitAgentId={limitAgentId}
                   agentName={ownName}
                   idle={!activeRunning && !starting}
                   closed={status === 'closed'}
@@ -1300,7 +1347,7 @@ export function Composer({
                   context={session.context}
                   limits={limits ?? []}
                   holding={modelLimits}
-                  account={agent?.account ?? null}
+                  account={limitAgent?.account ?? null}
                   model={modelName}
                 />
               </AgentMarkHost.Provider>

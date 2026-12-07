@@ -9,13 +9,13 @@ import {
   safeStorage,
   session,
   shell,
-  systemPreferences,
   webContents,
 } from 'electron'
 import { ATTENTION_SETTING } from '@shared/attention'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
 import { ARTIFACT_ID, parseArtifactRef } from '@shared/artifacts'
 import { BROWSER_PARTITION, sessionBrowserTabsOf } from '@shared/browser'
+import { browserHostFile } from '@shared/browser-host'
 import { IDLE_CONTROL } from '@shared/control'
 import { guardKettuFetch } from '@shared/kettu-hosts'
 import { matchLocale, resolveLocale, type Locale } from '@shared/locale'
@@ -65,10 +65,12 @@ import {
   checkRemoteBotFolder,
   copyRemoteBotWorkSession,
   deleteRemoteBotSession,
+  detachRemoteBotSession,
   dispatchRemoteBotSession,
   listRemoteBotTargets,
   readRemoteBotSessionState,
   readRemoteBotWorkRequests,
+  remoteBotWorkDelivery,
   respondRemoteBotPermission,
   sendRemoteBotSession,
   stopRemoteBotSession,
@@ -77,6 +79,7 @@ import { handleHostBridgeCall } from './host-bridge'
 import { RemoteBrowser } from './browser/remote'
 import { BrowserTabsReporter } from './browser/tabs-reporter'
 import { BrowserViews } from './browser/views'
+import { ExternalBrowserManager } from './browser/external'
 import { BrowserTools } from './browser/tools'
 import { BrowserOriginStore } from './browser/origins'
 import { SiteIcons } from './browser/site-icons'
@@ -94,15 +97,22 @@ import { broadcast, sendCommand } from './events'
 import { HostAdmin } from './host-admin'
 import { HostMedia } from './host-media'
 import { HostSessions } from './host-sessions'
-import { lastTurnError, type BotRemoteAnswer, type BotRemoteCall } from '@shared/bots'
+import {
+  lastTurnError,
+  type BotAccountContextData,
+  type BotRemoteAnswer,
+  type BotRemoteCall,
+} from '@shared/bots'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
 import type { HostEvent } from '@shared/agent-host'
 import type { SessionSnapshot } from '@shared/thread'
+import { DYNAMIC_ISLAND_PLUGIN_ID } from '@shared/native-plugins'
 import { locale as currentLocale, islandHelperStrings, islandT, setLocale, t } from './i18n'
 import { IslandBridge } from './island/bridge'
 import { appUpdate } from './island/notices'
-import { spawnIslandHelper } from './island/helper'
+import { bundledIslandHelperFile, spawnIslandHelper } from './island/helper'
 import { IslandHostPort } from './island/host-port'
+import { ClientNativePluginHost } from './native-plugins/host'
 import { mainDiagnostics } from './diagnostics'
 import {
   appInfo,
@@ -116,7 +126,7 @@ import { RELEASE_NOTES_CACHE_FILE } from './release-notes-cache'
 import { Reports } from './report'
 import { MediaGrants, mediaScheme, serveMedia } from './media'
 import { createLogger } from './log'
-import { installMenu } from './menu'
+import { installMenu, syncAlwaysOnTopMenu } from './menu'
 import { isOpenedAtLogin, startMode, syncLoginItem } from './login-item'
 import {
   notifyAttention,
@@ -183,6 +193,7 @@ import { readPluginThemes, readThemeFolder, readThemeSources, ThemeStore } from 
 import { KettuTray } from './tray'
 import { TrayHostAgentsFeed } from './tray-host-agents'
 import { openTrayTarget, TrayPanel } from './tray-panel'
+import { TRAY_HOST_EVENTS } from '@shared/tray'
 import { Updater } from './updater'
 import { clearUpdateResume, saveUpdateResume } from './update-resume'
 import { devUserDataPath } from './user-data'
@@ -203,6 +214,7 @@ import { flushLogSync, redactLogText } from '@shared/log/process-log'
 import { writeReport } from '@shared/log/report-bundle'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import {
+  applyAlwaysOnTop,
   applyTheme,
   applyWindowTheme,
   applyZoom,
@@ -215,6 +227,7 @@ import {
   isDevToolsWindow,
   isHiddenBrowserHostWindow,
   isOverlayWindow,
+  setBeforeShowWindow,
   showMainWindow,
   watchTheme,
   WindowStateStore,
@@ -222,6 +235,8 @@ import {
 
 // Outbound patch pace (ms) requested from remote hosts while all desktop windows are hidden/minimized.
 const HIDDEN_REMOTE_PACE_MS = 250
+// 本地桌面窗口隐藏或被完全遮挡时的流式补丁合并节拍（毫秒）；session.summary 不受此限制。
+const HIDDEN_LOCAL_PACE_MS = 2_000
 
 const log = createLogger('main')
 const actionLog = createLogger('action')
@@ -304,6 +319,7 @@ async function start(): Promise<void> {
   applyAppIcon(settings.get().appearance.appIcon)
   applyTheme(settings.get().appearance.theme)
   applyZoom(settings.get().appearance.zoom)
+  applyAlwaysOnTop(settings.get().appearance.alwaysOnTop)
   let browserSessionForProxyAuth: Electron.Session | null = null
   const proxyAuth = new CustomProxyAuthHandler({
     getProxy: () => settings.get().proxy,
@@ -399,9 +415,6 @@ async function start(): Promise<void> {
   setBadgeEnabled(settings.get().notifications.badge)
   // From launch until quitting, whatever Run in the background says. The updater is made later.
   let checkForUpdates = (): void => {}
-  const reducedMotion = (): boolean =>
-    settings.get().appearance.reduceMotion === 'always' ||
-    (process.platform !== 'linux' && systemPreferences.getAnimationSettings().prefersReducedMotion)
   // The panel's page reads its settings as it starts, so it opens only once main answers calls.
   let ipcReady = false
   let trayHostAgents: TrayHostAgentsFeed | null = null
@@ -411,8 +424,33 @@ async function start(): Promise<void> {
           systemLocale,
           open: (target) => openTrayTarget(target),
           quit: () => app.quit(),
-          onShown: () => trayHostAgents?.ensureLoaded(),
-          onClosed: () => trayHostAgents?.deactivate(),
+          toggle: (which, action) => {
+            if (which === 'island') {
+              if (action === 'retry') island.retry()
+              else settings.update({ notifications: { island: action === 'on' } })
+            } else if (which === 'sound') {
+              settings.update({ notifications: { sound: action === 'on' } })
+            } else if (which === 'prevent-sleep') {
+              const order = ['off', 'ac', 'always'] as const
+              const current = settings.get().remote.preventSleep
+              const next = order[(order.indexOf(current) + 1) % order.length]!
+              settings.update({ remote: { preventSleep: next } })
+            } else if (which === 'theme') {
+              const order = ['system', 'light', 'dark'] as const
+              const current = settings.get().appearance.theme
+              const next = order[(order.indexOf(current) + 1) % order.length]!
+              settings.update({ appearance: { theme: next } })
+            } else if (action === 'retry') {
+              // Applying the setting again reads the key anew, which is what failed.
+              void remoteHost.setEnabled(settings.get().remote.enabled)
+            } else {
+              settings.update({ remote: { enabled: action === 'on' } })
+            }
+          },
+          saveWidgets: (widgets) => {
+            settings.update({ appearance: { trayWidgets: widgets } })
+          },
+          onHidden: () => trayHostAgents?.deactivate(),
         })
       : null
   const tray = new KettuTray({
@@ -426,7 +464,6 @@ async function start(): Promise<void> {
     },
     openDebugMode: () => sendCommand({ kind: 'open-settings', section: 'advanced' }),
     setRemoteEnabled: (enabled) => void settings.update({ remote: { enabled } }),
-    reducedMotion,
     ...(trayPanel
       ? {
           togglePanel: (bounds: Electron.Rectangle) => {
@@ -533,8 +570,49 @@ async function start(): Promise<void> {
     createDevToolsWindow: (title) => createDevToolsWindow(title),
   })
   browserViewsRef.current = browserViews
+  const externalBrowser = new ExternalBrowserManager({
+    env: {
+      platform: process.platform,
+      home: app.getPath('home'),
+      localAppData: process.env.LOCALAPPDATA ?? null,
+      configHome: process.env.XDG_CONFIG_HOME ?? null,
+      programFiles: [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(
+        (dir): dir is string => !!dir,
+      ),
+    },
+    appVersion: app.getVersion(),
+    helperBinaryPath: app.isPackaged
+      ? join(process.resourcesPath, 'helpers', browserHostFile(process.platform))
+      : join(app.getAppPath(), 'out', 'helpers', browserHostFile(process.platform)),
+    settings: () => settings.get(),
+    control: (sessionId) => browserTools?.control(sessionId) ?? IDLE_CONTROL,
+    isInjecting: (tabId) => browserTools?.isInjecting(tabId) ?? false,
+    gateControl: (sessionId) => browserTools?.gateControl(sessionId) ?? Promise.resolve(),
+    checkOrigin: (sessionId, url) => browserViews.checkOrigin(sessionId, url),
+    watchTarget: (tabId, target) => browserTools?.watch(tabId, target),
+    reattachedTarget: (tabId, target) => browserTools?.reattached(tabId, target),
+    forgetTarget: (tabId) => browserTools?.forgetTab(tabId),
+    dialogOpened: (tabId, type, accepted) => browserTools?.dialogOpened(tabId, type, accepted),
+    userTakeOver: (sessionId) => browserTools?.takeOver(sessionId),
+    userHandBack: (sessionId) => browserTools?.handBack(sessionId),
+    userAnswerAsk: (sessionId, outcome) => browserTools?.answerAsk(sessionId, outcome),
+    agentTabClosed: (sessionId) => browserTools?.agentTabClosed(sessionId),
+    focusKettu: () => {
+      const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed())
+      if (win) {
+        if (win.isMinimized()) win.restore()
+        win.show()
+        win.focus()
+      }
+    },
+    onSessionState: (state) => broadcast('browser:external-state', state),
+    onExternalNotice: (notice) => broadcast('browser:external-notice', notice),
+    log: (level, message) => log[level](`external-browser: ${message}`),
+  })
+  void externalBrowser.startExtensionHost()
   browserTools = new BrowserTools({
     views: browserViews,
+    external: externalBrowser,
     controlChanged: (sessionId) => browserViews.controlChanged(sessionId),
     acted: (sessionId, at, click) => browserViews.acted(sessionId, at, click),
     handedBack: (sessionId, ms) => {
@@ -582,6 +660,7 @@ async function start(): Promise<void> {
   })
   const terminalHost = new TerminalHost({
     settings: () => terminalSettings(settings.get()),
+    proxy: () => settings.get().proxy,
     onReady: () => broadcast('terminals:ready', null),
     onHandedBack: (sessionId, ms) => hostRef.current?.terminalHandedBack(sessionId, ms),
   })
@@ -644,12 +723,31 @@ async function start(): Promise<void> {
   // Made with the updater, further down; the island reads it only once it runs.
   let updaterMade: Updater | null = null
   const islandLog = createLogger('island')
+  const nativePluginsLog = createLogger('native-plugins')
+  // 客户端原生插件（Tier 3）通用宿主：负责按 OS 过滤目录、受管目录装卸、验签与生命周期管理。
+  const nativePlugins = new ClientNativePluginHost({
+    baseDir: join(app.getPath('userData'), 'native-plugins'),
+    appVersion: app.getVersion(),
+    route: () => ({
+      downloadSource: settings.get().updates.source,
+      cloudEnabled: settings.get().cloud.enabled,
+    }),
+    bundledSource: (id) => (id === DYNAMIC_ISLAND_PLUGIN_ID ? bundledIslandHelperFile() : null),
+    legacyDynamicIslandEnabled: () => settings.get().notifications.island,
+    log: nativePluginsLog,
+    onChanged: (snapshot) => broadcast('native-plugins:changed', snapshot),
+  })
+  // 防止 nativePlugins 与 settings.notifications.island 双向同步时产生重入循环。
+  let syncingIslandSetting = false
   // Every host signed in to an account says its plan limit notices; this computer says each once.
   const repeatedNotices = new RepeatedNotices()
   const colorMode = (): 'light' | 'dark' => (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
-  // The notch island: macOS only, started once the first window shows.
+  // The notch island: macOS only, managed as Tier 3 native plugin, started once the first window shows.
   const island = new IslandBridge({
-    enabled: () => process.platform === 'darwin' && settings.get().notifications.island,
+    enabled: () =>
+      process.platform === 'darwin' &&
+      nativePlugins.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID) &&
+      settings.get().notifications.island,
     allowed: (kind) =>
       kind === 'update'
         ? settings.get().notifications.updates
@@ -659,7 +757,10 @@ async function start(): Promise<void> {
     version: app.getVersion(),
     locale: () => currentLocale(),
     strings: () => islandHelperStrings(),
-    spawn: () => spawnIslandHelper(),
+    spawn: () =>
+      spawnIslandHelper({
+        resolveBinary: () => nativePlugins.getInstalledBinaryPath(DYNAMIC_ISLAND_PLUGIN_ID),
+      }),
     connectLocal: (onEvent, onClose) => {
       const port = agentHost.connectMain()
       if (!port) return null
@@ -697,12 +798,58 @@ async function start(): Promise<void> {
         islandLog.warn(`Could not restart to update: ${String(error)}`)
       }
     },
-    status: (state) => broadcast('island:changed', state),
+    status: (state) => {
+      broadcast('island:changed', state)
+      nativePlugins.notifyDriverStateChanged(DYNAMIC_ISLAND_PLUGIN_ID)
+    },
     log: islandLog,
+  })
+  // 将 Dynamic Island 注册为 ClientNativePluginHost 的首个官方 Tier 3 试点驱动。
+  nativePlugins.registerDriver({
+    id: DYNAMIC_ISLAND_PLUGIN_ID,
+    getRunState: () => island.state(),
+    sync: ({ installed, enabled }) => {
+      const active = installed && enabled
+      if (settings.get().notifications.island !== active) {
+        syncingIslandSetting = true
+        try {
+          settings.update({ notifications: { island: active } })
+        } finally {
+          syncingIslandSetting = false
+        }
+      }
+      island.settingsChanged()
+    },
+    restart: async ({ installed, enabled }) => {
+      if (!installed) return
+      if (enabled && !settings.get().notifications.island) {
+        syncingIslandSetting = true
+        try {
+          settings.update({ notifications: { island: true } })
+        } finally {
+          syncingIslandSetting = false
+        }
+      }
+      if (island.state().state === 'failed') {
+        island.retry()
+        return
+      }
+      await island.stopAndWait()
+      island.settingsChanged()
+    },
+    stop: async () => {
+      await island.stopAndWait()
+    },
+  })
+  const nativePluginsReady = nativePlugins.init().catch((error: unknown) => {
+    nativePluginsLog.error('初始化客户端原生插件宿主失败', error)
   })
   nativeTheme.on('updated', () => island.appearanceChanged())
   nativeTheme.on('updated', () => agentHost.pushColorMode(colorMode()))
-  app.on('will-quit', () => island.quit())
+  app.on('will-quit', () => {
+    island.quit()
+    void nativePlugins.dispose()
+  })
   let botRemoteHandler: (call: BotRemoteCall) => Promise<BotRemoteAnswer> = async () => ({
     ok: false,
     code: 'offline',
@@ -715,6 +862,8 @@ async function start(): Promise<void> {
   })
   const agentHost = new AgentHost({
     settings: () => hostSettings(settings.get(), systemLocale),
+    // The menu bar panel's port takes only the events it draws, never sessions or requests.
+    portEvents: (webContents) => (trayPanel?.owns(webContents) ? TRAY_HOST_EVENTS : undefined),
     colorMode,
     marketKeys: () => marketKeys.contentsForHost(),
     sshVault: () => sshVault.snapshot(),
@@ -736,6 +885,11 @@ async function start(): Promise<void> {
       ),
     botWebhookSecret: (entryId, value) =>
       marketKeys.setBotWebhookSecret(entryId, value).then(
+        () => null,
+        (error: unknown) => (error as Error).message,
+      ),
+    botChannelSecret: (connectionId, values) =>
+      marketKeys.setBotChannelSecrets(connectionId, values).then(
         () => null,
         (error: unknown) => (error as Error).message,
       ),
@@ -780,12 +934,10 @@ async function start(): Promise<void> {
     onRoutinesWorking: (working) => idleSleepBlocker.setRoutinesWorking(working),
     onBotWorkWorking: (working) => idleSleepBlocker.setBotWorkWorking(working),
     onReady: () => {
-      tray.setConnected(true)
       reconcileSharing?.()
       island.localHostReady()
     },
     onDown: () => {
-      tray.setConnected(false)
       island.localHostDown()
       // No turn of this computer's host runs now; another host's turns go on with their pages.
       browserTools?.endTurns(
@@ -850,6 +1002,7 @@ async function start(): Promise<void> {
         withToken: (run) =>
           account.withAccessToken(run, (error) => error instanceof MarketUnauthorized),
         signedOut: (error) => error instanceof NotSignedIn,
+        allowAnonymous: () => cloudOn(),
       }),
     pluginHost: (run) => pluginHost.setWanted(run),
     device: (call) =>
@@ -1131,6 +1284,7 @@ async function start(): Promise<void> {
             lastTurnEndedAt: s.lastTurn?.endedAt ?? null,
             lastTurnReason: s.lastTurn?.reason ?? null,
             ...(s.interrupted ? { interrupted: s.interrupted } : {}),
+            ...(s.botDeliveryAt !== undefined ? { deliveryAt: s.botDeliveryAt } : {}),
           })
         }
         if (wantsBridge) {
@@ -1159,6 +1313,7 @@ async function start(): Promise<void> {
       }
     },
     media: hostMedia,
+    directWindowEvents: true,
   })
   hostSessionsRef.current = hostSessions
   if (trayPanel) {
@@ -1171,14 +1326,12 @@ async function start(): Promise<void> {
   }
   botRemoteHandler = async (call: BotRemoteCall): Promise<BotRemoteAnswer> => {
     if (call.kind === 'account_context') {
-      const token = accountInUse() ? await account.currentToken().catch(() => null) : null
-      return {
-        ok: true,
-        data: {
-          hostId: hostName() || hostname(),
-          accessToken: token,
-        },
+      const current = accountInUse() ? await account.currentToken().catch(() => null) : null
+      const data: BotAccountContextData = {
+        hostId: hostName() || hostname(),
+        accessToken: current?.token ?? null,
       }
+      return { ok: true, data }
     }
     const open = new Set(hostSessions.openHosts())
     if (call.kind === 'list_targets') {
@@ -1243,6 +1396,12 @@ async function start(): Promise<void> {
           callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
         })
       }
+      if (call.kind === 'work_delivery') {
+        return await remoteBotWorkDelivery({
+          call,
+          callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+        })
+      }
       if (call.kind === 'copy_work_session') {
         return await copyRemoteBotWorkSession({
           call,
@@ -1257,6 +1416,12 @@ async function start(): Promise<void> {
       }
       if (call.kind === 'delete_session') {
         return await deleteRemoteBotSession({
+          call,
+          callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
+        })
+      }
+      if (call.kind === 'detach_session') {
+        return await detachRemoteBotSession({
           call,
           callHost: (hostId, method, payload) => hostSessions.call(hostId, method, payload),
         })
@@ -1753,6 +1918,10 @@ async function start(): Promise<void> {
     zoom: (step: ZoomStep) => {
       settings.update({ appearance: { zoom: stepZoom(settings.get().appearance.zoom, step) } })
     },
+    alwaysOnTop: () => settings.get().appearance.alwaysOnTop,
+    toggleAlwaysOnTop: () => {
+      settings.update({ appearance: { alwaysOnTop: !settings.get().appearance.alwaysOnTop } })
+    },
     reportProblem: () => sendCommand({ kind: 'report-problem' }),
   }
   const applyDiagnostics = (until: number | null): void =>
@@ -1765,6 +1934,7 @@ async function start(): Promise<void> {
   settings.onChange((next, changed) => {
     broadcast('settings:changed', next)
     if (changed.has('appearance') || changed.has('general')) browserViews.lookChanged()
+    if (changed.has('browser')) externalBrowser.settingsChanged()
     if (changed.has('diagnostics')) applyDiagnostics(next.diagnostics.verboseUntil)
     hostAdmin?.settingsChanged(next)
     const localeChanged = localeOf(next) !== currentLocale()
@@ -1775,6 +1945,18 @@ async function start(): Promise<void> {
       remoteHost.localeChanged()
       terminalHost.localeChanged()
       deviceHost.localeChanged()
+    }
+    if (
+      !syncingIslandSetting &&
+      changed.has('notifications') &&
+      nativePlugins.isInstalled(DYNAMIC_ISLAND_PLUGIN_ID) &&
+      nativePlugins.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID) !== next.notifications.island
+    ) {
+      void nativePlugins
+        .setEnabled(DYNAMIC_ISLAND_PLUGIN_ID, next.notifications.island)
+        .catch((error: unknown) => {
+          nativePluginsLog.warn(`同步灵动岛启用状态失败: ${String(error)}`)
+        })
     }
     island.settingsChanged()
     // The agent host reads `general.sessionTitles`, `general.lightModel`,
@@ -1820,15 +2002,17 @@ async function start(): Promise<void> {
       computerOverlay.settingsChanged()
     }
     if (changed.has('appearance')) {
-      tray.motionChanged()
       applyAppIcon(next.appearance.appIcon)
       applyTheme(next.appearance.theme)
       applyZoom(next.appearance.zoom)
+      applyAlwaysOnTop(next.appearance.alwaysOnTop)
+      syncAlwaysOnTopMenu(next.appearance.alwaysOnTop)
       themes.choose(next.appearance.colorTheme)
     }
     if (changed.has('notifications')) setBadgeEnabled(next.notifications.badge)
     if (changed.has('general')) syncLoginItem(next.general.openAtLogin)
     if (changed.has('proxy')) {
+      terminalHost.pushProxy(next.proxy)
       proxyAuth.reset()
       warnIfUnsupportedSocksProxy(next.proxy)
       const nextProxy = sessionProxy(next.proxy)
@@ -1861,6 +2045,7 @@ async function start(): Promise<void> {
     artifacts,
     genUiFrames,
     browserViews,
+    externalBrowser,
     siteIcons,
     mediaGrants,
     sharing,
@@ -1881,6 +2066,11 @@ async function start(): Promise<void> {
     quit: quitFlow,
     reports,
     island,
+    nativePlugins,
+    onPageVisibility: (windowId, hidden) => {
+      pageHiddenByWindow.set(windowId, hidden)
+      syncAllWindowPaces()
+    },
   })
   if (trayPanel && trayHostAgents) registerTrayIpc(trayPanel, trayHostAgents)
   ipcReady = true
@@ -1915,19 +2105,47 @@ async function start(): Promise<void> {
   app.on('will-quit', () => {
     idleSleepBlocker.dispose()
     windowsSessionEnd?.stop()
+    void externalBrowser.shutdown()
     browserViews.closeAll()
   })
 
-  // Pace remote hosts down while every desktop window is hidden or minimized; restore 0ms when visible.
-  const syncRemotePace = (): void => {
-    const appHidden = process.platform === 'darwin' && app.isHidden()
-    const visible = !appHidden && appWindows().some((w) => w.isVisible() && !w.isMinimized())
-    remoteHost.setClientPace(visible ? 0 : HIDDEN_REMOTE_PACE_MS)
-    deviceHost.setWindowsVisible(visible)
+  // 记录渲染进程通过 document.hidden 上报的遮挡状态，按窗口独立控制本地推流节拍。
+  const pageHiddenByWindow = new Map<number, boolean>()
+  const isWindowVisible = (window: BrowserWindow, appHidden: boolean): boolean =>
+    !appHidden &&
+    !window.isDestroyed() &&
+    window.isVisible() &&
+    !window.isMinimized() &&
+    pageHiddenByWindow.get(window.id) !== true
+  const syncWindowPace = (window: BrowserWindow, appHidden: boolean): void => {
+    const visible = isWindowVisible(window, appHidden)
+    const pace = visible ? 0 : HIDDEN_LOCAL_PACE_MS
+    agentHost.setWindowPace(window.id, pace)
+    remoteHost.setWindowPace(window.id, pace)
   }
+  const syncAllWindowPaces = (): void => {
+    const appHidden = process.platform === 'darwin' && app.isHidden()
+    const windows = appWindows()
+    let anyVisible = false
+    for (const w of windows) {
+      const visible = isWindowVisible(w, appHidden)
+      if (visible) anyVisible = true
+      const pace = visible ? 0 : HIDDEN_LOCAL_PACE_MS
+      agentHost.setWindowPace(w.id, pace)
+      remoteHost.setWindowPace(w.id, pace)
+    }
+    remoteHost.setClientPace(anyVisible ? 0 : HIDDEN_REMOTE_PACE_MS)
+    deviceHost.setWindowsVisible(anyVisible)
+  }
+  setBeforeShowWindow((window) => {
+    // 窗口即将显示前先抢跑恢复 0ms 节拍并冲刷积压补丁，避免首帧闪现旧画面。
+    pageHiddenByWindow.set(window.id, false)
+    agentHost.setWindowPace(window.id, 0)
+    remoteHost.setWindowPace(window.id, 0)
+  })
   if (process.platform === 'darwin') {
-    app.on('did-resign-active', syncRemotePace)
-    app.on('did-become-active', syncRemotePace)
+    app.on('did-resign-active', syncAllWindowPaces)
+    app.on('did-become-active', syncAllWindowPaces)
   }
 
   app.on('browser-window-created', (_, window) => {
@@ -1942,6 +2160,9 @@ async function start(): Promise<void> {
     }
     // 真实主窗口打开后，将后台隐藏宿主窗口中存活的内置浏览器视图平滑迁回可见窗口
     browserViews.attachWindow(window)
+    // 主窗口进入/退出 HTML 全屏（如视频全屏）时暂隐并无损恢复内置浏览器视图，防止原生子视图压盖全屏内容。
+    window.on('enter-html-full-screen', () => browserViews.setHtmlFullscreen(window, true))
+    window.on('leave-html-full-screen', () => browserViews.setHtmlFullscreen(window, false))
     // A real app window receives Windows session-end directly, so the tray-only fallback is not needed.
     windowsSessionEnd?.dispose()
     // F12 toggles DevTools in development; reload shortcuts are disabled in production. Without
@@ -1973,11 +2194,21 @@ async function start(): Promise<void> {
     guardGenUiFrames(window.webContents)
     window.once('show', () => applyBadgeTo(window))
     window.on('focus', () => cancelPendingSessionEnd())
-    window.on('show', syncRemotePace)
-    window.on('hide', syncRemotePace)
-    window.on('minimize', syncRemotePace)
-    window.on('restore', syncRemotePace)
+    const wakeWindow = (): void => {
+      pageHiddenByWindow.set(window.id, false)
+      syncAllWindowPaces()
+    }
+    window.on('show', wakeWindow)
+    window.on('hide', syncAllWindowPaces)
+    window.on('minimize', syncAllWindowPaces)
+    window.on('restore', wakeWindow)
+    // 初始以隐藏或最小化方式启动时立即写入节拍，防止窗口首连期间全速推流。
+    syncWindowPace(window, process.platform === 'darwin' && app.isHidden())
     window.on('closed', () => {
+      browserViews.setHtmlFullscreen(window, false)
+      pageHiddenByWindow.delete(window.id)
+      agentHost.forgetWindowPace(window.id)
+      remoteHost.forgetWindowPace(window.id)
       if (appWindows().length === 0) {
         const shouldCloseAll =
           quitFlow.quitting || (process.platform !== 'darwin' && !quitFlow.staysInBackground)
@@ -1991,7 +2222,7 @@ async function start(): Promise<void> {
           windowsSessionEnd?.ensureHiddenWatcher()
         }
       }
-      syncRemotePace()
+      syncAllWindowPaces()
     })
     attachWindowsSessionEndListeners(window, {
       onQuerySessionEnd: handleQuerySessionEnd,
@@ -2040,7 +2271,7 @@ async function start(): Promise<void> {
   const window = createMainWindow(start)
   window.once('show', () => {
     updater.start()
-    island.firstWindowShown()
+    void nativePluginsReady.finally(() => island.firstWindowShown())
   })
   ready = true
 

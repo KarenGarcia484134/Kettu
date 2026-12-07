@@ -181,6 +181,8 @@ export interface CatalogEntry {
   /** A number's bounds and the unit it reads in. */
   min?: number
   max?: number
+  /** 对数值型设置项，允许设为 null 表示无限制。 */
+  nullable?: true
   /** A text's length at most. */
   chars?: number
   check?(value: string): boolean
@@ -901,6 +903,18 @@ const ENTRIES = {
     access: 'change',
     ...flag('appearance', 'codeBlockExpand', (file) => file.appearance.codeBlockExpand),
   },
+  'appearance.always-on-top': {
+    section: 'appearance',
+    row: 'always-on-top',
+    group: 'appearance.groups.window',
+    name: 'appearance.alwaysOnTop.name',
+    description: 'appearance.alwaysOnTop.description',
+    params: (platform) => ({ shortcut: platform === 'darwin' ? '⇧⌘P' : 'Ctrl+Shift+P' }),
+    keywords: 'appearance.alwaysOnTop.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'alwaysOnTop', (file) => file.appearance.alwaysOnTop),
+  },
   'appearance.sidebar-hover': {
     section: 'appearance',
     row: 'sidebar-hover',
@@ -1276,6 +1290,60 @@ const ENTRIES = {
   },
 
   // ---- Browser
+  'browser.default-engine': {
+    section: 'browser',
+    row: 'default-engine',
+    group: 'browser.groups.engine',
+    name: 'browser.engine.defaultName',
+    description: 'browser.engine.defaultDescription',
+    keywords: 'browser.engine.keywords',
+    part: 'desktop',
+    access: 'ask',
+    warning: 'browser.engine.warning',
+    ...pick('browser', 'defaultEngine', (file) => file.browser.defaultEngine, [
+      { value: 'builtin', label: { key: 'browser.engine.modes.builtin' } },
+      { value: 'autoconnect', label: { key: 'browser.engine.modes.autoconnect' } },
+      { value: 'extension', label: { key: 'browser.engine.modes.extension' } },
+    ]),
+  },
+  'browser.external-connection': {
+    section: 'browser',
+    row: 'external-connection',
+    group: 'browser.groups.engine',
+    name: 'browser.engine.connectionName',
+    description: 'browser.engine.connectionDescription',
+    keywords: 'browser.engine.keywords',
+    part: 'desktop',
+    kind: 'action',
+  },
+  'browser.isolate-tabs': {
+    section: 'browser',
+    row: 'isolate-tabs',
+    group: 'browser.groups.externalSafety',
+    name: 'browser.externalSafety.isolateTabs.name',
+    description: 'browser.externalSafety.isolateTabs.description',
+    keywords: 'browser.externalSafety.isolateTabs.keywords',
+    part: 'desktop',
+    access: 'ask',
+    warning: 'browser.externalSafety.isolateTabs.warning',
+    ...flag('browser', 'isolateTabs', (file) => file.browser.isolateTabs),
+  },
+  'browser.idle-detach': {
+    section: 'browser',
+    row: 'idle-detach',
+    group: 'browser.groups.externalSafety',
+    name: 'browser.externalSafety.idleDetach.name',
+    description: 'browser.externalSafety.idleDetach.description',
+    keywords: 'browser.externalSafety.idleDetach.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...pick('browser', 'idleDetach', (file) => file.browser.idleDetach, [
+      { value: 'immediate', label: { key: 'browser.externalSafety.idleDetach.immediate' } },
+      { value: '60s', label: { key: 'browser.externalSafety.idleDetach.60s' } },
+      { value: '5m', label: { key: 'browser.externalSafety.idleDetach.5m' } },
+      { value: 'manual', label: { key: 'browser.externalSafety.idleDetach.manual' } },
+    ]),
+  },
   'browser.bring-sign-ins': {
     section: 'browser',
     row: 'bring-sign-ins',
@@ -1670,6 +1738,17 @@ const ENTRIES = {
     part: 'host',
     kind: 'list',
   },
+  'agents.workflow-enabled': {
+    section: 'agents',
+    row: 'workflow-enabled',
+    group: 'agents.workflow.group',
+    name: 'agents.workflow.enabled.name',
+    description: 'agents.workflow.enabled.description',
+    keywords: 'agents.workflow.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('workflow', 'enabled', (file) => file.workflow.enabled !== false),
+  },
   'agents.workflow-suggest': {
     section: 'agents',
     row: 'workflow-suggest',
@@ -1706,6 +1785,16 @@ const ENTRIES = {
     part: 'host',
     kind: 'info',
   },
+  'agents.workflow-custom-models': {
+    section: 'agents',
+    row: 'workflow-custom-models',
+    group: 'agents.workflow.group',
+    name: 'agents.workflow.customModels.name',
+    description: 'agents.workflow.customModels.description',
+    keywords: 'agents.workflow.keywords',
+    part: 'host',
+    kind: 'info',
+  },
   'agents.bots-manage': {
     section: 'agents',
     row: 'bots-manage',
@@ -1729,8 +1818,9 @@ const ENTRIES = {
     kind: 'number',
     min: 1,
     max: 50,
+    nullable: true,
     get: (file) => file.bots.maxConcurrent,
-    patch: (value) => ({ bots: { maxConcurrent: Number(value) } }),
+    patch: (value) => ({ bots: { maxConcurrent: value === null ? null : Number(value) } }),
   },
   'agents.bots-allow-handoff': {
     section: 'agents',
@@ -2571,6 +2661,11 @@ export function changeable(entry: CatalogEntry): boolean {
 export function asksAlways(entry: CatalogEntry, from: SettingScalar, to: SettingScalar): boolean {
   if (entry.access === 'ask') return true
   if (entry.access !== 'raise') return false
+  // 对支持 null 表示无限制的限额项：收紧（null -> 数字）不强弹窗，放宽或解除上限（数字 -> null）始终询问。
+  if (entry.nullable) {
+    if (to === null) return from !== null
+    if (from === null) return false
+  }
   return typeof to === 'number' && (typeof from !== 'number' || to > from)
 }
 
@@ -2706,6 +2801,12 @@ export function coerce(
       }
     }
     case 'number': {
+      if (
+        entry.nullable &&
+        (value === null || value === '' || value === 'null' || value === 'unlimited')
+      ) {
+        return { value: null }
+      }
       const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
       if (
         typeof number !== 'number' ||
@@ -2713,7 +2814,11 @@ export function coerce(
         (entry.min !== undefined && number < entry.min) ||
         (entry.max !== undefined && number > entry.max)
       ) {
-        return { error: `takes a whole number from ${entry.min} to ${entry.max}` }
+        return {
+          error: entry.nullable
+            ? `takes a whole number from ${entry.min} to ${entry.max}, or null for unlimited`
+            : `takes a whole number from ${entry.min} to ${entry.max}`,
+        }
       }
       return { value: number }
     }

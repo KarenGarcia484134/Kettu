@@ -1,12 +1,19 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { Project, SessionSummary } from '@shared/agent-host'
 import type { BotRequest } from '@shared/bots'
+import { onHost } from '@renderer/lib/host-paths'
 import { countBotHistoricalSessions } from './bots'
 import {
+  activeActivityTree,
+  activeBrowserIdsOf,
+  activeOverviewTree,
   archivedBotMainSessions,
   archivedSessions,
+  botWorkTrees,
+  childSummaries,
   groupSessionTree,
   hasNoProjectSessions,
+  hostGroup,
   localHarnessCounts,
   needsYouSummaries,
   needsYouTree,
@@ -15,7 +22,9 @@ import {
   projectGroupSummaries,
   projectSessionTree,
   projectSummaries,
+  remotePersistedSummaries,
   reorderRowIds,
+  runningByHostKey,
   sessionTree,
   sidebarTabStop,
   sortedSidebarRows,
@@ -238,6 +247,74 @@ describe('sessions store indexing and deduplication', () => {
         projects,
       ),
     ).toEqual({ kind: 'group', key: '/proj/a' })
+  })
+
+  it('单选主机时忽略历史主机头折叠状态，多机视图下仍尊重主机头折叠与焦点', () => {
+    const remoteHostId = '0123456789abcdef0123456789abcdef'
+    const remotePath = onHost(remoteHostId, '/remote/p')
+    const localSession = makeSummary('s-local', { projectPath: '/proj/a', updatedAt: 20 })
+    const remoteSession = makeSummary('s-remote', {
+      projectPath: remotePath,
+      updatedAt: 10,
+    })
+    const byId = { 's-local': localSession, 's-remote': remoteSession }
+    const projects = [
+      { path: '/proj/a', name: 'A', addedAt: 1, missing: false, lastOpenedAt: 20 },
+      { path: remotePath, name: 'R', addedAt: 1, missing: false, lastOpenedAt: 10 },
+    ]
+    const collapsed: Record<string, true> = { [hostGroup(null)]: true }
+
+    // 单选本机（hosts.length === 1）不再渲染主机分组头，应直接展开并命中会话。
+    expect(
+      visibleOrder(
+        {
+          main: { kind: 'session', sessionId: 's-local' },
+          collapsedProjects: collapsed,
+          expandedParents: {},
+          hosts: [null],
+        },
+        byId,
+        projects,
+      ),
+    ).toEqual(['s-local'])
+    expect(
+      sidebarTabStop(
+        {
+          main: { kind: 'session', sessionId: 's-local' },
+          collapsedProjects: collapsed,
+          expandedParents: {},
+          hosts: [null],
+        },
+        byId,
+        projects,
+      ),
+    ).toEqual({ kind: 'session', id: 's-local' })
+
+    // 多机视图（hosts.length > 1）仍渲染可折叠主机头，折叠本机时焦点应落在主机头上。
+    expect(
+      visibleOrder(
+        {
+          main: { kind: 'session', sessionId: 's-local' },
+          collapsedProjects: collapsed,
+          expandedParents: {},
+          hosts: [null, remoteHostId],
+        },
+        byId,
+        projects,
+      ),
+    ).toEqual(['s-remote'])
+    expect(
+      sidebarTabStop(
+        {
+          main: { kind: 'session', sessionId: 's-local' },
+          collapsedProjects: collapsed,
+          expandedParents: {},
+          hosts: [null, remoteHostId],
+        },
+        byId,
+        projects,
+      ),
+    ).toEqual({ kind: 'group', key: hostGroup(null) })
   })
 
   it('treats waiting_background sessions as not actively running in sidebar trees while preserving process running counts', () => {
@@ -628,5 +705,67 @@ describe('session sorting and reordering', () => {
     store.setRegeneratingTitle('s2', true)
     store.setRegeneratingTitle('s2', false)
     expect(useSessionsStore.getState().regeneratingTitles).toEqual({})
+  })
+
+  it('keeps unrelated project lists, bot trees, browser ids, and remote lists stable when a pinned session updates', () => {
+    const store = useSessionsStore.getState()
+    const pinned = makeSummary('pinned-1', {
+      projectPath: '/work/pinned',
+      pinnedAt: 10,
+      status: 'running',
+      updatedAt: 100,
+    })
+    const other = makeSummary('other-1', {
+      projectPath: '/work/other',
+      status: 'ready',
+      updatedAt: 100,
+    })
+    const botWork = makeSummary('bot-work-1', {
+      projectPath: '/work/bot',
+      origin: 'bot_work',
+      bot: { botId: 'bot-1' } as SessionSummary['bot'],
+      status: 'ready',
+      updatedAt: 100,
+    })
+    const child = makeSummary('child-1', {
+      projectPath: '/work/other',
+      parentId: 'other-1',
+      origin: 'subagent',
+    })
+
+    store.setAll([pinned, other, botWork, child])
+    const before = useSessionsStore.getState().byId
+
+    const otherListBefore = projectSummaries(before, '/work/other')
+    const botTreesBefore = botWorkTrees(before)
+    const browserIdsBefore = activeBrowserIdsOf(before)
+    const remoteBefore = remotePersistedSummaries(before)
+    const runningKeyBefore = runningByHostKey(before)
+    const otherChildrenBefore = childSummaries(before, 'other-1')
+    const pinnedTreeBefore = pinnedTree(before)
+    expect(pinnedTreeBefore).toHaveLength(1)
+
+    store.upsert({ ...pinned, updatedAt: 200, title: 'pinned updated' })
+    const after = useSessionsStore.getState().byId
+
+    expect(projectSummaries(after, '/work/other')).toBe(otherListBefore)
+    expect(botWorkTrees(after)).toBe(botTreesBefore)
+    expect(activeBrowserIdsOf(after)).toBe(browserIdsBefore)
+    expect(remotePersistedSummaries(after)).toBe(remoteBefore)
+    expect(runningByHostKey(after)).toBe(runningKeyBefore)
+    expect(childSummaries(after, 'other-1')).toBe(otherChildrenBefore)
+
+    const pinnedTreeAfter = pinnedTree(after)
+    expect(pinnedTreeAfter).not.toBe(pinnedTreeBefore)
+    expect(pinnedTreeAfter[0]!.summary.title).toBe('pinned updated')
+
+    expect(activeActivityTree(after).map((n) => n.summary.id)).toContain('pinned-1')
+    expect(activeOverviewTree(after).map((n) => n.summary.id)).toContain('pinned-1')
+    expect(activeOverviewTree(after).map((n) => n.summary.id)).toContain('bot-work-1')
+
+    store.upsert({ ...pinned, updatedAt: 300, status: 'ready' })
+    const done = useSessionsStore.getState().byId
+    expect(runningByHostKey(done)).toBe('')
+    expect(activeActivityTree(done)).toHaveLength(0)
   })
 })

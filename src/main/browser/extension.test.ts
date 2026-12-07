@@ -1,0 +1,648 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createConnection, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { IDLE_CONTROL } from '@shared/control'
+import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
+import {
+  ExtensionChunkReassembler,
+  NativeFrameDecoder,
+  encodeExtensionFrames,
+  packNativeFrame,
+} from './extension-framing'
+import { ExternalBrowserManager } from './external'
+import type { ExtensionTabRecord } from './extension-server'
+import type { BrowserViews } from './views'
+
+vi.mock('electron', () => ({
+  BrowserWindow: class {},
+  WebContentsView: class {},
+  session: { fromPartition: () => ({}) },
+}))
+vi.mock('@electron-toolkit/utils', () => ({ is: { dev: false } }))
+
+const { BrowserTools } = await import('./tools')
+
+class MockExtensionClient {
+  private socket!: Socket
+  private readonly decoder = new NativeFrameDecoder()
+  private readonly reassembler = new ExtensionChunkReassembler()
+  readonly tabs = new Map<number, ExtensionTabRecord>()
+  readonly attached = new Set<number>()
+  readonly commands: { tabId: number; method: string; params?: Record<string, unknown> }[] = []
+  readonly overlayUpdates: { tabId: number; kind: string }[] = []
+  readonly overlayInjecting: { tabId: number; active: boolean }[] = []
+  readonly receivedStates: unknown[] = []
+  private nextTabId = 100
+  screenshotPayload = 'iVBORw0KGgo='
+
+  async connectUnix(socketPath: string): Promise<void> {
+    this.socket = createConnection(socketPath)
+    await new Promise<void>((resolve, reject) => {
+      this.socket.once('connect', resolve)
+      this.socket.once('error', reject)
+    })
+    this.wireSocket()
+  }
+
+  async connectTcp(port: number, token: string): Promise<void> {
+    this.socket = createConnection({ host: '127.0.0.1', port })
+    await new Promise<void>((resolve, reject) => {
+      this.socket.once('connect', resolve)
+      this.socket.once('error', reject)
+    })
+    this.wireSocket()
+    this.send({ type: 'auth', token })
+  }
+
+  send(msg: object): void {
+    for (const frame of encodeExtensionFrames(msg)) {
+      this.socket.write(packNativeFrame(frame))
+    }
+  }
+
+  hello(instanceId = 'profile-work', profileName = 'Work'): void {
+    this.send({
+      type: 'hello',
+      instanceId,
+      profileName,
+      browserName: 'Google Chrome',
+      browserVersion: '144.0.7500.12',
+      extensionVersion: '0.1.0',
+      extensionId: 'icabonnjfbldjdjdlidaagfclkhgakhe',
+    })
+  }
+
+  close(): void {
+    this.socket?.destroy()
+  }
+
+  private wireSocket(): void {
+    this.socket.on('data', (chunk: Buffer) => {
+      for (const raw of this.decoder.push(chunk)) {
+        const msg = this.reassembler.push(raw) as Record<string, unknown> | null
+        if (!msg) continue
+        if (msg.type === 'stateSync' || msg.type === 'welcome') {
+          this.receivedStates.push(msg.state)
+          continue
+        }
+        if (msg.type === 'ping') {
+          this.send({ type: 'pong', ts: msg.ts })
+          continue
+        }
+        if (msg.type === 'req') {
+          this.handleReq(
+            Number(msg.id),
+            String(msg.method),
+            (msg.params ?? {}) as Record<string, unknown>,
+          )
+        }
+      }
+    })
+  }
+
+  private handleReq(id: number, method: string, params: Record<string, unknown>): void {
+    if (method === 'tabs.list') {
+      this.send({ type: 'reply', id, ok: true, result: { tabs: [...this.tabs.values()] } })
+      return
+    }
+    if (method === 'tabs.create') {
+      const tabId = this.nextTabId++
+      const tab: ExtensionTabRecord = {
+        tabId,
+        windowId: 1,
+        title: 'New Tab',
+        url: String(params.url ?? 'about:blank'),
+        active: true,
+        groupId: 77,
+        inKettuGroup: true,
+      }
+      this.tabs.set(tabId, tab)
+      this.send({ type: 'reply', id, ok: true, result: { tab } })
+      return
+    }
+    if (method === 'tabs.focus') {
+      this.send({ type: 'reply', id, ok: true, result: { ok: true } })
+      return
+    }
+    if (method === 'tabs.close') {
+      const tabId = Number(params.tabId)
+      this.tabs.delete(tabId)
+      this.attached.delete(tabId)
+      this.send({ type: 'reply', id, ok: true, result: { ok: true } })
+      return
+    }
+    if (method === 'cdp.attach') {
+      this.attached.add(Number(params.tabId))
+      this.send({ type: 'reply', id, ok: true, result: { attached: true } })
+      return
+    }
+    if (method === 'cdp.detach') {
+      this.attached.delete(Number(params.tabId))
+      this.send({ type: 'reply', id, ok: true, result: { detached: true } })
+      return
+    }
+    if (method === 'overlay.update') {
+      this.overlayUpdates.push({
+        tabId: Number(params.tabId),
+        kind: String(params.kind ?? 'idle'),
+      })
+      this.send({ type: 'reply', id, ok: true, result: { ok: true } })
+      return
+    }
+    if (method === 'overlay.setInjecting') {
+      this.overlayInjecting.push({
+        tabId: Number(params.tabId),
+        active: params.active === true,
+      })
+      this.send({ type: 'reply', id, ok: true, result: { ok: true } })
+      return
+    }
+    if (method === 'cdp.send') {
+      const tabId = Number(params.tabId)
+      const cdpMethod = String(params.method)
+      const cdpParams = (params.params ?? {}) as Record<string, unknown>
+      this.commands.push({ tabId, method: cdpMethod, params: cdpParams })
+
+      if (cdpMethod === 'Page.navigate') {
+        const url = String(cdpParams.url ?? 'about:blank')
+        const tab = this.tabs.get(tabId)
+        if (tab) {
+          tab.url = url
+          tab.title = `Loaded: ${url}`
+        }
+        this.send({ type: 'reply', id, ok: true, result: { frameId: 'main' } })
+        setTimeout(() => {
+          this.send({
+            type: 'cdpEvent',
+            tabId,
+            method: 'Page.frameNavigated',
+            params: { frame: { id: 'main', url } },
+          })
+          this.send({ type: 'cdpEvent', tabId, method: 'Page.loadEventFired', params: {} })
+        }, 5)
+        return
+      }
+      if (cdpMethod === 'Accessibility.getFullAXTree') {
+        this.send({
+          type: 'reply',
+          id,
+          ok: true,
+          result: {
+            nodes: [
+              {
+                nodeId: '1',
+                role: { value: 'RootWebArea' },
+                name: { value: this.tabs.get(tabId)?.title ?? 'Page' },
+                childIds: ['2'],
+              },
+              {
+                nodeId: '2',
+                role: { value: 'button' },
+                name: { value: 'Continue' },
+                backendDOMNodeId: 42,
+              },
+            ],
+          },
+        })
+        return
+      }
+      if (cdpMethod === 'DOM.resolveNode') {
+        this.send({ type: 'reply', id, ok: true, result: { object: { objectId: 'obj-42' } } })
+        return
+      }
+      if (cdpMethod === 'Runtime.callFunctionOn') {
+        this.send({
+          type: 'reply',
+          id,
+          ok: true,
+          result: { result: { value: { x: 100, y: 60, covered: null, inside: true } } },
+        })
+        return
+      }
+      if (cdpMethod === 'Page.captureScreenshot') {
+        this.send({ type: 'reply', id, ok: true, result: { data: this.screenshotPayload } })
+        return
+      }
+      this.send({ type: 'reply', id, ok: true, result: {} })
+      return
+    }
+    this.send({ type: 'reply', id, ok: false, error: `Unknown method ${method}` })
+  }
+}
+
+function makeFakeViews(): BrowserViews {
+  return {
+    hasWindow: () => true,
+    isReadOnly: () => false,
+    agentTab: () => null,
+    tabContents: () => null,
+    setDriving: vi.fn(),
+    setProject: vi.fn(),
+    setOriginWait: vi.fn(),
+    userTabFor: () => null,
+    allowTab: vi.fn(),
+    readyAgentTab: vi.fn(async () => {}),
+    checkOrigin: vi.fn(async () => 'allow' as const),
+    controlChanged: vi.fn(),
+    acted: vi.fn(),
+  } as unknown as BrowserViews
+}
+
+describe('ExtensionServer + ExternalBrowserManager (MV3 Native Messaging)', () => {
+  const cleanups: (() => Promise<void> | void)[] = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+  })
+
+  async function setup(options?: {
+    transport?: 'unix' | 'tcp'
+    browserSettings?: Partial<SettingsFile['browser']>
+  }) {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-test-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+
+    const settings: SettingsFile = {
+      ...DEFAULT_SETTINGS,
+      browser: {
+        ...DEFAULT_SETTINGS.browser,
+        defaultEngine: 'extension',
+        isolateTabs: true,
+        autoTakeOverOnInteract: true,
+        idleDetach: 'manual',
+        ...options?.browserSettings,
+      },
+    }
+    const views = makeFakeViews()
+    const toolsRef: { current: InstanceType<typeof BrowserTools> | null } = { current: null }
+
+    const onExternalNotice = vi.fn()
+    const external = new ExternalBrowserManager({
+      env: {
+        platform: 'darwin',
+        home: dir,
+        localAppData: null,
+        configHome: null,
+        programFiles: [],
+      },
+      appVersion: '0.1.52',
+      settings: () => settings,
+      control: (sessionId) => toolsRef.current?.control(sessionId) ?? IDLE_CONTROL,
+      isInjecting: (tabId) => toolsRef.current?.isInjecting(tabId) ?? false,
+      gateControl: (sessionId) => toolsRef.current?.gateControl(sessionId) ?? Promise.resolve(),
+      checkOrigin: (sessionId, url) => views.checkOrigin(sessionId, url),
+      watchTarget: (tabId, target) => toolsRef.current!.watch(tabId, target),
+      reattachedTarget: (tabId, target) => toolsRef.current!.reattached(tabId, target),
+      forgetTarget: (tabId) => toolsRef.current!.forgetTab(tabId),
+      dialogOpened: (tabId, type, accepted) =>
+        toolsRef.current!.dialogOpened(tabId, type, accepted),
+      userTakeOver: (sessionId) => toolsRef.current!.takeOver(sessionId),
+      userHandBack: (sessionId) => toolsRef.current!.handBack(sessionId),
+      userAnswerAsk: (sessionId, outcome) => toolsRef.current!.answerAsk(sessionId, outcome),
+      agentTabClosed: (sessionId) => toolsRef.current!.agentTabClosed(sessionId),
+      onSessionState: vi.fn(),
+      onExternalNotice,
+      log: vi.fn(),
+      registerHost: async () => ({
+        hostPath: '/tmp/kettu-browser-host',
+        registeredBrowsers: ['Google Chrome'],
+        error: null,
+      }),
+      extensionServerOptions: {
+        transport: options?.transport ?? 'tcp',
+        socketPath: join(dir, 'browser.sock'),
+        connectFilePath: join(dir, 'browser-host.txt'),
+      },
+    })
+    await external.startExtensionHost()
+    cleanups.push(() => external.shutdown())
+
+    const opened = vi.fn()
+    const tools = new BrowserTools({
+      views,
+      external,
+      controlChanged: vi.fn(),
+      opened,
+      log: vi.fn(),
+    })
+    toolsRef.current = tools
+    return { external, tools, opened, onExternalNotice, server: external.getExtensionServer() }
+  }
+
+  it('rejects unauthenticated TCP connections and accepts authenticated extension with >1 MiB chunked payloads', async () => {
+    const { external, tools, opened, server } = await setup({ transport: 'tcp' })
+    expect(server.port).toBeGreaterThan(0)
+    expect(server.authToken).toBeTruthy()
+
+    // Wrong token must immediately close the socket.
+    const bad = createConnection({ host: '127.0.0.1', port: server.port! })
+    const closed = new Promise<boolean>((resolve) => bad.once('close', () => resolve(true)))
+    bad.write(packNativeFrame({ type: 'auth', token: 'wrong-token' }))
+    expect(await closed).toBe(true)
+
+    // Authenticated extension connects cleanly and transfers a > 1.4 MiB chunked screenshot.
+    const ext = new MockExtensionClient()
+    ext.tabs.set(1, {
+      tabId: 1,
+      windowId: 1,
+      title: 'Private Inbox',
+      url: 'https://mail.google.com',
+      active: false,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    const ping = await external.pingExtensionInstance('prof-work')
+    expect(ping.ok).toBe(true)
+
+    // Private tab must stay hidden from browser_tabs(list).
+    const emptyList = await tools.call(1, 's1', 'browser_tabs', { action: 'list' })
+    expect('result' in emptyList && emptyList.result.value.tabs).toEqual([])
+    expect(external.sessionState('s1').privateTabCount).toBe(1)
+
+    // Navigate creates a tab inside the orange Kettu tab group without auto-opening Kettu's side panel.
+    const nav = await tools.call(2, 's1', 'browser_navigate', {
+      url: 'https://dashboard.stripe.com/invoices',
+    })
+    expect('result' in nav).toBe(true)
+    expect(opened).not.toHaveBeenCalled()
+    const state = external.sessionState('s1')
+    expect(state.tabs).toHaveLength(1)
+    expect(state.tabs[0].inKettuGroup).toBe(true)
+
+    // Send a > 1.4 MiB screenshot reply that MUST traverse 768 KiB chunking end-to-end.
+    const bigBase64 = Buffer.alloc(1_100_000, 0x42).toString('base64')
+    ext.screenshotPayload = bigBase64
+    const target = external.tabTarget(state.tabs[0].id)!
+    const shot = await target.sendCommand<{ data: string }>('Page.captureScreenshot', {
+      format: 'png',
+    })
+    expect(shot.data).toBe(bigBase64)
+  })
+
+  it('handles popup shareTab, strict explicit takeover/handBack gating, input pass-through, replaced_with_devtools, and immediate idle detach', async () => {
+    const { external, tools, server } = await setup({
+      transport: 'tcp',
+      browserSettings: { idleDetach: 'immediate' },
+    })
+
+    const ext = new MockExtensionClient()
+    ext.tabs.set(55, {
+      tabId: 55,
+      windowId: 1,
+      title: 'GitHub Pull Requests',
+      url: 'https://github.com/KettuAI/Kettu/pulls',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    external.setSessionEngine('s1', 'extension')
+
+    // 用户在扩展弹窗点击「共享此标签给 Kettu」。
+    ext.send({ type: 'userAction', action: 'shareTab', tabId: 55 })
+    await vi.waitFor(() => {
+      expect(external.sessionState('s1').tabs.some((t) => t.shared)).toBe(true)
+    })
+
+    // 智能体开始操作共享标签 -> 控制权进入 agent 锁定态。
+    const snap = await tools.call(1, 's1', 'browser_snapshot', {})
+    expect('result' in snap).toBe(true)
+    expect(tools.control('s1').kind).toBe('agent')
+
+    // 旧版扩展上报的 userInteract 不再自动抢走控制权，防止异步竞态自踢。
+    ext.send({ type: 'userInteract', tabId: 55 })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(tools.control('s1').kind).toBe('agent')
+
+    // 智能体执行点击时成对调用 overlay.setInjecting(true / false) 瞬时穿透护盾。
+    ext.overlayInjecting.length = 0
+    const clickRes = await tools.call(2, 's1', 'browser_click', { ref: 'e1' })
+    expect('result' in clickRes).toBe(true)
+    expect(ext.overlayInjecting.filter((e) => e.active).length).toBeGreaterThan(0)
+    expect(ext.overlayInjecting.filter((e) => e.active).length).toBe(
+      ext.overlayInjecting.filter((e) => !e.active).length,
+    )
+
+    // 只有用户显式点击「接管（takeOver）」才切入用户接管态并立即冻结智能体。
+    ext.send({ type: 'userAction', action: 'takeOver', tabId: 55 })
+    await vi.waitFor(() => {
+      expect(tools.control('s1').kind).toBe('you')
+    })
+
+    // 用户接管并断开调试（例如打开了 DevTools）期间，智能体新调用不得偷偷重新 attach。
+    ext.attached.delete(55)
+    ext.send({ type: 'debuggerDetached', tabId: 55, reason: 'replaced_with_devtools' })
+    let blockedResolved = false
+    const pendingCall = tools.call(3, 's1', 'browser_snapshot', {}).then((res) => {
+      blockedResolved = true
+      return res
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(blockedResolved).toBe(false)
+    expect(ext.attached.has(55)).toBe(false)
+
+    // 用户点击「交还（handBack）」后，才重新附加调试器并继续完成挂起的调用。
+    ext.send({ type: 'userAction', action: 'handBack', tabId: 55 })
+    await vi.waitFor(() => {
+      expect(tools.control('s1').kind).toBe('agent')
+    })
+    const afterHandBack = await pendingCall
+    expect('result' in afterHandBack).toBe(true)
+    expect(ext.attached.has(55)).toBe(true)
+
+    // 回合结束且配置 immediate 空闲断开时，自动发送 cdp.detach 消除顶部调试提示条。
+    tools.turnEnded('s1')
+    await vi.waitFor(() => {
+      expect(ext.attached.size).toBe(0)
+    })
+
+    // 下一回合调用自动无缝重连调试器。
+    const snap2 = await tools.call(4, 's1', 'browser_snapshot', {})
+    expect('result' in snap2).toBe(true)
+    expect(ext.attached.has(55)).toBe(true)
+    expect(tools.control('s1').kind).toBe('agent')
+
+    // 用户打开 Chrome DevTools 触发 replaced_with_devtools，优雅切入用户接管态。
+    ext.attached.delete(55)
+    ext.send({ type: 'debuggerDetached', tabId: 55, reason: 'replaced_with_devtools' })
+    await vi.waitFor(() => {
+      expect(tools.control('s1').kind).toBe('you')
+    })
+  })
+
+  it('auto-switches a focused builtin/autoconnect session to extension on popup shareTab', async () => {
+    const { external, tools, onExternalNotice, server } = await setup({
+      transport: 'tcp',
+      browserSettings: { defaultEngine: 'builtin' },
+    })
+
+    const ext = new MockExtensionClient()
+    ext.tabs.set(88, {
+      tabId: 88,
+      windowId: 1,
+      title: 'LINUX DO Topic',
+      url: 'https://linux.do/t/topic/3187222/133',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-main', 'Default')
+
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    // 模拟桌面端当前正打开一个尚未启用外部浏览器的普通对话（默认仍为 builtin）。
+    external.setActiveSession({
+      sessionId: 's-chat',
+      title: '排查浏览器共享',
+      agentName: 'Claude',
+      readOnly: false,
+    })
+
+    // 扩展弹窗点击「共享此标签给 Kettu」：即使会话从未切过引擎，也能自动切至 extension 并共享成功。
+    ext.send({ type: 'userAction', action: 'shareTab', tabId: 88 })
+    await vi.waitFor(() => {
+      expect(external.engineOf('s-chat')).toBe('extension')
+      expect(external.sessionState('s-chat').tabs.some((t) => t.shared)).toBe(true)
+    })
+
+    // 桌面端推送给扩展的 stateSync 应带会话标题、已共享标签 ID 与成功反馈。
+    const latestState = ext.receivedStates.at(-1) as Record<string, unknown>
+    expect(latestState.sessionId).toBe('s-chat')
+    expect(latestState.sessionTitle).toBe('排查浏览器共享')
+    expect(latestState.sharedTabIds).toEqual([88])
+    expect((latestState.actionFeedback as { kind?: string } | null)?.kind).toBe('ok')
+    expect(onExternalNotice).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'shared', sessionId: 's-chat', tabTitle: 'LINUX DO Topic' }),
+    )
+
+    // 直接发起对话调用 browser_snapshot，应直接读取已共享的桌面浏览器标签。
+    const snap = await tools.call(1, 's-chat', 'browser_snapshot', {})
+    expect('result' in snap).toBe(true)
+  })
+
+  it('stages popup shareTab when no regular session is focused, supports revoke, and auto-claims on next session', async () => {
+    const { external, tools, onExternalNotice, server } = await setup({
+      transport: 'tcp',
+      browserSettings: { defaultEngine: 'autoconnect' },
+    })
+
+    const ext = new MockExtensionClient()
+    ext.tabs.set(91, {
+      tabId: 91,
+      windowId: 1,
+      title: 'Signed-in Dashboard',
+      url: 'https://app.example.com/dashboard',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-main', 'Default')
+
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    // 模拟桌面端停在新建会话页（尚无 sessionId）。
+    external.setActiveSession(null)
+
+    ext.send({ type: 'userAction', action: 'shareTab', tabId: 91 })
+    await vi.waitFor(() => {
+      const latest = ext.receivedStates.at(-1) as Record<string, unknown> | undefined
+      expect(latest?.pendingShare).toBe(true)
+      expect(latest?.sharedTabIds).toEqual([91])
+    })
+    expect(onExternalNotice).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'pending-shared', sessionId: null }),
+    )
+
+    // 先验证待绑定态下点击收回能够清空暂存。
+    ext.send({ type: 'userAction', action: 'revokeTab', tabId: 91 })
+    await vi.waitFor(() => {
+      const latest = ext.receivedStates.at(-1) as Record<string, unknown> | undefined
+      expect(latest?.pendingShare).toBe(false)
+      expect(latest?.sharedTabIds).toEqual([])
+    })
+
+    // 再次暂存，随后直接通过新会话触发浏览器工具调用，自动认领并切到 extension 引擎。
+    ext.send({ type: 'userAction', action: 'shareTab', tabId: 91 })
+    await vi.waitFor(() => {
+      expect(external.hasPendingSharedTabs()).toBe(true)
+    })
+
+    const snap = await tools.call(1, 's-new', 'browser_snapshot', {})
+    expect('result' in snap).toBe(true)
+    expect(external.engineOf('s-new')).toBe('extension')
+    expect(external.sessionState('s-new').tabs.some((t) => t.shared)).toBe(true)
+    expect(external.hasPendingSharedTabs()).toBe(false)
+  })
+
+  it('rejects popup shareTab with explicit error feedback when focused on an isolated Bot work session', async () => {
+    const { external, onExternalNotice, server } = await setup({ transport: 'tcp' })
+
+    const ext = new MockExtensionClient()
+    ext.tabs.set(99, {
+      tabId: 99,
+      windowId: 1,
+      title: 'Private Console',
+      url: 'https://console.example.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-main', 'Default')
+
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    external.setActiveSession({
+      sessionId: 'bot-work-1',
+      title: 'Bot Task',
+      agentName: 'Bot',
+      readOnly: true,
+    })
+
+    ext.send({ type: 'userAction', action: 'shareTab', tabId: 99 })
+    await vi.waitFor(() => {
+      const latest = ext.receivedStates.at(-1) as Record<string, unknown> | undefined
+      const fb = latest?.actionFeedback as { kind?: string; code?: string } | null | undefined
+      expect(fb?.kind).toBe('error')
+      expect(fb?.code).toBe('bot_isolated')
+    })
+    expect(external.sessionState('bot-work-1').tabs).toHaveLength(0)
+    expect(onExternalNotice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'rejected',
+        sessionId: 'bot-work-1',
+        reason: 'bot-isolated',
+      }),
+    )
+  })
+})

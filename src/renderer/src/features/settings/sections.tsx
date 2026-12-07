@@ -34,6 +34,7 @@ import {
   THOUGHT_EXPAND_MODES,
   ZOOM_LEVELS,
   stepZoom,
+  type EffortControl as EffortControlStyle,
   type LightModel,
   type SettingsFile,
   type ThinkingTranslationModel,
@@ -85,6 +86,7 @@ import { readFirstOptions } from '@renderer/features/session/new-session/prepare
 import { agentKey, optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName, isInstalled, menuAgents, usableAgents } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
+import { useSettingsStore } from '@renderer/stores/settings'
 import { useOtherHost } from '@renderer/stores/hosts'
 import { moveBoardPlacement } from '@renderer/features/shell/open-surfaces'
 import { setNewSessionBoardMode, useViewStore } from '@renderer/stores/view'
@@ -264,6 +266,37 @@ function formatAgentList(names: readonly string[], locale: string): string {
   }
 }
 
+// 共享按 hostId 去重的轻量模型智能体读取，避免设置页内多个控件并发重复发起 agents.lightAgents IPC。
+const lightAgentsCache = new Map<string, { at: number; list: LightAgent[] }>()
+const lightAgentsInFlight = new Map<string, Promise<LightAgent[]>>()
+const LIGHT_AGENTS_TTL_MS = 5_000
+
+function fetchLightAgentsOnce(
+  hostId: string | null,
+  request: ReturnType<typeof useHostScope>['request'],
+  force = false,
+): Promise<LightAgent[]> {
+  const key = hostId ?? ''
+  if (!force) {
+    const cached = lightAgentsCache.get(key)
+    if (cached && Date.now() - cached.at < LIGHT_AGENTS_TTL_MS) {
+      return Promise.resolve(cached.list)
+    }
+    const existing = lightAgentsInFlight.get(key)
+    if (existing) return existing
+  }
+  const run = request('agents.lightAgents', undefined)
+    .then(({ agents }) => {
+      lightAgentsCache.set(key, { at: Date.now(), list: agents })
+      return agents
+    })
+    .finally(() => {
+      if (lightAgentsInFlight.get(key) === run) lightAgentsInFlight.delete(key)
+    })
+  lightAgentsInFlight.set(key, run)
+  return run
+}
+
 /** Loads hidden-capable agents on the scoped host and tracks any filtered-out enabled agents. */
 function useLightModelAgents() {
   const { t, i18n } = useTranslation('settings')
@@ -284,8 +317,8 @@ function useLightModelAgents() {
   const load = useCallback(
     (models: boolean) => {
       const seq = ++loadSeq.current
-      void request('agents.lightAgents', undefined).then(
-        ({ agents: list }) => {
+      void fetchLightAgentsOnce(hostId, request, models).then(
+        (list) => {
           if (loadSeq.current !== seq) return
           setAgentsState({ status: 'loaded', list })
           if (models) for (const agent of list) void readFirstOptions(hostId, agent.agentId)
@@ -1113,8 +1146,16 @@ export function ReduceMotion() {
 
 export function EffortControl() {
   const { t } = useTranslation('settings')
-  const value = useSettings().appearance.effortControl
-  const [apply, error] = useApply()
+  // 外观页归属本端窗口（桌面端改本机并广播给 Web 端，Web 端经 WebSettings 与主机双向同步），避免受 HostPicker 影响
+  const value = useSettingsStore((s) => s.settings.appearance.effortControl)
+  const [error, setError] = useState<string | null>(null)
+  const apply = (effortControl: EffortControlStyle) => {
+    setError(null)
+    useSettingsStore
+      .getState()
+      .update({ appearance: { effortControl } })
+      .catch((e: unknown) => setError(errorMessage(e)))
+  }
   return (
     <>
       <ControlError error={error} />
@@ -1125,7 +1166,22 @@ export function EffortControl() {
           { value: 'dial', label: t('appearance.effortControl.dial') },
           { value: 'segments', label: t('appearance.effortControl.segments') },
         ]}
-        onChange={(v) => apply({ appearance: { effortControl: v } })}
+        onChange={apply}
+      />
+    </>
+  )
+}
+
+export function AlwaysOnTop({ label }: { label: string }) {
+  const checked = useSettings().appearance.alwaysOnTop
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={label}
+        checked={checked}
+        onChange={(v) => apply({ appearance: { alwaysOnTop: v } })}
       />
     </>
   )

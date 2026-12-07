@@ -275,6 +275,133 @@ describe('message chunks', () => {
     const { entries } = run([part('**A**'), part('**B**')], { replaying: true })
     expect(entries.map((e) => (e.kind === 'thought' ? e.markdown : null))).toEqual(['**A****B**'])
   })
+
+  it('merges interleaved message and thought chunks without messageId within one model step', () => {
+    const thought = (value: string): SessionUpdate => ({
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: value },
+    })
+    const { entries, scope } = run([
+      thought('Let me write '),
+      text('First'),
+      thought('the answer.'),
+      text(' second'),
+    ])
+    expect(entries).toEqual([
+      expect.objectContaining({
+        kind: 'thought',
+        markdown: 'Let me write the answer.',
+        streaming: false,
+        durationMs: 200,
+      }),
+      expect.objectContaining({
+        kind: 'agent',
+        markdown: 'First second',
+        streaming: true,
+      }),
+    ])
+    expect(scope.thoughts.size).toBe(0)
+
+    // Interleaving that starts with prose before thought chunks still keeps one pair of entries.
+    const reverse = run([text('Start'), thought('Think A'), text(' end'), thought(' B')])
+    expect(reverse.entries).toEqual([
+      expect.objectContaining({
+        kind: 'agent',
+        markdown: 'Start end',
+        streaming: true,
+      }),
+      expect.objectContaining({
+        kind: 'thought',
+        markdown: 'Think A B',
+        streaming: false,
+        durationMs: 200,
+      }),
+    ])
+    expect(reverse.scope.thoughts.size).toBe(0)
+  })
+
+  it('does not merge message or thought chunks across a tool call or after a finalized reply', () => {
+    const thought = (value: string): SessionUpdate => ({
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: value },
+    })
+    const acrossTool = run([
+      thought('Step 1'),
+      text('Before tool'),
+      { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read' },
+      thought('Step 2'),
+      text('After tool'),
+    ])
+    expect(
+      acrossTool.entries.map((e) =>
+        e.kind === 'thought' || e.kind === 'agent' ? [e.kind, e.markdown] : [e.kind, e.id],
+      ),
+    ).toEqual([
+      ['thought', 'Step 1'],
+      ['agent', 'Before tool'],
+      ['tool', 't:t1'],
+      ['thought', 'Step 2'],
+      ['agent', 'After tool'],
+    ])
+
+    // Finalizing the active reply (e.g. pausing for background work) prevents later chunks from
+    // appending to the pre-pause thought or reply.
+    const beforePause = run([thought('Before pause'), text('Paused reply')])
+    const agentEntry = beforePause.entries[1]!
+    const pausedThread = applyPatches(beforePause.thread, [
+      { op: 'entry.update', id: agentEntry.id, changes: { streaming: false } },
+    ])
+    const afterPause = run([thought('After pause'), text('Resumed reply')], {
+      thread: pausedThread,
+      scope: beforePause.scope,
+    })
+    expect(
+      afterPause.entries.map((e) =>
+        e.kind === 'thought' || e.kind === 'agent' ? [e.kind, e.markdown] : [e.kind, e.id],
+      ),
+    ).toEqual([
+      ['thought', 'Before pause'],
+      ['agent', 'Paused reply'],
+      ['thought', 'After pause'],
+      ['agent', 'Resumed reply'],
+    ])
+  })
+
+  it('drops leading whitespace-only chunks while keeping newlines inside an active message', () => {
+    const thought = (value: string): SessionUpdate => ({
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: value },
+    })
+    const mid = run([text('\n'), thought('  \n\n'), thought('Plan'), text('\n\n')])
+    expect(mid.entries).toEqual([
+      expect.objectContaining({ kind: 'thought', markdown: 'Plan', streaming: true }),
+    ])
+    expect(mid.scope.thoughts.size).toBe(1)
+
+    const done = run([text('Hello'), text('\n\n'), text('World')], {
+      thread: mid.thread,
+      scope: mid.scope,
+    })
+    expect(done.entries).toEqual([
+      expect.objectContaining({ kind: 'thought', markdown: 'Plan', streaming: false }),
+      expect.objectContaining({ kind: 'agent', markdown: 'Hello\n\nWorld', streaming: true }),
+    ])
+  })
+
+  it('merges interleaved chunks without messageId and drops leading whitespace during replay', () => {
+    const thought = (value: string): SessionUpdate => ({
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: value },
+    })
+    const { entries } = run(
+      [text('\n'), thought('A '), text('Hello '), thought('B'), text('world')],
+      { replaying: true },
+    )
+    expect(entries).toEqual([
+      expect.objectContaining({ kind: 'thought', markdown: 'A B', streaming: false }),
+      expect.objectContaining({ kind: 'agent', markdown: 'Hello world', streaming: false }),
+    ])
+  })
 })
 
 describe('user message chunks', () => {
@@ -1045,6 +1172,26 @@ describe("Kettu's memory in an agent's title", () => {
     expect(titled('Fix the build errors').thread.session.title).toBe('Fix the build errors')
     expect(titled(null).effects).toEqual([{ kind: 'title', title: null }])
   })
+
+  it('ignores LLM-summarized preamble titles like "Kettu Memory Guide" (#4276)', () => {
+    const { thread, effects } = titled('Kettu Memory Guide')
+    expect(thread.session.title).toBeNull()
+    expect(effects).toEqual([])
+
+    // 若用户本人的第一条消息提到了 Kettu，则不误杀。
+    const genuine = run(
+      [
+        {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'Revise Kettu memory guide' },
+        },
+        { sessionUpdate: 'session_info_update', title: 'Kettu Memory Guide' },
+      ],
+      { replaying: true },
+    )
+    expect(genuine.thread.session.title).toBe('Kettu Memory Guide')
+    expect(genuine.effects).toEqual([{ kind: 'title', title: 'Kettu Memory Guide' }])
+  })
 })
 
 describe('notices and compactions', () => {
@@ -1368,6 +1515,15 @@ describe('extensions and helpers', () => {
     expect(mapReportedAuthStatus({ state: 'unauthenticated', accounts: [] })).toEqual({
       state: 'unauthenticated',
       account: null,
+    })
+    expect(
+      mapReportedAuthStatus({
+        state: 'authenticated',
+        accounts: [{ login: 'octocat', email: 'octocat@github.com', active: true }],
+      }),
+    ).toEqual({
+      state: 'authenticated',
+      account: { kind: 'account', label: 'octocat', email: 'octocat@github.com' },
     })
     expect(mapReportedAuthStatus({ state: 'unexpected' })).toBeNull()
   })

@@ -40,6 +40,7 @@
     "window": "Window",
     "minimize": "Minimize",
     "zoom": "Zoom",
+    "alwaysOnTop": "Always on Top",
     "bringAllToFront": "Bring All to Front",
     "help": "Help",
     "reportProblem": "Report a Problem…"
@@ -58,7 +59,9 @@
     "exportTheme": "Export Theme",
     "exportConversation": "Export Conversation",
     "exportUsage": "Export Usage",
+    "exportBot": "Export Bot",
     "chooseAgentFolder": "Choose Agent Folder",
+    "chooseMcpbFile": "Choose MCP Bundle (.mcpb)",
     "chooseTokenFile": "Choose Antigravity Token File",
     "chooseEditor": "Choose Editor",
     "chooseSshKey": "Choose SSH Key File"

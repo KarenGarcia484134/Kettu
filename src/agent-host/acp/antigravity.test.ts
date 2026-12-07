@@ -58,6 +58,7 @@ function connect(
   const prompted: string[] = []
   const opened: { method: string; meta: unknown }[] = []
   const closed: string[] = []
+  const closedWithMeta: { sessionId: string; meta: unknown }[] = []
   const accounts: string[] = []
   const signIns: (string | null)[] = []
   const configs: { sessionId: string; configId: string; value: unknown }[] = []
@@ -67,11 +68,14 @@ function connect(
       protocolVersion: 1,
       agentCapabilities: {
         loadSession: true,
-        sessionCapabilities: { resume: {}, close: {}, load: {}, list: {} },
+        sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} },
         auth: { logout: {} },
         _meta: {
           antigravity: { tier: true, ...(declared ? { systemPrompt: { append: true } } : {}) },
         },
+      },
+      _meta: {
+        'sh.kettu/session-args': ['--app-data-dir'],
       },
       agentInfo: { name: 'Antigravity ACP Server', version },
       authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
@@ -80,6 +84,10 @@ function connect(
       opened.push({ method: 'new', meta: ctx.params._meta })
       const tier = tiers.length > 0 ? tiers.shift()! : TIER
       return { sessionId: `s-${++next}`, _meta: tier ? { antigravity: { tier } } : {} }
+    })
+    .onRequest(methods.agent.session.fork, (ctx) => {
+      opened.push({ method: 'fork', meta: ctx.params._meta })
+      return { sessionId: `f-${++next}` }
     })
     .onRequest(methods.agent.session.load, (ctx) => {
       opened.push({ method: 'load', meta: ctx.params._meta })
@@ -96,6 +104,7 @@ function connect(
     })
     .onRequest(methods.agent.session.close, (ctx) => {
       closed.push(ctx.params.sessionId)
+      closedWithMeta.push({ sessionId: ctx.params.sessionId, meta: ctx.params._meta })
       return {}
     })
     .onRequest(methods.agent.session.setConfigOption, (ctx) => {
@@ -116,7 +125,7 @@ function connect(
     name: 'Google Antigravity',
     ...extra,
   })
-  return { connection, prompted, closed, accounts, signIns, configs, opened }
+  return { connection, prompted, closed, closedWithMeta, accounts, signIns, configs, opened }
 }
 
 /** A session's thread, with every permission request allowed once; `files` are the project's. */
@@ -912,6 +921,76 @@ describe("agy's ACP mode", () => {
     const shown = await connection.newSession('/repo')
     await connection.prompt(shown.sessionId, [{ type: 'text', text: 'hi' }])
     expect(prompted).toEqual([shown.sessionId])
+    connection.close()
+  })
+
+  it('1.5.19+ 对未提问隐藏会话仅 close，对已提问隐藏会话与隐藏 fork 等待退出后静默清理', async () => {
+    const cleaned: string[] = []
+    const order: string[] = []
+    const { connection, closedWithMeta, opened } = connect(
+      '1.5.25',
+      async (client, sessionId) => {
+        await client.notify(methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'side answer' },
+          },
+        })
+      },
+      [],
+      true,
+      'end_turn',
+      {
+        agyAppDataDir: async (id) => (id === 'ide-main' ? 'antigravity' : 'antigravity-cli'),
+        agyCleaner: async (id) => {
+          cleaned.push(id)
+          order.push(`clean:${id}`)
+        },
+      },
+    )
+    await connection.initialize('1.0.0')
+    expect(connection.unpromptedSessions).toBe(true)
+    expect(connection.hiddenSessions).toBe(true)
+
+    // 1. 未提问的 options 隐藏会话：只 close，不触发额外 CLI 清理。
+    const opts = await connection.newSession('/tmp', { hidden: 'options' })
+    await connection.removeHidden(opts.sessionId, () => {})
+    expect(closedWithMeta.at(-1)).toEqual({ sessionId: opts.sessionId, meta: undefined })
+    expect(cleaned).toEqual([])
+
+    // 2. 已提问的 hidden 侧聊会话：先带 wait-exit 关闭 worker，再执行清理。
+    const hidden = await connection.newSession('/tmp', { hidden: 'side' })
+    expect(await connection.collect(hidden.sessionId, 'quick question')).toEqual(['side answer'])
+    await connection.removeHidden(hidden.sessionId, () => {})
+    expect(closedWithMeta.at(-1)).toEqual({
+      sessionId: hidden.sessionId,
+      meta: { 'sh.kettu/wait-exit': true },
+    })
+    expect(cleaned).toEqual([hidden.sessionId])
+
+    // 3. 默认 CLI 会话的隐藏 fork：fork -> collect -> 带 wait-exit 关闭并清理。
+    const main = await connection.newSession('/repo')
+    const forked = await connection.forkSession(main.sessionId, '/repo', { hidden: 'side' })
+    expect(await connection.collect(forked.sessionId, 'btw?')).toEqual(['side answer'])
+    await connection.removeHidden(forked.sessionId, () => {})
+    expect(closedWithMeta.at(-1)).toEqual({
+      sessionId: forked.sessionId,
+      meta: { 'sh.kettu/wait-exit': true },
+    })
+    expect(cleaned).toEqual([hidden.sessionId, forked.sessionId])
+    expect(order).toEqual([`clean:${hidden.sessionId}`, `clean:${forked.sessionId}`])
+
+    // 4. 非默认 IDE 数据目录会话：隐藏 fork 拒绝并交由上层降级；用户显式 fork 透传 --app-data-dir。
+    await expect(connection.forkSession('ide-main', '/repo', { hidden: 'side' })).rejects.toThrow(
+      /default antigravity-cli store/,
+    )
+    const userFork = await connection.forkSession('ide-main', '/repo')
+    expect(userFork.sessionId).toMatch(/^f-/)
+    expect(opened.at(-1)).toEqual({
+      method: 'fork',
+      meta: { 'sh.kettu/session-args': { '--app-data-dir': 'antigravity' } },
+    })
     connection.close()
   })
 })
@@ -1872,7 +1951,7 @@ describe("agy's commands that outlive their turn", () => {
         summary: null,
         entryId: 't:call-1',
         stopCapability: 'process_tree',
-        outputReadable: false,
+        outputReadable: true,
       },
     ])
     expect(thread.last('backgroundRunning')).toMatchObject({ running: true, listed: false })
@@ -3462,6 +3541,55 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
     agy.connection.close()
   })
 
+  it('keeps interleaved thought chunks from splitting the reply or flushing the trailing suggestion marker', async () => {
+    const agy = markerAgy()
+    await agy.connection.initialize('1.0.0')
+    const { sessionId } = await agy.connection.newSession('/repo')
+    const base = threadTarget()
+    agy.connection.register(sessionId, base.target)
+
+    const turn = agy.connection.prompt(sessionId, text('summarize'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(1))
+
+    for (const part of [
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning ' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Answer part 1' } },
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'more details.' } },
+      {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: ' part 2.\n<!--ket' },
+      },
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: ' final check.' } },
+      {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'tu-next: Check tests-->' },
+      },
+    ]) {
+      await agy.notify(part)
+      for (const md of agentMarkdowns(base)) {
+        expect(md).not.toContain('<!--')
+        expect(md).not.toContain('kettu-next')
+      }
+    }
+
+    agy.end()
+    const result = await turn
+    expect(
+      base
+        .entries()
+        .map((entry) =>
+          entry.kind === 'thought' || entry.kind === 'agent'
+            ? [entry.kind, entry.markdown]
+            : [entry.kind, entry.id],
+        ),
+    ).toEqual([
+      ['thought', 'Planning more details. final check.'],
+      ['agent', 'Answer part 1 part 2.'],
+    ])
+    expect(result.markerSuggestion).toEqual({ text: 'Check tests', status: 'hit' })
+    agy.connection.close()
+  })
+
   it('flushes non-marker held text and discards partial markers without suggestions on cancel or error', async () => {
     const agy = markerAgy()
     await agy.connection.initialize('1.0.0')
@@ -4569,7 +4697,7 @@ describe("agy's steered /compact and error notices", () => {
         id: 'bg-dev-1',
         status: 'running',
         stopCapability: 'process_tree',
-        outputReadable: false,
+        outputReadable: true,
       },
     ])
 
@@ -4587,5 +4715,94 @@ describe("agy's steered /compact and error notices", () => {
       },
     ])
     connection.close()
+  })
+
+  it('reads live and paginated agy background command logs from .system_generated/tasks via taskOutput and taskLog', async () => {
+    const fs = await import('node:fs/promises')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const { pathToFileURL } = await import('node:url')
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'kettu-agy-conn-log-'))
+    let logFile = ''
+
+    try {
+      const { connection } = connect(
+        '1.5.18',
+        async (client, sessionId) => {
+          const tasksDir = path.join(
+            fakeHome,
+            '.gemini',
+            'antigravity-cli',
+            'brain',
+            sessionId,
+            '.system_generated',
+            'tasks',
+          )
+          await fs.mkdir(tasksDir, { recursive: true })
+          logFile = path.join(tasksDir, 'task-88.log')
+          const lines = Array.from(
+            { length: 90 },
+            (_, i) => `CompileSwift normal arm64 File${String(i + 1).padStart(3, '0')}.swift\n`,
+          ).join('')
+          await fs.writeFile(logFile, lines, 'utf8')
+
+          await client.notify(
+            methods.client.session.update,
+            update(sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'watch-build-1',
+              name: 'run_command',
+              title: 'Run run_command',
+              status: 'in_progress',
+              rawInput: {
+                CommandLine: 'xcodebuild -scheme Kettu build',
+                toolSummary: 'Build Kettu Release',
+                NotificationTimeoutSeconds: 120,
+                WaitMsBeforeAsync: 500,
+              },
+              content: [
+                {
+                  type: 'content',
+                  content: {
+                    type: 'text',
+                    text: `Tool is running as a background task with task id: ${sessionId}/task-88\nTask logs are available at: ${pathToFileURL(logFile).href}`,
+                  },
+                },
+              ],
+            } as unknown as SessionUpdate),
+          )
+        },
+        [],
+        true,
+        'end_turn',
+        { home: fakeHome },
+      )
+
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      await connection.prompt(sessionId, text('build release'))
+
+      const tail = await connection.taskLog!(sessionId, 'watch-build-1', { maxBytes: 1024 })
+      expect(tail.hasEarlier).toBe(true)
+      expect(tail.output).toContain('File090.swift')
+      expect(tail.logPath).toContain('task-88.log')
+
+      const earlier = await connection.taskLog!(sessionId, 'watch-build-1', {
+        maxBytes: 1024,
+        beforeOffset: tail.startOffset,
+      })
+      expect(earlier.endOffset).toBe(tail.startOffset)
+      expect(earlier.output).toContain('CompileSwift normal arm64')
+
+      const preview = await connection.taskOutput!(sessionId, 'watch-build-1')
+      expect(preview.output).toContain('File090.swift')
+
+      connection.close()
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true })
+    }
   })
 })

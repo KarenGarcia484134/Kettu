@@ -38,6 +38,7 @@ describe('tray preload contract', () => {
     expect(Object.keys(api).sort()).toEqual([
       'agents',
       'client',
+      'island',
       'platform',
       'remote',
       'settings',
@@ -50,6 +51,7 @@ describe('tray preload contract', () => {
     expect((api.settings as Record<string, unknown>).update).toBeUndefined()
     expect(ipcListeners.has('host-sessions:port')).toBe(false)
     expect(ipcSend).not.toHaveBeenCalledWith('host-sessions:connect')
+    expect((api.island as Record<string, unknown>).retry).toBeUndefined()
   })
 
   it('wires tray.hostAgents and tray.onHostAgentsChanged to the dedicated read-only channels', async () => {
@@ -99,5 +101,15 @@ describe('tray preload contract', () => {
       listener({}, null)
     }
     expect(hiddenCalls).toBe(1)
+  })
+
+  it('wires tray.saveWidgets to the tray:save-widgets channel', async () => {
+    const items = [
+      { kind: 'new-session' as const, size: '4x1' as const },
+      { kind: 'usage' as const, size: '2x2' as const },
+    ]
+    ipcInvoke.mockResolvedValueOnce(undefined)
+    await expect(exposed.api!.tray.saveWidgets(items)).resolves.toBeUndefined()
+    expect(ipcInvoke).toHaveBeenCalledWith('tray:save-widgets', items)
   })
 })

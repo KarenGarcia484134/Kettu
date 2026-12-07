@@ -94,7 +94,7 @@ jobs:
           pnpm exec vitest run
           src/agent-host/cockpit-accounts/index.test.ts
           src/agent-host/cockpit-accounts/ledger.test.ts
-          src/agent-host/cockpit-account-switch.test.ts
+          src/agent-host/integration/cockpit-account-switch.test.ts
           src/agent-host/quosparr/index.test.ts
           src/agent-host/validate.test.ts
           src/main/settings.test.ts

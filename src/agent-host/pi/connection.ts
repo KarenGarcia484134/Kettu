@@ -1019,9 +1019,10 @@ export class PiConnection implements AgentConnection {
     if (session) this.syncExtensionUi(session, target)
   }
 
-  unregister(sessionId: string, target?: SessionTarget): void {
+  unregister(sessionId: string, target?: SessionTarget, options?: { unload?: boolean }): void {
     if (target && this.targets.get(sessionId) !== target) return
     this.targets.delete(sessionId)
+    if (options?.unload) return
     this.unregistered.add(sessionId)
   }
 
@@ -1157,7 +1158,10 @@ export class PiConnection implements AgentConnection {
     ])
     session.models = Array.isArray(models?.models) ? models.models : []
     session.levels = Array.isArray(levels?.levels) ? levels.levels : []
-    if (!session.hidden) this.hooks.modelProviders?.(modelProviders(session.models))
+    // 常规会话与专用于读取选项/登录态的 options 隐藏会话均需同步最新模型供应商，侧边分叉等其他隐藏会话保持静默。
+    if (!session.hidden || session.options.hidden === 'options') {
+      this.hooks.modelProviders?.(modelProviders(session.models))
+    }
     this.took(session, state)
   }
 

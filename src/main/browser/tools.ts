@@ -1,7 +1,6 @@
 // Main's side of the browser tools: the pages BrowserViews holds, who uses each of them, and the
 // DevTools protocol layer that drives them, as one service the agent host talks to.
 
-import type { WebContents } from 'electron'
 import type {
   BrowserCallAnswer,
   BrowserCallResult,
@@ -17,11 +16,15 @@ import {
   type SurfaceControl,
 } from '@shared/control'
 import { BrowserCdp, ToolFailure, waitFailure } from './cdp'
+import type { ExternalBrowserManager } from './external'
 import { listTabs, tabsText } from './tabs'
+import type { CdpTargetLike } from './transport'
 import { NoBrowserWindowError, type BrowserViews, type NavigateResult } from './views'
 
 export interface BrowserToolsDeps {
   views: BrowserViews
+  /** Optional external desktop browser manager (Chrome 144+ native remote debugging). */
+  external?: ExternalBrowserManager
   /** Who uses a page changed, so the pane, the label and the overlay draw it. */
   controlChanged(sessionId: string, state: SurfaceControl): void
   /** The user handed a page back after holding it for `durationMs`, for the session's thread. */
@@ -50,39 +53,81 @@ export class BrowserTools {
   private readonly closeGeneration = new Map<string, number>()
 
   constructor(private readonly deps: BrowserToolsDeps) {
+    const useExternal = (sessionId: string): boolean =>
+      this.deps.external !== undefined && this.deps.external.engineOf(sessionId) !== 'builtin'
     this.controls = new SurfaceControls({
       changed: (sessionId, state) => {
         deps.controlChanged(sessionId, state)
-        // A hidden page a turn uses renders fully; it throttles again once the turn ended.
-        deps.views.setDriving(sessionId, state.kind !== 'idle')
+        if (useExternal(sessionId)) {
+          deps.external?.controlChanged(sessionId, state)
+        } else {
+          // A hidden page a turn uses renders fully; it throttles again once the turn ended.
+          deps.views.setDriving(sessionId, state.kind !== 'idle')
+        }
       },
       handedBack: (sessionId, ms) => deps.handedBack?.(sessionId, ms),
     })
     this.cdp = new BrowserCdp({
-      tab: (sessionId) => deps.views.agentTab(sessionId),
-      tabContents: (tabId) => deps.views.tabContents(tabId),
+      tab: (sessionId) =>
+        useExternal(sessionId)
+          ? (deps.external?.agentTab(sessionId) ?? null)
+          : deps.views.agentTab(sessionId),
+      tabContents: (tabId) => deps.external?.tabTarget(tabId) ?? deps.views.tabContents(tabId),
       load: async (sessionId, url) => {
+        if (useExternal(sessionId) && deps.external) {
+          // External desktop browsers render in their own window; never force-open Kettu's side panel.
+          return deps.external.load(sessionId, url)
+        }
         const result = await deps.views.load(sessionId, url)
         if (!result.ok) throw refused(result)
         this.firstOpen(sessionId)
         return result
       },
       back: async (sessionId) => {
+        if (useExternal(sessionId) && deps.external) {
+          return deps.external.back(sessionId)
+        }
         const result = await deps.views.backAndWait(sessionId)
         if (!result.ok) throw refused(result)
         return result
       },
       reload: async (sessionId) => {
+        if (useExternal(sessionId) && deps.external) {
+          return deps.external.reload(sessionId)
+        }
         const result = await deps.views.reloadAndWait(sessionId)
         if (!result.ok) throw refused(result)
         return result
       },
-      tabs: (sessionId, args) => this.tabs(sessionId, args),
-      resize: (tabId, size) => deps.views.resizeAgentTab(tabId, size),
+      tabs: (sessionId, args) =>
+        useExternal(sessionId) && deps.external
+          ? this.externalTabs(sessionId, args)
+          : this.tabs(sessionId, args),
+      resize: (tabId, size) =>
+        deps.external?.tabTarget(tabId)
+          ? deps.external.resize(tabId, size)
+          : deps.views.resizeAgentTab(tabId, size),
       controls: this.controls,
-      pointScale: (tabId) => deps.views.pointScale(tabId),
-      steady: (tabId, capture, options) => deps.views.steady(tabId, capture, options),
-      acted: (sessionId, at, click) => deps.acted?.(sessionId, at, click),
+      pointScale: (tabId) =>
+        deps.external?.tabTarget(tabId) ? Promise.resolve(1) : deps.views.pointScale(tabId),
+      steady: (tabId, capture, options) =>
+        deps.external?.tabTarget(tabId) ? capture() : deps.views.steady(tabId, capture, options),
+      acted: (sessionId, at, click) => {
+        if (!useExternal(sessionId)) deps.acted?.(sessionId, at, click)
+      },
+      prepareTab: async (sessionId) => {
+        const generation = this.closeGeneration.get(sessionId) ?? 0
+        if (useExternal(sessionId) && deps.external) {
+          await deps.external.readyAgentTab(sessionId)
+        } else {
+          await deps.views.readyAgentTab(sessionId)
+        }
+        if ((this.closeGeneration.get(sessionId) ?? 0) !== generation) {
+          throw waitFailure(new ControlWait('gone'))
+        }
+      },
+      setInjecting: (tabId, active) =>
+        deps.external?.setInputInjecting(tabId, active) ?? Promise.resolve(),
       log: (level, message) => deps.log(level, message),
     })
   }
@@ -93,12 +138,12 @@ export class BrowserTools {
   }
 
   /** A tab's page was made: its debugger's events flow to the tab's buffers from here on. */
-  watch(tabId: string, contents: WebContents): void {
+  watch(tabId: string, contents: CdpTargetLike): void {
     this.cdp.watch(tabId, contents)
   }
 
   /** A tab's debugger was reattached after a stall: re-enable CDP domains without re-binding listeners. */
-  reattached(tabId: string, contents: WebContents): void {
+  reattached(tabId: string, contents: CdpTargetLike): void {
     this.cdp.reattached(tabId, contents)
   }
 
@@ -130,6 +175,11 @@ export class BrowserTools {
   /** Whether an input event a tab's page reports right now is the agent's own. */
   isInjecting(tabId: string): boolean {
     return this.cdp.isInjecting(tabId)
+  }
+
+  /** 在外部浏览器异步导航/标签操作的关键步骤前二次核验控制权，用户接管后立即等待。 */
+  gateControl(sessionId: string): Promise<void> {
+    return this.cdp.waitForControl(sessionId)
   }
 
   /** A tab's page opened a dialog, which views.ts answered at once. */
@@ -172,6 +222,7 @@ export class BrowserTools {
     this.bumpClosed(sessionId)
     this.controls.forget(sessionId)
     if (!this.closingByAgent.has(sessionId)) this.cdp.pageClosed(sessionId)
+    this.deps.external?.forget(sessionId)
     this.opened.delete(sessionId)
   }
 
@@ -197,20 +248,53 @@ export class BrowserTools {
     if (!isName(tool)) {
       return error('invalid', `Unknown browser tool ${tool}.`)
     }
-    // Every built-in browser tool requires a live desktop window to host native views.
-    if (!this.deps.views.hasWindow()) {
-      return error('unavailable', BROWSER_NO_WINDOW)
+    // 若用户在进入新会话前已在扩展里暂存了共享标签，普通会话首次调用浏览器工具时自动认领并切至桌面扩展引擎。
+    if (
+      this.deps.external &&
+      !this.deps.views.isReadOnly(sessionId) &&
+      this.deps.external.hasPendingSharedTabs()
+    ) {
+      await this.deps.external.claimPendingSharedTabs(sessionId)
     }
-    // The user's tabs are theirs: the agent host asks them, then sends the call again with the tab.
-    if (allowTab) this.deps.views.allowTab(sessionId, allowTab, true)
-    const theirs = this.deps.views.userTabFor(sessionId, tool, args)
-    if (theirs) {
-      return {
-        error: {
-          code: 'needs_allow',
-          message: `The user opened the tab "${theirs.title}", so they must allow you to use it.`,
-          tab: theirs,
-        },
+    const external =
+      this.deps.external && this.deps.external.engineOf(sessionId) !== 'builtin'
+        ? this.deps.external
+        : null
+    if (external) {
+      // Read-only / isolated Bot work sessions must never drive the user's real desktop browser.
+      if (this.deps.views.isReadOnly(sessionId)) {
+        return error(
+          'not_allowed',
+          'Isolated Bot sessions cannot control your desktop browser. Use Kettu built-in browser instead.',
+        )
+      }
+      if (allowTab) external.allowTab(sessionId, allowTab, true)
+      const theirs = external.userTabFor(sessionId, tool, args)
+      if (theirs) {
+        return {
+          error: {
+            code: 'needs_allow',
+            message: `The user opened the tab "${theirs.title}", so they must allow you to use it.`,
+            tab: theirs,
+          },
+        }
+      }
+    } else {
+      // Every built-in browser tool requires a live desktop window to host native views.
+      if (!this.deps.views.hasWindow()) {
+        return error('unavailable', BROWSER_NO_WINDOW)
+      }
+      // The user's tabs are theirs: the agent host asks them, then sends the call again with the tab.
+      if (allowTab) this.deps.views.allowTab(sessionId, allowTab, true)
+      const theirs = this.deps.views.userTabFor(sessionId, tool, args)
+      if (theirs) {
+        return {
+          error: {
+            code: 'needs_allow',
+            message: `The user opened the tab "${theirs.title}", so they must allow you to use it.`,
+            tab: theirs,
+          },
+        }
       }
     }
     // The page's rules read the project its always-allowed sites are stored under.
@@ -230,10 +314,11 @@ export class BrowserTools {
     this.deps.views.setOriginWait(sessionId, callId, wait)
     const generation = this.closeGeneration.get(sessionId) ?? 0
     try {
-      // The agent's tab keeps the agent's size, and a released one loads again, before the call
-      // reads or acts on it.
-      if (tool !== 'browser_navigate' && tool !== 'browser_tabs') {
-        await this.deps.views.readyAgentTab(sessionId)
+      // `browser_ask_user` 需要读取当前页面网址交由用户完成步骤；其余操作统一在 `controls.begin()` 拿到控制权后
+      // 再执行 `prepareTab`，避免用户接管期间偷偷重新附加外部调试器或抢占焦点。
+      if (tool === 'browser_ask_user') {
+        if (external) await external.readyAgentTab(sessionId)
+        else await this.deps.views.readyAgentTab(sessionId)
         if ((this.closeGeneration.get(sessionId) ?? 0) !== generation) {
           throw waitFailure(new ControlWait('gone'))
         }
@@ -347,6 +432,22 @@ export class BrowserTools {
       text: `${done}\n${tabsText(listed)}`,
       value: { tabs: listed },
     }
+  }
+
+  private async externalTabs(
+    sessionId: string,
+    args: Record<string, unknown>,
+  ): Promise<BrowserCallResult> {
+    const external = this.deps.external!
+    if (args.action === 'close') {
+      this.closingByAgent.add(sessionId)
+      try {
+        return await external.tabs(sessionId, args)
+      } finally {
+        this.closingByAgent.delete(sessionId)
+      }
+    }
+    return external.tabs(sessionId, args)
   }
 
   private firstOpen(sessionId: string): void {

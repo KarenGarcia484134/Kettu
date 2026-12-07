@@ -40,12 +40,16 @@ export interface GuideFlags {
   market: boolean
   /** The user lets agents suggest workflows. */
   suggest: boolean
+  /** Workflow 功能总开关（#2853 / #3002）；省略或为 true 时注入 kettu-workflows 技能。 */
+  workflows?: boolean
   /** Kettu's memory is on. */
   memory: boolean
   /** The user lets agents type passwords and codes. */
   passwords: boolean
   /** Managed SSH servers are enabled and configured on this host. */
   ssh?: boolean
+  /** 用户在 Marketplace 中主动关闭的内置 kettu-* 技能名称列表。 */
+  disabledSkills?: readonly string[]
 }
 
 /** How a text points at another topic: a file or skill beside it, or the guide tool's topic. */
@@ -308,7 +312,12 @@ Use it without being asked when it fits: after you change a page or a component,
 
 ## Availability
 
-Kettu's built-in browser runs inside the Kettu desktop app. When a desktop window is open the user watches beside the conversation; when the desktop host is running in the background with no visible window (including mobile, web, cross-host, Bot, and Routine turns) or when a remote desktop client disconnects, the desktop host uses a hidden host window automatically. Only headless daemon sessions without a connected Kettu desktop client have no built-in browser and return \`unavailable\`.
+Kettu's browser tools (\`browser_*\`) drive whichever browser engine the session uses:
+
+- **Kettu built-in browser** (default): runs inside the Kettu desktop app beside the conversation. When the desktop host runs in the background with no visible window (including mobile, web, cross-host, Bot, and Routine turns) or when a remote desktop client disconnects, the desktop host uses a hidden host window automatically. Only headless daemon sessions without a connected Kettu desktop client have no built-in browser and return \`unavailable\`.
+- **User's desktop browser** (Chrome, Edge, Brave, Arc, Vivaldi, Chromium): when the user selects **Desktop extension** (Kettu Browser Connector over Native Messaging) or **Chrome direct** (Chrome 144+ remote debugging) in Settings › Browser or in the Browser side panel, the exact same \`browser_*\` tools operate their real desktop browser directly (reusing their existing profiles and sign-ins). By default only Kettu's tabs and tabs the user explicitly shares are visible to you—private tabs stay hidden—and clicking or typing in the browser hands control back to the user automatically. Isolated Bot sessions always stay on Kettu's built-in browser.
+
+If the user asks whether you can control their Chrome or Edge browser, yes: use these \`browser_*\` tools directly (do not use Computer use for desktop browsers). Call \`browser_tabs\` or \`browser_navigate\` directly—if the session is already set to Desktop extension or Chrome direct it connects immediately; if not connected yet, the tool error tells you what the user needs to enable or switch.
 
 ## Opening pages
 
@@ -419,7 +428,7 @@ The computer tools read and drive the desktop apps on the user's own computer. U
 
 ## Before you start
 
-Prefer commands, files, APIs and Kettu's browser (${ref('browser')}); use these tools only for what needs an app's own window. Password managers and the keychain, terminals, system settings, the user's browsers and Kettu itself are never available.
+Prefer commands, files, APIs and Kettu's browser (${ref('browser')}); use these tools only for what needs an app's own window. Password managers and the keychain, terminals, system settings and Kettu itself are never available through Computer use. To view or control the user's desktop Chrome, Edge, Brave or Arc browser, use Kettu's \`browser_*\` tools (${ref('browser')}) with Desktop extension or Chrome direct enabled rather than Computer use.
 
 When computer use is off, or the system has not given it a permission it needs, your first call shows the user a setup card and waits while they follow it. When they choose Not now or do not finish in time, do not use the computer again in this turn: do the task another way, or tell the user what you needed it for.
 
@@ -590,6 +599,7 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
   {
     name: 'kettu-workflows',
     topic: 'workflows',
+    on: ({ workflows }) => workflows !== false,
     description: (flags) =>
       flags.suggest
         ? 'Load before you read code or build when the user wants work carried through stages, ' +
@@ -681,9 +691,14 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       '(ROLE.md), Bot memory (layer `bot`, priority `project > bot > global`), external channel ' +
       'switchboard (Telegram/Feishu/GitHub/Routine), offline pending queue, and work ledger.\n\n' +
       '- Bots are peers: both regular sessions and a Bot main conversation (or work session) ' +
-      'can discover Bots with `list_bots` and pass work to another Bot with `handoff_to_bot` ' +
-      '(one hop only; handed-off work cannot be handed off again). Who created a Bot is a ' +
-      'record, not authority.\n' +
+      'can discover Bots with `list_bots` and pass one job to another Bot with ' +
+      "`handoff_to_bot`, like a ticket: only that job's answer and files come back, never the " +
+      "other Bot's memory, space or chats. The Bot works on each job in a session of its own; " +
+      'send follow-ups for a job with `send_message` to that session while it works, and hand a ' +
+      'new job off again. Work the user started (in person or in their own ' +
+      'Routine) may be passed on again, but never back to a Bot already on its chain; work from ' +
+      'outside (group chats, comments, email, webhooks) is never handed to any Bot. Private Bots ' +
+      'are not listed. Who created a Bot is a record, not authority.\n' +
       '- Dispatch and manage sessions from a Bot main conversation: use the unified session tools ' +
       '(`list_targets`, `list_agents`, `list_sessions`, `start_session`, `get_session`, ' +
       '`read_session_history`, `send_message`, `stop_session`, `archive_session`) plus `read_bot_work` ' +
@@ -693,6 +708,10 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       'servers at read-only or exec. A session runs at the lower of its grant and who asked. ' +
       'When a target is not granted, `start_session` or `request_bot_target_access` asks the ' +
       'user with a card (Deny, Just this once, Add to grants).\n' +
+      '- A Bot work session that changed code in its own worktree runs the checks ROLE.md names ' +
+      "(else the project's type check, related tests and build), then calls `report_delivery`; " +
+      'Kettu shows the delivery card in the chat that handed the work out, its answer says what ' +
+      'to do next, and Kettu removes the worktree once the change is merged or discarded.\n' +
       "- In granted projects a Bot may also read the user's own sessions and `send_message` to " +
       'them; such a message starts a turn of its own once the session is idle, at the lower of ' +
       "the Bot's grant and the session's mode, and the session stays the user's: a Bot cannot " +

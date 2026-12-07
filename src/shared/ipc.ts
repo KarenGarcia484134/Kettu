@@ -19,7 +19,14 @@ import type {
   BrowserFindResult,
   BrowserOriginDecision,
   BrowserState,
+  ExternalActiveSession,
+  ExternalBrowserNotice,
+  ExternalBrowserSessionState,
+  ExternalBrowserStatus,
+  ExternalChromeTabChoice,
+  ExternalExtensionPingResult,
   PanePageSizeMode,
+  SessionBrowserEngine,
 } from './browser'
 import type { ControlAgent, ControlOutcome } from './control'
 import type { DebugStatus } from './debug'
@@ -90,8 +97,15 @@ import type { DeviceCaptureKind, DevicesApi } from './device-host'
 import type { PreparedReport, ReportFileView, ReportRequest, ReportSubmitResult } from './report'
 import type { CatalogInstallResult, CatalogState, ThemeInstallResult, ThemesState } from './themes'
 import type { IslandState } from './island'
+import type { NativePluginId, NativePluginRecord, NativePluginsSnapshot } from './native-plugins'
 import type { AgentId, HarnessId } from './thread'
-import type { TrayHostAgents, TrayTarget } from './tray'
+import type {
+  TrayHostAgents,
+  TraySwitch,
+  TraySwitchAction,
+  TrayTarget,
+  TrayWidgetItem,
+} from './tray'
 import type { ReleaseNotes, ReleaseNotesRequestOptions, UpdateStatus } from './updates'
 
 /** Optional configuration passed when creating an added agent. */
@@ -201,7 +215,8 @@ export interface AllowedSites {
 export type AppCommand =
   | { kind: 'open-project' }
   | { kind: 'new-session' }
-  | { kind: 'open-settings'; section?: string }
+  /** Settings, at a section and one of its rows when they are named. */
+  | { kind: 'open-settings'; section?: string; row?: string }
   /** A device that joined this computer: its page in Settings, asking to remove it. */
   | { kind: 'remove-device'; deviceId: string }
   /** Kettu was started again to debug, while this run is a normal one. */
@@ -211,6 +226,8 @@ export type AppCommand =
   | { kind: 'open-task'; taskId: string }
   | { kind: 'open-routines' }
   | { kind: 'open-usage' }
+  | { kind: 'open-artifacts' }
+  | { kind: 'open-marketplace' }
   /** The sidebar's update card, with its list when it has one. */
   | { kind: 'open-updates' }
   | { kind: 'go-back' }
@@ -335,6 +352,7 @@ export interface IpcInvokeContract {
   'dialog:choose-agent-binary': { args: [harnessId: HarnessId]; result: string | null }
   // A folder for an agent to add, which `settings:add-agent` then accepts; null when cancelled.
   'dialog:choose-agent-folder': { args: []; result: string | null }
+  'dialog:choose-mcpb-file': { args: []; result: string | null }
   // A small UTF-8 credential file (e.g. antigravity-oauth-token); null when cancelled.
   'dialog:choose-token-file': { args: []; result: PickedTextFile | null }
   // `folder`: one the dialog returned, or null for a new folder Kettu makes. Resolves to the id.
@@ -363,6 +381,8 @@ export interface IpcInvokeContract {
     args: [name: string, format: 'csv' | 'json', content: string]
     result: string | false
   }
+  // `name`: the zip's file name, as the Bot's host gave it; the path written, false when cancelled.
+  'dialog:export-bot': { args: [name: string, zip: ArrayBuffer]; result: string | false }
   // `defaultPath`: the folder the dialog opens in, the session's; an empty list when cancelled.
   'dialog:add-attachments': {
     args: [kind: 'files' | 'folder', defaultPath: string | null]
@@ -413,6 +433,15 @@ export interface IpcInvokeContract {
   'notifications:preview-sound': { args: [sound: NotificationSoundPreset]; result: boolean }
   'island:status': { args: []; result: IslandState }
   'island:retry': { args: []; result: void }
+  /** 客户端原生插件（Tier 3）：列出、安装、卸载、启停与重启本机原生插件。 */
+  'native-plugins:list': { args: []; result: NativePluginRecord[] }
+  'native-plugins:install': { args: [id: NativePluginId]; result: NativePluginRecord }
+  'native-plugins:uninstall': { args: [id: NativePluginId]; result: NativePluginRecord }
+  'native-plugins:set-enabled': {
+    args: [id: NativePluginId, enabled: boolean]
+    result: NativePluginRecord
+  }
+  'native-plugins:restart': { args: [id: NativePluginId]; result: NativePluginRecord }
   'update:get-status': { args: []; result: UpdateStatus }
   'update:check': { args: []; result: UpdateStatus }
   'update:download': { args: []; result: void }
@@ -732,8 +761,64 @@ export interface IpcInvokeContract {
   'browser:load-site-icon': { args: [url: string]; result: void }
   /** A link in Kettu opened the address, in either place, so its site counts as opened. */
   'browser:site-opened': { args: [url: string]; result: void }
+  /** Probes installed desktop browsers and Chrome 144+ DevToolsActivePort readiness. */
+  'browser:external-status': { args: []; result: ExternalBrowserStatus }
+  /** Actively tests connecting to Chrome 144+ DevToolsActivePort (may prompt Chrome Allow). */
+  'browser:external-test': { args: []; result: ExternalBrowserStatus }
+  /** Disconnects the active external Chrome CDP WebSocket. */
+  'browser:external-disconnect': { args: []; result: void }
+  /** Reads the external browser session snapshot (engine, tabs, private count, control). */
+  'browser:external-session-state': {
+    args: [sessionId: string]
+    result: ExternalBrowserSessionState
+  }
+  /** Switches a session between built-in browser and external Chrome AutoConnect. */
+  'browser:set-session-engine': {
+    args: [sessionId: string, engine: SessionBrowserEngine]
+    result: ExternalBrowserSessionState
+  }
+  /** Lists open Chrome tabs for the user's own share-tab picker UI (never exposed to agents). */
+  'browser:external-chrome-tabs': {
+    args: [sessionId: string]
+    result: ExternalChromeTabChoice[]
+  }
+  /** Explicitly shares a user-opened Chrome tab with `sessionId`. */
+  'browser:external-share-tab': {
+    args: [sessionId: string, targetId: string]
+    result: ExternalBrowserSessionState
+  }
+  /** Revokes a previously shared user Chrome tab from `sessionId`. */
+  'browser:external-revoke-tab': {
+    args: [sessionId: string, targetId: string]
+    result: ExternalBrowserSessionState
+  }
+  /** Brings a Chrome tab to the foreground in desktop Chrome. */
+  'browser:external-focus-tab': { args: [targetId: string]; result: void }
+  /** Closes an agent-created Chrome tab (or unshares a user-shared one). */
+  'browser:external-close-tab': {
+    args: [sessionId: string, targetId: string]
+    result: ExternalBrowserSessionState
+  }
+  /** Syncs kettu-browser-host and registers Native Messaging manifests across Chromium browsers. */
+  'browser:external-register-host': { args: []; result: ExternalBrowserStatus }
+  /** Sets the default connected extension profile instance for external browser sessions. */
+  'browser:external-set-default-instance': {
+    args: [instanceId: string]
+    result: ExternalBrowserStatus
+  }
+  /** Pings a specific connected extension profile instance and measures latency. */
+  'browser:external-ping-instance': {
+    args: [instanceId: string]
+    result: ExternalExtensionPingResult
+  }
   /** Other connected hosts' agents for the menu bar panel, taken from the panel's page alone. */
   'tray:host-agents': { args: []; result: TrayHostAgents[] }
+  /** A switch tile's action in the menu bar panel. */
+  'tray:switch': { args: [which: TraySwitch, action: TraySwitchAction]; result: void }
+  /** Saves the menu bar panel's customized widgets to settings. */
+  'tray:save-widgets': { args: [widgets: TrayWidgetItem[]]; result: void }
+  /** Of the accounts the panel finds old, the keys it may read now. */
+  'tray:limits-due': { args: [keys: string[]]; result: string[] }
 }
 
 export type IpcInvokeChannel = keyof IpcInvokeContract
@@ -765,6 +850,8 @@ export interface IpcEventContract {
   'ssh-vault:changed': SshVaultSnapshot
   'remote:changed': RemoteStatus
   'island:changed': IslandState
+  /** 客户端原生插件（Tier 3）列表、下载进度或运行状态变更推送。 */
+  'native-plugins:changed': NativePluginsSnapshot
   /** Sent only to the page that opened the code. */
   'remote:pairing': RemotePairingEvent
   /** Sent to every window: a device of the account asks to be added, or that request ended. */
@@ -775,6 +862,10 @@ export interface IpcEventContract {
   /** Sent only to the page that pasted the link. */
   'hosts:pairing': HostPairingEvent
   'browser:state': BrowserState
+  /** Updated external browser state (tabs, connection, control, private count) for a session. */
+  'browser:external-state': ExternalBrowserSessionState
+  /** 浏览器扩展共享、暂存、收回或拒绝标签时的轻提示事件。 */
+  'browser:external-notice': ExternalBrowserNotice
   /** An agent's first navigation opened a session's page, so the pane may show it. */
   'browser:opened': { sessionId: string }
   /** The user picked a page element in annotation mode to reference in the session composer. */
@@ -791,7 +882,7 @@ export interface IpcEventContract {
   'sign-ins:changed': BroughtSite[]
   /** To the menu bar panel: it came forward. */
   'tray:shown': null
-  /** To the menu bar panel: it was hidden, so it can pause animations and timers. */
+  /** To the menu bar panel: it was hidden, so it stops following anything until it shows. */
   'tray:hidden': null
   /** To the menu bar panel: another connected host's agents changed. */
   'tray:host-agents-changed': TrayHostAgents[]
@@ -822,10 +913,14 @@ export interface IpcSendContract {
   'app:confirm-quit-unhandled': [id: number]
   /** Every file with unsaved edits, whenever that changes, so quitting can ask without a round trip. */
   'app:set-unsaved': [files: UnsavedFile[]]
+  /** 渲染进程上报当前窗口页面的 document.hidden 状态，用于按窗口独立控制隐藏态推流节拍。 */
+  'app:page-visibility': [hidden: boolean]
   /** Closes the sender's window, as the menu's Close Window does. */
   'app:close-window': []
   /** The sessions the renderer still lists, so a page closes once its session leaves the host. */
   'browser:sessions': [sessionIds: string[]]
+  /** 渲染进程同步当前聚焦的会话摘要，供桌面浏览器扩展定位共享目标。 */
+  'browser:active-session': [active: ExternalActiveSession | null]
   /** The menu bar panel's calls, which main takes from the panel's own page alone. */
   'tray:open': [target: TrayTarget]
   'tray:quit': []
@@ -850,6 +945,8 @@ export interface PreloadEventContract {
   'device-host:port': []
   'device-host:reset': HostResetEvent
   'host-sessions:port': []
+  /** remote-host 到渲染窗口的高频远端事件直连端口。 */
+  'host-events:port': []
 }
 
 /** API the preload script exposes to the renderer as `window.kettu`. */
@@ -878,6 +975,7 @@ export interface KettuApi {
     onConfirmQuit(listener: (request: QuitRequest) => void): () => void
     onConfirmQuitResolved(listener: (id: number) => void): () => void
     setUnsaved(files: UnsavedFile[]): void
+    setPageVisibility?(hidden: boolean): void
     closeWindow(): void
     onCommand(listener: (command: AppCommand) => void): () => void
     /** A session's turn ended, failed or waits for the user while this window is in front. */
@@ -1210,6 +1308,7 @@ export interface KettuApi {
     chooseAgentBinary(harnessId: HarnessId): Promise<string | null>
     /** Picks or creates a configuration folder for an agent to add, which `addAgent` accepts. */
     chooseAgentFolder(): Promise<string | null>
+    chooseMcpbFile(): Promise<string | null>
     /** Picks a small UTF-8 credential file (e.g. `antigravity-oauth-token`) and reads its text. */
     chooseTokenFile(): Promise<PickedTextFile | null>
     chooseShell(): Promise<string | null>
@@ -1223,6 +1322,11 @@ export interface KettuApi {
      * downloaded it, or false when the user cancelled.
      */
     exportUsage(name: string, format: 'csv' | 'json', content: string): Promise<string | boolean>
+    /**
+     * Asks where to save a Bot's export, a zip its host made. The path written, true where a
+     * browser downloaded it, or false when the user cancelled.
+     */
+    exportBot(name: string, zip: ArrayBuffer): Promise<string | boolean>
   }
   /** Debug mode: this run's ports, and restarting into it or out of it. */
   debug: {
@@ -1294,6 +1398,15 @@ export interface KettuApi {
     /** Starts it again after it stopped on repeated crashes. */
     retry(): Promise<void>
     onChanged(listener: (state: IslandState) => void): () => void
+  }
+  /** 客户端原生插件（Tier 3）：按需装卸、启停与运行状态订阅。 */
+  nativePlugins: {
+    list(): Promise<NativePluginRecord[]>
+    install(id: NativePluginId): Promise<NativePluginRecord>
+    uninstall(id: NativePluginId): Promise<NativePluginRecord>
+    setEnabled(id: NativePluginId, enabled: boolean): Promise<NativePluginRecord>
+    restart(id: NativePluginId): Promise<NativePluginRecord>
+    onChanged(listener: (snapshot: NativePluginsSnapshot) => void): () => void
   }
   updates: {
     getStatus(): Promise<UpdateStatus>
@@ -1410,6 +1523,41 @@ export interface KettuApi {
     onFindResult(listener: (event: BrowserFindResult) => void): () => void
     /** Console errors updated for a session's selected tab. */
     onConsoleErrors(listener: (event: BrowserConsoleErrorsEvent) => void): () => void
+    /** Probes installed Chromium browsers and Chrome 144+ DevToolsActivePort status. */
+    externalStatus(): Promise<ExternalBrowserStatus>
+    /** Actively connects to Chrome 144+ DevToolsActivePort and returns live status. */
+    externalTest(): Promise<ExternalBrowserStatus>
+    /** Disconnects the active external Chrome CDP WebSocket. */
+    externalDisconnect(): Promise<void>
+    /** Reads the current external browser state for `sessionId`. */
+    externalSessionState(sessionId: string): Promise<ExternalBrowserSessionState>
+    /** Switches a session between Kettu built-in and external Chrome AutoConnect. */
+    setSessionEngine(
+      sessionId: string,
+      engine: SessionBrowserEngine,
+    ): Promise<ExternalBrowserSessionState>
+    /** Lists open user Chrome tabs strictly for the user's share-tab picker UI. */
+    externalChromeTabs(sessionId: string): Promise<ExternalChromeTabChoice[]>
+    /** Explicitly shares a user Chrome tab into `sessionId`. */
+    externalShareTab(sessionId: string, targetId: string): Promise<ExternalBrowserSessionState>
+    /** Revokes a shared user Chrome tab from `sessionId`. */
+    externalRevokeTab(sessionId: string, targetId: string): Promise<ExternalBrowserSessionState>
+    /** Focuses a Chrome tab inside the user's desktop Chrome window. */
+    externalFocusTab(targetId: string): Promise<void>
+    /** Closes a Kettu-created Chrome tab (or revokes a shared tab). */
+    externalCloseTab(sessionId: string, targetId: string): Promise<ExternalBrowserSessionState>
+    /** Syncs kettu-browser-host and registers Native Messaging manifests across detected browsers. */
+    externalRegisterHost(): Promise<ExternalBrowserStatus>
+    /** Selects which connected browser extension profile is the default external target. */
+    externalSetDefaultInstance(instanceId: string): Promise<ExternalBrowserStatus>
+    /** Pings a connected browser extension profile instance. */
+    externalPingInstance(instanceId: string): Promise<ExternalExtensionPingResult>
+    /** 向主进程同步当前聚焦的会话，供浏览器扩展一键共享标签页时绑定。 */
+    setActiveSession(active: ExternalActiveSession | null): void
+    /** Subscribes to external browser state updates for sessions. */
+    onExternalState(listener: (state: ExternalBrowserSessionState) => void): () => void
+    /** 订阅浏览器扩展共享/暂存/拒绝等轻提示事件。 */
+    onExternalNotice(listener: (notice: ExternalBrowserNotice) => void): () => void
   }
   /** Sign-ins brought from the user's own browsers into Kettu's, by site. */
   signIns: {

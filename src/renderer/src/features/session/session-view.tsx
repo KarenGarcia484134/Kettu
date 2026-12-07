@@ -109,6 +109,7 @@ export function SessionView({
   header,
   archivedBar,
   awayBar,
+  lockedBar,
 }: {
   sessionId: string
   /** A top bar of the page that holds the session, such as a Bot's, in place of its own. */
@@ -117,11 +118,19 @@ export function SessionView({
   archivedBar?: ReactNode
   /** What the composer's place says while the session's host is offline, in place of the default. */
   awayBar?: ReactNode
+  /** The composer's place while the page holding the session takes no messages, such as a paused Bot's. */
+  lockedBar?: ReactNode
 }) {
   const summary = useSessionsStore((s) => s.byId[sessionId])
   if (!summary) return null
   return (
-    <SessionBody summary={summary} header={header} archivedBar={archivedBar} awayBar={awayBar} />
+    <SessionBody
+      summary={summary}
+      header={header}
+      archivedBar={archivedBar}
+      awayBar={awayBar}
+      lockedBar={lockedBar}
+    />
   )
 }
 
@@ -130,11 +139,13 @@ function SessionBody({
   header,
   archivedBar,
   awayBar,
+  lockedBar,
 }: {
   summary: SessionSummary
   header?: ReactNode
   archivedBar?: ReactNode
   awayBar?: ReactNode
+  lockedBar?: ReactNode
 }) {
   const { t } = useTranslation(['session', 'common', 'control'])
   const sessionId = summary.id
@@ -396,7 +407,8 @@ function SessionBody({
 
   const stageRef = useRef<HTMLDivElement>(null)
   const phone = usePhoneWindow()
-  const boardHost = summary.origin !== 'subagent'
+  // 子智能体没有独立看板；Bot 主对话禁用悬浮看板，偶发看板内容改为停靠到右侧边面板标签。
+  const boardHost = summary.origin !== 'subagent' && summary.origin !== 'bot_main'
 
   const boardAvailable = useViewStore((s) => boardHost && isBoardFloatingNow(s, sessionId, phone))
   const floatingBoardOpen = useViewStore((s) => isFloatingBoardOpen(s, sessionId, phone))
@@ -448,6 +460,28 @@ function SessionBody({
   const preOverlaySnapshotRef = useRef<OverlayMetricsSnapshot | null>(null)
   const overlayAnimsRef = useRef<Animation[]>([])
   const overlaySnapshotRef = useRef<OverlayMetricsSnapshot | null>(null)
+
+  useLayoutEffect(() => {
+    const stage = stageRef.current
+    const composer = composerGutterRef.current
+    if (!stage || !composer || !mountFloatingBoard) {
+      stage?.style.removeProperty('--kb-composer-h')
+      return
+    }
+    // 将底部输入框区域高度同步到会话舞台，供窄窗叠层看板自动对齐输入框上方而不遮挡输入区。
+    let lastHeight = -1
+    const syncComposerHeight = (): void => {
+      const next = Math.max(0, Math.round(composer.offsetHeight))
+      if (next === lastHeight) return
+      lastHeight = next
+      stage.style.setProperty('--kb-composer-h', `${next}px`)
+    }
+    syncComposerHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(syncComposerHeight)
+    observer.observe(composer)
+    return () => observer.disconnect()
+  }, [mountFloatingBoard, sessionId])
 
   useLayoutEffect(() => {
     const stage = stageRef.current
@@ -735,6 +769,8 @@ function SessionBody({
                   <div className="flex flex-col">
                     {away ? (
                       (awayBar ?? (session && <HostAway host={away} inline />))
+                    ) : lockedBar ? (
+                      lockedBar
                     ) : summary.origin === 'subagent' ? (
                       <SubagentBar summary={summary} session={session} />
                     ) : isBotWork ? (
@@ -759,7 +795,6 @@ function SessionBody({
                           session={session}
                           agentName={name}
                           mustSwitch={agentRemoved || agentOff}
-                          floatingBoardVisible={showFloatingBoard}
                           top={
                             <ComposerTray
                               key={sessionId}
@@ -790,7 +825,9 @@ function SessionBody({
               </div>
             </div>
           </div>
-          {mountFloatingBoard && <FloatingBoardRail sessionId={sessionId} />}
+          {mountFloatingBoard && (
+            <FloatingBoardRail sessionId={sessionId} overlay={overlayFloatingBoard} />
+          )}
         </div>
         <AnimatePresence>
           {lit && (
@@ -933,6 +970,8 @@ function useEscapeToCancel(
     if (!running || !focused) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
+      // 处于视频等 HTML 全屏态时，首次按 Esc 仅用于退出全屏，不取消会话或拒绝审批卡。
+      if (document.fullscreenElement) return
       if (isSessionOverlayOpen(containerRef.current)) return
       const target = event.target
       // The composer handles its own Esc; other fields keep theirs.

@@ -3,7 +3,9 @@ import { useTranslation } from 'react-i18next'
 import { isMemoryStep, type ThreadEntry } from '@shared/thread'
 import { ToolCallCard, type ToolCallLabels } from '@renderer/components/affect/tool-call-card'
 import { cn } from '@renderer/lib/utils'
+import { useBotsStore } from '@renderer/stores/bots'
 import { useFindRevealNonce } from '@renderer/stores/find'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import {
   thoughtTranslationOf,
   useThoughtTranslationsStore,
@@ -13,6 +15,7 @@ import { thoughtTitle, toolLabel } from './helpers'
 import { MemoryStep } from './memory-entry'
 import { entryPictures } from './row-pictures'
 import { RowThumbs } from './row-thumbs'
+import { ThoughtTranslationHeaderAction } from './thought-translation'
 import { ThoughtBody, ToolBody, ToolSummary } from './tool-call-parts'
 import { toolHasBody, type StepFacts } from './tool-call-model'
 import {
@@ -31,13 +34,21 @@ export function StepStub(props: Omit<StepFacts, 'glyph'> & { icon: ReactNode }):
   return null
 }
 
+/** The Bot whose session `sessionId` is, with its name when known; null for any other session. */
+function useSessionBot(sessionId: string, wanted: boolean): { name: string | null } | null {
+  const botId = useSessionsStore((s) => (wanted ? (s.byId[sessionId]?.bot?.botId ?? null) : null))
+  const known = useSessionsStore((s) => (wanted ? (s.byId[sessionId]?.bot?.botName ?? null) : null))
+  const name = useBotsStore((s) => (botId ? (s.byId[botId]?.name ?? null) : null))
+  return botId === null ? null : { name: name ?? known }
+}
+
 /**
  * A step of the thread's work on affectUI's Tool Call Card: a tool call, a thought or a project
  * memory write. Its facts come as props of their own (tool-call-model.ts), which a group reads.
- * `note` follows a tool call's target; a call a routine allowed says so by default. Its content
- * renders once the card first opens; until then the body is null, since false would leave the card
- * without one. A step on its own leads with its chevron, as the runs around it do; on a run's
- * `rail` the chevron closes the row.
+ * `note` follows a tool call's target; a call allowed within a Routine's or a Bot's scope says so
+ * by default. Its content renders once the card first opens; until then the body is null, since
+ * false would leave the card without one. A step on its own leads with its chevron, as the runs
+ * around it do; on a run's `rail` the chevron closes the row.
  */
 export function StepCard({
   sessionId,
@@ -75,6 +86,16 @@ export function StepCard({
     revealNonce,
   )
   const openOnError = prefs.autoExpandTools !== 'none' && prefs.autoExpandDepth !== 'groups'
+  const result = entry.kind === 'tool' ? entry.permissionResult : null
+  const answeredBy = typeof result === 'object' && result !== null ? result.by : undefined
+  const deniedOnItsOwn =
+    answeredBy !== undefined &&
+    typeof result === 'object' &&
+    result !== null &&
+    (result.kind === 'reject_once' || result.kind === 'reject_always')
+  const scopeBot = useSessionBot(sessionId, answeredBy === 'bot' || answeredBy === 'routine')
+  // A Bot's session answered within its level before results said 'bot'.
+  const scopedBy = answeredBy === 'routine' && scopeBot ? 'bot' : answeredBy
   const facts = {
     'data-entry-id': entry.id,
     status,
@@ -92,8 +113,13 @@ export function StepCard({
   if (entry.kind === 'tool') {
     const label = toolLabel(entry, projectPath, entry.status === 'completed')
     const pictures = entryPictures(entry)
-    const result = entry.permissionResult
-    if (note === undefined && typeof result === 'object' && result?.by === 'routine') {
+    if (note === undefined && deniedOnItsOwn) {
+      note = t('permission.answer.deniedOutsideScope')
+    } else if (note === undefined && scopedBy === 'bot') {
+      note = scopeBot?.name
+        ? t('permission.answer.allowedWithinBot', { name: scopeBot.name })
+        : t('permission.answer.allowedWithinBotUnnamed')
+    } else if (note === undefined && scopedBy === 'routine') {
       note = t('permission.answer.allowedByRoutine')
     }
     return (
@@ -158,8 +184,10 @@ function ThoughtStepCard({
   const record = useThoughtTranslationsStore((s) =>
     thoughtTranslationOf(s.records, sessionId, entry.id, entry.markdown, language),
   )
+  const hasText = entry.markdown.trim() !== ''
+  const canTranslate = hasText && !entry.streaming
   const showingTranslation =
-    !entry.streaming &&
+    canTranslate &&
     record.status === 'translated' &&
     record.view === 'translation' &&
     record.translation !== null
@@ -171,14 +199,19 @@ function ThoughtStepCard({
       openOnError={false}
       name={t('summary.thought')}
       summary={thoughtTitle(summarySource) ?? undefined}
-    >
-      {entry.markdown.trim() ? (
-        opened ? (
-          <ThoughtBody sessionId={sessionId} entryId={entry.id} />
+      // 传入 null 而非 undefined 保持头部三段结构稳定，展开后在耗时左侧显示翻译控件
+      headerActions={
+        open && canTranslate ? (
+          <ThoughtTranslationHeaderAction
+            sessionId={sessionId}
+            entryId={entry.id}
+            markdown={entry.markdown}
+            streaming={entry.streaming}
+          />
         ) : null
-      ) : (
-        false
-      )}
+      }
+    >
+      {hasText ? opened ? <ThoughtBody sessionId={sessionId} entryId={entry.id} /> : null : false}
     </ToolCallCard>
   )
 }

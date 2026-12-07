@@ -351,14 +351,27 @@
       "description": "显示在程序坞和 Kettu 应用内。",
       "descriptionWindows": "显示在任务栏、窗口和 Kettu 应用内。",
       "descriptionLinux": "显示在任务栏、窗口和 Kettu 应用内。",
-      "keywords": "应用图标 图标 程序坞 任务栏 窗口 标志 app icon dock taskbar kettu 墨黑 素纸 扁平橙 叠纸黑 叠纸白",
+      "keywords": "应用图标 图标 程序坞 任务栏 窗口 标志 app icon dock taskbar kettu 墨黑 素纸 扁平橙 叠纸黑 叠纸白 折纸 origami 暖杏 雪夜 松青 靛蓝 玫红",
+      "groups": {
+        "classic": "经典",
+        "origami": "折纸"
+      },
       "options": {
         "kettu": "Kettu",
         "ink": "墨黑",
         "paper": "素纸",
         "orange-flat": "扁平橙",
         "ink-sheets": "叠纸黑",
-        "paper-sheets": "叠纸白"
+        "paper-sheets": "叠纸白",
+        "origami-kettu": "折纸橙",
+        "origami-warm": "折纸暖杏",
+        "origami-orange": "折纸白狐",
+        "origami-ink": "折纸墨黑",
+        "origami-paper": "折纸素纸",
+        "origami-night": "折纸雪夜",
+        "origami-sage": "折纸松青",
+        "origami-indigo": "折纸靛蓝",
+        "origami-rose": "折纸玫红"
       }
     },
     "textSize": {
@@ -413,6 +426,11 @@
       "always": "始终",
       "descriptionOther": "“跟随系统”遵循操作系统的设置；“始终”会去掉所有动态效果。"
     },
+    "alwaysOnTop": {
+      "name": "窗口置顶",
+      "description": "让 Kettu 主窗口始终悬浮在其他应用之上。按 {{shortcut}} 可随时切换。",
+      "keywords": "窗口置顶 置顶 悬浮 固定 顶层 图钉 always on top pin float window topmost"
+    },
     "sidebarHover": {
       "name": "悬停显示侧边栏",
       "description": "收起侧边栏后，鼠标移到它的按钮上，侧边栏会浮在页面上方显示，鼠标移开后收回。",
@@ -440,6 +458,7 @@
       "appIcon": "应用图标",
       "scale": "缩放与文字",
       "conversation": "会话",
+      "window": "窗口",
       "sidebar": "侧边栏",
       "motion": "动态效果",
       "fonts": "字体",
@@ -645,10 +664,22 @@
       "description": "需要你处理的事会从屏幕顶部的灵动岛里长出来，可以在那里直接回答。开着时，这几类不再发系统通知。",
       "keywords": "刘海 菜单栏 notch",
       "retry": "重试",
+      "manage": "在市场中管理",
+      "install": "前往市场安装",
+      "openAria": "在 Marketplace 中管理灵动岛",
+      "installAria": "前往 Marketplace 安装灵动岛",
+      "status": {
+        "running": "运行中 · 正在替代系统通知",
+        "starting": "正在启动 · 就绪前继续使用系统通知",
+        "off": "已关闭 · 当前使用系统通知",
+        "notInstalled": "未安装 · 可前往 Marketplace › 发现 › 插件 按需安装",
+        "failed": "已停止 · 已自动恢复系统通知"
+      },
       "failed": {
         "crashed": "灵动岛一分钟内连续退出了三次，已经停下。系统通知照旧。",
         "protocol": "这个版本的灵动岛和 Kettu 对不上。系统通知照旧。",
-        "missing": "这个版本没有带灵动岛。系统通知照旧。"
+        "missing": "这个版本没有带灵动岛。系统通知照旧。",
+        "untrusted": "灵动岛二进制签名校验未通过，已拒绝运行。系统通知照旧。"
       }
     },
     "alsoSent": {
@@ -746,6 +777,77 @@
     }
   },
   "browser": {
+    "engine": {
+      "defaultName": "默认浏览器",
+      "defaultDescription": "新建会话默认内置浏览器，会话内可随时切至桌面浏览器。",
+      "connectionName": "桌面浏览器连接",
+      "connectionDescription": "通过官方 Kettu 桌面浏览器扩展（Native Messaging）或 Chrome 144+ 免插件远程调试直连。",
+      "keywords": "浏览器 引擎 外部 chrome edge brave arc 扩展 下载 安装 官网 直连 远程调试 cdp native messaging",
+      "warning": "允许新会话中的智能体直接操作你的桌面浏览器，而非隔离的 Kettu 内置浏览器。",
+      "modes": {
+        "builtin": "Kettu 内置",
+        "extension": "桌面扩展",
+        "autoconnect": "Chrome 直连"
+      },
+      "extensionDownloadTitle": "Kettu 浏览器扩展",
+      "extensionDownloadHint": "前往官网下载 Chrome / Edge 官方扩展包并查看安装步骤。",
+      "extensionDownloadConnectedHint": "前往官网获取最新扩展包、在其他浏览器安装或查看使用指南。",
+      "extensionDownloadAutoconnectHint": "需要橙色 Kettu 标签组或 Edge 支持？前往官网下载官方扩展包并查看安装步骤。",
+      "downloadExtension": "下载扩展",
+      "extensionSetupGuide": "安装指南",
+      "defaultExternalTarget": "默认外部目标",
+      "setDefault": "设为默认",
+      "ping": "测试",
+      "pingOk": "{{ms}} ms",
+      "pingFailed": "无响应",
+      "extensionConnectedMeta": "扩展 v{{version}} 已连接 · Native Messaging · {{tabs}} 个活跃标签",
+      "extensionConnectedIdleMeta": "扩展 v{{version}} 已连接 · Native Messaging",
+      "nativeHostReady": "Native Messaging 宿主已就绪",
+      "nativeHostMissing": "尚未注册 Native Messaging 宿主",
+      "registerHost": "注册宿主",
+      "registeringHost": "正在注册…",
+      "extensionNotConnected": "在 Chrome 或 Edge 中启用 Kettu 浏览器扩展即可自动连接。",
+      "unpackedHint": "开发调试：可在 chrome://extensions 或 edge://extensions 开启开发者模式并加载 browser-extension/dist 目录。",
+      "notOpen": "未连接",
+      "registeredWaiting": "Native Messaging 已注册 · 扩展未连接",
+      "notRegisteredWaiting": "已安装 · 尚未注册 Native Messaging",
+      "step1Title": "在 Chrome 中开启原生远程调试开关（仅需一次）",
+      "step1Body": "Chrome 144 及以上版本支持原生授权，无需重启浏览器或添加命令行参数。",
+      "step2Title": "检测本机 DevToolsActivePort 并确认授权",
+      "step2Body": "点击测试后，Chrome 窗口顶部会弹出一次“允许远程调试？”系统确认框。",
+      "copyUrl": "复制地址",
+      "copied": "已复制",
+      "testConnection": "测试连接",
+      "testing": "等待 Chrome 授权…",
+      "disconnect": "断开连接",
+      "recheck": "重新检测",
+      "connectedSummary": "已连接 {{browser}}（{{version}}）· 端口 {{port}}",
+      "readySummary": "已检测到 DevToolsActivePort（端口 {{port}}）· 点击“测试连接”完成授权",
+      "notReadySummary": "尚未检测到 DevToolsActivePort。请打开 Chrome 144+ 并按上方步骤启用远程调试。",
+      "extensionComingSoon": "官方 Chrome / Edge 扩展（Native Messaging + 橙色 Kettu 标签组）即将上线；现在可直接使用上方 Chrome 免插件直连。",
+      "detectedBrowsers": "检测到的本机 Chromium 浏览器",
+      "portReady": "远程调试已开启",
+      "installed": "已安装",
+      "notInstalled": "未检测到",
+      "chromiumNote": "仅支持 Chrome、Edge、Brave、Arc 等 Chromium 系浏览器；Firefox 与 Safari 可继续使用内置浏览器或下方“带来登录”。"
+    },
+    "externalSafety": {
+      "isolateTabs": {
+        "name": "仅访问 Kettu 标签组与我共享的标签",
+        "description": "默认不向智能体列出或读取你桌面浏览器中的其他私人标签与网址。",
+        "keywords": "外部浏览器 标签 隐私 隔离 共享 私人 chrome",
+        "warning": "允许智能体列出你桌面 Chrome 中打开的全部标签（操作前仍会询问许可）。"
+      },
+      "idleDetach": {
+        "name": "空闲后自动断开调试",
+        "description": "回合结束后自动释放调试连接，消除浏览器顶部调试提示条。",
+        "keywords": "外部浏览器 断开 空闲 调试 提示条 chrome",
+        "immediate": "回合结束立即断开",
+        "60s": "60 秒后",
+        "5m": "5 分钟后",
+        "manual": "手动断开"
+      }
+    },
     "signIns": {
       "name": "从其他浏览器带来登录",
       "description": "复制你选的网站的登录。密码和 passkey 留在原处。",
@@ -769,6 +871,8 @@
       "cleared": "浏览数据已清除"
     },
     "groups": {
+      "engine": "浏览器引擎",
+      "externalSafety": "外部浏览器安全与控制",
       "signIns": "登录状态",
       "links": "智能体给出的链接",
       "siteData": "站点数据",
@@ -1065,7 +1169,8 @@
         "claude-code": "跟随 Claude Code",
         "codex": "跟随 Codex（自动审查）",
         "deepseek": "跟随 DeepSeek Harness",
-        "antigravity": "跟随 Antigravity（默认）"
+        "antigravity": "跟随 Antigravity（默认）",
+        "grok": "跟随 Grok（编辑前询问）"
       },
       "unused": "这个智能体用过之后才能选择。",
       "unoffered": "{{mode}}（已不再提供）",
@@ -1249,8 +1354,42 @@
       "sourceUnavailable": "未检出",
       "sourcePicked": "已选择",
       "sourceFileTitle": "导入令牌文件",
-      "sourceFileHint": "选择 antigravity-oauth-token JSON 文件。",
+      "sourceFileHint": "支持 antigravity-oauth-token 与 Antigravity Tools 导出的单/多账号 JSON。",
       "chooseAnotherTokenFile": "更换其他文件…",
+      "tokenPicker": {
+        "accountsBadge": "{{count}} 个账号",
+        "selectedRatioBadge": "已选 {{selected}}/{{total}}",
+        "invalidBadge": "格式无效",
+        "formatNative": "原生 agy 令牌",
+        "formatLegacy": "旧版 OAuth 格式",
+        "formatTools": "Antigravity Tools 格式",
+        "formatOpenCodeV3": "OpenCode v3 格式",
+        "singleUnknownEmail": "已识别令牌（首次运行时读取邮箱）",
+        "singleSub": "{{format}} · 检测到 1 个可用账号",
+        "replaceFile": "更换文件…",
+        "reselectFile": "重新选择…",
+        "summaryAll": "· {{total}} 个账号",
+        "summaryPartial": "· {{total}} 个账号（{{usable}} 可用）",
+        "searchPlaceholder": "按邮箱筛选账号…",
+        "listLabel": "令牌文件中的账号列表",
+        "unnamedAccount": "未命名账号 #{{index}}",
+        "noMatches": "没有匹配 “{{query}}” 的账号",
+        "invalidTokenTag": "令牌无效",
+        "currentAccountTag": "当前账号",
+        "usedByTag": "已用于「{{name}}」",
+        "pickHint": "请选择 1 个账号写入当前独立目录",
+        "selectedSummary": "已选 {{account}}",
+        "overwriteNote": "将覆盖当前目录凭据（0600）",
+        "importingNote": "正在写入 0600 隔离令牌…",
+        "importSelectedButton": "导入选中账号",
+        "errorInvalidTitle": "无法识别该令牌文件",
+        "errorInvalidJson": "文件不是合法的 JSON 格式。支持 antigravity-oauth-token、Antigravity Tools 导出数组或旧版 OAuth JSON。",
+        "errorEmptyTitle": "文件中没有账号记录",
+        "errorEmptyDetail": "导出的账号数组为空，请至少导出 1 个账号后再重试。",
+        "errorNoUsableTitle": "无法导入：未找到可用账号",
+        "errorNoUsableSingle": "未检测到有效的 refresh_token 或 access_token。支持 antigravity-oauth-token、Antigravity Tools 导出数组或旧版 OAuth JSON。",
+        "errorNoUsableMultiple": "文件中的 {{count}} 条记录均缺少有效 refresh_token，请重新导出后重试，或直接使用上方 Google 登录。"
+      },
       "submitAndSignIn": "创建并去登录",
       "submitImportKeychain": "创建并快照导入",
       "submitImportFile": "创建并导入文件",
@@ -1533,7 +1672,11 @@
     },
     "workflow": {
       "group": "工作流",
-      "keywords": "工作流 建议 Auto 选人 步骤 需求 流程",
+      "keywords": "工作流 建议 Auto 选人 步骤 需求 流程 自定义模型",
+      "enabled": {
+        "name": "启用工作流功能",
+        "description": "在普通会话中开放工作流入口、工具与内置 kettu-workflows 技能。关闭后仍可查看历史任务，但不再向智能体暴露工作流。"
+      },
       "suggest": {
         "name": "智能体能建议工作流",
         "description": "在普通会话里，智能体觉得这件事需要工作流时会提出来，你确认后才开始。关掉后，智能体看不到这个功能。"
@@ -1545,15 +1688,31 @@
       "defaultStepAgent": {
         "name": "步骤默认智能体",
         "description": "作用于工作流中未显式固定节点的步骤。已固定智能体或角色的步骤仍优先按节点配置执行。",
-        "keywords": "工作流 步骤 默认 智能体 模型 自动挑选 Auto 跟随发起会话 固定指定 主会话 workflow step default agent model auto session pinned",
+        "keywords": "工作流 步骤 默认 智能体 模型 自动挑选 Auto 跟随发起会话 固定指定 主会话 自定义模型 workflow step default agent model auto session pinned",
         "auto": "自动挑选（Auto）",
         "autoHint": "按下方允许列表由智能体自动分配",
         "session": "跟随发起会话",
-        "sessionHint": "统一沿用主会话的智能体、模型与思考深度",
+        "sessionHint": "统一沿用发起会话的智能体、模型（含自定义模型）与思考深度",
         "pinned": "固定指定",
+        "customModelPlaceholder": "输入自定义模型 ID（如 xingchiapi/gpt-6.1-sol）…",
+        "effortPlaceholder": "思考深度（可选，如 high）",
+        "applyCustom": "设为固定",
         "noStepAgents": "没有可用的智能体",
         "unavailableAgent": "{{agent}} 不可用，将回退到自动挑选",
         "unavailableModel": "{{agent}} 上没有 {{model}}，将回退到自动挑选"
+      },
+      "customModels": {
+        "name": "自定义 / 中转模型管理",
+        "description": "按智能体保存常用自定义模型 ID，全站模型选择器可直接点选，并可标注 Fast / Balanced / Strong 档位供 Auto 参考。",
+        "placeholder": "输入模型 ID（如 xingchiapi/gpt-6.1-sol）",
+        "add": "添加",
+        "empty": "尚未保存自定义模型。",
+        "remove": "移除",
+        "tier": {
+          "fast": "快速 Fast",
+          "balanced": "均衡 Balanced",
+          "strong": "强力 Strong"
+        }
       },
       "auto": {
         "group": "Auto 能选的智能体",
@@ -1570,16 +1729,17 @@
     },
     "bots": {
       "group": "Bots",
-      "note": "限额对这台电脑上所有 Bot 共同生效。",
+      "note": "可选防跑飞限额对这台电脑上所有 Bot 共同生效。",
       "keywords": "bot bots 协调 派发 并发 交接",
-      "invalid": "填 {{min}} 到 {{max}} 之间的整数。",
+      "unlimited": "无限制",
+      "invalid": "留空表示无限制，或填 {{min}} 到 {{max}} 之间的整数。",
       "manage": {
         "name": "管理 Bots",
         "description": "创建常驻 Bot 统筹项目，并接入 Telegram、飞书、GitHub 与定时任务。"
       },
       "maxConcurrent": {
         "name": "同时工作的 Bot 会话",
-        "description": "这台电脑上所有 Bot 合起来最多同时运行多少个工作会话。"
+        "description": "这台电脑上所有 Bot 合起来最多同时运行多少个工作会话（留空表示无限制）。"
       },
       "allowHandoff": {
         "name": "智能体能把活交接给 Bot",
@@ -1627,7 +1787,6 @@
         "acpNoRewind": "ACP 协议未提供会话回退接口",
         "acpStdioAlwaysHttpDepends": "始终支持 stdio；HTTP MCP 取决于适配器声明",
         "acpStdioOnlyNoHttp": "仅支持 stdio；适配器未声明 HTTP MCP",
-        "agyNoSilentDelete": "Antigravity 关闭已提问会话后仍会保留在历史记录中",
         "clineModelRequestsOnly": "支持单会话模型请求记录；用量页历史统计尚未接入",
         "clineSdkOnly": "仅在 Cline SDK 模式下可用（ACP 回退或已压缩会话不支持）",
         "codexEstimatesOnly": "仅估算 Skills 与 MCP 定义占用，无完整分类构成",
@@ -1775,7 +1934,7 @@
     "sharing": "把产物发布为链接，发布到 Kettu 或你自己的 Cloudflare 账号；发布到 Kettu 的可以选择谁能打开。",
     "remote": "在 iPhone、iPad、Android 手机或另一台电脑上的 Kettu 里使用这台电脑的会话。",
     "remote_web": "在 iPhone、iPad、Android 手机或另一台电脑上的 Kettu 里使用 {{host}} 的会话。",
-    "browser": "登录状态、智能体给出的链接在哪里打开，以及它们可以使用的网站。",
+    "browser": "内置浏览器与桌面浏览器连接、登录状态、链接打开方式与站点权限。",
     "browserWeb": "智能体回复中的链接会在新标签页中打开。",
     "harnesses": "智能体跑在上面的程序：Claude Code、Codex 等。Kettu 先用你电脑上装好的，没有时再替你装一份。",
     "memory": "智能体记下的关于你和各个项目的事，存在这台电脑上，交给每个智能体。",
@@ -3216,6 +3375,7 @@
     "system": "跟随系统",
     "set": "已设置",
     "notSet": "未设置",
+    "unlimited": "无限制",
     "agent": {
       "account": "登录",
       "followAgent": "跟随智能体",

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
+import { create } from 'zustand'
+import { createConcurrencyQueue, type QueueTask } from '@renderer/lib/async-queue'
 import { readJson, writeJson } from '@renderer/lib/storage'
 import { useBotsStore } from '@renderer/stores/bots'
-import { overviewTree, useSessionsStore } from '@renderer/stores/sessions'
+import { activeOverviewTree, useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { countByState, overviewRows, type OverviewRow, type OverviewState } from './model'
 
@@ -23,7 +25,7 @@ export function useOverviewRows(): OverviewRow[] {
   const byId = useSessionsStore((s) => s.byId)
   const requestsById = useBotsStore((s) => s.requestsById)
   return useMemo(
-    () => overviewRows(tasks, overviewTree(byId), escalatedWorkSet(requestsById)),
+    () => overviewRows(tasks, activeOverviewTree(byId), escalatedWorkSet(requestsById)),
     [tasks, byId, requestsById],
   )
 }
@@ -32,12 +34,12 @@ let counted: { tasks: object; byId: object; requestsById: object; count: number 
 
 function overviewCount(
   tasks: Parameters<typeof overviewRows>[0],
-  byId: Parameters<typeof overviewTree>[0],
+  byId: Parameters<typeof activeOverviewTree>[0],
   requestsById: ReturnType<typeof useBotsStore.getState>['requestsById'],
 ): number {
   if (counted?.tasks !== tasks || counted.byId !== byId || counted.requestsById !== requestsById) {
     const counts = countByState(
-      overviewRows(tasks, overviewTree(byId), escalatedWorkSet(requestsById)),
+      overviewRows(tasks, activeOverviewTree(byId), escalatedWorkSet(requestsById)),
     )
     counted = { tasks, byId, requestsById, count: counts.ready + counts.you }
   }
@@ -86,14 +88,61 @@ export function useOverviewPrefs(): [Prefs, (change: Partial<Prefs>) => void] {
   ]
 }
 
+// 限制总览页批量预取任务详情的并发数，避免任务较多时一次性扇出过多 IPC。
+const taskViewQueue = createConcurrencyQueue(4)
+
 /** Reads the full view of each listed task once, for its documents and its workflow's names. */
 export function useTaskViews(rows: readonly OverviewRow[]): void {
   const ids = rows.flatMap((row) => (row.kind === 'task' ? [row.task.id] : [])).join('\n')
   useEffect(() => {
     if (!ids) return
     const { views, read } = useTasksStore.getState()
-    for (const id of ids.split('\n')) if (!views[id]) void read(id).catch(() => undefined)
+    const queued: QueueTask<void>[] = []
+    for (const id of ids.split('\n')) {
+      if (views[id]) continue
+      queued.push(
+        taskViewQueue.enqueue(
+          () =>
+            read(id).then(
+              () => undefined,
+              () => undefined,
+            ),
+          { hasFallback: true, fallback: undefined },
+        ),
+      )
+    }
+    return () => {
+      for (const task of queued) task.cancelIfQueued()
+    }
   }, [ids])
 }
 
 export type StateFilter = OverviewState | 'all'
+
+/** 概览页运行期 UI 状态（筛选、Inbox 选中/折叠与滚动位置，切去其他会话再切回时保留，非持久化）。 */
+interface OverviewUiStore {
+  filter: StateFilter
+  inboxPicked: string | null
+  inboxUnfolded: Record<string, boolean>
+  scrollTop: number
+  setFilter(filter: StateFilter): void
+  setInboxPicked(picked: string | null): void
+  toggleInboxUnfolded(state: string): void
+  setScrollTop(scrollTop: number): void
+  resetSessionView(): void
+}
+
+export const useOverviewUiStore = create<OverviewUiStore>()((set) => ({
+  filter: 'all',
+  inboxPicked: null,
+  inboxUnfolded: {},
+  scrollTop: 0,
+  setFilter: (filter) => set({ filter }),
+  setInboxPicked: (inboxPicked) => set({ inboxPicked }),
+  toggleInboxUnfolded: (state) =>
+    set((s) => ({
+      inboxUnfolded: { ...s.inboxUnfolded, [state]: !s.inboxUnfolded[state] },
+    })),
+  setScrollTop: (scrollTop) => set((s) => (s.scrollTop === scrollTop ? s : { scrollTop })),
+  resetSessionView: () => set({ filter: 'all', scrollTop: 0 }),
+}))

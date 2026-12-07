@@ -120,6 +120,7 @@ export function AgentMenu({
   agentId,
   onChoose,
   values,
+  liveConfig,
   onValues,
   folderless = false,
   hostId = null,
@@ -153,6 +154,8 @@ export function AgentMenu({
    * does; without them the menu shows and sets New session's picks.
    */
   values?: OptionValues
+  /** 已有会话的实时配置；当菜单展示该会话自身 Agent 时优先采用，避免缓存回退与真实会话状态脱节。 */
+  liveConfig?: readonly ConfigOption[]
   /** With `values`, each change to them; the caller saves it. */
   onValues?: (optionId: string, value: string | boolean) => void
   /** New session has no folder yet, so an agent shown with no options cached reads them once. */
@@ -177,6 +180,7 @@ export function AgentMenu({
   const picks = useAgentOptionsStore((s) => s.picks)
   const loaded = useAgentOptionsStore((s) => optionsLoaded(s, hostId))
   const prepared = useAgentOptionsStore((s) => s.prepared)
+  const customModelsByAgent = useSettingsStore((s) => s.settings.workflow.customModels)
   const [open, setOpen] = useState(false)
   const [shown, setShown] = useState<AgentId | null>(agentId)
   // Opened before the agents were read, it shows one once they are.
@@ -195,17 +199,46 @@ export function AgentMenu({
   const rail = useRef<HTMLDivElement>(null)
   const [size, setSize] = useState<{ rail: number; height: number } | null>(null)
 
+  const liveOwn = liveConfig && liveConfig.length > 0 ? liveConfig : undefined
   const configs = useMemo(() => {
     const map = new Map<AgentId, ConfigOption[]>()
     for (const status of statuses) {
-      const entry = entries[status.id]
-      const live = preparedFor({ prepared }, hostId, status.id)?.summary?.prepared
+      let base: ConfigOption[] | null = null
+      if (liveOwn && status.id === agentId) {
+        base = [...liveOwn]
+      } else {
+        const entry = entries[status.id]
+        const live = preparedFor({ prepared }, hostId, status.id)?.summary?.prepared
+        const own = values && status.id === agentId ? values : picksOf({ picks }, hostId, status.id)
+        if (live) {
+          base = preparedConfig(live.config, entry?.levels ?? {}, own, entry?.noLevels)
+        } else if (entry) {
+          base = startConfig(entry, own)
+        }
+      }
+      if (!base) continue
+      // 将用户保存的自定义/中转模型 ID（及当前已选中的未列出模型）合并进统一选择器。
+      const saved = customModelsByAgent?.[status.id] ?? []
       const own = values && status.id === agentId ? values : picksOf({ picks }, hostId, status.id)
-      if (live) map.set(status.id, preparedConfig(live.config, entry?.levels ?? {}, own))
-      else if (entry) map.set(status.id, startConfig(entry, own))
+      const enriched = base.map((opt) => {
+        if (opt.category !== 'model' || opt.type !== 'select') return opt
+        const existing = opt.choices ?? []
+        const activeVal = typeof own?.[opt.id] === 'string' ? (own[opt.id] as string) : null
+        const extraIds = [...saved, ...(activeVal ? [activeVal] : [])].filter(
+          (id, idx, arr) =>
+            id.trim() !== '' && arr.indexOf(id) === idx && !existing.some((c) => c.value === id),
+        )
+        if (extraIds.length === 0) return opt
+        return {
+          ...opt,
+          ...(activeVal && extraIds.includes(activeVal) ? { value: activeVal } : {}),
+          choices: [...existing, ...extraIds.map((id) => ({ value: id, name: `Custom / ${id}` }))],
+        }
+      })
+      map.set(status.id, enriched)
     }
     return map
-  }, [statuses, entries, picks, prepared, values, agentId, hostId])
+  }, [statuses, entries, picks, prepared, values, liveOwn, agentId, hostId, customModelsByAgent])
   const agents: MenuAgent[] = statuses.map((status) => {
     const model = configs.get(status.id)?.find((o) => o.category === 'model')
     const entry = entries[status.id]
@@ -354,7 +387,12 @@ export function AgentMenu({
               />
             }
           >
-            <ModelButtonLabel agentId={agentId} values={values} hostId={hostId} />
+            <ModelButtonLabel
+              agentId={agentId}
+              values={values}
+              liveConfig={liveOwn}
+              hostId={hostId}
+            />
           </ComboboxTrigger>
         ) : (
           <ComboboxTrigger
@@ -373,6 +411,7 @@ export function AgentMenu({
             <AgentButtonLabel
               agentId={agentId}
               values={values}
+              liveConfig={liveOwn}
               hostId={hostId}
               emptyLabel={emptyLabel}
             />
@@ -465,8 +504,20 @@ export function AgentMenu({
                     hostLabel={hostLabel}
                     config={shown ? (configs.get(shown) ?? null) : null}
                     loaded={loaded}
-                    opening={shownPrepared ? shownPrepared.opening : (firstRead?.reading ?? false)}
-                    failure={shownPrepared ? shownPrepared.error : (firstRead?.error ?? null)}
+                    opening={
+                      liveOwn && shown === agentId
+                        ? false
+                        : shownPrepared
+                          ? shownPrepared.opening
+                          : (firstRead?.reading ?? false)
+                    }
+                    failure={
+                      liveOwn && shown === agentId
+                        ? null
+                        : shownPrepared
+                          ? shownPrepared.error
+                          : (firstRead?.error ?? null)
+                    }
                     onRetry={
                       shownPrepared || !shown
                         ? retryPrepare
@@ -483,6 +534,51 @@ export function AgentMenu({
               </div>
             </Tabs>
           )}
+          {/* 当用户输入了目录中尚未列出的自定义/中转模型 ID 时，允许一键直接选用并自动保存。 */}
+          {searching &&
+            shownStatus &&
+            canStart(shownStatus) &&
+            !agents
+              .find((a) => a.agentId === shownStatus.id)
+              ?.model?.choices?.some((c) => c.value === query.trim()) && (
+              <>
+                <Separator className="bg-border-soft" />
+                <div className="p-1.5">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="w-full justify-start gap-2 px-2 font-mono text-code font-normal text-foreground"
+                    onClick={() => {
+                      const customId = query.trim()
+                      if (!customId) return
+                      if (hostId === null) {
+                        const prev =
+                          useSettingsStore.getState().settings.workflow.customModels ?? {}
+                        const list = prev[shownStatus.id] ?? []
+                        if (!list.includes(customId)) {
+                          void useSettingsStore
+                            .getState()
+                            .update({
+                              workflow: {
+                                customModels: {
+                                  ...prev,
+                                  [shownStatus.id]: [...list, customId],
+                                },
+                              },
+                            })
+                            .catch(() => {})
+                        }
+                      }
+                      onChoose(shownStatus.id, customId)
+                      close()
+                    }}
+                  >
+                    <AgentMark agent={shownStatus.id} size={14} />
+                    <span className="truncate">Use custom model “{query.trim()}”</span>
+                  </Button>
+                </div>
+              </>
+            )}
           {action && (
             <>
               <Separator className="bg-border-soft" />
@@ -538,16 +634,19 @@ function firstShown(statuses: AgentStatus[], agentId: AgentId | null): AgentId |
 function AgentButtonLabel({
   agentId,
   values,
+  liveConfig,
   hostId,
   emptyLabel,
 }: {
   agentId: AgentId | null
   values?: OptionValues
+  liveConfig?: readonly ConfigOption[]
   hostId: string | null
   emptyLabel?: ReactNode
 }) {
   const { t } = useTranslation('session')
-  const config = useStartConfig(agentId, values, hostId)
+  const start = useStartConfig(agentId, values, hostId)
+  const config = liveConfig ?? start
   if (!agentId) {
     return (
       emptyLabel ?? (
@@ -582,14 +681,17 @@ function AgentButtonLabel({
 function ModelButtonLabel({
   agentId,
   values,
+  liveConfig,
   hostId,
 }: {
   agentId: AgentId | null
   values?: OptionValues
+  liveConfig?: readonly ConfigOption[]
   hostId: string | null
 }) {
   const { t } = useTranslation('session')
-  const config = useStartConfig(agentId, values, hostId)
+  const start = useStartConfig(agentId, values, hostId)
+  const config = liveConfig ?? start
   const model = config?.find((o) => o.category === 'model')
   const effort = config?.find((o) => o.category === 'thought_level')
   const modelChoice = isSelect(model) ? shownChoice(model.choices, String(model.value)) : undefined

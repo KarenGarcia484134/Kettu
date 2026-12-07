@@ -23,6 +23,7 @@ import {
   PRICE_FILE,
   priceFor,
   PRICES,
+  type LogReader,
   type UsageRow,
 } from './model'
 import { parseModelsDev, syncModelPrices } from './price-sync'
@@ -951,6 +952,155 @@ describe('UsageDb.sessionTurnUsage', () => {
       db.close()
     }
   })
+
+  it('pushes optional turnEntryIds filtering into SQL primary-key range lookup without false prefix matches or double counting', async () => {
+    const file = tempFile()
+    const db = UsageDb.open(file, () => {})
+    const at = Date.parse('2026-11-26T12:00:00.000Z')
+    try {
+      db.write([
+        {
+          key: 'ob:s1:e:4:claude-sonnet-4-6',
+          source: 'kettu',
+          agentId: 'claude-code',
+          sessionId: 'acp-1',
+          project: '/repo',
+          model: 'claude-sonnet-4-6',
+          at,
+          input: 1000,
+          output: 300,
+          reasoning: null,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+        {
+          key: 'ob:s1:e:40:claude-sonnet-4-6',
+          source: 'kettu',
+          agentId: 'claude-code',
+          sessionId: 'acp-1',
+          project: '/repo',
+          model: 'claude-sonnet-4-6',
+          at: at + 1000,
+          input: 2000,
+          output: 500,
+          reasoning: null,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+        // 含更长冒号后缀的 turnEntryId，用于验证不会误匹配 e:4。
+        {
+          key: 'ob:s1:e:4:sub:claude-sonnet-4-6',
+          source: 'kettu',
+          agentId: 'claude-code',
+          sessionId: 'acp-1',
+          project: '/repo',
+          model: 'claude-sonnet-4-6',
+          at: at + 2000,
+          input: 3000,
+          output: 600,
+          reasoning: null,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+        // 含冒号模型名与空模型名边界测试。
+        {
+          key: 'ob:s1:e:9:ollama:llama3',
+          source: 'kettu',
+          agentId: 'claude-code',
+          sessionId: 'acp-1',
+          project: '/repo',
+          model: 'ollama:llama3',
+          at: at + 3000,
+          input: 400,
+          output: 100,
+          reasoning: null,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+        {
+          key: 'ob:s1:e:10:',
+          source: 'kettu',
+          agentId: 'claude-code',
+          sessionId: 'acp-1',
+          project: '/repo',
+          model: '',
+          at: at + 4000,
+          input: 50,
+          output: 25,
+          reasoning: null,
+          cacheRead: 0,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+      ])
+
+      // 传重复 ID 不得重复叠加 token，且只命中精准匹配的 turn。
+      const subset = db.sessionTurnUsage('s1', ['e:4', 'e:4', 'e:9', 'e:10'])
+      expect(Object.keys(subset).sort()).toEqual(['e:10', 'e:4', 'e:9'])
+      expect(subset['e:4']!.models[0]!.input).toBe(1000)
+      expect(subset['e:9']!.models[0]!.model).toBe('ollama:llama3')
+      expect(subset['e:10']!.models[0]!.model).toBe('')
+      expect(db.sessionTurnUsage('s1', [])).toEqual({})
+      expect(db.sessionTurnUsage('s1', ['not-exist'])).toEqual({})
+      expect(Object.keys(db.sessionTurnUsage('s1')).sort()).toEqual([
+        'e:10',
+        'e:4',
+        'e:40',
+        'e:4:sub',
+        'e:9',
+      ])
+    } finally {
+      db.close()
+    }
+
+    // 验证 SQL 查询计划走 WITHOUT ROWID 主键范围索引（SEARCH u USING PRIMARY KEY），不被 usage_by_agent 干扰。
+    const raw = new DatabaseSync(file)
+    try {
+      const plan = raw
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT u.key, u.model, u.input
+           FROM json_each(?) AS t
+           CROSS JOIN usage AS u
+           WHERE u.key >= ? || t.value || ':'
+             AND u.key < ? || t.value || ';'
+             AND +u.source = 'kettu'`,
+        )
+        .all('["e:4"]', 'ob:s1:', 'ob:s1:')
+        .map((row) => String(row.detail))
+      expect(plan.some((line) => line.includes('SEARCH u USING PRIMARY KEY'))).toBe(true)
+    } finally {
+      raw.close()
+    }
+
+    // 验证 UsageStore 经由 worker 协议端到端透传 turnEntryIds。
+    const store = new UsageStore({
+      file,
+      createWorker: (f) => inUsageWorker(f),
+      log: () => {},
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus: () => {},
+    })
+    try {
+      await store.ready
+      const viaStore = await store.sessionTurnUsage('s1', ['e:4', 'e:9'])
+      expect(Object.keys(viaStore).sort()).toEqual(['e:4', 'e:9'])
+      expect(viaStore['e:4']!.models[0]!.input).toBe(1000)
+      expect(await store.sessionTurnUsage('s1', [])).toEqual({})
+    } finally {
+      await store.close()
+    }
+  })
 })
 
 describe('placeholder model overwrite and usage.db v5 migration', () => {
@@ -1275,6 +1425,197 @@ describe('UsageDb.summary drill-down filters', () => {
       expect(empty.projects).toEqual([])
     } finally {
       db.close()
+    }
+  })
+})
+
+describe('Antigravity 多账号用量去重与 v6 迁移 (#4228)', () => {
+  it('v5 升级到 v6 时原地纠正错归主账号的附加账号 log 行并重建 buckets，且重置游标', () => {
+    const file = tempFile()
+    UsageDb.open(file, () => {}).close()
+    const raw = new DatabaseSync(file)
+    try {
+      const at = Date.UTC(2026, 11, 6, 2, 0, 0)
+      const quarter = Math.floor(at / 900_000)
+      const insertUsage = raw.prepare(
+        `INSERT INTO usage (key, source, agent_id, session_id, project, model, at, input, output,
+          reasoning, cache_read, cache_write, cache_write_1h, turn, cost)
+        VALUES (?, ?, ?, ?, '/repo', 'gemini-4-neon', ?, ?, 100, NULL, 500, 0, 0, ?, NULL)`,
+      )
+      const insertBucket = raw.prepare(
+        `INSERT INTO buckets (quarter, source, agent_id, model, project, reported, rows, input, output,
+          reasoning, cache_read, cache_write, cache_write_1h, turns, cost)
+        VALUES (?, ?, ?, 'gemini-4-neon', '/repo', 0, 1, ?, 100, 0, 500, 0, 0, ?, 0)`,
+      )
+      // 1. 附加账号会话：旧版同时写入主账号 log 与附加账号 kettu。
+      insertUsage.run('antigravity:sess-extra:1', 'log', 'antigravity', 'sess-extra', at, 2_000, 0)
+      insertUsage.run(
+        'ob:k1:e1:gemini-4-neon',
+        'kettu',
+        'antigravity~work',
+        'sess-extra',
+        at,
+        2_000,
+        1,
+      )
+      // 2. 主账号自有会话：仅在主账号 log 中存在，迁移后应完整保留在主账号下。
+      insertUsage.run('antigravity:sess-main:1', 'log', 'antigravity', 'sess-main', at, 1_000, 0)
+      insertBucket.run(quarter, 'log', 'antigravity', 3_000, 0)
+      insertBucket.run(quarter, 'kettu', 'antigravity~work', 2_000, 1)
+      raw
+        .prepare(
+          'INSERT INTO cursors (id, agent_id, size, mtime_ns, offset, tail, state, seen_at) VALUES (?, ?, 10, 10, 10, NULL, NULL, 10)',
+        )
+        .run('/tmp/sess-extra.db', 'antigravity')
+      raw.exec('PRAGMA user_version = 5')
+    } finally {
+      raw.close()
+    }
+
+    const db = UsageDb.open(file, () => {})
+    try {
+      expect(db.status).toBe('ok')
+      const totals = db.totals(0, Date.UTC(2026, 11, 7), {
+        antigravity: 'log',
+        'antigravity~work': 'log',
+      })
+      const byAgent = Object.fromEntries(totals.map((t) => [t.agentId, t]))
+      expect(byAgent.antigravity?.input).toBe(1_000)
+      expect(byAgent['antigravity~work']?.input).toBe(2_000)
+      expect(db.cursor('/tmp/sess-extra.db')).toBeNull()
+    } finally {
+      db.close()
+    }
+  })
+
+  it('UsageDb.write 在 log 行 agentId 变更时搬迁 buckets，且 UsageManager 对附加账号选用 log 源杜绝双倍统计', async () => {
+    const file = tempFile()
+    const at = Date.UTC(2026, 11, 6, 4, 0, 0)
+    const fakeReader: LogReader = {
+      agentId: 'antigravity',
+      locations: () => [],
+      async scan(context) {
+        context.commit(
+          [
+            {
+              key: 'antigravity:extra-1:1',
+              source: 'log',
+              agentId: 'antigravity~work',
+              sessionId: 'extra-1',
+              project: '/repo',
+              model: 'gemini-4-neon',
+              at,
+              input: 4_000,
+              output: 300,
+              reasoning: null,
+              cacheRead: 1_000,
+              cacheWrite: 0,
+              cacheWrite1h: 0,
+              turn: 0,
+            },
+          ],
+          {
+            id: '/extra/extra-1.db',
+            agentId: 'antigravity~work',
+            size: 100,
+            mtimeNs: 100n,
+            offset: 100,
+            tail: null,
+            state: null,
+          },
+        )
+        return true
+      },
+    }
+
+    // 验证 write() 纠正旧 agentId 时同步迁移 buckets。
+    const directDb = UsageDb.open(file, () => {})
+    try {
+      directDb.write([
+        {
+          key: 'antigravity:extra-1:1',
+          source: 'log',
+          agentId: 'antigravity',
+          sessionId: 'extra-1',
+          project: '/repo',
+          model: 'gemini-4-neon',
+          at,
+          input: 4_000,
+          output: 300,
+          reasoning: null,
+          cacheRead: 1_000,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 0,
+        },
+        {
+          key: 'ob:s1:e1:gemini-4-neon',
+          source: 'kettu',
+          agentId: 'antigravity~work',
+          sessionId: 'extra-1',
+          project: '/repo',
+          model: 'gemini-4-neon',
+          at,
+          input: 4_000,
+          output: 300,
+          reasoning: null,
+          cacheRead: 1_000,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          turn: 1,
+        },
+      ])
+    } finally {
+      directDb.close()
+    }
+
+    const store = new UsageStore({
+      file,
+      createWorker: (dbFile) => inUsageWorker(dbFile, [fakeReader]),
+      log: () => {},
+      onChanged: () => {},
+      onProgress: () => {},
+      onStatus: () => {},
+    })
+    const manager = new UsageManager({
+      store,
+      readers: [fakeReader],
+      fromComputer: true,
+      platform: 'darwin',
+      home: '/home/u',
+      stateDir: path.dirname(file),
+      fetchFn: vi.fn(),
+      pricesChanged: vi.fn(),
+      env: async () => ({}),
+      isScratch: () => false,
+      log: () => {},
+      changed: () => {},
+      status: () => {},
+    })
+    try {
+      await store.ready
+      await manager.sync()
+      expect(manager.sources('computer')).toMatchObject({
+        antigravity: 'log',
+        'antigravity~work': 'log',
+      })
+      const dayStart = Date.UTC(2026, 11, 6, 0, 0, 0)
+      const dayEnd = Date.UTC(2026, 11, 7, 0, 0, 0)
+      const summary = await manager.summary([dayStart, dayEnd], dayStart, dayEnd, 'computer')
+      // 仅统计附加账号 1 次（4000 input），主账号不重复计入。
+      expect(summary.days).toHaveLength(1)
+      expect(summary.days[0]).toMatchObject({
+        agentId: 'antigravity~work',
+        input: 4_000,
+        output: 300,
+        cacheRead: 1_000,
+      })
+
+      // reimport 主账号应一并清除 antigravity~* 的 log 记录后重扫。
+      await manager.reimport('antigravity')
+      expect(manager.sources('computer')['antigravity~work']).toBe('log')
+    } finally {
+      await manager.close()
     }
   })
 })

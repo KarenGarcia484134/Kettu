@@ -36,6 +36,9 @@ import { McpConfirmation } from './mcp-confirmation'
 
 const tm = i18n.getFixedT(null, 'marketplace')
 
+// 避免未保存插件密钥时 selector 每次返回新数组引用，触发 React #185 无限更新循环。
+const EMPTY_BUNDLE_KEYS: string[] = []
+
 function warn(message: string): void {
   toast(message, undefined, { tone: 'warning' })
 }
@@ -401,7 +404,7 @@ export function BundleInstallButton({ listing }: { listing: MarketListing }) {
 export function BundleUpdateButton({ kept, version }: { kept: MarketServer; version: string }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
-  const keys = scope.useMarketplaceStore((s) => s.keys?.[kept.id] ?? [])
+  const keys = scope.useMarketplaceStore((s) => s.keys?.[kept.id] ?? EMPTY_BUNDLE_KEYS)
   const listingId = kept.id.slice('kettu:'.length)
   const [busy, setBusy] = useState(false)
   const [plan, setPlan] = useState<BundlePlan | null>(null)
@@ -464,5 +467,57 @@ export function BundleUpdateButton({ kept, version }: { kept: MarketServer; vers
           ))}
       </Popover>
     </span>
+  )
+}
+
+/** 从本机 `.mcpb` 文件安装 MCP 服务器时的确认与参数填写弹窗，复用与社区包相同的安全校验与安装闭环。 */
+export function LocalBundleInstallDialog({
+  plan,
+  onClose,
+  onInstalled,
+}: {
+  plan: BundlePlan | null
+  onClose: () => void
+  onInstalled?: () => void
+}) {
+  const { t } = useTranslation('marketplace')
+  const scope = useHostScope()
+  const finish = async (
+    staged: BundlePlan,
+    agents: AgentChoice,
+    values: Record<string, string>,
+  ) => {
+    const done = await commit(scope, staged, values)
+    if (done) {
+      await installServer(scope, done.server, agents, done.env)
+      onInstalled?.()
+    }
+  }
+  return (
+    <McpConfirmation
+      open={plan !== null}
+      onOpenChange={(open) => {
+        if (open) return
+        cancel(scope, plan)
+        onClose()
+      }}
+      title={plan ? t('install.title', { name: plan.name }) : ''}
+    >
+      {plan && (
+        <div className="kettu-sd__body">
+          {plan.blocked ? (
+            <Blocked plan={plan} />
+          ) : (
+            <BundleForm
+              plan={plan}
+              onDone={(agents, values) => {
+                onClose()
+                void finish(plan, agents, values)
+              }}
+            />
+          )}
+        </div>
+      )}
+    </McpConfirmation>
   )
 }

@@ -2,7 +2,7 @@
 // from the option cache, and the start values a pick becomes once checked against it.
 
 import type { AgentOptions } from '@shared/agent-host'
-import { carriedLevel } from '@shared/effort'
+import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import { modelOption } from './workflow/host-agents'
 
@@ -44,7 +44,13 @@ export interface StartPick {
 // Past this many, an error points at list_agents instead of naming every value.
 const NAMED_VALUES = 30
 
-const SPEED_OPTION_IDS: ReadonlySet<string> = new Set(['service_tier', 'fast-mode'])
+const SPEED_OPTION_IDS: ReadonlySet<string> = new Set([
+  'service_tier',
+  'service-tier',
+  'fast-mode',
+  'fast_mode',
+])
+const NON_SPEED_MODEL_CONFIG_IDS: ReadonlySet<string> = new Set(['context_window'])
 const STANDARD_ALIASES: ReadonlySet<string> = new Set([
   'standard',
   'default',
@@ -69,7 +75,11 @@ function speedOptionOf(options: AgentOptions | null): ConfigOption | undefined {
   return (
     options.config.find((o) => o.category === 'model_config' && SPEED_OPTION_IDS.has(o.id)) ??
     options.config.find(
-      (o) => o.category === 'model_config' && (o.type === 'select' || o.type === 'boolean'),
+      (o) =>
+        o.category === 'model_config' &&
+        !NON_SPEED_MODEL_CONFIG_IDS.has(o.id) &&
+        (o.type === 'select' || o.type === 'boolean') &&
+        /fast|speed|tier/i.test(o.id),
     )
   )
 }
@@ -175,7 +185,7 @@ function levelOf(
   value: string | null,
 ): ConfigOption | undefined {
   if (!model) return genericLevel(options)
-  if (value === null) return undefined
+  if (value === null || modelHasNoLevels(options?.noLevels, value)) return undefined
   return options?.levels[value] ?? (value === model.value ? genericLevel(options) : undefined)
 }
 
@@ -193,7 +203,10 @@ export function offered(options: AgentOptions | null): Offered {
     models: model.choices.map((choice) => ({
       id: choice.value,
       name: choice.name,
-      efforts: choicesOf(levelOf(options, model, choice.value)),
+      // 明确已知无思考等级的模型返回空数组 []，区分于未知（null）。
+      efforts: modelHasNoLevels(options?.noLevels, choice.value)
+        ? []
+        : choicesOf(levelOf(options, model, choice.value)),
     })),
     efforts: null,
     serviceTiers,
@@ -263,6 +276,9 @@ export function pickedValues(
       }
     }
     values[level.id] = pick.effort
+  } else if (modelHasNoLevels(options?.noLevels, modelValue)) {
+    const whose = modelValue === null ? agent.name : `${agent.name}'s model ${modelValue}`
+    return { error: `${whose} offers no choice of effort. Leave effort out.` }
   } else {
     // A model's efforts are seen only once a session runs on it, so the agent checks this one.
     const id = levelIds.values().next().value

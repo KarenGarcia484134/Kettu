@@ -352,14 +352,27 @@
       "description": "Shown in the Dock and inside Kettu.",
       "descriptionWindows": "Shown on the taskbar, window and inside Kettu.",
       "descriptionLinux": "Shown on the taskbar, window and inside Kettu.",
-      "keywords": "app icon dock taskbar window logo kettu ink paper orange flat sheets",
+      "keywords": "app icon dock taskbar window logo kettu ink paper orange flat sheets origami warm night sage indigo rose",
+      "groups": {
+        "classic": "Classic",
+        "origami": "Origami"
+      },
       "options": {
         "kettu": "Kettu",
         "ink": "Ink",
         "paper": "Paper",
         "orange-flat": "Orange Flat",
         "ink-sheets": "Ink Sheets",
-        "paper-sheets": "Paper Sheets"
+        "paper-sheets": "Paper Sheets",
+        "origami-kettu": "Origami Kettu",
+        "origami-warm": "Origami Warm",
+        "origami-orange": "Origami Orange",
+        "origami-ink": "Origami Ink",
+        "origami-paper": "Origami Paper",
+        "origami-night": "Origami Night",
+        "origami-sage": "Origami Sage",
+        "origami-indigo": "Origami Indigo",
+        "origami-rose": "Origami Rose"
       }
     },
     "textSize": {
@@ -414,6 +427,11 @@
       "always": "Always",
       "descriptionOther": "System follows your operating system. Always removes movement everywhere."
     },
+    "alwaysOnTop": {
+      "name": "Always on top",
+      "description": "Keep the Kettu window above other apps. {{shortcut}} toggles it from anywhere.",
+      "keywords": "always on top pin float window topmost sticky overlay"
+    },
     "sidebarHover": {
       "name": "Show the sidebar on hover",
       "description": "With the sidebar collapsed, pointing at its button shows it over the page until the pointer leaves.",
@@ -441,6 +459,7 @@
       "appIcon": "App icon",
       "scale": "Zoom and text",
       "conversation": "Conversation",
+      "window": "Window",
       "sidebar": "Sidebar",
       "motion": "Motion",
       "fonts": "Fonts",
@@ -646,10 +665,22 @@
       "description": "What needs you comes out of the Dynamic Island at the top of the screen, where you can answer it. While it is on, those kinds come there instead of as notifications.",
       "keywords": "notch menu bar",
       "retry": "Try again",
+      "manage": "Manage in Marketplace",
+      "install": "Install in Marketplace",
+      "openAria": "Manage Dynamic Island in Marketplace",
+      "installAria": "Open Marketplace to install Dynamic Island",
+      "status": {
+        "running": "Running · Replaces system notifications while active",
+        "starting": "Starting · System notifications stay active until ready",
+        "off": "Off · System notifications are active",
+        "notInstalled": "Not installed · Available in Marketplace › Discover › Plugins",
+        "failed": "Stopped · System notifications are active"
+      },
       "failed": {
         "crashed": "The Dynamic Island stopped after it quit three times within a minute. Notifications show as before.",
         "protocol": "This build’s Dynamic Island does not match Kettu. Notifications show as before.",
-        "missing": "This build has no Dynamic Island. Notifications show as before."
+        "missing": "This build has no Dynamic Island. Notifications show as before.",
+        "untrusted": "The Dynamic Island binary failed signature verification. Notifications show as before."
       }
     },
     "alsoSent": {
@@ -748,6 +779,77 @@
     }
   },
   "browser": {
+    "engine": {
+      "defaultName": "Default browser",
+      "defaultDescription": "Built-in by default; switch to your desktop browser in any session.",
+      "connectionName": "Desktop browser connection",
+      "connectionDescription": "Connect through the official Kettu browser extension (Native Messaging) or Chrome 144+ direct remote debugging.",
+      "keywords": "browser engine external chrome edge brave arc extension download website install autoconnect remote debugging cdp native messaging",
+      "warning": "Allows agents in new sessions to use your desktop browser instead of Kettu’s isolated built-in browser.",
+      "modes": {
+        "builtin": "Kettu built-in",
+        "extension": "Desktop extension",
+        "autoconnect": "Chrome direct"
+      },
+      "extensionDownloadTitle": "Kettu browser extension",
+      "extensionDownloadHint": "Download the official Chrome & Edge package from kettu.sh with setup steps.",
+      "extensionDownloadConnectedHint": "Get the latest package from kettu.sh for another browser or read the setup guide.",
+      "extensionDownloadAutoconnectHint": "Want orange Kettu tab groups or Edge support? Download the official extension from kettu.sh.",
+      "downloadExtension": "Download",
+      "extensionSetupGuide": "Setup guide",
+      "defaultExternalTarget": "Default target",
+      "setDefault": "Set default",
+      "ping": "Test",
+      "pingOk": "{{ms}} ms",
+      "pingFailed": "No reply",
+      "extensionConnectedMeta": "Extension v{{version}} connected · Native Messaging · {{tabs}} active tabs",
+      "extensionConnectedIdleMeta": "Extension v{{version}} connected · Native Messaging",
+      "nativeHostReady": "Native Messaging host ready",
+      "nativeHostMissing": "Native Messaging host not registered",
+      "registerHost": "Register host",
+      "registeringHost": "Registering…",
+      "extensionNotConnected": "Enable Kettu Browser Connector in Chrome or Edge to connect.",
+      "unpackedHint": "Developer mode: load the built browser-extension/dist folder in chrome://extensions or edge://extensions.",
+      "notOpen": "Not connected",
+      "registeredWaiting": "Native Messaging registered · Extension not connected",
+      "notRegisteredWaiting": "Installed · Native Messaging not registered",
+      "step1Title": "Enable remote debugging in Chrome (once)",
+      "step1Body": "Chrome 144+ supports one-time native authorization without restarting or passing command-line flags.",
+      "step2Title": "Verify DevToolsActivePort and click Allow in Chrome",
+      "step2Body": "On first connection Chrome displays a native prompt asking you to allow remote debugging.",
+      "copyUrl": "Copy address",
+      "copied": "Copied",
+      "testConnection": "Test connection",
+      "testing": "Waiting for Chrome…",
+      "disconnect": "Disconnect",
+      "recheck": "Re-check",
+      "connectedSummary": "Connected to {{browser}} ({{version}}) · port {{port}}",
+      "readySummary": "Found DevToolsActivePort on port {{port}} · click Test connection to authorize",
+      "notReadySummary": "No active DevToolsActivePort found. Open Chrome 144+ and enable remote debugging above.",
+      "extensionComingSoon": "The Kettu Chrome/Edge extension (Native Messaging + orange Kettu tab groups) is coming soon. Use Chrome direct above today.",
+      "detectedBrowsers": "Detected Chromium browsers",
+      "portReady": "Remote debugging on",
+      "installed": "Installed",
+      "notInstalled": "Not detected",
+      "chromiumNote": "Supports Chrome, Edge, Brave and Arc (Chromium). For Firefox and Safari, continue using Kettu built-in or Bring sign-ins below."
+    },
+    "externalSafety": {
+      "isolateTabs": {
+        "name": "Only expose Kettu tabs and tabs you share",
+        "description": "By default agents never see or list your other private tabs and URLs in desktop Chrome.",
+        "keywords": "external browser tabs privacy isolate share private chrome",
+        "warning": "Lets agents list all open tabs in your desktop Chrome window (they still ask before using one)."
+      },
+      "idleDetach": {
+        "name": "Auto-detach debugging when idle",
+        "description": "Releases the CDP attachment after a turn finishes so Chrome clears its debugging indicator.",
+        "keywords": "external browser detach idle infobar debugging chrome",
+        "immediate": "Right after turn",
+        "60s": "After 60 seconds",
+        "5m": "After 5 minutes",
+        "manual": "Manual only"
+      }
+    },
     "signIns": {
       "name": "Bring sign-ins from another browser",
       "description": "Copies the sign-ins of the sites you pick. Passwords and passkeys stay where they are.",
@@ -771,6 +873,8 @@
       "cleared": "Browsing data cleared"
     },
     "groups": {
+      "engine": "Browser engine",
+      "externalSafety": "External browser safety & control",
       "signIns": "Sign-ins",
       "links": "Links from agents",
       "siteData": "Site data",
@@ -1069,7 +1173,8 @@
         "claude-code": "Follow Claude Code",
         "codex": "Follow Codex (Auto review)",
         "deepseek": "Follow DeepSeek Harness",
-        "antigravity": "Follow Antigravity (Default)"
+        "antigravity": "Follow Antigravity (Default)",
+        "grok": "Follow Grok (Ask before edits)"
       },
       "unused": "Available once this agent has been used.",
       "unoffered": "{{mode}} (no longer offered)",
@@ -1254,8 +1359,42 @@
       "sourceUnavailable": "None",
       "sourcePicked": "Selected",
       "sourceFileTitle": "Import token file",
-      "sourceFileHint": "Choose an antigravity-oauth-token JSON file.",
+      "sourceFileHint": "Supports antigravity-oauth-token and Antigravity Tools export JSON.",
       "chooseAnotherTokenFile": "Choose another file…",
+      "tokenPicker": {
+        "accountsBadge": "{{count}} accounts",
+        "selectedRatioBadge": "{{selected}}/{{total}} selected",
+        "invalidBadge": "Invalid",
+        "formatNative": "antigravity-oauth-token",
+        "formatLegacy": "Legacy OAuth JSON",
+        "formatTools": "Antigravity Tools JSON",
+        "formatOpenCodeV3": "OpenCode Sync v3 JSON",
+        "singleUnknownEmail": "Token recognized (email read on first sign-in)",
+        "singleSub": "{{format}} · 1 usable account",
+        "replaceFile": "Change file…",
+        "reselectFile": "Choose again…",
+        "summaryAll": "· {{total}} accounts",
+        "summaryPartial": "· {{total}} accounts ({{usable}} usable)",
+        "searchPlaceholder": "Filter accounts by email…",
+        "listLabel": "Accounts in token file",
+        "unnamedAccount": "Unnamed account #{{index}}",
+        "noMatches": "No accounts matching “{{query}}”",
+        "invalidTokenTag": "Invalid token",
+        "currentAccountTag": "Current",
+        "usedByTag": "Used by {{name}}",
+        "pickHint": "Choose 1 account to write into this isolated folder",
+        "selectedSummary": "Selected {{account}}",
+        "overwriteNote": "Overwrites this folder's local token (0600)",
+        "importingNote": "Writing 0600 isolated token…",
+        "importSelectedButton": "Import selected",
+        "errorInvalidTitle": "Unrecognized token file",
+        "errorInvalidJson": "The file is not valid JSON. Choose an antigravity-oauth-token, legacy OAuth, or Antigravity Tools export JSON.",
+        "errorEmptyTitle": "No accounts in file",
+        "errorEmptyDetail": "The exported account list is empty. Export at least one account and try again.",
+        "errorNoUsableTitle": "No usable accounts found",
+        "errorNoUsableSingle": "No valid refresh_token or access_token found. Supports antigravity-oauth-token, legacy OAuth, or Antigravity Tools export JSON.",
+        "errorNoUsableMultiple": "None of the {{count}} entries contain a valid refresh_token. Re-export the file or sign in with Google above."
+      },
       "submitAndSignIn": "Create & sign in",
       "submitImportKeychain": "Create & snapshot import",
       "submitImportFile": "Create & import file",
@@ -1543,7 +1682,11 @@
     },
     "workflow": {
       "group": "Workflows",
-      "keywords": "Workflow suggest auto pick steps tasks flow",
+      "keywords": "Workflow suggest auto pick steps tasks flow custom model",
+      "enabled": {
+        "name": "Enable Workflows",
+        "description": "Show workflow triggers, tools and the built-in kettu-workflows skill in regular sessions. Turning this off keeps existing tasks readable while hiding workflow suggestions."
+      },
       "suggest": {
         "name": "Agents can suggest a workflow",
         "description": "In a regular session, an agent offers a workflow when it thinks the work needs one, and it starts only when you click Start. Turned off, agents don’t see the feature."
@@ -1555,15 +1698,31 @@
       "defaultStepAgent": {
         "name": "Default step agent",
         "description": "Applies to workflow steps without an explicit pin or role. Steps with a pinned agent or role still follow their own configuration.",
-        "keywords": "workflow step default agent model auto follow starting session pinned inherit",
+        "keywords": "workflow step default agent model auto follow starting session pinned inherit custom",
         "auto": "Auto",
         "autoHint": "Pick automatically from the allowed list below",
         "session": "Follow starting session",
-        "sessionHint": "Use the starting session’s agent, model and reasoning effort",
+        "sessionHint": "Use the starting session’s agent, model (including custom models) and effort",
         "pinned": "A specific model",
+        "customModelPlaceholder": "Enter custom model ID (e.g. relay/gpt-5.4)…",
+        "effortPlaceholder": "Effort (optional, e.g. high)",
+        "applyCustom": "Use custom",
         "noStepAgents": "No enabled agent available",
         "unavailableAgent": "{{agent}} is unavailable — falls back to Auto",
         "unavailableModel": "{{model}} is unavailable on {{agent}} — falls back to Auto"
+      },
+      "customModels": {
+        "name": "Custom & gateway models",
+        "description": "Save custom model IDs per agent so they appear in model pickers and can be labeled with Fast / Balanced / Strong tiers for Auto mode.",
+        "placeholder": "Model ID (e.g. xingchiapi/gpt-6.1-sol)",
+        "add": "Add",
+        "empty": "No custom models saved yet.",
+        "remove": "Remove",
+        "tier": {
+          "fast": "Fast",
+          "balanced": "Balanced",
+          "strong": "Strong"
+        }
       },
       "auto": {
         "group": "Agents Auto can pick",
@@ -1580,16 +1739,17 @@
     },
     "bots": {
       "group": "Bots",
-      "note": "Limits apply across every Bot on this computer.",
+      "note": "Optional guardrails apply across every Bot on this computer.",
       "keywords": "bot bots coordinator dispatch concurrent handoff",
-      "invalid": "Enter a whole number from {{min}} to {{max}}.",
+      "unlimited": "Unlimited",
+      "invalid": "Leave empty for unlimited, or enter a whole number from {{min}} to {{max}}.",
       "manage": {
         "name": "Your Bots",
         "description": "Create persistent Bots to coordinate projects and connect Telegram, Feishu, GitHub or Routines."
       },
       "maxConcurrent": {
         "name": "Bot sessions working at once",
-        "description": "Maximum active work sessions across all Bots on this computer at the same time."
+        "description": "Optional cap on active work sessions across all Bots on this computer at the same time (leave empty for unlimited)."
       },
       "allowHandoff": {
         "name": "Agents can hand off to Bots",
@@ -1638,7 +1798,6 @@
         "acpNoRewind": "ACP does not provide a session rewind method",
         "acpStdioAlwaysHttpDepends": "Stdio always works; HTTP MCP depends on the ACP adapter",
         "acpStdioOnlyNoHttp": "Stdio only; adapter does not advertise HTTP MCP",
-        "agyNoSilentDelete": "Antigravity keeps prompted sessions in history after closing",
         "clineModelRequestsOnly": "Session model requests are tracked; Usage page history is not wired yet",
         "clineSdkOnly": "Available in Cline SDK mode only (not on ACP fallback or compacted sessions)",
         "codexEstimatesOnly": "Skills and MCP definition estimates only; no full category breakdown",
@@ -1787,7 +1946,7 @@
     "sharing": "Publish artifacts to links, on Kettu or through your own Cloudflare account; choose who can open a page on Kettu.",
     "remote": "Use this computer’s sessions from Kettu on an iPhone, an iPad, an Android phone or another computer.",
     "remote_web": "Use {{host}}’s sessions from Kettu on an iPhone, an iPad, an Android phone or another computer.",
-    "browser": "Sign-ins, how links from agents open, and the sites they may use.",
+    "browser": "Built-in browser, desktop browser extension, sign-ins, and site access.",
     "browserWeb": "Links in agents’ replies open in a new tab.",
     "harnesses": "The programs agents run on: Claude Code, Codex and the rest. Kettu uses what is already on your computer, and installs a copy only when there is none.",
     "memory": "What agents learn about you and about each project, kept on this computer and handed to every agent.",
@@ -3265,6 +3424,7 @@
     "system": "System",
     "set": "Set",
     "notSet": "Not set",
+    "unlimited": "Unlimited",
     "agent": {
       "account": "Signed in",
       "followAgent": "Follow the agent",

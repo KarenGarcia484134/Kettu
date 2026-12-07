@@ -28,6 +28,7 @@ import {
   withAddedAgent,
   withoutAgent,
   withOwnRelay,
+  withRenamedAgent,
 } from './settings-schema'
 
 let dir: string
@@ -510,15 +511,16 @@ describe('workflow default step agent (#3466)', () => {
   const pinnedAgy = { mode: 'pinned', agentId: 'antigravity', model: 'gemini-2.5-pro' } as const
   const pinnedOpenCode = { mode: 'pinned', agentId: 'opencode', model: 'deepseek-r1' } as const
 
-  it('defaults to auto and preserves valid choices on load', async () => {
-    expect(DEFAULT_SETTINGS.workflow.defaultStepAgent).toEqual({ mode: 'auto' })
+  it('defaults to session and preserves valid choices on load', async () => {
+    expect(DEFAULT_SETTINGS.workflow.defaultStepAgent).toEqual({ mode: 'session' })
     expect((await SettingsStore.load(dir)).get().workflow.defaultStepAgent).toEqual({
-      mode: 'auto',
+      mode: 'session',
     })
     for (const choice of [
       { mode: 'auto' },
       { mode: 'session' },
       pinned,
+      { ...pinned, effort: 'high' },
       pinnedAdded,
       pinnedAgy,
       pinnedOpenCode,
@@ -542,6 +544,7 @@ describe('workflow default step agent (#3466)', () => {
     { mode: 'pinned', agentId: 'codex', model: '   ' },
     { mode: 'pinned', agentId: 'codex', model: 'm\0' },
     { mode: 'pinned', agentId: 'codex', model: 'm'.repeat(201) },
+    { mode: 'pinned', agentId: 'codex', model: 'm', effort: '' },
     { ...pinned, extra: true },
   ]
 
@@ -549,7 +552,7 @@ describe('workflow default step agent (#3466)', () => {
     for (const choice of bad) {
       await save({ version: 1, workflow: { defaultStepAgent: choice } })
       expect((await SettingsStore.load(dir)).get().workflow.defaultStepAgent).toEqual({
-        mode: 'auto',
+        mode: 'session',
       })
       expect(() => validateSettingsPatch({ workflow: { defaultStepAgent: choice } })).toThrow()
     }
@@ -564,29 +567,44 @@ describe('workflow default step agent (#3466)', () => {
       withLimit,
       validateSettingsPatch({ workflow: { defaultStepAgent: pinned } }),
     )
-    expect(next.workflow).toEqual({ maxWorkingSteps: 4, defaultStepAgent: pinned })
+    expect(next.workflow).toEqual({
+      enabled: true,
+      maxWorkingSteps: 4,
+      defaultStepAgent: pinned,
+      customModels: {},
+      customModelTiers: {},
+    })
     expect(splitSettingsPatch({ workflow: { defaultStepAgent: { mode: 'session' } } })).toEqual({
       host: { workflow: { defaultStepAgent: { mode: 'session' } } },
       client: null,
     })
     expect(hostSettings(next, 'en').workflow).toEqual({
+      enabled: true,
       maxWorkingSteps: 4,
       defaultStepAgent: pinned,
+      customModels: {},
+      customModelTiers: {},
     })
 
     const part = hostSettingsPart(next)
     expect(part.workflow.defaultStepAgent).toEqual(pinned)
     expect(withHostSettings(DEFAULT_SETTINGS, part).workflow).toEqual({
+      enabled: true,
       maxWorkingSteps: 4,
       defaultStepAgent: pinned,
+      customModels: {},
+      customModelTiers: {},
     })
 
-    // Older hosts that omit workflow.defaultStepAgent fall back cleanly to auto.
+    // Older hosts that omit workflow.defaultStepAgent fall back cleanly to session.
     const olderPart = hostSettingsPart(withLimit)
     delete olderPart.workflow.defaultStepAgent
     expect(withHostSettings(next, olderPart).workflow).toEqual({
+      enabled: true,
       maxWorkingSteps: 4,
-      defaultStepAgent: { mode: 'auto' },
+      defaultStepAgent: { mode: 'session' },
+      customModels: {},
+      customModelTiers: {},
     })
 
     const back = mergeSettings(
@@ -596,13 +614,13 @@ describe('workflow default step agent (#3466)', () => {
     expect(back.workflow.defaultStepAgent).toEqual({ mode: 'session' })
   })
 
-  it('resets back to auto when the pinned step agent is removed', () => {
+  it('resets back to session when the pinned step agent is removed', () => {
     const withDefaultPinned = mergeSettings(
       mergeSettings(DEFAULT_SETTINGS, { agents: { codex: { enabled: true } } }),
       { workflow: { defaultStepAgent: pinned } },
     )
     expect(withoutAgent(withDefaultPinned, 'codex').workflow.defaultStepAgent).toEqual({
-      mode: 'auto',
+      mode: 'session',
     })
 
     const withAdded = withAddedAgent(DEFAULT_SETTINGS, {
@@ -615,7 +633,7 @@ describe('workflow default step agent (#3466)', () => {
       workflow: { defaultStepAgent: pinnedAdded },
     })
     expect(withoutAgent(withAddedPinned, 'claude-code~work').workflow.defaultStepAgent).toEqual({
-      mode: 'auto',
+      mode: 'session',
     })
 
     // Removing an unrelated agent preserves the pinned workflow default.
@@ -626,6 +644,29 @@ describe('workflow default step agent (#3466)', () => {
       created: true,
     })
     expect(withoutAgent(withOther, 'codex~alt').workflow.defaultStepAgent).toEqual(pinnedAdded)
+  })
+
+  it('persists workflow enabled toggle, customModels and customModelTiers', async () => {
+    const patched = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({
+        workflow: {
+          enabled: false,
+          customModels: { codex: ['xingchiapi/gpt-6.1-sol'] },
+          customModelTiers: { 'codex:xingchiapi/gpt-6.1-sol': 'strong' },
+        },
+      }),
+    )
+    expect(patched.workflow.enabled).toBe(false)
+    expect(patched.workflow.customModels).toEqual({ codex: ['xingchiapi/gpt-6.1-sol'] })
+    expect(patched.workflow.customModelTiers).toEqual({
+      'codex:xingchiapi/gpt-6.1-sol': 'strong',
+    })
+    expect(() =>
+      validateSettingsPatch({
+        workflow: { customModelTiers: { 'codex:foo': 'invalid' as never } },
+      }),
+    ).toThrow()
   })
 })
 
@@ -1797,6 +1838,40 @@ describe('closing the side panel with its last tab', () => {
   })
 })
 
+describe('window always on top', () => {
+  it('defaults to false and keeps a stored boolean on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
+    await save({ version: 1, appearance: { alwaysOnTop: true } })
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(true)
+    await save({ version: 1, appearance: { alwaysOnTop: false } })
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
+    for (const bad of ['yes', 1, null, {}]) {
+      await save({ version: 1, appearance: { alwaysOnTop: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { alwaysOnTop: true } })
+    expect(patch).toEqual({ appearance: { alwaysOnTop: true } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.alwaysOnTop).toBe(true)
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.alwaysOnTop).toBe(
+      true,
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(true)
+
+    for (const bad of ['true', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { alwaysOnTop: bad } })).toThrow()
+    }
+  })
+})
+
 describe('selectable desktop app icon', () => {
   it('defaults to kettu, accepts all six icons and legacy default alias, and falls back on invalid values', async () => {
     expect((await SettingsStore.load(dir)).get().appearance.appIcon).toBe('kettu')
@@ -2911,5 +2986,155 @@ describe('notification sound settings validation, merging, and legacy persistenc
       validateSettingsPatch({ notifications: { sounds: { unknownScenario: 'glass' } } }),
     ).toThrow()
     expect(() => validateSettingsPatch({ notifications: { sounds: 'glass' } })).toThrow()
+  })
+})
+
+describe('appearance.effortControl host sync', () => {
+  it('defaults to segments, routes effortControl to host, and preserves other client appearance keys', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.effortControl).toBe('segments')
+
+    const mixedPatch = validateSettingsPatch({
+      appearance: { effortControl: 'dial', theme: 'dark', textSize: 'large' },
+    })
+    expect(splitSettingsPatch(mixedPatch)).toEqual({
+      host: { appearance: { effortControl: 'dial' } },
+      client: { appearance: { theme: 'dark', textSize: 'large' } },
+    })
+
+    const hostFile = mergeSettings(DEFAULT_SETTINGS, { appearance: { effortControl: 'dial' } })
+    expect(hostSettingsPart(hostFile).appearance).toEqual({ effortControl: 'dial' })
+
+    const clientFile = mergeSettings(DEFAULT_SETTINGS, {
+      appearance: { theme: 'dark', textSize: 'large', effortControl: 'segments' },
+    })
+    const synced = withHostSettings(clientFile, hostSettingsPart(hostFile))
+    expect(synced.appearance.effortControl).toBe('dial')
+    expect(synced.appearance.theme).toBe('dark')
+    expect(synced.appearance.textSize).toBe('large')
+
+    // 旧版主机未下发 appearance.effortControl 时，回退为默认分段样式且不覆盖客户端本地外观设置
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.appearance
+    const clientWithStaleDial = mergeSettings(DEFAULT_SETTINGS, {
+      appearance: { theme: 'dark', effortControl: 'dial' },
+    })
+    const fallback = withHostSettings(clientWithStaleDial, olderPart)
+    expect(fallback.appearance.effortControl).toBe('segments')
+    expect(fallback.appearance.theme).toBe('dark')
+
+    for (const bad of ['slider', '', 1, null, {}]) {
+      expect(() => validateSettingsPatch({ appearance: { effortControl: bad } })).toThrow()
+    }
+  })
+})
+
+describe('appearance.trayWidgets setting', () => {
+  it('defaults to the standard widget layout, persists valid layouts, and sanitizes invalid entries', async () => {
+    const fresh = (await SettingsStore.load(dir)).get().appearance.trayWidgets
+    expect(fresh.map((item) => item.kind)).toEqual([
+      'new-session',
+      'remote',
+      'island',
+      'sound',
+      'usage',
+      'limits',
+    ])
+
+    const custom = [
+      { kind: 'new-session' as const, size: '2x1' as const },
+      { kind: 'open-kettu' as const, size: '2x1' as const },
+      { kind: 'usage' as const, size: '4x1' as const },
+    ]
+    const patch = validateSettingsPatch({ appearance: { trayWidgets: custom } })
+    expect(patch).toEqual({ appearance: { trayWidgets: custom } })
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.trayWidgets).toEqual(custom)
+
+    await save({
+      version: 1,
+      appearance: {
+        trayWidgets: [
+          { kind: 'usage', size: '1x1' },
+          { kind: 'unknown-widget', size: '2x1' },
+          { kind: 'remote', size: '2x1' },
+          { kind: 'remote', size: '1x1' },
+        ],
+      },
+    })
+    const loaded = (await SettingsStore.load(dir)).get().appearance.trayWidgets
+    expect(loaded).toEqual([
+      { kind: 'usage', size: '4x2' },
+      { kind: 'remote', size: '2x1' },
+    ])
+
+    for (const bad of ['compact', 123, null, {}, [{ kind: 'usage', size: '1x1' }]]) {
+      expect(() => validateSettingsPatch({ appearance: { trayWidgets: bad } })).toThrow()
+    }
+  })
+})
+
+describe('renaming default and added agents', () => {
+  it('supports renaming a default agent, preserves harness fields, and persists across reload', async () => {
+    const store = await SettingsStore.load(dir)
+    store.update({ agents: { 'claude-code': { enabled: true } } })
+    store.setAgentBinary('claude-code', '/usr/local/bin/claude')
+
+    const renamed = store.renameAgent('claude-code', '  Claude 主号  ')
+    expect(renamed.agents['claude-code']).toEqual({
+      enabled: true,
+      binaryPath: '/usr/local/bin/claude',
+      name: 'Claude 主号',
+    })
+    await store.flush()
+
+    const reloaded = await SettingsStore.load(dir)
+    expect(reloaded.get().agents['claude-code']).toEqual({
+      enabled: true,
+      binaryPath: '/usr/local/bin/claude',
+      name: 'Claude 主号',
+    })
+
+    // 校验空名称和非法控制字符会被拒绝。
+    expect(() => withRenamedAgent(reloaded.get(), 'claude-code', '   ')).toThrow()
+    expect(() => withRenamedAgent(reloaded.get(), 'claude-code', 'bad\nname')).toThrow()
+
+    // 移除默认智能体时会清理自定义展示名，但保留可执行文件路径。
+    const removed = withoutAgent(reloaded.get(), 'claude-code')
+    expect(removed.agents['claude-code']).toEqual({
+      enabled: false,
+      binaryPath: '/usr/local/bin/claude',
+    })
+  })
+
+  it('drops invalid default agent names on load without discarding other harness settings', async () => {
+    await save({
+      version: 1,
+      agents: {
+        'claude-code': { enabled: true, name: '   ' },
+        codex: { enabled: true, name: 'Codex 主力' },
+      },
+    })
+    const loaded = await SettingsStore.load(dir)
+    expect(loaded.get().agents['claude-code']).toEqual({ enabled: true })
+    expect(loaded.get().agents.codex).toEqual({ enabled: true, name: 'Codex 主力' })
+  })
+
+  it('still renames added agents and rejects unknown added ids', () => {
+    const withAdded = withAddedAgent(DEFAULT_SETTINGS, {
+      id: 'claude-code~work',
+      name: 'Work',
+      configDir: '/tmp/claude-work',
+      created: true,
+    })
+    expect(withRenamedAgent(withAdded, 'claude-code~work', 'Work Pro').addedAgents[0]?.name).toBe(
+      'Work Pro',
+    )
+    expect(() => withRenamedAgent(withAdded, 'claude-code~missing', 'Other')).toThrow(
+      'No added agent "claude-code~missing"',
+    )
   })
 })

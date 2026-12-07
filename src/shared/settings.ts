@@ -1,3 +1,4 @@
+import type { BrowserEngineMode, BrowserIdleDetachMode } from './browser'
 import type { ComputerUseSettings } from './computer-use'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
 import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
@@ -14,14 +15,28 @@ import type { DirectAddress } from './remote/protocol'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
 import { BUILTIN_THEME_ID } from './themes'
 import type { AgentId, HarnessId } from './thread'
+import { cloneTrayWidgets, DEFAULT_TRAY_WIDGETS, type TrayWidgetItem } from './tray-widgets'
+import type { UserFonts } from './user-fonts'
 import {
   DEFAULT_WORKING_STEPS,
   DEFAULT_WORKFLOW_STEP_AGENT,
+  type CustomModelTier,
   type WorkingStepLimit,
   type WorkflowDefaultStepAgent,
 } from './workflow'
 
 export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
+export {
+  cjkFontKey,
+  isFontFamilyName,
+  MAX_FONT_FAMILY_CHARS,
+  USER_FONT_KEYS,
+  USER_FONT_ROLES,
+  type UserCjkFontKey,
+  type UserFontKey,
+  type UserFontRole,
+  type UserFonts,
+} from './user-fonts'
 
 /** Whether a host's first start has run, so it runs once. */
 export interface InitialSetup {
@@ -53,6 +68,14 @@ export type AutoExpandTools = (typeof AUTO_EXPAND_TOOLS)[number]
 /** How far auto-expanded work in a thread opens: step list, card details, or full content. */
 export const AUTO_EXPAND_DEPTHS = ['groups', 'details', 'full'] as const
 export type AutoExpandDepth = (typeof AUTO_EXPAND_DEPTHS)[number]
+
+/** 思考强度控件样式：弧形刻度盘或分段选择器。 */
+export const EFFORT_CONTROLS = ['dial', 'segments'] as const
+export type EffortControl = (typeof EFFORT_CONTROLS)[number]
+
+export function isEffortControl(value: unknown): value is EffortControl {
+  return (EFFORT_CONTROLS as readonly unknown[]).includes(value)
+}
 
 /** Whether thinking blocks in a thread start collapsed or expanded. */
 export const THOUGHT_EXPAND_MODES = ['collapsed', 'expanded'] as const
@@ -149,6 +172,12 @@ export interface SettingsFile {
     alwaysOpenIn: Record<string, LinkDestination>
     webLinkPreviews: boolean // automatically fetch Open Graph previews for public web links in replies
   }
+  browser: {
+    defaultEngine: BrowserEngineMode // built-in by default; sessions may switch on demand
+    isolateTabs: boolean // only expose Kettu-created and user-shared external tabs to agents
+    autoTakeOverOnInteract: boolean // 历史兼容字段（外部浏览器已统一为严格锁屏 + 显式接管，不再自动穿透接管）
+    idleDetach: BrowserIdleDetachMode // when to detach external CDP after a turn goes idle
+  }
   appearance: {
     theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
     colorTheme: string // an installed theme's id, or BUILTIN_THEME_ID
@@ -160,12 +189,14 @@ export interface SettingsFile {
     codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
     reduceMotion: 'system' | 'always'
     zoom: ZoomLevel // Chromium's page zoom of the whole window
+    alwaysOnTop: boolean // 主窗口是否始终置顶于其他应用窗口之上
     sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
     closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
     sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
     sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
+    trayWidgets: TrayWidgetItem[] // menu bar panel widgets in order with sizes; replaced whole
     fonts: UserFonts // replaced whole; a role left out keeps the theme's face
-    effortControl: 'dial' | 'segments' // how the model and agent menus show the effort levels
+    effortControl: EffortControl // how the model and agent menus show the effort levels
   }
   notifications: {
     permission: boolean
@@ -182,13 +213,15 @@ export interface SettingsFile {
     // kinds it shows, while it runs
     island: boolean
   }
-  // Keyed by harness: the program picked for it, and its default agent's folder and visibility.
-  // configDir: a folder picked before agents could be added, which the default agent keeps.
-  // autoUpdate: false when Kettu's own install no longer follows the Registry's versions by itself.
+  // 按 Harness 存储：所选可执行文件、默认 Agent 的自定义名称/目录与可见性。
+  // name: 默认 Agent 的自定义展示名，缺省时回退为 Harness 原名。
+  // configDir: 历史遗留的默认 Agent 自定义配置目录。
+  // autoUpdate: 设为 false 时不再自动跟随 Registry 更新内置安装。
   agents: Partial<
     Record<
       HarnessId,
       {
+        name?: string
         binaryPath?: string
         configDir?: string
         hidden?: true
@@ -212,15 +245,22 @@ export interface SettingsFile {
   git: { backgroundFetch: boolean; worktreeRoot: string | null; autoFixMaxFailures: number }
   mcp: { kettu: { off: AgentId[] } } // the agents whose sessions get no Kettu MCP server
   // What the Marketplace installed that Kettu keeps and hands to agents; keys live apart.
-  marketplace: { mcp: MarketServer[]; skills: MarketSkill[] }
+  // disabledBuiltinSkills 记录用户主动关闭的内置 kettu-* 技能名，关闭后不注入 Agent。
+  marketplace: { mcp: MarketServer[]; skills: MarketSkill[]; disabledBuiltinSkills?: string[] }
   // The permission mode each agent's new sessions start in; an agent with none starts as its own.
   startModes: Partial<Record<AgentId, string>>
   // When idle Claude Code sessions let their agent go; outOfView and inView in minutes.
   idleSessions: IdleSessionsSettings
-  // Host-level workflow limits and default agent strategy for unpinned steps.
+  // 宿主级 Workflow 总开关、并发上限、默认选模型策略与用户自定义模型目录。
   workflow: {
+    /** 总开关：关闭后对普通会话隐藏 Workflow 入口与工具（#2853）。 */
+    enabled: boolean
     maxWorkingSteps: WorkingStepLimit
     defaultStepAgent: WorkflowDefaultStepAgent // replaced whole
+    /** 用户手填并保存的各 Agent 自定义/中转模型 ID 列表。 */
+    customModels: Partial<Record<AgentId, string[]>>
+    /** 用户为自定义模型标注的能力档位（键格式：`${agentId}:${model}`），供 Auto 模式参考。 */
+    customModelTiers: Record<string, CustomModelTier>
   }
   // How far a session's agent may go starting sessions through Kettu's session tools.
   startedSessions: StartedSessionLimits
@@ -305,9 +345,6 @@ export interface DirectSettings {
 export type LinkDestination = 'browser' | 'session'
 export type OpenLinksIn = LinkDestination | 'ask'
 
-export const MAX_FONT_FAMILY_CHARS = 100
-
-/** The text the user may draw in a face of their own: the interface, replies and code. */
 /** The pages under New session in the sidebar, in their default order. */
 export const SIDEBAR_PAGES = [
   'overview',
@@ -337,33 +374,6 @@ export function readSidebarOrder(value: unknown): SidebarPage[] {
     order.splice(before + 1, 0, page)
   })
   return order
-}
-
-export const USER_FONT_ROLES = ['ui', 'prose', 'code'] as const
-export type UserFontRole = (typeof USER_FONT_ROLES)[number]
-export type UserCjkFontKey = `${UserFontRole}Cjk`
-export const USER_FONT_KEYS = ['ui', 'prose', 'code', 'uiCjk', 'proseCjk', 'codeCjk'] as const
-export type UserFontKey = (typeof USER_FONT_KEYS)[number]
-
-/** The optional Chinese font key paired with a text role. */
-export function cjkFontKey(role: UserFontRole): UserCjkFontKey {
-  return `${role}Cjk`
-}
-
-/**
- * Faces installed on the computer by role, each drawn before the theme's fallback. An optional
- * `<role>Cjk` face follows the primary face for Chinese glyphs before falling back to the system.
- */
-export type UserFonts = Partial<Record<UserFontKey, string>>
-
-/** One face name, safe to put in quotes in a CSS font stack: no quotes, separators or controls. */
-export function isFontFamilyName(value: string): boolean {
-  return (
-    value.length > 0 &&
-    value.length <= MAX_FONT_FAMILY_CHARS &&
-    value === value.trim() &&
-    !/[\p{Cc}"'`\\;,{}()<>]/u.test(value)
-  )
 }
 
 /** The most sites the "Always open" choice remembers. */
@@ -422,10 +432,11 @@ export const CONFIG_VARIABLES: Partial<Record<HarnessId, string>> = {
   codex: 'CODEX_HOME',
   deepseek: 'DSH_HOME',
   codebuddy: 'CODEBUDDY_CONFIG_DIR',
+  zcode: 'ZCODE_DATA_BASE_DIR',
 }
 
-/** The six selectable desktop app icons, in picker order. */
-export const APP_ICONS = [
+/** The six classic selectable desktop app icons, in picker order. */
+export const CLASSIC_APP_ICONS = [
   'kettu',
   'ink',
   'paper',
@@ -433,13 +444,29 @@ export const APP_ICONS = [
   'ink-sheets',
   'paper-sheets',
 ] as const
+
+/** The nine origami selectable desktop app icons, in picker order. */
+export const ORIGAMI_APP_ICONS = [
+  'origami-kettu',
+  'origami-warm',
+  'origami-orange',
+  'origami-ink',
+  'origami-paper',
+  'origami-night',
+  'origami-sage',
+  'origami-indigo',
+  'origami-rose',
+] as const
+
+/** All selectable desktop app icons, in picker order. */
+export const APP_ICONS = [...CLASSIC_APP_ICONS, ...ORIGAMI_APP_ICONS] as const
 export type AppIcon = (typeof APP_ICONS)[number]
 
 export function isAppIcon(value: unknown): value is AppIcon {
   return (APP_ICONS as readonly unknown[]).includes(value)
 }
 
-/** Accepts the six icon ids and the legacy `'default'` alias; returns null for anything else. */
+/** Accepts every selectable icon id and the legacy `'default'` alias; returns null otherwise. */
 export function normalizeAppIcon(value: unknown): AppIcon | null {
   if (value === 'default') return 'kettu'
   return isAppIcon(value) ? value : null
@@ -529,6 +556,12 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     alwaysOpenIn: {},
     webLinkPreviews: true,
   },
+  browser: {
+    defaultEngine: 'builtin',
+    isolateTabs: true,
+    autoTakeOverOnInteract: false,
+    idleDetach: '60s',
+  },
   appearance: {
     theme: 'system',
     colorTheme: BUILTIN_THEME_ID,
@@ -540,10 +573,12 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     codeBlockExpand: false,
     reduceMotion: 'system',
     zoom: 1.1,
+    alwaysOnTop: false,
     sidebarHover: true,
     closeSidePanelWithLastTab: false,
     sidebarOrder: [...SIDEBAR_PAGES],
     sidebarHidden: [],
+    trayWidgets: cloneTrayWidgets(DEFAULT_TRAY_WIDGETS),
     fonts: {},
     effortControl: 'segments',
   },
@@ -571,8 +606,11 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   startModes: {},
   idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null },
   workflow: {
+    enabled: true,
     maxWorkingSteps: DEFAULT_WORKING_STEPS,
     defaultStepAgent: DEFAULT_WORKFLOW_STEP_AGENT,
+    customModels: {},
+    customModelTiers: {},
   },
   startedSessions: { ...DEFAULT_STARTED_LIMITS },
   bots: { ...DEFAULT_BOT_GLOBAL_SETTINGS },
@@ -638,6 +676,7 @@ export function applyListEdit<T extends { id: string }>(
 export interface SettingsPatch {
   general?: Partial<SettingsFile['general']>
   thread?: Partial<SettingsFile['thread']>
+  browser?: Partial<SettingsFile['browser']>
   appearance?: Partial<SettingsFile['appearance']>
   notifications?: Omit<Partial<SettingsFile['notifications']>, 'sounds'> & {
     sounds?: Partial<NotificationSoundMap>
@@ -671,6 +710,7 @@ export interface SettingsPatch {
     skills?: MarketSkill[]
     mcpEdit?: ListEdit<MarketServer>
     skillsEdit?: ListEdit<MarketSkill>
+    disabledBuiltinSkills?: string[]
   }
   disabledAgents?: AgentId[] // replaced whole
   startModes?: Partial<Record<AgentId, string | null>> // merged by agent; null clears one

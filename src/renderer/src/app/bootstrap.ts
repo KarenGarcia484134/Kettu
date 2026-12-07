@@ -1,5 +1,6 @@
-import { isActivelyRunning, type HostEvent } from '@shared/agent-host'
+import type { HostEvent } from '@shared/agent-host'
 import type { AgentId } from '@shared/agents'
+import { botChats } from '@shared/bots'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import {
   closeUnlistedPanes,
@@ -111,6 +112,7 @@ import { hostLoadClosed, hostLoadOpened, receiveLoad } from '@renderer/stores/ho
 import { useWorkflowsStore } from '@renderer/stores/workflows'
 import { suggestionsHostOpened, useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
 import { tasksHostClosed, tasksHostOpened, useTasksStore } from '@renderer/stores/tasks'
+import { cancelPendingSummary, enqueueSessionSummary } from '@renderer/stores/frame-batch'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { initSettings, useSettingsStore } from '@renderer/stores/settings'
 import { hostScopeEvent, hostScopeOpened } from '@renderer/stores/host-scope'
@@ -195,31 +197,35 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
         receivePrepared(event.summary, hostId)
         return
       }
-      const previous = useSessionsStore.getState().byId[event.summary.id]
-      useSessionsStore.getState().upsert(event.summary)
-      // Refresh non-live repository summaries and project file trees when an agent turn finishes.
-      if (previous && isActivelyRunning(previous) && !isActivelyRunning(event.summary)) {
-        const owner = findProjectForSession(useProjectsStore.getState().projects, event.summary)
-        if (owner && needsRepositorySummaries(owner)) {
-          scheduleProjectRepositoriesRefresh(owner.path)
-        }
-        const roots = new Set<string>([sessionFolder(event.summary), event.summary.projectPath])
-        for (const folder of event.summary.folders ?? []) roots.add(folder)
-        if (event.summary.worktree?.path) roots.add(event.summary.worktree.path)
-        for (const repo of event.summary.worktree?.repositories ?? []) {
-          if (repo.path) roots.add(repo.path)
-        }
-        if (owner) {
-          for (const folder of projectFolders(owner)) roots.add(folder)
-        }
-        for (const folder of roots) {
-          if (folder) filesChanged(folder)
-        }
-        invalidateMediaForSession(event.summary.id)
-      }
+      enqueueSessionSummary(
+        event.summary,
+        (summary) => {
+          // 回合结束时刷新非实时仓库摘要、项目文件树以及媒体缓存。
+          const owner = findProjectForSession(useProjectsStore.getState().projects, summary)
+          if (owner && needsRepositorySummaries(owner)) {
+            scheduleProjectRepositoriesRefresh(owner.path)
+          }
+          const roots = new Set<string>([sessionFolder(summary), summary.projectPath])
+          for (const folder of summary.folders ?? []) roots.add(folder)
+          if (summary.worktree?.path) roots.add(summary.worktree.path)
+          for (const repo of summary.worktree?.repositories ?? []) {
+            if (repo.path) roots.add(repo.path)
+          }
+          if (owner) {
+            for (const folder of projectFolders(owner)) roots.add(folder)
+          }
+          for (const folder of roots) {
+            if (folder) filesChanged(folder)
+          }
+          invalidateMediaForSession(summary.id)
+        },
+        (summary) => useSessionsStore.getState().upsert(summary),
+        (id) => useSessionsStore.getState().byId[id],
+      )
       return
     }
     case 'session.removed':
+      cancelPendingSummary(event.sessionId)
       forgetViewers(event.sessionId)
       forgetSessionBrowserTabs(event.sessionId)
       forgetSessionMedia(event.sessionId)
@@ -299,8 +305,11 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     case 'bot.request':
       useBotsStore.getState().receiveRequest(event.request, hostId)
       return
+    case 'bot.memoryProposals':
+      useBotsStore.getState().receiveMemoryProposals(event.botId, event.proposals, hostId)
+      return
     case 'bot.channelsChanged':
-      if (hostId === null) useBotsStore.getState().receiveChannels(event.channels)
+      useBotsStore.getState().receiveChannels(event.channels, hostId)
       return
     case 'bot.targetsChanged': {
       const bots = useBotsStore.getState()
@@ -364,6 +373,10 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
         void useMarketplaceStore.getState().loadDiscovery()
       if (useMarketplaceStore.getState().terminal)
         void useMarketplaceStore.getState().loadTerminal()
+      break
+    case 'market.skillTerminalChanged':
+      if (useMarketplaceStore.getState().skillTerminal)
+        void useMarketplaceStore.getState().loadSkillTerminal()
       break
     case 'market.mcpCheckChanged':
       useMarketplaceStore.setState((state) => ({
@@ -505,6 +518,8 @@ function finishLaunch(): void {
 
 let shownSessions = ''
 let shownBot: string | null | undefined = undefined
+/** The chat session told last as the shown Bot's, null being its main chat. */
+let shownBotChat: string | null = null
 /** The host told last which of its Bots is shown, null being this computer. */
 let shownBotHost: string | null = null
 // macOS hid the window on close, keeping the page: it shows no session until it comes back.
@@ -527,7 +542,13 @@ function showFront(again = false): void {
   const activeBotId = windowHidden ? null : shownBotId(state)
   const botsState = useBotsStore.getState()
   const activeBot = activeBotId ? botsState.byId[activeBotId] : undefined
-  const botMainSessionId = activeBot?.mainSessionId ?? null
+  // The Bot's page shows one of its chats, the main one unless another was picked.
+  const shownChat = activeBot
+    ? botChats(activeBot).find(
+        (chat) => !chat.archived && chat.id === botsState.chatShown?.[activeBot.id],
+      )
+    : undefined
+  const botMainSessionId = (shownChat ? shownChat.sessionId : activeBot?.mainSessionId) ?? null
   const botHome =
     activeBotId === null ? shownBotHost : (botsState.homes?.[activeBotId] ?? botHost(activeBotId))
   if (
@@ -555,18 +576,43 @@ function showFront(again = false): void {
     shownSessions = key
     void host('sessions.show', { sessionIds }).catch(() => {})
   }
+  const shownChatUnread =
+    activeBotId !== null &&
+    botMainSessionId !== null &&
+    useSessionsStore.getState().byId[botMainSessionId]?.attention === 'unread'
   const botUnreadWhileShown = activeBotId !== null && activeBot?.unread === true
-  if (activeBotId !== shownBot || botHome !== shownBotHost || botUnreadWhileShown || again) {
+  if (
+    activeBotId !== shownBot ||
+    botHome !== shownBotHost ||
+    botMainSessionId !== shownBotChat ||
+    botUnreadWhileShown ||
+    shownChatUnread ||
+    again
+  ) {
     shownBot = activeBotId
+    shownBotChat = botMainSessionId
     if (activeBotId !== null) {
       botsState.clearUnreadLocal(activeBotId)
+    }
+    // 同步乐观清除当前已打开 Bot 对话会话的本地未读态，避免往返主机期间蓝点闪烁或残留。
+    if (activeBotId !== null && botMainSessionId !== null) {
+      const currentSummary = useSessionsStore.getState().byId[botMainSessionId]
+      if (currentSummary?.attention === 'unread') {
+        useSessionsStore.getState().upsert({ ...currentSummary, attention: 'none' })
+      }
     }
     // The Bot's home host hears it is shown; the one that showed another hears none is now.
     if (botHome !== shownBotHost) {
       void hostAt(shownBotHost, 'bots.show', { botId: null }).catch(() => {})
     }
     shownBotHost = botHome
-    void hostAt(botHome, 'bots.show', { botId: activeBotId }).catch(() => {})
+    void hostAt(
+      botHome,
+      'bots.show',
+      activeBotId !== null && botMainSessionId !== null
+        ? { botId: activeBotId, chatSessionId: botMainSessionId }
+        : { botId: activeBotId },
+    ).catch(() => {})
   }
 }
 
@@ -625,6 +671,8 @@ export function bootstrap(): Promise<unknown> {
     const prevBot = prev.byId[activeBotId]
     if (
       nextBot?.mainSessionId !== prevBot?.mainSessionId ||
+      nextBot?.chats !== prevBot?.chats ||
+      state.chatShown?.[activeBotId] !== prev.chatShown?.[activeBotId] ||
       state.homes?.[activeBotId] !== prev.homes?.[activeBotId] ||
       (nextBot?.unread === true && prevBot?.unread !== true)
     ) {
@@ -770,11 +818,31 @@ export function bootstrap(): Promise<unknown> {
   // detection and `gh auth status` can take seconds.
   void Promise.allSettled([settingsReady, sessionState]).then(finishLaunch)
 
-  followPageVisibility()
+  // 同步页面遮挡/隐藏态到 DOM 属性及主进程，驱动按窗口独立的流式补丁节流。
+  followPageVisibility((hidden) => {
+    window.kettu.app?.setPageVisibility?.(hidden)
+  })
   window.addEventListener('focus', () => {
     refreshShownProject()
     refreshWatchedFiles()
   })
-  document.addEventListener('visibilitychange', () => syncReferences(true))
+  // 窗口短时隐藏时延迟 15s 再向宿主发送空引用列表，避免快速切窗造成 <1 items>/<0 items> 震荡。
+  let hideReferencesTimer: ReturnType<typeof setTimeout> | null = null
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      if (hideReferencesTimer === null) {
+        hideReferencesTimer = setTimeout(() => {
+          hideReferencesTimer = null
+          if (document.visibilityState === 'hidden') syncReferences(true)
+        }, 15_000)
+      }
+      return
+    }
+    if (hideReferencesTimer !== null) {
+      clearTimeout(hideReferencesTimer)
+      hideReferencesTimer = null
+    }
+    syncReferences(true)
+  })
   return Promise.allSettled([settingsReady, themesReady])
 }

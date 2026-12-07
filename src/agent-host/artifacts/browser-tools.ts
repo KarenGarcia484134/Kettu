@@ -122,8 +122,20 @@ const PAGE = {
   snapshot: { type: 'string', description: 'The page outline after the action settled.' },
 }
 
-function output(properties: Record<string, Schema>): Tool['outputSchema'] {
-  return { type: 'object', anyOf: [object(properties, Object.keys(properties)), ERROR] }
+// `browser_navigate` 额外返回主文档 HTTP 状态码，需显式声明以通过严格 MCP outputSchema 校验（#4273）。
+const NAVIGATE_PAGE = {
+  ...PAGE,
+  status: {
+    type: ['integer', 'null'],
+    description: 'The HTTP status of the main document, when known.',
+  },
+}
+
+function output(
+  properties: Record<string, Schema>,
+  required: string[] = Object.keys(properties),
+): Tool['outputSchema'] {
+  return { type: 'object', anyOf: [object(properties, required), ERROR] }
 }
 
 const READ_ONLY = { readOnlyHint: true } as const
@@ -182,10 +194,11 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_navigate',
     title: 'Navigate',
     description:
-      'Opens a URL in the browser, at a local dev server (localhost, 127.0.0.1, [::1], ' +
-      '*.localhost, *.test) or about:blank, and returns the page with a snapshot. Other sites ' +
-      'are the user’s to open. After you change a web page, open it here to check it before you ' +
-      'finish, without being asked: the user watches this browser.',
+      'Opens a URL in the session browser (Kettu built-in, or the user’s connected desktop ' +
+      'Chrome/Edge when Desktop extension or Chrome direct is active) and returns the page with ' +
+      'a snapshot. Local dev servers (localhost, 127.0.0.1, [::1], *.localhost, *.test) open ' +
+      'immediately; external sites ask the user to allow the origin once. After you change a web ' +
+      'page, open it here to check it before you finish.',
     inputSchema: object(
       {
         url: { type: 'string', maxLength: 8_192, description: 'An absolute http(s) address.' },
@@ -197,7 +210,7 @@ export const BROWSER_TOOLS: Tool[] = [
       },
       ['url'],
     ),
-    outputSchema: output(PAGE),
+    outputSchema: output(NAVIGATE_PAGE),
     // Claude Code defers MCP tools behind a search; checking a changed page should not need one.
     _meta: { 'anthropic/alwaysLoad': true },
   },
@@ -460,12 +473,16 @@ export const BROWSER_TOOLS: Tool[] = [
       },
       ['step', 'reason'],
     ),
-    outputSchema: output({
-      outcome: { type: 'string', enum: ['done', 'skipped'] },
-      url: PAGE.url,
-      title: PAGE.title,
-      snapshot: PAGE.snapshot,
-    }),
+    // 用户跳过（skipped）时不返回页面快照，因此仅将 outcome/url/title 标记为必填。
+    outputSchema: output(
+      {
+        outcome: { type: 'string', enum: ['done', 'skipped'] },
+        url: PAGE.url,
+        title: PAGE.title,
+        snapshot: PAGE.snapshot,
+      },
+      ['outcome', 'url', 'title'],
+    ),
     annotations: { openWorldHint: false },
   },
   {

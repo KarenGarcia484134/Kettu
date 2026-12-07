@@ -27,6 +27,7 @@ import type {
   AgyKeychainProbe,
 } from '@shared/agent-host'
 import type { PickedTextFile } from '@shared/ipc'
+import { parseImportedAgyTokenFile, type ParsedAgyTokenFile } from '@shared/antigravity-token-parse'
 import {
   CODEBUDDY_SITES,
   isFullAccessMode,
@@ -129,6 +130,11 @@ import {
   Skel,
 } from './controls'
 import { AntigravityLoginDialog } from './antigravity-login-dialog'
+import {
+  AntigravityTokenErrorSlot,
+  AntigravityTokenPicker,
+  AntigravityTokenSingleSlot,
+} from './antigravity-token-picker'
 import { consumePendingAgyLogin, requestAgyLoginDialog } from './antigravity-login-state'
 import { AutoCompactRows } from './auto-compact-rows'
 import { AgentCapabilitiesGroup } from './agent-capabilities'
@@ -373,8 +379,12 @@ function AddAgentDialog({
   const [keychainProbe, setKeychainProbe] = useState<AgyKeychainProbe | null>(null)
   const [probingKeychain, setProbingKeychain] = useState(false)
   const [pickedTokenFile, setPickedTokenFile] = useState<PickedTextFile | null>(null)
+  const [parsedTokenFile, setParsedTokenFile] = useState<ParsedAgyTokenFile | null>(null)
+  const [pickedTokenFileSeq, setPickedTokenFileSeq] = useState(0)
+  const [selectedTokenIndex, setSelectedTokenIndex] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const agentsById = useAgentsStore((s) => s.byId)
   const folderProbeSeq = useRef(0)
   const keychainProbeSeq = useRef(0)
   const chosen = harnesses.find((h) => h.harnessId === harness) ?? harnesses[0]
@@ -394,12 +404,20 @@ function AddAgentDialog({
   // A harness Kettu hands no key to, such as Google Antigravity, signs in on the agent's page.
   const takesKey = !!chosen?.apiKey
   const loginMode: Login = keyOnly ? 'api-key' : takesKey ? login : 'terminal'
+  const selectedTokenCandidate =
+    parsedTokenFile?.ok && selectedTokenIndex !== null
+      ? (parsedTokenFile.accounts[selectedTokenIndex] ?? null)
+      : null
+  const tokenCandidateReady =
+    selectedTokenCandidate !== null &&
+    selectedTokenCandidate.usable &&
+    selectedTokenCandidate.normalizedJson !== null
   const agySourceValid =
     !isAddedAgy ||
     existingHasUsableToken ||
     agySource === 'oauth' ||
     (agySource === 'keychain' && keychainProbe?.available === true) ||
-    (agySource === 'file' && pickedTokenFile !== null)
+    (agySource === 'file' && pickedTokenFile !== null && tokenCandidateReady)
   const valid =
     !!chosen &&
     !agyTooOld &&
@@ -459,6 +477,8 @@ function AddAgentDialog({
     setKeychainProbe(null)
     setProbingKeychain(false)
     setPickedTokenFile(null)
+    setParsedTokenFile(null)
+    setSelectedTokenIndex(null)
     setError(null)
     setBusy(false)
   }
@@ -480,7 +500,11 @@ function AddAgentDialog({
     try {
       const pickedFile = await api.dialogs.chooseTokenFile()
       if (pickedFile) {
+        const parsed = parseImportedAgyTokenFile(pickedFile.content)
         setPickedTokenFile(pickedFile)
+        setParsedTokenFile(parsed)
+        setPickedTokenFileSeq((seq) => seq + 1)
+        setSelectedTokenIndex(parsed.ok && parsed.accounts.length === 1 ? 0 : null)
         setAgySource('file')
         setError(null)
       }
@@ -546,10 +570,10 @@ function AddAgentDialog({
             agentId: id,
             source: { kind: 'keychain' },
           })
-        } else if (agySource === 'file' && pickedTokenFile) {
+        } else if (agySource === 'file' && selectedTokenCandidate?.normalizedJson) {
           await request('agents.importAgyToken', {
             agentId: id,
-            source: { kind: 'file', content: pickedTokenFile.content },
+            source: { kind: 'file', content: selectedTokenCandidate.normalizedJson },
           })
         } else if (agySource === 'oauth') {
           requestAgyLoginDialog(id)
@@ -653,6 +677,8 @@ function AddAgentDialog({
                   setAgySource('oauth')
                   setFolderProbe(null)
                   setPickedTokenFile(null)
+                  setParsedTokenFile(null)
+                  setSelectedTokenIndex(null)
                   setError(null)
                 }}
               />
@@ -947,30 +973,82 @@ function AddAgentDialog({
                                 <Icon icon={Upload01Icon} size={14} />
                                 {t('agents.antigravity.sourceFileTitle')}
                               </span>
-                              {pickedTokenFile && agySource === 'file' && (
-                                <span className="k-agy-tag" data-tone="ok">
-                                  {t('agents.antigravity.sourcePicked')}
-                                </span>
-                              )}
+                              {pickedTokenFile &&
+                                agySource === 'file' &&
+                                parsedTokenFile &&
+                                (!parsedTokenFile.ok ? (
+                                  <span className="k-agy-tag" data-tone="danger">
+                                    {t('agents.antigravity.tokenPicker.invalidBadge')}
+                                  </span>
+                                ) : parsedTokenFile.accounts.length === 1 ? (
+                                  <span className="k-agy-tag" data-tone="ok">
+                                    {t('agents.antigravity.sourcePicked')}
+                                  </span>
+                                ) : tokenCandidateReady ? (
+                                  <span className="k-agy-tag" data-tone="ok">
+                                    {t('agents.antigravity.tokenPicker.selectedRatioBadge', {
+                                      selected: 1,
+                                      total: parsedTokenFile.accounts.length,
+                                    })}
+                                  </span>
+                                ) : (
+                                  <span className="k-agy-tag" data-tone="accent">
+                                    {t('agents.antigravity.tokenPicker.accountsBadge', {
+                                      count: parsedTokenFile.accounts.length,
+                                    })}
+                                  </span>
+                                ))}
                             </span>
-                            <span className="k-agy-card__desc">
+                            <span
+                              className={
+                                pickedTokenFile && agySource === 'file'
+                                  ? 'k-agy-card__desc k-agy-card__desc--file'
+                                  : 'k-agy-card__desc'
+                              }
+                              title={
+                                pickedTokenFile && agySource === 'file'
+                                  ? pickedTokenFile.name
+                                  : undefined
+                              }
+                            >
                               {pickedTokenFile && agySource === 'file'
                                 ? pickedTokenFile.name
                                 : t('agents.antigravity.sourceFileHint')}
                             </span>
                           </button>
                         </div>
-                        {agySource === 'file' && pickedTokenFile && (
-                          <div className="flex justify-end">
-                            <button
-                              type="button"
-                              className="k-agy-link-btn"
-                              onClick={() => void pickTokenFile()}
-                            >
-                              {t('agents.antigravity.chooseAnotherTokenFile')}
-                            </button>
-                          </div>
-                        )}
+                        {agySource === 'file' &&
+                          pickedTokenFile &&
+                          parsedTokenFile &&
+                          (!parsedTokenFile.ok ? (
+                            <AntigravityTokenErrorSlot
+                              parsed={parsedTokenFile}
+                              disabled={busy}
+                              onReplaceFile={() => void pickTokenFile()}
+                            />
+                          ) : parsedTokenFile.accounts.length === 1 &&
+                            parsedTokenFile.accounts[0] ? (
+                            <AntigravityTokenSingleSlot
+                              candidate={parsedTokenFile.accounts[0]}
+                              format={parsedTokenFile.format}
+                              disabled={busy}
+                              onReplaceFile={() => void pickTokenFile()}
+                            />
+                          ) : (
+                            <AntigravityTokenPicker
+                              key={pickedTokenFileSeq}
+                              filename={pickedTokenFile.name}
+                              parsed={parsedTokenFile}
+                              selectedIndex={selectedTokenIndex}
+                              agentsById={agentsById}
+                              disabled={busy}
+                              onSelect={(index) => {
+                                setSelectedTokenIndex(index)
+                                setError(null)
+                              }}
+                              onReplaceFile={() => void pickTokenFile()}
+                            />
+                          ))}
                       </div>
                     )}
                   </>
@@ -1203,19 +1281,21 @@ export function AgentPage({ agentId }: { agentId: AgentId }) {
 function AgentPageHeader({ status, actions }: { status: AgentStatus | null; actions?: ReactNode }) {
   const { t } = useTranslation('settings')
   const dot = useScopedDot(status ?? null)
-  const hasOthers = useHasOtherAgents(status)
-  const named = status?.account?.kind === 'none' ? '' : (status?.account?.label ?? '')
-  // An agent named after its harness, with no account to name and no badge, adds no line.
-  const subtitle =
-    !!status && (status.name !== status.harnessName || !!named || !status.isDefault || hasOthers)
+  const account = status?.account?.kind === 'none' ? null : status?.account
+  // 仅当已自定义改名或存在账号标签时展示副标题行，避免空行占位。
+  const subtitle = status
+    ? [status.name === status.harnessName ? '' : status.harnessName, account?.label ?? '']
+        .filter(Boolean)
+        .join(' · ')
+    : ''
   return (
     <ItemPageHeader
       back={t('sections.agents')}
       onBack={() => openAgentSettings(null)}
       item={status?.id ?? 'agent'}
       icon={status && <AgentTile agent={status.id} size={42} dot={dot} />}
-      title={status?.name ?? null}
-      subtitle={status && subtitle && <AgentSubtitle status={status} />}
+      title={status ? <AgentTitle status={status} /> : null}
+      subtitle={subtitle && <span className="k-name">{subtitle}</span>}
       actions={actions}
     >
       {status && <AgentPageLine status={status} />}
@@ -1223,33 +1303,22 @@ function AgentPageHeader({ status, actions }: { status: AgentStatus | null; acti
   )
 }
 
-/** Beside the mark: the harness and how the agent signs in, and renaming an added agent. */
-function AgentSubtitle({ status }: { status: AgentStatus }) {
+/** 标题行：智能体名称、默认实例徽章（存在多实例时）以及重命名按钮。 */
+function AgentTitle({ status }: { status: AgentStatus }) {
   const { t } = useTranslation('settings')
   const hasOthers = useHasOtherAgents(status)
   const [renaming, setRenaming] = useState(false)
-  const account = status.account?.kind === 'none' ? null : status.account
   return (
-    <>
-      {/* As tall as the rename button, whether or not it shows. */}
-      <span className="k-name k-tall">
-        {[status.name === status.harnessName ? '' : status.harnessName, account?.label ?? '']
-          .filter(Boolean)
-          .join(' · ')}
-      </span>
-      {status.isDefault ? (
-        hasOthers && <Pill>{t('agents.default')}</Pill>
-      ) : (
-        <>
-          <IconAction
-            label={t('agents.rename.button')}
-            icon={Edit02Icon}
-            onClick={() => setRenaming(true)}
-          />
-          <RenameDialog status={status} open={renaming} onOpenChange={setRenaming} />
-        </>
-      )}
-    </>
+    <span className="k-title-edit">
+      <span className="k-name">{status.name}</span>
+      {status.isDefault && hasOthers && <Pill>{t('agents.default')}</Pill>}
+      <IconAction
+        label={t('agents.rename.button')}
+        icon={Edit02Icon}
+        onClick={() => setRenaming(true)}
+      />
+      <RenameDialog status={status} open={renaming} onOpenChange={setRenaming} />
+    </span>
   )
 }
 
@@ -1955,23 +2024,24 @@ function ConfigurationGroup({ status }: { status: AgentStatus }) {
         {!status.isDefault && status.harnessId === 'antigravity' && status.isolation && (
           <AntigravityIsolationRows key={`agy-isolation-${status.id}`} status={status} />
         )}
-        {/* The Marketplace shows this computer's servers only. */}
-        {hostId === null && (
-          <RowFrame
-            id="mcp-servers"
-            text={
-              <RowText
-                name={t('agents.mcpServers.name')}
-                description={t('agents.mcpServers.description')}
-              />
-            }
+        {/* 解除旧版 hostId === null 限制，远程主机也可直接管理自身的 MCP 服务器与终端同步 */}
+        <RowFrame
+          id="mcp-servers"
+          text={
+            <RowText
+              name={t('agents.mcpServers.name')}
+              description={t('agents.mcpServers.description')}
+            />
+          }
+        >
+          <SetButton
+            variant="ghost"
+            onClick={() => openMarketplace({ tab: 'installed', subtab: 'mcp', hostId })}
           >
-            <SetButton variant="ghost" onClick={() => openMarketplace({ tab: 'installed' })}>
-              {t('agents.mcpServers.open')}
-            </SetButton>
-          </RowFrame>
-        )}
-        {hostId === null && <AgentTerminalRow agentId={status.id} />}
+            {t('agents.mcpServers.open')}
+          </SetButton>
+        </RowFrame>
+        <AgentTerminalRow agentId={status.id} />
         {details?.config.map((item) => (
           <PlaceRow
             key={item.id}
@@ -2116,7 +2186,14 @@ function StartModeRow({ status }: { status: AgentStatus }) {
               {
                 value: FOLLOW_AGENT,
                 label: t(
-                  `agents.startMode.follow.${status.harnessId === 'codex' || status.harnessId === 'deepseek' || status.harnessId === 'antigravity' ? status.harnessId : 'claude-code'}`,
+                  `agents.startMode.follow.${
+                    status.harnessId === 'codex' ||
+                    status.harnessId === 'deepseek' ||
+                    status.harnessId === 'antigravity' ||
+                    status.harnessId === 'grok'
+                      ? status.harnessId
+                      : 'claude-code'
+                  }`,
                 ),
               },
               ...view.choices.map((choice) => ({

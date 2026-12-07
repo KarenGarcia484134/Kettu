@@ -3,6 +3,7 @@ import type { McpConfigSource } from '@shared/mcp-discovery'
 
 import { isStartMode, START_MODE_CHARS, takesStartMode } from '@shared/agents'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
+import { BROWSER_ENGINE_MODES, BROWSER_IDLE_DETACH_MODES } from '@shared/browser'
 import {
   isNotificationSoundPreset,
   isNotificationSoundScenario,
@@ -20,6 +21,7 @@ import {
   CONFIG_VARIABLES,
   CONVERSATION_WIDTHS,
   DEFAULT_SETTINGS,
+  EFFORT_CONTROLS,
   AGENT_COLORS,
   isAgentColor,
   nextAgentColor,
@@ -87,6 +89,7 @@ import {
   DEFAULT_BOT_GLOBAL_SETTINGS,
 } from '@shared/bots'
 import { MAX_REGIONS } from '@shared/remote/relay'
+import { isTrayWidgetList, readTrayWidgets } from '@shared/tray-widgets'
 import {
   isRegionId,
   parseRelayPreference,
@@ -94,7 +97,12 @@ import {
 } from '@shared/remote/relay-regions'
 import { isStartedLimit, STARTED_LIMIT_MAX, STARTED_LIMIT_MIN } from '@shared/started-sessions'
 import { THEME_ID } from '@shared/themes'
-import { canRunWorkflowSteps, WORKING_STEP_LIMITS } from '@shared/workflow'
+import {
+  canRunWorkflowSteps,
+  CUSTOM_MODEL_TIERS,
+  DEFAULT_WORKFLOW_STEP_AGENT,
+  WORKING_STEP_LIMITS,
+} from '@shared/workflow'
 import { isAbsolutePath } from '../agent-host/paths'
 import {
   AUTO_AGENT_HARNESSES,
@@ -189,27 +197,79 @@ const isThinkingTranslationModel: Check = (value, path) => {
     : problem
 }
 
-/** Auto, follow the originating session, or a pinned step-capable agent and model. */
+/** Auto, follow the originating session, or a pinned step-capable agent, model and optional effort. */
 const isWorkflowDefaultStepAgent: Check = (value, path) => {
   const problem = `"${path}" must be {"mode":"auto"}, {"mode":"session"} or a pinned step-capable agent and model`
   if (!isRecord(value)) return problem
   const keys = Object.keys(value)
   if (value.mode === 'auto' || value.mode === 'session') return keys.length === 1 ? null : problem
+  const allowedKeys = new Set(['mode', 'agentId', 'model', 'effort'])
   if (
     value.mode !== 'pinned' ||
-    keys.length !== 3 ||
+    keys.length < 3 ||
+    keys.length > 4 ||
+    keys.some((k) => !allowedKeys.has(k)) ||
     !isAgentId(value.agentId) ||
     !canRunWorkflowSteps(value.agentId)
   ) {
     return problem
   }
-  const { model } = value
-  return typeof model === 'string' &&
-    model.trim() !== '' &&
-    model.length <= LIGHT_MODEL_CHARS &&
-    !model.includes('\0')
-    ? null
-    : problem
+  const { model, effort } = value
+  if (
+    typeof model !== 'string' ||
+    model.trim() === '' ||
+    model.length > LIGHT_MODEL_CHARS ||
+    model.includes('\0')
+  ) {
+    return problem
+  }
+  if (
+    effort !== undefined &&
+    effort !== null &&
+    (typeof effort !== 'string' ||
+      effort.trim() === '' ||
+      effort.length > 64 ||
+      effort.includes('\0'))
+  ) {
+    return problem
+  }
+  return null
+}
+
+/** 校验各 Agent 持久化的自定义/中转模型 ID 列表。 */
+const isWorkflowCustomModels: Check = (value, path) => {
+  if (!isRecord(value)) return `"${path}" must be an object of custom model lists`
+  for (const [agentId, list] of Object.entries(value)) {
+    if (!isAgentId(agentId)) return `"${path}.${agentId}" is not a valid agent id`
+    if (!Array.isArray(list) || list.length > 100) {
+      return `"${path}.${agentId}" must be a list of at most 100 model ids`
+    }
+    for (const item of list) {
+      if (
+        typeof item !== 'string' ||
+        item.trim() === '' ||
+        item.length > LIGHT_MODEL_CHARS ||
+        item.includes('\0')
+      ) {
+        return `"${path}.${agentId}" contains an invalid model id`
+      }
+    }
+  }
+  return null
+}
+
+/** 校验自定义模型的能力档位映射（fast / balanced / strong）。 */
+const isWorkflowCustomModelTiers: Check = (value, path) => {
+  if (!isRecord(value)) return `"${path}" must be an object of model tiers`
+  for (const [key, tier] of Object.entries(value)) {
+    if (key.trim() === '' || key.length > 260 || key.includes('\0')) {
+      return `"${path}" contains an invalid model key`
+    }
+    if (typeof tier !== 'string' || !(CUSTOM_MODEL_TIERS as readonly string[]).includes(tier)) {
+      return `"${path}.${key}" must be one of ${CUSTOM_MODEL_TIERS.join(', ')}`
+    }
+  }
+  return null
 }
 
 const isHostName: Check = (value, path) =>
@@ -311,9 +371,19 @@ const isSidebarOrder: Check = (value, path) =>
     ? null
     : `"${path}" must list each of ${PAGES_LIST} once`
 
+/** Menu bar panel widgets: valid { kind, size } items, each kind at most once. */
+const isTrayWidgets: Check = (value, path) =>
+  isTrayWidgetList(value)
+    ? null
+    : `"${path}" must list valid tray widgets as { kind, size }, each kind at most once`
+
 // Stored values read leniently, so a file a later version wrote keeps what this one knows.
 const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknown) => unknown>>> = {
-  appearance: { sidebarOrder: readSidebarOrder, sidebarHidden: readSidebarPages },
+  appearance: {
+    sidebarOrder: readSidebarOrder,
+    sidebarHidden: readSidebarPages,
+    trayWidgets: readTrayWidgets,
+  },
 }
 
 /** Null, or an absolute path on this computer that has no NUL. */
@@ -370,6 +440,12 @@ const SECTION_FIELDS = {
     alwaysOpenIn: isLinkSites,
     webLinkPreviews: isBoolean,
   },
+  browser: {
+    defaultEngine: oneOf(...BROWSER_ENGINE_MODES),
+    isolateTabs: isBoolean,
+    autoTakeOverOnInteract: isBoolean,
+    idleDetach: oneOf(...BROWSER_IDLE_DETACH_MODES),
+  },
   appearance: {
     theme: oneOf('system', 'light', 'dark'),
     colorTheme: isThemeId,
@@ -381,12 +457,14 @@ const SECTION_FIELDS = {
     codeBlockExpand: isBoolean,
     reduceMotion: oneOf('system', 'always'),
     zoom: oneOf(...ZOOM_LEVELS),
+    alwaysOnTop: isBoolean,
     sidebarHover: isBoolean,
     closeSidePanelWithLastTab: isBoolean,
     sidebarOrder: isSidebarOrder,
     sidebarHidden: isSidebarPages,
+    trayWidgets: isTrayWidgets,
     fonts: isUserFonts,
-    effortControl: oneOf('dial', 'segments'),
+    effortControl: oneOf(...EFFORT_CONTROLS),
   },
   notifications: {
     permission: isBoolean,
@@ -425,8 +503,11 @@ const SECTION_FIELDS = {
     limit: oneOf(...IDLE_LIMITS),
   },
   workflow: {
+    enabled: isBoolean,
     maxWorkingSteps: oneOf(...WORKING_STEP_LIMITS),
     defaultStepAgent: isWorkflowDefaultStepAgent,
+    customModels: isWorkflowCustomModels,
+    customModelTiers: isWorkflowCustomModelTiers,
   },
   startedSessions: {
     working: isStartedLimitValue,
@@ -435,12 +516,13 @@ const SECTION_FIELDS = {
   },
   bots: {
     maxConcurrent: (value: unknown, path: string): string | null =>
-      typeof value === 'number' &&
-      Number.isInteger(value) &&
-      value >= BOT_GLOBAL_CONCURRENT_MIN &&
-      value <= BOT_GLOBAL_CONCURRENT_MAX
+      value === null ||
+      (typeof value === 'number' &&
+        Number.isInteger(value) &&
+        value >= BOT_GLOBAL_CONCURRENT_MIN &&
+        value <= BOT_GLOBAL_CONCURRENT_MAX)
         ? null
-        : `${path} must be an integer between ${BOT_GLOBAL_CONCURRENT_MIN} and ${BOT_GLOBAL_CONCURRENT_MAX}`,
+        : `${path} must be null or an integer between ${BOT_GLOBAL_CONCURRENT_MIN} and ${BOT_GLOBAL_CONCURRENT_MAX}`,
     allowAgentHandoff: isBoolean,
   },
   computerUse: {
@@ -1165,6 +1247,26 @@ function checkMarketEdit<T extends { id: string; name: string }>(
   return checked
 }
 
+function checkDisabledBuiltinSkills(value: unknown, path: string): string[] | string {
+  if (!Array.isArray(value)) return `"${path}" must be an array`
+  if (value.length > MAX_MARKET_SKILLS) {
+    return `"${path}" must hold at most ${MAX_MARKET_SKILLS} entries`
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i]
+    if (typeof item !== 'string' || !SKILL_NAME.test(item)) {
+      return `"${path}[${i}]" must be a valid skill name`
+    }
+    if (!seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
 /**
  * `marketplace` in a patch: each list it holds replaces the stored one whole, then its edit
  * changes the list as it stands.
@@ -1174,7 +1276,12 @@ function checkMarketplace(
   path: string,
 ): NonNullable<SettingsPatch['marketplace']> | string {
   if (!isRecord(value)) return `"${path}" must be an object`
-  const extra = extraKey(value, ['mcp', 'skills', 'mcpEdit', 'skillsEdit'], path, true)
+  const extra = extraKey(
+    value,
+    ['mcp', 'skills', 'mcpEdit', 'skillsEdit', 'disabledBuiltinSkills'],
+    path,
+    true,
+  )
   if (extra) return extra
   const checked: NonNullable<SettingsPatch['marketplace']> = {}
   if (value.mcp !== undefined) {
@@ -1220,6 +1327,14 @@ function checkMarketplace(
     )
     if (typeof edit === 'string') return edit
     checked.skillsEdit = edit
+  }
+  if (value.disabledBuiltinSkills !== undefined) {
+    const disabled = checkDisabledBuiltinSkills(
+      value.disabledBuiltinSkills,
+      `${path}.disabledBuiltinSkills`,
+    )
+    if (typeof disabled === 'string') return disabled
+    checked.disabledBuiltinSkills = disabled
   }
   return checked
 }
@@ -1633,6 +1748,13 @@ export function mergeSettings(
       own,
     )
   }
+  if (patch.marketplace?.disabledBuiltinSkills !== undefined) {
+    if (patch.marketplace.disabledBuiltinSkills.length > 0) {
+      next.marketplace.disabledBuiltinSkills = [...patch.marketplace.disabledBuiltinSkills]
+    } else {
+      delete next.marketplace.disabledBuiltinSkills
+    }
+  }
   if (patch.disabledAgents) next.disabledAgents = [...patch.disabledAgents]
   if (patch.startModes) {
     for (const [id, mode] of Object.entries(patch.startModes) as [AgentId, string | null][]) {
@@ -1825,15 +1947,22 @@ export function withFirstStart(current: SettingsFile, found: unknown): SettingsF
   return next
 }
 
+/** 重命名智能体：同时支持默认智能体（写入 agents[harnessId].name）与新增智能体（写入 addedAgents）。 */
 export function withRenamedAgent(
   current: SettingsFile,
   agentId: AgentId,
   name: string,
 ): SettingsFile {
+  const nextName = agentName(name)
+  if (isDefaultAgent(agentId)) {
+    const next = structuredClone(current)
+    next.agents[agentId] = { ...next.agents[agentId], name: nextName }
+    return next
+  }
   const index = current.addedAgents.findIndex((agent) => agent.id === agentId)
   if (index < 0) throw new SettingsError(`No added agent "${agentId}"`)
   const next = structuredClone(current)
-  next.addedAgents[index] = { ...next.addedAgents[index]!, name: agentName(name) }
+  next.addedAgents[index] = { ...next.addedAgents[index]!, name: nextName }
   return next
 }
 
@@ -1877,8 +2006,14 @@ export function withMovedAgent(
     throw new SettingsError(`No ${defaultAgent ? 'registered' : 'added'} agent "${agentId}"`)
   }
   const next = structuredClone(current)
-  if (defaultAgent) next.agents[agentId] = { ...next.agents[agentId], enabled: false }
-  else next.addedAgents = next.addedAgents.filter((agent) => agent.id !== agentId)
+  if (defaultAgent) {
+    // 移除默认智能体时清理自定义展示名，但保留可执行路径等 Harness 级配置。
+    const entry = { ...next.agents[agentId], enabled: false }
+    delete entry.name
+    next.agents[agentId] = entry
+  } else {
+    next.addedAgents = next.addedAgents.filter((agent) => agent.id !== agentId)
+  }
   next.mcp.kettu.off = next.mcp.kettu.off.filter((id) => id !== agentId)
   for (const item of [...next.marketplace.mcp, ...next.marketplace.skills]) {
     if (item.agents !== 'all') item.agents = item.agents.filter((id) => id !== agentId)
@@ -1896,7 +2031,16 @@ export function withMovedAgent(
     next.workflow.defaultStepAgent.mode === 'pinned' &&
     next.workflow.defaultStepAgent.agentId === agentId
   ) {
-    next.workflow.defaultStepAgent = { mode: 'auto' }
+    next.workflow.defaultStepAgent = { ...DEFAULT_WORKFLOW_STEP_AGENT }
+  }
+  if (next.workflow.customModels && agentId in next.workflow.customModels) {
+    delete next.workflow.customModels[agentId]
+  }
+  if (next.workflow.customModelTiers) {
+    const prefix = `${agentId}:`
+    for (const key of Object.keys(next.workflow.customModelTiers)) {
+      if (key.startsWith(prefix)) delete next.workflow.customModelTiers[key]
+    }
   }
   return next
 }
@@ -1970,6 +2114,13 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
         }
         // `cli`, the choice of a bundled CLI that no longer exists, is ignored like any unknown key.
         const stored: NonNullable<SettingsFile['agents'][HarnessId]> = {}
+        if (entry.name !== undefined) {
+          try {
+            stored.name = agentName(entry.name)
+          } catch (error) {
+            problems.push(`"agents.${harnessId}.name": ${(error as Error).message}`)
+          }
+        }
         if (entry.binaryPath !== undefined) {
           const problem = checkStoredPath(entry.binaryPath, `agents.${harnessId}.binaryPath`)
           if (problem) problems.push(problem)
@@ -2249,6 +2400,22 @@ function readMarketplace(raw: unknown, problems: string[]): SettingsFile['market
     problems.push('"marketplace" must be an object')
     return { mcp: [], skills: [] }
   }
+  let disabledBuiltinSkills: string[] | undefined
+  if (raw.disabledBuiltinSkills !== undefined) {
+    if (!Array.isArray(raw.disabledBuiltinSkills)) {
+      problems.push('"marketplace.disabledBuiltinSkills" must be an array')
+    } else {
+      const seen = new Set<string>()
+      const valid: string[] = []
+      for (const item of raw.disabledBuiltinSkills) {
+        if (typeof item === 'string' && SKILL_NAME.test(item) && !seen.has(item)) {
+          seen.add(item)
+          valid.push(item)
+        }
+      }
+      if (valid.length > 0) disabledBuiltinSkills = valid
+    }
+  }
   return {
     mcp: readMarketList(
       raw.mcp,
@@ -2266,6 +2433,7 @@ function readMarketplace(raw: unknown, problems: string[]): SettingsFile['market
       'skill',
       problems,
     ),
+    ...(disabledBuiltinSkills ? { disabledBuiltinSkills } : {}),
   }
 }
 

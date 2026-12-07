@@ -638,6 +638,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         () => null,
         (error: unknown) => (error as Error).message,
       ),
+    botChannelSecret: (connectionId, values) =>
+      marketKeys.setBotChannelSecrets(connectionId, values).then(
+        () => null,
+        (error: unknown) => (error as Error).message,
+      ),
     firstStart: (harnesses) => settings.firstStart(harnesses),
     pluginThemes: () => admin?.refreshThemes(),
     privateKey: identity.privateKey,
@@ -670,7 +675,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       }),
     marketCall: (call) => {
       const signed = account
-      if (!signed || !accountBase) {
+      if (!accountBase) {
         return Promise.resolve({
           error: { code: 'signed_out', status: null, message: t('daemon.noAccount') },
         })
@@ -679,8 +684,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         base: accountBase,
         fetch: proxiedFetch(() => settings.get().proxy, options.env),
         withToken: (run) =>
-          signed.withAccessToken(run, (error) => error instanceof MarketUnauthorized),
+          signed
+            ? signed.withAccessToken(run, (error) => error instanceof MarketUnauthorized)
+            : Promise.reject(new NotSignedIn()),
         signedOut: (error) => error instanceof NotSignedIn,
+        allowAnonymous: () => settings.get().cloud.enabled,
       })
     },
     hostName: os.hostname(),

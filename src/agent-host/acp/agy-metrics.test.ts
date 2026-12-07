@@ -13,6 +13,7 @@ import {
   agyTranscriptFile,
   parseAgyPlannerStep,
   readAgyDbStepSupplement,
+  readAgyGenPlaceholderMap,
   readLatestAgyStep,
   type AgyStepUsage,
 } from './agy-metrics'
@@ -735,5 +736,212 @@ describe('readAgyDbStepSupplement and agyStepReader DB matching', () => {
     )
     const step = await agyStepReader(home)(sessionId)
     expect(step?.model).toBeNull()
+  })
+
+  it('readAgyGenPlaceholderMap 按 dbFile 增量缓存 gen_metadata，并在表截断重建时回退全量', async () => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'agy-gen-cache-'))
+    tempDirs.push(dir)
+    const dbFile = path.join(dir, 'placeholder-cache.db')
+    const db = new DatabaseSync(dbFile)
+    try {
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      const gen0Chat = Buffer.concat([
+        fV(3, 1991),
+        fS(19, 'gemini-5-alpha'),
+        fB(20, Buffer.concat([fS(1, 'model_enum'), fS(2, 'MODEL_PLACEHOLDER_M991')])),
+      ])
+      db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(0, fB(1, gen0Chat))
+
+      // 首次扫描构建缓存。
+      const map1 = readAgyGenPlaceholderMap(db, dbFile, 'sig-1')
+      expect(map1.get('MODEL_PLACEHOLDER_M991')).toBe('gemini-5-alpha')
+
+      // 相同 statSig 直接命中缓存，不再执行任何 SQL 查询。
+      const prepareSpy = vi.spyOn(db, 'prepare')
+      const mapHit = readAgyGenPlaceholderMap(db, dbFile, 'sig-1')
+      expect(mapHit.get('MODEL_PLACEHOLDER_M991')).toBe('gemini-5-alpha')
+      expect(prepareSpy).not.toHaveBeenCalled()
+
+      // 追加新行并变更 statSig：仅执行 COUNT/MAX + WHERE idx > ? 增量查询。
+      const gen1Chat = Buffer.concat([
+        fV(3, 1992),
+        fS(19, 'gemini-5-beta'),
+        fB(20, Buffer.concat([fS(1, 'model_enum'), fS(2, 'MODEL_PLACEHOLDER_M992')])),
+      ])
+      db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(1, fB(1, gen1Chat))
+      prepareSpy.mockClear()
+
+      const map2 = readAgyGenPlaceholderMap(db, dbFile, 'sig-2')
+      expect(map2.get('MODEL_PLACEHOLDER_M991')).toBe('gemini-5-alpha')
+      expect(map2.get('MODEL_PLACEHOLDER_M992')).toBe('gemini-5-beta')
+      const sqls = prepareSpy.mock.calls.map((call) => String(call[0]))
+      expect(sqls.some((sql) => sql.includes('WHERE idx > ?'))).toBe(true)
+
+      // 模拟表截断重建（idx 重置回 0 并替换映射）：应自动回退全量扫描清除旧映射。
+      db.exec('DELETE FROM gen_metadata;')
+      const genResetChat = Buffer.concat([
+        fV(3, 1991),
+        fS(19, 'gemini-5-gamma'),
+        fB(20, Buffer.concat([fS(1, 'model_enum'), fS(2, 'MODEL_PLACEHOLDER_M991')])),
+      ])
+      db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(0, fB(1, genResetChat))
+      prepareSpy.mockClear()
+
+      const map3 = readAgyGenPlaceholderMap(db, dbFile, 'sig-3')
+      expect(map3.get('MODEL_PLACEHOLDER_M991')).toBe('gemini-5-gamma')
+      expect(map3.has('MODEL_PLACEHOLDER_M992')).toBe(false)
+      prepareSpy.mockRestore()
+    } finally {
+      db.close()
+    }
+  })
+
+  it('异步 capture 晚于 endTurn 清空 turnStartedAt 落盘时，仍保留多步回合统计且不合并相邻单步回合', async () => {
+    let clock = 1_000
+    let latest: AgyStepUsage | null = null
+    let releaseRead: (() => void) | null = null
+    const { target, session } = createTarget(1_000)
+
+    const setTurnStartedAt = (turnStartedAt: number | null) => {
+      target.apply({
+        patches: [{ op: 'session.update', changes: { turnStartedAt } }],
+        effects: [],
+      })
+    }
+
+    const metrics = new AgyMetrics(
+      async () => {
+        if (releaseRead) {
+          await new Promise<void>((resolve) => {
+            const done = releaseRead
+            releaseRead = () => {
+              done?.()
+              resolve()
+            }
+          })
+        }
+        return latest
+      },
+      { target: (id) => (id === 'conv-1' ? target : undefined), now: () => clock },
+      [0],
+    )
+
+    metrics.onNewSession('conv-1')
+    // Turn 1 Step 1：回合进行中（turnStartedAt=1000）通过 mid-turn usage_update 落盘。
+    await metrics.preparePrompt('conv-1')
+    clock = 2_000
+    metrics.onUpdate(
+      'conv-1',
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step1' } },
+      false,
+    )
+    clock = 5_000
+    latest = {
+      stepIndex: 1,
+      model: 'gemini-4-neon',
+      createdAt: 5_000,
+      input: 8_000,
+      cacheRead: 2_000,
+      cacheWrite: null,
+      output: 200,
+      streamingMs: 3_000,
+      ttftMs: 500,
+    }
+    metrics.onUpdate(
+      'conv-1',
+      { sessionUpdate: 'usage_update', used: 10_000, size: 200_000 },
+      false,
+    )
+    await flush()
+
+    expect(session().turnCache).toMatchObject({
+      since: 1_000,
+      requests: 1,
+      input: 8_000,
+      cacheRead: 2_000,
+    })
+    expect(session().speed?.turn).toMatchObject({ since: 1_000, requests: 1, tokens: 200 })
+
+    // Turn 1 Step 2：onPromptEnd 入队后，endTurn() 立刻同步把 turnStartedAt 清空为 null，随后异步 capture 完成。
+    clock = 6_000
+    metrics.onUpdate(
+      'conv-1',
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step2' } },
+      false,
+    )
+    clock = 9_000
+    latest = {
+      stepIndex: 2,
+      model: 'gemini-4-neon',
+      createdAt: 9_000,
+      input: 100,
+      cacheRead: 9_900,
+      cacheWrite: null,
+      output: 150,
+      streamingMs: 2_000,
+      ttftMs: 400,
+    }
+    releaseRead = () => {}
+    metrics.onPromptEnd('conv-1', 'end_turn')
+    setTurnStartedAt(null)
+    await flush()
+    releaseRead?.()
+    releaseRead = null
+    await flush()
+
+    expect(session().turnCache).toMatchObject({
+      since: 1_000,
+      requests: 2,
+      input: 8_100,
+      cacheRead: 11_900,
+    })
+    expect(session().speed?.turn).toMatchObject({
+      since: 1_000,
+      requests: 2,
+      tokens: 350,
+    })
+
+    // Turn 2（独立单步回合）：同样在 endTurn() 清空 turnStartedAt 后异步落盘，不得合并到 Turn 1。
+    clock = 20_000
+    setTurnStartedAt(20_000)
+    await metrics.preparePrompt('conv-1')
+    clock = 21_000
+    metrics.onUpdate(
+      'conv-1',
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn2' } },
+      false,
+    )
+    clock = 24_000
+    latest = {
+      stepIndex: 3,
+      model: 'gemini-4-neon',
+      createdAt: 24_000,
+      input: 500,
+      cacheRead: 4_500,
+      cacheWrite: null,
+      output: 120,
+      streamingMs: 1_500,
+      ttftMs: 300,
+    }
+    releaseRead = () => {}
+    metrics.onPromptEnd('conv-1', 'end_turn')
+    setTurnStartedAt(null)
+    await flush()
+    releaseRead?.()
+    releaseRead = null
+    await flush()
+
+    expect(session().turnCache).toMatchObject({
+      since: 20_000,
+      requests: 1,
+      input: 500,
+      cacheRead: 4_500,
+    })
+    expect(session().speed?.turn).toMatchObject({
+      since: 20_000,
+      requests: 1,
+      tokens: 120,
+    })
   })
 })

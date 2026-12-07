@@ -230,7 +230,252 @@ export const PLAIN_APP_ICONS = {
   'paper-sheets': { fox: INK, shade: 'light', tone: [0.2, 0.78, 0.775, 0.75] },
 }
 
-export const APP_ICON_VARIANTS = ['kettu', ...Object.keys(PLAIN_APP_ICONS)]
+const mirrorOrigamiPts = (pts) =>
+  pts
+    .trim()
+    .split(/\s+/)
+    .map((pair) => {
+      const [x, y] = pair.split(',').map(Number)
+      return `${+(100 - x).toFixed(2)},${y}`
+    })
+    .join(' ')
+
+// Fourteen handcrafted origami facets anchored on the official Kettu fox silhouette in 0..100 tile
+// space: faithful 7-part proportions with crisp paper ridges along the ears, forehead and cheeks.
+const ORIGAMI_FOX_POLYS = [
+  { tone: 'earInnerL', pts: '20.0,19.0 34.4,24.8 43.8,36.4 33.0,41.4' },
+  { tone: 'earOuterL', pts: '20.0,19.0 33.0,41.4 16.9,33.2' },
+  { tone: 'earOuterL2', pts: '16.9,33.2 33.0,41.4 22.4,51.0 18.0,43.2' },
+  { tone: 'earInnerR', pts: mirrorOrigamiPts('20.0,19.0 34.4,24.8 43.8,36.4 33.0,41.4') },
+  { tone: 'earOuterR', pts: mirrorOrigamiPts('20.0,19.0 33.0,41.4 16.9,33.2') },
+  { tone: 'earOuterR2', pts: mirrorOrigamiPts('16.9,33.2 33.0,41.4 22.4,51.0 18.0,43.2') },
+  {
+    tone: 'foreheadL',
+    pts: '23.2,50.0 33.0,41.4 42.8,36.6 50.0,35.6 50.0,55.0 39.0,55.2 31.5,49.8',
+  },
+  {
+    tone: 'foreheadR',
+    pts: mirrorOrigamiPts('23.2,50.0 33.0,41.4 42.8,36.6 50.0,35.6 50.0,55.0 39.0,55.2 31.5,49.8'),
+  },
+  { tone: 'foreheadLoL', pts: '39.0,55.2 50.0,55.0 50.0,79.6 45.8,65.8' },
+  { tone: 'foreheadLoR', pts: mirrorOrigamiPts('39.0,55.2 50.0,55.0 50.0,79.6 45.8,65.8') },
+  { tone: 'cheekL', pts: '17.8,55.6 23.2,49.6 31.5,49.8 39.0,55.2 45.8,65.8 50.0,79.6 32.5,63.2' },
+  {
+    tone: 'cheekL2',
+    pts: '17.8,55.6 32.5,63.2 50.0,79.6 50.0,81.1 47.4,79.9 42.2,74.6 30.5,64.8 20.4,59.0',
+  },
+  {
+    tone: 'cheekR',
+    pts: mirrorOrigamiPts('17.8,55.6 23.2,49.6 31.5,49.8 39.0,55.2 45.8,65.8 50.0,79.6 32.5,63.2'),
+  },
+  {
+    tone: 'cheekR2',
+    pts: mirrorOrigamiPts(
+      '17.8,55.6 32.5,63.2 50.0,79.6 50.0,81.1 47.4,79.9 42.2,74.6 30.5,64.8 20.4,59.0',
+    ),
+  },
+]
+
+// Nine curated origami app icon variants: three brand oranges, three classic dark/paper tones, and
+// three Bot paper palettes (sage, indigo, rose), each with calm 5-8% facet lighting.
+export const ORIGAMI_APP_ICONS = {
+  'origami-kettu': {
+    ground: '#fa5615',
+    sheets: ['#ff7d3b', '#e03e06'],
+    palette: {
+      foreheadL: '#ff7d33',
+      foreheadR: '#f25010',
+      foreheadLoL: '#ff6b21',
+      foreheadLoR: '#e6460b',
+      earInnerL: '#ff9248',
+      earInnerR: '#f2742b',
+      earOuterL: '#ffe9d2',
+      earOuterL2: '#ffdbba',
+      earOuterR: '#ffd6b4',
+      earOuterR2: '#fcc499',
+      cheekL: '#ffffff',
+      cheekL2: '#fff4ea',
+      cheekR: '#ffeadb',
+      cheekR2: '#fbdccb',
+      shadow: '#7a1800',
+      shadowOpacity: 0.2,
+    },
+  },
+  'origami-warm': {
+    ground: '#fff0e8',
+    palette: {
+      foreheadL: '#fb6c29',
+      foreheadR: '#fa5615',
+      foreheadLoL: '#fb5f1e',
+      foreheadLoR: '#e94f14',
+      earInnerL: '#fb7131',
+      earInnerR: '#fb6423',
+      earOuterL: '#fdb492',
+      earOuterL2: '#fda982',
+      earOuterR: '#fca075',
+      earOuterR2: '#fc9566',
+      cheekL: '#ffffff',
+      cheekL2: '#fff7f0',
+      cheekR: '#fbece0',
+      cheekR2: '#f5e1d1',
+      shadow: '#9a340b',
+      shadowOpacity: 0.11,
+    },
+  },
+  'origami-orange': {
+    ground: '#fa5615',
+    palette: {
+      foreheadL: '#ffe8d6',
+      foreheadR: '#fbd4b8',
+      foreheadLoL: '#fcdcbf',
+      foreheadLoR: '#f2c4a4',
+      earInnerL: '#f6c19c',
+      earInnerR: '#ecaf87',
+      earOuterL: '#ffffff',
+      earOuterL2: '#ffefe2',
+      earOuterR: '#fdece0',
+      earOuterR2: '#f5dac7',
+      cheekL: '#ffffff',
+      cheekL2: '#fff7f0',
+      cheekR: '#fceee4',
+      cheekR2: '#f5dfd0',
+      shadow: '#7a1800',
+      shadowOpacity: 0.18,
+    },
+  },
+  'origami-ink': {
+    ground: INK,
+    palette: {
+      foreheadL: '#ff7c38',
+      foreheadR: '#fa5615',
+      foreheadLoL: '#ff6a26',
+      foreheadLoR: '#e6480c',
+      earInnerL: '#ff944d',
+      earInnerR: '#f0762e',
+      earOuterL: '#ffe6ce',
+      earOuterL2: '#ffd9b8',
+      earOuterR: '#f8d1b2',
+      earOuterR2: '#f6bf99',
+      cheekL: '#fffaf5',
+      cheekL2: '#f5eae0',
+      cheekR: '#f3e5d8',
+      cheekR2: '#e8d6c6',
+      shadow: '#000000',
+      shadowOpacity: 0.32,
+    },
+  },
+  'origami-paper': {
+    ground: '#f2f0ea',
+    palette: {
+      foreheadL: '#595751',
+      foreheadR: '#464540',
+      foreheadLoL: '#4f4d48',
+      foreheadLoR: '#3c3b37',
+      earInnerL: '#706e67',
+      earInnerR: '#5e5c56',
+      earOuterL: '#c2bfb5',
+      earOuterL2: '#b0aca2',
+      earOuterR: '#aea99f',
+      earOuterR2: '#9c978d',
+      cheekL: '#ffffff',
+      cheekL2: '#f4f2ec',
+      cheekR: '#eae7df',
+      cheekR2: '#dfdcd2',
+      shadow: INK,
+      shadowOpacity: 0.13,
+    },
+  },
+  'origami-night': {
+    ground: '#1d253e',
+    palette: {
+      foreheadL: '#dce7fa',
+      foreheadR: '#c5d5f2',
+      foreheadLoL: '#cfe0f7',
+      foreheadLoR: '#b4c7ea',
+      earInnerL: '#b3c6e8',
+      earInnerR: '#9bb2dc',
+      earOuterL: '#ffffff',
+      earOuterL2: '#eef4fd',
+      earOuterR: '#ecf2fd',
+      earOuterR2: '#dce6f9',
+      cheekL: '#ffffff',
+      cheekL2: '#f2f6fe',
+      cheekR: '#e4ecfa',
+      cheekR2: '#d5e1f5',
+      shadow: '#080c18',
+      shadowOpacity: 0.3,
+    },
+  },
+  'origami-sage': {
+    ground: '#eaf4ee',
+    palette: {
+      foreheadL: '#3aae72',
+      foreheadR: '#2e9e64',
+      foreheadLoL: '#32a368',
+      foreheadLoR: '#258b56',
+      earInnerL: '#4fb880',
+      earInnerR: '#3ca76f',
+      earOuterL: '#bbe5ce',
+      earOuterL2: '#aadfc2',
+      earOuterR: '#a5d9bc',
+      earOuterR2: '#92d0ae',
+      cheekL: '#ffffff',
+      cheekL2: '#f4fbf7',
+      cheekR: '#e6f4ec',
+      cheekR2: '#d8ecdf',
+      shadow: '#0e4227',
+      shadowOpacity: 0.11,
+    },
+  },
+  'origami-indigo': {
+    ground: '#eef0ff',
+    palette: {
+      foreheadL: '#626eea',
+      foreheadR: '#4f5be6',
+      foreheadLoL: '#5662e6',
+      foreheadLoR: '#424dd4',
+      earInnerL: '#737eef',
+      earInnerR: '#5f6be8',
+      earOuterL: '#c5cbfa',
+      earOuterL2: '#b8bff8',
+      earOuterR: '#b0b8f5',
+      earOuterR2: '#a1aaf3',
+      cheekL: '#ffffff',
+      cheekL2: '#f5f6ff',
+      cheekR: '#e8ebff',
+      cheekR2: '#dce0fc',
+      shadow: '#171e66',
+      shadowOpacity: 0.11,
+    },
+  },
+  'origami-rose': {
+    ground: '#fdeef2',
+    palette: {
+      foreheadL: '#f0598a',
+      foreheadR: '#e8457a',
+      foreheadLoL: '#e94b7e',
+      foreheadLoR: '#d4366a',
+      earInnerL: '#f06a96',
+      earInnerR: '#e85686',
+      earOuterL: '#f8bdd0',
+      earOuterL2: '#f7b0c7',
+      earOuterR: '#f2a6bf',
+      earOuterR2: '#f098b5',
+      cheekL: '#ffffff',
+      cheekL2: '#fff5f8',
+      cheekR: '#fce6ed',
+      cheekR2: '#f7d7e1',
+      shadow: '#5c112b',
+      shadowOpacity: 0.11,
+    },
+  },
+}
+
+export const APP_ICON_VARIANTS = [
+  'kettu',
+  ...Object.keys(PLAIN_APP_ICONS),
+  ...Object.keys(ORIGAMI_APP_ICONS),
+]
 
 const round3 = (v) => +v.toFixed(3)
 
@@ -292,9 +537,49 @@ export function plainFoxSvg(variant, framing = 'tile') {
   return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${CANVAS}" height="${CANVAS}" viewBox="0 0 ${CANVAS} ${CANVAS}">${body}</svg>\n`
 }
 
-/** Any of the six app icons (`kettu` or one of the five plain variants) on the 1024 px canvas. */
+/** One of the nine origami app icons on the 1024 px canvas, in the `tile` or `square` framing. */
+export function origamiFoxSvg(variant, framing = 'tile') {
+  const spec = ORIGAMI_APP_ICONS[variant]
+  if (!spec) throw new Error(`Unknown origami app icon variant: ${variant}`)
+  if (!['tile', 'square'].includes(framing)) throw new Error(`Unknown framing: ${framing}`)
+  const tile = framing === 'tile'
+  const inset = tile ? TILE_INSET : 0
+  const scale = (CANVAS - 2 * inset) / TILE.size
+  const clipId = `origamiBadgeClip-${variant}`
+  const badgePath = `<path id="badge" d="${badge(tile)}"/>`
+  const sheets = spec.sheets
+    ? `<polygon points="0,0 100,0 100,22 0,34" fill="${spec.sheets[0]}" opacity="0.48"/>` +
+      `<polygon points="0,78 100,66 100,100 0,100" fill="${spec.sheets[1]}" opacity="0.48"/>`
+    : ''
+  const shadow =
+    `<g opacity="${spec.palette.shadowOpacity}" transform="translate(0 1.45)">` +
+    ORIGAMI_FOX_POLYS.map(
+      (poly) => `<polygon points="${poly.pts}" fill="${spec.palette.shadow}"/>`,
+    ).join('') +
+    '</g>'
+  const facets = ORIGAMI_FOX_POLYS.map((poly) => {
+    const color = spec.palette[poly.tone]
+    return `<polygon points="${poly.pts}" fill="${color}" stroke="${color}" stroke-width="0.38" stroke-linejoin="round"/>`
+  }).join('')
+  const unitScale = round3(TILE.size / 100)
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${CANVAS}" height="${CANVAS}" viewBox="0 0 ${CANVAS} ${CANVAS}">\n` +
+    `<defs>${badgePath}<clipPath id="${clipId}"><use xlink:href="#badge"/></clipPath></defs>\n` +
+    `<g transform="translate(${inset} ${inset}) scale(${+scale.toFixed(6)}) translate(${-TILE.x} ${-TILE.y})">\n` +
+    `<g clip-path="url(#${clipId})">\n` +
+    `<g transform="translate(${TILE.x} ${TILE.y}) scale(${unitScale})">\n` +
+    `<rect width="100" height="100" fill="${spec.ground}"/>${sheets}\n` +
+    `${shadow}\n` +
+    `${facets}\n` +
+    '</g>\n</g>\n</g>\n</svg>\n'
+  )
+}
+
+/** Any of the selectable app icons (`kettu`, plain, or origami) on the 1024 px canvas. */
 export function appIconSvg(variant = 'kettu', framing = 'tile') {
-  return variant === 'kettu' ? foxSvg(framing) : plainFoxSvg(variant, framing)
+  if (variant === 'kettu') return foxSvg(framing)
+  if (Object.hasOwn(ORIGAMI_APP_ICONS, variant)) return origamiFoxSvg(variant, framing)
+  return plainFoxSvg(variant, framing)
 }
 
 // The square around the fox in the drawing's coordinates, for the mark.
@@ -384,9 +669,9 @@ export function foxFlatSvg(ground = 'light') {
   )
 }
 
-// The glyph: the icon's fox without its shadow, for the macOS menu bar and the Windows and Linux
-// trays, in one color whose opacity follows the drawing's luminance, so the parts stay apart by
-// their shading. The opacity is lifted a little so the cheeks and ear tips come out solid.
+// The glyph: the icon's fox without its shadow, in one color whose opacity follows the drawing's
+// luminance, so the parts stay apart by their shading; the trays use trayGlyphSvg below instead.
+// The opacity is lifted a little so the cheeks and ear tips come out solid.
 const GLYPH_SHADE = { slope: 1.25, intercept: -0.05 }
 // On a light ground the curve is inverted, so the drawing's brightest parts are the faintest ink and
 // the fox keeps its light, instead of the murky negative the dark ground's curve gives in black.
@@ -396,10 +681,6 @@ const GLYPH_INK_SHADE = { slope: -0.95, intercept: 1.38 }
 export const GLYPH_CANVAS = 18
 const GLYPH_WIDTH = 16
 const LINUX_TRAY_CANVAS = 20
-// The dot of a waiting permission request, at the bottom right, with a gap around it; the running
-// dot is the smaller one there.
-const DOT = { cx: 14.5, cy: 14, r: 3, gap: 1.5 }
-const RUNNING_DOT_R = 2.5
 
 /**
  * `menubar`, the 18 pt canvas of a macOS template image; `tray`, the fox filling a square;
@@ -407,23 +688,8 @@ const RUNNING_DOT_R = 2.5
  */
 export const GLYPH_FRAMINGS = ['menubar', 'tray', 'linux-tray']
 
-/**
- * The glyph as SVG text, `size` px wide, in `color` at `opacity`, shaded for a `dark` or `light`
- * ground. `dot` adds the waiting dot (true) or the running one ('running') at `dotOpacity`, in the
- * glyph's color, or in `dotColor` for an image that is no template.
- */
-export function glyphSvg(
-  framing = 'menubar',
-  {
-    size,
-    color = '#000',
-    opacity = 1,
-    dot = false,
-    dotOpacity = 1,
-    dotColor = null,
-    ground = 'dark',
-  } = {},
-) {
+/** The glyph as SVG text, `size` px wide, in `color`, shaded for a `dark` or `light` ground. */
+export function glyphSvg(framing = 'menubar', { size, color = '#000', ground = 'dark' } = {}) {
   if (!GLYPH_FRAMINGS.includes(framing)) throw new Error(`Unknown framing: ${framing}`)
   if (!['dark', 'light'].includes(ground)) throw new Error(`Unknown ground: ${ground}`)
   const { slope, intercept } = ground === 'light' ? GLYPH_INK_SHADE : GLYPH_SHADE
@@ -441,13 +707,6 @@ export function glyphSvg(
     `<feComponentTransfer><feFuncA type="linear" slope="${slope}" intercept="${intercept}"/></feComponentTransfer>` +
     '<feComposite in2="SourceAlpha" operator="in" result="opacity"/>' +
     '<feFlood flood-color="#fff"/><feComposite in2="opacity" operator="in"/></filter>'
-  const r = dot === 'running' ? RUNNING_DOT_R : DOT.r
-  const circle = (radius, fill, extra = '') =>
-    `<circle cx="${DOT.cx}" cy="${DOT.cy}" r="${+radius.toFixed(3)}" fill="${fill}"${extra}/>`
-  const gap = dot ? circle(r + DOT.gap, '#000') : ''
-  const badge =
-    dot && !dotColor ? circle(r, '#fff', dotOpacity < 1 ? ` fill-opacity="${dotOpacity}"` : '') : ''
-  const colored = dot && dotColor ? circle(r, dotColor) : ''
   const side =
     framing === 'tray' ? GLYPH_WIDTH : framing === 'linux-tray' ? LINUX_TRAY_CANVAS : GLYPH_CANVAS
   const m = (GLYPH_CANVAS - side) / 2
@@ -456,7 +715,61 @@ export function glyphSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${px}" height="${px}" viewBox="${m} ${m} ${side} ${side}">` +
     `<defs>${FOX_DEFS}${shade}</defs>` +
     `<mask id="glyph" maskUnits="userSpaceOnUse" x="0" y="0" width="${GLYPH_CANVAS}" height="${GLYPH_CANVAS}">` +
-    `<g transform="${transform}" filter="url(#shade)">${FOX}</g>${gap}${badge}</mask>` +
-    `<rect width="${GLYPH_CANVAS}" height="${GLYPH_CANVAS}" fill="${color}"${opacity < 1 ? ` opacity="${opacity}"` : ''} mask="url(#glyph)"/>${colored}</svg>\n`
+    `<g transform="${transform}" filter="url(#shade)">${FOX}</g></mask>` +
+    `<rect width="${GLYPH_CANVAS}" height="${GLYPH_CANVAS}" fill="${color}" mask="url(#glyph)"/></svg>\n`
+  )
+}
+
+// The tray's glyph: the same parts, each at one flat opacity, so every edge is a hard one and the
+// parts stay apart at 16 to 48 px, where the drawing's gradients read as blur. One map serves every
+// ground: a macOS template image is tinted for each menu bar, and Windows and Linux take it in black
+// or white.
+const TRAY_LEVELS = { forehead: 1, ear: 0.85, inner: 0.55, cheek: 0.62 }
+// The menu bar's fox is as wide as its canvas, the size of the system's own icons beside it.
+const MENU_BAR_FOX_WIDTH = 18
+
+/**
+ * The tray's glyph as SVG text, `size` px wide (the framing's side by default) in `color`, its top
+ * and left edges on whole pixels at that size.
+ */
+export function trayGlyphSvg(framing = 'menubar', { size, color = '#000' } = {}) {
+  if (!GLYPH_FRAMINGS.includes(framing)) throw new Error(`Unknown framing: ${framing}`)
+  const numbers = Object.values(SHAPES).flatMap((d) => d.match(/-?[\d.]+/g).map(Number))
+  const xs = numbers.filter((_, i) => i % 2 === 0)
+  const ys = numbers.filter((_, i) => i % 2 === 1)
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
+  const side =
+    framing === 'tray' ? GLYPH_WIDTH : framing === 'linux-tray' ? LINUX_TRAY_CANVAS : GLYPH_CANVAS
+  const m = (GLYPH_CANVAS - side) / 2
+  const px = size ?? side
+  const width = framing === 'menubar' ? MENU_BAR_FOX_WIDTH : GLYPH_WIDTH
+  const scale = width / (x1 - x0)
+  const c = GLYPH_CANVAS / 2
+  // Device pixels per canvas unit; the offsets move the fox's top left onto the pixel grid.
+  const unit = px / side
+  const top = (c - ((y1 - y0) * scale) / 2 - m) * unit
+  const left = (c - width / 2 - m) * unit
+  const dx = (Math.round(left) - left) / unit
+  const dy = (Math.round(top) - top) / unit
+  const transform = `translate(${+(c + dx).toFixed(6)} ${+(c + dy).toFixed(6)}) scale(${+scale.toFixed(6)}) translate(${-(x0 + x1) / 2} ${-(y0 + y1) / 2})`
+  // Opaque grays in a luminance mask, so a part drawn over another replaces it there.
+  const gray = (level) => {
+    const v = Math.round(level * 255)
+    return `rgb(${v},${v},${v})`
+  }
+  const parts = [
+    [SHAPES['ear-left'], TRAY_LEVELS.ear],
+    [EAR_INNER.left, TRAY_LEVELS.inner],
+    [SHAPES['ear-right'], TRAY_LEVELS.ear],
+    [EAR_INNER.right, TRAY_LEVELS.inner],
+    [SHAPES.forehead, TRAY_LEVELS.forehead],
+    [SHAPES['cheek-left'], TRAY_LEVELS.cheek],
+    [SHAPES['cheek-right'], TRAY_LEVELS.cheek],
+  ]
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="${m} ${m} ${side} ${side}">` +
+    `<mask id="glyph" maskUnits="userSpaceOnUse" x="${m}" y="${m}" width="${side}" height="${side}">` +
+    `<g transform="${transform}">${parts.map(([d, level]) => `<path d="${d}" fill="${gray(level)}"/>`).join('')}</g></mask>` +
+    `<rect x="${m}" y="${m}" width="${side}" height="${side}" fill="${color}" mask="url(#glyph)"/></svg>\n`
   )
 }

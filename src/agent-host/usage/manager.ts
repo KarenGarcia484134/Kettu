@@ -2,6 +2,7 @@
 // computer is on, picks the source each agent counts from, and answers the page.
 
 import path from 'node:path'
+import { harnessOf } from '@shared/agents'
 import type { Platform } from '@shared/platform'
 import { sortAgentIds, type AgentId, type TurnUsage } from '@shared/thread'
 import {
@@ -172,11 +173,14 @@ export class UsageManager {
    * Returns Kettu-recorded per-turn usage breakdowns for a session, keyed by `turnEntryId`.
    * Resolves to an empty map when the usage database is unavailable or fails.
    */
-  async sessionTurnUsage(sessionId: string): Promise<Record<string, TurnUsage>> {
+  async sessionTurnUsage(
+    sessionId: string,
+    turnEntryIds?: readonly string[],
+  ): Promise<Record<string, TurnUsage>> {
     const { store } = this.deps
     if (!store || this.unavailable) return {}
     try {
-      return await store.sessionTurnUsage(sessionId)
+      return await store.sessionTurnUsage(sessionId, turnEntryIds)
     } catch (error) {
       this.deps.log(
         'warn',
@@ -250,7 +254,20 @@ export class UsageManager {
 
   /** Reads what is new in these agents' logs, after any scan that runs; a failure is logged. */
   async syncAgents(agentIds: AgentId[]): Promise<void> {
-    const agents = agentIds.filter((id) => this.deps.readers.some((r) => r.agentId === id))
+    // 附加账号（如 antigravity~*）由主 harness reader 扫描，去重映射到对应 reader。
+    const seen = new Set<AgentId>()
+    const agents: AgentId[] = []
+    for (const id of agentIds) {
+      const target = this.deps.readers.some((r) => r.agentId === id)
+        ? id
+        : this.deps.readers.some((r) => r.agentId === harnessOf(id))
+          ? harnessOf(id)
+          : null
+      if (target && !seen.has(target)) {
+        seen.add(target)
+        agents.push(target)
+      }
+    }
     if (agents.length > 0) await this.scan(agents)
   }
 
@@ -386,12 +403,20 @@ export class UsageManager {
   private countsLogs(agentId: AgentId): boolean {
     if (!this.fromComputer) return false
     const state = this.logs.get(agentId)
-    if (!state) return false
-    // Before this run's first scan, logs imported earlier still count.
-    if (state.found === null) {
-      return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
+    if (state) {
+      // Before this run's first scan, logs imported earlier still count.
+      if (state.found === null) {
+        return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
+      }
+      return state.found
     }
-    return state.found
+    // 附加账号（如 antigravity~*）复用主 reader 的本地日志扫描；一旦存在对应 log 记录且主 reader 未失效，
+    // 即选用 log 源以避免与 kettu 实时记录重叠统计。
+    const base = harnessOf(agentId)
+    if (base === agentId) return false
+    const baseState = this.logs.get(base)
+    if (!baseState || baseState.found === false) return false
+    return this.stats.some((s) => s.agentId === agentId && s.source === 'log')
   }
 
   async summary(

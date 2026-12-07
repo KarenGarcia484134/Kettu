@@ -20,8 +20,15 @@ import {
   type SessionTarget,
 } from './connection'
 import { Diagnostics } from './diagnostics'
+import type { HostedContext } from './driver'
+import { OpenCodeFolders } from './opencode/folders'
+import type { RunningServer } from './opencode/server'
+import { FakeServer } from './opencode/testing'
 import type { LastRequest, OutsideReader } from './outside-sessions'
 import { preparedFile, PreparedRecords, type PreparedFile } from './prepared'
+import { ProjectHooksAnswers } from './project-hooks'
+import { ProjectMcpAnswers } from './project-mcp'
+import { folderSettings } from './project-settings'
 import { Projects } from './projects'
 import { ScratchFolders } from './scratch'
 import { HostError } from './errors'
@@ -35,6 +42,8 @@ import {
   type SessionTimings,
 } from './sessions'
 import {
+  projectHooksFile,
+  projectMcpFile,
   projectsFile,
   returnedFile,
   sessionsFile,
@@ -72,6 +81,8 @@ function manager(
     hostId?: string
     agents?: Record<string, unknown>
     outside?: OutsideReader
+    cacheTtl?: SessionManagerDeps['cacheTtl']
+    idleRelease?: SessionManagerDeps['idleRelease']
     threads?: Partial<ThreadStore>
     settings?: Record<string, unknown>
     options?: AgentOptionsStore
@@ -82,6 +93,9 @@ function manager(
     botMainContext?: SessionManagerDeps['botMainContext']
     mcp?: SessionManagerDeps['mcp']
     task?: SessionManagerDeps['task']
+    projectMcp?: SessionManagerDeps['projectMcp']
+    projectHooks?: SessionManagerDeps['projectHooks']
+    folderDeclared?: SessionManagerDeps['folderDeclared']
     diagnostics?: Diagnostics
     events?: Partial<SessionEvents>
     scratch?: ScratchFolders
@@ -127,6 +141,8 @@ function manager(
     settings: () => ({ startModes: {}, ...extra.settings }) as never,
     ...(extra.options ? { options: extra.options } : {}),
     ...(extra.outside ? { outside: extra.outside } : {}),
+    ...(extra.cacheTtl ? { cacheTtl: extra.cacheTtl } : {}),
+    ...(extra.idleRelease ? { idleRelease: extra.idleRelease } : {}),
     ...(extra.prepared ? { prepared: extra.prepared } : {}),
     ...(extra.worktrees ? { worktrees: extra.worktrees as WorktreeManager } : {}),
     ...(extra.timings ? { timings: extra.timings } : {}),
@@ -134,6 +150,9 @@ function manager(
     ...(extra.botMainContext ? { botMainContext: extra.botMainContext } : {}),
     ...(extra.mcp ? { mcp: extra.mcp } : {}),
     ...(extra.task ? { task: extra.task } : {}),
+    ...(extra.projectMcp ? { projectMcp: extra.projectMcp } : {}),
+    ...(extra.projectHooks ? { projectHooks: extra.projectHooks } : {}),
+    ...(extra.folderDeclared ? { folderDeclared: extra.folderDeclared } : {}),
   } satisfies ConstructorParameters<typeof SessionManager>[0]
   const sessions = new SessionManager(deps)
   managers.push(sessions)
@@ -6102,6 +6121,60 @@ describe('Bot main session history, scratch detach, delete, and safe unarchive (
     expect(workSummary.projectPath).toBe(workRepo)
   })
 
+  it('never marks bot_work sessions as unread across reload or markUnread while keeping bot_main unread tracking', async () => {
+    const scratch = new ScratchFolders(path.join(dir, 'scratch'), 'darwin')
+    await scratch.ready()
+    const botWorkspace = path.join(dir, 'bots', 'bot-unread', 'workspace')
+    const workRepo = path.join(dir, 'repo-unread')
+    await mkdir(botWorkspace, { recursive: true })
+    await mkdir(workRepo, { recursive: true })
+
+    const file = sessionsFile(dir, log)
+    file.save({
+      version: 1,
+      sessions: [
+        seedRecord({
+          id: 'bot-main-unread',
+          origin: 'bot_main',
+          projectPath: botWorkspace,
+          createdAt: 1_000,
+          updatedAt: 5_000,
+          lastViewedAt: 2_000,
+        }),
+        seedRecord({
+          id: 'bot-work-done',
+          origin: 'bot_work',
+          projectPath: workRepo,
+          createdAt: 1_000,
+          updatedAt: 5_000,
+          lastViewedAt: 2_000,
+          bot: {
+            botId: 'bot-unread',
+            role: 'work',
+            requestId: 'req-unread',
+            homeHostId: null,
+            botName: 'Dev',
+            botHandle: 'dev',
+          },
+        }),
+      ],
+    })
+    await file.flush()
+
+    const { sessions } = manager({}, { scratch })
+    await sessions.load()
+
+    // bot_work 持久化记录即使 updatedAt > lastViewedAt 也不应产生独立 unread 注意力态。
+    expect(sessions.summary('bot-work-done').attention).toBe('none')
+    sessions.markUnread('bot-work-done', true)
+    expect(sessions.summary('bot-work-done').attention).toBe('none')
+
+    // bot_main 照常支持未读追踪与标记已读。
+    expect(sessions.summary('bot-main-unread').attention).toBe('unread')
+    sessions.markUnread('bot-main-unread', false)
+    expect(sessions.summary('bot-main-unread').attention).toBe('none')
+  })
+
   it('unarchiving an archived bot_main detaches it to a scratch user session and never calls projects.add on Bot workspace', async () => {
     const scratch = new ScratchFolders(path.join(dir, 'scratch'), 'darwin')
     await scratch.ready()
@@ -6297,27 +6370,17 @@ describe('Bot main session history, scratch detach, delete, and safe unarchive (
     expect(sessions.countBotSessions('bot-live')).toBe(0)
 
     // Recording conversation content flips it to non-empty immediately and persists hasMessages.
-    sessions.upsertBotDispatchEntry(sessionId, {
-      kind: 'bot_dispatch',
+    sessions.upsertBotReceiptJob(sessionId, 'bot-live', {
       requestId: 'req-live-1',
-      botId: 'bot-live',
       title: 'Run checks',
+      agentId: 'claude-code',
       targetHostId: null,
       targetHostName: 'Mac',
-      targetPlatform: 'darwin',
       projectPath: '/repo',
       projectName: 'repo',
-      agentId: 'claude-code',
-      model: null,
       branch: null,
-      scope: { level: 'edit', web: true },
       sessionId: 'work-live-1',
       status: 'running',
-      sourceKind: 'main',
-      sourceLabel: null,
-      repliedAt: null,
-      summary: null,
-      error: null,
     })
 
     expect(sessions.isBotMainNonEmpty(sessionId)).toBe(true)
@@ -9251,6 +9314,165 @@ describe('Codex missing speed option and child sub-session auto-start (#3399)', 
     )
     expect(prepared2.prepared?.notices).toEqual([])
   })
+
+  it('does not emit a start notice when remembered thought_level is omitted by the selected model', async () => {
+    const repo = path.join(dir, 'repo-4126-orchestrator')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+      now: () => 1,
+    })
+
+    const agyMode = (): ConfigOption => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    })
+    const agyModel = (value = 'gemini-3-pro'): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+        { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      ],
+    })
+    const agyThought = (value = 'high'): ConfigOption => ({
+      id: 'thought_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    })
+    const customOption = (value = 'strict'): ConfigOption => ({
+      id: 'sandbox',
+      name: 'Sandbox',
+      category: 'other',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'strict', name: 'Strict' },
+      ],
+    })
+
+    // User previously chose Medium thinking on Gemini 3 Pro, then switched to Orchestrator (Neon),
+    // which omits `thought_level` altogether in agy ACP.
+    optionsStore.started('antigravity', [agyMode(), agyModel('gemini-3-pro'), agyThought()], repo)
+    optionsStore.chose('antigravity', agyThought('high'), 'medium', [
+      agyMode(),
+      agyModel('gemini-3-pro'),
+      agyThought('medium'),
+    ])
+    optionsStore.chose('antigravity', agyModel('gemini-3-pro'), 'gemini-pro-orchestrator-neon', [
+      agyMode(),
+      agyModel('gemini-pro-orchestrator-neon'),
+    ])
+
+    let seq = 0
+    const configs = new Map<string, ConfigOption[]>()
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => {
+        const sessionId = `agy-${++seq}`
+        const config = [agyMode(), agyModel('gemini-3-pro'), agyThought('high')]
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      },
+      setConfigOption: async (sessionId: string, optionId: string, value: string | boolean) => {
+        const current = configs.get(sessionId) ?? []
+        let next = current.map((item) => (item.id === optionId ? { ...item, value } : item))
+        // Switching to Orchestrator drops `thought_level` from configOptions, matching agy ACP.
+        if (optionId === 'model' && value === 'gemini-pro-orchestrator-neon') {
+          next = next.filter((item) => item.id !== 'thought_level')
+        }
+        configs.set(sessionId, next)
+        return next
+      },
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+      cancel: async () => {},
+      closeSession: async () => {},
+    }
+    const runtime = {
+      agentId: 'antigravity' as const,
+      init: {
+        capabilities: {
+          closeSession: true,
+          prompt: { image: true, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents: Record<string, unknown> = {
+      name: () => 'Google Antigravity',
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      offersFullAccess: () => true,
+    }
+
+    const { sessions } = manager({}, { agents, options: optionsStore })
+    await sessions.load()
+
+    const prepared = await sessions.prepare(
+      { agentId: 'antigravity', projectPath: repo },
+      'port-agy',
+    )
+    expect(prepared.prepared?.config.find((o) => o.id === 'model')?.value).toBe(
+      'gemini-pro-orchestrator-neon',
+    )
+    expect(prepared.prepared?.config.find((o) => o.id === 'thought_level')).toBeUndefined()
+    expect(prepared.prepared?.notices).toEqual([])
+
+    // Non-model-scoped options explicitly requested on prepare still emit a start notice when absent.
+    optionsStore.started(
+      'antigravity',
+      [agyMode(), agyModel('gemini-3-pro'), agyThought(), customOption('default')],
+      repo,
+    )
+    const preparedWithMissingOther = await sessions.prepare(
+      {
+        agentId: 'antigravity',
+        projectPath: repo,
+        replace: true,
+        options: { sandbox: 'strict' },
+      },
+      'port-agy',
+    )
+    expect(preparedWithMissingOther.prepared?.notices).toEqual([
+      {
+        reason: 'not_offered',
+        optionId: 'sandbox',
+        category: 'other',
+        option: 'Sandbox',
+        type: 'select',
+        wanted: 'Strict',
+        actual: null,
+      },
+    ])
+  })
 })
 
 describe('Antigravity full-access switching under prompts, background work, and cancel/detach (#3463)', () => {
@@ -10760,7 +10982,7 @@ describe('sub-session permission inheritance and per-agent mode memory (#3400)',
       expect((await sessions.toolMode(ownerChild))?.id).toBe('agent-full-access'),
     )
 
-    // External channel bot_work never reaches full access and ignores the requested mode.
+    // 外部渠道 bot_work 完全按用户授权与渠道上限决定的 level 运行（含 full）并支持子会话继承。
     const externalWork = await sessions.createBotWorkSession({
       projectPath: repo,
       agentId: 'claude-code',
@@ -10781,7 +11003,7 @@ describe('sub-session permission inheritance and per-agent mode memory (#3400)',
       },
     })
     await vi.waitFor(async () =>
-      expect((await sessions.toolMode(externalWork.sessionId))?.id).toBe('default'),
+      expect((await sessions.toolMode(externalWork.sessionId))?.id).toBe('bypassPermissions'),
     )
 
     const externalChild = await sessions.startFromTool(externalWork.sessionId, {
@@ -10792,7 +11014,31 @@ describe('sub-session permission inheritance and per-agent mode memory (#3400)',
       report: false,
     })
     await vi.waitFor(async () =>
-      expect((await sessions.toolMode(externalChild))?.id).toBe('default'),
+      expect((await sessions.toolMode(externalChild))?.id).toBe('bypassPermissions'),
+    )
+
+    // 当用户将渠道上限设为较低档位（如 commands）时，仍严格遵循该上限不越权。
+    const cappedExternalWork = await sessions.createBotWorkSession({
+      projectPath: repo,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'capped external channel dispatch',
+      title: 'Capped Channel Work',
+      level: 'commands',
+      mode: 'bypassPermissions',
+      worktree: false,
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-chan-capped',
+        homeHostId: null,
+        botName: 'Ops',
+        botHandle: 'ops',
+        sourceKind: 'channel',
+      },
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(cappedExternalWork.sessionId))?.id).toBe('default'),
     )
 
     await sessions.flush()
@@ -12745,5 +12991,831 @@ describe('sessions.stopTask capability routing', () => {
       code: 'restricted',
     })
     sessions.shutdown()
+  })
+})
+
+describe('subagent unread attention', () => {
+  it('never marks finished or updated subagents unread, while keeping error attention', async () => {
+    const repo = path.join(dir, 'repo-subagent-unread')
+    await mkdir(repo, { recursive: true })
+    let now = 1_000
+    const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const targets = new Map<string, SessionTarget>()
+    const conn = {
+      newSession: async () => ({ sessionId: 'acp-parent-1', config: [] }),
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      register: (id: string, target: SessionTarget) => {
+        targets.set(id, target)
+      },
+      unregister: (id: string) => {
+        targets.delete(id)
+      },
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async () => ({ stopReason: 'end_turn', tokens: null, models: [] }),
+      collect: async () => [],
+      steer: async () => 'promptRequired',
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      removeHidden: async () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: conn,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      has: () => true,
+      hasContext: () => false,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+
+    const { sessions, file } = manager({}, { agents })
+    let reloaded: ReturnType<typeof manager> | null = null
+    try {
+      const parent = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+      await sessions.open(parent.id)
+      sessions.show([parent.id], 'port-1')
+      const target = targets.get('acp-parent-1')!
+
+      const emitSubagent = (sessionId: string, state: unknown) =>
+        target.apply({
+          patches: [],
+          effects: [
+            {
+              kind: 'subagent',
+              sessionId,
+              title: `Worker ${sessionId}`,
+              description: 'Background work',
+              canCancel: true,
+              state,
+            } as never,
+          ],
+        })
+
+      emitSubagent('sub-1', { kind: 'running' })
+      const sub1 = sessions.list().find((s) => s.origin === 'subagent' && s.parentId === parent.id)!
+      expect(sub1.status).toBe('running')
+
+      now = 2_000
+      emitSubagent('sub-1', { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null })
+      expect(sessions.summary(sub1.id).status).toBe('ready')
+      expect(sessions.summary(sub1.id).attention).toBe('none')
+
+      now = 3_000
+      sessions.show([sub1.id], 'port-1')
+      sessions.show([parent.id], 'port-1')
+      now = 4_000
+      emitSubagent('sub-1', { kind: 'running' })
+      now = 5_000
+      emitSubagent('sub-1', { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null })
+      expect(sessions.summary(sub1.id).attention).toBe('none')
+
+      sessions.markUnread(sub1.id, true)
+      expect(sessions.summary(sub1.id).attention).toBe('none')
+
+      emitSubagent('sub-err', { kind: 'running' })
+      const subErr = sessions
+        .list()
+        .find((s) => s.origin === 'subagent' && s.parentId === parent.id && s.id !== sub1.id)!
+      now = 6_000
+      emitSubagent('sub-err', {
+        kind: 'idle',
+        stopReason: 'end_turn',
+        error: 'Tool failed',
+        tokens: null,
+      })
+      expect(sessions.summary(subErr.id).status).toBe('failed')
+      expect(sessions.summary(subErr.id).attention).toBe('error')
+
+      await file.flush()
+      reloaded = manager({}, { agents })
+      await reloaded.sessions.load()
+      expect(reloaded.sessions.summary(sub1.id).attention).toBe('none')
+    } finally {
+      sessions.shutdown()
+      reloaded?.sessions.shutdown()
+      dateNow.mockRestore()
+    }
+  })
+})
+
+describe('sendNow fallback on promptRequired and released cache TTL persistence', () => {
+  it('支持 steering 的 Agent 返回 promptRequired 且回合仍在运行时，sendNow 回退到 cancel 并立即续发 (#4158)', async () => {
+    const repo = path.join(dir, 'repo-send-now-prompt-required')
+    await mkdir(repo, { recursive: true })
+    let resolvePrompt:
+      ((value: { stopReason: 'cancelled' | 'end_turn'; tokens: null; models: [] }) => void) | null =
+      null
+    const prompts: string[] = []
+    let steerCalls = 0
+    let cancelCalls = 0
+    const conn = {
+      newSession: async () => ({ sessionId: 'acp-omp-1', config: [] }),
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async (_acpId: string, blocks: Array<{ type: string; text?: string }>) => {
+        prompts.push(blocks.map((b) => b.text ?? '').join(''))
+        if (prompts.length === 1) {
+          return new Promise((resolve) => {
+            resolvePrompt = resolve
+          })
+        }
+        return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+      },
+      collect: async () => [],
+      steer: async () => {
+        steerCalls++
+        return 'promptRequired' as const
+      },
+      cancel: async () => {
+        cancelCalls++
+        resolvePrompt?.({ stopReason: 'cancelled', tokens: null, models: [] })
+      },
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      removeHidden: async () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          steering: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: conn,
+    }
+    const agents = {
+      name: () => 'OMP',
+      has: () => true,
+      hasContext: () => false,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+
+    const { sessions } = manager({}, { agents })
+    try {
+      const created = await sessions.create({ agentId: 'omp', projectPath: repo })
+      await sessions.open(created.id)
+      // 启动第一个长期挂起的回合。
+      void sessions.prompt(created.id, [{ type: 'text', text: 'first turn' }])
+      await vi.waitFor(() => expect(prompts).toEqual(['first turn']))
+
+      // 排队第二条消息并点击「立即发送」。
+      const queued = await sessions.queue(created.id, [{ type: 'text', text: 'urgent follow-up' }])
+      expect(queued.itemId).not.toBeNull()
+      await sessions.sendNow(created.id, queued.itemId!)
+
+      expect(steerCalls).toBe(1)
+      expect(cancelCalls).toBe(1)
+      await vi.waitFor(() => expect(prompts).toEqual(['first turn', 'urgent follow-up']))
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('轮次结束立即被空闲释放后，延迟读出的 1h prompt cache TTL 仍能持久化并广播给观察者 (#4099)', async () => {
+    const repo = path.join(dir, 'repo-cache-ttl-released')
+    await mkdir(repo, { recursive: true })
+    const targets = new Map<string, SessionTarget>()
+    let idleLimit: number | null = null
+    const conn = {
+      newSession: async () => ({ sessionId: 'acp-claude-1', config: [] }),
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      register: (id: string, target: SessionTarget) => {
+        targets.set(id, target)
+      },
+      unregister: (id: string) => {
+        targets.delete(id)
+      },
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async () => {
+        // 模拟轮次结束瞬间达到空闲上限，触发 over limit 释放与 1s readCacheTtl 的竞态。
+        idleLimit = 0
+        const target = targets.get('acp-claude-1')!
+        target.apply({
+          patches: [
+            {
+              op: 'session.update',
+              changes: {
+                usage: {
+                  used: 1200,
+                  size: 200_000,
+                  cost: null,
+                  tokens: null,
+                  cache: { lastRequestAt: 10_000, ttl: null },
+                },
+              },
+            },
+          ],
+          effects: [{ kind: 'request', cache: { read: 0, written: 1200 } }],
+        })
+        return {
+          stopReason: 'end_turn' as const,
+          tokens: { input: 1200, output: 100, total: 1300 },
+          models: [],
+        }
+      },
+      collect: async () => [],
+      steer: async () => 'promptRequired' as const,
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      removeHidden: async () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: conn,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      has: () => true,
+      hasContext: () => false,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+
+    const patches: Parameters<SessionEvents['patches']>[0][] = []
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        timings: { cacheReadMs: 30 },
+        cacheTtl: async () => 3_600_000,
+        idleRelease: {
+          rule: () => ({ inView: 15, outOfView: 5, limit: idleLimit, now: false }),
+          memoryState: () => 'normal',
+          guard: {
+            holds: () => false,
+            seen: () => false,
+            resumed: () => false,
+          } as never,
+          setActive: () => {},
+          notify: () => {},
+        } as never,
+        events: {
+          summary: () => {},
+          removed: () => {},
+          patches: (batch) => patches.push(batch),
+          attention: () => {},
+          badge: () => {},
+          waiting: () => {},
+          busy: () => {},
+          viewers: () => {},
+          returned: () => {},
+          seen: () => {},
+          completed: () => {},
+        },
+      },
+    )
+    try {
+      const created = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+      await sessions.open(created.id)
+      sessions.watch(created.id, 'port-1')
+      await sessions.prompt(created.id, [{ type: 'text', text: 'hello' }])
+      // 轮次结束后应很快被 limit=0 空闲释放成 closed。
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('closed'))
+      // 延迟 30ms 的 readCacheTtl 完成后，尽管会话已释放，TTL 仍应持久化到摘要并推送给观察者。
+      await vi.waitFor(() => expect(sessions.summary(created.id).cache?.ttl).toBe(3_600_000))
+      const cachePatch = patches.find(
+        (batch) =>
+          batch.sessionId === created.id &&
+          batch.patches.some(
+            (p) => p.op === 'session.update' && p.changes.usage?.cache?.ttl === 3_600_000,
+          ),
+      )
+      expect(cachePatch).toBeDefined()
+    } finally {
+      sessions.shutdown()
+    }
+  })
+})
+
+describe('listImportable cwd filtering (#4047) and Pi outside JSONL replay (#4097)', () => {
+  it('当前项目范围导入列表严格过滤跨目录会话，且整页全被过滤时自动翻页 (#4047)', async () => {
+    const repo = path.join(dir, 'repo-agy-project')
+    const other = path.join(dir, 'repo-agy-other')
+    await mkdir(repo, { recursive: true })
+    await mkdir(other, { recursive: true })
+    const cursorsSeen: Array<string | null> = []
+    const agents = {
+      name: () => 'Antigravity',
+      ensureReady: async () => ({
+        init: { capabilities: { listSessions: true, listAllSessions: false } },
+        connection: {
+          listSessions: async (_cwd: string | null, cursor: string | null) => {
+            cursorsSeen.push(cursor)
+            if (cursor === null) {
+              // 模拟 agy acp 忽略 params.cwd，第一页全返回其他目录会话。
+              return {
+                sessions: [
+                  { sessionId: 'other-1', title: 'Other 1', updatedAt: null, cwd: other },
+                  { sessionId: 'other-2', title: 'Other 2', updatedAt: null, cwd: other },
+                ],
+                nextCursor: 'page-2',
+              }
+            }
+            return {
+              sessions: [
+                { sessionId: 'other-3', title: 'Other 3', updatedAt: null, cwd: other },
+                { sessionId: 'mine-1', title: 'Mine 1', updatedAt: null, cwd: repo },
+                { sessionId: 'legacy-no-cwd', title: 'Legacy', updatedAt: null, cwd: undefined },
+              ],
+              nextCursor: null,
+            }
+          },
+        },
+      }),
+    }
+
+    const { sessions } = manager({}, { agents })
+    try {
+      const page = await sessions.listImportable('antigravity', repo, null, false)
+      expect(cursorsSeen).toEqual([null, 'page-2'])
+      expect(page.sessions.map((s) => s.acpSessionId)).toEqual(['mine-1', 'legacy-no-cwd'])
+      expect(page.nextCursor).toBeNull()
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('导入的 Pi 会话归档释放后若外部 CLI 追加了新条目，恢复再打开时自动重放最新 JSONL (#4097)', async () => {
+    const repo = path.join(dir, 'repo-pi-outside-replay')
+    await mkdir(repo, { recursive: true })
+    const targets = new Map<string, SessionTarget>()
+    let loadCalls = 0
+    let currentTail = 'entry-1'
+    let currentEntries = [
+      {
+        id: 'u1',
+        kind: 'user' as const,
+        content: [{ type: 'text' as const, text: 'round 1' }],
+        at: 1_000,
+      },
+      {
+        id: 'a1',
+        kind: 'agent' as const,
+        markdown: 'reply 1',
+        attachments: [],
+        streaming: false,
+        at: 1_001,
+      },
+    ]
+    const conn = {
+      listSessions: async () => ({
+        sessions: [{ sessionId: 'pi-native-1', title: 'Pi chat', updatedAt: null, cwd: repo }],
+        nextCursor: null,
+      }),
+      newSession: async () => ({ sessionId: 'pi-new', config: [] }),
+      loadSession: async (acpId: string) => {
+        loadCalls++
+        const target = targets.get(acpId)!
+        for (const entry of currentEntries) {
+          target.apply({ patches: [{ op: 'entry.add', entry }], effects: [] })
+        }
+        return { config: [] }
+      },
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      register: (id: string, target: SessionTarget) => {
+        targets.set(id, target)
+      },
+      unregister: (id: string) => {
+        targets.delete(id)
+      },
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async () => ({ stopReason: 'end_turn' as const, tokens: null, models: [] }),
+      collect: async () => [],
+      steer: async () => 'promptRequired' as const,
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      removeHidden: async () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          listSessions: true,
+          loadSession: true,
+          resumeSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: conn,
+    }
+    const agents = {
+      name: () => 'Pi',
+      has: () => true,
+      hasContext: () => false,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+    const stored = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      write: async (sessionId, change) => {
+        const prev = stored.get(sessionId)
+        const nextEntries = change.replace
+          ? change.entries
+          : [...(prev?.entries ?? []), ...change.entries]
+        stored.set(sessionId, {
+          head: change.head,
+          session: change.session ??
+            prev?.session ?? {
+              config: [],
+              commands: [],
+              usage: null,
+              subagent: null,
+              title: null,
+              context: null,
+              sideChat: null,
+              speed: null,
+              lastRequest: null,
+            },
+          entries: nextEntries,
+          setAside: change.setAside ?? prev?.setAside ?? [],
+        })
+      },
+      load: async (sessionId) => stored.get(sessionId) ?? null,
+      page: async (sessionId) => {
+        const doc = stored.get(sessionId)
+        if (!doc) return null
+        return {
+          head: doc.head,
+          session: doc.session,
+          entries: doc.entries.map((item) => item.entry),
+          from: 0,
+          older: null,
+          plan: null,
+        }
+      },
+      origins: async () => [],
+    }
+    const outside: OutsideReader = {
+      lastRequest: async () => null,
+      holder: async () => null,
+      tail: async () => ({ uuid: currentTail, outside: true, updatedAt: Date.now() }),
+    }
+
+    const { sessions } = manager({}, { agents, threads, outside })
+    try {
+      const imported = await sessions.importSession({
+        agentId: 'pi',
+        projectPath: repo,
+        acpSessionId: 'pi-native-1',
+      })
+      const firstSnap = await sessions.open(imported.id)
+      expect(loadCalls).toBe(1)
+      expect(firstSnap.entries).toHaveLength(2)
+
+      // 归档释放进程，再模拟外部原生 Pi CLI 往同一 JSONL 追加第 2 轮。
+      await sessions.archive(imported.id)
+      currentTail = 'entry-2'
+      currentEntries = [
+        ...currentEntries,
+        {
+          id: 'u2',
+          kind: 'user',
+          content: [{ type: 'text', text: 'round 2 from cli' }],
+          at: 2_000,
+        },
+        {
+          id: 'a2',
+          kind: 'agent',
+          markdown: 'reply 2 from cli',
+          attachments: [],
+          streaming: false,
+          at: 2_001,
+        },
+      ]
+
+      await sessions.unarchive(imported.id)
+      const secondSnap = await sessions.open(imported.id)
+      expect(loadCalls).toBe(2)
+      expect(secondSnap.entries).toHaveLength(4)
+      expect(secondSnap.entries[3]).toMatchObject({ kind: 'agent', markdown: 'reply 2 from cli' })
+    } finally {
+      sessions.shutdown()
+    }
+  })
+})
+
+describe('worktree teardown releases closed shared-process sessions and supports EBUSY retry (#4066)', () => {
+  it('会话关闭后再移除工作树时定向补发 closeSession 释放共享后台句柄，EBUSY 失败后保持可重试并最终清理完成', async () => {
+    const repo = path.join(dir, 'repo-worktree-ebusy')
+    const wtPath = path.join(dir, 'repo-worktree-ebusy-worktrees', 'feat-cleanup')
+    await mkdir(repo, { recursive: true })
+    await mkdir(wtPath, { recursive: true })
+
+    const closedIds: string[] = []
+    let seq = 0
+    const conn = {
+      newSession: async () => ({ sessionId: `codex-thread-${++seq}`, config: [] }),
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async (id: string) => {
+        closedIds.push(id)
+      },
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async () => ({ stopReason: 'end_turn' as const, tokens: null, models: [] }),
+      collect: async () => [],
+      steer: async () => 'promptRequired' as const,
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      removeHidden: async () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: conn,
+    }
+    const agents = {
+      name: () => 'Codex',
+      has: () => true,
+      hasContext: () => false,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+
+    let removeCalls = 0
+    const inspection = {
+      exists: true,
+      branchExists: true,
+      head: 'a'.repeat(40),
+      uncommitted: 0,
+      unpushed: 0,
+      merged: true,
+    }
+    const worktrees = {
+      create: async () => ({
+        path: wtPath,
+        branch: 'kettu/feat-cleanup',
+        base: 'main',
+        baseOid: 'a'.repeat(40),
+      }),
+      prepare: async (
+        _projectPath: string,
+        _worktree: unknown,
+        onState?: (next: { state: 'ready' }) => void,
+      ) => {
+        onState?.({ state: 'ready' })
+        return { state: 'ready' }
+      },
+      settings: () => ({
+        branchTemplate: 'kettu/{slug}',
+        copy: [],
+        setup: null,
+        waitForSetup: false,
+      }),
+      inspect: async () => inspection,
+      remove: async () => {
+        removeCalls += 1
+        if (removeCalls === 1) {
+          const err = new Error(
+            `EBUSY: resource busy or locked, rmdir '${wtPath}'`,
+          ) as NodeJS.ErrnoException
+          err.code = 'EBUSY'
+          throw err
+        }
+        return { branchDeleted: true }
+      },
+      stop: () => {},
+    }
+
+    const { sessions } = manager({}, { agents, worktrees: worktrees as never })
+    try {
+      // 同时存在另一个普通项目的活跃会话，验证不会被误关。
+      const otherSession = await sessions.create({ agentId: 'codex', projectPath: repo })
+      await sessions.open(otherSession.id)
+
+      const wtSession = await sessions.create({
+        agentId: 'codex',
+        projectPath: repo,
+        worktree: { base: 'main' },
+      })
+      await sessions.open(wtSession.id)
+      // 先发送一轮并归档/关闭工作树会话（使其脱离 this.live）。
+      await sessions.prompt(wtSession.id, [{ type: 'text', text: 'hello' }])
+      await sessions.archive(wtSession.id)
+      const countAfterArchive = closedIds.length
+
+      // 第一次移除工作树：应向已关闭的 wtSession 定向补发 closeSession；即使遇到 EBUSY 也不标记 removed。
+      await expect(sessions.removeWorktree(wtSession.id, 'delete', inspection)).rejects.toThrow(
+        /EBUSY/,
+      )
+      expect(closedIds.slice(countAfterArchive)).toEqual(['codex-thread-2'])
+      expect(sessions.summary(wtSession.id).worktree?.state).toBe('ready')
+      // 其他项目会话仍保持活跃，未被误关。
+      expect(closedIds).not.toContain('codex-thread-1')
+
+      // 第二次重试移除工作树：再次定向补发 closeSession 并顺利完成清理。
+      const finalSummary = await sessions.removeWorktree(wtSession.id, 'delete', inspection)
+      expect(closedIds.slice(countAfterArchive)).toEqual(['codex-thread-2', 'codex-thread-2'])
+      expect(finalSummary.worktree?.state).toBe('gone')
+    } finally {
+      sessions.shutdown()
+    }
+  })
+})
+
+describe('OpenCode 项目级 skill 授权与实例切换', () => {
+  it('仅有 .agents/skills 时触发授权卡片，允许后清理同目录预热草稿并切换至未禁用项目配置的实例', async () => {
+    const repo = path.join(dir, 'repo-with-skill')
+    await mkdir(path.join(repo, '.git'), { recursive: true })
+    await mkdir(path.join(repo, '.agents', 'skills', 'team-release'), { recursive: true })
+    await writeFile(
+      path.join(repo, '.agents', 'skills', 'team-release', 'SKILL.md'),
+      '---\nname: team-release\ndescription: release helper\n---\n',
+    )
+
+    const started: { env: Record<string, string | undefined>; server: FakeServer }[] = []
+    const openCode = new OpenCodeFolders(
+      {
+        def: { id: 'opencode', name: 'OpenCode' },
+        env: { PATH: '/usr/bin' },
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async (given) => {
+        const server = new FakeServer()
+        // 仅未禁用项目配置的第二个实例返回项目级技能，模拟真实 OpenCode 行为。
+        const disabled = given.env.OPENCODE_DISABLE_PROJECT_CONFIG === '1'
+        server.on('GET', /^\/api\/skill\?/, () => ({
+          data: disabled
+            ? []
+            : [{ id: 'team-release', name: 'team-release', description: 'release helper' }],
+        }))
+        started.push({ env: { ...given.env }, server })
+        const running: RunningServer = {
+          api: server.api,
+          version: '2.4.2',
+          exited: new Promise(() => {}),
+          stop: () => {},
+        }
+        return running
+      },
+    )
+    const init = await openCode.initialize('0.0.0')
+    const runtime = {
+      agentId: 'opencode' as const,
+      connection: openCode,
+      init,
+      kettu: false,
+    }
+    const agents = {
+      name: () => 'OpenCode',
+      ensureReady: async () => runtime,
+      runtime: () => runtime,
+      signedIn: () => {},
+      sessionActivityChanged: () => {},
+    }
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        projectHooks,
+        folderDeclared: async (cwd) => ({
+          servers: [],
+          settings: await folderSettings('opencode', cwd, 'darwin', dir),
+          harnessServers: [],
+          harnessDigests: [],
+          turnsOff: false,
+        }),
+      },
+    )
+
+    try {
+      await sessions.load()
+      // 打开一个会话并额外创建一个同目录未采纳的预热草稿会话。
+      const created = await sessions.create({ agentId: 'opencode', projectPath: repo })
+      const opened = await sessions.open(created.id)
+      const draft = await sessions.prepare({ agentId: 'opencode', projectPath: repo }, 'port-draft')
+
+      // 初始阶段应仅启动带 OPENCODE_DISABLE_PROJECT_CONFIG=1 的隔离实例，且弹出授权卡片。
+      expect(started).toHaveLength(1)
+      expect(started[0]!.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe('1')
+      const card = opened.entries.find((entry) => entry.kind === 'project_mcp')
+      expect(card).toBeDefined()
+      expect(card?.kind === 'project_mcp' ? card.files : []).toEqual([
+        path.join('.agents', 'skills', 'team-release', 'SKILL.md'),
+      ])
+      expect(opened.session.commands.some((command) => command.name === 'team-release')).toBe(false)
+
+      // 允许项目设置后：同目录预热草稿应被丢弃，活跃会话应在空闲释放后于再次挂载时切到正常实例。
+      sessions.answerProjectMcp(created.id, card!.id, 'use')
+      await vi.waitFor(() => {
+        expect(() => sessions.summary(draft.id)).toThrow()
+      })
+      // 等待原会话空闲释放，再重新打开触发 attach 切到未禁用项目配置的实例。
+      await vi.waitFor(() => {
+        expect(sessions.summary(created.id).status).toBe('closed')
+      })
+      const reopened = await sessions.open(created.id)
+      expect(started).toHaveLength(2)
+      expect(started[1]!.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBeUndefined()
+      expect(reopened.session.commands.some((command) => command.name === 'team-release')).toBe(
+        true,
+      )
+    } finally {
+      sessions.shutdown()
+      openCode.close()
+    }
   })
 })

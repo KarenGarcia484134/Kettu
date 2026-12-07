@@ -356,7 +356,8 @@
     "botUpdate": "Wants to update the Bot {{name}}",
     "botDelete": "Wants to delete the Bot {{name}}",
     "botRoleEdit": "Wants to update the role of Bot {{name}}",
-    "botTargetAccess": "{{bot}} wants access to {{host}}"
+    "botTargetAccess": "{{bot}} wants access to {{host}}",
+    "botSshAccess": "{{bot}} wants access to the server {{server}}"
   },
   "routines": {
     "busy": "This routine already has a run working",
@@ -444,6 +445,7 @@
     "resetSignInExpired": "{{agent}}’s sign-in has expired, so nothing was used. Run it once so it renews its sign-in, then try again.",
     "unreadableLimits": "Kettu could not find plan limits in {{agent}}'s {{command}} reply",
     "antigravitySignedOut": "{{agent}} is signed out. Sign in again to read its plan limits.",
+    "antigravityTokenRefreshFailed": "{{agent}}'s refresh token was rejected by Google ({{detail}}). It may have been issued by a different OAuth Client ID than agy or revoked — sign in again with Google in Kettu.",
     "antigravityLimitsFailed": "{{agent}} could not read its plan limits: {{error}}",
     "antigravityNoPlan": "{{agent}} named no Google plan, so it has no plan limits to read. If you use it with a Google account, sign in again.",
     "initializeTimeout": "{{agent}} did not answer initialize within {{seconds}} s.",
@@ -523,6 +525,8 @@
       "desktopApp": "{{file}} is a desktop app, not a command-line program."
     },
     "unknownUsageReply": "The vendor returned an unknown usage reply",
+    "grokUsageUnavailable": "This version of Grok does not report plan usage",
+    "grokTeamManagedUsage": "Usage limits are managed by your team",
     "unknownAccountReply": "{{agent}} returned an unknown account reply",
     "providersFailed": "Could not read OpenCode providers. Check the installed OpenCode version and try again.",
     "noSignInMethod": "{{agent}} has no sign-in method {{method}}",
@@ -592,7 +596,8 @@
       "archive": "Install it in Settings › Harnesses.",
       "fakeAgent": "The fake agent runs tools/fake-agent/main.ts from the repository.",
       "claudeCode": "Install Claude Code in Settings › Harnesses, or choose its program there.",
-      "codex": "Install Codex in Settings › Harnesses, or choose its program there."
+      "codex": "Install Codex in Settings › Harnesses, or choose its program there.",
+      "zcode": "Install the ZCode CLI (`zcode`) or choose its executable in Settings › Harnesses."
     },
     "cliMissing": "{{agent}} runs your own {{command}}, which was not found on PATH. Install it in Settings › Harnesses.",
     "cliUnsupported": "{{agent}} found {{path}}, which cannot be run without a shell.",
@@ -853,6 +858,30 @@
       "waitingPrompt": "Answer the open prompt before switching Full access",
       "backgroundRunning": "Stop running background tasks, schedules, or subagents before switching Full access",
       "cancelling": "Wait for the turn to finish stopping before switching Full access"
+    }
+  },
+  "grok": {
+    "option": {
+      "mode": "Mode",
+      "modeDescription": "Permission mode for the session"
+    },
+    "mode": {
+      "default": {
+        "name": "Ask before edits",
+        "description": "Asks before it changes a file or runs a command"
+      },
+      "auto": {
+        "name": "Auto",
+        "description": "Grok approves safe tools automatically and asks before risky actions"
+      },
+      "plan": {
+        "name": "Plan only",
+        "description": "Reads and plans. Changes nothing"
+      },
+      "bypassPermissions": {
+        "name": "Full access",
+        "description": "Never asks. Use it in a sandbox or a worktree"
+      }
     }
   },
   "claude": {
@@ -1217,6 +1246,37 @@
       "apiKey": "Z.AI API key",
       "apiKeyDescription": "Set your Z.AI Coding Plan API key below, or export Z_AI_API_KEY in your environment."
     }
+  },
+  "zcode": {
+    "auth": {
+      "zai": "Z.AI Coding Plan",
+      "zaiDescription": "Sign in with your Z.AI account in the browser (`zcode login zai`).",
+      "bigmodel": "BigModel Coding Plan",
+      "bigmodelDescription": "Sign in with your BigModel account in the browser (`zcode login bigmodel`).",
+      "terminalZai": "Z.AI login in terminal",
+      "terminalBigmodel": "BigModel login in terminal",
+      "terminalDescription": "Run `zcode login` directly in a terminal. Signing in on the default ZCode agent shares `~/.zcode` with ZCode Desktop; add another ZCode agent for an isolated account."
+    },
+    "mode": {
+      "name": "Mode",
+      "build": "Build",
+      "buildDescription": "Standard development mode",
+      "edit": "Edit",
+      "editDescription": "Edit project files without arbitrary shell commands",
+      "plan": "Plan",
+      "planDescription": "Read-only planning without editing files",
+      "guarded": "Guarded",
+      "guardedDescription": "Stricter command and write restrictions",
+      "yolo": "Full access",
+      "yoloDescription": "Runs commands and edits files without asking"
+    },
+    "model": {
+      "name": "Model"
+    },
+    "loginFailed": "ZCode sign-in failed.",
+    "loginCancelled": "ZCode sign-in was cancelled.",
+    "loginTimedOut": "ZCode authorization timed out. Please retry sign-in.",
+    "secureStorageUnavailable": "ZCode could not access system credential storage (CREDENTIAL_SECURE_STORAGE_UNAVAILABLE). Unlock your OS keychain and retry, configure ZCODE_CREDENTIAL_SECRET_FILE, or add an isolated ZCode agent in Kettu."
   },
   "opencode": {
     "option": {
@@ -2111,11 +2171,85 @@
     "setupCommand": "setup must be null or a command of at most {{max}} characters"
   },
   "bot": {
+    "mainChat": "Main chat",
+    "export": {
+      "chat": "Chat",
+      "you": "You",
+      "noReply": "(No reply)",
+      "tooLarge": "This Bot’s chats, memory and workspace come to more than {{mb}} MB, more than one export can hold.",
+      "tooLargeHere": "This Bot’s chats, memory and workspace come to more than {{mb}} MB, more than can be exported from another computer. Export it on its home computer."
+    },
     "work": {
       "startedTitle": "{{bot}} started waiting work",
       "startedBody": "{{host}} is back online, so “{{title}}” started.",
+      "deliveryStuckTitle": "{{bot}}’s delivery needs you",
+      "deliveryStuckBody": "“{{title}}” did not finish delivering; the change is still in its worktree.",
       "expiredTitle": "{{bot}}’s work expired",
-      "expiredBody": "{{host}} did not come back online within 24 hours, so “{{title}}” expired."
+      "expiredBody": "{{host}} did not come back online within 24 hours, so “{{title}}” expired.",
+      "approvalExpiredBody": "Nobody answered about “{{title}}” within 24 hours, so it expired.",
+      "queueFull": "{{name}}’s line is full ({{max}} waiting), so this was not taken. Try again later.",
+      "queueExpiredBody": "“{{title}}” waited in line for 24 hours without its turn, so it expired.",
+      "queueExpiredError": "Waited in line for 24 hours without its turn.",
+      "startAsk": "Start “{{title}}”"
+    },
+    "channel": {
+      "notInstalled": "This channel plugin is not installed or is turned off.",
+      "needsUpdate": "This version of the plugin cannot give each Bot its own bot. Update the plugin, then connect.",
+      "sharedApp": "This channel is one app shared by every Bot; it takes no credentials of a Bot.",
+      "ownBotOnly": "Each Bot connects its own bot on this channel, in its Entries.",
+      "connectFirst": "Connect this Bot’s own bot first.",
+      "keysNotRead": "The key store has not been read yet. Try again in a moment.",
+      "testFailed": "The plugin could not connect with these credentials.",
+      "noTestResult": "The plugin did not return a test result.",
+      "noIdentity": "The plugin did not say which bot this is. Update the plugin.",
+      "duplicate": "This bot is already connected to {{name}}. One bot serves one Bot: make another bot for this one.",
+      "missingField": "{{field}} is required.",
+      "badField": "{{field}} is not valid.",
+      "reply": {
+        "pairInPrivate": "Send /pair in a private chat with me.",
+        "pair_none": "There is no pairing code right now. Make one in Kettu, in this Bot’s Entries.",
+        "pair_wrong": "That pairing code is not right. Check it in Kettu and try again.",
+        "pair_voided": "Too many wrong codes, so this pairing code no longer works. Make a new one in Kettu.",
+        "paired": "Paired. Messages from this account now count as yours for {{name}}.",
+        "pairedShared": "Paired. You can now talk to your Bots here.",
+        "notPaired": "This account is not paired yet. Get a 6-digit code in Kettu and send /pair <code>.",
+        "onlyOwner": "Only my owner can ask me.",
+        "newGone": "To start over, archive this chat in Kettu; the next message opens a new one.",
+        "whichBot": "Start your message with one of: {{handles}}",
+        "groupAsking": "Waiting for my owner to agree in Kettu.",
+        "received": "Received.",
+        "paused": "{{name}} is paused.",
+        "privateOnly": "{{name}} only takes private chats.",
+        "unreachable": "Could not reach {{name}} right now. Look in Kettu.",
+        "waitingOwner": "Waiting for my owner to decide in Kettu.",
+        "more": "This is cut short; the rest is in Kettu.",
+        "failed": "This did not finish. Look in Kettu.",
+        "done": "Done.",
+        "notSent": "Could not send it to the chat.",
+        "answered": "This reply was already answered.",
+        "waitingTitle": "Reply waiting for you to send · {{chat}}",
+        "statusTitle": "{{name}}’s status",
+        "stopped": "{{name}} stopped what this chat was doing.",
+        "stoppedWork": "{{name}} stopped “{{title}}”.",
+        "nothingRunning": "Nothing is running right now.",
+        "status": {
+          "gone": "This Bot is gone.",
+          "paused": "Paused",
+          "waiting": "Waiting for you in Kettu",
+          "running": "Working",
+          "idle": "Idle",
+          "work": "Working: {{active}} jobs, {{chats}} chats · Waiting for you: {{waiting}}",
+          "today": "Today: {{count}}/{{max}}",
+          "todayUnlimited": "Today: {{count}}"
+        }
+      },
+      "groupGone": "This group is no longer on the list.",
+      "levelAboveCeiling": "A group’s chat goes no higher than its entry allows.",
+      "noHandoffFromGroup": "Work from a group chat cannot be handed to another Bot.",
+      "chat": {
+        "direct": "{{channel}} private chat",
+        "group": "{{channel}} group"
+      }
     }
   }
 }

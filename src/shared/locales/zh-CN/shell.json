@@ -29,6 +29,7 @@
     "openProject": "打开项目",
     "settings": "设置",
     "toggleSidebar": "显示或隐藏侧边栏",
+    "toggleAlwaysOnTop": "切换窗口置顶",
     "back": "后退",
     "forward": "前进",
     "history": "显示所有历史记录",
@@ -68,7 +69,9 @@
     "back": "后退",
     "forward": "前进",
     "backTo": "后退到 <title/>",
-    "forwardTo": "前进到 <title/>"
+    "forwardTo": "前进到 <title/>",
+    "pinWindow": "窗口置顶",
+    "unpinWindow": "取消窗口置顶"
   },
   "history": {
     "title": "历史记录",
@@ -135,11 +138,12 @@
       "sideChat": "侧聊",
       "requests": "请求",
       "computer": "Computer",
-      "botWork": "工作",
-      "botMemory": "记忆",
       "artifact": "产物",
       "plugins": "插件",
       "artifacts": "产物",
+      "botTasks": "任务",
+      "botMemory": "记忆",
+      "botWorkspace": "工作区",
       "open": "已打开",
       "live": "正在用",
       "off": {

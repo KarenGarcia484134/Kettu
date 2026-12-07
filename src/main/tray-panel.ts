@@ -1,13 +1,23 @@
 // The menu bar panel: the page the tray icon's left click opens on macOS, anchored under the icon
-// on the system's popover material, gone as soon as it loses focus.
+// on the system's popover material, gone as soon as it loses focus. It costs nothing while closed:
+// hidden, it takes no broadcasts and no host events, and a minute later its window and renderer go.
 
 import { join } from 'node:path'
 import { BrowserWindow, screen, type Rectangle, type WebContents } from 'electron'
 import type { Locale } from '@shared/locale'
-import { TRAY_PANEL_HEIGHT, type TrayHostAgents, type TrayTarget } from '@shared/tray'
-import { sendCommand } from './events'
+import {
+  TRAY_BROADCASTS,
+  TRAY_PANEL_HEIGHT,
+  type TrayHostAgents,
+  type TraySwitch,
+  type TraySwitchAction,
+  type TrayTarget,
+  type TrayWidgetItem,
+} from '@shared/tray'
+import { limitBroadcasts, sendCommand } from './events'
 import { createLogger } from './log'
 import { loadRenderer, rendererPage } from './renderer'
+import { LimitReads } from './tray-limit-reads'
 import { markPanel, showMainWindow } from './window'
 
 const log = createLogger('tray-panel')
@@ -21,6 +31,11 @@ const MARGIN = 8
 const REOPEN_AFTER_BLUR_MS = 300
 // How long an opening waits for the page to say its height before it shows anyway.
 const SIZE_WAIT_MS = 3000
+/**
+ * How long the window and its renderer stay after the panel hides, so an opening within it shows
+ * at once. Raise it to 5 minutes if a cold opening of a production build takes over 300 ms.
+ */
+export const KEEP_AFTER_HIDE_MS = 60_000
 
 /**
  * Where the panel goes: centred under the icon, or over it when the icon sits low on its screen,
@@ -45,8 +60,26 @@ export function panelHeight(value: unknown): number | null {
   return Math.round(Math.min(Math.max(value, TRAY_PANEL_HEIGHT.min), TRAY_PANEL_HEIGHT.max))
 }
 
-/** Brings the main window forward at the panel's target. */
-export function openTrayTarget(target: TrayTarget): void {
+/** Where main sends the user: the panel's targets, and a session, as the island opens one. */
+export type OpenTarget = TrayTarget | { kind: 'session'; sessionId: string }
+
+const PAGE_COMMANDS = {
+  usage: 'open-usage',
+  routines: 'open-routines',
+  artifacts: 'open-artifacts',
+  marketplace: 'open-marketplace',
+} as const
+
+const SETTING_ROWS: Record<TraySwitch, { section: string; row: string }> = {
+  remote: { section: 'remote', row: 'remote' },
+  island: { section: 'notifications', row: 'island' },
+  sound: { section: 'notifications', row: 'sound' },
+  'prevent-sleep': { section: 'remote', row: 'prevent-sleep' },
+  theme: { section: 'appearance', row: 'theme' },
+}
+
+/** Brings the main window forward at `target`. */
+export function openTrayTarget(target: OpenTarget): void {
   switch (target.kind) {
     case 'app':
       showMainWindow()
@@ -56,6 +89,12 @@ export function openTrayTarget(target: TrayTarget): void {
       return
     case 'settings':
       sendCommand({ kind: 'open-settings' })
+      return
+    case 'setting':
+      sendCommand({ kind: 'open-settings', ...SETTING_ROWS[target.row] })
+      return
+    case 'page':
+      sendCommand({ kind: PAGE_COMMANDS[target.page] })
       return
     case 'session':
       sendCommand({ kind: 'open-session', sessionId: target.sessionId })
@@ -67,23 +106,28 @@ export interface TrayPanelDeps {
   /** Brings the main window forward at `target`. */
   open(target: TrayTarget): void
   quit(): void
-  /** The panel came forward while its page was already up. */
-  onShown?(): void
-  /** The panel's window closed, so cross-host tracking can stop until the next open. */
-  onClosed?(): void
+  /** A switch tile's click: turns it on or off, retries after failure, or cycles modes. */
+  toggle(which: TraySwitch, action: TraySwitchAction): void
+  /** Saves the panel's customized widget list to settings. */
+  saveWidgets?(widgets: TrayWidgetItem[]): void
+  /** The panel hid or its window closed: what main follows for it stops until it shows again. */
+  onHidden?(): void
 }
 
 export class TrayPanel {
   private window: BrowserWindow | null = null
   private icon: Rectangle | null = null
   private height: number = TRAY_PANEL_HEIGHT.min
-  // The page has said its height once, so it is up and answers 'tray:shown' with it.
-  private reported = false
+  // Between an opening and the next hiding, whether the window is up yet or not.
+  private shown = false
   // The page let an opening run out without saying its height; the next one starts a fresh page.
   private failed = false
   // An opening that waits for the page's height, so it shows the page's new content at its size.
   private pending: ReturnType<typeof setTimeout> | null = null
+  private closing: ReturnType<typeof setTimeout> | null = null
   private blurredAt = 0
+  // Outlives the page, which a new one replaces a minute after the panel hides.
+  private readonly limitReads = new LimitReads()
 
   constructor(private readonly deps: TrayPanelDeps) {}
 
@@ -94,7 +138,7 @@ export class TrayPanel {
 
   toggle(icon: Rectangle): void {
     // A click while an opening waits cancels it, so a slow page never pops up after the user left.
-    if (this.pending || this.window?.isVisible()) {
+    if (this.shown) {
       this.hide()
       return
     }
@@ -104,11 +148,22 @@ export class TrayPanel {
   }
 
   hide(): void {
+    if (!this.shown) return
+    this.shown = false
     this.stopWaiting()
-    if (this.window && !this.window.isDestroyed() && this.window.isVisible()) {
-      this.window.hide()
-      this.window.webContents.send('tray:hidden', null)
+    const window = this.alive()
+    if (window) {
+      if (window.isVisible()) window.hide()
+      // 隐藏面板后立即释放 macOS 毛玻璃合成层，避免 60s 保活期间 WindowServer 持续高占 CPU/GPU。
+      if (process.platform === 'darwin') window.setVibrancy(null)
+      limitBroadcasts(window.webContents, [])
+      window.webContents.send('tray:hidden', null)
+      this.closing = setTimeout(() => {
+        this.closing = null
+        if (!this.shown) this.alive()?.destroy()
+      }, KEEP_AFTER_HIDE_MS)
     }
+    this.deps.onHidden?.()
   }
 
   open(target: TrayTarget): void {
@@ -121,40 +176,58 @@ export class TrayPanel {
     this.deps.quit()
   }
 
+  switchTile(which: TraySwitch, action: TraySwitchAction): void {
+    this.deps.toggle(which, action)
+  }
+
+  saveWidgets(widgets: TrayWidgetItem[]): void {
+    this.deps.saveWidgets?.(widgets)
+  }
+
+  /** Of the accounts the page finds old, those it may read now; see `LimitReads`. */
+  limitsDue(keys: readonly string[], now = Date.now()): string[] {
+    return this.limitReads.take(keys, now)
+  }
+
   resize(value: unknown): void {
     const height = panelHeight(value)
     if (height === null) return
     this.height = height
-    this.reported = true
     this.failed = false
-    if (this.pending || this.window?.isVisible()) this.place()
+    if (this.pending || (this.shown && this.window?.isVisible())) this.place()
   }
 
-  /** Pushes other connected hosts' agents to the panel while its page exists. */
+  /** Pushes other connected hosts' agents to the panel while it shows. */
   sendHostAgents(hosts: TrayHostAgents[]): void {
-    if (this.window && !this.window.isDestroyed()) {
-      this.window.webContents.send('tray:host-agents-changed', hosts)
-    }
+    const window = this.alive()
+    if (window && this.shown) window.webContents.send('tray:host-agents-changed', hosts)
+  }
+
+  private alive(): BrowserWindow | null {
+    return this.window && !this.window.isDestroyed() ? this.window : null
   }
 
   private show(): void {
-    let window = this.window && !this.window.isDestroyed() ? this.window : null
+    this.shown = true
+    if (this.closing) clearTimeout(this.closing)
+    this.closing = null
+    let window = this.alive()
     // A page that let the last opening run out may be dead, so it makes way for a fresh one.
     if (window && this.failed) {
       window.destroy()
       window = null
     }
+    const kept = window !== null
     window ??= this.create()
+    limitBroadcasts(window.webContents, TRAY_BROADCASTS)
     // A page that never reports, such as one that failed to start, still opens, to be seen.
     this.pending = setTimeout(() => {
       log.warn('The panel did not report its height')
       this.failed = true
       this.place()
     }, SIZE_WAIT_MS)
-    if (this.reported) {
-      window.webContents.send('tray:shown', null)
-      this.deps.onShown?.()
-    }
+    // A new page starts as shown; one kept from before draws what it had and says its height.
+    if (kept) window.webContents.send('tray:shown', null)
   }
 
   private stopWaiting(): void {
@@ -164,18 +237,18 @@ export class TrayPanel {
 
   private place(): void {
     this.stopWaiting()
-    const window = this.window
-    if (!window || window.isDestroyed() || !this.icon) return
+    const window = this.alive()
+    if (!window || !this.icon || !this.shown) return
     const { workArea } = screen.getDisplayMatching(this.icon)
     window.setBounds(panelBounds(this.icon, this.height, workArea))
     if (!window.isVisible()) {
+      if (process.platform === 'darwin') window.setVibrancy('popover')
       window.show()
       window.focus()
     }
   }
 
   private create(): BrowserWindow {
-    this.reported = false
     this.failed = false
     const window = new BrowserWindow({
       width: PANEL_WIDTH,
@@ -194,7 +267,8 @@ export class TrayPanel {
       alwaysOnTop: true,
       transparent: true,
       vibrancy: 'popover',
-      visualEffectState: 'active',
+      // 跟随窗口活跃态合成，配合显隐动态挂载/卸载 vibrancy，彻底消除隐藏态 WindowServer 常驻开销。
+      visualEffectState: 'followWindow',
       roundedCorners: true,
       hasShadow: true,
       webPreferences: {
@@ -220,7 +294,12 @@ export class TrayPanel {
       if (this.window !== window) return
       this.window = null
       this.stopWaiting()
-      this.deps.onClosed?.()
+      if (this.closing) clearTimeout(this.closing)
+      this.closing = null
+      if (this.shown) {
+        this.shown = false
+        this.deps.onHidden?.()
+      }
     })
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     // Its own page may reload, as the dev server asks after some changes; it goes nowhere else.

@@ -31,7 +31,7 @@ import {
 import { buildTurnUsage, parseTurnEntryId } from './record'
 import { keepsNewer } from './rows'
 
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 /** Every time zone's offset is a multiple of 15 minutes, so a local day is a range of these. */
 export const QUARTER_MS = 900_000
@@ -308,6 +308,89 @@ function upgradeToV5(db: DatabaseSync): void {
   db.exec("DELETE FROM cursors WHERE agent_id = 'antigravity' OR agent_id LIKE 'antigravity~%'")
 }
 
+/**
+ * Version 5 曾把附加 Antigravity 账号（`antigravity~*`）的本地日志一律写入主账号 `antigravity`，
+ * 导致 `scope='computer'` 下主账号 `log` 与附加账号 `kettu` 双倍统计。
+ * 升级时先根据同 `session_id` 的 `kettu` 记录原地纠正已入库历史 `log` 行的 `agent_id` 并重建受影响的
+ * `log` buckets，再重置 Antigravity 游标使仍在磁盘上的附加账号日志按准确归属重扫。
+ */
+function upgradeToV6(db: DatabaseSync): void {
+  const misattributed = db
+    .prepare(
+      `SELECT LOWER(k.session_id) AS session_id, MIN(k.agent_id) AS target_agent
+       FROM usage k
+       WHERE k.source = 'kettu'
+         AND k.agent_id LIKE 'antigravity~%'
+         AND k.session_id IS NOT NULL
+         AND k.session_id != ''
+         AND EXISTS (
+           SELECT 1 FROM usage l
+           WHERE l.source = 'log' AND l.agent_id = 'antigravity' AND LOWER(l.session_id) = LOWER(k.session_id)
+         )
+       GROUP BY LOWER(k.session_id)
+       HAVING COUNT(DISTINCT k.agent_id) = 1`,
+    )
+    .all() as { session_id?: unknown; target_agent?: unknown }[]
+
+  const affectedAgents = new Set<string>()
+  if (misattributed.length > 0) {
+    const moveRows = db.prepare(
+      "UPDATE usage SET agent_id = ? WHERE source = 'log' AND agent_id = 'antigravity' AND LOWER(session_id) = ?",
+    )
+    for (const row of misattributed) {
+      const sessionId = typeof row.session_id === 'string' ? row.session_id : ''
+      const targetAgent = typeof row.target_agent === 'string' ? row.target_agent : ''
+      if (!sessionId || !targetAgent) continue
+      moveRows.run(targetAgent, sessionId)
+      affectedAgents.add('antigravity')
+      affectedAgents.add(targetAgent)
+    }
+  }
+
+  if (affectedAgents.size > 0) {
+    const deleteAgentBuckets = db.prepare(
+      "DELETE FROM buckets WHERE source = 'log' AND agent_id = ?",
+    )
+    const rebuildAgentBuckets = db.prepare(`
+      INSERT INTO buckets (quarter, source, agent_id, model, project, reported, rows, input,
+        output, reasoning, cache_read, cache_write, cache_write_1h, turns, cost)
+      SELECT
+        CASE WHEN at >= 0 THEN CAST(at / ${QUARTER_MS} AS INTEGER)
+             ELSE CAST((at - ${QUARTER_MS - 1}) / ${QUARTER_MS} AS INTEGER) END,
+        source,
+        agent_id,
+        model,
+        COALESCE(project, ''),
+        CASE WHEN cost IS NULL THEN 0 ELSE 1 END,
+        COUNT(*),
+        SUM(input),
+        SUM(output),
+        COALESCE(SUM(reasoning), 0),
+        SUM(cache_read),
+        SUM(cache_write),
+        SUM(cache_write_1h),
+        SUM(turn),
+        COALESCE(SUM(cost), 0)
+      FROM usage
+      WHERE source = 'log' AND agent_id = ?
+      GROUP BY
+        CASE WHEN at >= 0 THEN CAST(at / ${QUARTER_MS} AS INTEGER)
+             ELSE CAST((at - ${QUARTER_MS - 1}) / ${QUARTER_MS} AS INTEGER) END,
+        source,
+        agent_id,
+        model,
+        COALESCE(project, ''),
+        CASE WHEN cost IS NULL THEN 0 ELSE 1 END
+    `)
+    for (const agentId of affectedAgents) {
+      deleteAgentBuckets.run(agentId)
+      rebuildAgentBuckets.run(agentId)
+    }
+  }
+
+  db.exec("DELETE FROM cursors WHERE agent_id = 'antigravity' OR agent_id LIKE 'antigravity~%'")
+}
+
 /** The price list the queries join, in a temporary table of this connection. */
 function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS prices (
@@ -432,7 +515,7 @@ function prepareAll(db: DatabaseSync) {
         reasoning, cache_read, cache_write, cache_write_1h, turn, cost)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     updateRow: sql(`
-      UPDATE usage SET session_id = ?, project = ?, model = ?, at = ?, input = ?, output = ?,
+      UPDATE usage SET agent_id = ?, session_id = ?, project = ?, model = ?, at = ?, input = ?, output = ?,
         reasoning = ?, cache_read = ?, cache_write = ?, cache_write_1h = ?, turn = ?, cost = ?
       WHERE key = ?`),
     addBucket: sql(`
@@ -509,13 +592,28 @@ function prepareAll(db: DatabaseSync) {
     stats: sql(`
       SELECT agent_id, source, SUM(rows) AS rows, MIN(quarter) AS first, MAX(quarter) AS last
       FROM buckets GROUP BY agent_id, source`),
+    // 使用 `+source` 屏蔽二级索引 `usage_by_agent`，强制命中 WITHOUT ROWID 主键 `key` 范围 B-Tree 索引。
     sessionKettuRows: sql(`
       SELECT key, model, input, output, reasoning, cache_read, cache_write, cache_write_1h, cost
       FROM usage
-      WHERE key >= ? AND key < ? AND source = 'kettu'`),
+      WHERE key >= ? AND key < ? AND +source = 'kettu'`),
+    // 按指定 turnEntryId 列表下推到主键前缀范围查询，CROSS JOIN + `+u.source` 确保逐 turn 命中主键 B-Tree 索引。
+    sessionKettuRowsByTurns: sql(`
+      SELECT u.key, u.model, u.input, u.output, u.reasoning, u.cache_read, u.cache_write, u.cache_write_1h, u.cost
+      FROM json_each(?) AS t
+      CROSS JOIN usage AS u
+      WHERE u.key >= ? || t.value || ':'
+        AND u.key < ? || t.value || ';'
+        AND +u.source = 'kettu'
+        AND length(u.key) > length(?) + length(u.model) + 1
+        AND substr(u.key, length(u.key) - length(u.model)) = ':' || u.model
+        AND substr(u.key, length(?) + 1, length(u.key) - length(?) - length(u.model) - 1) = t.value`),
     deleteRows: sql('DELETE FROM usage WHERE source = ? AND agent_id = ?'),
+    deleteRowsLike: sql('DELETE FROM usage WHERE source = ? AND agent_id LIKE ?'),
     deleteBuckets: sql('DELETE FROM buckets WHERE source = ? AND agent_id = ?'),
+    deleteBucketsLike: sql('DELETE FROM buckets WHERE source = ? AND agent_id LIKE ?'),
     deleteCursors: sql('DELETE FROM cursors WHERE agent_id = ?'),
+    deleteCursorsLike: sql('DELETE FROM cursors WHERE agent_id LIKE ?'),
     deleteSourceRows: sql('DELETE FROM usage WHERE source = ?'),
     deleteSourceBuckets: sql('DELETE FROM buckets WHERE source = ?'),
   }
@@ -614,6 +712,7 @@ export class UsageDb {
       if (from <= 2) db.exec(UPGRADE_2)
       if (from <= 3 && !hasColumn('usage', 'cost')) db.exec(UPGRADE_3)
       if (from <= 4) upgradeToV5(db)
+      if (from <= 5) upgradeToV6(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
     })
   }
@@ -744,8 +843,12 @@ export class UsageDb {
           }
           const previous = fromRow(stored)
           const nextRow = { ...row, cost }
-          if (!keepsNewer(previous, nextRow)) continue
+          const nextAgentId =
+            previous.source === 'log' && nextRow.source === 'log' ? row.agentId : previous.agentId
+          const agentChanged = nextAgentId !== previous.agentId
+          if (!agentChanged && !keepsNewer(previous, nextRow)) continue
           sql.updateRow.run(
+            nextAgentId,
             row.sessionId,
             row.project,
             row.model,
@@ -761,7 +864,7 @@ export class UsageDb {
             row.key,
           )
           this.bucket(sql, previous, -1)
-          this.bucket(sql, { ...nextRow, source: previous.source, agentId: previous.agentId }, 1)
+          this.bucket(sql, { ...nextRow, source: previous.source, agentId: nextAgentId }, 1)
           changed++
         }
         if (cursor) {
@@ -963,12 +1066,24 @@ export class UsageDb {
   /**
    * Returns per-turn usage breakdowns recorded by Kettu for one session, keyed by `turnEntryId`.
    * Uses a primary-key prefix range scan (`ob:<sessionId>:`) for fast hydration of legacy threads.
+   * 传入可选 `turnEntryIds` 时在 SQL 层按对应主键范围精准裁剪，不传则保持全量查询行为。
    */
-  sessionTurnUsage(sessionId: string): Record<string, TurnUsage> {
+  sessionTurnUsage(sessionId: string, turnEntryIds?: readonly string[]): Record<string, TurnUsage> {
     if (!sessionId) return {}
+    let wanted: Set<string> | null = null
+    if (turnEntryIds !== undefined) {
+      wanted = new Set<string>()
+      for (const id of turnEntryIds) {
+        if (id) wanted.add(id)
+      }
+      if (wanted.size === 0) return {}
+    }
     return this.guard((sql) => {
       const from = `ob:${sessionId}:`
       const to = `ob:${sessionId};`
+      const rows = wanted
+        ? sql.sessionKettuRowsByTurns.all(JSON.stringify([...wanted]), from, from, from, from, from)
+        : sql.sessionKettuRows.all(from, to)
       const byTurn = new Map<
         string,
         Pick<
@@ -983,11 +1098,11 @@ export class UsageDb {
           | 'cost'
         >[]
       >()
-      for (const row of sql.sessionKettuRows.all(from, to)) {
+      for (const row of rows) {
         const key = String(row.key)
         const model = String(row.model)
         const turnEntryId = parseTurnEntryId(key, sessionId, model)
-        if (!turnEntryId) continue
+        if (!turnEntryId || (wanted && !wanted.has(turnEntryId))) continue
         const list = byTurn.get(turnEntryId) ?? []
         list.push({
           model,
@@ -1002,8 +1117,8 @@ export class UsageDb {
         byTurn.set(turnEntryId, list)
       }
       const result: Record<string, TurnUsage> = {}
-      for (const [turnEntryId, rows] of byTurn) {
-        const built = buildTurnUsage(rows)
+      for (const [turnEntryId, turnRows] of byTurn) {
+        const built = buildTurnUsage(turnRows)
         if (built) result[turnEntryId] = built
       }
       return result
@@ -1017,6 +1132,13 @@ export class UsageDb {
         sql.deleteRows.run('log', agentId)
         sql.deleteBuckets.run('log', agentId)
         sql.deleteCursors.run(agentId)
+        // 主 reader（如 antigravity）一并清理其附加账号（antigravity~*）的日志与游标。
+        if (!agentId.includes('~')) {
+          const prefix = `${agentId}~%`
+          sql.deleteRowsLike.run('log', prefix)
+          sql.deleteBucketsLike.run('log', prefix)
+          sql.deleteCursorsLike.run(prefix)
+        }
       })
     }, undefined)
   }

@@ -73,6 +73,7 @@ const READS = new Set([
   'suggestions',
   'summary',
   'tabs',
+  'taskLog',
   'taskOutput',
   'tools',
   'total',
@@ -82,6 +83,8 @@ const READS = new Set([
   'watch',
   'workspaceList',
   'workspaceRead',
+  'spaceList',
+  'memoryProposals',
   'resize',
   'attach',
 ])

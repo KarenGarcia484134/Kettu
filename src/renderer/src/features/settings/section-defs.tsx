@@ -25,6 +25,7 @@ import { originLabel } from '@shared/browser'
 import { hostDisplayName } from '@shared/remote/hosts'
 import { USER_FONT_ROLES } from '@shared/settings'
 import type { AgentId, HarnessId } from '@shared/thread'
+import { ALWAYS_ON_TOP_SHORTCUT } from '@renderer/app/always-on-top'
 import { programHere } from '@renderer/features/agents/harness-problem'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { basename, mediumAgo } from '@renderer/lib/format'
@@ -42,6 +43,12 @@ import {
 } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { agentName, awaitsPackage, harnessStatuses, usableAgents } from '@renderer/stores/agents'
+import {
+  BrowserDefaultEngine,
+  BrowserExternalConnectionRow,
+  BrowserIdleDetach,
+  BrowserIsolateTabs,
+} from './browser-engine-rows'
 import { useAccountStore } from '@renderer/stores/account'
 import { artifactListShown, useArtifactsStore } from '@renderer/stores/artifacts'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
@@ -50,7 +57,12 @@ import { loadHosts, useHostsStore } from '@renderer/stores/hosts'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useUpdatesStore } from '@renderer/stores/updates'
-import { openAgentSettings, openHarnessSettings, openSettingsItem } from '@renderer/stores/view'
+import {
+  openAgentSettings,
+  openHarnessSettings,
+  openSettingsItem,
+  useViewStore,
+} from '@renderer/stores/view'
 import {
   CheckAllUpdatesButton,
   FleetUpdateCard,
@@ -71,7 +83,7 @@ import {
 } from './about-section'
 import { AppIconTiles } from './app-icon-section'
 import { useIdleSessionRows } from './idle-sessions'
-import { IslandSwitch } from './island-row'
+import { IslandManageRow } from './island-row'
 import { NotificationSoundRow } from './notification-sound-row'
 import { usePluginChannelRows } from './plugin-channels'
 import { useIslandDescription } from './island-state'
@@ -145,6 +157,7 @@ import type { GroupDef, RowDef, SectionDef } from './model'
 import {
   AllowedSiteRow,
   AllowedSitesState,
+  AlwaysOnTop,
   AutoCollapseAfterTurn,
   AutoExpandDepthChoice,
   AutoExpandToolsChoice,
@@ -405,6 +418,7 @@ export function useAppearanceSection(): SectionDef {
     card: () => <FontsCard />,
   })
   const conversation = group('conversation', t('appearance.groups.conversation'))
+  const windowGroup = group('window', t('appearance.groups.window'))
   const sidebar = group('sidebar', t('appearance.groups.sidebar'), {
     card: (rows) => <SidebarCard rows={rows} />,
   })
@@ -420,6 +434,9 @@ export function useAppearanceSection(): SectionDef {
   const zoomDescription = t('appearance.zoom.description', {
     zoomIn: zoomKeys[0],
     zoomOut: zoomKeys[1],
+  })
+  const alwaysOnTopDescription = t('appearance.alwaysOnTop.description', {
+    shortcut: formatShortcut(ALWAYS_ON_TOP_SHORTCUT),
   })
   return {
     id: 'appearance',
@@ -505,6 +522,13 @@ export function useAppearanceSection(): SectionDef {
         setting: 'appearance.code-block-expand',
         group: conversation,
         render: () => <CodeBlockExpand label={t('appearance.codeBlockExpand.name')} />,
+      },
+      {
+        id: 'always-on-top',
+        setting: 'appearance.always-on-top',
+        description: alwaysOnTopDescription,
+        group: windowGroup,
+        render: () => <AlwaysOnTop label={t('appearance.alwaysOnTop.name')} />,
       },
       {
         id: 'sidebar-hover',
@@ -627,14 +651,15 @@ export function useNotificationsSection(): SectionDef {
       render: (text) => <NotificationSoundRow text={text} />,
     },
   ]
-  // The notch island is the macOS app's own; a browser has none.
+  // 灵动岛仅在 macOS 桌面端显示，统一收口为指向 Marketplace 单一家园的克制状态行。
   if (isMac && !isWeb) {
     rows.push({
       id: 'island',
       setting: 'notifications.island',
       group: how,
       description: islandDescription,
-      render: () => <IslandSwitch label={t('notifications.island.name')} />,
+      layout: 'custom',
+      render: () => <IslandManageRow />,
     })
   }
   // Linux desktops differ in how they show a count, so the row is left out there.
@@ -1112,6 +1137,37 @@ export function useBrowserSection(): SectionDef {
     ),
   })
   const links = group('links-from-agents', t('browser.groups.links'))
+  const engineGroup = group('engine', t('browser.groups.engine'))
+  const externalSafetyGroup = group('external-safety', t('browser.groups.externalSafety'))
+  const engineRows: RowDef[] = isWeb
+    ? []
+    : [
+        {
+          id: 'default-engine',
+          setting: 'browser.default-engine',
+          group: engineGroup,
+          render: () => <BrowserDefaultEngine label={t('browser.engine.defaultName')} />,
+        },
+        {
+          id: 'external-connection',
+          setting: 'browser.external-connection',
+          group: engineGroup,
+          layout: 'custom',
+          render: () => <BrowserExternalConnectionRow />,
+        },
+        {
+          id: 'isolate-tabs',
+          setting: 'browser.isolate-tabs',
+          group: externalSafetyGroup,
+          render: () => <BrowserIsolateTabs label={t('browser.externalSafety.isolateTabs.name')} />,
+        },
+        {
+          id: 'idle-detach',
+          setting: 'browser.idle-detach',
+          group: externalSafetyGroup,
+          render: () => <BrowserIdleDetach label={t('browser.externalSafety.idleDetach.name')} />,
+        },
+      ]
   const brought = useBroughtSites()
   const [allBrought, setAllBrought] = useState(false)
   const signIns = group('sign-ins', t('browser.groups.signIns'))
@@ -1155,6 +1211,7 @@ export function useBrowserSection(): SectionDef {
           : []),
       ]
   const rows: RowDef[] = [
+    ...engineRows,
     ...signInRows,
     {
       id: 'open-links-in',
@@ -1421,14 +1478,16 @@ export function useHostsSection(): SectionDef {
 
 function useDesktopHostsSection(): SectionDef {
   const { t } = useTranslation('settings')
+  const active = useViewStore((s) => s.settings.open && s.settings.section === 'hosts')
   const status = useHostsStore((s) => s.status)
   const relayPreference = useSettingsStore((s) => s.settings.remote.relayPreference)
-  const discovered = useDiscoveredHosts()
+  const discovered = useDiscoveredHosts(active)
   const cloudOff = useCloudOff()
-  // Read when Settings opens: the computer's model is read only then.
+  // 仅在切到电脑设置页时读取主机列表与发现列表，避免打开设置即触发系统硬件探测。
   useEffect(() => {
+    if (!active) return
     void loadHosts()
-  }, [])
+  }, [active])
   const hosts = status?.hosts
   const hasRemoteHosts = (hosts?.length ?? 0) > 0
   const hasSshHosts = (hosts ?? []).some((host) => Boolean(host.ssh))
@@ -1620,14 +1679,15 @@ function usePublishedTitles(some: boolean): ReadonlyMap<string, string> {
 
 export function useSharingSection(): SectionDef {
   const { t } = useTranslation('settings')
+  const active = useViewStore((s) => s.settings.open && s.settings.section === 'sharing')
   const { hostId, sharing } = useHostScope()
   const { useSharingStore } = sharing
   const account = useSharingStore((s) => s.status?.cloudflare ?? null)
   const kettu = useSharingStore((s) => s.status?.kettu.account ?? null)
   const pages = useSharingStore(useShallow((s) => s.status?.published ?? []))
   const blocked = useSharingStore(useShallow((s) => s.status?.auto.blocked ?? []))
-  // Another host's artifacts are not listed here, so its pages go by their addresses.
-  const titles = usePublishedTitles(hostId === null && pages.length > 0)
+  // 仅在分享设置页激活时请求产物标题列表。
+  const titles = usePublishedTitles(active && hostId === null && pages.length > 0)
   const shares = useHostHas('sharing')
   const cloudOff = useCloudOffHere()
   const base = {
@@ -1740,10 +1800,12 @@ export function useSharingSection(): SectionDef {
 /** What the user allowed the artifacts' pages on the host, read again whenever it changes. */
 function useConsents() {
   const { request } = useHostScope()
+  const active = useViewStore((s) => s.settings.open && s.settings.section === 'artifacts')
   const [rows, setRows] = useState<ArtifactConsentRow[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
+    if (!active) return
     let live = true
     const load = (): void => {
       request('artifacts.consents', undefined).then(
@@ -1765,7 +1827,7 @@ function useConsents() {
       live = false
       off()
     }
-  }, [request, attempt])
+  }, [active, request, attempt])
   return { rows, error, retry: () => setAttempt((n) => n + 1) }
 }
 

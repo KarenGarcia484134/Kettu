@@ -47,6 +47,7 @@ import {
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { prefersReducedMotion } from '@renderer/stores/settings'
 import {
+  botOfPanel,
   panelSession,
   shownDoc,
   toggleTerminal,
@@ -88,16 +89,7 @@ const GitPane = lazy(() => import('@renderer/features/git/pane/git-pane'))
 const BranchGraphPane = lazy(() => import('@renderer/features/git/pane/branch-graph-pane'))
 const ArtifactsListPane = lazy(() => import('@renderer/features/artifacts/side-list'))
 const PluginPane = lazy(() => import('@renderer/features/plugin-views/plugin-pane'))
-const BotWorkPane = lazy(() =>
-  import('@renderer/features/bots/bot-work-panel').then((module) => ({
-    default: module.BotWorkPane,
-  })),
-)
-const BotMemoryPane = lazy(() =>
-  import('@renderer/features/bots/bot-work-panel').then((module) => ({
-    default: module.BotMemoryPane,
-  })),
-)
+const BotSidePane = lazy(() => import('@renderer/features/bots/bot-side-pane'))
 const BrowserPane = lazy(() =>
   import('@renderer/features/browser/browser-pane').then((module) => ({
     default: module.BrowserPane,
@@ -141,12 +133,18 @@ function usePaneGlide(
   const currentHeldProjectPath = currentHeldPanel === panel ? projectPath : state.projectPath
   const heldRemote = hostOfPath(currentHeldProjectPath) !== null
   const heldTerminalAllowed = useTerminalAllowed(currentHeldProjectPath)
+  const heldSessionId = currentHeldPanel ? panelSession(currentHeldPanel) : null
+  const heldBotMain = useSessionsStore((s) =>
+    (currentHeldPanel ? botOfPanel(currentHeldPanel) !== null : false) ||
+    (heldSessionId ? s.byId[heldSessionId]?.origin === 'bot_main' : false),
+  )
   const heldPanelClosed = useViewStore((s) =>
     currentHeldPanel && currentHeldPanel !== panel
       ? visibleSidePane(s, currentHeldPanel, {
           remote: heldRemote,
           terminalAllowed: heldTerminalAllowed,
           phone,
+          botMain: heldBotMain,
         }) === undefined
       : false,
   )
@@ -219,10 +217,10 @@ export function SidePanelArea({
   const terminal = useTerminalAllowed(projectPath)
   const dockTerminal = useTerminalAllowed(dockProjectPath)
   useEffect(() => {
-    if (panel) notePanel(panel, projectPath)
+    if (panel && projectPath) notePanel(panel, projectPath)
   }, [panel, projectPath])
   useEffect(() => {
-    if (dockPanel && dockPanel !== panel) notePanel(dockPanel, dockProjectPath)
+    if (dockPanel && dockPanel !== panel && dockProjectPath) notePanel(dockPanel, dockProjectPath)
   }, [dockPanel, dockProjectPath, panel])
   // Narrow windows (< 760 px) and phones have no room for two 360 px panes side by side, so an
   // open side panel overlays the main area instead of squeezing or clipping either column.
@@ -231,10 +229,15 @@ export function SidePanelArea({
   const compactPane = phone || narrow
   const rawPlacement = useViewStore((s) => s.terminalPlacement)
   const placement: TerminalPlacement = phone ? 'side' : rawPlacement
+  const panelSessionId = panel ? panelSession(panel) : null
+  const panelBotMain = useSessionsStore((s) =>
+    (panel ? botOfPanel(panel) !== null : false) ||
+    (panelSessionId ? s.byId[panelSessionId]?.origin === 'bot_main' : false),
+  )
   // Another host's project has its files, its artifacts and this computer's browser through its
   // connection, and its terminal while the host allows it.
   const pane = useViewStore((s) =>
-    visibleSidePane(s, panel, { remote, terminalAllowed: terminal, phone }),
+    visibleSidePane(s, panel, { remote, terminalAllowed: terminal, phone, botMain: panelBotMain }),
   )
   const bottomOpen = useViewStore(
     (s) =>
@@ -389,7 +392,7 @@ export function SidePanelArea({
     const tracked = trackTerminalOpen(previous.current, now, opening.current)
     opening.current = tracked.opening
     previous.current = now
-    if (!terminalOpen || !terminalPanel) return
+    if (!terminalOpen || !terminalPanel || !terminalProjectPath) return
     let stale = false
     const sessionId = panelSession(terminalPanel)
     const extraRoots = sessionId
@@ -418,9 +421,9 @@ export function SidePanelArea({
 
   // Whatever the side panel shows, its row lists the terminals the session still has while docked
   // on the side.
-  const listed = placement === 'side' && !!pane && pane !== 'terminal' && terminal
+  const listed = placement === 'side' && !!pane && pane !== 'terminal' && terminal && !!projectPath
   useEffect(() => {
-    if (!listed || !panel) return
+    if (!listed || !panel || !projectPath) return
     void loadTerminals(projectPath)
     if (panelSession(panel)) {
       const extraRoots = [
@@ -601,12 +604,12 @@ export function SidePanelArea({
                           <SideChatPane key={renderPanel} sessionId={renderPanel} />
                         ) : held === 'artifacts' ? (
                           <ArtifactsListPane panel={renderPanel} projectPath={renderProjectPath} />
+                        ) : held === 'botTasks' ||
+                          held === 'botMemory' ||
+                          held === 'botWorkspace' ? (
+                          <BotSidePane kind={held} panel={renderPanel} />
                         ) : held === 'plugin' ? (
                           <PluginPane panel={renderPanel} projectPath={renderProjectPath} />
-                        ) : held === 'botWork' ? (
-                          <BotWorkPane panel={renderPanel} />
-                        ) : held === 'botMemory' ? (
-                          <BotMemoryPane key={renderPanel} panel={renderPanel} />
                         ) : (
                           artifactId && (
                             <ArtifactViewer

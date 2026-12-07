@@ -5,6 +5,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -36,6 +37,7 @@ import {
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { AwayContent, WindowHostAway } from '@renderer/features/shell/window-host-away'
 import { basename, longAgo } from '@renderer/lib/format'
@@ -43,9 +45,10 @@ import { errorMessage, routineHost } from '@renderer/lib/host'
 import { isMac } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { agentName } from '@renderer/stores/agents'
+import { useBotsStore } from '@renderer/stores/bots'
 import { useProjectsStore } from '@renderer/stores/projects'
-import { useRoutinesStore } from '@renderer/stores/routines'
-import { openRoutine } from '@renderer/stores/view'
+import { clearNewRoutineDraft, useRoutinesStore } from '@renderer/stores/routines'
+import { openRoutine, returnedTo, useViewStore } from '@renderer/stores/view'
 import { useHostName, useNamesHosts } from '@renderer/stores/window-host'
 import { duplicateRoutine, openActiveRun } from './actions'
 import { DeleteRoutineDialog } from './delete-routine-dialog'
@@ -71,11 +74,17 @@ import { RunAnnouncements } from './run-history'
 import { RunningBadge } from './run-mark'
 import { useWindowRoutines } from './window-routines'
 
+/** 记忆例程列表页的滚动位置，供详情页返回或从其他会话切回时恢复。 */
+let listScrollTop = 0
+
 export default function RoutinesPage() {
   const { t } = useTranslation('routines')
   const { routines, read, hostId, away } = useWindowRoutines()
   const namesHosts = useNamesHosts()
   const hostName = useHostName()
+  const resetSeq = useViewStore((s) => s.sidebarResetSeq.routines)
+  const scroller = useRef<HTMLDivElement>(null)
+  const prevResetSeqRef = useRef(resetSeq)
   // An away host's list is what was last read; why its reads fail is the notice above it.
   const loaded = read.loaded || away
   const problem = away ? null : read.problem
@@ -87,6 +96,23 @@ export default function RoutinesPage() {
   useEffect(() => {
     if (!useRoutinesStore.getState().loaded) void useRoutinesStore.getState().load()
   }, [])
+
+  // 从详情页返回或从其他会话切回例程列表时恢复滚动位置。
+  useLayoutEffect(() => {
+    const view = scroller.current
+    if (!view || !loaded) return
+    if (returnedTo({ kind: 'routines' })) {
+      view.scrollTo({ top: listScrollTop })
+    }
+  }, [loaded])
+
+  // 在列表页再次点击侧边栏「例程」入口时滚回顶部。
+  useEffect(() => {
+    if (resetSeq === prevResetSeqRef.current) return
+    prevResetSeqRef.current = resetSeq
+    listScrollTop = 0
+    scroller.current?.scrollTo({ top: 0 })
+  }, [resetSeq])
 
   const rowHost = (routine: RoutineView): string | null =>
     namesHosts && hostId === undefined ? hostName(routineHost(routine.id)) : null
@@ -185,7 +211,13 @@ export default function RoutinesPage() {
   }
 
   return (
-    <div className="k-scroll">
+    <div
+      ref={scroller}
+      className="k-scroll"
+      onScroll={(event) => {
+        listScrollTop = event.currentTarget.scrollTop
+      }}
+    >
       <SettingsStyles />
       <div aria-hidden className="k-drag app-region-drag" />
       <div className="ui-as-page k-rpage">
@@ -207,7 +239,10 @@ export default function RoutinesPage() {
             <Button
               size="md"
               icon={<Icon icon={PlusSignIcon} size={15} />}
-              onClick={() => openRoutine(null)}
+              onClick={() => {
+                clearNewRoutineDraft()
+                openRoutine(null)
+              }}
             >
               {t('page.new')}
             </Button>
@@ -286,6 +321,10 @@ function RoutineRow({
   const name = routine.name
   const schedule = scheduleWords(routine.trigger.schedule)
   const agent = agentName(routine.agentId, routineOn)
+  // A routine run by a Bot names the Bot; only this computer's Bots run routines.
+  const bot = useBotsStore((s) =>
+    routineOn === null && routine.botId ? s.byId[routine.botId] : undefined,
+  )
   const projectName =
     project?.name ??
     (routine.projectPath === null ? t('routine.noProject') : basename(routine.projectPath))
@@ -488,8 +527,12 @@ function RoutineRow({
               ·
             </span>
             <span className="k-rrow__meta-item k-rrow__agent">
-              <AgentMark agent={routine.agentId} size={13} hostId={routineOn} />
-              <span id={`${id}-agent`}>{agent}</span>
+              {bot ? (
+                <BotAvatar avatar={bot.avatar} name={bot.name} botId={bot.id} size={14} />
+              ) : (
+                <AgentMark agent={routine.agentId} size={13} hostId={routineOn} />
+              )}
+              <span id={`${id}-agent`}>{bot ? bot.name : agent}</span>
             </span>
             {!hasActiveBadge && (
               <>

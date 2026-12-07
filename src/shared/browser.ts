@@ -815,3 +815,151 @@ export function isBrowserForward(value: unknown): value is BrowserForward {
     (host === 'localhost' || host === '127.0.0.1' || host === '::1') && isBrowserForwardPort(port)
   )
 }
+
+/** Browser automation backends supported by Kettu. */
+export const BROWSER_ENGINE_MODES = ['builtin', 'autoconnect', 'extension'] as const
+export type BrowserEngineMode = (typeof BROWSER_ENGINE_MODES)[number]
+
+/** Active session-level engine choices executable in desktop main. */
+export const SESSION_BROWSER_ENGINES = ['builtin', 'extension', 'autoconnect'] as const
+export type SessionBrowserEngine = (typeof SESSION_BROWSER_ENGINES)[number]
+
+/** When external browser CDP debugging detaches after a turn goes idle. */
+export const BROWSER_IDLE_DETACH_MODES = ['immediate', '60s', '5m', 'manual'] as const
+export type BrowserIdleDetachMode = (typeof BROWSER_IDLE_DETACH_MODES)[number]
+
+/** Resolves an idle-detach setting to milliseconds, or null when manual-only. */
+export function idleDetachMs(mode: BrowserIdleDetachMode): number | null {
+  if (mode === 'immediate') return 0
+  if (mode === '60s') return 60_000
+  if (mode === '5m') return 300_000
+  return null
+}
+
+export type ExternalDesktopBrowserId =
+  'chrome' | 'chrome-beta' | 'chrome-canary' | 'edge' | 'brave' | 'arc' | 'vivaldi' | 'chromium'
+
+export interface DetectedDesktopBrowser {
+  id: ExternalDesktopBrowserId
+  name: string
+  installed: boolean
+  userDataDir: string | null
+  devToolsActivePortFound: boolean
+  supportsAutoConnect: boolean
+}
+
+export interface ExternalExtensionInstance {
+  instanceId: string
+  profileName: string
+  browserName: string
+  browserVersion: string
+  extensionVersion: string
+  extensionId: string
+  activeTabs: number
+  isDefault: boolean
+}
+
+export interface ExternalExtensionPingResult {
+  ok: boolean
+  latencyMs?: number
+  error?: string
+}
+
+export interface ExternalBrowserStatus {
+  connected: boolean
+  browserName: string | null
+  browserVersion: string | null
+  port: number | null
+  portPath: string | null
+  error: string | null
+  detectedBrowsers: DetectedDesktopBrowser[]
+  extensionConnected: boolean
+  extensionInstances: ExternalExtensionInstance[]
+  nativeHostRegistered: boolean
+  nativeHostBrowsers: string[]
+  nativeHostPath: string | null
+  ipcPath: string | null
+}
+
+/** A user Chrome tab listed strictly for the user's own "share tab" picker UI (never for agents). */
+export interface ExternalChromeTabChoice {
+  targetId: string
+  title: string
+  url: string
+  alreadyShared: boolean
+  ownedByKettu: boolean
+  inKettuGroup?: boolean
+}
+
+export interface ExternalBrowserTabInfo {
+  id: string
+  title: string
+  url: string
+  owner: 'agent' | 'user'
+  shared: boolean
+  attached: boolean
+  inKettuGroup?: boolean
+}
+
+export interface ExternalBrowserSessionState {
+  sessionId: string
+  engine: SessionBrowserEngine
+  connected: boolean
+  browserName: string | null
+  browserVersion: string | null
+  profileName: string | null
+  instanceId: string | null
+  control: SurfaceControl
+  agentTab: string | null
+  tabs: ExternalBrowserTabInfo[]
+  /** Count of other open desktop browser tabs hidden from agents under tab isolation. */
+  privateTabCount: number
+  error: string | null
+}
+
+/** 渲染进程当前聚焦的会话摘要，用于桌面浏览器扩展定位默认共享目标并展示会话标题。 */
+export interface ExternalActiveSession {
+  sessionId: string
+  title: string | null
+  agentName: string | null
+  readOnly: boolean
+}
+
+/** 桌面端回传给浏览器扩展的操作反馈（用于在扩展弹窗中即时提示成功或拒绝原因）。 */
+export interface ExternalActionFeedback {
+  seq: number
+  kind: 'ok' | 'error'
+  code: string
+  message: string
+}
+
+/** 浏览器扩展触发共享、暂存、收回或被拒绝后，推送给桌面端用于展示轻提示的通知事件。 */
+export interface ExternalBrowserNotice {
+  kind: 'shared' | 'pending-shared' | 'revoked' | 'rejected'
+  sessionId: string | null
+  tabTitle: string
+  reason?: 'bot-isolated' | 'protected-page' | 'tab-gone'
+}
+
+/** 官方浏览器扩展下载页地址（英文 / 简体中文）。 */
+export const BROWSER_EXTENSION_DOWNLOAD_URL = 'https://www.kettu.sh/download/#extension'
+export const BROWSER_EXTENSION_DOWNLOAD_URL_ZH = 'https://www.kettu.sh/zh-CN/download/#extension'
+
+/** 官方浏览器扩展安装与使用指南地址（英文 / 简体中文）。 */
+export const BROWSER_EXTENSION_DOCS_URL = 'https://www.kettu.sh/docs/workbench/browser-extension/'
+export const BROWSER_EXTENSION_DOCS_URL_ZH =
+  'https://www.kettu.sh/zh-CN/docs/workbench/browser-extension/'
+
+/** 按当前界面语言返回对应的官网浏览器扩展下载页地址。 */
+export function browserExtensionDownloadUrl(language: string): string {
+  return language.toLowerCase().startsWith('zh')
+    ? BROWSER_EXTENSION_DOWNLOAD_URL_ZH
+    : BROWSER_EXTENSION_DOWNLOAD_URL
+}
+
+/** 按当前界面语言返回对应的官网浏览器扩展安装指南地址。 */
+export function browserExtensionDocsUrl(language: string): string {
+  return language.toLowerCase().startsWith('zh')
+    ? BROWSER_EXTENSION_DOCS_URL_ZH
+    : BROWSER_EXTENSION_DOCS_URL
+}

@@ -42,6 +42,7 @@ import {
 } from './release-notes-cache'
 import type { SettingsSection } from './settings-schema'
 import { readBody } from './theme-catalog'
+import { cleanupStaleUpdateCache } from './update-cache'
 import { diskImageFor, downloadDiskImage, type DownloadFile } from './update-dmg'
 import { guardUpdaterHttpExecutor } from './update-http'
 import {
@@ -446,6 +447,12 @@ export class Updater {
     if (this.started || this.status.state.kind === 'off') return
     this.started = true
     log.info(`Updates in ${this.mode} mode`)
+    void cleanupStaleUpdateCache({
+      platform: this.platform,
+      currentVersion: this.status.current,
+      dmgFolder: join(app.getPath('userData'), 'updates'),
+      log,
+    })
     if (this.afterMove) void this.continueAfterMove()
     setTimeout(() => {
       void this.automaticCheck()

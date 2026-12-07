@@ -57,6 +57,7 @@ import {
 import { appendConsoleError, parseCdpConsoleError } from './console-errors'
 import { originOf, BrowserOrigins, type BrowserOriginStore } from './origins'
 import { PageOverlay, type OverlayParent } from './overlay'
+import { encodeNativeImageToDataUrl } from './png-encoder'
 import { BrowserPolicy, isAllowedNavigation, isHttp } from './policy'
 import { MAX_LIVE_TABS, TabStrip, tabsToRelease } from './tabs'
 
@@ -77,9 +78,8 @@ const OVERLAY_LEAVE_MS = 480
 /** How long the overlay's page is kept, off screen, after the last turn that used a page ended. */
 const OVERLAY_KEEP_MS = 60_000
 
-/** How often, and how many times, a covered page is checked for looking as its still does again. */
-const COVER_RETRY_MS = 50
-const COVER_TRIES = 6
+/** 截图结束恢复视口/缩放后，撤除静态遮罩前等待新帧提交的最长兜底时限（毫秒）。 */
+export const COVER_UNCOVER_TIMEOUT_MS = 250
 
 /** How long a still of a page may take; a page that draws no frame gets no cover. */
 const STILL_MS = 500
@@ -232,12 +232,10 @@ interface HostFocusState {
   dispose(): void
 }
 
-/** A still of a page that its overlay draws over it while its screenshots are taken. */
+/** 截图期间覆盖在页面之上的静态遮罩状态（仅追踪所属标签与并发引用计数）。 */
 interface Cover {
   tabId: string
-  /** The still's pixels, which the page's picture matches again once it draws as before. */
-  bitmap: Buffer
-  /** The captures running under it. */
+  /** 当前共用该遮罩的在途截图数量。 */
   uses: number
 }
 
@@ -292,13 +290,12 @@ interface Browser {
 }
 
 /**
- * Whether a mouse event on a page is held back while the agent has it: a press, a release or a
- * click; a hover moves nothing and the wheel goes through.
+ * 判断在 Agent 接管页面期间是否应拦截派发到底层网页的鼠标事件。
+ * Agent 控制期间全面拦截用户的点击、滚动与悬停输入，防止滚动视口或触发 hover 菜单导致 Agent 点错元素；
+ * Agent 自身通过 CDP 注入的输入在 holdsInput 中会因 isInjecting 为 true 而放行。
  */
 export function isHeldMouse(type: string): boolean {
-  return (
-    type !== 'mouseMove' && type !== 'mouseEnter' && type !== 'mouseLeave' && type !== 'mouseWheel'
-  )
+  return type.length > 0
 }
 
 /** Input event types that represent an explicit user pointer or touch activation of a page. */
@@ -465,6 +462,9 @@ function deviceCommands(size: PageSize | null): [string, Record<string, unknown>
   ]
 }
 
+/** 底层页面兜底拦截滚轮时触发胶囊轻弹提示的节流间隔（毫秒）。 */
+const HELD_WHEEL_THROTTLE_MS = 700
+
 let nextTab = 1
 
 export class BrowserViews {
@@ -479,6 +479,8 @@ export class BrowserViews {
   >()
   readonly origins: BrowserOrigins
   private readonly overlay: PageOverlay
+  /** 上一次因拦截滚轮向遮罩发送提示的时间戳，用于避免触控板惯性滚动高频触发胶囊抖动。 */
+  private lastHeldWheelAt = 0
   /** The tab the overlay covers or last covered. */
   private overlayTab: string | null = null
   /** Takes the overlay off its page once its leaving has played. */
@@ -490,6 +492,8 @@ export class BrowserViews {
   private lastBounds: BrowserBounds | null = null
   /** 桌面无可见窗口时按需创建的隐藏宿主窗口 */
   private hiddenHostWindow: BrowserWindow | null = null
+  /** 当前处于 HTML 全屏态的主窗口集合，用于暂隐其上的内置浏览器视图避免压盖视频全屏。 */
+  private readonly htmlFullscreenWindows = new Set<BrowserWindow>()
   /** Focus ownership tracked per visible host window so background/reloading views never steal focus. */
   private readonly hostFocus = new WeakMap<BrowserWindow, HostFocusState>()
 
@@ -514,8 +518,7 @@ export class BrowserViews {
       themes: () => deps.themes!(),
       zoom: () => deps.settings?.().appearance.zoom ?? 1,
       request: (sessionId, request) => {
-        if (request.type === 'wheel') this.wheel(sessionId, request)
-        else if (!this.isReadOnly(sessionId)) deps.overlayRequest?.(sessionId, request)
+        if (!this.isReadOnly(sessionId)) deps.overlayRequest?.(sessionId, request)
       },
       key: (sessionId, input) => this.appKey(sessionId, input),
     })
@@ -550,6 +553,21 @@ export class BrowserViews {
   /** The pane's or the card's answer to a new origin; both show the one request. */
   answerOrigin(sessionId: string, requestId: number, decision: BrowserOriginDecision): void {
     this.origins.answer(sessionId, requestId, decision)
+  }
+
+  /**
+   * Checks whether `sessionId` may open `url` under the shared origin policy, asking the user in
+   * the session's thread when needed. Used by external browser backends alongside built-in views.
+   */
+  async checkOrigin(sessionId: string, url: string): Promise<'allow' | 'deny' | 'timeout'> {
+    if (!this.origins.needsAsking(sessionId, url)) return 'allow'
+    const origin = originOf(url)
+    if (origin === null) return 'allow'
+    this.originWaiters(sessionId, true)
+    const decision = await this.origins.ask(sessionId, origin)
+    this.originWaiters(sessionId, false)
+    if (decision === 'session' || decision === 'project') return 'allow'
+    return decision === 'timeout' ? 'timeout' : 'deny'
   }
 
   /** Settings' always-allowed sites, and what its Remove takes away. */
@@ -896,6 +914,19 @@ export class BrowserViews {
       if (tab.view && tab.hostWindow === hidden) return
     }
     this.disposeHiddenWindow()
+  }
+
+  /**
+   * 当主窗口进入或退出 HTML 全屏（例如 `<video>` 全屏播放）时，暂隐或无损恢复该窗口上的
+   * 内置浏览器页面视图、内嵌 DevTools 与控制浮层，不改变标签与 Agent 状态。
+   */
+  setHtmlFullscreen(window: BrowserWindow, fullscreen: boolean): void {
+    const changed = fullscreen
+      ? !this.htmlFullscreenWindows.has(window) && (this.htmlFullscreenWindows.add(window), true)
+      : this.htmlFullscreenWindows.delete(window)
+    if (!changed) return
+    for (const browser of this.browsers.values()) this.present(browser)
+    this.syncOverlay()
   }
 
   /**
@@ -1680,7 +1711,16 @@ export class BrowserViews {
     ) {
       return null
     }
-    const still = image.toDataURL()
+    const still = await encodeNativeImageToDataUrl(image)
+    // 后台 PNG 编码期间若发生了 thaw / hide / close / tab 切换或页面销毁，同样丢弃本次冻结。
+    if (
+      browser.freezeOp !== op ||
+      !browser.shown ||
+      this.selectedTab(browser) !== tab ||
+      this.contentsOf(tab) !== contents
+    ) {
+      return null
+    }
     browser.frozen = true
     browser.frozenStill = still
     // 短暂覆盖冻结期间关闭当前标签的后台节流，减少恢复可见时的合成器唤醒延迟。
@@ -2017,12 +2057,14 @@ export class BrowserViews {
    */
   private present(browser: Browser): void {
     const selected = browser.strip.selected
-    const visible = browser.shown && !browser.frozen && browser.framed
     const window = this.visibleWindow()
+    const visible = browser.shown && !browser.frozen && browser.framed
     this.syncHostFocus(window)
     this.preservingHostFocus(window, () => {
       for (const tab of this.tabsOf(browser)) {
-        const on = visible && tab.id === selected
+        const host = tab.hostWindow ?? window
+        const hostFullscreen = Boolean(host && this.htmlFullscreenWindows.has(host))
+        const on = visible && !hostFullscreen && tab.id === selected
         if (on) {
           tab.lastShown = Date.now()
           if (tab.released && !tab.view && tab.lastUrl) {
@@ -2212,11 +2254,13 @@ export class BrowserViews {
   /** Whether the pane shows this tab now. */
   private isShown(tab: Tab): boolean {
     const browser = this.browsers.get(tab.sessionId)
+    const hostWindow = tab.hostWindow ?? this.visibleWindow()
     return (
       !!browser &&
       browser.shown &&
       !browser.frozen &&
       browser.framed &&
+      !(hostWindow && this.htmlFullscreenWindows.has(hostWindow)) &&
       browser.strip.selected === tab.id
     )
   }
@@ -2561,28 +2605,77 @@ export class BrowserViews {
     if (this.cover || this.contentsOf(tab) !== contents || !this.overlay.covers(contents)) {
       return false
     }
-    this.cover = { tabId: tab.id, bitmap: image.toBitmap(), uses: 1 }
-    await this.overlay.showStill(image.toDataURL())
+    const still = await encodeNativeImageToDataUrl(image)
+    if (reuse()) return true
+    if (this.cover || this.contentsOf(tab) !== contents || !this.overlay.covers(contents)) {
+      return false
+    }
+    this.cover = { tabId: tab.id, uses: 1 }
+    await this.overlay.showStill(still)
     return this.cover?.tabId === tab.id
   }
 
   /**
-   * Takes the still off once no capture runs under it and the page looks as the still does again;
-   * a page that moves never does, so it is given up after a few looks, by when it has drawn anew.
+   * 截图结束后撤除静态遮罩：先等待恢复后的视口/缩放 `tab.sizing` 应用完成，再等待页面提交新帧
+   * （优先两帧 `requestAnimationFrame`，加载中退化为帧订阅，受 250ms 超时兜底），避免重复 GPU Readback。
    */
   private async uncover(tab: Tab): Promise<void> {
     const cover = this.cover
     if (cover?.tabId !== tab.id) return
     cover.uses -= 1
     const left = (): boolean => this.cover !== cover || cover.uses > 0
-    for (let tries = 0; tries < COVER_TRIES && !left(); tries++) {
-      await delay(COVER_RETRY_MS)
-      const contents = this.contentsOf(tab)
-      if (left() || !contents) break
-      const image = await stillOf(contents)
-      if (left()) return
-      if (image?.toBitmap().equals(cover.bitmap)) break
+    if (left()) return
+
+    while (tab.sizing && !left()) {
+      await tab.sizing
     }
+    if (left()) return
+
+    const contents = this.contentsOf(tab)
+    if (!contents || contents.isCrashed()) {
+      this.dropCover(tab.id)
+      return
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false
+      let releaseFrames: (() => void) | null = null
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        const release = releaseFrames
+        releaseFrames = null
+        release?.()
+        resolve()
+      }
+      const timer = setTimeout(finish, COVER_UNCOVER_TIMEOUT_MS)
+      const canRunRaf =
+        !tab.loading &&
+        !(typeof contents.isLoading === 'function' && contents.isLoading()) &&
+        typeof contents.executeJavaScript === 'function'
+
+      if (canRunRaf) {
+        void contents
+          .executeJavaScript(
+            'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+            false,
+          )
+          .then(
+            () => finish(),
+            () => finish(),
+          )
+        return
+      }
+
+      releaseFrames = this.subscribeFrames(tab, finish)
+      if (releaseFrames) {
+        this.invalidateTab(tab)
+      } else {
+        finish()
+      }
+    })
+
     if (!left()) this.dropCover(tab.id)
   }
 
@@ -3017,7 +3110,16 @@ export class BrowserViews {
       if (isUserActivationInput(mouse.type)) this.noteUserActivation(tab)
       if (!isHeldMouse(mouse.type) || !this.holdsInput(tab)) return
       event.preventDefault()
-      if (mouse.type === 'mouseDown') this.held(tab, this.toOverlay(tab, mouse, 1))
+      if (mouse.type === 'mouseDown') {
+        // 左键在点击处弹出接管提示气泡；中键/右键等非左键仅抖动胶囊提示。
+        if (mouse.button === undefined || mouse.button === 'left') {
+          this.held(tab, this.toOverlay(tab, mouse, 1))
+        } else {
+          this.held(tab, null)
+        }
+      } else if (mouse.type === 'mouseWheel') {
+        this.heldWheel(tab)
+      }
     })
     contents.on('input-event', (_event, input) => {
       if (isUserActivationInput(input.type)) this.noteUserActivation(tab)
@@ -3542,6 +3644,14 @@ export class BrowserViews {
     if (this.overlayTab === tab.id) this.overlay.send({ type: 'held', at })
   }
 
+  /** 滚轮事件被底层页面兜底拦截时，按节流周期通知遮罩抖动胶囊提示。 */
+  private heldWheel(tab: Tab): void {
+    const now = Date.now()
+    if (now - this.lastHeldWheelAt < HELD_WHEEL_THROTTLE_MS) return
+    this.lastHeldWheelAt = now
+    this.held(tab, null)
+  }
+
   /** Escape on the page itself dismisses any open held-input bubble on its overlay. */
   private dismissBubble(tab: Tab): void {
     if (this.overlayTab === tab.id) this.overlay.dismissBubble()
@@ -3590,23 +3700,6 @@ export class BrowserViews {
     return this.deps.settings?.().appearance.zoom ?? 1
   }
 
-  /** A wheel over the overlay goes through to the page under it, where it would have gone. */
-  private wheel(sessionId: string, wheel: Extract<ControlOverlayRequest, { type: 'wheel' }>): void {
-    const tab = this.overlayTab ? this.tabs.get(this.overlayTab) : undefined
-    const contents = this.contentsOf(tab)
-    if (!tab || tab.sessionId !== sessionId || !contents || !contents.debugger.isAttached()) return
-    const scale = this.overlayZoom() / this.zoomOf(tab)
-    void contents.debugger
-      .sendCommand('Input.dispatchMouseEvent', {
-        type: 'mouseWheel',
-        x: wheel.x * scale,
-        y: wheel.y * scale,
-        deltaX: wheel.deltaX * scale,
-        deltaY: wheel.deltaY * scale,
-      })
-      .catch(() => {})
-  }
-
   /** Where the overlay goes for a tab: beside the page, over the same box. */
   private overlayParent(tab: Tab): OverlayParent | null {
     const window = this.deps.window()
@@ -3629,7 +3722,11 @@ export class BrowserViews {
    * user's other tabs never get it.
    */
   private syncOverlay(): void {
-    const browser = [...this.browsers.values()].find((b) => b.shown && !b.frozen)
+    const window = this.visibleWindow()
+    const hostFullscreen = Boolean(window && this.htmlFullscreenWindows.has(window))
+    const browser = hostFullscreen
+      ? undefined
+      : [...this.browsers.values()].find((b) => b.shown && !b.frozen)
     const agentId = browser?.strip.agent ?? null
     const shown =
       browser && agentId !== null && browser.strip.selected === agentId

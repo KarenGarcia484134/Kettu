@@ -391,8 +391,10 @@ if (!process.versions.chrome) {
 const {
   BrowserViews,
   CAPTURE_TIMEOUT_MS,
+  COVER_UNCOVER_TIMEOUT_MS,
   THAW_FRAME_TIMEOUT_MS,
   THAW_PAINT_TIMEOUT_MS,
+  isHeldMouse,
   isUserActivationInput,
   pageKey,
 } = await import('./views')
@@ -428,7 +430,7 @@ function makeHarness() {
     views.controlChanged('s1')
   }
   const latestState = () => states.at(-1)
-  return { views, states, latestState, setControl }
+  return { views, fakeWindow, states, latestState, setControl }
 }
 
 function metricsCommands(view: FakeWebContentsView): SentCommand[] {
@@ -1212,6 +1214,132 @@ describe('Browser takeover cleanup when closing tabs or the browser panel (#2927
     expect(preventDefault).toHaveBeenCalled()
     expect(overlayDismissCalls).toHaveLength(1)
     expect(overlaySentEvents).toEqual([])
+  })
+
+  it('blocks user scroll, hover, and clicks while agent controls the tab, but allows agent injection and user takeover', async () => {
+    const { views, tools } = makeToolsHarness()
+    await tools.call(1, 's1', 'browser_navigate', { url: 'http://localhost:3000/lock' })
+    const view = createdViews.at(-1)!
+    overlaySentEvents.length = 0
+
+    // 确认所有鼠标事件类型在 Agent 接管态下均会被判定为需拦截。
+    for (const mouseType of [
+      'mouseDown',
+      'mouseUp',
+      'mouseWheel',
+      'mouseMove',
+      'mouseEnter',
+      'mouseLeave',
+      'contextMenu',
+    ]) {
+      expect(isHeldMouse(mouseType)).toBe(true)
+    }
+
+    // 1. 用户滚轮事件必须被拦截，且在节流窗口内仅向遮罩发送一次抖动提示。
+    let now = 10_000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const preventWheel1 = vi.fn()
+      view.webContents.emit(
+        'before-mouse-event',
+        { preventDefault: preventWheel1 },
+        { type: 'mouseWheel', x: 120, y: 240 },
+      )
+      const preventWheel2 = vi.fn()
+      view.webContents.emit(
+        'before-mouse-event',
+        { preventDefault: preventWheel2 },
+        { type: 'mouseWheel', x: 120, y: 240 },
+      )
+      expect(preventWheel1).toHaveBeenCalledTimes(1)
+      expect(preventWheel2).toHaveBeenCalledTimes(1)
+      expect(overlaySentEvents).toEqual([{ type: 'held', at: null }])
+
+      // 超过节流间隔后再次滚动才会再次提示胶囊抖动。
+      now += 800
+      const preventWheel3 = vi.fn()
+      view.webContents.emit(
+        'before-mouse-event',
+        { preventDefault: preventWheel3 },
+        { type: 'mouseWheel', x: 120, y: 240 },
+      )
+      expect(preventWheel3).toHaveBeenCalledTimes(1)
+      expect(overlaySentEvents).toEqual([
+        { type: 'held', at: null },
+        { type: 'held', at: null },
+      ])
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    // 2. 用户鼠标移动/悬停被静默拦截，不会误触提示也不会触发网页 hover。
+    overlaySentEvents.length = 0
+    const preventMove = vi.fn()
+    view.webContents.emit(
+      'before-mouse-event',
+      { preventDefault: preventMove },
+      { type: 'mouseMove', x: 80, y: 90 },
+    )
+    expect(preventMove).toHaveBeenCalledTimes(1)
+    expect(overlaySentEvents).toEqual([])
+
+    // 3. 左键点击弹出带坐标提示，右键/中键点击仅抖动胶囊。
+    const preventLeft = vi.fn()
+    view.webContents.emit(
+      'before-mouse-event',
+      { preventDefault: preventLeft },
+      { type: 'mouseDown', button: 'left', x: 50, y: 60 },
+    )
+    const preventRight = vi.fn()
+    view.webContents.emit(
+      'before-mouse-event',
+      { preventDefault: preventRight },
+      { type: 'mouseDown', button: 'right', x: 50, y: 60 },
+    )
+    expect(preventLeft).toHaveBeenCalledTimes(1)
+    expect(preventRight).toHaveBeenCalledTimes(1)
+    expect(overlaySentEvents).toEqual([
+      { type: 'held', at: { x: 50, y: 60 } },
+      { type: 'held', at: null },
+    ])
+
+    // 4. 工具栏控制（如停止加载/刷新/导航）在 Agent 接管态下同样被拦截。
+    overlaySentEvents.length = 0
+    expect(views.paneControl('s1')).toBe(false)
+    expect(overlaySentEvents).toEqual([{ type: 'held', at: null }])
+
+    // 5. Agent 自身通过 CDP 注入滚动时（isInjecting 为 true），事件必须放行。
+    const preventAgentWheel = vi.fn()
+    let sawAgentWheel = false
+    const origSend = view.webContents.debugger.commandHandler
+    view.webContents.debugger.commandHandler = async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') {
+        sawAgentWheel = true
+        view.webContents.emit(
+          'before-mouse-event',
+          { preventDefault: preventAgentWheel },
+          { type: 'mouseWheel', x: 100, y: 100 },
+        )
+      }
+      return origSend ? origSend(method, params) : {}
+    }
+    try {
+      await tools.call(2, 's1', 'browser_scroll', { direction: 'down', amount: 1 })
+    } finally {
+      view.webContents.debugger.commandHandler = origSend
+    }
+    expect(sawAgentWheel).toBe(true)
+    expect(preventAgentWheel).not.toHaveBeenCalled()
+
+    // 6. 用户点击接管（Take over）后，滚轮与点击恢复放行。
+    tools.takeOver('s1')
+    const preventAfterTakeOver = vi.fn()
+    view.webContents.emit(
+      'before-mouse-event',
+      { preventDefault: preventAfterTakeOver },
+      { type: 'mouseWheel', x: 120, y: 240 },
+    )
+    expect(preventAfterTakeOver).not.toHaveBeenCalled()
   })
 })
 
@@ -3089,5 +3217,156 @@ describe('built-in browser find and DevTools (#3601)', () => {
     // Read-only inspection (findInPage, DevTools) remains available.
     expect(views.findInPage('bot-work-1', 'hello')).toBeGreaterThan(0)
     expect(views.setDevTools('bot-work-1', 'docked')).toBe('docked')
+  })
+})
+
+describe('BrowserViews steady/uncover 零重复 Readback 生命周期', () => {
+  function makeDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>((r) => {
+      resolve = r
+    })
+    return { promise, resolve }
+  }
+
+  it('uncover 等待 tab.sizing 与两帧 rAF 后撤除遮罩，且全程不触发任何额外 capturePage', async () => {
+    vi.useFakeTimers()
+    try {
+      overlayCovers = true
+      const { views } = makeHarness()
+      views.setBounds('s1', TALL_PANE)
+      views.show('s1')
+      // 设定固定手机视口以启用仿真（tab.told 非空），触发 coverPage/uncover 路径。
+      views.setPageSize('s1', 'phone')
+      const navPromise = views.load('s1', 'http://localhost:3000/steady-ok')
+      await vi.advanceTimersByTimeAsync(1_000)
+      await navPromise
+
+      const view = createdViews[0]!
+      const tabId = views.agentTab('s1')!
+      let captureCalls = 0
+      view.webContents.captureHandler = async () => {
+        captureCalls += 1
+        return { isEmpty: () => false, toDataURL: () => 'data:image/png;base64,COVER' }
+      }
+
+      // 拦截 cleanup('ok') 恢复视口时发出的 Emulation.setDeviceMetricsOverride，验证 uncover 会先等待 tab.sizing。
+      const sizingGate = makeDeferred<undefined>()
+      let overrideCalls = 0
+      view.webContents.debugger.commandHandler = (method) => {
+        if (method === 'Emulation.setDeviceMetricsOverride') {
+          overrideCalls += 1
+          return sizingGate.promise
+        }
+        return undefined
+      }
+
+      const rafGate = makeDeferred<boolean>()
+      let rafScripts = 0
+      view.webContents.executeHandler = (script) => {
+        if (script.includes('requestAnimationFrame')) {
+          rafScripts += 1
+          return rafGate.promise
+        }
+        return Promise.resolve(true)
+      }
+
+      const result = await views.steady(tabId, async () => 'shot-ok')
+      expect(result).toBe('shot-ok')
+      expect(overlayShowStillCalls).toHaveLength(1)
+      expect(captureCalls).toBe(1)
+      expect(overrideCalls).toBe(1)
+      // tab.sizing 尚未完成前，不会触发 rAF，更不会提前撤除遮罩。
+      expect(rafScripts).toBe(0)
+      expect(overlayDropStillCalls).toHaveLength(0)
+
+      sizingGate.resolve(undefined)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(rafScripts).toBe(1)
+      expect(overlayDropStillCalls).toHaveLength(0)
+
+      rafGate.resolve(true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(overlayDropStillCalls).toHaveLength(1)
+      // 整个 uncover 过程 0 次额外 GPU Readback（capturePage 总计仅 coverPage 调用过 1 次）。
+      expect(captureCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('rAF 挂起时在 COVER_UNCOVER_TIMEOUT_MS 超时后兜底撤除遮罩，且并发 steady 正确维护引用计数', async () => {
+    vi.useFakeTimers()
+    try {
+      overlayCovers = true
+      const { views } = makeHarness()
+      views.setBounds('s1', TALL_PANE)
+      views.show('s1')
+      views.setPageSize('s1', 'phone')
+      const navPromise = views.load('s1', 'http://localhost:3000/steady-timeout')
+      await vi.advanceTimersByTimeAsync(1_000)
+      await navPromise
+
+      const view = createdViews[0]!
+      const tabId = views.agentTab('s1')!
+      let captureCalls = 0
+      view.webContents.captureHandler = async () => {
+        captureCalls += 1
+        return { isEmpty: () => false, toDataURL: () => 'data:image/png;base64,COVER' }
+      }
+      // 模拟 rAF 永不回调。
+      view.webContents.executeHandler = () => new Promise(() => {})
+
+      const firstCapture = makeDeferred<string>()
+      const secondCapture = makeDeferred<string>()
+      const p1 = views.steady(tabId, () => firstCapture.promise)
+      // 等待首个 steady 完成 coverPage 建立静态遮罩，随后并发启动第二个 steady 复用同一遮罩。
+      await vi.advanceTimersByTimeAsync(0)
+      const p2 = views.steady(tabId, () => secondCapture.promise)
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(overlayShowStillCalls).toHaveLength(1)
+      expect(captureCalls).toBe(1)
+
+      // 首个截图结束时仍有并发截图运行，不应撤除遮罩。
+      firstCapture.resolve('a')
+      expect(await p1).toBe('a')
+      await vi.advanceTimersByTimeAsync(COVER_UNCOVER_TIMEOUT_MS + 50)
+      expect(overlayDropStillCalls).toHaveLength(0)
+
+      // 第二个截图结束后进入 uncover，并在超时阈值内兜底撤除遮罩。
+      secondCapture.resolve('b')
+      expect(await p2).toBe('b')
+      await vi.advanceTimersByTimeAsync(COVER_UNCOVER_TIMEOUT_MS - 10)
+      expect(overlayDropStillCalls).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(20)
+      expect(overlayDropStillCalls).toHaveLength(1)
+      expect(captureCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('主窗口进入与退出 HTML 全屏时暂隐并无损恢复页面视图与内嵌 DevTools', () => {
+    const { views, fakeWindow } = makeHarness()
+    views.setBounds('s1', { x: 0, y: 40, width: 800, height: 360, radius: 0 })
+    views.show('s1')
+    views.navigate('s1', 'http://localhost:5173/app')
+    const pageView = createdViews[0]!
+
+    expect(views.setDevTools('s1', 'docked')).toBe('docked')
+    const dtView = createdViews[1]!
+    views.setDevToolsBounds('s1', { x: 0, y: 400, width: 800, height: 240, radius: 10 })
+    expect(pageView.visible).toBe(true)
+    expect(dtView.visible).toBe(true)
+
+    // 进入 HTML 全屏后暂隐页面与内嵌 DevTools，退出全屏后按原状态恢复。
+    views.setHtmlFullscreen(fakeWindow as never, true)
+    expect(pageView.visible).toBe(false)
+    expect(dtView.visible).toBe(false)
+
+    views.setHtmlFullscreen(fakeWindow as never, false)
+    expect(pageView.visible).toBe(true)
+    expect(dtView.visible).toBe(true)
   })
 })

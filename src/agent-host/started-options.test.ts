@@ -163,4 +163,95 @@ describe('started-options service_tier and unranked mode helpers (#3089, #3460)'
     }
     expect(unrankedModesOf(ambiguous)).toBeNull()
   })
+
+  it('将 noLevels 模型标记为无可用思考等级并拒绝显式传入 effort', () => {
+    const agyOpts: AgentOptions = {
+      agentId: 'antigravity',
+      config: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'gemini-4-neon',
+          choices: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          value: 'high',
+          choices: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ],
+      levels: {},
+      noLevels: ['gemini-pro-orchestrator-neon'],
+      remembered: {},
+      observedAt: 1,
+    }
+
+    expect(offered(agyOpts).models).toEqual([
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'high'] },
+      { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', efforts: [] },
+    ])
+
+    // 未显式传 effort 时，继承的 thought_level 会被自动剥离。
+    expect(
+      pickedValues(
+        agyOpts,
+        { model: 'gemini-4-neon', thought_level: 'high' },
+        { model: 'gemini-pro-orchestrator-neon' },
+        { id: 'antigravity', name: 'Google Antigravity' },
+      ),
+    ).toEqual({ values: { model: 'gemini-pro-orchestrator-neon' } })
+
+    // 显式指定 effort 时直接报错提示不要传 effort。
+    const invalid = pickedValues(
+      agyOpts,
+      {},
+      { model: 'gemini-pro-orchestrator-neon', effort: 'high' },
+      { id: 'antigravity', name: 'Google Antigravity' },
+    )
+    expect('error' in invalid && invalid.error).toContain('offers no choice of effort')
+  })
+
+  it('does not treat context_window model_config selects as speed service_tier (#4321)', () => {
+    const cbOpts: AgentOptions = {
+      agentId: 'codebuddy',
+      config: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'glm-5.3-flash',
+          choices: [{ value: 'glm-5.3-flash', name: 'GLM-5.3 Flash' }],
+        },
+        {
+          id: 'context_window',
+          name: 'Context',
+          category: 'model_config',
+          type: 'select',
+          value: '300000',
+          choices: [
+            { value: '300000', name: '300K' },
+            { value: '1000000', name: '1M' },
+          ],
+        },
+      ],
+      levels: {},
+      remembered: {},
+      observedAt: 1,
+    }
+    expect(offeredServiceTierMeta(cbOpts)).toBeNull()
+    expect(offeredServiceTiers(cbOpts)).toBeNull()
+    expect(offered(cbOpts).serviceTiers).toBeNull()
+  })
 })

@@ -45,7 +45,7 @@ import { cn } from '@renderer/lib/utils'
 import { useSameList } from '@renderer/lib/use-same-list'
 import { useFleetSidebarSummary } from '@renderer/stores/fleet-updates'
 import { loadProjectRepositories } from '@renderer/stores/git'
-import { isMultiRepoProject } from '@renderer/stores/project-repos'
+import { isMultiRepoProject, isProjectRepository } from '@renderer/stores/project-repos'
 import { isAway, shownHosts, useOtherHost, useOtherHosts } from '@renderer/stores/hosts'
 import { useInsecureState } from '@renderer/stores/insecure-notice'
 import {
@@ -107,8 +107,10 @@ import { AddProjectButton, HostAddButton } from './add-project'
 import { ArchiveProjectDialog } from './archive-project'
 import { EditProjectDialog } from './edit-project'
 import { BotsGroup, HostBots } from './bot-group'
-import { HostEmpty, HostHeading, NeedsYouGroup } from './host-groups'
+import { HostEmpty, HostHeading, HostStateText, NeedsYouGroup } from './host-groups'
 import { useHostLabel } from './host-label'
+import { RemoteHostPill } from './host-pill'
+import { resolveRemoteHostPill, showsHostAcrossHosts } from './host-pill-model'
 import { ImportSessionsDialog } from './import-sessions'
 import { InsecureCard } from './insecure-card'
 import { RemoteOfferCard } from './remote-offer-card'
@@ -163,7 +165,6 @@ export function SidebarList() {
     () => others.filter((host) => isAway(host.connection)).map((host) => host.id),
     [others],
   )
-  const scratch = useHasNoProjectSessions(null)
   // The list has one Tab stop, chosen from the store so a hidden shown row leaves it to a header.
   const stopKey = useSessionsStore((s) =>
     tabStopKey(
@@ -227,8 +228,7 @@ export function SidebarList() {
         ) : hosts ? (
           <>
             <NeedsYouGroup hosts={hosts} away={away} />
-            {/* With one host shown its Bots have a group of their own; with several, each host
-                lists its own. */}
+            {/* 仅选中单台主机时，Bots 独立成组且项目区隐藏冗余主机头，直接回退为标准 Projects 分组。 */}
             {hosts.length === 1 && (
               <BotsGroup hostId={hosts[0]} away={hosts[0] !== null && away.includes(hosts[0])} />
             )}
@@ -243,27 +243,37 @@ export function SidebarList() {
               onArchive={archiveProject}
               onRemove={removeProject}
             />
-            <SortableList
-              className="kettu-side-hosts"
-              onMove={(from, to) => moveHost(hosts, from, to)}
-              onPress={toggleGroup}
-            >
-              {hosts.map((hostId, index) => (
-                <HostSection
-                  key={hostId ?? THIS_COMPUTER}
-                  hostId={hostId}
-                  index={index}
-                  movable={hosts.length > 1}
-                  withBots={hosts.length > 1}
-                  projects={visibleProjects}
-                  stop={stop}
-                  onEdit={editProject}
-                  onImport={importSessions}
-                  onArchive={archiveProject}
-                  onRemove={removeProject}
-                />
-              ))}
-            </SortableList>
+            {hosts.length === 1 ? (
+              <SingleHostProjects
+                hostId={hosts[0]}
+                projects={visibleProjects}
+                stop={stop}
+                onEdit={editProject}
+                onImport={importSessions}
+                onArchive={archiveProject}
+                onRemove={removeProject}
+              />
+            ) : (
+              <SortableList
+                className="kettu-side-hosts"
+                onMove={(from, to) => moveHost(hosts, from, to)}
+                onPress={toggleGroup}
+              >
+                {hosts.map((hostId, index) => (
+                  <HostSection
+                    key={hostId ?? THIS_COMPUTER}
+                    hostId={hostId}
+                    index={index}
+                    projects={visibleProjects}
+                    stop={stop}
+                    onEdit={editProject}
+                    onImport={importSessions}
+                    onArchive={archiveProject}
+                    onRemove={removeProject}
+                  />
+                ))}
+              </SortableList>
+            )}
           </>
         ) : (
           <>
@@ -277,33 +287,15 @@ export function SidebarList() {
               onArchive={archiveProject}
               onRemove={removeProject}
             />
-            <div className="ui-as-side__group" role="group" aria-label={t('nav.projects')}>
-              <div className="ui-as-side__label kettu-projects-label">
-                <span>{t('nav.projects')}</span>
-                <AddProjectButton />
-              </div>
-              {visibleProjects.length === 0 && !scratch && (
-                <span className="ui-as-side__empty">{t('nav.empty')}</span>
-              )}
-              {!noProjectPinned(noProjects, null) && (
-                <ProjectGroup
-                  project={null}
-                  stop={stop}
-                  onEdit={editProject}
-                  onImport={importSessions}
-                  onArchive={archiveProject}
-                  onRemove={removeProject}
-                />
-              )}
-              <ProjectList
-                projects={visibleProjects}
-                stop={stop}
-                onEdit={editProject}
-                onImport={importSessions}
-                onArchive={archiveProject}
-                onRemove={removeProject}
-              />
-            </div>
+            <SingleHostProjects
+              hostId={null}
+              projects={visibleProjects}
+              stop={stop}
+              onEdit={editProject}
+              onImport={importSessions}
+              onArchive={archiveProject}
+              onRemove={removeProject}
+            />
           </>
         )}
       </div>
@@ -410,12 +402,86 @@ function ProjectList({
   )
 }
 
-/** A host's heading, its No project group and its projects' folders. */
+/**
+ * 单主机视图（无其他主机，或筛选为指定单台电脑）下的项目分组：
+ * 隐藏冗余主机标题，直接展示标准 Projects 标题行；远端主机非在线时右侧以轻量状态文本替代添加按钮。
+ */
+function SingleHostProjects({
+  hostId,
+  projects,
+  stop,
+  onEdit,
+  onImport,
+  onArchive,
+  onRemove,
+}: {
+  hostId: string | null
+  projects: readonly Project[]
+  stop: SidebarTabStop | null
+  onEdit: (project: Project) => void
+  onImport: (project: Project) => void
+  onArchive: (project: Project) => void
+  onRemove: (project: Project) => void
+}) {
+  const { t } = useTranslation('sidebar')
+  const remoteHost = useOtherHost(hostId)
+  const away = isAway(remoteHost?.connection ?? null)
+  const own = useMemo(
+    () => projects.filter((project) => hostOfPath(project.path) === hostId),
+    [projects, hostId],
+  )
+  const scratch = useHasNoProjectSessions(hostId)
+  const pinned = useProjectsStore((s) => noProjectPinned(s.noProjects, hostId))
+  const showState = remoteHost !== null && remoteHost.connection.state !== 'online'
+  return (
+    <div className="ui-as-side__group" role="group" aria-label={t('nav.projects')}>
+      <div className="ui-as-side__label kettu-projects-label">
+        <span>{t('nav.projects')}</span>
+        {showState ? (
+          <span className="kettu-projects-state">
+            <HostStateText host={remoteHost} />
+          </span>
+        ) : (
+          !away && <AddProjectButton hostId={hostId} />
+        )}
+      </div>
+      {own.length === 0 &&
+        !scratch &&
+        (hostId === null ? (
+          <span className="ui-as-side__empty">{t('nav.empty')}</span>
+        ) : (
+          <HostEmpty />
+        ))}
+      {!pinned && (
+        <ProjectGroup
+          project={null}
+          stop={stop}
+          onEdit={onEdit}
+          onImport={onImport}
+          onArchive={onArchive}
+          onRemove={onRemove}
+          hostId={hostId}
+          away={away}
+        />
+      )}
+      <ProjectList
+        projects={own}
+        stop={stop}
+        onEdit={onEdit}
+        onImport={onImport}
+        onArchive={onArchive}
+        onRemove={onRemove}
+        hostId={hostId}
+        away={away}
+      />
+    </div>
+  )
+}
+
+/** 多机视图下某台主机的完整分组（含可折叠主机头、该机 Bots、无项目组与项目列表）。 */
 function HostSection({
   hostId,
   index,
-  movable,
-  withBots,
   projects,
   stop,
   onEdit,
@@ -425,9 +491,6 @@ function HostSection({
 }: {
   hostId: string | null
   index: number
-  movable: boolean
-  /** Every host is shown, so the host lists its Bots over its projects. */
-  withBots: boolean
   projects: readonly Project[]
   stop: SidebarTabStop | null
   onEdit: (project: Project) => void
@@ -442,12 +505,12 @@ function HostSection({
   const key = hostGroup(hostId)
   const open = useViewStore((s) => !s.collapsedProjects[key])
   const label = useHostLabel(hostId)
-  const hasBots = useBotsStore((s) => withBots && botsOn(s.byId, s.homes, hostId).length > 0)
+  const hasBots = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length > 0)
   return (
     <SortableGroup
       id={key}
       index={index}
-      disabled={!movable}
+      disabled={false}
       as="section"
       label={label}
       className="ui-as-side__group"
@@ -462,16 +525,11 @@ function HostSection({
               onToggle={() => toggleGroup(key)}
               handleRef={handleRef}
             />
-            {!away &&
-              (withBots ? (
-                <HostAddButton hostId={hostId} hostName={label} />
-              ) : (
-                <AddProjectButton hostId={hostId} />
-              ))}
+            {!away && <HostAddButton hostId={hostId} hostName={label} />}
           </div>
           {open && (
             <>
-              {withBots && <HostBots hostId={hostId} away={away} />}
+              <HostBots hostId={hostId} away={away} />
               {!pinned && (
                 <ProjectGroup
                   project={null}
@@ -541,7 +599,14 @@ function ProjectGroup({
     () => (project ? projectNameHints(visibleProjects).get(project.path) : undefined),
     [visibleProjects, project],
   )
-  const hostName = useHostLabel(hostId)
+  const remoteHost = useOtherHost(hostId)
+  // 多机置顶项目与置顶会话保持一致：本机免标，仅远端展示 OS 图标轻胶囊。
+  const remoteHostPill = resolveRemoteHostPill({
+    showHost,
+    hostId,
+    remoteHost,
+    away,
+  })
   const open = useViewStore((s) => !s.collapsedProjects[key])
   const allShown = useViewStore((s) => !!s.allRowsShown[key])
   const shownId = useViewStore((s) =>
@@ -649,7 +714,7 @@ function ProjectGroup({
   const newLabel = project ? t('project.newSessionIn', { name }) : t('project.newSessionNoProject')
   const canStart = !project?.missing && !away
   const hasEndContent =
-    showHost ||
+    Boolean(remoteHostPill) ||
     (multiRepo && Boolean(project)) ||
     Boolean(folderSummary && hasSessionIndicator(folderSummary.row, null))
 
@@ -683,7 +748,12 @@ function ProjectGroup({
       {!project ? (
         <Glyph icon={NO_PROJECT_ICON} />
       ) : (
-        <ProjectMark icon={project.icon} open={open} />
+        <ProjectMark
+          icon={project.icon}
+          open={open}
+          repo={isProjectRepository(project)}
+          folderSize={18}
+        />
       )}
       <span className="ui-as-side__text">
         {name}
@@ -697,14 +767,15 @@ function ProjectGroup({
         <Glyph icon={ArrowRight01Icon} size={13} />
       </span>
       <RowEnd empty={!hasEndContent}>
-        {showHost && (
-          <span className="max-w-24 truncate text-[12px] font-normal text-(--faint)">
-            {hostName}
-          </span>
-        )}
+        {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
         {multiRepo && project && <ProjectRepoSummaryBadge project={project} />}
         {folderSummary && (
-          <SessionIndicator status={folderSummary.row} expiring={null} label={folderLabel} />
+          <SessionIndicator
+            status={folderSummary.row}
+            expiring={null}
+            label={folderLabel}
+            collapseEmpty={Boolean(remoteHostPill) || (multiRepo && Boolean(project))}
+          />
         )}
       </RowEnd>
     </button>
@@ -1134,6 +1205,7 @@ function PinnedGroup({
     [folders, localNoProject?.pinnedProjectOrder],
   )
   if (rows.length === 0 && folders.length === 0) return null
+  const showHost = showsHostAcrossHosts(hosts)
   const toggle = () => toggleGroup(PINNED_GROUP)
   const tabStopId = stop?.kind === 'session' ? stop.id : null
   const showSortControl = canSort && rows.length > 0
@@ -1230,7 +1302,7 @@ function PinnedGroup({
                         onRemove={onRemove}
                         hostId={hostId}
                         away={hostId !== null && away?.includes(hostId)}
-                        showHost={!!hosts}
+                        showHost={showHost}
                         handleRef={handleRef}
                       />
                     )}
@@ -1247,7 +1319,7 @@ function PinnedGroup({
                     key={row.id}
                     row={row}
                     tabStopId={tabStopId}
-                    showHost={!!hosts}
+                    showHost={showHost}
                     sortGroupKey={canSort && rows.length > 1 ? PINNED_GROUP : undefined}
                   />
                 ))}

@@ -16,6 +16,7 @@ import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { css as securityCss } from '@renderer/components/affect/settings-security'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { errorMessage } from '@renderer/lib/host'
+import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
 import { LIMIT_FILL, LIMIT_TEXT, type LimitLevel } from '@renderer/lib/plan-limit'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
@@ -40,13 +41,16 @@ export function ControlError({ error, wrap }: { error: string | null; wrap?: boo
   )
 }
 
+const SECURITY_STYLES: readonly PersistentStyleSheet[] = [
+  { id: 'ui-settings-security', css: securityCss },
+]
+
+const BUTTON_STYLES: readonly PersistentStyleSheet[] = [{ id: 'ui-button-clean', css: buttonCss }]
+
 /** The settings' own sheet, for a control drawn outside the Settings modal, as in the thread. */
 function SecurityStyles() {
-  return (
-    <style href="ui-settings-security" precedence="default">
-      {securityCss}
-    </style>
-  )
+  usePersistentStyles(SECURITY_STYLES)
+  return null
 }
 
 /** A switch as affectUI's settings draw it: the blue square one. */
@@ -125,38 +129,38 @@ export function SetButton({ variant = 'secondary', size = 'md', ...props }: Butt
   return <Button variant={variant} size={size} {...props} />
 }
 
-/** A link that opens elsewhere, drawn as the row's button: affectUI's Button has no link form. */
+/** 以设置行按钮样式渲染的外部跳转链接（affectUI 的 Button 不直接提供链接形态）。 */
 export function LinkButton({
   href,
   icon,
+  variant = 'secondary',
+  size = 'md',
   children,
 }: {
   href: string
   icon?: ReactNode
+  variant?: ButtonProps['variant']
+  size?: ButtonProps['size']
   children: ReactNode
 }) {
+  usePersistentStyles(BUTTON_STYLES)
   return (
-    <>
-      <style href="ui-button-clean" precedence="default">
-        {buttonCss}
-      </style>
-      <a
-        href={href}
-        target="_blank"
-        rel="noreferrer"
-        className="ui-buttonc"
-        data-variant="secondary"
-        data-size="md"
-        data-icon-left={icon ? '' : undefined}
-      >
-        {icon && (
-          <span className="ui-buttonc__icon" aria-hidden="true">
-            {icon}
-          </span>
-        )}
-        <span className="ui-buttonc__label">{children}</span>
-      </a>
-    </>
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="ui-buttonc"
+      data-variant={variant}
+      data-size={size}
+      data-icon-left={icon ? '' : undefined}
+    >
+      {icon && (
+        <span className="ui-buttonc__icon" aria-hidden="true">
+          {icon}
+        </span>
+      )}
+      <span className="ui-buttonc__label">{children}</span>
+    </a>
   )
 }
 

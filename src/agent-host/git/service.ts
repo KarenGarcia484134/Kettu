@@ -10,11 +10,17 @@ import {
   GITHUB_STACK_URL,
   githubReferenceOf,
   isRepositoryName,
+  type BranchGraphPage,
+  type BranchList,
   type ChangedFile,
+  type CommitDetails,
+  type FileDiff,
   type GitOperation,
+  type GitRemote,
   type GitStatus,
   type GitTools,
   type IssueLookup,
+  type LogCommit,
   type PullRequest,
   type PullRequestStackLookup,
   type PullRequestState,
@@ -32,12 +38,12 @@ import type {
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { logText } from '../localized-error'
-import { readBranches, readRemoteBranches, readRemotes } from './branches'
-import { createCoalescer } from './coalesce'
+import { readBranches, readRemoteBranches, readRemotes, remotesFromConfigEntries } from './branches'
+import { createCoalescer, type Coalescer } from './coalesce'
 import { readCommitContext } from './commit-context'
 import { readPullRequestContext } from './pull-request-context'
 import { readChanges, readCommitDetails, readFileDiff, readIncoming } from './details'
-import { readBranchGraph } from './graph'
+import { normalizeBranchGraphOptions, readBranchGraph } from './graph'
 import { canChangeRepository, computeGitEvents, listNewCommits } from './events'
 import { CommandError, createExec, failureText, FETCH_TIMEOUT_MS, type Exec } from './exec'
 import {
@@ -68,8 +74,14 @@ import { readUnpushedTags } from './push-tags'
 import { createReferenceWatcher, REFERENCE_REFRESH_MS } from './references'
 import { checkStarred, starRepository } from './star'
 import { createRepositorySummaries } from './repositories'
-import { createRepoCache, emptyStatus, readStatus, type RepoCache } from './status'
-import { createGitDirWatchPool, type GitDirWatch, type WatchFn } from './watch'
+import {
+  createRepoCache,
+  emptyStatus,
+  readCachedConfig,
+  readStatus,
+  type RepoCache,
+} from './status'
+import { createGitDirWatchPool, type GitDirChange, type GitDirWatch, type WatchFn } from './watch'
 
 export interface GitServiceOptions {
   /** Replaces the process runner. */
@@ -80,6 +92,15 @@ export interface GitServiceOptions {
 }
 
 const PULL_REQUEST_MIN_INTERVAL_MS = 30_000
+/** gh 轮询连续失败时的基础与上限指数退避时长（毫秒）。 */
+const GH_POLL_FAILURE_BASE_MS = 60_000
+const GH_POLL_FAILURE_MAX_MS = 10 * 60_000
+/** knownPullRequest 同步只读查询触发后台补拉时的最大并发数，防止 500+ 会话列表瞬发 gh 风暴。 */
+const MAX_KNOWN_PR_BACKGROUND_LOADS = 2
+/** 纯文件编辑工具结束后的 git status 合并防抖窗口（毫秒）。 */
+const EDIT_TOOL_REFRESH_DEBOUNCE_MS = 1_500
+/** 项目无人 retain 后的空闲状态驱逐延迟（毫秒），释放已销毁 worktree 缓存与 Map 条目。 */
+const IDLE_PROJECT_EVICT_MS = 5 * 60_000
 const PULL_REQUEST_CACHE_MS = 5 * 60_000
 const PULL_REQUEST_CACHE_SIZE = 200
 const REFERENCE_SEARCH_CACHE_MS = 5 * 60_000
@@ -92,6 +113,13 @@ const BACKGROUND_FETCH_INTERVAL_MS = 5 * 60_000
 const AUTOFIX_POLL_MIN_MS = 10_000
 const AUTOFIX_POLL_MAX_MS = 20_000
 const AUTOFIX_MAX_FAILED_LOG_RUNS = 5
+/** watcher 活跃且双纪元未变时，status/changes 的短时新鲜度复用窗口（毫秒）。 */
+const STATUS_FRESH_MS = 800
+/** 不可变提交详情与历史文件 diff 的有界 LRU 缓存上限。 */
+const COMMIT_CACHE_SIZE = 64
+const FILE_DIFF_CACHE_SIZE = 64
+const GRAPH_CACHE_SIZE = 16
+const HEX_40_RE = /^[0-9a-f]{40}$/i
 // A tool call that never ended, such as one of a crashed agent, stops blocking attribution.
 const STALE_CALL_MS = 30 * 60_000
 const EMPTY_BRANCH_PULL_REQUESTS: ReadonlyMap<string, BranchPullRequest> = new Map()
@@ -135,7 +163,15 @@ interface ProjectState {
   /** Tells apart edits that leave `status` the same; see `readStatus`. */
   fingerprint: string
   seq: number
-  refresher: { request(): Promise<Snapshot> }
+  /** 引用纪元：HEAD/refs/packed-refs/FETCH_HEAD/MERGE_HEAD/REBASE_HEAD/写操作/状态观测变更时递增。 */
+  refsEpoch: number
+  /** 工作区纪元：工作区文件、.git/index、toolCallEnded、turnEnded、写操作变更时递增。 */
+  worktreeEpoch: number
+  /** 最近一次成功 status 落库的时间戳与对应双纪元。 */
+  statusAt: number
+  statusRefsEpoch: number
+  statusWorktreeEpoch: number
+  refresher: Coalescer<Snapshot>
   retainers: Set<string>
   watcher: GitDirWatch | null
   watcherGitDir: string | null
@@ -143,6 +179,26 @@ interface ProjectState {
   fetching: Promise<GitOperation> | null
   /** The pull, push or publish that is running; one at a time. */
   operation: Promise<unknown> | null
+  /** 只读 RPC 的并发去重与有界缓存。 */
+  commitLoads: Map<string, Promise<CommitDetails>>
+  commitCache: Map<string, CommitDetails>
+  fileDiffLoads: Map<string, Promise<FileDiff>>
+  fileDiffCache: Map<string, FileDiff>
+  changesLoads: Map<string, Promise<ChangedFile[]>>
+  changesCache: {
+    seq: number
+    fingerprint: string
+    refsEpoch: number
+    worktreeEpoch: number
+    at: number
+    files: ChangedFile[]
+  } | null
+  branchesLoads: Map<string, Promise<BranchList>>
+  branchesCache: { refsEpoch: number; configSignature: string; value: BranchList } | null
+  graphLoads: Map<string, Promise<BranchGraphPage>>
+  graphCache: { refsEpoch: number; pages: Map<string, BranchGraphPage> }
+  incomingLoads: Map<string, Promise<LogCommit[]>>
+  incomingCache: { refsEpoch: number; entries: Map<string, LogCommit[]> }
   calls: Map<string, ToolCall>
   /** The last snapshot that tool call comparisons have already accounted for. */
   baseline: Snapshot | null
@@ -151,9 +207,15 @@ interface ProjectState {
   pullRequest: { branch: string | null; value: PullRequest | null } | null
   announcedPullRequest: PullRequest | null
   branchPullRequests: ReadonlyMap<string, BranchPullRequest>
-  poller: { request(): Promise<void> }
+  poller: Coalescer<void>
   lastPollAt: number
   pollTimer: ReturnType<typeof setTimeout> | null
+  /** gh 轮询连续失败次数，用于指数退避，任一成功周期后归零。 */
+  pollFailures: number
+  /** 纯文件编辑工具触发的延迟刷新计时器。 */
+  editRefreshTimer: ReturnType<typeof setTimeout> | null
+  /** 无人 retain 后的空闲驱逐计时器。 */
+  evictTimer: ReturnType<typeof setTimeout> | null
   logged: Map<string, string>
 }
 
@@ -184,6 +246,40 @@ function sameStatus(a: GitStatus, b: GitStatus): boolean {
 
 function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  if (!cache.has(key)) return undefined
+  const value = cache.get(key)!
+  cache.delete(key)
+  cache.set(key, value)
+  return value
+}
+
+function lruSet<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
+  cache.delete(key)
+  cache.set(key, value)
+  while (cache.size > limit) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
+
+function hasObservedRefsChange(previous: GitStatus | null, next: GitStatus): boolean {
+  if (previous === null) return false
+  return (
+    previous.head.oid !== next.head.oid ||
+    previous.head.branch !== next.head.branch ||
+    previous.head.detached !== next.head.detached ||
+    previous.upstream?.name !== next.upstream?.name ||
+    previous.upstream?.ahead !== next.upstream?.ahead ||
+    previous.upstream?.behind !== next.upstream?.behind ||
+    previous.lastFetchedAt !== next.lastFetchedAt ||
+    previous.remote?.name !== next.remote?.name ||
+    previous.remote?.url !== next.remote?.url ||
+    !sameJson(previous.operation, next.operation)
+  )
 }
 
 const messageOf = logText
@@ -217,6 +313,12 @@ export function createGitService(
   const pending = new Set<Promise<unknown>>()
   const pullRequestCache = new Map<string, { at: number; value: PullRequest }>()
   const pullRequestLoads = new Map<string, Promise<PullRequest>>()
+  /** 按 GitHub owner/repo 聚合的分支 PR 列表短期缓存与单飞请求，避免多 worktree 重复调用 gh pr list。 */
+  const branchListCache = new Map<string, { at: number; value: Map<string, BranchPullRequest> }>()
+  const branchListLoads = new Map<
+    string,
+    Promise<Awaited<ReturnType<typeof listBranchPullRequests>>>
+  >()
   const issueCache = new Map<string, { at: number; value: IssueLookup }>()
   const issueLoads = new Map<string, Promise<IssueLookup>>()
   const stackCache = new Map<string, { at: number; value: PullRequestStackLookup }>()
@@ -495,6 +597,11 @@ export function createGitService(
       status: null,
       fingerprint: '',
       seq: 0,
+      refsEpoch: 0,
+      worktreeEpoch: 0,
+      statusAt: 0,
+      statusRefsEpoch: -1,
+      statusWorktreeEpoch: -1,
       refresher: createCoalescer(() => track(runRefresh(created))),
       retainers: new Set(),
       watcher: null,
@@ -502,6 +609,18 @@ export function createGitService(
       watcherStarting: false,
       fetching: null,
       operation: null,
+      commitLoads: new Map(),
+      commitCache: new Map(),
+      fileDiffLoads: new Map(),
+      fileDiffCache: new Map(),
+      changesLoads: new Map(),
+      changesCache: null,
+      branchesLoads: new Map(),
+      branchesCache: null,
+      graphLoads: new Map(),
+      graphCache: { refsEpoch: -1, pages: new Map() },
+      incomingLoads: new Map(),
+      incomingCache: { refsEpoch: -1, entries: new Map() },
       calls: new Map(),
       baseline: null,
       reportedPullRequests: new Set(),
@@ -511,6 +630,9 @@ export function createGitService(
       poller: createCoalescer(() => track(runPoll(created))),
       lastPollAt: 0,
       pollTimer: null,
+      pollFailures: 0,
+      editRefreshTimer: null,
+      evictTimer: null,
       logged: new Map(),
     }
     projects.set(key, created)
@@ -635,29 +757,78 @@ export function createGitService(
 
   // Status
 
+  function dedupeInFlight<T>(
+    loads: Map<string, Promise<T>>,
+    key: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const existing = loads.get(key)
+    if (existing) return existing
+    const promise = track(run()).finally(() => {
+      if (loads.get(key) === promise) loads.delete(key)
+    })
+    loads.set(key, promise)
+    return promise
+  }
+
+  function bumpRefsEpoch(state: ProjectState): void {
+    const active = resolveState(state)
+    active.refsEpoch += 1
+    active.branchesCache = null
+    if (active.graphCache.pages.size > 0) active.graphCache.pages.clear()
+    active.graphCache.refsEpoch = -1
+    if (active.incomingCache.entries.size > 0) active.incomingCache.entries.clear()
+    active.incomingCache.refsEpoch = -1
+  }
+
+  function bumpWorktreeEpoch(state: ProjectState): void {
+    const active = resolveState(state)
+    active.worktreeEpoch += 1
+    active.changesCache = null
+  }
+
+  function isStatusFresh(state: ProjectState): boolean {
+    return (
+      state.status !== null &&
+      !state.status.stale &&
+      state.watcher?.alive === true &&
+      state.statusRefsEpoch === state.refsEpoch &&
+      state.statusWorktreeEpoch === state.worktreeEpoch &&
+      now() - state.statusAt < STATUS_FRESH_MS
+    )
+  }
+
   function snapshotOf(state: ProjectState): Snapshot | null {
     return state.status ? { status: state.status, seq: state.seq } : null
   }
 
   async function runRefresh(state: ProjectState): Promise<Snapshot> {
+    const current = resolveState(state)
+    const startRefsEpoch = current.refsEpoch
+    const startWorktreeEpoch = current.worktreeEpoch
+    const watcherAlive = current.watcher?.alive === true
     let next: GitStatus
-    let fingerprint = state.fingerprint
+    let fingerprint = current.fingerprint
+    let failed = false
     try {
       const read = await readStatus({
-        projectPath: state.projectPath,
+        projectPath: current.projectPath,
         exec,
-        cache: state.cache,
+        cache: current.cache,
         now,
+        refsEpoch: startRefsEpoch,
+        watcherAlive,
       })
       next = read.status
       fingerprint = read.fingerprint
-      logChange(state, 'status', 'warn', null)
+      logChange(current, 'status', 'warn', null)
     } catch (error) {
       if (disposed)
-        return snapshotOf(state) ?? { status: emptyStatus(state.projectPath, now()), seq: 0 }
-      next = failedStatus(state, error)
+        return snapshotOf(current) ?? { status: emptyStatus(current.projectPath, now()), seq: 0 }
+      failed = true
+      next = failedStatus(current, error)
     }
-    return commitStatus(state, next, fingerprint)
+    return commitStatus(current, next, fingerprint, startRefsEpoch, startWorktreeEpoch, failed)
   }
 
   function failedStatus(state: ProjectState, error: unknown): GitStatus {
@@ -668,8 +839,16 @@ export function createGitService(
     return { ...emptyStatus(state.projectPath, now()), stale: !missing }
   }
 
-  function commitStatus(state: ProjectState, next: GitStatus, fingerprint: string): Snapshot {
-    let target = resolveState(state)
+  function commitStatus(
+    state: ProjectState,
+    next: GitStatus,
+    fingerprint: string,
+    startRefsEpoch: number,
+    startWorktreeEpoch: number,
+    failed: boolean,
+  ): Snapshot {
+    const original = resolveState(state)
+    let target = original
     let addedAliases: string[] = []
     if (next.repo) {
       const adopted = adoptRepositoryRoot(target, next.repo.root)
@@ -679,9 +858,38 @@ export function createGitService(
       repoStates.delete(target.repoRootKey)
       target.repoRootKey = null
     }
+    const effectiveStartRefs = target === original ? startRefsEpoch : target.refsEpoch
+    const effectiveStartWorktree = target === original ? startWorktreeEpoch : target.worktreeEpoch
     const normalized = statusFor(next, target.projectPath)
     const previous = target.status
     const edited = fingerprint !== target.fingerprint
+    const refsChanged = !failed && hasObservedRefsChange(previous, normalized)
+    const worktreeChanged =
+      !failed && previous !== null && (edited || !sameJson(previous.changes, normalized.changes))
+
+    if (refsChanged) {
+      if (target.refsEpoch === effectiveStartRefs) {
+        bumpRefsEpoch(target)
+        target.statusRefsEpoch = target.refsEpoch
+      } else {
+        target.statusRefsEpoch = effectiveStartRefs
+      }
+    } else {
+      target.statusRefsEpoch = effectiveStartRefs
+    }
+
+    if (worktreeChanged) {
+      if (target.worktreeEpoch === effectiveStartWorktree) {
+        bumpWorktreeEpoch(target)
+        target.statusWorktreeEpoch = target.worktreeEpoch
+      } else {
+        target.statusWorktreeEpoch = effectiveStartWorktree
+      }
+    } else {
+      target.statusWorktreeEpoch = effectiveStartWorktree
+    }
+
+    target.statusAt = failed ? 0 : now()
     target.status = normalized
     target.fingerprint = fingerprint
     target.seq += 1
@@ -698,15 +906,26 @@ export function createGitService(
     return snapshot
   }
 
-  function requestRefresh(state: ProjectState): Promise<Snapshot> {
-    return resolveState(state).refresher.request()
+  /** 只读加入刷新：若已有在途且无新失效，直接复用在途 Promise，不触发跟进轮。 */
+  function joinRefresh(state: ProjectState): Promise<Snapshot> {
+    return resolveState(state).refresher.joinOrRun()
+  }
+
+  /** 变更失效刷新：推进版本号，若已有在途则安排一轮跟进刷新。 */
+  function invalidateRefresh(state: ProjectState): Promise<Snapshot> {
+    return resolveState(state).refresher.invalidateAndRun()
   }
 
   function refreshInBackground(state: ProjectState): void {
-    background(requestRefresh(state))
+    background(invalidateRefresh(state))
   }
 
   // Watching
+
+  function applyWatcherDirty(state: ProjectState, change: GitDirChange): void {
+    if (change.refs) bumpRefsEpoch(state)
+    if (change.worktree) bumpWorktreeEpoch(state)
+  }
 
   function ensureWatcher(state: ProjectState, status: GitStatus): void {
     if (!status.repo) {
@@ -725,6 +944,7 @@ export function createGitService(
         commonDir,
         debounceMs: options.debounceMs,
         watch: options.watch,
+        onDirty: (change) => applyWatcherDirty(state, change),
         onChange: () => refreshInBackground(state),
         onError: (error) =>
           logChange(state, 'watch', 'warn', `Watching the git dir failed: ${error.message}`),
@@ -751,16 +971,89 @@ export function createGitService(
     state.watcherGitDir = null
   }
 
+  function clearEvictTimer(state: ProjectState): void {
+    if (state.evictTimer !== null) {
+      clearTimeout(state.evictTimer)
+      state.evictTimer = null
+    }
+  }
+
+  function clearEditRefreshTimer(state: ProjectState): void {
+    if (state.editRefreshTimer !== null) {
+      clearTimeout(state.editRefreshTimer)
+      state.editRefreshTimer = null
+    }
+  }
+
+  /** 清理非必要大缓存，降低已退出会话/已关闭 worktree 的常驻内存占用。 */
+  function clearHeavyCaches(state: ProjectState): void {
+    state.commitCache.clear()
+    state.fileDiffCache.clear()
+    state.changesCache = null
+    state.branchesCache = null
+    state.graphCache.pages.clear()
+    state.incomingCache.entries.clear()
+  }
+
+  /** 将已无订阅且空闲的 ProjectState 从注册表中回收，避免已删除 worktree 永久驻留。 */
+  function evictIfIdle(state: ProjectState): void {
+    const active = resolveState(state)
+    if (
+      disposed ||
+      active.retainers.size > 0 ||
+      active.operation !== null ||
+      active.fetching !== null ||
+      active.calls.size > 0
+    ) {
+      return
+    }
+    clearHeavyCaches(active)
+    active.logged.clear()
+    active.reportedPullRequests.clear()
+    for (const [key, entry] of projects) {
+      if (resolveState(entry) === active) projects.delete(key)
+    }
+    for (const [key, entry] of repoStates) {
+      if (resolveState(entry) === active) repoStates.delete(key)
+    }
+  }
+
+  function scheduleEditRefresh(state: ProjectState): void {
+    const active = resolveState(state)
+    if (disposed) return
+    clearEditRefreshTimer(active)
+    active.editRefreshTimer = setTimeout(() => {
+      active.editRefreshTimer = null
+      if (disposed) return
+      const current = resolveState(active)
+      bumpWorktreeEpoch(current)
+      refreshInBackground(current)
+    }, EDIT_TOOL_REFRESH_DEBOUNCE_MS)
+    active.editRefreshTimer.unref()
+  }
+
   function goLive(state: ProjectState): void {
     const active = resolveState(state)
+    clearEvictTimer(active)
     if (active.status?.repo) ensureWatcher(active, active.status)
-    background(requestRefresh(active).then(() => requestPoll(resolveState(active), false)))
+    // 首次 retain -> goLive 使用只读加入，使紧随其后的 status() 复用同一轮 inFlight。
+    background(joinRefresh(active).then(() => requestPoll(resolveState(active), false)))
   }
 
   function stopLive(state: ProjectState): void {
     closeWatcher(state)
     if (state.pollTimer !== null) clearTimeout(state.pollTimer)
     state.pollTimer = null
+    clearEditRefreshTimer(state)
+    clearHeavyCaches(state)
+    clearEvictTimer(state)
+    if (!disposed && state.mergedInto === null) {
+      state.evictTimer = setTimeout(() => {
+        state.evictTimer = null
+        evictIfIdle(state)
+      }, IDLE_PROJECT_EVICT_MS)
+      state.evictTimer.unref()
+    }
   }
 
   // Pull requests
@@ -790,6 +1083,36 @@ export function createGitService(
     return active.poller.request()
   }
 
+  /** 同源 GitHub 仓库的分支 PR 列表按 30s 缓存与单飞请求复用，消除多 worktree 并发 gh pr list。 */
+  async function loadSharedBranchPullRequests(
+    repoKey: string,
+    projectPath: string,
+  ): Promise<Awaited<ReturnType<typeof listBranchPullRequests>>> {
+    const cached = branchListCache.get(repoKey)
+    if (cached && now() - cached.at < PULL_REQUEST_MIN_INTERVAL_MS) {
+      return { ok: true, value: cached.value }
+    }
+    const existing = branchListLoads.get(repoKey)
+    if (existing) return existing
+    const load = listBranchPullRequests(exec, projectPath)
+      .then((outcome) => {
+        if (outcome.ok) {
+          branchListCache.set(repoKey, { at: now(), value: outcome.value })
+          while (branchListCache.size > 64) {
+            const oldest = branchListCache.keys().next().value
+            if (oldest === undefined) break
+            branchListCache.delete(oldest)
+          }
+        }
+        return outcome
+      })
+      .finally(() => {
+        if (branchListLoads.get(repoKey) === load) branchListLoads.delete(repoKey)
+      })
+    branchListLoads.set(repoKey, load)
+    return load
+  }
+
   async function runPoll(state: ProjectState): Promise<void> {
     state.lastPollAt = now()
     const status = state.status
@@ -802,9 +1125,10 @@ export function createGitService(
     if (tools.gh.state !== 'ready' || disposed) return
 
     const branch = status.head.branch
+    const repoKey = `${github.owner.toLowerCase()}/${github.repo.toLowerCase()}`
     const [view, list] = await Promise.all([
       branch === null ? null : viewCurrentPullRequest(exec, state.projectPath),
-      listBranchPullRequests(exec, state.projectPath),
+      loadSharedBranchPullRequests(repoKey, state.projectPath),
     ])
     if (disposed) return
 
@@ -823,9 +1147,18 @@ export function createGitService(
       noteGhFailure(state, 'pr list', list)
     }
 
+    const failed = view?.ok === false || !list.ok
+    state.pollFailures = failed ? state.pollFailures + 1 : 0
+
     if (isLive(state)) {
       if (state.pollTimer !== null) clearTimeout(state.pollTimer)
-      const delay = nextPollDelayMs(state.pullRequest?.value ?? null)
+      const delay =
+        state.pollFailures > 0
+          ? Math.min(
+              GH_POLL_FAILURE_BASE_MS * 2 ** (state.pollFailures - 1),
+              GH_POLL_FAILURE_MAX_MS,
+            )
+          : nextPollDelayMs(state.pullRequest?.value ?? null)
       state.pollTimer = setTimeout(() => {
         state.pollTimer = null
         background(requestPoll(state, true))
@@ -976,26 +1309,31 @@ export function createGitService(
       state: pr.state,
       failing: isLivePullRequest(pr) && pr.checks.state === 'failing',
     })
-    // The newest answer wins; on a tie, the branch's own, then the cache, then the list.
-    const answers: { at: number; known: KnownPullRequest }[] = []
-    const states = uniqueStates()
-    for (const state of states) {
+    // 沿用“最新优先；时间戳相同时优先当前分支 PR -> 缓存 -> 分支列表”的优先级，避免中间数组与 Set 拷贝。
+    let best: { at: number; known: KnownPullRequest } | null = null
+    const consider = (at: number, known: KnownPullRequest): void => {
+      if (best === null || at > best.at) {
+        best = { at, known }
+      }
+    }
+    const seen = new Set<ProjectState>()
+    for (const raw of projects.values()) {
+      const state = resolveState(raw)
+      if (seen.has(state)) continue
+      seen.add(state)
       const current = state.pullRequest?.value
-      if (current?.url === url) answers.push({ at: state.lastPollAt, known: of(current) })
+      if (current?.url === url) consider(state.lastPollAt, of(current))
     }
     const cached = pullRequestCache.get(url)
-    if (cached) answers.push({ at: cached.at, known: of(cached.value) })
-    for (const state of states) {
+    if (cached) consider(cached.at, of(cached.value))
+    for (const state of seen) {
       for (const pr of state.branchPullRequests.values()) {
         if (pr.url === url) {
-          answers.push({ at: state.lastPollAt, known: { state: pr.state, failing: pr.failing } })
+          consider(state.lastPollAt, { state: pr.state, failing: pr.failing })
         }
       }
     }
-    const newest = answers.reduce<(typeof answers)[number] | null>(
-      (best, answer) => (!best || answer.at > best.at ? answer : best),
-      null,
-    )
+    const newest = best as { at: number; known: KnownPullRequest } | null
     const stale =
       newest !== null &&
       (newest.known.state === 'open' || newest.known.state === 'draft') &&
@@ -1004,6 +1342,9 @@ export function createGitService(
     const missed = unreadablePullRequests.get(url)
     if (
       !disposed &&
+      currentTools?.gh.state !== 'not-installed' &&
+      currentTools?.gh.state !== 'signed-out' &&
+      pullRequestLoads.size < MAX_KNOWN_PR_BACKGROUND_LOADS &&
       !pullRequestLoads.has(url) &&
       (missed === undefined || now() - missed >= UNREADABLE_RETRY_MS)
     ) {
@@ -1053,6 +1394,7 @@ export function createGitService(
       cwd: active.projectPath,
       timeoutMs: FETCH_TIMEOUT_MS,
     })
+    bumpRefsEpoch(active)
     if (result.failure !== null || result.code !== 0) {
       throw new Error(
         result.failure === 'timeout'
@@ -1060,7 +1402,7 @@ export function createGitService(
           : result.stderr.trim() || failureText(result),
       )
     }
-    return { status: (await requestRefresh(active)).status, log: logOf(result) }
+    return { status: (await invalidateRefresh(active)).status, log: logOf(result) }
   }
 
   // Writes
@@ -1078,16 +1420,20 @@ export function createGitService(
     const active = resolveState(state)
     if (active.operation || active.fetching) return Promise.reject(busy())
     const work = (async (): Promise<{ status: GitStatus; value: T }> => {
-      const before = (await requestRefresh(active)).status
+      const before = (await invalidateRefresh(active)).status
       const current = resolveState(active)
       try {
         const value = await run(before)
-        const after = await requestRefresh(current)
+        bumpRefsEpoch(current)
+        bumpWorktreeEpoch(current)
+        const after = await invalidateRefresh(current)
         const settled = resolveState(current)
         if (isLive(settled)) background(requestPoll(settled, true))
         return { status: statusFor(after.status, projectPath), value }
       } catch (error) {
         // What the failure left behind, such as a half-made remote, shows at once.
+        bumpRefsEpoch(current)
+        bumpWorktreeEpoch(current)
         refreshInBackground(current)
         throw error
       } finally {
@@ -1184,7 +1530,8 @@ export function createGitService(
   }
 
   async function knownStatus(state: ProjectState): Promise<GitStatus> {
-    return state.status ?? (await requestRefresh(state)).status
+    const active = resolveState(state)
+    return active.status ?? (await joinRefresh(active)).status
   }
 
   async function runBackgroundFetch(): Promise<void> {
@@ -1225,7 +1572,8 @@ export function createGitService(
     const initial = resolveState(state)
     const knownNoPullRequest =
       initial.pullRequest?.value === null ? initial.pullRequest.branch : undefined
-    const after = await requestRefresh(initial)
+    bumpWorktreeEpoch(initial)
+    const after = await invalidateRefresh(initial)
     const active = resolveState(initial)
     if (disposed || !call?.before || call.contested) return
 
@@ -1294,9 +1642,14 @@ export function createGitService(
   const api: GitServiceApi = {
     async status(projectPath) {
       const state = projectFor(projectPath)
-      const snapshot = await requestRefresh(state)
       const active = resolveState(state)
-      if (isLive(active)) background(requestPoll(active, false))
+      if (isStatusFresh(active)) {
+        if (isLive(active)) background(requestPoll(active, false))
+        return statusFor(active.status!, projectPath)
+      }
+      const snapshot = await joinRefresh(active)
+      const settled = resolveState(active)
+      if (isLive(settled)) background(requestPoll(settled, false))
       return statusFor(snapshot.status, projectPath)
     },
 
@@ -1586,14 +1939,60 @@ export function createGitService(
     async commit(projectPath, oid) {
       const state = projectFor(projectPath)
       await knownStatus(state)
-      return readCommitDetails(exec, state.projectPath, oid)
+      const active = resolveState(state)
+      const immutableKey = HEX_40_RE.test(oid) ? oid.toLowerCase() : null
+      if (immutableKey !== null) {
+        const cached = lruGet(active.commitCache, immutableKey)
+        if (cached) return cached
+      }
+      const loadKey = immutableKey ?? `ref:${active.refsEpoch}:${oid}`
+      return dedupeInFlight(active.commitLoads, loadKey, async () => {
+        const details = await readCommitDetails(exec, active.projectPath, oid)
+        if (immutableKey !== null) {
+          lruSet(active.commitCache, immutableKey, details, COMMIT_CACHE_SIZE)
+        }
+        return details
+      })
     },
 
     async changes(projectPath) {
       const state = projectFor(projectPath)
       const status = await knownStatus(state)
+      const active = resolveState(state)
       if (!status.repo) return []
-      return (await readChanges(exec, state.projectPath, status.head.oid === null)).files
+      const { seq, fingerprint, refsEpoch, worktreeEpoch } = active
+      const cached = active.changesCache
+      if (
+        active.watcher?.alive === true &&
+        cached &&
+        cached.seq === seq &&
+        cached.fingerprint === fingerprint &&
+        cached.refsEpoch === refsEpoch &&
+        cached.worktreeEpoch === worktreeEpoch &&
+        now() - cached.at < STATUS_FRESH_MS
+      ) {
+        return cached.files
+      }
+      const loadKey = `${seq}\0${fingerprint}\0${refsEpoch}\0${worktreeEpoch}`
+      return dedupeInFlight(active.changesLoads, loadKey, async () => {
+        const files = (await readChanges(exec, active.projectPath, status.head.oid === null)).files
+        if (
+          active.seq === seq &&
+          active.fingerprint === fingerprint &&
+          active.refsEpoch === refsEpoch &&
+          active.worktreeEpoch === worktreeEpoch
+        ) {
+          active.changesCache = {
+            seq,
+            fingerprint,
+            refsEpoch,
+            worktreeEpoch,
+            at: now(),
+            files,
+          }
+        }
+        return files
+      })
     },
 
     async commitContext(projectPath, paths) {
@@ -1620,35 +2019,130 @@ export function createGitService(
     async incoming(projectPath, from) {
       const state = projectFor(projectPath)
       const status = await knownStatus(state)
+      const active = resolveState(state)
       const ref = from === 'upstream' ? status.upstream?.name : status.base?.name
       if (!status.repo || !ref || status.head.oid === null) return []
-      return readIncoming(exec, state.projectPath, ref)
+      const epoch = active.refsEpoch
+      const entryKey = `${from}\0${ref}\0${status.head.oid}`
+      if (active.watcher?.alive === true && active.incomingCache.refsEpoch === epoch) {
+        const cached = active.incomingCache.entries.get(entryKey)
+        if (cached) return cached
+      }
+      return dedupeInFlight(active.incomingLoads, `${epoch}\0${entryKey}`, async () => {
+        const commits = await readIncoming(exec, active.projectPath, ref)
+        if (active.refsEpoch === epoch) {
+          if (active.incomingCache.refsEpoch !== epoch) {
+            active.incomingCache.entries.clear()
+            active.incomingCache.refsEpoch = epoch
+          }
+          active.incomingCache.entries.set(entryKey, commits)
+        }
+        return commits
+      })
     },
 
     async fileDiff(projectPath, path, oldPath, ref) {
       const state = projectFor(projectPath)
       const status = await knownStatus(state)
+      const active = resolveState(state)
       if (!status.repo) throw new Error(t('git.notRepository'))
-      return readFileDiff(exec, status.repo.root, path, oldPath, ref, status.head.oid === null)
+      const unborn = status.head.oid === null
+      if (ref !== null) {
+        const immutable = HEX_40_RE.test(ref)
+        const cacheKey = immutable
+          ? `${ref.toLowerCase()}\0${path}\0${oldPath ?? ''}`
+          : `ref:${active.refsEpoch}\0${ref}\0${path}\0${oldPath ?? ''}`
+        if (immutable || active.watcher?.alive === true) {
+          const cached = lruGet(active.fileDiffCache, cacheKey)
+          if (cached) return cached
+        }
+        return dedupeInFlight(active.fileDiffLoads, cacheKey, async () => {
+          const diff = await readFileDiff(exec, status.repo!.root, path, oldPath, ref, unborn)
+          if (immutable || active.watcher?.alive === true) {
+            lruSet(active.fileDiffCache, cacheKey, diff, FILE_DIFF_CACHE_SIZE)
+          }
+          return diff
+        })
+      }
+      const loadKey = `wt:${active.seq}\0${active.worktreeEpoch}\0${path}\0${oldPath ?? ''}`
+      return dedupeInFlight(active.fileDiffLoads, loadKey, () =>
+        readFileDiff(exec, status.repo!.root, path, oldPath, null, unborn),
+      )
     },
 
     async branches(projectPath) {
       const state = projectFor(projectPath)
       const status = await knownStatus(state)
+      const active = resolveState(state)
       if (!status.repo) throw new Error(t('git.notRepository'))
-      const [branches, remoteBranches, remotes] = await Promise.all([
-        readBranches(exec, status.repo.root),
-        readRemoteBranches(exec, status.repo.root),
-        readRemotes(exec, status.repo.root),
-      ])
-      return { branches, remoteBranches, remotes }
+      const epoch = active.refsEpoch
+      if (
+        active.watcher?.alive === true &&
+        active.branchesCache &&
+        active.branchesCache.refsEpoch === epoch &&
+        active.cache.config !== null &&
+        active.branchesCache.configSignature === active.cache.config.signature
+      ) {
+        return active.branchesCache.value
+      }
+      return dedupeInFlight(active.branchesLoads, `branches:${epoch}`, async () => {
+        const readRemotesFromCache = async (): Promise<{
+          remotes: GitRemote[]
+          configSignature: string
+        }> => {
+          if (active.cache.repo) {
+            const cfg = await readCachedConfig(
+              { projectPath: status.repo!.root, exec, cache: active.cache },
+              active.cache.repo,
+            )
+            return {
+              remotes: remotesFromConfigEntries(cfg.entries),
+              configSignature: cfg.signature,
+            }
+          }
+          const remotes = await readRemotes(exec, status.repo!.root)
+          return { remotes, configSignature: active.cache.config?.signature ?? '' }
+        }
+        const [branches, remoteBranches, remotesRead] = await Promise.all([
+          readBranches(exec, status.repo!.root),
+          readRemoteBranches(exec, status.repo!.root),
+          readRemotesFromCache(),
+        ])
+        const value: BranchList = { branches, remoteBranches, remotes: remotesRead.remotes }
+        if (active.refsEpoch === epoch) {
+          active.branchesCache = {
+            refsEpoch: epoch,
+            configSignature: remotesRead.configSignature,
+            value,
+          }
+        }
+        return value
+      })
     },
 
     async graph(projectPath, options) {
       const state = projectFor(projectPath)
       const status = await knownStatus(state)
+      const active = resolveState(state)
       if (!status.repo) throw new Error(t('git.notRepository'))
-      return readBranchGraph(exec, status.repo.root, options)
+      const normalized = normalizeBranchGraphOptions(options)
+      const pageKey = `${normalized.limit}:${normalized.skip}`
+      const epoch = active.refsEpoch
+      if (active.watcher?.alive === true && active.graphCache.refsEpoch === epoch) {
+        const cached = lruGet(active.graphCache.pages, pageKey)
+        if (cached) return cached
+      }
+      return dedupeInFlight(active.graphLoads, `${epoch}:${pageKey}`, async () => {
+        const page = await readBranchGraph(exec, status.repo!.root, normalized)
+        if (active.refsEpoch === epoch) {
+          if (active.graphCache.refsEpoch !== epoch) {
+            active.graphCache.pages.clear()
+            active.graphCache.refsEpoch = epoch
+          }
+          lruSet(active.graphCache.pages, pageKey, page, GRAPH_CACHE_SIZE)
+        }
+        return page
+      })
     },
 
     async pullRequest(url, fresh = false) {
@@ -1743,7 +2237,7 @@ export function createGitService(
 
     async currentPullRequest(projectPath) {
       let state = projectFor(projectPath)
-      if (!state.status) await requestRefresh(state)
+      if (!state.status) await joinRefresh(state)
       state = resolveState(state)
       // Undefined while gh has not answered for the branch that is checked out.
       const known = (): PullRequest | null | undefined => {
@@ -1851,7 +2345,7 @@ export function createGitService(
       // Without any status there is nothing to compare against until one arrives.
       if (call.before === null) {
         background(
-          requestRefresh(state).then((snapshot) => {
+          joinRefresh(state).then((snapshot) => {
             call.before ??= snapshot
           }),
         )
@@ -1865,6 +2359,15 @@ export function createGitService(
       const call = state.calls.get(key)
       state.calls.delete(key)
       if (!canChangeRepository(outcome.toolKind)) return
+      // 纯文件编辑类工具不会产生 commit/push/PR 事件，按仓库防抖合并 git status 刷新，避免连续改文件引发子进程风暴。
+      if (
+        outcome.toolKind === 'edit' ||
+        outcome.toolKind === 'delete' ||
+        outcome.toolKind === 'move'
+      ) {
+        scheduleEditRefresh(state)
+        return
+      }
       void track(handleToolEnd(state, call, sessionId, outcome)).catch((error: unknown) =>
         log(
           'error',
@@ -1879,6 +2382,7 @@ export function createGitService(
       for (const [key, call] of state.calls) {
         if (call.sessionId === sessionId) state.calls.delete(key)
       }
+      bumpWorktreeEpoch(state)
       refreshInBackground(state)
     },
 
@@ -1898,6 +2402,7 @@ export function createGitService(
       backgroundFetch = null
       for (const state of uniqueStates()) {
         state.retainers.clear()
+        clearEvictTimer(state)
         stopLive(state)
       }
       runner.killAll()

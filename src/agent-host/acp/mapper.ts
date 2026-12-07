@@ -34,8 +34,10 @@ import {
 } from '../replayed-content'
 import {
   addEntry,
+  closeThoughts,
   commandDescription,
   firstUserMessage,
+  isPreambleSummaryTitle,
   lastEntry,
   mergeConfig,
   messageEntryId,
@@ -284,6 +286,43 @@ class Output implements MapperOutput {
   effects: MapperEffect[] = []
 }
 
+/**
+ * Finds an active entry of `kind` within the current uninterrupted message run (consecutive
+ * `agent` / `thought` entries at the tail of the thread, stopping at any tool call, user message,
+ * notice, or already-finalized agent reply). Handles adapters such as `agy acp` that omit
+ * `messageId` and occasionally interleave late thought tail chunks with early reply chunks.
+ */
+function findContiguousMessageEntry(
+  ctx: MapperContext,
+  kind: 'agent' | 'thought',
+): Extract<ThreadEntry, { kind: 'agent' | 'thought' }> | null {
+  let matched: Extract<ThreadEntry, { kind: 'agent' | 'thought' }> | null = null
+  let hasStreaming = false
+  for (let i = ctx.thread.order.length - 1; i >= 0; i--) {
+    const id = ctx.thread.order[i]
+    const entry = id !== undefined ? ctx.thread.byId[id] : undefined
+    if (!entry) continue
+    if (entry.kind !== 'agent' && entry.kind !== 'thought') break
+    if (!ctx.replaying && entry.kind === 'agent' && !entry.streaming) break
+    if (
+      !ctx.replaying &&
+      entry.kind === 'thought' &&
+      !entry.streaming &&
+      !ctx.scope.thoughtStarts.has(entry.id)
+    ) {
+      break
+    }
+
+    if (entry.streaming) hasStreaming = true
+    if (entry.kind === kind && matched === null) {
+      matched = entry
+    }
+  }
+  if (!matched) return null
+  if (ctx.replaying) return matched
+  return matched.streaming || hasStreaming ? matched : null
+}
+
 function mapMessageChunk(
   ctx: MapperContext,
   out: Output,
@@ -291,11 +330,9 @@ function mapMessageChunk(
   chunk: acp.ContentChunk,
 ): void {
   const byId = messageEntryId(ctx, kind, chunk.messageId)
-  const last = lastEntry(ctx.thread)
-  // During a live turn, do not append to an already-finalized entry (e.g. after pausing to wait
-  // for background tasks); start a new streaming entry for the resumed reply instead.
-  const targetId =
-    byId ?? (last?.kind === kind && (ctx.replaying || last.streaming) ? last.id : null)
+  // During a live turn, never append across tool/user boundaries or to an already-finalized reply
+  // (e.g. after pausing to wait for background tasks); merge only within the active message run.
+  const targetId = byId ?? findContiguousMessageEntry(ctx, kind)?.id ?? null
   const existing = targetId ? ctx.thread.byId[targetId] : undefined
   const isText = chunk.content.type === 'text'
   const text = chunk.content.type === 'text' ? chunk.content.text : ''
@@ -304,6 +341,20 @@ function mapMessageChunk(
     if (isText) {
       if (text !== '') {
         out.patches.push({ op: 'entry.appendText', id: existing.id, text })
+        if (existing.kind === 'agent' && ctx.scope.thoughts.size > 0) {
+          closeThoughts(ctx, out)
+        } else if (existing.kind === 'thought' && !ctx.replaying && !existing.streaming) {
+          const startedAt = ctx.scope.thoughtStarts.get(existing.id)
+          if (startedAt !== undefined) {
+            out.patches.push({
+              op: 'entry.update',
+              id: existing.id,
+              changes: {
+                durationMs: Math.max(existing.durationMs ?? 0, ctx.now - startedAt),
+              },
+            })
+          }
+        }
       }
     } else if (existing.kind === 'agent') {
       out.patches.push({
@@ -320,6 +371,10 @@ function mapMessageChunk(
     }
     return
   }
+
+  // Drop leading whitespace-only text chunks (e.g. bare "\n" between agy tool steps) so they do
+  // not materialize blank bubbles or prematurely close an active thought block.
+  if (isText && text.trim() === '') return
 
   const id = targetId ?? ctx.nextId()
   const streaming = !ctx.replaying
@@ -342,7 +397,10 @@ function mapMessageChunk(
       return
     }
     addEntry(ctx, out, { kind: 'thought', id, markdown: text, streaming })
-    if (streaming) ctx.scope.thoughts.set(id, ctx.now)
+    if (streaming) {
+      ctx.scope.thoughts.set(id, ctx.now)
+      ctx.scope.thoughtStarts.set(id, ctx.now)
+    }
   }
 }
 
@@ -493,10 +551,15 @@ const CONFIG_CATEGORIES: ReadonlySet<string> = new Set([
 ])
 
 function mapConfigOption(option: acp.SessionConfigOption): ConfigOption | null {
-  const category =
+  // ACP 上下文窗口选项（如 CodeBuddy 2.188+ 的 `context_window`）归入 `model_config`，
+  // 使其在模型选择器、新建会话面板与偏好记忆中与模型强联动。
+  const category: ConfigOption['category'] =
     option.category && CONFIG_CATEGORIES.has(option.category)
       ? (option.category as ConfigOption['category'])
-      : 'other'
+      : option.category === 'context_window' ||
+          (option.id === 'context_window' && option.type === 'select')
+        ? 'model_config'
+        : 'other'
   const base = {
     id: option.id,
     name: option.name,
@@ -647,14 +710,26 @@ export function mapReportedAuthStatus(params: unknown): {
   const selected = active ?? accounts[0]
   const record =
     typeof selected === 'object' && selected !== null ? (selected as Record<string, unknown>) : null
+  const pickString = (key: string): string | null => {
+    const raw = record?.[key]
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+  }
+  const email = pickString('email')
+  // 兼容部分 ACP 适配器仅返回 name / login / username / email 而不填 label 的情况。
+  const label =
+    pickString('label') ??
+    pickString('name') ??
+    pickString('login') ??
+    pickString('username') ??
+    email
   return {
     state: value.state,
     account:
-      value.state === 'authenticated' && record && typeof record.label === 'string'
+      value.state === 'authenticated' && label
         ? {
             kind: 'account',
-            label: record.label,
-            email: typeof record.email === 'string' ? record.email : null,
+            label,
+            email,
           }
         : null,
   }
@@ -956,11 +1031,14 @@ export function mapSessionUpdate(
       // An agent that titles a session from its prompt may quote what Kettu sent ahead of it.
       const title =
         typeof update.title === 'string' ? titleWithoutAhead(update.title) : update.title
-      // A repeat of the first message is no title: the cut first line stays until the agent's own.
+      // A repeat of the first message or an LLM summary of Kettu's injected preamble is no title.
+      const firstMessage = firstUserMessage(ctx.thread)
       if (
         title !== undefined &&
         title !== '' &&
-        (title === null || !repeatsFirstMessage(title, firstUserMessage(ctx.thread)))
+        (title === null ||
+          (!repeatsFirstMessage(title, firstMessage) &&
+            !isPreambleSummaryTitle(title, firstMessage)))
       ) {
         changes.title = title
         out.effects.push({ kind: 'title', title })
@@ -971,23 +1049,41 @@ export function mapSessionUpdate(
     case 'usage_update': {
       const previous = ctx.thread.session.usage
       const rateLimit = update._meta?.['_claude/rateLimit']
-      const request = isRequest(ctx, update.used, rateLimit !== undefined)
+      // 部分智能体（如 CodeBuddy 2.189+ 积分结算帧）会发送只含 `cost`、省略 `used`/`size` 的
+      // `usage_update`，反之常规上下文帧会省略 `cost`；合并保留已有字段避免互相抹零。
+      const hasUsed =
+        update._meta?.['sh.kettu/omittedUsed'] !== true &&
+        typeof update.used === 'number' &&
+        Number.isFinite(update.used)
+      const hasSize =
+        update._meta?.['sh.kettu/omittedSize'] !== true &&
+        typeof update.size === 'number' &&
+        Number.isFinite(update.size)
+      const nextUsed = hasUsed ? update.used : (previous?.used ?? 0)
+      const nextSize = hasSize ? update.size : (previous?.size ?? 0)
+      const request = hasUsed
+        ? isRequest(ctx, nextUsed, rateLimit !== undefined)
+        : rateLimit !== undefined && !ctx.replaying
       // Preserve pending post-compaction state until a real model call reports non-zero usage.
-      const keepPending = Boolean(previous?.pending && update.used === 0 && !request)
+      const keepPending = Boolean(previous?.pending && nextUsed === 0 && !request)
       const cache = keepPending
         ? undefined
         : request
           ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
           : previous?.cache
+      const cost =
+        update.cost !== undefined
+          ? update.cost
+            ? { amount: update.cost.amount, currency: update.cost.currency }
+            : null
+          : (previous?.cost ?? null)
       out.patches.push({
         op: 'session.update',
         changes: {
           usage: {
-            used: keepPending ? 0 : update.used,
-            size: update.size,
-            cost: update.cost
-              ? { amount: update.cost.amount, currency: update.cost.currency }
-              : null,
+            used: keepPending ? 0 : nextUsed,
+            size: nextSize,
+            cost,
             tokens: previous?.tokens ?? null,
             ...(cache ? { cache } : {}),
             ...(keepPending ? { pending: true } : {}),

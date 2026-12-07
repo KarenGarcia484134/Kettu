@@ -3,7 +3,6 @@
 // real input event, so a framework that listens for one behaves as it would for the user.
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import type { WebContents } from 'electron'
 import {
   pageSizeOf,
   siteOf,
@@ -18,6 +17,7 @@ import {
   type SurfaceControls,
 } from '@shared/control'
 import { isNeverOpened } from './policy'
+import { asCdpTarget, type CdpTarget, type CdpTargetLike } from './transport'
 
 /** The outline an agent reads, before its "... N more lines" marker. */
 export const MAX_SNAPSHOT_LINES = 2_000
@@ -75,8 +75,8 @@ export interface LoadOutcome {
 export interface BrowserCdpDeps {
   /** The agent's tab in the session's browser, which its calls act on; null when none is open. */
   tab(sessionId: string): string | null
-  /** A tab's web contents, or null when it has none now. */
-  tabContents(tabId: string): WebContents | null
+  /** A tab's CDP target (Electron WebContents or external CdpTarget), or null when unavailable. */
+  tabContents(tabId: string): CdpTargetLike | null
   /** Loads a URL in the agent's tab, making a tab when the browser has none. */
   load(sessionId: string, url: string): Promise<LoadOutcome>
   back(sessionId: string): Promise<LoadOutcome>
@@ -97,6 +97,10 @@ export interface BrowserCdpDeps {
   ): Promise<T>
   /** The agent acts on the page, at a point for a click or a field, for its pointer and light. */
   acted?(sessionId: string, at: { x: number; y: number } | null, click: boolean): void
+  /** 在拿到控制权后、执行工具逻辑前准备目标标签页（例如重新附加外部调试器或恢复尺寸）。 */
+  prepareTab?(sessionId: string, tool: BrowserToolName): Promise<void>
+  /** 通知外部覆盖层开关输入护盾通行门，确保智能体自身的 CDP Input 事件不受锁屏护盾阻挡。 */
+  setInjecting?(tabId: string, active: boolean): Promise<void>
   log(level: 'warn' | 'error', message: string): void
 }
 
@@ -773,11 +777,15 @@ export class BrowserCdp {
   /** Per-call execution context so a timed-out or concurrent call can never pin another call's tab. */
   private readonly context = new AsyncLocalStorage<CallContext>()
 
+  /** Unsubscribes CDP event listeners for watched tabs when forgotten. */
+  private readonly unwatch = new Map<string, () => void>()
+
   constructor(private readonly deps: BrowserCdpDeps) {}
 
   /** A tab's debugger starts handing its events here; the debugger stays attached as it was. */
-  watch(tabId: string, contents: WebContents): void {
+  watch(tabId: string, source: CdpTargetLike): void {
     if (this.pages.has(tabId)) return
+    const target = asCdpTarget(source)
     const page: PageState = {
       nav: 0,
       loading: false,
@@ -792,10 +800,11 @@ export class BrowserCdp {
       committedLoaders: new Map(),
     }
     this.pages.set(tabId, page)
-    this.enableDomains(page, contents)
-    contents.debugger.on('message', (_event, method, params) => {
-      this.event(page, method, params as Record<string, unknown>)
+    this.enableDomains(page, target)
+    const off = target.onMessage((method, params) => {
+      this.event(page, method, params)
     })
+    this.unwatch.set(tabId, off)
   }
 
   /**
@@ -803,16 +812,17 @@ export class BrowserCdp {
    * command. Electron preserves existing `message` listeners across detach/attach, so no listener
    * is added again.
    */
-  reattached(tabId: string, contents: WebContents): void {
+  reattached(tabId: string, source: CdpTargetLike): void {
     const page = this.pages.get(tabId)
     if (!page) return
+    const target = asCdpTarget(source)
     // Drop transient network/loading trackers whose completion events were lost across detach.
     page.inFlight.clear()
     page.loading = false
-    this.enableDomains(page, contents)
+    this.enableDomains(page, target)
   }
 
-  private enableDomains(page: PageState, contents: WebContents): void {
+  private enableDomains(page: PageState, target: CdpTarget): void {
     for (const method of [
       'DOM.enable',
       'Runtime.enable',
@@ -820,12 +830,14 @@ export class BrowserCdp {
       'Network.enable',
       'Accessibility.enable',
     ]) {
-      void contents.debugger.sendCommand(method).catch(() => {})
+      void target.sendCommand(method).catch(() => {})
     }
     const navAtStart = page.nav
-    void contents.debugger
-      .sendCommand('Page.getFrameTree')
-      .then((tree: { frameTree?: { frame?: { id?: string; loaderId?: string } } }) => {
+    void target
+      .sendCommand<{ frameTree?: { frame?: { id?: string; loaderId?: string } } }>(
+        'Page.getFrameTree',
+      )
+      .then((tree) => {
         const frame = tree.frameTree?.frame
         const frameId = nonEmptyString(frame?.id)
         if (page.frameId === null && frameId !== null) page.frameId = frameId
@@ -840,6 +852,8 @@ export class BrowserCdp {
 
   /** A tab's page is gone. */
   forget(tabId: string): void {
+    this.unwatch.get(tabId)?.()
+    this.unwatch.delete(tabId)
     this.pages.delete(tabId)
   }
 
@@ -882,7 +896,18 @@ export class BrowserCdp {
     options?: BrowserCdpCallOptions,
   ): Promise<BrowserCallResult> {
     if (tool === 'browser_ask_user') return this.askUser(sessionId, args, wait, options)
-    if (tool !== 'browser_navigate' && tool !== 'browser_tabs') this.pageOf(sessionId)
+    if (tool !== 'browser_navigate' && tool !== 'browser_tabs') {
+      if (this.deps.prepareTab) {
+        if (this.deps.tab(sessionId) === null) {
+          throw new ToolFailure(
+            'no_page',
+            'This session has no page yet. Use browser_navigate to open one.',
+          )
+        }
+      } else {
+        this.pageOf(sessionId)
+      }
+    }
     let end: () => void
     try {
       end = await this.deps.controls.begin(sessionId, wait)
@@ -952,7 +977,15 @@ export class BrowserCdp {
     running.add(abort)
     if (!(options?.isWaiting?.() ?? false)) armTimer()
     try {
-      const work = this.context.run(ctx, () => this.dispatch(sessionId, tool, args))
+      const work = this.context.run(ctx, async () => {
+        if (tool !== 'browser_navigate' && tool !== 'browser_tabs' && this.deps.prepareTab) {
+          await this.deps.prepareTab(sessionId, tool)
+          await this.gate(sessionId)
+          ctx.tabId = this.deps.tab(sessionId)
+          this.pageOf(sessionId)
+        }
+        return this.dispatch(sessionId, tool, args)
+      })
       // Suppress unhandled rejections if an abandoned CDP command settles after abort/timeout.
       void work.catch(() => {})
       return await Promise.race([work, stopped])
@@ -1077,23 +1110,24 @@ export class BrowserCdp {
     return page
   }
 
-  private contentsOf(sessionId: string): WebContents {
+  private contentsOf(sessionId: string): CdpTarget {
     this.pageOf(sessionId)
     const tab = this.tabOf(sessionId)
-    const contents = tab === null ? null : this.deps.tabContents(tab)
-    if (!contents || contents.isDestroyed()) {
+    const raw = tab === null ? null : this.deps.tabContents(tab)
+    const target = raw === null ? null : asCdpTarget(raw)
+    if (!target || target.isDestroyed()) {
       throw new ToolFailure(
         'no_page',
         'This session has no page yet. Use browser_navigate to open one.',
       )
     }
-    if (contents.isCrashed()) {
+    if (target.isCrashed()) {
       throw new ToolFailure(
         'no_page',
         'The page crashed. Reload it with browser_reload, or open another with browser_navigate.',
       )
     }
-    return contents
+    return target
   }
 
   /** The tab the current call acts on: the one held for this call, else the agent's current tab. */
@@ -1107,6 +1141,11 @@ export class BrowserCdp {
   private signalOf(sessionId: string): AbortSignal | undefined {
     const ctx = this.context.getStore()
     return ctx && ctx.sessionId === sessionId ? ctx.controller.signal : undefined
+  }
+
+  /** 供外部浏览器导航与标签页管理在关键异步节点再次核验控制权，用户接管后立即挂起等待。 */
+  async waitForControl(sessionId: string): Promise<void> {
+    await this.gate(sessionId)
   }
 
   /** Waits while the user holds the page, as the current call in flight waits. */
@@ -1142,9 +1181,17 @@ export class BrowserCdp {
       }
     }
     if (injecting && state) state.injecting += 1
+    let overlayPassOpened = false
+    if (injecting && tab !== null && this.deps.setInjecting) {
+      await this.deps.setInjecting(tab, true)
+      overlayPassOpened = true
+    }
     try {
-      return (await contents.debugger.sendCommand(method, params)) as T
+      return await contents.sendCommand<T>(method, params)
     } finally {
+      if (overlayPassOpened && tab !== null) {
+        await this.deps.setInjecting?.(tab, false).catch(() => {})
+      }
       if (injecting && state) state.injecting -= 1
     }
   }
@@ -1643,8 +1690,7 @@ export class BrowserCdp {
     await this.send(sessionId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: backend }).catch(
       () => {},
     )
-    // The centre in the top frame's viewport, and what covers it there; a shadow root or a frame
-    // is the page's own answer, not a guess from the outline.
+    // 计算元素在顶层视口中的中心点、逐层 iframe 可见性以及穿透 Shadow DOM 后的遮挡检测。
     const spot = await this.onElement<{
       x: number
       y: number
@@ -1656,9 +1702,12 @@ export class BrowserCdp {
       `function () {
         const rect = this.getBoundingClientRect()
         if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0, covered: null, inside: false }
-        let x = rect.x + rect.width / 2
-        let y = rect.y + rect.height / 2
+        const cx = rect.x + rect.width / 2
+        const cy = rect.y + rect.height / 2
+        let x = cx
+        let y = cy
         let view = window
+        let inside = x >= 0 && y >= 0 && x <= view.innerWidth && y <= view.innerHeight
         for (let depth = 0; depth < 8 && view !== window.top; depth++) {
           const frame = view.frameElement
           if (!frame) break
@@ -1666,8 +1715,59 @@ export class BrowserCdp {
           x += box.x
           y += box.y
           view = frame.ownerDocument.defaultView
+          if (!view) break
+          if (inside) {
+            inside = x >= 0 && y >= 0 && x <= view.innerWidth && y <= view.innerHeight
+          }
         }
-        const at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
+        const isKettuOverlay = (el) =>
+          Boolean(
+            el &&
+              (el.id === '__kettu-ext-overlay-root' ||
+                el.id === '__kettu_ext_overlay_host__' ||
+                (el.dataset && el.dataset.kettuOverlay === '1')),
+          )
+        let at = null
+        if (typeof document.elementsFromPoint === 'function') {
+          const stack = document.elementsFromPoint(cx, cy) || []
+          for (const item of stack) {
+            if (!isKettuOverlay(item)) {
+              at = item
+              break
+            }
+          }
+        } else {
+          at = document.elementFromPoint(cx, cy)
+          if (isKettuOverlay(at)) at = null
+        }
+        while (at && at.shadowRoot) {
+          const inner = at.shadowRoot.elementFromPoint(cx, cy)
+          if (!inner || inner === at) break
+          at = inner
+        }
+        if (at && at !== this && !this.contains(at)) {
+          let root = this.getRootNode ? this.getRootNode() : null
+          let isOwnHost = false
+          while (root && root.host) {
+            if (root.host === at) {
+              isOwnHost = true
+              break
+            }
+            root = root.host.getRootNode ? root.host.getRootNode() : null
+          }
+          if (isOwnHost) {
+            const ownRoot = this.getRootNode()
+            if (ownRoot && typeof ownRoot.elementFromPoint === 'function') {
+              let inner = ownRoot.elementFromPoint(cx, cy)
+              while (inner && inner.shadowRoot) {
+                const deeper = inner.shadowRoot.elementFromPoint(cx, cy)
+                if (!deeper || deeper === inner) break
+                inner = deeper
+              }
+              at = inner
+            }
+          }
+        }
         let covered = null
         if (at && at !== this && !this.contains(at)) {
           const name = at.tagName ? at.tagName.toLowerCase() : 'element'
@@ -1675,8 +1775,6 @@ export class BrowserCdp {
           const text = (at.innerText || at.textContent || '').trim().slice(0, 60)
           covered = text ? name + id + ' "' + text + '"' : name + id
         }
-        const inside =
-          x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight
         return { x, y, covered, inside }
       }`,
     )
@@ -1965,7 +2063,7 @@ export class BrowserCdp {
       await this.send(sessionId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: backend }).catch(
         () => {},
       )
-      // The element's box in the top document, so a capture clips where the element shows.
+      // 将元素包围盒换算到顶层文档坐标系（使用顶层窗口的滚动偏移），保证跨同源 iframe 截图裁剪准确。
       const box = await this.onElement<{
         x: number
         y: number
@@ -1985,9 +2083,11 @@ export class BrowserCdp {
             const outer = frame.getBoundingClientRect()
             x += outer.x
             y += outer.y
-            view = frame.ownerDocument.defaultView
+            const parentView = frame.ownerDocument.defaultView
+            if (!parentView) break
+            view = parentView
           }
-          return { x: x + window.scrollX, y: y + window.scrollY, width: rect.width, height: rect.height }
+          return { x: x + view.scrollX, y: y + view.scrollY, width: rect.width, height: rect.height }
         }`,
       )
       if (box.width <= 0 || box.height <= 0) {
