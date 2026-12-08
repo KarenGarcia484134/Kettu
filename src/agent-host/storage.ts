@@ -29,6 +29,13 @@ import {
   isWorkflowPermissionMode,
   type TaskPermissionPolicy,
 } from '@shared/permission-modes'
+import type {
+  AgentDefaultProviderChoice,
+  AgentProviderBinding,
+  AgentProvidersConfig,
+  AgentProviderTerminalConfig,
+} from '@shared/agent-providers'
+import { isProviderProtocol } from '@shared/providers'
 import { parseProjectIcon, type ProjectIcon } from '@shared/project-icon'
 import type { SessionTaskRef } from '@shared/workflow'
 import {
@@ -42,6 +49,7 @@ import {
   type QueuedPrompt,
   type SessionInterrupted,
   type SessionInterruptedReason,
+  type SessionProviderView,
   type UserContent,
 } from '@shared/thread'
 import {
@@ -508,6 +516,10 @@ export interface SessionRecord {
   customTitle?: string // the user's own title, which wins over the agent's
   cache?: PromptCache // the main thread's prompt cache as its last turn left it, for the sidebar
   model?: string // the model option as its last turn left it, which an estimate of the cache needs
+  /** 本会话显式选用的第三方模型服务商；缺省表示不注入服务商覆盖。 */
+  provider?: SessionProviderView
+  /** 仅当用户显式从第三方服务商切回官方订阅时置为 true，此时允许隔离终端第三方配置。 */
+  explicitOfficial?: true
   /** Last known config option values (mode, model, effort, etc.), kept across wakes without a stored thread. */
   config?: Record<string, string | boolean>
   pinnedAt?: number // when the user pinned it, which orders the Pinned group
@@ -539,6 +551,11 @@ export interface SessionRecord {
    * which that session keeps: nothing of theirs goes ahead of its prompts.
    */
   systemPromptSentTo?: string
+  /**
+   * 按底层 acpSessionId 冻结的静态系统提示词前缀快照，防止空闲释放重连或宿主重启后
+   * 因动态 memory / botContext 变动改写 system prompt 前缀而击穿提示词缓存。
+   */
+  promptPrefixSnapshot?: PromptPrefixSnapshot
   /**
    * The next-message suggestion route pinned when this Antigravity session received its prompt
    * instructions, so resumed sessions stay aligned with what the agent was told at start.
@@ -583,6 +600,8 @@ export interface SessionRecord {
   branchLeafId?: string | null
   /** Brought into Kettu via `sessions.import`, so its history comes from the agent on first open. */
   imported?: true
+  /** Entry ids of non-blocking decision cards still waiting for an answer while not live. */
+  waitingDecisions?: string[]
   /** True once the session has recorded at least one conversation message or dispatch card. */
   hasMessages?: true
   /** Set when an actively running turn was interrupted by a host restart, update, or crash. */
@@ -604,6 +623,14 @@ export interface RewoundRecord {
   carry?: PendingCarry
   /** How the last turn set aside ended, which Put back restores. */
   lastTurn?: LastTurn
+}
+
+/** 按底层 acpSessionId 冻结的静态提示词前缀快照（仅新建、renew 或 compaction 后刷新）。 */
+export interface PromptPrefixSnapshot {
+  acpSessionId: string
+  memory: { text: string } | null
+  botContext: string | null
+  systemPromptAppend?: string | null
 }
 
 /** The values of the last request a session made outside Kettu, as its agent recorded them. */
@@ -1324,6 +1351,38 @@ function configValuesOf(value: unknown): { config?: Record<string, string | bool
   return Object.keys(config).length > 0 ? { config } : {}
 }
 
+function promptPrefixSnapshotOf(value: unknown): {
+  promptPrefixSnapshot?: PromptPrefixSnapshot
+} {
+  if (!isRecord(value) || !isString(value.acpSessionId) || value.acpSessionId === '') return {}
+  let memory: { text: string } | null
+  if (value.memory === null) {
+    memory = null
+  } else if (isRecord(value.memory) && isString(value.memory.text)) {
+    memory = { text: value.memory.text }
+  } else {
+    return {}
+  }
+  let botContext: string | null
+  if (value.botContext === null || isString(value.botContext)) {
+    botContext = value.botContext
+  } else {
+    return {}
+  }
+  const hasAppend = 'systemPromptAppend' in value && value.systemPromptAppend !== undefined
+  if (hasAppend && value.systemPromptAppend !== null && !isString(value.systemPromptAppend)) {
+    return {}
+  }
+  return {
+    promptPrefixSnapshot: {
+      acpSessionId: value.acpSessionId,
+      memory,
+      botContext,
+      ...(hasAppend ? { systemPromptAppend: value.systemPromptAppend as string | null } : {}),
+    },
+  }
+}
+
 function outsideOf(value: unknown): { outside?: OutsideValues } {
   if (!isRecord(value)) return {}
   const text = (field: unknown): field is string => isString(field) && field !== ''
@@ -1619,6 +1678,8 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.customTitle) ? { customTitle: item.customTitle } : {}),
       ...cacheOf(item.cache),
       ...(isString(item.model) ? { model: item.model } : {}),
+      ...sessionProviderOf(item.provider),
+      ...(item.explicitOfficial === true ? { explicitOfficial: true as const } : {}),
       ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
@@ -1640,6 +1701,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.systemPromptSentTo) && item.systemPromptSentTo !== ''
         ? { systemPromptSentTo: item.systemPromptSentTo }
         : {}),
+      ...promptPrefixSnapshotOf(item.promptPrefixSnapshot),
       ...(item.suggestRoute === 'marker' ||
       item.suggestRoute === 'tool' ||
       item.suggestRoute === 'off'
@@ -1663,6 +1725,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { branchLeafId: item.branchLeafId }
         : {}),
       ...(item.imported === true ? { imported: true as const } : {}),
+      ...waitingDecisionsOf(item.waitingDecisions),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
       ...interruptedOf(item.interrupted),
     })
@@ -2031,6 +2094,12 @@ function leftSubSessionsOf(value: unknown): { leftSubSessions?: string[] } {
   return ids.length > 0 ? { leftSubSessions: ids } : {}
 }
 
+function waitingDecisionsOf(value: unknown): { waitingDecisions?: string[] } {
+  if (!Array.isArray(value)) return {}
+  const ids = [...new Set(value.filter((id): id is string => isString(id) && id !== ''))]
+  return ids.length > 0 ? { waitingDecisions: ids } : {}
+}
+
 const INTERRUPTED_REASONS: ReadonlySet<unknown> = new Set<SessionInterruptedReason>([
   'update',
   'restart',
@@ -2246,6 +2315,120 @@ export function agentUpdatesFile(userDataPath: string, log: LogFn): JsonFile<Age
     migrations: AGENT_UPDATES_MIGRATIONS,
     parse: parseAgentUpdatesFile,
     empty: () => ({ version: 1, agents: {} }),
+    log,
+  })
+}
+
+function sessionProviderOf(value: unknown): { provider?: SessionProviderView } {
+  if (!isRecord(value)) return {}
+  if (!isString(value.providerId) || value.providerId === '') return {}
+  if (!isString(value.model) || value.model === '') return {}
+  const protocol = isProviderProtocol(value.protocol) ? value.protocol : undefined
+  return {
+    provider: {
+      providerId: value.providerId,
+      model: value.model,
+      ...(protocol ? { protocol } : {}),
+    },
+  }
+}
+
+export interface AgentProvidersFile {
+  version: 1
+  legacyMigrated: boolean
+  agents: Partial<Record<AgentId, AgentProvidersConfig>>
+}
+
+const AGENT_PROVIDERS_VERSION = 1
+const AGENT_PROVIDERS_MIGRATIONS: Record<number, Migration> = {}
+
+function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null {
+  if (!isRecord(value) || !Array.isArray(value.bindings)) return null
+  const bindings: AgentProviderBinding[] = []
+  const seen = new Set<string>()
+  for (const item of value.bindings) {
+    if (!isRecord(item) || !isString(item.providerId) || item.providerId === '') continue
+    if (!isString(item.mainModel)) continue
+    if (seen.has(item.providerId)) continue
+    seen.add(item.providerId)
+    let terminal: AgentProviderTerminalConfig | undefined
+    if (isRecord(item.terminal) && typeof item.terminal.enabled === 'boolean') {
+      // 兼容旧版文件可能残留的 mode / gatewayKeyId 字段，反序列化后只保留纯静态直写字段。
+      terminal = {
+        enabled: item.terminal.enabled,
+        ...(typeof item.terminal.backedUp === 'boolean'
+          ? { backedUp: item.terminal.backedUp }
+          : {}),
+      }
+    }
+    bindings.push({
+      providerId: item.providerId,
+      mainModel: item.mainModel,
+      ...(isString(item.fastModel) && item.fastModel !== '' ? { fastModel: item.fastModel } : {}),
+      ...(isString(item.subagentModel) && item.subagentModel !== ''
+        ? { subagentModel: item.subagentModel }
+        : {}),
+      ...(typeof item.contextWindow === 'number' &&
+      Number.isSafeInteger(item.contextWindow) &&
+      item.contextWindow > 0
+        ? { contextWindow: item.contextWindow }
+        : {}),
+      ...(terminal ? { terminal } : {}),
+    })
+  }
+  let defaultSelection: AgentDefaultProviderChoice | null | undefined
+  if (isRecord(value.defaultSelection)) {
+    if (value.defaultSelection.kind === 'official') {
+      defaultSelection = {
+        kind: 'official',
+        ...(isString(value.defaultSelection.model) && value.defaultSelection.model !== ''
+          ? { model: value.defaultSelection.model }
+          : {}),
+      }
+    } else if (
+      value.defaultSelection.kind === 'provider' &&
+      isString(value.defaultSelection.providerId) &&
+      value.defaultSelection.providerId !== ''
+    ) {
+      defaultSelection = {
+        kind: 'provider',
+        providerId: value.defaultSelection.providerId,
+        ...(isString(value.defaultSelection.model) && value.defaultSelection.model !== ''
+          ? { model: value.defaultSelection.model }
+          : {}),
+      }
+    }
+  }
+  return {
+    bindings,
+    ...(defaultSelection ? { defaultSelection } : {}),
+  }
+}
+
+function parseAgentProvidersFile(data: Record<string, unknown>): AgentProvidersFile | string {
+  if (data.version !== AGENT_PROVIDERS_VERSION || !isRecord(data.agents)) {
+    return 'invalid agent-providers.json shape'
+  }
+  const agents: Partial<Record<AgentId, AgentProvidersConfig>> = {}
+  for (const [id, raw] of Object.entries(data.agents)) {
+    if (!isAgentId(id)) continue
+    const parsed = parseAgentProvidersConfig(raw)
+    if (parsed) agents[id] = parsed
+  }
+  return {
+    version: 1,
+    legacyMigrated: data.legacyMigrated === true,
+    agents,
+  }
+}
+
+export function agentProvidersFile(userDataPath: string, log: LogFn): JsonFile<AgentProvidersFile> {
+  return new JsonFile<AgentProvidersFile>({
+    file: path.join(userDataPath, 'state', 'agent-providers.json'),
+    version: AGENT_PROVIDERS_VERSION,
+    migrations: AGENT_PROVIDERS_MIGRATIONS,
+    parse: parseAgentProvidersFile,
+    empty: () => ({ version: 1, legacyMigrated: false, agents: {} }),
     log,
   })
 }

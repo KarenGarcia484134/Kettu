@@ -67,6 +67,7 @@ import {
   CheckAllUpdatesButton,
   FleetUpdateCard,
 } from '@renderer/features/updates/fleet-update-card'
+import { canCustomizeToolbarPin, toolbarRow } from '@renderer/features/shell/toolbar-model'
 import { pageRow } from '@renderer/features/sidebar/sidebar-pages'
 import {
   AboutHero,
@@ -88,6 +89,7 @@ import { NotificationSoundRow } from './notification-sound-row'
 import { usePluginChannelRows } from './plugin-channels'
 import { useIslandDescription } from './island-state'
 import { useStartedSessionRows } from './started-sessions'
+import { useUserCommandsRolesRows } from './user-commands-roles'
 import { useWorkflowRows } from './workflow-settings'
 import { useBotSettingsRows } from './bot-settings'
 import {
@@ -207,6 +209,7 @@ import {
 } from './sections'
 import { useAllowedSites } from './allowed-sites'
 import { SidebarCard } from './sidebar-pages'
+import { ToolbarCard } from './toolbar-settings'
 import { ThemeTiles } from './theme-section'
 import {
   ClearRecord,
@@ -419,10 +422,18 @@ export function useAppearanceSection(): SectionDef {
   })
   const conversation = group('conversation', t('appearance.groups.conversation'))
   const windowGroup = group('window', t('appearance.groups.window'))
+  const toolbar = group('toolbar', t('appearance.groups.toolbar'), {
+    description: t(
+      isMac && !isWeb ? 'appearance.toolbar.description' : 'appearance.toolbar.descriptionBand',
+    ),
+    card: (rows) => <ToolbarCard rows={rows} />,
+  })
   const sidebar = group('sidebar', t('appearance.groups.sidebar'), {
     card: (rows) => <SidebarCard rows={rows} />,
   })
   const sidebarOrder = useHostScope().useSettingsStore((s) => s.settings.appearance.sidebarOrder)
+  const toolbarLeft = useHostScope().useSettingsStore((s) => s.settings.appearance.toolbarLeft)
+  const toolbarRight = useHostScope().useSettingsStore((s) => s.settings.appearance.toolbarRight)
   const appIconDescription = t(
     isMac
       ? 'appearance.appIcon.description'
@@ -530,6 +541,27 @@ export function useAppearanceSection(): SectionDef {
         group: windowGroup,
         render: () => <AlwaysOnTop label={t('appearance.alwaysOnTop.name')} />,
       },
+      // Drawn by the Toolbar card, which splits them into Left and Right sections.
+      {
+        id: toolbarRow('toggle'),
+        setting: 'appearance.toolbar-toggle',
+        group: toolbar,
+        render: () => null,
+      },
+      {
+        id: toolbarRow('history'),
+        setting: 'appearance.toolbar-history',
+        group: toolbar,
+        render: () => null,
+      },
+      ...[...toolbarLeft, ...toolbarRight]
+        .filter((item) => canCustomizeToolbarPin || item !== 'pin')
+        .map((item) => ({
+          id: toolbarRow(item),
+          setting: `appearance.toolbar-${item}` as const,
+          group: toolbar,
+          render: () => null,
+        })),
       {
         id: 'sidebar-hover',
         setting: 'appearance.sidebar-hover',
@@ -911,6 +943,7 @@ export function useAgentsSection(): SectionDef {
   const startedRows = useStartedSessionRows()
   const workflowRows = useWorkflowRows()
   const botRows = useBotSettingsRows()
+  const userCommandsRolesRows = useUserCommandsRolesRows()
   // The footer goes under the list, so the workflow groups after it keep their own notes.
   const list: GroupDef =
     agents.length === 0
@@ -977,6 +1010,7 @@ export function useAgentsSection(): SectionDef {
       ...startedRows,
       ...workflowRows,
       ...botRows,
+      ...userCommandsRolesRows,
     ],
     itemPage: (agentId) => <AgentPage agentId={agentId as AgentId} />,
   }
@@ -1483,6 +1517,9 @@ function useDesktopHostsSection(): SectionDef {
   const relayPreference = useSettingsStore((s) => s.settings.remote.relayPreference)
   const discovered = useDiscoveredHosts(active)
   const cloudOff = useCloudOff()
+  const ownRelayActive = useSettingsStore(
+    (s) => s.settings.remote.ownRelayEnabled && s.settings.remote.ownRelay !== null,
+  )
   // 仅在切到电脑设置页时读取主机列表与发现列表，避免打开设置即触发系统硬件探测。
   useEffect(() => {
     if (!active) return
@@ -1574,8 +1611,8 @@ function useDesktopHostsSection(): SectionDef {
     actions: <AccountHostsActions signedOut={discovered?.state === 'signed_out'} />,
     note: <GroupNote>{t('hosts.account.note')}</GroupNote>,
   })
-  // Placed directly below connected computers so 1-click account discovery is never buried.
-  if (!cloudOff) {
+  // Placed directly below connected computers so 1-click discovery (account or own relay) is never buried.
+  if (!cloudOff || ownRelayActive) {
     rows.push(
       {
         id: 'account-hosts',

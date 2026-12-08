@@ -83,6 +83,7 @@ import {
   prepareDataFolder,
 } from './key'
 import { proxiedFetch } from './proxy'
+import { createDaemonNativePlugins, type DaemonNativePlugins } from './native-plugins'
 import { keyPath } from './paths'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
 import { DaemonUpdater } from './remote-updater'
@@ -127,6 +128,8 @@ export class AlreadyRunning extends Error {
 export interface RunningDaemon {
   /** Stops the hosts, then lets the control socket go; the same promise for every call. */
   stop(): Promise<void>
+  /** 无头守护进程托管的 Tier 3 原生插件运行时（自动屏蔽桌面专属插件）。 */
+  readonly nativePlugins: DaemonNativePlugins
 }
 
 /** Listens on the control socket, the lock on the data folder, unless a daemon answers on it. */
@@ -391,6 +394,25 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       await starting().removeHost(id)
       return null
     },
+    'mcp.external.get': async () => {
+      const status = await starting().externalMcpStatus(false)
+      if (!status) throw new ControlError('unavailable', 'Agent host is not ready yet')
+      return status
+    },
+    'mcp.external.set': async (patch) => {
+      const running = starting()
+      if (Object.keys(patch).length > 0) {
+        changeSettings({ mcp: { kettu: { external: patch } } })
+      }
+      const status = await running.externalMcpStatus(false)
+      if (!status) throw new ControlError('unavailable', 'Agent host is not ready yet')
+      return status
+    },
+    'mcp.external.rotateToken': async () => {
+      const status = await starting().externalMcpStatus(true)
+      if (!status) throw new ControlError('unavailable', 'Agent host is not ready yet')
+      return status
+    },
     'ssh.setup': async ({ device }) => {
       const running = starting()
       // Throws while nothing listens, before the device is added.
@@ -593,6 +615,18 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     log: createLogger('ssh-vault'),
   })
   const sshAudit = new SshAuditLog(sshAuditFile(options.dataPath), createLogger('ssh-audit'))
+  const nativePlugins = createDaemonNativePlugins({
+    dataPath: options.dataPath,
+    version: options.version,
+    settings,
+    env: options.env,
+    log: createLogger('native-plugins'),
+  })
+  await nativePlugins.init().catch((error: unknown) => {
+    log.warn(
+      `Could not initialize headless native plugins: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  })
   settings.onChange((_, changed) => {
     if (changed.has('marketplace')) marketKeys.prune()
   })
@@ -640,6 +674,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       ),
     botChannelSecret: (connectionId, values) =>
       marketKeys.setBotChannelSecrets(connectionId, values).then(
+        () => null,
+        (error: unknown) => (error as Error).message,
+      ),
+    providerKey: (providerId, value) =>
+      marketKeys.setProviderKey(providerId, value).then(
         () => null,
         (error: unknown) => (error as Error).message,
       ),
@@ -914,6 +953,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
 
   let stopped: Promise<void> | null = null
   return {
+    nativePlugins,
     stop: () => {
       stopped ??= (async () => {
         stopping = true
@@ -922,7 +962,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         updater.stop()
         relayToken?.stop()
         account?.stop()
-        await running.stop()
+        await Promise.all([nativePlugins.dispose(), running.stop()])
         await Promise.all([settings.flush(), marketKeys.flush(), sshAudit.flush()])
         // Held until now, so a daemon that starts meanwhile cannot run hosts beside these.
         await release(server, options.controlSocket)

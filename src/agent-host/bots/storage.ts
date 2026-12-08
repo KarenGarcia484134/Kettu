@@ -378,6 +378,19 @@ interface HandoffsEnvelope {
 /** How many ended hand-offs are kept, the newest. */
 export const MAX_HANDOFF_HISTORY = 300
 
+/** Bot 临时目录默认最大体积配额（256 MiB）。 */
+export const DEFAULT_TEMP_MAX_BYTES = 256 * 1024 * 1024
+/** Bot 临时目录默认热文件保护窗口（10 分钟），避免淘汰正在写入的临时产物。 */
+export const DEFAULT_TEMP_HOT_PROTECT_MS = 10 * 60 * 1000
+
+/** Bot 临时目录清理的可选体积配额与热保护参数。 */
+export interface SweepTempOptions {
+  /** 允许保留的最大总字节数，默认 256 MiB。 */
+  maxBytes?: number
+  /** 近期活跃文件/目录保护窗口（毫秒），默认 10 分钟。 */
+  hotProtectMs?: number
+}
+
 const MAX_STORED_REQUESTS = 500
 /** How deep the workspace size walk goes, against runaway nesting or link loops. */
 const MAX_WORKSPACE_WALK_DEPTH = 32
@@ -515,6 +528,177 @@ async function listWorkspaceDir(
   return entries.sort(compareWorkspaceEntries)
 }
 
+/** Bot inbox 文件名最大长度。 */
+const SPACE_FILE_NAME_MAX_CHARS = 200
+/** 视为已包含有效文件扩展名的格式（至少含 1 个 ASCII 字母，避免将版本号 `.2` 或尾随 `.` 误判为后缀）。 */
+const VALID_FILE_EXTENSION_RE = /^\.[a-z0-9]*[a-z][a-z0-9]{0,15}$/i
+/** 前导 BOM / XML 声明 / 注释 / DOCTYPE 之后以 `<svg` 开头的矢量图识别正则。 */
+const SVG_MAGIC_RE =
+  /^\uFEFF?\s*(?:<\?xml[^>]*\?>\s*)?(?:(?:<!--[\s\S]*?-->|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\])?\s*>)\s*)*<svg[\s/>]/i
+/** PDF 文件头 `%PDF-` 允许出现在前 1 KiB 内。 */
+const PDF_MAGIC_PROBE_BYTES = 1024
+/** SVG 魔数检测读取的最大前缀字节数。 */
+const SVG_MAGIC_PROBE_BYTES = 4096
+
+/** 常见 MIME 类型对应的小写文件扩展名映射表。 */
+const SPACE_EXT_BY_MIME: Readonly<Record<string, string>> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/bmp': '.bmp',
+  'image/x-ms-bmp': '.bmp',
+  'image/svg+xml': '.svg',
+  'image/avif': '.avif',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
+  'image/tiff': '.tiff',
+  'image/x-icon': '.ico',
+  'image/vnd.microsoft.icon': '.ico',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/ogg': '.ogg',
+  'audio/flac': '.flac',
+  'audio/x-flac': '.flac',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/m4a': '.m4a',
+  'audio/aac': '.aac',
+  'audio/webm': '.weba',
+  'video/mp4': '.mp4',
+  'video/quicktime': '.mov',
+  'video/webm': '.webm',
+  'video/x-matroska': '.mkv',
+  'application/pdf': '.pdf',
+  'application/zip': '.zip',
+  'application/x-zip-compressed': '.zip',
+  'application/gzip': '.gz',
+  'application/x-gzip': '.gz',
+  'application/json': '.json',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+  'text/x-markdown': '.md',
+  'text/csv': '.csv',
+  'text/html': '.html',
+  'application/xml': '.xml',
+  'text/xml': '.xml',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/vnd.ms-excel': '.xls',
+}
+
+/** 规范化 MIME 类型（去除 `; charset=...` 等参数并转小写），通用二进制占位类型视为未知。 */
+function normalizeSpaceMimeType(mimeType: string | null | undefined): string | null {
+  if (typeof mimeType !== 'string') return null
+  const base = mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  if (!base || base === 'application/octet-stream') return null
+  return base
+}
+
+/** 按文件头魔数嗅探常见媒体与文档的小写扩展名，用于无 MIME 或通用二进制流兜底。 */
+export function sniffSpaceFileExtension(bytes: Uint8Array): string | null {
+  if (bytes.byteLength === 0) return null
+  const head = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 32))
+  const ascii = (start: number, end: number) =>
+    head.length >= end ? head.toString('latin1', start, end) : ''
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (head.length >= 8 && head[0] === 0x89 && ascii(1, 8) === 'PNG\r\n\x1a\n') return '.png'
+  // JPEG: FF D8 FF
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return '.jpg'
+  // GIF: GIF87a / GIF89a
+  if (head.length >= 6 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) return '.gif'
+  // RIFF 容器：WebP / WAV
+  if (head.length >= 12 && ascii(0, 4) === 'RIFF') {
+    const format = ascii(8, 12)
+    if (format === 'WEBP') return '.webp'
+    if (format === 'WAVE') return '.wav'
+  }
+  // BMP：14 字节文件头 + 4 字节保留字全为 0，避免误判普通以 "BM" 开头的纯文本。
+  if (
+    head.length >= 14 &&
+    head[0] === 0x42 &&
+    head[1] === 0x4d &&
+    head[6] === 0 &&
+    head[7] === 0 &&
+    head[8] === 0 &&
+    head[9] === 0
+  ) {
+    return '.bmp'
+  }
+  // ICO: 00 00 01 00
+  if (
+    head.length >= 6 &&
+    head[0] === 0x00 &&
+    head[1] === 0x00 &&
+    head[2] === 0x01 &&
+    head[3] === 0x00
+  ) {
+    return '.ico'
+  }
+  // ISO BMFF 图片品牌：AVIF / HEIC
+  if (head.length >= 12 && ascii(4, 8) === 'ftyp') {
+    const brand = ascii(8, 12)
+    if (brand === 'avif' || brand === 'avis') return '.avif'
+    if (
+      brand === 'heic' ||
+      brand === 'heix' ||
+      brand === 'hevc' ||
+      brand === 'mif1' ||
+      brand === 'msf1'
+    ) {
+      return '.heic'
+    }
+  }
+  // OGG / FLAC
+  if (head.length >= 4 && ascii(0, 4) === 'OggS') return '.ogg'
+  if (head.length >= 4 && ascii(0, 4) === 'fLaC') return '.flac'
+  // MP3（ID3 标签或 MPEG Audio 帧同步头）与 ADTS AAC
+  if (head.length >= 4 && ascii(0, 3) === 'ID3') return '.mp3'
+  if (head.length >= 3 && head[0] === 0xff) {
+    if ((head[1]! & 0xf6) === 0xf0) return '.aac'
+    const isMpegAudio =
+      (head[1]! & 0xe0) === 0xe0 &&
+      ((head[1]! >> 3) & 3) !== 1 &&
+      ((head[1]! >> 1) & 3) !== 0 &&
+      head[2]! >> 4 !== 15
+    if (isMpegAudio) return '.mp3'
+  }
+  // PDF：允许前导字节，在前 1 KiB 中查找 `%PDF-` 标记。
+  const pdfProbe = Buffer.from(
+    bytes.buffer,
+    bytes.byteOffset,
+    Math.min(bytes.byteLength, PDF_MAGIC_PROBE_BYTES),
+  )
+  if (pdfProbe.includes('%PDF-', 0, 'latin1')) return '.pdf'
+  // SVG：排除含 NUL 的二进制内容后按 UTF-8 检查根 `<svg` 标记。
+  const svgProbe = Buffer.from(
+    bytes.buffer,
+    bytes.byteOffset,
+    Math.min(bytes.byteLength, SVG_MAGIC_PROBE_BYTES),
+  )
+  if (!svgProbe.includes(0) && SVG_MAGIC_RE.test(svgProbe.toString('utf8'))) return '.svg'
+  return null
+}
+
+/** 优先按显式 MIME 类型、其次按内容魔数推断应补齐的小写文件扩展名。 */
+function inferSpaceFileExtension(
+  mimeType: string | null | undefined,
+  bytes: Uint8Array,
+): string | null {
+  const normalizedMime = normalizeSpaceMimeType(mimeType)
+  if (normalizedMime) {
+    const mapped = SPACE_EXT_BY_MIME[normalizedMime]
+    if (mapped) return mapped
+  }
+  return sniffSpaceFileExtension(bytes)
+}
+
 /** A dropped file's name as the inbox keeps it: its base name, without separators or controls. */
 function spaceFileName(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? ''
@@ -522,11 +706,35 @@ function spaceFileName(name: string): string {
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f:*?"<>|]/g, '_')
     .trim()
-    .slice(0, 200)
+    .slice(0, SPACE_FILE_NAME_MAX_CHARS)
   if (!clean || clean === '.' || clean === '..' || clean.startsWith('.')) {
     throw invalidParams('Invalid file name')
   }
   return clean
+}
+
+/**
+ * 归一化存入 Bot inbox 的文件名：
+ * - 先执行原有路径剥离、控制字符清洗与非法名拦截；
+ * - 若文件名已有有效扩展名，保持原样不重复追加；
+ * - 若缺少扩展名，依据 `mimeType` 或文件头魔数补齐小写扩展名，并保证总长度不超上限。
+ */
+export function resolveSpaceFileName(
+  name: string,
+  bytes: Uint8Array,
+  mimeType?: string | null,
+): string {
+  const clean = spaceFileName(name)
+  if (VALID_FILE_EXTENSION_RE.test(path.extname(clean))) return clean
+  const inferred = inferSpaceFileExtension(mimeType, bytes)
+  if (!inferred) return clean
+  const trimmedStem = clean.replace(/\.+$/, '').trim()
+  const maxStemChars = Math.max(1, SPACE_FILE_NAME_MAX_CHARS - inferred.length)
+  const stem = trimmedStem.slice(0, maxStemChars).trim()
+  if (!stem || stem === '.' || stem === '..' || stem.startsWith('.')) {
+    throw invalidParams('Invalid file name')
+  }
+  return `${stem}${inferred}`
 }
 
 function spaceEntry(name: string, size: number, mtimeMs: number): BotWorkspaceEntry {
@@ -572,6 +780,63 @@ async function sumWorkspaceBytes(dir: string, depth = 0): Promise<number> {
     }
   }
   return total
+}
+
+/** 临时目录中单个顶层条目的扫描快照，用于配额统计与 LRU 淘汰。 */
+interface TempEntryStats {
+  name: string
+  fullPath: string
+  isSymbolicLink: boolean
+  bytes: number
+  /** 条目有效活跃时间：普通文件/软链接取自身 mtime，目录取目录及内部所有子项的最新 mtime。 */
+  effectiveMtimeMs: number
+}
+
+/** 递归统计临时子目录的真实普通文件字节数与最新活跃时间；绝不跟随任何符号链接。 */
+async function inspectTempDir(
+  dir: string,
+  dirMtimeMs: number,
+  depth = 0,
+): Promise<{ bytes: number; latestMtimeMs: number }> {
+  let bytes = 0
+  let latestMtimeMs = dirMtimeMs
+  if (depth > MAX_WORKSPACE_WALK_DEPTH) return { bytes, latestMtimeMs }
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return { bytes, latestMtimeMs }
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name)
+    const info = await lstat(full).catch(() => null)
+    if (!info) continue
+    // 绝不跟随符号链接计算外部目标大小或进入外部目录。
+    if (info.isSymbolicLink()) continue
+    if (info.mtimeMs > latestMtimeMs) latestMtimeMs = info.mtimeMs
+    if (info.isDirectory()) {
+      const sub = await inspectTempDir(full, info.mtimeMs, depth + 1)
+      bytes += sub.bytes
+      if (sub.latestMtimeMs > latestMtimeMs) latestMtimeMs = sub.latestMtimeMs
+    } else if (info.isFile()) {
+      bytes += info.size
+    }
+  }
+  return { bytes, latestMtimeMs }
+}
+
+/** 安全移除单个临时条目：软链接仅删除链接本身，并发被删或权限异常时安全降级不抛错。 */
+async function removeTempEntry(
+  fullPath: string,
+  isSymbolicLink: boolean,
+): Promise<'removed' | 'missing' | 'failed'> {
+  try {
+    await rm(fullPath, { recursive: !isSymbolicLink, force: true })
+    return 'removed'
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    return 'failed'
+  }
 }
 
 /** A folder's direct children, links that leave the workspace not counted. */
@@ -1163,8 +1428,9 @@ export class BotStorage {
     name: string,
     bytes: Uint8Array,
     platform: Platform,
+    mimeType?: string | null,
   ): Promise<BotWorkspaceEntry> {
-    const clean = spaceFileName(name)
+    const clean = resolveSpaceFileName(name, bytes, mimeType)
     if (bytes.byteLength > BOT_SPACE_ADD_MAX_BYTES) {
       throw invalidParams('File is too large for the Bot space')
     }
@@ -1196,23 +1462,95 @@ export class BotStorage {
     throw new Error('Too many files of the same name in the Bot space')
   }
 
-  /** Removes what lay in the temporary part longer than `keepMs`; returns how many went. */
-  async sweepTemp(botId: string, now: number, keepMs: number, platform: Platform): Promise<number> {
+  /**
+   * 清理 Bot 临时目录（workspace/tmp）：
+   * 1. 先按 `keepMs` 移除已过期顶层条目；
+   * 2. 若剩余总字节数超过 `maxBytes`（默认 256 MiB），跳过热保护窗口内的条目并按有效 mtime 从旧到新 LRU 淘汰。
+   * 返回本次实际移除的顶层条目数量。
+   */
+  async sweepTemp(
+    botId: string,
+    now: number,
+    keepMs: number,
+    platform: Platform,
+    options?: SweepTempOptions,
+  ): Promise<number> {
     const rootReal = await realpath(await this.ensureWorkspace(botId))
     const tempPath = path.join(rootReal, BOT_SPACE_FOLDERS.temp)
     const tempInfo = await lstat(tempPath).catch(() => null)
-    // Never follow a part replaced by a link: what it points at is not the Bot's.
+    // 绝不跟随被替换为符号链接的 tmp 目录，防止越界删除外部数据。
     if (!tempInfo || tempInfo.isSymbolicLink() || !tempInfo.isDirectory()) return 0
     const tempReal = await realpath(tempPath)
     if (!withinWorkspaceRoot(tempReal, rootReal, platform)) return 0
+
+    const maxBytes =
+      options?.maxBytes === undefined || Number.isNaN(options.maxBytes)
+        ? DEFAULT_TEMP_MAX_BYTES
+        : Math.max(0, options.maxBytes)
+    const hotProtectMs =
+      options?.hotProtectMs === undefined || !Number.isFinite(options.hotProtectMs)
+        ? DEFAULT_TEMP_HOT_PROTECT_MS
+        : Math.max(0, options.hotProtectMs)
+
+    const items = await readdir(tempReal, { withFileTypes: true }).catch(() => [])
     let removed = 0
-    for (const item of await readdir(tempReal, { withFileTypes: true })) {
-      const full = path.join(tempReal, item.name)
-      const info = await lstat(full).catch(() => null)
-      if (!info || now - info.mtimeMs < keepMs) continue
-      await rm(full, { recursive: !info.isSymbolicLink(), force: true }).catch(() => {})
-      removed++
+    let totalBytes = 0
+    const remaining: TempEntryStats[] = []
+
+    // 阶段 1：保留原有按 keepMs 清理过期条目的行为，并统计剩余条目的体积与有效活跃时间。
+    for (const item of items) {
+      const fullPath = path.join(tempReal, item.name)
+      const info = await lstat(fullPath).catch(() => null)
+      if (!info) continue
+      const isSymbolicLink = info.isSymbolicLink()
+      if (now - info.mtimeMs >= keepMs) {
+        const outcome = await removeTempEntry(fullPath, isSymbolicLink)
+        if (outcome === 'removed') removed++
+        continue
+      }
+
+      let bytes = 0
+      let effectiveMtimeMs = info.mtimeMs
+      if (!isSymbolicLink) {
+        if (info.isDirectory()) {
+          const stats = await inspectTempDir(fullPath, info.mtimeMs)
+          bytes = stats.bytes
+          effectiveMtimeMs = stats.latestMtimeMs
+        } else if (info.isFile()) {
+          bytes = info.size
+        }
+      }
+      totalBytes += bytes
+      remaining.push({
+        name: item.name,
+        fullPath,
+        isSymbolicLink,
+        bytes,
+        effectiveMtimeMs,
+      })
     }
+
+    // 阶段 2：剩余体积超配额时，仅对非热条目按有效活跃时间从旧到新执行 LRU 淘汰。
+    if (totalBytes > maxBytes) {
+      const candidates = remaining
+        .filter((entry) => now - entry.effectiveMtimeMs >= hotProtectMs)
+        .sort(
+          (a, b) =>
+            a.effectiveMtimeMs - b.effectiveMtimeMs ||
+            (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+        )
+      for (const entry of candidates) {
+        if (totalBytes <= maxBytes) break
+        const outcome = await removeTempEntry(entry.fullPath, entry.isSymbolicLink)
+        if (outcome === 'removed') {
+          removed++
+          totalBytes -= entry.bytes
+        } else if (outcome === 'missing') {
+          totalBytes -= entry.bytes
+        }
+      }
+    }
+
     return removed
   }
 

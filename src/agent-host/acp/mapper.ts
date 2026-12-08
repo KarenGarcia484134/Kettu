@@ -4,6 +4,7 @@
 
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentAccount } from '@shared/agent-host'
+import { WORKFLOW_CARD_TOOLS, workflowToolOfTitle } from '@shared/mcp-call'
 import type {
   ConfigOption,
   ContentRef,
@@ -54,6 +55,7 @@ import {
   type MapperOutput,
   type SubagentState,
 } from '../session-updates'
+import { workflowToolStructured } from '../workflow/tools'
 
 /** Every `sessionUpdate` the SDK's unstable v1 schema accepts; others never reach the SDK. */
 export const KNOWN_UPDATES: ReadonlySet<string> = new Set([
@@ -476,6 +478,31 @@ function startsBackgroundWork(update: acp.ToolCallUpdate): boolean {
   return meta?.claudeCode?.toolName === 'Monitor'
 }
 
+/** 当 ACP 工具完成帧在 `rawOutput` 中携带工作流结构化结果时，提取为 `ToolEntry.structured`。 */
+function acpWorkflowStructured(
+  title: string | undefined,
+  rawOutput: unknown,
+): Record<string, unknown> | undefined {
+  if (!title || rawOutput == null) return undefined
+  const cardTool = workflowToolOfTitle(title)
+  if (!cardTool) return undefined
+  const toolName = WORKFLOW_CARD_TOOLS[cardTool]
+  const raw =
+    typeof rawOutput === 'object' && rawOutput !== null && !Array.isArray(rawOutput)
+      ? (rawOutput as Record<string, unknown>)
+      : null
+  if (raw && 'structuredContent' in raw && raw.structuredContent !== undefined) {
+    return workflowToolStructured(toolName, raw.structuredContent)
+  }
+  if (
+    raw &&
+    ('suggestion' in raw || 'saved' in raw || 'accepted' in raw || 'checks' in raw || 'code' in raw)
+  ) {
+    return workflowToolStructured(toolName, raw)
+  }
+  return undefined
+}
+
 /**
  * Applies a `tool_call` or `tool_call_update`: only the fields present change, and both
  * add the entry when it is new, since agents may announce a call twice or update it first.
@@ -499,6 +526,16 @@ function mapToolCall(
   const description = commandDescription(update.rawInput)
   if (description !== undefined) changes.description = description
   if (question !== undefined) changes.question = question
+  const effectiveTitle = changes.title ?? (existing?.kind === 'tool' ? existing.title : undefined)
+  const effectiveStatus =
+    changes.status ?? (existing?.kind === 'tool' ? existing.status : undefined)
+  if (
+    (effectiveStatus === 'completed' || effectiveStatus === 'failed') &&
+    update.rawOutput != null
+  ) {
+    const own = acpWorkflowStructured(effectiveTitle, update.rawOutput)
+    if (own) changes.structured = own
+  }
   if (!ctx.replaying && startsBackgroundWork(update)) out.effects.push({ kind: 'background' })
 
   if (existing?.kind === 'tool') {
@@ -521,6 +558,7 @@ function mapToolCall(
     ...(raw !== undefined ? { rawInput: raw } : {}),
     ...(description !== undefined ? { description } : {}),
     ...(question !== undefined ? { question } : {}),
+    ...(changes.structured ? { structured: changes.structured } : {}),
   }
   addEntry(ctx, out, entry)
   toolEffects(out, update.toolCallId, id, null, entry)
@@ -648,6 +686,26 @@ function parseTime(value: string | null | undefined, fallback: number): number {
   if (!value) return fallback
   const time = Date.parse(value)
   return Number.isFinite(time) ? time : fallback
+}
+
+/**
+ * 规范化 ACP `usage_update.cost` 字段：
+ * - `undefined` 沿用已有费用，避免上下文帧与结算帧互相覆盖；
+ * - `null` 显式清空费用；
+ * - 对象仅在 `amount` 为有限数值且 `currency` 去除首尾空白后非空时生效，否则忽略脏数据并保留原值。
+ */
+export function normalizeUsageCost(
+  incoming: { amount: number; currency: string } | null | undefined,
+  previous: { amount: number; currency: string } | null | undefined,
+): { amount: number; currency: string } | null {
+  if (incoming === undefined) return previous ?? null
+  if (incoming === null) return null
+  if (typeof incoming.amount !== 'number' || !Number.isFinite(incoming.amount)) {
+    return previous ?? null
+  }
+  const currency = typeof incoming.currency === 'string' ? incoming.currency.trim() : ''
+  if (currency.length === 0) return previous ?? null
+  return { amount: incoming.amount, currency }
 }
 
 /**
@@ -1071,12 +1129,7 @@ export function mapSessionUpdate(
         : request
           ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
           : previous?.cache
-      const cost =
-        update.cost !== undefined
-          ? update.cost
-            ? { amount: update.cost.amount, currency: update.cost.currency }
-            : null
-          : (previous?.cost ?? null)
+      const cost = normalizeUsageCost(update.cost, previous?.cost)
       out.patches.push({
         op: 'session.update',
         changes: {

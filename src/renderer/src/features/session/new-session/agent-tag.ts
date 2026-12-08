@@ -5,12 +5,20 @@ import type { AgentStatus, PlanLimit, ProviderBalance } from '@shared/agent-host
 import { holdingLimit } from '@shared/plan-limits'
 import type { ConfigOption } from '@shared/thread'
 import { harnessProblem } from '@renderer/features/agents/harness-problem'
+import { usesModelProviders } from '@renderer/features/agents/readiness'
 import { agentSignInEnd, signInEndSentence } from '@renderer/features/agents/sign-in-end'
 import { limitPhrase, limitShort, limitShortScope, resetDay, resetTime } from '@renderer/lib/format'
 import { i18n } from '@renderer/lib/i18n'
 import { limitPercent, type LimitView } from '@renderer/lib/plan-limit'
+import { joinPlanTier, planTier } from '@renderer/lib/plan-tier'
 import { agentNeed } from './start-options'
 import type { LineTone } from './picker'
+
+export interface TagScopeSplit {
+  before: string
+  name: string
+  after: string
+}
 
 export interface AgentTag {
   text: string
@@ -21,7 +29,9 @@ export interface AgentTag {
    * `text` split around the model, group or pool of a window, the one part that gives way when the
    * row is tight; null where the tag names none.
    */
-  scope: { before: string; name: string; after: string } | null
+  scope: TagScopeSplit | null
+  /** Compact status for plan limit tags (e.g. "8% left" or "Used up"); null for non-limit tags. */
+  compact: string | null
 }
 
 const tag = (text: string, tone: LineTone, title: string | null): AgentTag => ({
@@ -29,23 +39,21 @@ const tag = (text: string, tone: LineTone, title: string | null): AgentTag => ({
   tone,
   title,
   scope: null,
+  compact: null,
 })
 
-/** A window's tag, with its model, group or pool marked off in the text. */
-function windowTag(
-  text: string,
-  tone: LineTone,
-  title: string,
-  window: string,
-  scope: string | null,
-): AgentTag {
-  const end = text.indexOf(window) + window.length
-  if (!scope || end < window.length) return tag(text, tone, title)
+/** Split a limit tag around its model or pool name so tight rows can truncate only that part. */
+function splitScope(text: string, anchor: string, scope: string | null): TagScopeSplit | null {
+  if (!scope) return null
+  const start = text.indexOf(anchor)
+  if (start < 0) return null
+  const end = start + anchor.length
+  const scopeStart = end - scope.length
+  if (scopeStart < start || text.slice(scopeStart, end) !== scope) return null
   return {
-    text,
-    tone,
-    title,
-    scope: { before: text.slice(0, end - scope.length), name: scope, after: text.slice(end) },
+    before: text.slice(0, scopeStart),
+    name: scope,
+    after: text.slice(end),
   }
 }
 
@@ -159,10 +167,19 @@ export function agentTag(
     )
   }
   if (need === 'sign-in') {
+    const modelProviders = usesModelProviders(status)
     return tag(
-      t('session:newSession.picker.tag.signIn'),
+      t(
+        modelProviders
+          ? 'session:newSession.picker.tag.addProvider'
+          : 'session:newSession.picker.tag.signIn',
+      ),
       'attention',
-      t('session:newSession.picker.signedOut'),
+      t(
+        modelProviders
+          ? 'session:newSession.picker.noProvider'
+          : 'session:newSession.picker.signedOut',
+      ),
     )
   }
   if (need === 'installing')
@@ -196,36 +213,94 @@ export function agentTag(
   const scope = limitShortScope(limit)
   const phrase = limitPhrase(limit)
   if (held.reached && limit.extraUsage) {
-    return tag(
-      t('session:newSession.picker.tag.extraUsage'),
-      'attention',
-      t('session:newSession.picker.limitExtraUsage', { limit: phrase }),
-    )
+    const label = t('session:newSession.picker.tag.extraUsage')
+    return {
+      text: label,
+      tone: 'attention',
+      title: t('session:newSession.picker.limitExtraUsage', { limit: phrase }),
+      scope: null,
+      compact: label,
+    }
   }
   if (held.reached) {
     const at = limit.resetsAt
-    return windowTag(
-      at === null
+    const time = at === null ? null : resetDay(at, now)
+    const text =
+      time === null
         ? t('session:newSession.picker.tag.usedUp', { window })
-        : t('session:newSession.picker.tag.resets', { window, time: resetDay(at, now) }),
-      'danger',
-      at === null
-        ? t('session:newSession.picker.limitUsedUp', { limit: phrase })
-        : t('session:newSession.picker.limitReachedResets', {
-            limit: phrase,
-            time: resetTime(at, now),
-          }),
-      window,
-      scope,
-    )
+        : t('session:newSession.picker.tag.resets', { window, time })
+    return {
+      text,
+      tone: 'danger',
+      title:
+        at === null
+          ? t('session:newSession.picker.limitUsedUp', { limit: phrase })
+          : t('session:newSession.picker.limitReachedResets', {
+              limit: phrase,
+              time: resetTime(at, now),
+            }),
+      scope: splitScope(text, window, scope),
+      compact: t('session:newSession.picker.tag.compactUsedUp'),
+    }
   }
   const percent = limitPercent(limit, view)
   const key = view === 'left' ? 'left' : 'used'
-  return windowTag(
-    t(`session:newSession.picker.tag.${key}`, { window, percent }),
-    'attention',
-    t(`session:newSession.picker.limit.${key}`, { limit: phrase, percent }),
-    window,
-    scope,
-  )
+  const compactKey = view === 'left' ? 'compactLeft' : 'compactUsed'
+  const text = t(`session:newSession.picker.tag.${key}`, { window, percent })
+  return {
+    text,
+    tone: 'attention',
+    title: t(`session:newSession.picker.limit.${key}`, { limit: phrase, percent }),
+    scope: splitScope(text, window, scope),
+    compact: t(`session:newSession.picker.tag.${compactKey}`, { percent }),
+  }
+}
+
+export interface AgentPickerRow {
+  /** Short plan tier from `planTier`, e.g. "Max", "Ultra", "AI Ultra", "Plus". */
+  tier: string | null
+  /** Account text for line two: email for subscriptions, label for API key/gateway/external. */
+  account: string | null
+  /** True when no account is set and sign-in is required. */
+  signedOut: boolean
+  /** Full account and plan name shown in line two's tooltip; null when nothing is shown. */
+  tooltip: string | null
+}
+
+/** Secondary-line data for an agent row in New session's agent menu. */
+export function agentPickerRow(
+  status: Pick<AgentStatus, 'account' | 'signIn' | 'modelProviders'>,
+): AgentPickerRow {
+  const account = status.account
+  if (!account || account.kind === 'none') {
+    return {
+      tier: null,
+      account: null,
+      signedOut: status.signIn === 'required' && !usesModelProviders(status),
+      tooltip: null,
+    }
+  }
+  const label = account.label.trim() || null
+  const email = account.email?.trim() || null
+  if (account.kind === 'account') {
+    const tier = planTier(account)
+    const fullPlan = label ? joinPlanTier(label, account.tier) : null
+    const parts = [email, fullPlan].filter((part): part is string => Boolean(part))
+    return {
+      tier,
+      account: email,
+      signedOut: false,
+      tooltip: tier !== null || email !== null ? parts.join(' · ') || null : null,
+    }
+  }
+  const parts =
+    email && label && email !== label
+      ? [email, label]
+      : [label ?? email].filter((part): part is string => Boolean(part))
+  return {
+    tier: null,
+    account: label,
+    signedOut: false,
+    tooltip: label !== null ? parts.join(' · ') || null : null,
+  }
 }

@@ -5,16 +5,12 @@ import type { McpInstallEntry } from '@shared/mcp-discovery'
 // and so are its direct connections.
 
 import type { HostEvent } from '@shared/agent-host'
-import {
-  lastTurnError,
-  type BotAccountContextData,
-  type BotRemoteAnswer,
-  type BotRemoteCall,
-} from '@shared/bots'
+import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
 import type { DeviceCall } from '@shared/device-agent'
+import type { ExternalMcpStatus } from '@shared/external-mcp'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
+import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
 import type { TerminalCall } from '@shared/terminal-agent'
-import type { SessionSnapshot } from '@shared/thread'
 import path from 'node:path'
 import type {
   AdminAnswer,
@@ -76,13 +72,7 @@ import type { DirectSettings, SettingsFile } from '@shared/settings'
 import type { SshAuditRecord, SshSecretsPush, SshVaultSnapshot } from '@shared/ssh-vault'
 import { processControl, stopTrees, type ProcessId } from '../agent-host/process-tree'
 import { readOsSystemProxy } from '../agent-host/proxy-resolve'
-import {
-  checkRemoteBotFolder,
-  deleteRemoteBotSession,
-  detachRemoteBotSession,
-  dispatchRemoteBotSession,
-  listRemoteBotTargets,
-} from '../main/bot-remote-dispatch'
+import { botRemoteSessionUpdateEvent, handleBotRemoteCall } from '../main/bot-remote-dispatch'
 import { handleHostBridgeCall } from '../main/host-bridge'
 import { t } from '../main/i18n'
 import { createLogger } from '../main/log'
@@ -190,6 +180,8 @@ export interface HostsOptions {
   onSshAudit?(record: SshAuditRecord): void
   /** The agent host asks to keep or clear a server's OAuth sign-in, checked against the settings. */
   marketOAuth?(serverId: unknown, state: unknown): void
+  /** 可选：宿主外部浏览器打开回调；无头 daemon 默认不提供并返回 false。 */
+  openBrowser?(url: string): Promise<boolean>
   /** The Kettu account the Marketplace tools publish with, which follows the agent host's init. */
   marketAccount(): MarketAccount | null
   /** Makes a Marketplace API call of the agent host's with the account's access token. */
@@ -204,6 +196,7 @@ export interface HostsOptions {
   /** Keeps a Bot webhook entry's secret in the key store, or clears it; null once it holds it. */
   botWebhookSecret?(entryId: unknown, value: unknown): Promise<string | null>
   botChannelSecret?(connectionId: unknown, values: unknown): Promise<string | null>
+  providerKey?(providerId: unknown, value: unknown): Promise<string | null>
   /** The agent host's first start found the programs of these harnesses; the daemon adds their agents. */
   firstStart?(harnesses: unknown): void
   /** The themes plugins bring changed, so the daemon reads them again. */
@@ -312,10 +305,18 @@ export class Hosts {
   private nextReport = 1
   private readonly agentBusyRequests = new Map<number, (sessions: BusySession[]) => void>()
   private nextAgentBusy = 1
+  private readonly externalMcpRequests = new Map<
+    number,
+    (status: ExternalMcpStatus | null) => void
+  >()
+  private nextExternalMcp = 1
   private readonly terminalBusyRequests = new Map<number, (terminals: BusyTerminal[]) => void>()
   private nextTerminalBusy = 1
   /** The agent host's log level since detailed records last changed; a restart takes it again. */
   private logLevel: { level: 'debug' | 'info'; verbose: boolean } | null = null
+  /** 最近一次从 agent-host 同步的已启用插件权限与标题，remote-host 重启后自动重放。 */
+  private pluginPermissions: Record<string, string[]> = {}
+  private pluginTitles: Record<string, string> = {}
 
   constructor(private readonly options: HostsOptions) {
     this.settings = options.settings
@@ -504,21 +505,7 @@ export class Hosts {
           if (this.wantsBotRemoteEvents) {
             this.agent.post({
               type: 'host:bot-remote-event',
-              event: {
-                kind: 'session_update',
-                hostId,
-                sessionId: summary.id,
-                status: summary.status,
-                permissionCount: summary.permissionCount,
-                error: lastTurnError(summary.lastTurn),
-                title: summary.title,
-                branch: summary.branch,
-                archivedAt: summary.archivedAt,
-                workPending: summary.workPending === true,
-                lastTurnEndedAt: summary.lastTurn?.endedAt ?? null,
-                lastTurnReason: summary.lastTurn?.reason ?? null,
-                ...(summary.interrupted ? { interrupted: summary.interrupted } : {}),
-              },
+              event: botRemoteSessionUpdateEvent(hostId, summary),
             })
           }
           if (this.wantsHostBridgeEvents) {
@@ -583,6 +570,15 @@ export class Hosts {
       shutdownMessage: { type: 'remote-host:shutdown', reason: 'stopping' },
       readyType: 'remote-host:ready',
       stoppedType: 'remote-host:stopped',
+      onReady: () => {
+        if (Object.keys(this.pluginPermissions).length > 0) {
+          this.remote.post({
+            type: 'remote-host:plugin-permissions',
+            permissions: this.pluginPermissions,
+            titles: this.pluginTitles,
+          })
+        }
+      },
       onMessage: (message) => this.receiveRemote(message),
       onExit: () => {
         this.setRemoteStatus(null)
@@ -843,6 +839,30 @@ export class Hosts {
   /** Whether the agent host runs, to build a report with its sessions and agents. */
   agentReady(): boolean {
     return this.agent.state === 'ready'
+  }
+
+  /** 向 agent-host 请求对外开放 Kettu MCP 的最新实时状态（可选同步轮换本地 HTTP 令牌）。 */
+  externalMcpStatus(rotateToken = false, timeoutMs = 10_000): Promise<ExternalMcpStatus | null> {
+    if (this.agent.state !== 'ready') return Promise.resolve(null)
+    const requestId = this.nextExternalMcp++
+    return new Promise((resolve) => {
+      const done = (status: ExternalMcpStatus | null): void => {
+        clearTimeout(timer)
+        this.externalMcpRequests.delete(requestId)
+        resolve(status)
+      }
+      const timer = setTimeout(() => done(null), timeoutMs)
+      this.externalMcpRequests.set(requestId, done)
+      if (
+        !this.agent.post({
+          type: 'host:external-mcp-status-request',
+          requestId,
+          ...(rotateToken ? { rotateToken: true } : {}),
+        })
+      ) {
+        done(null)
+      }
+    })
   }
 
   /** Working sessions on the agent host, or none when unavailable or silent past `timeoutMs`. */
@@ -1459,94 +1479,59 @@ export class Hosts {
 
   /** 执行来自 agent-host 的 Bot 跨机调度桥调用，与桌面端主进程语义保持完全一致。 */
   private async botRemoteCall(callId: number, call: BotRemoteCall): Promise<void> {
-    const answer = await this.runBotRemoteCall(call)
+    let answer: BotRemoteAnswer
+    try {
+      answer = await this.runBotRemoteCall(call)
+    } catch (error) {
+      answer = {
+        ok: false,
+        code: 'failed',
+        message: error instanceof Error ? error.message : String(error),
+      }
+    }
     this.agent.post({ type: 'bot-remote-result', callId, answer })
   }
 
-  private async runBotRemoteCall(call: BotRemoteCall): Promise<BotRemoteAnswer> {
-    if (call.kind === 'account_context') {
-      const accessToken = this.options.accessToken
-        ? await this.options.accessToken().catch(() => null)
-        : null
-      const data: BotAccountContextData = {
-        hostId: this.hostName() || this.options.hostName,
-        accessToken,
-      }
-      return { ok: true, data }
-    }
-    const open = new Set(this.hostPool.openHosts())
-    if (call.kind === 'list_targets') {
-      const targets = await listRemoteBotTargets({
-        hosts: this.remoteHosts,
-        openHostIds: open,
-        callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
-      })
-      return { ok: true, data: targets }
-    }
-    if (!open.has(call.hostId)) {
-      return { ok: false, code: 'offline', message: `Host ${call.hostId} is offline.` }
-    }
-    try {
-      if (call.kind === 'dispatch_session') {
-        const targetHost = this.remoteHosts.find((host) => host.id === call.hostId)
-        return await dispatchRemoteBotSession({
-          call,
-          host: targetHost,
-          callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
-        })
-      }
-      if (call.kind === 'check_folder') {
-        const targetHost = this.remoteHosts.find((host) => host.id === call.hostId)
-        return await checkRemoteBotFolder({
-          call,
-          host: targetHost,
-          callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
-        })
-      }
-      if (call.kind === 'send_session') {
-        await this.hostPool.call(call.hostId, 'sessions.queue', {
-          sessionId: call.sessionId,
-          content: [{ type: 'text', text: call.text }],
-        })
-        return { ok: true, data: null }
-      }
-      if (call.kind === 'archive_session') {
-        await this.hostPool.call(call.hostId, 'sessions.archive', {
-          sessionId: call.sessionId,
-          subSessions: true,
-        })
-        return { ok: true, data: null }
-      }
-      if (call.kind === 'delete_session') {
-        return await deleteRemoteBotSession({
-          call,
-          callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
-        })
-      }
-      if (call.kind === 'detach_session') {
-        return await detachRemoteBotSession({
-          call,
-          callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
-        })
-      }
-      if (call.kind === 'read_session_reply') {
-        const snap = (await this.hostPool.call(call.hostId, 'sessions.snapshot', {
-          sessionId: call.sessionId,
-        })) as SessionSnapshot
-        const lastAgent = [...(snap.entries ?? [])]
-          .reverse()
-          .find((entry) => entry.kind === 'agent' && entry.markdown.trim().length > 0)
+  /** 供内部桥接及单元测试调用的 Bot 跨机调用入口，直接复用全覆盖分发器。 */
+  runBotRemoteCall(call: BotRemoteCall): Promise<BotRemoteAnswer> {
+    return handleBotRemoteCall({
+      call,
+      hosts: this.remoteHosts,
+      openHostIds: new Set(this.hostPool.openHosts()),
+      getAccountContext: async () => {
+        const accessToken = this.options.accessToken
+          ? await this.options.accessToken().catch(() => null)
+          : null
         return {
-          ok: true,
-          data: lastAgent && lastAgent.kind === 'agent' ? lastAgent.markdown : null,
+          hostId: this.hostName() || this.options.hostName,
+          accessToken,
         }
-      }
-      return { ok: false, code: 'failed', message: 'Unknown remote Bot call' }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      const offline = /offline|closed|disconnect|unavailable|not open/i.test(message)
-      return { ok: false, code: offline ? 'offline' : 'failed', message }
-    }
+      },
+      callHost: (hostId, method, payload) => this.hostPool.call(hostId, method, payload),
+    })
+  }
+
+  /** 将 daemon 中插件发起的远程数据原语调用转发至 remote-host 并回传结果。 */
+  private async pluginRemoteCall(
+    callId: number,
+    pluginId: string,
+    call: PluginRemoteCall,
+  ): Promise<void> {
+    const timeoutMs = call.kind === 'inbox.send' ? 120_000 : 30_000
+    const reply = await this.request(
+      (requestId) => ({
+        type: 'remote-host:plugin-remote-call',
+        requestId,
+        pluginId,
+        call,
+      }),
+      timeoutMs,
+    )
+    const answer: PluginRemoteAnswer =
+      reply?.type === 'remote-host:plugin-remote-result'
+        ? reply.answer
+        : { ok: false, code: 'unavailable', message: 'Remote host did not answer plugin call' }
+    this.agent.post({ type: 'plugin-remote-result', callId, answer })
   }
 
   /** Runs an agent's terminal call on the terminal host, starting it on the first one. */
@@ -1720,7 +1705,29 @@ export class Hosts {
       case 'remote-host:discovery-answer':
       case 'remote-host:discovered':
       case 'remote-host:reverse-host':
+      case 'remote-host:plugin-remote-result':
         this.requests.get(message.requestId)?.(message)
+        break
+      case 'remote-host:plugin-remote-message':
+        if (
+          typeof message.pluginId === 'string' &&
+          typeof message.fromHostId === 'string' &&
+          typeof message.channel === 'string'
+        ) {
+          this.agent.post({
+            type: 'host:plugin-remote-message',
+            pluginId: message.pluginId,
+            fromHostId: message.fromHostId,
+            channel: message.channel,
+            payload: message.payload,
+          })
+        }
+        break
+      case 'remote-host:user-forwards-changed':
+      case 'remote-host:inbox-received':
+      case 'remote-host:sync-peer-notify':
+      case 'remote-host:sync-handoff-confirm':
+      case 'remote-host:sync-handoff-result':
         break
       case 'remote-host:admin-call':
         void this.answerAdmin(message)
@@ -1784,6 +1791,40 @@ export class Hosts {
         break
       case 'host:plugin-themes':
         this.options.pluginThemes?.()
+        break
+      case 'host:plugin-state':
+        this.pluginPermissions =
+          typeof message.permissions === 'object' &&
+          message.permissions !== null &&
+          !Array.isArray(message.permissions)
+            ? message.permissions
+            : {}
+        this.pluginTitles =
+          typeof message.titles === 'object' &&
+          message.titles !== null &&
+          !Array.isArray(message.titles)
+            ? message.titles
+            : {}
+        this.remote.post({
+          type: 'remote-host:plugin-permissions',
+          permissions: this.pluginPermissions,
+          titles: this.pluginTitles,
+        })
+        break
+      case 'host:plugin-tunnels-close':
+        if (typeof message.pluginId === 'string' && message.pluginId.length > 0) {
+          this.remote.post({ type: 'remote-host:plugin-tunnels-close', pluginId: message.pluginId })
+        }
+        break
+      case 'host:plugin-remote-call':
+        if (
+          Number.isSafeInteger(message.callId) &&
+          typeof message.pluginId === 'string' &&
+          typeof message.call === 'object' &&
+          message.call !== null
+        ) {
+          void this.pluginRemoteCall(message.callId, message.pluginId, message.call)
+        }
         break
       case 'host:device-call':
         if (Number.isSafeInteger(message.callId) && typeof message.call === 'object') {
@@ -1906,6 +1947,17 @@ export class Hosts {
           ).then((error) => this.agent.post({ type: 'bot-channel-secret-result', callId, error }))
         }
         break
+      case 'host:provider-key':
+        if (Number.isSafeInteger(message.callId)) {
+          const { callId } = message
+          const run = this.options.providerKey
+          void (
+            run
+              ? run(message.providerId, message.value)
+              : Promise.resolve('The daemon keeps no API keys for model providers.')
+          ).then((error) => this.agent.post({ type: 'provider-key-result', callId, error }))
+        }
+        break
       case 'host:trash-call':
         if (Number.isSafeInteger(message.callId)) {
           // Under Node.js the host reaches no system trash, so a delete there asks to remove for good.
@@ -1923,6 +1975,32 @@ export class Hosts {
             type: 'reveal-path-result',
             callId: message.callId,
             ok: false,
+          })
+        }
+        break
+      case 'host:open-browser':
+        if (Number.isSafeInteger(message.callId)) {
+          const { callId, url } = message
+          const run = this.options.openBrowser
+          // 无头 daemon 环境没有图形浏览器，默认安全返回 false，由客户端回退到复制链接。
+          void (
+            run && typeof url === 'string' ? run(url).catch(() => false) : Promise.resolve(false)
+          ).then((ok) =>
+            this.agent.post({
+              type: 'open-browser-result',
+              callId,
+              ok: ok === true,
+            }),
+          )
+        }
+        break
+      case 'host:decision-render':
+        if (Number.isSafeInteger(message.callId)) {
+          // Headless daemon has no offscreen Electron renderer; reply null immediately.
+          this.agent.post({
+            type: 'decision-render-result',
+            callId: message.callId,
+            pngBase64: null,
           })
         }
         break
@@ -1972,6 +2050,14 @@ export class Hosts {
         }
         break
       }
+      case 'host:external-mcp-status': {
+        const resolve = this.externalMcpRequests.get(message.requestId)
+        if (resolve) {
+          this.externalMcpRequests.delete(message.requestId)
+          resolve(message.status)
+        }
+        break
+      }
       // The app's badge, tray, power saving, media and artifacts; the answers to requests only
       // main sends.
       case 'host:badge':
@@ -1988,6 +2074,9 @@ export class Hosts {
       case 'host:artifact-content':
       case 'host:artifact-list':
       case 'host:artifact-import':
+      case 'host:sync-snapshot':
+      case 'host:sync-apply':
+      case 'host:sync-backend-result':
         break
       default:
         log.warn(`Ignored unknown message "${(message as { type: string }).type}"`)
@@ -2006,6 +2095,7 @@ export class Hosts {
       answer({ ok: false, reason: 'failed', message: t('agentHost.exited') })
     }
     for (const answer of [...this.agentBusyRequests.values()]) answer([])
+    for (const answer of [...this.externalMcpRequests.values()]) answer(null)
     const roots = this.agentProcesses
     this.agentProcesses = []
     // After a clean stop the host has stopped every agent itself.

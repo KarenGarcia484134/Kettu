@@ -1,8 +1,10 @@
 import type { BrowserEngineMode, BrowserIdleDetachMode } from './browser'
 import type { ComputerUseSettings } from './computer-use'
+import { DEFAULT_EXTERNAL_MCP_SETTINGS, type ExternalMcpSettings } from './external-mcp'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
 import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
 import type { IdleSessionsSettings } from './idle-release'
+import type { KettuBuiltinGroup } from './kettu-builtin'
 import type { LanguageSetting, Locale } from './locale'
 import type { MarketServer, MarketSkill } from './marketplace'
 import {
@@ -15,6 +17,13 @@ import type { DirectAddress } from './remote/protocol'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
 import { BUILTIN_THEME_ID } from './themes'
 import type { AgentId, HarnessId } from './thread'
+import {
+  DEFAULT_TOOLBAR_HIDDEN,
+  DEFAULT_TOOLBAR_LEFT,
+  DEFAULT_TOOLBAR_RIGHT,
+  type ToolbarHideableItem,
+  type ToolbarItem,
+} from './toolbar'
 import { cloneTrayWidgets, DEFAULT_TRAY_WIDGETS, type TrayWidgetItem } from './tray-widgets'
 import type { UserFonts } from './user-fonts'
 import {
@@ -25,6 +34,24 @@ import {
   type WorkflowDefaultStepAgent,
 } from './workflow'
 
+export {
+  DEFAULT_TOOLBAR_HIDDEN,
+  DEFAULT_TOOLBAR_LEFT,
+  DEFAULT_TOOLBAR_RIGHT,
+  isDefaultToolbar,
+  isToolbarHideableItem,
+  isToolbarHiddenList,
+  isToolbarItem,
+  isToolbarItemList,
+  isToolbarPartition,
+  normalizeToolbarSettings,
+  TOOLBAR_HIDEABLE_ITEMS,
+  TOOLBAR_ITEMS,
+  type ToolbarHideableItem,
+  type ToolbarItem,
+  type ToolbarLayout,
+  type ToolbarSide,
+} from './toolbar'
 export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
 export {
   cjkFontKey,
@@ -194,6 +221,9 @@ export interface SettingsFile {
     closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
     sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
     sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
+    toolbarLeft: ToolbarItem[] // optional title bar buttons in the left group, in order; replaced whole
+    toolbarRight: ToolbarItem[] // optional title bar buttons in the right group, in order; replaced whole
+    toolbarHidden: ToolbarHideableItem[] // toolbar entries the user turned off (history allowed); replaced whole
     trayWidgets: TrayWidgetItem[] // menu bar panel widgets in order with sizes; replaced whole
     fonts: UserFonts // replaced whole; a role left out keeps the theme's face
     effortControl: EffortControl // how the model and agent menus show the effort levels
@@ -243,7 +273,16 @@ export interface SettingsFile {
   // worktreeRoot: where sessions' worktrees go; null puts them beside each project.
   // autoFixMaxFailures: default consecutive AutoFix failure threshold before circuit-breaking.
   git: { backgroundFetch: boolean; worktreeRoot: string | null; autoFixMaxFailures: number }
-  mcp: { kettu: { off: AgentId[] } } // the agents whose sessions get no Kettu MCP server
+  // Kettu 内置 MCP 的主机全局开关：off 按 Agent 整服关闭，disabledGroups / disabledTools 按组或单工具精细裁剪，external 控制本机对外开放。
+  mcp: {
+    kettu: {
+      off: AgentId[]
+      /** 对外开放 Kettu 内置 MCP 给本机其他 Agent 的配置（旧版主机/测试缺省时按默认关闭处理）。 */
+      external?: ExternalMcpSettings
+      disabledGroups?: KettuBuiltinGroup[]
+      disabledTools?: string[]
+    }
+  }
   // What the Marketplace installed that Kettu keeps and hands to agents; keys live apart.
   // disabledBuiltinSkills 记录用户主动关闭的内置 kettu-* 技能名，关闭后不注入 Agent。
   marketplace: { mcp: MarketServer[]; skills: MarketSkill[]; disabledBuiltinSkills?: string[] }
@@ -302,6 +341,10 @@ export interface SettingsFile {
     discoverable: boolean
     // Whether this desktop computer blocks idle system sleep while remote access is on.
     preventSleep: RemotePreventSleep
+    // 默认关闭：开启后允许已配对设备经独立数据面转发本机回环端口与探测回环监听端口。
+    allowUserForwards: boolean
+    // 主机内置流式文件收件箱设置（独立于聊天附件上传大小限制）。
+    inbox: RemoteInboxSettings
   }
   // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
   computerUse: ComputerUseSettings
@@ -322,6 +365,42 @@ export type RemotePreventSleep = (typeof REMOTE_PREVENT_SLEEP_MODES)[number]
 
 export function isRemotePreventSleep(value: unknown): value is RemotePreventSleep {
   return (REMOTE_PREVENT_SLEEP_MODES as readonly unknown[]).includes(value)
+}
+
+/** 主机收件箱默认子目录名（位于用户 Downloads 目录下）。 */
+export const DEFAULT_INBOX_DIR_NAME = 'Kettu Drop'
+
+/** 主机收件箱默认磁盘最小可用空间预留（512 MiB）。 */
+export const DEFAULT_INBOX_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+/** 收件箱磁盘最小预留空间的合法区间（0 字节至 1 TiB）。 */
+export const INBOX_MIN_FREE_BYTES_MIN = 0
+export const INBOX_MIN_FREE_BYTES_MAX = 1024 * 1024 * 1024 * 1024
+
+/** 主机内置流式文件收件箱配置。 */
+export interface RemoteInboxSettings {
+  /** 自定义收件箱绝对路径；null 表示默认 `~/Downloads/Kettu Drop`。 */
+  dir: string | null
+  /** 接收远端投递前是否需要本机显式确认；默认关闭。 */
+  requireConfirm: boolean
+  /** 写入前要求目标磁盘至少保留的可用空间（字节）；默认 512 MiB。 */
+  minFreeBytes: number
+}
+
+export const DEFAULT_REMOTE_INBOX_SETTINGS: RemoteInboxSettings = {
+  dir: null,
+  requireConfirm: false,
+  minFreeBytes: DEFAULT_INBOX_MIN_FREE_BYTES,
+}
+
+/** 校验收件箱磁盘最小预留空间字节数是否在合法整数范围内。 */
+export function isValidInboxMinFreeBytes(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= INBOX_MIN_FREE_BYTES_MIN &&
+    value <= INBOX_MIN_FREE_BYTES_MAX
+  )
 }
 
 /** A relay the owner runs: its origin, and the pin of its certificate when it is at an address. */
@@ -578,6 +657,9 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     closeSidePanelWithLastTab: false,
     sidebarOrder: [...SIDEBAR_PAGES],
     sidebarHidden: [],
+    toolbarLeft: [...DEFAULT_TOOLBAR_LEFT],
+    toolbarRight: [...DEFAULT_TOOLBAR_RIGHT],
+    toolbarHidden: [...DEFAULT_TOOLBAR_HIDDEN],
     trayWidgets: cloneTrayWidgets(DEFAULT_TRAY_WIDGETS),
     fonts: {},
     effortControl: 'segments',
@@ -601,7 +683,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   proxy: { mode: 'environment' },
   terminal: { fontSize: 13, ctrlCopyPaste: false },
   git: { backgroundFetch: false, worktreeRoot: null, autoFixMaxFailures: AUTOFIX_MAX_FAILURES },
-  mcp: { kettu: { off: [] } },
+  mcp: { kettu: { off: [], external: { ...DEFAULT_EXTERNAL_MCP_SETTINGS } } },
   marketplace: { mcp: [], skills: [] },
   startModes: {},
   idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null },
@@ -631,6 +713,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     ownRelay: null,
     discoverable: true,
     preventSleep: 'off',
+    allowUserForwards: false,
+    inbox: { ...DEFAULT_REMOTE_INBOX_SETTINGS },
   },
   computerUse: { enabled: false, allowedApps: [], pauseOnUse: true, stopShortcut: '' },
   cloud: { enabled: true },
@@ -702,7 +786,14 @@ export interface SettingsPatch {
     ctrlCopyPaste?: boolean
   }
   git?: Partial<SettingsFile['git']>
-  mcp?: { kettu: { off: AgentId[] } } // the list is replaced whole
+  mcp?: {
+    kettu?: {
+      off?: AgentId[]
+      external?: Partial<ExternalMcpSettings>
+      disabledGroups?: KettuBuiltinGroup[]
+      disabledTools?: string[]
+    }
+  } // off / disabledGroups / disabledTools 按需替换，external 按字段合并，未传入的字段保留现有值
   // Each list is replaced whole, then its edit is applied; an edit is for a client that must not
   // overwrite what another changed meanwhile.
   marketplace?: {
@@ -743,6 +834,8 @@ export interface SettingsPatch {
     ownRelayEnabled?: boolean
     discoverable?: boolean
     preventSleep?: RemotePreventSleep
+    allowUserForwards?: boolean
+    inbox?: Partial<RemoteInboxSettings>
   }
 }
 

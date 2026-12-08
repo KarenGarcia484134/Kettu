@@ -46,7 +46,9 @@ import {
   grokSignInProvider,
   parseGrokAuthInfo,
   parseGrokBilling,
+  parseGrokCliIdentity,
   parseGrokCliUsage,
+  type GrokCliIdentity,
   type GrokCliUsageResult,
   type GrokSignIn,
 } from './vendor-usage/grok'
@@ -55,7 +57,7 @@ import { KeychainRefused, parseCursorAbout, type CursorSignIn } from './vendor-u
 import { readAuggieAccount } from './vendor-usage/auggie'
 import { readCopilotStatus, sanitizeCopilotStderr } from './vendor-usage/copilot'
 import { readKiloProfile } from './vendor-usage/kilo'
-import { readQoderUsage } from './vendor-usage/qoder'
+import { readQoderStatus } from './vendor-usage/qoder'
 import { StdioRpcError } from './vendor-usage/stdio-rpc'
 import { storedSignInReader } from './vendor-usage/readers'
 import { readerOpen, UsageReadError, type StoredSignInReader } from './vendor-usage/stored-sign-in'
@@ -75,7 +77,7 @@ import {
   antigravitySignIn,
   antigravitySignInMethod,
 } from './vendor-usage/antigravity'
-import { readAntigravityUsage } from './antigravity-usage'
+import { antigravityAuthFailureKind, readAntigravityUsage } from './antigravity-usage'
 import { savedGoogleSignIn } from './antigravity-sign-in'
 import { AntigravityLoginManager } from './antigravity-login'
 import {
@@ -84,6 +86,7 @@ import {
   antigravityTokenFile,
   antigravityUsageProbeHome,
   importAgyTokenText,
+  isAgyTransientNetworkError,
   probeAntigravityFolder,
   probeSystemKeychainAgyAccount,
   readAgyLogIdentity,
@@ -158,14 +161,7 @@ import {
   type ArchiveInstallOptions,
   type InstalledArchive,
 } from './archive-install'
-import {
-  checkApiKey,
-  clearClaudeKey,
-  clearCodebuddyKey,
-  writeClaudeKey,
-  writeCodebuddyKey,
-  type ApiKeyInput,
-} from './api-key'
+import { checkApiKey, clearCodebuddyKey, writeCodebuddyKey, type ApiKeyInput } from './api-key'
 import {
   clearApiKey as clearDshKey,
   readAccountToken as readDshAccountToken,
@@ -190,7 +186,13 @@ import {
   zcodeCredentialsFile,
 } from './zcode/credentials'
 import { zcodeAuthMethods } from './zcode/auth'
+import { PI_SIGN_IN_METHOD } from './pi/connection'
 import { readAccountBalance, type AccountBalance } from './dsh/balance'
+import {
+  fingerprintClaudeProjectConfig,
+  fingerprintClaudeUserConfig,
+  type ClaudeConfigSnapshot,
+} from './claude/config-fingerprint'
 import { allowsBypassPermissions } from './claude/config'
 import {
   readClaudeDefaultMode,
@@ -658,6 +660,20 @@ interface CodexConfigCheck {
   probeKey: string
 }
 
+/** Claude Code 外部配置文件变更检查结果，覆盖用户级与可选项目级 settings*.json。 */
+interface ClaudeConfigCheck {
+  user: ClaudeConfigSnapshot
+  project: ClaudeConfigSnapshot | null
+  folderKey: string | null
+  projectFp: string | null
+  userOptionsChanged: boolean
+  projectOptionsChanged: boolean
+  runtimeConfigDirChanged: boolean
+  runtimeStale: boolean
+  stale: boolean
+  probeKey: string
+}
+
 /** One agent: its process, sign-in, account and limits, on its harness's shared state. */
 class Slot {
   state: AgentState = 'available'
@@ -723,6 +739,10 @@ class Slot {
   signInEndReportSignedOut = false
   /** Why the last limits read failed; null once one succeeds. */
   limitsError: string | null = null
+  /** 最近一次通过 `grok whoami` / `grok about` 补全的账号身份缓存。 */
+  grokIdentityCache: { at: number; identity: GrokCliIdentity | null; failed: boolean } | null = null
+  /** 在途的 `grok whoami` / `grok about` 探测请求，避免并发重复拉起子进程。 */
+  grokIdentityRun: Promise<GrokCliIdentity | null> | null = null
   /** Codex's reset credits as last read; null while it holds none or none were read. */
   resets: PlanResets | null = null
   resetsError: ResetsError | null = null
@@ -759,6 +779,26 @@ class Slot {
   codexProbedFingerprint: string | null = null
   /** 繁忙会话全部空闲后触发的 Codex 延迟重启与刷新任务。 */
   codexIdleFlush: Promise<void> | null = null
+  /** 已反映在缓存模型列表中的 Claude Code 用户配置指纹，建立基线前为 null。 */
+  claudeOptionsFingerprint: string | null = null
+  /** 已反映在缓存模型列表中的 Claude Code 项目级配置指纹，按 `pathKey(folder)` 索引。 */
+  claudeProjectFingerprints = new Map<string, string | null>()
+  /** 当前运行中的 Claude Code 连接启动前捕获的用户配置指纹。 */
+  claudeRuntimeFingerprint: string | null = null
+  /** 当前运行中的 Claude Code 连接启动前解析出的用户配置目录。 */
+  claudeRuntimeConfigDir: string | null = null
+  /** 与当前运行中的 Claude Code 连接关联的项目级配置指纹，按 `pathKey(folder)` 索引。 */
+  claudeRuntimeProjectFingerprints = new Map<string, string | null>()
+  /** 外部配置变更时因存在忙碌会话而延后刷新 Claude Code 模型列表的标记。 */
+  claudeRefreshPending = false
+  /** 外部配置目录变更时因存在活跃会话而延后重启 Claude Code 连接的标记。 */
+  claudeRestartPending = false
+  /** 标记 Claude Code 缓存模型列表已脏，需要在空闲刷新时重新读取。 */
+  claudeOptionsDirty = false
+  /** 忙碌期间已处理过的 Claude Code 配置指纹，避免在无法刷新前重复触发探测。 */
+  claudeProbedFingerprint: string | null = null
+  /** 忙碌会话全部空闲后触发的 Claude Code 延迟刷新任务。 */
+  claudeIdleFlush: Promise<void> | null = null
   /** Its sessions opening now, each settled once its start has. */
   openings = new Set<Promise<void>>()
   /** The removal of the hidden session that read the options, once its `session/new` answered. */
@@ -891,19 +931,25 @@ function sameSignIn(before: AgentAccount | null, after: AgentAccount): boolean {
   )
 }
 
+interface OpenCodeProviderSnapshot {
+  id: string
+  accounts: readonly AgentProvider['accounts'][number][]
+}
+
 interface AccountSnapshot {
   signIn: AgentStatus['signIn']
   kind: AgentAccount['kind'] | null
   email: string | null
   label: string | null
   signInMethod: string | null
-  providersKey: string | null
+  /** OpenCode 已连接服务商的结构化身份快照；本进程尚未完成首次读取或非 OpenCode 时为 null。 */
+  openCodeProviders: readonly OpenCodeProviderSnapshot[] | null
+  isOpenCode: boolean
 }
 
 /**
- * Whether two OpenCode provider account lists represent the same credentials. When
- * `listCredentials` fails transiently, `active` is omitted on the fresh list, so missing `active`
- * flags on either side must not be treated as an account switch.
+ * 判断两个 OpenCode 服务商账号列表是否代表同一组凭证。
+ * `/api/credential` 瞬时失败或服务端跳过凭证表查询时会省略 `active`，缺失的 `active` 不视为账号切换。
  */
 function sameOpenCodeAccounts(
   before: readonly AgentProvider['accounts'][number][],
@@ -912,32 +958,38 @@ function sameOpenCodeAccounts(
   if (before.length !== after.length) return false
   return before.every((prev, index) => {
     const next = after[index]!
-    if (
-      prev.id !== next.id ||
-      prev.label !== next.label ||
-      prev.method !== next.method ||
-      prev.needsAuth !== next.needsAuth
-    ) {
+    if (prev.id !== next.id || prev.method !== next.method || prev.needsAuth !== next.needsAuth) {
       return false
     }
+    // 环境变量凭证没有唯一 id，此时 label 即环境变量名；持久化凭证以 id 为准，允许显示名微调。
+    if (prev.id === null && prev.label !== next.label) return false
     return prev.active === undefined || next.active === undefined || prev.active === next.active
   })
 }
 
-function providersIdentity(slot: Slot): string | null {
+/**
+ * 提取 OpenCode 已连接服务商的规范化快照：忽略未连接项及其外部列表顺序波动，按 id 稳定排序。
+ */
+function openCodeProviderSnapshot(slot: Slot): readonly OpenCodeProviderSnapshot[] | null {
   if (slot.def.id !== 'opencode' || slot.providersReadAt === 0) return null
-  return JSON.stringify(
-    slot.providers.map((provider) => ({
+  return slot.providers
+    .map((provider) => ({
       id: provider.id,
-      accounts: provider.accounts.map((account) => ({
-        id: account.id,
-        label: account.label,
-        method: account.method,
-        needsAuth: account.needsAuth,
-        active: account.active ?? false,
-      })),
-    })),
-  )
+      accounts: provider.accounts.filter((account) => !account.needsAuth),
+    }))
+    .filter((provider) => provider.accounts.length > 0)
+    .sort((a, b) => a.id.localeCompare(b.id))
+}
+
+function sameOpenCodeProviders(
+  before: readonly OpenCodeProviderSnapshot[],
+  after: readonly OpenCodeProviderSnapshot[],
+): boolean {
+  if (before.length !== after.length) return false
+  return before.every((prev, index) => {
+    const next = after[index]!
+    return prev.id === next.id && sameOpenCodeAccounts(prev.accounts, next.accounts)
+  })
 }
 
 function accountSnapshot(slot: Slot): AccountSnapshot {
@@ -947,7 +999,8 @@ function accountSnapshot(slot: Slot): AccountSnapshot {
     email: slot.account?.email ?? null,
     label: slot.account?.label ?? null,
     signInMethod: slot.signInMethod,
-    providersKey: providersIdentity(slot),
+    openCodeProviders: openCodeProviderSnapshot(slot),
+    isOpenCode: slot.def.id === 'opencode',
   }
 }
 
@@ -972,12 +1025,12 @@ function accountIdentityChanged(before: AccountSnapshot, after: AccountSnapshot)
   ) {
     return true
   }
-  if (
-    before.providersKey !== null &&
-    after.providersKey !== null &&
-    before.providersKey !== after.providersKey
-  ) {
-    return true
+  // OpenCode 统一按已连接服务商的结构化凭证快照判别账号切换，避免首次建基线或外部列表波动落入 external.label 误判。
+  if (before.isOpenCode || after.isOpenCode) {
+    if (before.openCodeProviders === null || after.openCodeProviders === null) {
+      return false
+    }
+    return !sameOpenCodeProviders(before.openCodeProviders, after.openCodeProviders)
   }
   const beforeKind = before.kind === 'none' ? null : before.kind
   const afterKind = after.kind === 'none' ? null : after.kind
@@ -1345,9 +1398,10 @@ export class AgentManager {
     if (uninstalled) {
       // Never probe or execute binaries for an uninstalled harness, even if a stale binaryPath
       // remains in settings.json; only compute filesystem-only install plans.
+      // 展示层与状态详情统一按普通“未安装”表述，不区分曾经是否卸载过。
       effective = {
         state: 'not-installed',
-        detail: t('detect.uninstalled', { agent: h.def.name }),
+        detail: t('agent.notInstalled', { agent: h.def.name }),
         reason: { kind: 'not-installed' },
       }
       plans = h.def.installs
@@ -2014,6 +2068,15 @@ export class AgentManager {
           })
         : null
     const epoch = slot.credentialsEpoch
+    const claudeStartSnapshot =
+      slot.def.id === 'claude-code'
+        ? await fingerprintClaudeUserConfig({
+            getEnv: (name) => getEnv(openCodeStartEnv, name, this.deps.platform),
+            home: this.openCodeHome(openCodeStartEnv),
+            platform: this.deps.platform,
+            chosen: this.chosenFolder(slot),
+          })
+        : null
     const { launched, connection } = this.connect(slot, spec, env, folderConfigOff)
     this.connectionEpochs.set(connection, epoch)
     void launched.exited.then((info) => this.onExit(slot, launched, connection, info))
@@ -2080,6 +2143,14 @@ export class AgentManager {
         slot.codexRuntimeFingerprint = codexStartSnapshot.fingerprint
         slot.codexRestartPending = false
         slot.codexProbedFingerprint = null
+      }
+      if (claudeStartSnapshot) {
+        slot.claudeRuntimeFingerprint = claudeStartSnapshot.fingerprint
+        slot.claudeRuntimeConfigDir = claudeStartSnapshot.configDir
+        slot.claudeRuntimeProjectFingerprints.clear()
+        slot.claudeRefreshPending = false
+        slot.claudeRestartPending = false
+        slot.claudeProbedFingerprint = null
       }
       slot.state = 'ready'
       slot.detail = null
@@ -2334,6 +2405,7 @@ export class AgentManager {
     slot.runtime = null
     this.clearOpenCodeRuntimeState(slot)
     this.clearCodexRuntimeState(slot)
+    this.clearClaudeRuntimeState(slot)
     this.emitProcesses()
     if (slot.intentionalStop || slot.starting) {
       // A stop we asked for, or a start that failed and reports itself.
@@ -4640,6 +4712,13 @@ export class AgentManager {
       this.scheduleCodexPendingFlush(slot)
       return
     }
+    if (
+      !this.stopped &&
+      ((busy === 0 && slot.claudeRefreshPending) || (live === 0 && slot.claudeRestartPending))
+    ) {
+      this.scheduleClaudePendingFlush(slot)
+      return
+    }
     if (live > 0 || !slot.runtime) {
       if (slot.idleTimer) {
         clearTimeout(slot.idleTimer)
@@ -4668,6 +4747,13 @@ export class AgentManager {
     const busy = (this.hooks.busySessions ?? this.hooks.liveSessions)(agentId)
     if (busy === 0 && slot.codexRestartPending && !this.stopped) {
       this.scheduleCodexPendingFlush(slot)
+    }
+    if (
+      !this.stopped &&
+      ((busy === 0 && slot.claudeRefreshPending) ||
+        (this.hooks.liveSessions(agentId) === 0 && slot.claudeRestartPending))
+    ) {
+      this.scheduleClaudePendingFlush(slot)
     }
   }
 
@@ -4732,6 +4818,7 @@ export class AgentManager {
     slot.runtime = null
     this.clearOpenCodeRuntimeState(slot)
     this.clearCodexRuntimeState(slot)
+    this.clearClaudeRuntimeState(slot)
     this.givenUp.set(launched, slot)
     this.emitProcesses()
     void this.reapTree(slot, launched)
@@ -4787,6 +4874,13 @@ export class AgentManager {
       slot.openCodeRestartPending = false
       slot.openCodeOptionsDirty = false
       slot.openCodeProbedFingerprint = null
+      slot.codexRestartPending = false
+      slot.codexOptionsDirty = false
+      slot.codexProbedFingerprint = null
+      slot.claudeRefreshPending = false
+      slot.claudeRestartPending = false
+      slot.claudeOptionsDirty = false
+      slot.claudeProbedFingerprint = null
       if (slot.resetsRetry) clearTimeout(slot.resetsRetry)
       slot.resetsRetry = null
     }
@@ -5310,11 +5404,14 @@ export class AgentManager {
       return
     }
     if (slot.limitsRun) {
-      if (slot.def.id !== 'antigravity' || !probePlan || slot.limitsRunProbesPlan) {
+      if (
+        (slot.def.id !== 'antigravity' && slot.def.id !== 'codex') ||
+        !probePlan ||
+        slot.limitsRunProbesPlan
+      ) {
         return slot.limitsRun
       }
-      // A forced Antigravity refresh arrived while a non-probing limits read was in flight; let it
-      // settle so two `agy` processes never collide, then continue with plan probing.
+      // 强制刷新到达时若已有非套餐探测请求在途，先等待其结束再继续探测最新套餐。
       await slot.limitsRun.catch(() => {})
       if (this.stopped || !this.has(agentId) || this.isDisabled(agentId)) return
       if (epoch !== slot.credentialsEpoch || slot.stopAfterSwitchPromise) return
@@ -5360,7 +5457,7 @@ export class AgentManager {
       return
     }
     slot.limitsDeferred = false
-    const probesPlan = slot.def.id === 'antigravity' && probePlan
+    const probesPlan = (slot.def.id === 'antigravity' || slot.def.id === 'codex') && probePlan
     slot.limitsRunProbesPlan = probesPlan
     slot.limitsRun = (external ? Promise.resolve() : this.afterOpenings(slot))
       .then(() => {
@@ -5581,7 +5678,16 @@ export class AgentManager {
       let reply: unknown
       try {
         hiddenSession = (await connection.newSession(os.homedir(), { hidden: 'limits' })).sessionId
-        reply = await connection.request<unknown>('account/read', { sessionId: hiddenSession })
+        reply = await connection.request<unknown>('_account/read', { sessionId: hiddenSession })
+      } catch (error) {
+        if (this.isMethodNotFoundError(error)) {
+          slot.limitsUnsupported = true
+          throw this.limitsError(
+            slot,
+            new Error(t('agent.limitsMethodUnsupported', { agent: slot.name })),
+          )
+        }
+        throw this.limitsError(slot, error)
       } finally {
         if (hiddenSession) await connection.closeSession(hiddenSession).catch(() => {})
       }
@@ -5605,7 +5711,9 @@ export class AgentManager {
       if (slot.def.id === 'copilot') {
         let status: Awaited<ReturnType<typeof readCopilotStatus>>
         try {
-          status = await readCopilotStatus(command.command, args, env, now)
+          status = await readCopilotStatus(command.command, args, env, now, {
+            appVersion: this.deps.appVersion,
+          })
         } catch (error) {
           if (error instanceof StdioRpcError && error.stderr) {
             this.deps.diagnostics.log(
@@ -5652,7 +5760,50 @@ export class AgentManager {
           new Error(t('agent.unknownAccountReply', { agent: slot.name })),
         )
       } else if (slot.def.id === 'qoder' || slot.def.id === 'qoder-cn') {
-        usage = await readQoderUsage(command.command, [...args, '--sdk'], env, now)
+        const exec = this.deps.runProgram ?? runProgram
+        const status = await readQoderStatus(command.command, args, env, now, {
+          runStatus: async (prog, statusArgs, statusEnv, timeoutMs) => {
+            const run = await exec({
+              program: prog,
+              args: statusArgs,
+              cwd: os.homedir(),
+              env: statusEnv,
+              platform: this.deps.platform,
+              timeoutMs,
+            })
+            return { code: run.code, stdout: run.stdout, stderr: run.output.toString() }
+          },
+        })
+        if (status.signedOut && !status.usage) {
+          slot.limitsError = null
+          this.signedOut(slot)
+          return
+        }
+        // 先写入已读到的账号身份，即使后续配额接口失败或套餐无正数额度也不拖垮已登录状态。
+        if (status.account && !throughGateway(slot)) {
+          this.setAccount(slot, status.account)
+        }
+        if (status.usage) {
+          this.applyVendorUsage(slot, status.usage, now)
+          return
+        }
+        if (status.quotaError) {
+          if (
+            !status.account &&
+            /\b(not authenticated|unauthenticated|not logged in|not signed in|unauthorized|sign in|no credentials)\b/i.test(
+              status.quotaError,
+            )
+          ) {
+            slot.limitsError = null
+            this.signedOut(slot)
+            return
+          }
+          throw this.limitsError(slot, new Error(status.quotaError))
+        }
+        throw this.limitsError(
+          slot,
+          new Error(t('agent.unknownAccountReply', { agent: slot.name })),
+        )
       } else if (slot.def.id === 'kilo') {
         usage = await readKiloProfile(command.command, args, env)
       } else {
@@ -5683,6 +5834,17 @@ export class AgentManager {
       slot.limits.clear()
       this.emit(slot)
       return
+    }
+    if (slot.def.id === 'codex' && probePlan && connection.readAuthStatus) {
+      // 强制刷新限额时顺带主动刷新 Codex 账号令牌，确保订阅套餐变更后名称立即更新。
+      try {
+        await connection.readAuthStatus({ force: true })
+      } catch (error) {
+        this.deps.diagnostics.log(
+          'warn',
+          `${slot.name}: auth/status failed: ${(error as Error).message}`,
+        )
+      }
     }
     if (slot.def.id === 'codex' && slot.signIn === 'required') {
       // 已明确未登录时直接收敛限额状态，避免强行调 account/rateLimits/read 产生多余报错。
@@ -6011,7 +6173,7 @@ export class AgentManager {
       )
     } catch (error) {
       if (epoch !== slot.credentialsEpoch) return
-      throw this.limitsError(slot, error)
+      throw await this.antigravityLimitsError(slot, error, { force, ownHome })
     }
     if (epoch !== slot.credentialsEpoch) return
     // `agy -p "/usage"` authenticates with the active keyring/file token and writes the observed
@@ -6067,12 +6229,74 @@ export class AgentManager {
       }
     } catch (error) {
       if (epoch !== slot.credentialsEpoch) return null
+      if (
+        error instanceof AgentRequestError &&
+        error.kind === 'auth_required' &&
+        isAgyTransientNetworkError(error.message)
+      ) {
+        throw new HostError('agent_error', error.message)
+      }
       throw this.limitsError(slot, error)
     }
     if (slot.signIn === 'required') {
       throw new HostError('auth_required', t('agent.antigravitySignedOut', { agent: slot.name }))
     }
     return slot.signInMethod
+  }
+
+  /**
+   * 分类处理 Antigravity 限额读取失败：
+   * - 明确凭据失效（`invalid_grant`/`unauthorized_client`/401/403/缺本地 Token 文件）才翻转 `signIn = 'required'`；
+   * - 瞬态网络故障或后台轮询遇到无明确 OAuth 拒绝的裸登录提示时，保留既有登录态与账号信息，仅记录 `limitsError` 并退避重试。
+   */
+  private async antigravityLimitsError(
+    slot: Slot,
+    error: unknown,
+    options: { force: boolean; ownHome: string | null },
+  ): Promise<HostError> {
+    if (!(error instanceof AgentRequestError) || error.kind !== 'auth_required') {
+      return agentError(error)
+    }
+    const kind = antigravityAuthFailureKind(error)
+    if (kind === 'confirmed') {
+      this.authRequired(slot.id)
+      return agentError(error)
+    }
+    if (kind === 'prompt') {
+      if (options.ownHome) {
+        const summary = await readAgyTokenSummary(
+          antigravityTokenFile(options.ownHome, this.deps.platform),
+        )
+        if (!summary.usable) {
+          slot.agyTokenPresent = false
+          this.authRequired(slot.id)
+          return agentError(error)
+        }
+        this.deps.diagnostics.log(
+          'warn',
+          `${slot.name}: agy usage printed a sign-in prompt while local token is still usable; keeping signed-in state for retry`,
+        )
+        return new HostError('agent_error', error.message)
+      }
+      const hadSignedIn =
+        slot.signIn === 'signed-in' ||
+        slot.account?.kind === 'account' ||
+        antigravityLimitsRead(slot.signInMethod) === 'read'
+      if (!options.force && hadSignedIn) {
+        this.deps.diagnostics.log(
+          'warn',
+          `${slot.name}: background agy usage printed a sign-in prompt without explicit credential rejection; keeping signed-in state for retry`,
+        )
+        return new HostError('agent_error', error.message)
+      }
+      this.authRequired(slot.id)
+      return agentError(error)
+    }
+    if (isAgyTransientNetworkError(error.message)) {
+      return new HostError('agent_error', error.message)
+    }
+    this.authRequired(slot.id)
+    return agentError(error)
   }
 
   private antigravityHome(slot: Slot): { ownHome: string | null; home: string } {
@@ -6276,7 +6500,9 @@ export class AgentManager {
     } catch (error) {
       if (epoch !== slot.credentialsEpoch) return false
       if (error instanceof AgentRequestError && error.kind === 'auth_required') {
-        this.authRequired(slot.id)
+        if (!isAgyTransientNetworkError(error.message)) {
+          this.authRequired(slot.id)
+        }
         return false
       }
       // A failed best-effort plan probe must not leave the agent wedged in `failed` when cached
@@ -6526,7 +6752,8 @@ export class AgentManager {
         slot.limits.clear()
         slot.balances = []
       }
-      this.setAccount(slot, this.grokAccountFor(slot, init, signIn.account))
+      const enriched = await this.enrichGrokAccount(slot, init, signIn.account)
+      this.setAccount(slot, enriched)
     } else if (signIn) {
       this.signedOut(slot)
     }
@@ -6550,17 +6777,32 @@ export class AgentManager {
     })
   }
 
-  /** 判断 ACP RPC 错误是否为 JSON-RPC Method not found（-32601）。 */
-  private isMethodNotFoundError(error: unknown): boolean {
-    if (!(error instanceof AgentRequestError)) return false
-    return error.code === -32601 || /\bmethod not found\b/i.test(error.message)
+  /**
+   * 当 `_x.ai/auth/info` 返回已登录但缺少真实邮箱（如 Sign in with Cursor）时，
+   * 回退调用带缓存与超时保护的 `grok whoami` / `grok about` 补全邮箱与套餐等级。
+   */
+  private async enrichGrokAccount(
+    slot: Slot,
+    init: AgentInit,
+    account: AgentAccount,
+    tier?: string | null,
+    options: { force?: boolean } = {},
+  ): Promise<AgentAccount> {
+    if (account.kind !== 'account' || account.email || throughGateway(slot)) {
+      return this.grokAccountFor(slot, init, account, tier)
+    }
+    const identity = await this.readGrokCliIdentity(slot, options)
+    const email = identity?.email ?? account.email
+    const mergedTier = tier ?? identity?.tier ?? null
+    return this.grokAccountFor(slot, init, { ...account, email }, mergedTier)
   }
 
-  /**
-   * 当新版 Grok（如 2.0 / 1.0.104 Cursor 统一构建）移除 `_x.ai/billing` 时，回退调用
-   * `grok usage --json`（并在必要时再试纯文本 `grok usage`）读取套餐与用量。
-   */
-  private async readGrokCliUsage(slot: Slot, now: number): Promise<GrokCliUsageResult> {
+  /** 解析当前 Grok CLI 去掉 ACP 启动参数后的命令、基础参数与环境变量。 */
+  private grokCliBase(slot: Slot): {
+    command: string
+    baseArgs: string[]
+    env: Record<string, string | undefined>
+  } {
     const display = this.display(slot)
     const launched = slot.def.launch.kind === 'package' ? (slot.def.launch.args ?? []) : []
     const baseArgs =
@@ -6572,11 +6814,103 @@ export class AgentManager {
         ? display.args.slice(0, display.args.length - launched.length)
         : display.args
     const env = { ...this.deps.env.agentEnv(slot.id), ...display.env }
+    return { command: display.command, baseArgs, env }
+  }
+
+  /**
+   * 带缓存、在途去重与超时保护地调用 `grok whoami`（缺邮箱或套餐时回退 `grok about`），
+   * 用于在 `_x.ai/auth/info` 缺少邮箱时补全真实邮箱与订阅等级。
+   */
+  private async readGrokCliIdentity(
+    slot: Slot,
+    options: { force?: boolean } = {},
+  ): Promise<GrokCliIdentity | null> {
+    const CACHE_TTL_MS = 5 * 60_000
+    const RETRY_TTL_MS = 60_000
+    const RECENT_DEBOUNCE_MS = 5_000
+    const TIMEOUT_MS = 8_000
+
+    const cached = slot.grokIdentityCache
+    if (cached) {
+      const age = Date.now() - cached.at
+      if (options.force) {
+        if (age < RECENT_DEBOUNCE_MS) return cached.identity
+      } else if (age < (cached.failed ? RETRY_TTL_MS : CACHE_TTL_MS)) {
+        return cached.identity
+      }
+    }
+    if (slot.grokIdentityRun) return slot.grokIdentityRun
+
+    const run = (async (): Promise<GrokCliIdentity | null> => {
+      const { command, baseArgs, env } = this.grokCliBase(slot)
+      const exec = this.deps.runProgram ?? runProgram
+      const runSubcommand = async (
+        subcommand: 'whoami' | 'about',
+      ): Promise<GrokCliIdentity | null> => {
+        try {
+          const result = await exec({
+            program: command,
+            args: [...baseArgs, subcommand],
+            cwd: os.homedir(),
+            env,
+            platform: this.deps.platform,
+            timeoutMs: TIMEOUT_MS,
+          })
+          return parseGrokCliIdentity({
+            code: result.code,
+            stdout: result.stdout,
+            stderr: result.output.toString(),
+          })
+        } catch (error) {
+          this.deps.diagnostics.log(
+            'warn',
+            `${slot.name}: grok ${subcommand} failed: ${(error as Error).message}`,
+          )
+          return null
+        }
+      }
+
+      const whoami = await runSubcommand('whoami')
+      if (whoami?.email && whoami.tier) {
+        slot.grokIdentityCache = { at: Date.now(), identity: whoami, failed: false }
+        return whoami
+      }
+
+      const about = await runSubcommand('about')
+      const mergedEmail = whoami?.email ?? about?.email ?? null
+      const mergedTier = whoami?.tier ?? about?.tier ?? null
+      const identity = mergedEmail || mergedTier ? { email: mergedEmail, tier: mergedTier } : null
+      slot.grokIdentityCache = {
+        at: Date.now(),
+        identity,
+        failed: !identity?.email,
+      }
+      return identity
+    })().finally(() => {
+      if (slot.grokIdentityRun === run) slot.grokIdentityRun = null
+    })
+
+    slot.grokIdentityRun = run
+    return run
+  }
+
+  /** 判断 ACP RPC 错误是否为 JSON-RPC Method not found（-32601）。 */
+  private isMethodNotFoundError(error: unknown): boolean {
+    if (!(error instanceof AgentRequestError)) return false
+    return error.code === -32601 || /\bmethod not found\b/i.test(error.message)
+  }
+
+  /**
+   * 当新版 Grok（如 2.0 / 1.0.104 Cursor 统一构建）移除 `_x.ai/billing` 时，回退调用
+   * `grok usage --json`（并在必要时再试纯文本 `grok usage`）读取套餐与用量。
+   */
+  private async readGrokCliUsage(slot: Slot, now: number): Promise<GrokCliUsageResult> {
+    const { command, baseArgs, env } = this.grokCliBase(slot)
     const exec = this.deps.runProgram ?? runProgram
     const runUsage = async (extraArgs: string[]): Promise<ProgramRun | null> => {
       try {
         return await exec({
-          program: display.command,
+          program: command,
           args: [...baseArgs, 'usage', ...extraArgs],
           cwd: os.homedir(),
           env,
@@ -6651,7 +6985,12 @@ export class AgentManager {
       if (epoch !== slot.credentialsEpoch) return
       usage = parseGrokBilling(reply, now)
       if (!usage) {
-        if (signIn?.account) this.setAccount(slot, this.grokAccountFor(slot, init, signIn.account))
+        if (signIn?.account) {
+          this.setAccount(
+            slot,
+            await this.enrichGrokAccount(slot, init, signIn.account, null, { force }),
+          )
+        }
         if (signIn && slot.signIn !== 'signed-in') this.signedIn(slot.id)
         throw this.limitsError(slot, new Error(t('agent.unknownUsageReply')))
       }
@@ -6673,7 +7012,10 @@ export class AgentManager {
         } else {
           // 团队托管或当前版本无用量接口：保留已确认的登录态与身份，仅在套餐限额区显示友好说明，不再向账号栏抛错。
           if (signIn?.account) {
-            this.setAccount(slot, this.grokAccountFor(slot, init, signIn.account))
+            this.setAccount(
+              slot,
+              await this.enrichGrokAccount(slot, init, signIn.account, null, { force }),
+            )
           }
           if (cli.kind === 'team_managed') {
             slot.limits.clear()
@@ -6694,16 +7036,23 @@ export class AgentManager {
         }
       } else {
         if (signIn?.account) {
-          this.setAccount(slot, this.grokAccountFor(slot, init, signIn.account))
+          this.setAccount(
+            slot,
+            await this.enrichGrokAccount(slot, init, signIn.account, null, { force }),
+          )
         }
         throw error
       }
     }
     const baseAccount = signIn?.account ?? (slot.account?.kind === 'account' ? slot.account : null)
-    const account = baseAccount ? this.grokAccountFor(slot, init, baseAccount, usage.tier) : null
+    const account = baseAccount
+      ? await this.enrichGrokAccount(slot, init, baseAccount, usage.tier, { force })
+      : null
     if (account) this.setAccount(slot, account)
     const applied =
-      account?.kind === 'account' && account.label ? { ...usage, tier: account.label } : usage
+      account?.kind === 'account'
+        ? { ...usage, ...(account.label ? { tier: account.label } : {}), account }
+        : usage
     this.applyVendorUsage(slot, applied, now)
     if (slot.signIn !== 'signed-in') this.signedIn(slot.id)
   }
@@ -6713,6 +7062,7 @@ export class AgentManager {
     const before = accountSnapshot(slot)
     slot.signIn = 'required'
     slot.account = null
+    slot.grokIdentityCache = null
     slot.limits.clear()
     slot.limitsDeferred = false
     slot.balances = []
@@ -6859,6 +7209,7 @@ export class AgentManager {
     const prevFailures = [...slot.failures]
     let openCodeCheck: OpenCodeConfigCheck | null = null
     let codexCheck: CodexConfigCheck | null = null
+    let claudeCheck: ClaudeConfigCheck | null = null
     let shouldStart = start
     let autoStartedForConfig = false
     try {
@@ -6880,6 +7231,22 @@ export class AgentManager {
             autoStartedForConfig = !start
           }
         }
+      } else if (slot.def.id === 'claude-code') {
+        claudeCheck = await this.inspectClaudeConfig(slot, folder)
+        if (claudeCheck.stale) {
+          await this.reconcileClaudeRuntime(slot, claudeCheck)
+          const busyCount = (this.hooks.busySessions ?? this.hooks.liveSessions)(agentId)
+          if (slot.runtime && busyCount > 0 && !start) {
+            // 存在忙碌会话时延迟后台刷新，避免在回合执行中抢占资源或干扰正在运行的会话。
+            slot.claudeRefreshPending = true
+            slot.claudeProbedFingerprint = claudeCheck.probeKey
+            return null
+          }
+          if (!slot.runtime && (await this.canStartOpenCodeForRefresh(slot))) {
+            shouldStart = true
+            autoStartedForConfig = !start
+          }
+        }
       }
       const runtime = shouldStart ? await this.ensureReady(agentId) : this.runtime(agentId)
       if (!runtime?.connection.unpromptedSessions) return null
@@ -6888,6 +7255,8 @@ export class AgentManager {
         this.recordOpenCodeOptionsObserved(slot, folder, openCodeCheck)
       } else if (slot.def.id === 'codex' && config && config.length > 0) {
         this.recordCodexOptionsObserved(slot, codexCheck)
+      } else if (slot.def.id === 'claude-code' && config && config.length > 0) {
+        this.recordClaudeOptionsObserved(slot, folder, claudeCheck)
       }
       return config
     } catch (error) {
@@ -6935,6 +7304,7 @@ export class AgentManager {
     const wasKnown = this.hooks.optionsKnown(agentId)
     let openCodeCheck: OpenCodeConfigCheck | null = null
     let codexCheck: CodexConfigCheck | null = null
+    let claudeCheck: ClaudeConfigCheck | null = null
     if (slot.def.id === 'opencode') {
       openCodeCheck = await this.inspectOpenCodeConfig(slot, undefined)
       if (openCodeCheck.stale) {
@@ -6945,6 +7315,11 @@ export class AgentManager {
       if (codexCheck.stale) {
         await this.reconcileCodexRuntime(slot, codexCheck)
       }
+    } else if (slot.def.id === 'claude-code') {
+      claudeCheck = await this.inspectClaudeConfig(slot, undefined)
+      if (claudeCheck.stale) {
+        await this.reconcileClaudeRuntime(slot, claudeCheck)
+      }
     }
     const runtime = await this.ensureReady(agentId)
     await this.afterOpenings(slot)
@@ -6954,7 +7329,8 @@ export class AgentManager {
       !wasKnown &&
       this.hooks.optionsKnown(agentId) &&
       !openCodeCheck?.stale &&
-      !codexCheck?.stale
+      !codexCheck?.stale &&
+      !claudeCheck?.stale
     ) {
       return
     }
@@ -6984,6 +7360,8 @@ export class AgentManager {
       this.recordOpenCodeOptionsObserved(slot, undefined, openCodeCheck)
     } else if (slot.def.id === 'codex' && read.length > 0) {
       this.recordCodexOptionsObserved(slot, codexCheck)
+    } else if (slot.def.id === 'claude-code' && read.length > 0) {
+      this.recordClaudeOptionsObserved(slot, undefined, claudeCheck)
     }
   }
 
@@ -7041,14 +7419,49 @@ export class AgentManager {
   }
 
   /**
-   * Whether `agentId` (currently OpenCode) has external configuration changes that invalidate its
-   * cached options or running runtime. Fast stat-only check; returns false for other harnesses.
+   * 判断 `agentId`（OpenCode、Codex 或 Claude Code 及其附加账号）的外部配置文件是否发生变更，
+   * 导致已缓存的模型选项或运行中实例失效。其他 harness 直接返回 false。
    */
   async hasStaleConfigOptions(agentId: AgentId, folder?: string): Promise<boolean> {
     const slot = this.slots.get(agentId)
-    if (!slot || (slot.def.id !== 'opencode' && slot.def.id !== 'codex')) return false
-    if (this.stopped || this.isDisabled(agentId) || slot.signIn === 'required') return false
+    if (
+      !slot ||
+      (slot.def.id !== 'opencode' && slot.def.id !== 'codex' && slot.def.id !== 'claude-code')
+    ) {
+      return false
+    }
+    if (
+      !this.has(agentId) ||
+      this.stopped ||
+      this.isDisabled(agentId) ||
+      slot.signIn === 'required'
+    ) {
+      return false
+    }
     if (slot.state === 'failed') return false
+    if (slot.def.id === 'claude-code') {
+      if (!slot.runtime) {
+        if (slot.h.detection === null) await this.detectAll()
+        if (slot.h.detection?.state !== 'available' || !slot.h.detection.spec) return false
+        if (!this.hooks.optionsKnown(agentId) && !slot.claudeOptionsDirty) return false
+      }
+      const check = await this.inspectClaudeConfig(slot, folder)
+      if (!check.stale) return false
+      const busyCount = (this.hooks.busySessions ?? this.hooks.liveSessions)(agentId)
+      if (slot.runtime && busyCount > 0 && slot.claudeProbedFingerprint === check.probeKey) {
+        return false
+      }
+      const activeCount = (this.hooks.activeSessions ?? this.hooks.liveSessions)(agentId)
+      if (
+        slot.runtime &&
+        check.runtimeConfigDirChanged &&
+        activeCount > 0 &&
+        slot.claudeProbedFingerprint === check.probeKey
+      ) {
+        return false
+      }
+      return true
+    }
     if (slot.def.id === 'codex') {
       if (!slot.runtime) {
         if (slot.h.detection === null) await this.detectAll()
@@ -7078,14 +7491,16 @@ export class AgentManager {
   }
 
   /**
-   * Triggers a non-blocking options refresh for any OpenCode or Codex slot whose configuration
-   * files changed since its options were cached. Safe to call from `agents.list` and
-   * `agents.options`.
+   * 对外部配置文件已变更的 OpenCode、Codex 与 Claude Code（含附加账号）槽位触发非阻塞选项刷新。
+   * 供 `agents.list` 与 `agents.options` 安全调用。
    */
   async refreshStaleConfigOptions(): Promise<void> {
     if (this.stopped) return
     for (const slot of this.slots.values()) {
-      if (slot.def.id !== 'opencode' && slot.def.id !== 'codex') continue
+      if (slot.def.id !== 'opencode' && slot.def.id !== 'codex' && slot.def.id !== 'claude-code') {
+        continue
+      }
+      if (!this.has(slot.id)) continue
       if (slot.optionsRun || slot.firstOptionsRun) continue
       if (await this.hasStaleConfigOptions(slot.id)) {
         void this.readOptions(slot.id)
@@ -7094,14 +7509,31 @@ export class AgentManager {
   }
 
   /**
-   * Reconciles `agentId`'s runtime with any external config changes before opening or reusing a
-   * session: restarts an idle runtime (dropping prepared drafts first), or marks a busy runtime
-   * for restart once idle and clears cached folder offers. Returns true when config changed.
+   * 在创建或复用会话前将 `agentId` 的运行态与外部配置变更对齐：
+   * 空闲时清理预备草稿并按需重启连接，忙碌时延后刷新/重启并避免打断进行中的会话。
    */
   async syncExternalConfig(agentId: AgentId, folder?: string): Promise<boolean> {
     const slot = this.slots.get(agentId)
-    if (!slot || (slot.def.id !== 'opencode' && slot.def.id !== 'codex')) return false
-    if (this.stopped || this.isDisabled(agentId) || slot.signIn === 'required') return false
+    if (
+      !slot ||
+      (slot.def.id !== 'opencode' && slot.def.id !== 'codex' && slot.def.id !== 'claude-code')
+    ) {
+      return false
+    }
+    if (
+      !this.has(agentId) ||
+      this.stopped ||
+      this.isDisabled(agentId) ||
+      slot.signIn === 'required'
+    ) {
+      return false
+    }
+    if (slot.def.id === 'claude-code') {
+      const check = await this.inspectClaudeConfig(slot, folder)
+      if (!check.stale) return false
+      await this.reconcileClaudeRuntime(slot, check)
+      return true
+    }
     if (slot.def.id === 'codex') {
       const check = await this.inspectCodexConfig(slot)
       if (!check.stale) return false
@@ -7114,10 +7546,25 @@ export class AgentManager {
     return true
   }
 
-  /** Records the current external config fingerprint once fresh session options are observed. */
+  /** 在观测到最新会话选项后记录当前外部配置指纹，并持久化到 agent-options.json。 */
   async noteOptionsObserved(agentId: AgentId, folder?: string): Promise<void> {
     const slot = this.slots.get(agentId)
-    if (!slot || (slot.def.id !== 'opencode' && slot.def.id !== 'codex')) return
+    if (
+      !slot ||
+      (slot.def.id !== 'opencode' && slot.def.id !== 'codex' && slot.def.id !== 'claude-code')
+    ) {
+      return
+    }
+    if (slot.def.id === 'claude-code') {
+      const check = await this.inspectClaudeConfig(slot, folder)
+      if (slot.claudeRestartPending || (slot.runtime && check.runtimeConfigDirChanged)) {
+        slot.claudeRestartPending = true
+        slot.claudeProbedFingerprint = check.probeKey
+        return
+      }
+      this.recordClaudeOptionsObserved(slot, folder, check)
+      return
+    }
     if (slot.def.id === 'codex') {
       const check = await this.inspectCodexConfig(slot)
       if (slot.codexRestartPending || (slot.runtime && check.runtimeStale)) {
@@ -7186,6 +7633,15 @@ export class AgentManager {
     slot.codexRuntimeFingerprint = null
     slot.codexRestartPending = false
     slot.codexProbedFingerprint = null
+  }
+
+  private clearClaudeRuntimeState(slot: Slot): void {
+    slot.claudeRuntimeFingerprint = null
+    slot.claudeRuntimeConfigDir = null
+    slot.claudeRuntimeProjectFingerprints.clear()
+    slot.claudeRefreshPending = false
+    slot.claudeRestartPending = false
+    slot.claudeProbedFingerprint = null
   }
 
   private openCodeHome(env: Env): string {
@@ -7489,6 +7945,233 @@ export class AgentManager {
     })()
   }
 
+  /** 检查 Claude Code（含附加配置账号）的用户级与可选项目级 settings*.json 指纹是否失效。 */
+  private async inspectClaudeConfig(slot: Slot, folder?: string): Promise<ClaudeConfigCheck> {
+    const env = this.openCodeEnv(slot)
+    const platform = this.deps.platform
+    const user = await fingerprintClaudeUserConfig({
+      getEnv: (name) => getEnv(env, name, platform),
+      home: this.openCodeHome(env),
+      platform,
+      chosen: this.chosenFolder(slot),
+    })
+    const projectFolder =
+      folder && !samePath(folder, this.deps.reportsDir, platform) ? folder : null
+    const folderKey = projectFolder ? pathKey(projectFolder, platform) : null
+    const project = projectFolder
+      ? await fingerprintClaudeProjectConfig(projectFolder, platform)
+      : null
+    const projectFp = project?.exists ? project.fingerprint : null
+    const meta = this.hooks.optionsMeta?.(slot.id) ?? null
+
+    let userOptionsChanged = false
+    if (slot.claudeOptionsFingerprint !== null) {
+      userOptionsChanged = user.fingerprint !== slot.claudeOptionsFingerprint
+    } else if (meta) {
+      if (meta.configFingerprint !== null) {
+        userOptionsChanged = user.fingerprint !== meta.configFingerprint
+        if (!userOptionsChanged) slot.claudeOptionsFingerprint = user.fingerprint
+      } else if (meta.observedAt > 0) {
+        // 首次升级尚无持久化指纹：以 mtime > observedAt 兼容判断是否已变更，未变更则补写指纹基线避免无谓冷启。
+        userOptionsChanged = user.exists && user.latestMtimeMs > meta.observedAt
+        if (!userOptionsChanged) {
+          slot.claudeOptionsFingerprint = user.fingerprint
+          this.hooks.optionsFingerprintSeen?.(slot.id, user.fingerprint)
+        }
+      } else {
+        slot.claudeOptionsFingerprint = user.fingerprint
+      }
+    } else if (this.hooks.optionsKnown(slot.id)) {
+      slot.claudeOptionsFingerprint = user.fingerprint
+    }
+
+    let projectOptionsChanged = false
+    if (folderKey !== null) {
+      if (slot.claudeProjectFingerprints.has(folderKey)) {
+        projectOptionsChanged = slot.claudeProjectFingerprints.get(folderKey) !== projectFp
+      } else if (
+        project?.exists &&
+        meta &&
+        meta.observedAt > 0 &&
+        project.latestMtimeMs > meta.observedAt
+      ) {
+        projectOptionsChanged = true
+      } else {
+        slot.claudeProjectFingerprints.set(folderKey, projectFp)
+      }
+    }
+
+    let runtimeConfigDirChanged = false
+    let runtimeStale = false
+    if (slot.runtime) {
+      runtimeConfigDirChanged =
+        slot.claudeRuntimeConfigDir !== null &&
+        !samePath(user.configDir, slot.claudeRuntimeConfigDir, platform)
+      const userRuntimeChanged =
+        slot.claudeRuntimeFingerprint !== null && user.fingerprint !== slot.claudeRuntimeFingerprint
+      const projectRuntimeChanged =
+        folderKey !== null &&
+        slot.claudeRuntimeProjectFingerprints.has(folderKey) &&
+        slot.claudeRuntimeProjectFingerprints.get(folderKey) !== projectFp
+      runtimeStale =
+        slot.claudeRefreshPending ||
+        slot.claudeRestartPending ||
+        slot.claudeOptionsDirty ||
+        runtimeConfigDirChanged ||
+        userRuntimeChanged ||
+        projectRuntimeChanged
+    }
+
+    const stale =
+      userOptionsChanged || projectOptionsChanged || runtimeStale || slot.claudeOptionsDirty
+    const probeKey = `${user.fingerprint}:${folderKey ?? ''}:${projectFp ?? ''}`
+    return {
+      user,
+      project,
+      folderKey,
+      projectFp,
+      userOptionsChanged,
+      projectOptionsChanged,
+      runtimeConfigDirChanged,
+      runtimeStale,
+      stale,
+      probeKey,
+    }
+  }
+
+  /**
+   * 对齐运行中的 Claude Code 连接：
+   * - 无活跃会话时先清理预备草稿并停止旧连接，以便拉起干净实例；
+   * - 有空闲会话时保留会话不打断，仅清理多余预备草稿（配置目录本身变更时延后重启）；
+   * - 有忙碌会话时绝不打断进行中的回合，延后至空闲后刷新。
+   */
+  private async reconcileClaudeRuntime(slot: Slot, check: ClaudeConfigCheck): Promise<void> {
+    if (!slot.runtime || !check.runtimeStale) return
+    const busyCount = (this.hooks.busySessions ?? this.hooks.liveSessions)(slot.id)
+    const activeCount = (this.hooks.activeSessions ?? this.hooks.liveSessions)(slot.id)
+    if (busyCount > 0) {
+      slot.claudeRefreshPending = true
+      if (check.runtimeConfigDirChanged) slot.claudeRestartPending = true
+      return
+    }
+    if (activeCount === 0) {
+      if (this.hooks.liveSessions(slot.id) > 0 && this.hooks.dropPrepared) {
+        await this.hooks.dropPrepared(slot.id)
+      }
+      if (this.hooks.liveSessions(slot.id) === 0) {
+        await this.stopProcess(slot)
+        return
+      }
+    } else if (this.hooks.liveSessions(slot.id) > activeCount && this.hooks.dropPrepared) {
+      // 保留已打开的用户空闲会话，仅丢弃基于旧配置创建的未采用预备草稿。
+      await this.hooks.dropPrepared(slot.id)
+    }
+    if (check.runtimeConfigDirChanged) {
+      slot.claudeRestartPending = true
+    }
+  }
+
+  /** 将已成功观测到的 Claude Code 选项对应的配置指纹同步到内存与 agent-options.json。 */
+  private recordClaudeOptionsObserved(
+    slot: Slot,
+    folder: string | undefined,
+    check: ClaudeConfigCheck | null,
+  ): void {
+    if (slot.def.id !== 'claude-code') return
+    if (check && slot.claudeRestartPending) {
+      slot.claudeProbedFingerprint = check.probeKey
+      return
+    }
+    const observedUserFp = check?.user.fingerprint ?? slot.claudeRuntimeFingerprint ?? null
+    if (observedUserFp !== null) {
+      slot.claudeOptionsFingerprint = observedUserFp
+      if (slot.runtime) slot.claudeRuntimeFingerprint = observedUserFp
+      this.hooks.optionsFingerprintSeen?.(slot.id, observedUserFp)
+    }
+    if (check && check.folderKey !== null) {
+      slot.claudeProjectFingerprints.set(check.folderKey, check.projectFp)
+      if (slot.runtime) {
+        slot.claudeRuntimeProjectFingerprints.set(check.folderKey, check.projectFp)
+      }
+    } else if (folder && !samePath(folder, this.deps.reportsDir, this.deps.platform)) {
+      const folderKey = pathKey(folder, this.deps.platform)
+      void fingerprintClaudeProjectConfig(folder, this.deps.platform).then((snap) => {
+        const projectFp = snap.exists ? snap.fingerprint : null
+        slot.claudeProjectFingerprints.set(folderKey, projectFp)
+        if (slot.runtime) slot.claudeRuntimeProjectFingerprints.set(folderKey, projectFp)
+      })
+    }
+    slot.claudeRefreshPending = false
+    slot.claudeOptionsDirty = false
+    slot.claudeProbedFingerprint = null
+  }
+
+  /** 忙碌会话归零（或需要重启时活跃会话归零）后自动补刷 Claude Code 模型列表。 */
+  private scheduleClaudePendingFlush(slot: Slot): void {
+    if (slot.claudeIdleFlush || this.stopped) return
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer)
+      slot.idleTimer = null
+    }
+    slot.claudeIdleFlush = (async () => {
+      try {
+        if (this.stopped || (!slot.claudeRefreshPending && !slot.claudeRestartPending)) return
+        const busyCount = (this.hooks.busySessions ?? this.hooks.liveSessions)(slot.id)
+        if (busyCount > 0) return
+        const activeCount = (this.hooks.activeSessions ?? this.hooks.liveSessions)(slot.id)
+        if (slot.claudeRestartPending) {
+          if (activeCount > 0) return
+          if (this.hooks.liveSessions(slot.id) > 0 && this.hooks.dropPrepared) {
+            await this.hooks.dropPrepared(slot.id)
+          }
+          if (this.hooks.liveSessions(slot.id) > 0) return
+          slot.claudeRestartPending = false
+          slot.claudeRefreshPending = false
+          slot.claudeProbedFingerprint = null
+          slot.claudeOptionsDirty = true
+          if (slot.runtime) await this.stopProcess(slot)
+        } else {
+          if (activeCount === 0) {
+            if (this.hooks.liveSessions(slot.id) > 0 && this.hooks.dropPrepared) {
+              await this.hooks.dropPrepared(slot.id)
+            }
+            if (this.hooks.liveSessions(slot.id) === 0 && slot.runtime) {
+              await this.stopProcess(slot)
+            }
+          }
+          slot.claudeRefreshPending = false
+          slot.claudeProbedFingerprint = null
+          slot.claudeOptionsDirty = true
+        }
+        if (
+          this.stopped ||
+          !this.has(slot.id) ||
+          this.isDisabled(slot.id) ||
+          slot.signIn === 'required'
+        ) {
+          return
+        }
+        if ((this.hooks.busySessions ?? this.hooks.liveSessions)(slot.id) > 0) {
+          slot.claudeRefreshPending = true
+          return
+        }
+        if (this.hooks.optionsKnown(slot.id) || slot.claudeOptionsDirty) {
+          await this.readOptions(slot.id)
+        }
+      } finally {
+        slot.claudeIdleFlush = null
+        if (
+          !this.stopped &&
+          slot.runtime &&
+          this.hooks.liveSessions(slot.id) === 0 &&
+          !slot.idleTimer
+        ) {
+          this.sessionsChanged(slot.id)
+        }
+      }
+    })()
+  }
+
   /** Where the agent reads its configuration and which CLI its adapter runs, for its page. */
   async details(agentId: AgentId): Promise<AgentDetails> {
     const slot = this.slot(agentId)
@@ -7658,7 +8341,7 @@ export class AgentManager {
     let authStatusRead = false
     if (slot.runtime?.init.capabilities.authStatus && slot.runtime.connection.readAuthStatus) {
       try {
-        await slot.runtime.connection.readAuthStatus()
+        await slot.runtime.connection.readAuthStatus(force ? { force: true } : undefined)
         authStatusRead = true
       } catch (error) {
         this.deps.diagnostics.log(
@@ -7839,7 +8522,11 @@ export class AgentManager {
       if (afterSignIn || (wasRequired && slot.signIn === 'signed-in')) slot.limitsReadAt = 0
       const beforeLimitsReadAt = slot.limitsReadAt
       if (this.hasLimits(agentId)) {
-        await this.refreshLimits(agentId, { force: force || afterSignIn })
+        const forceLimits = force || afterSignIn
+        await this.refreshLimits(agentId, {
+          force: forceLimits,
+          ...(slot.def.id === 'codex' ? { probePlan: forceLimits && !authStatusRead } : {}),
+        })
         if (
           afterSignIn &&
           wasRequired &&
@@ -7972,14 +8659,19 @@ export class AgentManager {
         const sameAccounts = previous
           ? sameOpenCodeAccounts(previous.accounts, provider.accounts)
           : false
+        // 当新快照未查凭证表而省略 `active` 时，只要凭证列表一致就延续上次已知的 `active`，避免在 true/undefined 间反复抖动。
+        const accounts =
+          sameAccounts && previous
+            ? provider.accounts.map((account, index) =>
+                account.active === undefined && previous.accounts[index]?.active !== undefined
+                  ? { ...account, active: previous.accounts[index]!.active }
+                  : account,
+              )
+            : provider.accounts
         if (provider.usage?.state === 'error' && previous?.usage && sameAccounts) {
           return {
             ...provider,
-            accounts: provider.accounts.map((account, index) =>
-              account.active === undefined && previous.accounts[index]?.active !== undefined
-                ? { ...account, active: previous.accounts[index]!.active }
-                : account,
-            ),
+            accounts,
             usage: {
               ...provider.usage,
               limits: previous.usage.limits,
@@ -7988,7 +8680,7 @@ export class AgentManager {
             },
           }
         }
-        return provider
+        return accounts === provider.accounts ? provider : { ...provider, accounts }
       })
       slot.providers = providers.map((provider) => ({
         ...provider,
@@ -8010,7 +8702,9 @@ export class AgentManager {
           slot.limits.set(window, { ...limit, window, label: `${provider.name} · ${limit.label}` })
         }
       }
-      const connected = providers.filter((provider) => provider.accounts.some((a) => !a.needsAuth))
+      const connected = providers
+        .filter((provider) => provider.accounts.some((a) => !a.needsAuth))
+        .sort((a, b) => a.id.localeCompare(b.id))
       slot.account =
         connected.length > 0
           ? { kind: 'external', label: connected.map((p) => p.name).join(', '), email: null }
@@ -8310,6 +9004,7 @@ export class AgentManager {
       })
     }
     if (slot.def.id === 'grok') {
+      slot.grokIdentityCache = null
       await this.readGrokSignIn(slot, runtime.connection, runtime.init, false).catch(
         (error: unknown) => {
           this.deps.diagnostics.log(
@@ -8391,6 +9086,7 @@ export class AgentManager {
     }
     slot.signIn = 'required'
     slot.account = null
+    slot.grokIdentityCache = null
     slot.limits.clear()
     slot.limitsReadAt = 0
     slot.answeredSignIn = null
@@ -8647,23 +9343,25 @@ export class AgentManager {
 
   // API keys.
 
+  /** 旧版按智能体独立填写的 API Key 迁移至统一模型服务商库后，清除历史标记位。 */
+  clearLegacyApiKeyFlag(agentId: AgentId): void {
+    const slot = this.slots.get(agentId)
+    if (!slot || !slot.apiKey) return
+    slot.apiKey = false
+    this.remember()
+    this.emit(slot)
+  }
+
   /**
-   * Hands the harness an API key for this agent to keep: Claude Code's and Codebuddy Code's in
-   * their folder's settings.json, Codex's through `codex login --with-api-key`, DeepSeek
-   * Harness's in its `.credentials.yaml`, GLM Agent's in `credentials.json`. A process that runs
-   * keeps its credentials until it stops, so an idle one is stopped and the next start uses the
-   * key.
+   * 为厂商专属智能体（DeepSeek Harness、Codebuddy Code、GLM Agent）写入独立 API Key。
+   * Claude Code 与 Codex 统一使用模型服务商库管理。
    */
   async setApiKey(agentId: AgentId, input: ApiKeyInput): Promise<void> {
     const slot = this.registeredSlot(agentId)
     await this.detectAll()
     const wasRequired = slot.signIn === 'required'
-    const checked = checkApiKey(input, slot.def.id === 'claude-code')
-    if (slot.def.id === 'claude-code') {
-      await writeClaudeKey(this.settingsFile(slot), checked)
-    } else if (slot.def.id === 'codex') {
-      await this.runCodexLogin(slot, ['login', '--with-api-key'], checked.key)
-    } else if (slot.def.id === 'deepseek') {
+    const checked = checkApiKey(input)
+    if (slot.def.id === 'deepseek') {
       await writeDshKey(this.dshFolder(slot), checked.key)
     } else if (slot.def.id === 'codebuddy') {
       await writeCodebuddyKey(this.settingsFile(slot), checked)
@@ -8676,16 +9374,13 @@ export class AgentManager {
     slot.apiKey = true
     await this.credentialsChanged(slot)
     if (slot.def.id === 'glm') await this.readGlmSignIn(slot, { wasRequired })
-    if (slot.def.id === 'claude-code') await this.syncClaudeConfiguredAccount(slot)
   }
 
-  /** Removes what `setApiKey` handed over: the variables it wrote, Codex's login, or GLM's key. */
+  /** 清理通过 `setApiKey` 为厂商专属智能体写入的 API Key。 */
   async clearApiKey(agentId: AgentId): Promise<void> {
     const slot = this.registeredSlot(agentId)
     await this.detectAll()
-    if (slot.def.id === 'claude-code') await clearClaudeKey(this.settingsFile(slot))
-    else if (slot.def.id === 'codex') await this.runCodexLogin(slot, ['logout'])
-    else if (slot.def.id === 'deepseek') await clearDshKey(this.dshFolder(slot))
+    if (slot.def.id === 'deepseek') await clearDshKey(this.dshFolder(slot))
     else if (slot.def.id === 'codebuddy') await clearCodebuddyKey(this.settingsFile(slot))
     else if (slot.def.id === 'glm') await clearGlmKey(this.glmCredentialsPath(slot))
     else throw invalidParams(t('agent.noApiKey', { agent: slot.def.name }))
@@ -8693,7 +9388,6 @@ export class AgentManager {
     slot.apiKey = false
     await this.credentialsChanged(slot)
     if (slot.def.id === 'glm') await this.readGlmSignIn(slot)
-    if (slot.def.id === 'claude-code') await this.syncClaudeConfiguredAccount(slot)
   }
 
   async agentEnvChanged(agentId: AgentId): Promise<void> {
@@ -9011,32 +9705,6 @@ export class AgentManager {
     return file
   }
 
-  /** Runs the user's `codex` with the agent's folder, feeding it `input`, as its sign-in does. */
-  private async runCodexLogin(slot: Slot, args: string[], input?: string): Promise<void> {
-    const program = this.userProgram(slot.h)
-    const detection = slot.h.detection
-    if (!program) {
-      throw new HostError(
-        'agent_unavailable',
-        detection && detection.state !== 'available'
-          ? detection.detail
-          : t('agent.notAvailable', { agent: slot.name }),
-      )
-    }
-    const timeoutMs = this.timings.optionsMs
-    const result = await (this.deps.runProgram ?? runProgram)({
-      program: program.path,
-      args,
-      cwd: os.homedir(),
-      env: this.deps.env.agentEnv(slot.id),
-      platform: this.deps.platform,
-      timeoutMs,
-      ...(input !== undefined ? { input } : {}),
-    })
-    const failure = programFailure('codex', result, timeoutMs)
-    if (failure) throw new HostError('agent_error', failure)
-  }
-
   async externalAccountSwitched(agentId: HarnessId): Promise<void> {
     if (!this.has(agentId) || this.isDisabled(agentId)) return
     const slot = this.slot(agentId)
@@ -9082,7 +9750,6 @@ export class AgentManager {
     })
     return stopped
   }
-
   /** The account and limits belong to the old credentials; idle sessions and process go with them. */
   private async credentialsChanged(slot: Slot, options?: { external: true }): Promise<void> {
     slot.credentialsEpoch++
@@ -9091,6 +9758,7 @@ export class AgentManager {
     slot.signInEndReadAt = 0
     slot.signInEndReportSignedOut = false
     slot.account = null
+    slot.providersReadAt = 0
     slot.limits.clear()
     slot.limitsReadAt = 0
     this.resetLimitsBackoff(slot)
@@ -9366,6 +10034,31 @@ export class AgentManager {
         }
       }
     }
+    if (
+      slot.def.id === 'pi' &&
+      this.has(agentId) &&
+      !authMethods.some((method) => method.type === 'terminal')
+    ) {
+      // 未启动连接前也提前暴露终端配置入口，避免 slot.init 为空时设置页和会话页的登录/添加厂商按钮消失。
+      const runnable =
+        h.detection?.state === 'available' && (h.detection.spec !== null || this.running(slot))
+      if (runnable) {
+        authMethods.push({
+          id: PI_SIGN_IN_METHOD,
+          name: t('pi.auth.terminal'),
+          description: t('pi.auth.terminalDescription'),
+          type: 'terminal',
+          command: formatCommand(
+            {
+              command: display.command,
+              args: [],
+              env: { ...display.env, ...folderEnv },
+            },
+            platform,
+          ),
+        })
+      }
+    }
     const capabilities = init?.capabilities ?? rememberedCapabilities(slot)
     const { launch } = slot.def
     const detection = h.detection
@@ -9446,12 +10139,8 @@ export class AgentManager {
       disabled: this.isDisabled(agentId),
       ...(color ? { color } : {}),
       apiKey:
-        slot.def.id === 'claude-code' ||
-        slot.def.id === 'codex' ||
-        slot.def.id === 'deepseek' ||
-        slot.def.id === 'codebuddy' ||
-        slot.def.id === 'glm'
-          ? { set: slot.apiKey, providers: slot.def.id === 'claude-code' }
+        slot.def.id === 'deepseek' || slot.def.id === 'codebuddy' || slot.def.id === 'glm'
+          ? { set: slot.apiKey, providers: false }
           : null,
       state: slot.state,
       // A running process reports the version it started on; once stopped, the binary's current

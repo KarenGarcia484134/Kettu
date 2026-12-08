@@ -29,6 +29,7 @@ import { useHostLabel } from '@renderer/features/sidebar/host-label'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { errorMessage } from '@renderer/lib/host'
 import { newestLimits } from '@renderer/lib/plan-readings'
+import { planTier } from '@renderer/lib/plan-tier'
 import { useNow } from '@renderer/lib/use-now'
 import { isSelect } from '@renderer/features/session/composer/options'
 import { cn } from '@renderer/lib/utils'
@@ -46,7 +47,7 @@ import { openAgentSettings } from '@renderer/stores/view'
 import { openHarnessPage } from '@renderer/features/agents/problem-fix'
 import { confirmCliUpdate } from '@renderer/features/updates/command-confirm-model'
 import { agentNeed, canStart, menuAgents } from './start-options'
-import { agentTag, type AgentTag } from './agent-tag'
+import { agentPickerRow, agentTag, type AgentTag } from './agent-tag'
 import type { LineTone } from './picker'
 import { refreshOnMenu } from './prepared'
 import { suggestedAgent, useRoleChoice } from './role-choice'
@@ -58,26 +59,18 @@ const LINE_TONE: Record<LineTone, string> = {
   danger: 'text-danger',
 }
 
-/**
- * What stops an agent, at the end of its row; the whole sentence shows while the pointer rests on
- * it. A window's model, group or pool gives way to the agent's name first, with an ellipsis.
- */
+/** Status or compact limit tag at the end of an agent row; full sentence on hover. */
 function RowTag({ tag }: { tag: AgentTag }) {
-  const { scope } = tag
-  const label = scope ? (
+  const text = tag.compact ?? tag.text
+  const label = (
     <span
       className={cn(
-        'flex max-w-1/2 min-w-0 items-baseline pl-2 text-small whitespace-nowrap',
+        'shrink-0 pl-1.5 text-small whitespace-nowrap tabular-nums',
+        tag.compact !== null ? 'font-medium' : 'font-normal',
         LINE_TONE[tag.tone],
       )}
     >
-      <span className="shrink-0 whitespace-pre">{scope.before}</span>
-      <span className="min-w-0 truncate">{scope.name}</span>
-      <span className="shrink-0 whitespace-pre">{scope.after}</span>
-    </span>
-  ) : (
-    <span className={cn('shrink-0 pl-2 text-small whitespace-nowrap', LINE_TONE[tag.tone])}>
-      {tag.text}
+      {text}
     </span>
   )
   if (!tag.title) return label
@@ -129,16 +122,20 @@ function RoleRow({
     <ComboboxItem
       value={value}
       title={agent && !found ? t('newSession.role.agentMissing', { agent }) : undefined}
-      className="group/agent h-10 gap-2.5 rounded-xl py-1 pr-2 pl-2 [&>span.absolute]:hidden"
+      className="group/agent h-11 items-center gap-2 rounded-xl py-0 pr-2 pl-2 [&>span.absolute]:hidden"
     >
-      <Glyph icon={UserStar01Icon} size={16} className="shrink-0 text-secondary" />
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate text-menu text-primary">{role.title}</span>
-        <span className="truncate text-small text-tertiary">
+      <span className="flex size-4.5 shrink-0 items-center justify-center">
+        <Glyph icon={UserStar01Icon} size={16} className="size-4 text-secondary" />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
+        <span className="truncate text-menu leading-[18px]">{role.title}</span>
+        <span className="truncate text-small leading-4 font-normal text-tertiary">
           {suggests.length > 0 ? suggests.join(' · ') : t('newSession.role.anyAgent')}
         </span>
       </span>
-      <span className="max-w-1/3 shrink-0 truncate pl-2 text-small text-tertiary">{source}</span>
+      <span className="max-w-1/3 shrink-0 truncate pl-1.5 text-small font-normal text-tertiary">
+        {source}
+      </span>
       {chosen && <Glyph icon={Tick02Icon} size={15} className="shrink-0 text-primary" />}
     </ComboboxItem>
   )
@@ -146,8 +143,8 @@ function RoleRow({
 
 /**
  * New session's agent: a chip naming the chosen agent, and a menu of the agents it can start,
- * each a row with its mark and name and, only when something stops it, a short tag, under one
- * search. Choosing one keeps the model the agent starts with; the model has a menu of its own.
+ * each a row with its mark, name, plan tier and account, and at most one short state tag, under
+ * one search. Choosing one keeps the model the agent starts with; the model has a menu of its own.
  */
 export function AgentPicker({
   agentId,
@@ -173,17 +170,15 @@ export function AgentPicker({
       return menuAgents(usableAgents(order, byId), true)
     }),
   )
+  const chosenStatus = useAgentsStore((s) =>
+    agentId ? agentsOn(s, hostId).byId[agentId] : undefined,
+  )
+  const chosenTier = chosenStatus ? planTier(chosenStatus.account) : null
   // This computer's agents are read after launch: until then the list is loading, not empty.
   const agentsRead = useAgentsStore((s) => hostId !== null || s.loaded)
   const ids = useMemo(() => statuses.map((s) => s.id), [statuses])
   const startModels = useStartModels(hostId, ids)
   const byId = useMemo(() => new Map(statuses.map((s) => [s.id, s])), [statuses])
-  // 统计同一 Harness 下的账号数量，多账号同名时展示账号副标（如 Personal / Company）以消除重名歧义。
-  const harnessCounts = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const s of statuses) counts.set(s.harnessId, (counts.get(s.harnessId) ?? 0) + 1)
-    return counts
-  }, [statuses])
   const { contains } = useComboboxFilter()
   const [open, setOpen] = useState(false)
   const roles = useKettuRoles(hostId)
@@ -229,11 +224,23 @@ export function AgentPicker({
       limits: newestLimits(readings, status),
       model: startModels.get(id),
     })
-    const multiAccount = (harnessCounts.get(status.harnessId) ?? 0) > 1
-    const accountLabel =
-      multiAccount && status.account?.kind !== 'none' ? status.account?.label?.trim() || null : null
-    const showAccountBadge =
-      accountLabel !== null && accountLabel.toLowerCase() !== status.name.trim().toLowerCase()
+    const row = agentPickerRow(status)
+    const accountText = row.account ?? (row.signedOut ? t('newSession.picker.notSignedIn') : null)
+    const hasLineTwo = row.tier !== null || accountText !== null
+    const selected = id === agentId
+    const ariaName = [status.name, row.tier, accountText].filter(Boolean).join(' · ')
+    const lineTwo = hasLineTwo ? (
+      <span className="flex max-w-full min-w-0 items-baseline self-start text-small leading-4 font-normal text-tertiary">
+        {row.tier && <span className="shrink-0 font-medium text-secondary">{row.tier}</span>}
+        {row.tier && accountText && (
+          <span aria-hidden className="shrink-0 px-1">
+            ·
+          </span>
+        )}
+        {accountText && <span className="min-w-0 truncate">{accountText}</span>}
+      </span>
+    ) : null
+
     return (
       <ComboboxItem
         key={id}
@@ -241,25 +248,31 @@ export function AgentPicker({
         aria-label={
           tag
             ? t('newSession.picker.rowState', {
-                name: status.name,
+                name: ariaName,
                 state: tag.title ?? tag.text,
               })
             : undefined
         }
-        className="group/agent h-8 gap-2.5 rounded-xl py-1 pr-2 pl-2 [&>span.absolute]:hidden"
+        className="group/agent h-11 items-center gap-2 rounded-xl py-0 pr-2 pl-2 [&>span.absolute]:hidden"
       >
-        <AgentMark agent={id} size={16} className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate text-menu text-primary">{status.name}</span>
-        {showAccountBadge && (
-          <span
-            title={accountLabel}
-            className="max-w-28 shrink-0 truncate rounded-md bg-subtle px-1.5 py-0.5 text-[11px] leading-tight text-tertiary"
-          >
-            {accountLabel}
-          </span>
-        )}
+        {/* Override ComboboxItem's default 15 px icon size so the 18 px mark aligns with Manage agents. */}
+        <span className="flex size-4.5 shrink-0 items-center justify-center [&_svg]:size-4.5!">
+          <AgentMark agent={id} size={18} />
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
+          <span className="truncate text-menu leading-[18px]">{status.name}</span>
+          {lineTwo &&
+            (row.tooltip ? (
+              <Tooltip>
+                <TooltipTrigger render={lineTwo} />
+                <TooltipContent side="top">{row.tooltip}</TooltipContent>
+              </Tooltip>
+            ) : (
+              lineTwo
+            ))}
+        </span>
         {tag && <RowTag tag={tag} />}
-        {id === agentId && <Glyph icon={Tick02Icon} size={15} className="shrink-0 text-primary" />}
+        {selected && <Glyph icon={Tick02Icon} size={15} className="shrink-0 text-primary" />}
       </ComboboxItem>
     )
   }
@@ -330,11 +343,21 @@ export function AgentPicker({
               <span className="kettu-tray-link__text" title={chosenRole.title}>
                 {chosenRole.title}
               </span>
-              <span className="text-tertiary">·</span>
+              <span aria-hidden className="shrink-0 text-tertiary">
+                ·
+              </span>
               <AgentMark agent={agentId} size={13} className="shrink-0" />
               <span className="kettu-tray-link__text" title={agentName(agentId, hostId)}>
                 {modelName(startModels.get(agentId)) ?? agentName(agentId, hostId)}
               </span>
+              {chosenTier && (
+                <>
+                  <span aria-hidden className="shrink-0 text-tertiary">
+                    ·
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap text-tertiary">{chosenTier}</span>
+                </>
+              )}
             </>
           ) : agentId ? (
             <>
@@ -342,6 +365,14 @@ export function AgentPicker({
               <span className="kettu-tray-link__text" title={agentName(agentId, hostId)}>
                 {agentName(agentId, hostId)}
               </span>
+              {chosenTier && (
+                <>
+                  <span aria-hidden className="shrink-0 text-tertiary">
+                    ·
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap text-tertiary">{chosenTier}</span>
+                </>
+              )}
             </>
           ) : (
             <span className="kettu-tray-link__text">{t('newSession.chooseAgentShort')}</span>
@@ -350,7 +381,7 @@ export function AgentPicker({
         <ComboboxContent
           align="start"
           sideOffset={8}
-          className="kettu-agent-menu flex w-70 flex-col"
+          className="kettu-agent-menu flex w-80 max-w-[min(var(--available-width),calc(100vw-2rem))] flex-col"
         >
           <ComboboxInput
             showTrigger={false}
@@ -366,7 +397,7 @@ export function AgentPicker({
           {!agentsRead ? (
             <div className="flex flex-col gap-1 px-1.5 pt-0.5 pb-1.5" aria-hidden>
               {[0, 1].map((i) => (
-                <Skeleton key={i} className="h-8 w-full rounded-xl" />
+                <Skeleton key={i} className="h-11 w-full rounded-xl" />
               ))}
             </div>
           ) : statuses.length === 0 ? (
@@ -423,7 +454,7 @@ export function AgentPicker({
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="h-8.5 w-full justify-start gap-2.5 rounded-xl px-2 text-control font-normal text-secondary [&>svg]:size-4"
+                  className="h-8.5 w-full justify-start gap-2.5 rounded-xl px-2 text-control font-normal text-secondary [&>svg]:size-4!"
                   onClick={() => {
                     setOpen(false)
                     openAgentSettings(null)

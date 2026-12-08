@@ -3,6 +3,7 @@
 // is set.
 
 import type { AgentId } from './agents'
+import type { KettuBuiltinGroup } from './kettu-builtin'
 import type { McpConfigSource } from './mcp-discovery'
 import type { McpProjects } from './mcp-insight'
 export { mcpFingerprint } from './mcp-fingerprint'
@@ -63,7 +64,13 @@ export type MarketConnections = Record<string, MarketConnection>
 
 /** What Connect starts: a page to open in the browser, or a code to enter at the service. */
 export type ConnectStart =
-  | { loginId: string; kind: 'browser'; url: string }
+  | {
+      loginId: string
+      kind: 'browser'
+      url: string
+      /** 当调用方传入 `openOnHost: true` 时返回：宿主机是否成功唤起本地浏览器。 */
+      openedOnHost?: boolean
+    }
   | {
       loginId: string
       kind: 'device'
@@ -94,6 +101,8 @@ export interface MarketServer {
   toolsOff?: string[]
   // Which projects' sessions get it; absent means every project.
   projects?: McpProjects
+  // Whether terminal/app takeovers also expose this server; absent or true follows takeover state.
+  terminal?: boolean
 }
 
 /**
@@ -348,8 +357,12 @@ export interface AgentOwnSkill {
 export interface BuiltinSkill {
   name: string
   description: string
-  /** 是否启用（缺省视为 true）；关闭后不再向 Agent 注入该内置技能。 */
+  /** 是否实际生效（缺省视为 true）；用户单关或所属内置 MCP 能力组关闭时均为 false。 */
   enabled?: boolean
+  /** 所属的 Kettu 内置 MCP 能力组，用于界面联动跳转与提示。 */
+  group?: KettuBuiltinGroup
+  /** 是否因所属内置 MCP 能力组已关闭而联动停用。 */
+  disabledByGroup?: boolean
 }
 
 /** 技能目录内的单条文件摘要（相对路径与字节数）。 */
@@ -434,6 +447,10 @@ export interface BuiltinSkillInfo {
   name: string
   description: string
   enabled: boolean
+  /** 所属的 Kettu 内置 MCP 能力组。 */
+  group?: KettuBuiltinGroup
+  /** 是否因所属内置 MCP 能力组已关闭而联动停用。 */
+  disabledByGroup?: boolean
   skillMd: string
   files: SkillFileEntry[]
 }

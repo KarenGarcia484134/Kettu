@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { askRemoveDevice } from '@renderer/features/settings/device-remove'
+import { openOverviewDecision } from '@renderer/features/overview/use-overview'
 import { recordAction, watchNavigation } from '@renderer/lib/action-log'
 import { confirmDebugRestart } from '@renderer/stores/debug'
 import { showQuitHint } from '@renderer/stores/quit-hint'
@@ -19,7 +20,7 @@ import {
   toggleSidebar,
   type SettingsSection,
 } from '@renderer/stores/view'
-import { newSession, openProjectDialog } from './actions'
+import { newSession, newSessionNoProject, openProjectDialog } from './actions'
 import { setWindowHidden } from './bootstrap'
 import { closeCurrent } from './close'
 import { back, forward, toggleHistory } from './history'
@@ -43,6 +44,9 @@ export function useAppCommands(): void {
           case 'new-session':
             newSession()
             break
+          case 'new-session-no-project':
+            newSessionNoProject()
+            break
           case 'open-settings':
             if (command.section && command.row) {
               openSettingsRow(command.section as SettingsSection, null, command.row)
@@ -62,6 +66,9 @@ export function useAppCommands(): void {
             if (summary) openSession(summary.id, summary.projectPath)
             break
           }
+          case 'open-overview-request':
+            openOverviewDecision(command.sessionId, command.entryId, Boolean(command.enlarge))
+            break
           case 'open-routines':
             openRoutines()
             break

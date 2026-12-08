@@ -1,7 +1,20 @@
+import {
+  isKettuBuiltinGroup,
+  KETTU_BUILTIN_GROUPS,
+  type KettuBuiltinGroup,
+} from '@shared/kettu-builtin'
 import type { McpConfigSource } from '@shared/mcp-discovery'
 // Pure validation and merging of settings.json and of the renderer's patches.
 
 import { isStartMode, START_MODE_CHARS, takesStartMode } from '@shared/agents'
+import {
+  DEFAULT_EXTERNAL_MCP_SETTINGS,
+  EXTERNAL_MCP_PORT_MAX,
+  EXTERNAL_MCP_PORT_MIN,
+  isValidExternalMcpPort,
+  resolveExternalMcpSettings,
+  type ExternalMcpSettings,
+} from '@shared/external-mcp'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from '@shared/autofix'
 import { BROWSER_ENGINE_MODES, BROWSER_IDLE_DETACH_MODES } from '@shared/browser'
 import {
@@ -22,6 +35,8 @@ import {
   CONVERSATION_WIDTHS,
   DEFAULT_SETTINGS,
   EFFORT_CONTROLS,
+  INBOX_MIN_FREE_BYTES_MAX,
+  INBOX_MIN_FREE_BYTES_MIN,
   AGENT_COLORS,
   isAgentColor,
   nextAgentColor,
@@ -30,6 +45,14 @@ import {
   isLinkSite,
   isSessionTitleConstraints,
   isSidebarPage,
+  isToolbarHiddenList,
+  isToolbarItemList,
+  isToolbarPartition,
+  normalizeToolbarSettings,
+  TOOLBAR_HIDEABLE_ITEMS,
+  TOOLBAR_ITEMS,
+  type ToolbarItem,
+  isValidInboxMinFreeBytes,
   readSidebarOrder,
   readSidebarPages,
   LIGHT_MODEL_CHARS,
@@ -377,6 +400,21 @@ const isTrayWidgets: Check = (value, path) =>
     ? null
     : `"${path}" must list valid tray widgets as { kind, size }, each kind at most once`
 
+const TOOLBAR_LIST = TOOLBAR_ITEMS.map((item) => JSON.stringify(item)).join(', ')
+const TOOLBAR_HIDEABLE_LIST = TOOLBAR_HIDEABLE_ITEMS.map((item) => JSON.stringify(item)).join(', ')
+
+const isToolbarItems: Check = (value, path) =>
+  isToolbarItemList(value)
+    ? null
+    : `"${path}" must list items of ${TOOLBAR_LIST}, each at most once`
+
+const isToolbarHidden: Check = (value, path) =>
+  isToolbarHiddenList(value)
+    ? null
+    : `"${path}" must list items of ${TOOLBAR_HIDEABLE_LIST}, each at most once`
+
+const TOOLBAR_APPEARANCE_KEYS = new Set(['toolbarLeft', 'toolbarRight', 'toolbarHidden'])
+
 // Stored values read leniently, so a file a later version wrote keeps what this one knows.
 const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknown) => unknown>>> = {
   appearance: {
@@ -395,6 +433,26 @@ function isWorktreeRoot(value: unknown, path: string): string | null {
       ? null
       : `"${path}" must be an absolute path`)
   )
+}
+
+/** Null（使用默认 `~/Downloads/Kettu Drop`），或不含控制字符与 `..` 路径遍历段的绝对路径。 */
+function isInboxDir(value: unknown, path: string): string | null {
+  if (value === null) return null
+  const storedProblem = checkStoredPath(value, path)
+  if (storedProblem) return storedProblem
+  const text = value as string
+  if (hasControl(text)) return `"${path}" must not contain control characters`
+  if (!isAbsolutePath(text, process.platform)) return `"${path}" must be an absolute path`
+  if (text.split(/[\\/]/).includes('..')) {
+    return `"${path}" must not contain ".." path traversal segments`
+  }
+  return null
+}
+
+function isInboxMinFreeBytes(value: unknown, path: string): string | null {
+  return isValidInboxMinFreeBytes(value)
+    ? null
+    : `"${path}" must be an integer between ${INBOX_MIN_FREE_BYTES_MIN} and ${INBOX_MIN_FREE_BYTES_MAX}`
 }
 
 function isAutoFixMaxFailures(value: unknown, path: string): string | null {
@@ -462,6 +520,9 @@ const SECTION_FIELDS = {
     closeSidePanelWithLastTab: isBoolean,
     sidebarOrder: isSidebarOrder,
     sidebarHidden: isSidebarPages,
+    toolbarLeft: isToolbarItems,
+    toolbarRight: isToolbarItems,
+    toolbarHidden: isToolbarHidden,
     trayWidgets: isTrayWidgets,
     fonts: isUserFonts,
     effortControl: oneOf(...EFFORT_CONTROLS),
@@ -511,7 +572,6 @@ const SECTION_FIELDS = {
   },
   startedSessions: {
     working: isStartedLimitValue,
-    daily: isStartedLimitValue,
     reports: isStartedLimitValue,
   },
   bots: {
@@ -609,15 +669,84 @@ function checkStoredPath(value: unknown, path: string): string | null {
   return value.includes('\0') ? `"${path}" must not contain NUL characters` : null
 }
 
-function checkMcp(value: unknown, path: string): string | null {
+function checkExternalMcp(value: unknown, path: string): string | null {
+  if (!isRecord(value)) return `"${path}" must be an object`
+  const extra = Object.keys(value).find(
+    (key) => key !== 'enabled' && key !== 'httpEnabled' && key !== 'port',
+  )
+  if (extra) return `Unknown setting "${path}.${extra}"`
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+    return `"${path}.enabled" must be a boolean`
+  }
+  if (value.httpEnabled !== undefined && typeof value.httpEnabled !== 'boolean') {
+    return `"${path}.httpEnabled" must be a boolean`
+  }
+  if (value.port !== undefined && !isValidExternalMcpPort(value.port)) {
+    return `"${path}.port" must be 0 (auto) or an integer from ${EXTERNAL_MCP_PORT_MIN} to ${EXTERNAL_MCP_PORT_MAX}`
+  }
+  return null
+}
+
+function parseDisabledGroups(raw: unknown, path: string): KettuBuiltinGroup[] | string {
+  if (!Array.isArray(raw)) return `"${path}" must be an array`
+  if (raw.length > KETTU_BUILTIN_GROUPS.length) {
+    return `"${path}" must hold at most ${KETTU_BUILTIN_GROUPS.length} groups`
+  }
+  const seen = new Set<KettuBuiltinGroup>()
+  const out: KettuBuiltinGroup[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i]
+    if (!isKettuBuiltinGroup(item)) {
+      return `"${path}[${i}]" must be a known Kettu built-in group`
+    }
+    if (!seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function checkMcp(value: unknown, path: string): NonNullable<SettingsPatch['mcp']> | string {
   if (!isRecord(value)) return `"${path}" must be an object`
   const extra = Object.keys(value).find((key) => key !== 'kettu')
   if (extra) return `Unknown setting "${path}.${extra}"`
+  if (value.kettu === undefined) return {}
   const kettu = value.kettu
   if (!isRecord(kettu)) return `"${path}.kettu" must be an object`
-  const unknown = Object.keys(kettu).find((key) => key !== 'off')
+  const allowed = new Set(['off', 'external', 'disabledGroups', 'disabledTools'])
+  const unknown = Object.keys(kettu).find((key) => !allowed.has(key))
   if (unknown) return `Unknown setting "${path}.kettu.${unknown}"`
-  return checkAgentIds(kettu.off, `${path}.kettu.off`)
+  const checkedKettu: NonNullable<NonNullable<SettingsPatch['mcp']>['kettu']> = {}
+  if (kettu.off !== undefined) {
+    const offProblem = checkAgentIds(kettu.off, `${path}.kettu.off`)
+    if (offProblem) return offProblem
+    checkedKettu.off = [...(kettu.off as AgentId[])]
+  }
+  if (kettu.external !== undefined) {
+    const extProblem = checkExternalMcp(kettu.external, `${path}.kettu.external`)
+    if (extProblem) return extProblem
+    checkedKettu.external = { ...(kettu.external as Partial<ExternalMcpSettings>) }
+  }
+  if (kettu.disabledGroups !== undefined) {
+    const groups = parseDisabledGroups(kettu.disabledGroups, `${path}.kettu.disabledGroups`)
+    if (typeof groups === 'string') return groups
+    checkedKettu.disabledGroups = groups
+  }
+  if (kettu.disabledTools !== undefined) {
+    const tools = parseToolsOff(kettu.disabledTools, `${path}.kettu.disabledTools`)
+    if (typeof tools === 'string') return tools
+    checkedKettu.disabledTools = tools
+  }
+  if (
+    checkedKettu.off === undefined &&
+    checkedKettu.external === undefined &&
+    checkedKettu.disabledGroups === undefined &&
+    checkedKettu.disabledTools === undefined
+  ) {
+    return `"${path}.kettu" must include at least one setting`
+  }
+  return { kettu: checkedKettu }
 }
 
 export const MAX_MARKET_SERVERS = 200
@@ -899,6 +1028,7 @@ function parseMarketServer(raw: unknown, path: string, strict: boolean): MarketS
     'run',
     'toolsOff',
     'projects',
+    'terminal',
   ]
   const extra = extraKey(raw, allowed, path, strict)
   if (extra) return extra
@@ -965,6 +1095,9 @@ function parseMarketServer(raw: unknown, path: string, strict: boolean): MarketS
       ? undefined
       : parseMcpProjects(raw.projects, `${path}.projects`, strict)
   if (typeof projects === 'string') return projects
+  const terminalProblem =
+    raw.terminal === undefined ? null : isBoolean(raw.terminal, `${path}.terminal`)
+  if (terminalProblem) return terminalProblem
   return {
     id,
     name,
@@ -979,6 +1112,7 @@ function parseMarketServer(raw: unknown, path: string, strict: boolean): MarketS
     ...(run && Object.keys(run).length > 0 ? { run } : {}),
     ...(toolsOff && toolsOff.length > 0 ? { toolsOff } : {}),
     ...(projects ? { projects } : {}),
+    ...(raw.terminal === undefined ? {} : { terminal: raw.terminal as boolean }),
   }
 }
 
@@ -1470,10 +1604,28 @@ function checkRemote(value: unknown, problems: string[]): void {
       key === 'terminal' ||
       key === 'autoUpdateSshDaemons' ||
       key === 'ownRelayEnabled' ||
-      key === 'discoverable'
+      key === 'discoverable' ||
+      key === 'allowUserForwards'
     ) {
       const problem = (key === 'name' ? isHostName : isBoolean)(fieldValue, `remote.${key}`)
       if (problem) problems.push(problem)
+    } else if (key === 'inbox') {
+      if (!isRecord(fieldValue)) {
+        problems.push('"remote.inbox" must be an object')
+        continue
+      }
+      for (const [inboxKey, inboxValue] of Object.entries(fieldValue)) {
+        const path = `remote.inbox.${inboxKey}`
+        const problem =
+          inboxKey === 'dir'
+            ? isInboxDir(inboxValue, path)
+            : inboxKey === 'requireConfirm'
+              ? isBoolean(inboxValue, path)
+              : inboxKey === 'minFreeBytes'
+                ? isInboxMinFreeBytes(inboxValue, path)
+                : `Unknown setting "${path}"`
+        if (problem) problems.push(problem)
+      }
     } else if (key === 'direct') {
       if (!isRecord(fieldValue)) {
         problems.push('"remote.direct" must be an object')
@@ -1530,6 +1682,24 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
           : `Unknown setting "${section}.${key}"`
         if (problem) problems.push(problem)
       }
+      if (section === 'appearance' && ('toolbarLeft' in value || 'toolbarRight' in value)) {
+        if (!('toolbarLeft' in value) || !('toolbarRight' in value)) {
+          problems.push(
+            '"appearance.toolbarLeft" and "appearance.toolbarRight" must be updated together',
+          )
+        } else if (
+          isToolbarItemList(value.toolbarLeft) &&
+          isToolbarItemList(value.toolbarRight) &&
+          !isToolbarPartition(
+            value.toolbarLeft as ToolbarItem[],
+            value.toolbarRight as ToolbarItem[],
+          )
+        ) {
+          problems.push(
+            `"appearance.toolbarLeft" and "appearance.toolbarRight" must list each of ${TOOLBAR_LIST} once across both sides`,
+          )
+        }
+      }
     } else if (section === 'agents') {
       if (!isRecord(value)) {
         problems.push('"agents" must be an object')
@@ -1565,8 +1735,9 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
       const problem = checkProxy(value, 'proxy')
       if (problem) problems.push(problem)
     } else if (section === 'mcp') {
-      const problem = checkMcp(value, 'mcp')
-      if (problem) problems.push(problem)
+      const mcp = checkMcp(value, 'mcp')
+      if (typeof mcp === 'string') problems.push(mcp)
+      else checked.mcp = mcp
     } else if (section === 'marketplace') {
       const marketplace = checkMarketplace(value, 'marketplace')
       if (typeof marketplace === 'string') problems.push(marketplace)
@@ -1721,7 +1892,35 @@ export function mergeSettings(
   const normalizedAppIcon = normalizeAppIcon(next.appearance.appIcon)
   if (normalizedAppIcon) next.appearance.appIcon = normalizedAppIcon
   if (patch.proxy) next.proxy = normalizeProxy(patch.proxy)
-  if (patch.mcp) next.mcp = { kettu: { off: [...patch.mcp.kettu.off] } }
+  if (patch.mcp?.kettu) {
+    const baseExternal = resolveExternalMcpSettings(current.mcp.kettu.external)
+    const kettu: SettingsFile['mcp']['kettu'] = {
+      ...current.mcp.kettu,
+      off:
+        patch.mcp.kettu.off !== undefined ? [...patch.mcp.kettu.off] : [...current.mcp.kettu.off],
+      external: patch.mcp.kettu.external
+        ? {
+            ...baseExternal,
+            ...patch.mcp.kettu.external,
+          }
+        : baseExternal,
+    }
+    if (patch.mcp.kettu.disabledGroups !== undefined) {
+      if (patch.mcp.kettu.disabledGroups.length > 0) {
+        kettu.disabledGroups = [...patch.mcp.kettu.disabledGroups]
+      } else {
+        delete kettu.disabledGroups
+      }
+    }
+    if (patch.mcp.kettu.disabledTools !== undefined) {
+      if (patch.mcp.kettu.disabledTools.length > 0) {
+        kettu.disabledTools = [...patch.mcp.kettu.disabledTools]
+      } else {
+        delete kettu.disabledTools
+      }
+    }
+    next.mcp = { kettu }
+  }
   if (patch.marketplace?.mcp) {
     const whole = structuredClone(patch.marketplace.mcp)
     next.marketplace.mcp = own ? whole : settledPluginItems(next.marketplace.mcp, whole)
@@ -1803,6 +2002,8 @@ export function mergeSettings(
       ownRelayEnabled,
       discoverable,
       preventSleep,
+      allowUserForwards,
+      inbox,
     } = patch.remote
     if (enabled !== undefined) next.remote.enabled = enabled
     if (name !== undefined) next.remote.name = name
@@ -1837,6 +2038,14 @@ export function mergeSettings(
     }
     if (discoverable !== undefined) next.remote.discoverable = discoverable
     if (preventSleep !== undefined) next.remote.preventSleep = preventSleep
+    if (allowUserForwards !== undefined) next.remote.allowUserForwards = allowUserForwards
+    if (inbox !== undefined) {
+      if (inbox.dir !== undefined) next.remote.inbox.dir = inbox.dir
+      if (inbox.requireConfirm !== undefined) {
+        next.remote.inbox.requireConfirm = inbox.requireConfirm
+      }
+      if (inbox.minFreeBytes !== undefined) next.remote.inbox.minFreeBytes = inbox.minFreeBytes
+    }
     if (direct?.enabled !== undefined) next.remote.direct.enabled = direct.enabled
     if (direct?.web !== undefined) next.remote.direct.web = direct.web
     if (direct?.port !== undefined) next.remote.direct.port = direct.port
@@ -2051,6 +2260,15 @@ export function withShellPath(current: SettingsFile, shellPath: string): Setting
   return next
 }
 
+/** 设置或清除主机流式文件收件箱自定义目录（null 表示回退默认 `~/Downloads/Kettu Drop`）。 */
+export function withInboxDir(current: SettingsFile, dir: string | null): SettingsFile {
+  const problem = isInboxDir(dir, 'remote.inbox.dir')
+  if (problem) throw new SettingsError(problem)
+  const next = structuredClone(current)
+  next.remote.inbox.dir = dir
+  return next
+}
+
 export interface LoadedSettings {
   settings: SettingsFile
   /** What was wrong with the file; any problem means it is quarantined before it is rewritten. */
@@ -2089,6 +2307,7 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     const target = settings[section] as Record<string, unknown>
     for (const [key, check] of Object.entries(fields)) {
       if (!(key in value)) continue
+      if (section === 'appearance' && TOOLBAR_APPEARANCE_KEYS.has(key)) continue
       const lenient = LENIENT_FIELDS[section]?.[key]
       if (lenient && Array.isArray(value[key])) {
         target[key] = lenient(value[key])
@@ -2097,6 +2316,25 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
       const problem = check(value[key], `${section}.${key}`)
       if (problem) problems.push(problem)
       else target[key] = value[key]
+    }
+    if (section === 'appearance') {
+      const hasAnyToolbar =
+        'toolbarLeft' in value || 'toolbarRight' in value || 'toolbarHidden' in value
+      if (hasAnyToolbar) {
+        if ('toolbarLeft' in value && !Array.isArray(value.toolbarLeft)) {
+          problems.push('"appearance.toolbarLeft" must be an array')
+        }
+        if ('toolbarRight' in value && !Array.isArray(value.toolbarRight)) {
+          problems.push('"appearance.toolbarRight" must be an array')
+        }
+        if ('toolbarHidden' in value && !Array.isArray(value.toolbarHidden)) {
+          problems.push('"appearance.toolbarHidden" must be an array')
+        }
+        Object.assign(
+          settings.appearance,
+          normalizeToolbarSettings(value.toolbarLeft, value.toolbarRight, value.toolbarHidden),
+        )
+      }
     }
   }
   const normalizedAppIcon = normalizeAppIcon(settings.appearance.appIcon)
@@ -2340,6 +2578,28 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
     oneOf(...REMOTE_PREVENT_SLEEP_MODES),
     () => (remote.preventSleep = raw.preventSleep as RemotePreventSleep),
   )
+  read(
+    raw.allowUserForwards,
+    'remote.allowUserForwards',
+    isBoolean,
+    () => (remote.allowUserForwards = raw.allowUserForwards as boolean),
+  )
+  if (raw.inbox !== undefined) {
+    if (!isRecord(raw.inbox)) {
+      problems.push('"remote.inbox" must be an object')
+    } else {
+      const inbox = raw.inbox
+      read(inbox.dir, 'remote.inbox.dir', isInboxDir, () => {
+        remote.inbox.dir = inbox.dir as string | null
+      })
+      read(inbox.requireConfirm, 'remote.inbox.requireConfirm', isBoolean, () => {
+        remote.inbox.requireConfirm = inbox.requireConfirm as boolean
+      })
+      read(inbox.minFreeBytes, 'remote.inbox.minFreeBytes', isInboxMinFreeBytes, () => {
+        remote.inbox.minFreeBytes = inbox.minFreeBytes as number
+      })
+    }
+  }
   const direct = raw.direct
   if (direct === undefined) return remote
   if (!isRecord(direct)) {
@@ -2389,9 +2649,40 @@ function readAgentIds(list: readonly unknown[]): AgentId[] {
   return ids
 }
 
+function readExternalMcp(raw: unknown): ExternalMcpSettings {
+  if (!isRecord(raw)) return { ...DEFAULT_EXTERNAL_MCP_SETTINGS }
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_EXTERNAL_MCP_SETTINGS.enabled,
+    httpEnabled:
+      typeof raw.httpEnabled === 'boolean'
+        ? raw.httpEnabled
+        : DEFAULT_EXTERNAL_MCP_SETTINGS.httpEnabled,
+    port: isValidExternalMcpPort(raw.port) ? raw.port : DEFAULT_EXTERNAL_MCP_SETTINGS.port,
+  }
+}
+
 function readMcp(raw: Record<string, unknown>): SettingsFile['mcp'] {
   const kettu = isRecord(raw.kettu) ? raw.kettu : {}
-  return { kettu: { off: readAgentIds(Array.isArray(kettu.off) ? kettu.off : []) } }
+  const off = readAgentIds(Array.isArray(kettu.off) ? kettu.off : [])
+  const external = readExternalMcp(kettu.external)
+  const disabledGroups = Array.isArray(kettu.disabledGroups)
+    ? [...new Set(kettu.disabledGroups.filter(isKettuBuiltinGroup))]
+    : []
+  const disabledTools = Array.isArray(kettu.disabledTools)
+    ? [
+        ...new Set(
+          kettu.disabledTools.filter((item): item is string => isText(item, MAX_TOOL_NAME)),
+        ),
+      ].slice(0, MAX_TOOLS_OFF)
+    : []
+  return {
+    kettu: {
+      off,
+      external,
+      ...(disabledGroups.length > 0 ? { disabledGroups } : {}),
+      ...(disabledTools.length > 0 ? { disabledTools } : {}),
+    },
+  }
 }
 
 /** Reads the Marketplace's servers and skills, dropping each that is invalid or repeated. */

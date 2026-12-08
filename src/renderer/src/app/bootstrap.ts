@@ -8,8 +8,8 @@ import {
   removeEmptySessions,
   sessionRemoved,
   takeReturnedMessages,
-  usePendingSession,
 } from '@renderer/app/actions'
+import { hasPendingSessions } from '@renderer/stores/pending-sessions'
 import { onAppEvent } from '@renderer/app/events'
 import { launchTarget } from '@renderer/app/restore'
 import { restoreDraftAttachments } from '@renderer/features/session/composer/attachments'
@@ -27,8 +27,10 @@ import {
 import { whenHostHas } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isHosted, isWeb, platform } from '@renderer/lib/platform'
-import { followPageVisibility } from '@renderer/lib/page-visibility'
+import { followPageVisibility, setWindowBlurred } from '@renderer/lib/page-visibility'
+import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { initAccount, useAccountStore } from '@renderer/stores/account'
+import { initConfigSync } from '@renderer/stores/config-sync'
 import { loadAgentOptions, receiveAgentOptions } from '@renderer/stores/agent-options'
 import { initDevices } from '@renderer/stores/devices'
 import { initBrowser } from '@renderer/stores/browser'
@@ -115,6 +117,10 @@ import { tasksHostClosed, tasksHostOpened, useTasksStore } from '@renderer/store
 import { cancelPendingSummary, enqueueSessionSummary } from '@renderer/stores/frame-batch'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { initSettings, useSettingsStore } from '@renderer/stores/settings'
+import {
+  loadHostModelProviders,
+  receiveAgentProviderHostEvent,
+} from '@renderer/stores/agent-providers'
 import { hostScopeEvent, hostScopeOpened } from '@renderer/stores/host-scope'
 import {
   fleetHostClosed,
@@ -123,7 +129,9 @@ import {
   initFleetUpdates,
 } from '@renderer/stores/fleet-updates'
 import { initHosts, loadHosts, otherHosts, useHostsStore } from '@renderer/stores/hosts'
+import { receiveProvidersChanged } from '@renderer/stores/providers'
 import { initRemote } from '@renderer/stores/remote'
+import { initRemoteDataServices } from '@renderer/stores/remote-data-services'
 import { initSharing } from '@renderer/stores/sharing'
 import { initTerminals } from '@renderer/stores/terminals'
 import {
@@ -338,6 +346,7 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       return
   }
   receiveArtifactEvent(event, hostId)
+  receiveAgentProviderHostEvent(hostId, event)
   if (event.type === 'artifacts.changed') artifactsChanged(hostId)
   if (event.type === 'artifacts.syncStopped') saveBackSyncStopped(event.path)
   if (event.type === 'memory.changed') memoryChanged(hostId)
@@ -401,6 +410,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     case 'ssh.leases':
       receiveSshLeases(null, event.leases)
       break
+    case 'providers.changed':
+      receiveProvidersChanged(null)
+      break
   }
 }
 
@@ -440,6 +452,7 @@ export async function loadHostState(): Promise<void> {
     loadGitHubStar(),
     loadUsageStatus(),
     loadToday(),
+    loadHostModelProviders(null),
   ])
 }
 
@@ -471,7 +484,7 @@ const waitingSessions = new Set<string>()
  */
 function finishLaunch(): void {
   launched = true
-  if (usePendingSession.getState().pending) return
+  if (hasPendingSessions()) return
   const { main } = useViewStore.getState()
   // A viewer opened while launch was restoring would go back to the launch view, which nothing
   // leaves again: what launch shows goes beneath it, and the viewer opens over that.
@@ -522,10 +535,10 @@ let shownBot: string | null | undefined = undefined
 let shownBotChat: string | null = null
 /** The host told last which of its Bots is shown, null being this computer. */
 let shownBotHost: string | null = null
-// macOS hid the window on close, keeping the page: it shows no session until it comes back.
+// 主窗口处于隐藏、最小化或应用隐藏态时页面仍保活，但不上报前台查看的会话，直到恢复可见。
 let windowHidden = false
 
-/** The window was hidden on close, or shows again. */
+/** 同步主窗口的隐藏/恢复可见状态，刷新当前前台会话上报。 */
 export function setWindowHidden(hidden: boolean): void {
   if (windowHidden === hidden) return
   windowHidden = hidden
@@ -719,6 +732,8 @@ export function bootstrap(): Promise<unknown> {
   })
   // What the desktop app's main does for its windows; the web client has none of it.
   if (!isWeb) {
+    window.kettu.app.onFullScreen?.(setWindowFullScreen)
+    window.kettu.app.onWindowFocus?.((focused) => setWindowBlurred(!focused))
     initDebug().catch((error: unknown) => console.error('Could not read debug mode', error))
     initHosts()
     followBotHosts((id) => otherHosts(useHostsStore.getState()).some((h) => h.id === id))
@@ -787,6 +802,8 @@ export function bootstrap(): Promise<unknown> {
     initBrowser()
     initDevices()
     void initAccount()
+    void initRemoteDataServices()
+    void initConfigSync()
     followWindowTitle()
   }
   if (isHosted) void initAccount()

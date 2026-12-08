@@ -31,7 +31,7 @@ import {
 import { buildTurnUsage, parseTurnEntryId } from './record'
 import { keepsNewer } from './rows'
 
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 8
 
 /** Every time zone's offset is a multiple of 15 minutes, so a local day is a range of these. */
 export const QUARTER_MS = 900_000
@@ -391,6 +391,111 @@ function upgradeToV6(db: DatabaseSync): void {
   db.exec("DELETE FROM cursors WHERE agent_id = 'antigravity' OR agent_id LIKE 'antigravity~%'")
 }
 
+/**
+ * Version 7 (shipped briefly in v0.1.57) added gateway_requests, extra columns on usage
+ * (provider, response_id, matched_gateway), and provider in buckets' primary key.
+ * Version 8 drops gateway tables/rows and restores the clean schema while preserving all
+ * kettu/log rows and rebuilding buckets (including rows previously deduped against gateway).
+ */
+function upgradeToV8(db: DatabaseSync): void {
+  const hasTable = (name: string): boolean =>
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
+    undefined
+  const hasColumn = (table: string, column: string): boolean =>
+    db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all()
+      .some((info) => info.name === column)
+
+  const needsGatewayCleanup =
+    hasTable('gateway_requests') ||
+    hasColumn('usage', 'provider') ||
+    hasColumn('usage', 'response_id') ||
+    hasColumn('usage', 'matched_gateway') ||
+    hasColumn('buckets', 'provider')
+
+  if (!needsGatewayCleanup) return
+
+  db.exec(`
+    DROP TABLE IF EXISTS gateway_requests;
+    DELETE FROM cursors WHERE agent_id = 'gateway' OR id LIKE 'gateway:%';
+    CREATE TABLE usage_v8 (
+      key         TEXT PRIMARY KEY,
+      source      TEXT NOT NULL,
+      agent_id    TEXT NOT NULL,
+      session_id  TEXT,
+      project     TEXT,
+      model       TEXT NOT NULL,
+      at          INTEGER NOT NULL,
+      input       INTEGER NOT NULL,
+      output      INTEGER NOT NULL,
+      reasoning   INTEGER,
+      cache_read  INTEGER NOT NULL,
+      cache_write INTEGER NOT NULL,
+      cache_write_1h INTEGER NOT NULL,
+      turn        INTEGER NOT NULL,
+      cost        REAL
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO usage_v8 (key, source, agent_id, session_id, project, model, at, input, output,
+      reasoning, cache_read, cache_write, cache_write_1h, turn, cost)
+    SELECT key, source, agent_id, session_id, project, model, at, input, output,
+      reasoning, cache_read, cache_write, cache_write_1h, turn, cost
+    FROM usage
+    WHERE source IN ('kettu', 'log');
+    DROP TABLE usage;
+    ALTER TABLE usage_v8 RENAME TO usage;
+    CREATE INDEX usage_by_agent ON usage (source, agent_id);
+    CREATE TABLE buckets_v8 (
+      quarter     INTEGER NOT NULL,
+      source      TEXT NOT NULL,
+      agent_id    TEXT NOT NULL,
+      model       TEXT NOT NULL,
+      project     TEXT NOT NULL,
+      reported    INTEGER NOT NULL DEFAULT 0,
+      rows        INTEGER NOT NULL,
+      input       INTEGER NOT NULL,
+      output      INTEGER NOT NULL,
+      reasoning   INTEGER NOT NULL,
+      cache_read  INTEGER NOT NULL,
+      cache_write INTEGER NOT NULL,
+      cache_write_1h INTEGER NOT NULL,
+      turns       INTEGER NOT NULL,
+      cost        REAL NOT NULL DEFAULT 0,
+      PRIMARY KEY (quarter, source, agent_id, model, project, reported)
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO buckets_v8 (quarter, source, agent_id, model, project, reported, rows, input,
+      output, reasoning, cache_read, cache_write, cache_write_1h, turns, cost)
+    SELECT
+      CASE WHEN at >= 0 THEN CAST(at / ${QUARTER_MS} AS INTEGER)
+           ELSE CAST((at - ${QUARTER_MS - 1}) / ${QUARTER_MS} AS INTEGER) END,
+      source,
+      agent_id,
+      model,
+      COALESCE(project, ''),
+      CASE WHEN cost IS NULL THEN 0 ELSE 1 END,
+      COUNT(*),
+      SUM(input),
+      SUM(output),
+      COALESCE(SUM(reasoning), 0),
+      SUM(cache_read),
+      SUM(cache_write),
+      SUM(cache_write_1h),
+      SUM(turn),
+      COALESCE(SUM(cost), 0)
+    FROM usage
+    GROUP BY
+      CASE WHEN at >= 0 THEN CAST(at / ${QUARTER_MS} AS INTEGER)
+           ELSE CAST((at - ${QUARTER_MS - 1}) / ${QUARTER_MS} AS INTEGER) END,
+      source,
+      agent_id,
+      model,
+      COALESCE(project, ''),
+      CASE WHEN cost IS NULL THEN 0 ELSE 1 END;
+    DROP TABLE buckets;
+    ALTER TABLE buckets_v8 RENAME TO buckets;
+  `)
+}
+
 /** The price list the queries join, in a temporary table of this connection. */
 function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS prices (
@@ -713,6 +818,7 @@ export class UsageDb {
       if (from <= 3 && !hasColumn('usage', 'cost')) db.exec(UPGRADE_3)
       if (from <= 4) upgradeToV5(db)
       if (from <= 5) upgradeToV6(db)
+      if (from <= 7) upgradeToV8(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
     })
   }

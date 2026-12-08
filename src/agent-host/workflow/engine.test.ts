@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SessionSummary } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
 import {
   DEFAULT_WORKING_STEPS,
   MAX_TASK_STEPS,
@@ -10,14 +12,17 @@ import {
   type TaskView,
 } from '@shared/workflow'
 import type { AgentId } from '@shared/thread'
+import { createExec } from '../git/exec'
+import { createWorktreeGit } from '../worktrees/git'
 import {
+  ReportAbortError,
   TaskEngine,
   type StepSendOptions,
   type TaskEngineDeps,
   type TaskSessions,
   type TaskStepStart,
 } from './engine'
-import type { MergeResult, TaskGit } from './git'
+import { createTaskGit, type MergeResult, type TaskGit } from './git'
 import { emptyWorkflowsFile, WorkflowLibrary } from './library'
 import { taskRecordOf, type TaskRecord } from './model'
 import type { RoleHint, WorkflowAgent } from './picks'
@@ -214,12 +219,18 @@ async function settle(): Promise<void> {
 
 async function harness(
   options: {
+    projectPath?: string
     workflows?: Record<string, string>
     agents?: WorkflowAgent[]
     stored?: TaskRecord[]
     titleTask?: TaskEngineDeps['titleTask']
     createWorktree?: NonNullable<TaskEngineDeps['worktrees']>['create']
-    merge?: (branch: string) => MergeResult
+    git?: Partial<TaskGit>
+    merge?: (branch: string) => MergeResult | Promise<MergeResult>
+    /** 覆盖文档只读校验逻辑，便于模拟慢文档查询。 */
+    writtenDocument?: TaskEngineDeps['documents']['written']
+    /** 覆盖交付文件存在性只读校验逻辑，便于模拟慢磁盘 stat()。 */
+    exists?: (file: string) => Promise<boolean>
     /** The MCP servers and Skills the host knows, which a workflow may name. */
     known?: { mcp: string[]; skills: string[] }
     /** Sessions there before the engine loads. */
@@ -293,8 +304,10 @@ async function harness(
     changed: TaskView[]
     attention: string[]
     ended: { view: TaskView; written: boolean }[]
-  } = { changed: [], attention: [], ended: [] }
+    sessionBound: string[]
+  } = { changed: [], attention: [], ended: [], sessionBound: [] }
   const files = new Set(options.files ?? [])
+  const logs: { level: 'info' | 'warn' | 'error'; message: string }[] = []
   let n = 0
   let ids = 0
   const git: TaskGit = {
@@ -305,9 +318,10 @@ async function harness(
     conflicts: async () => [],
     merge: async (cwd, branch) => {
       merges.push({ cwd, branch })
-      return options.merge?.(branch) ?? { merged: true, conflicts: [], error: null }
+      return (await options.merge?.(branch)) ?? { merged: true, conflicts: [], error: null }
     },
     contains: async () => false,
+    ...options.git,
   }
   const deps: TaskEngineDeps = {
     store: {
@@ -365,10 +379,12 @@ async function harness(
     titleTask: options.titleTask ?? (async () => null),
     git,
     documents: {
-      written: async (artifactId) =>
-        documents.has(artifactId)
-          ? { ok: true, version: 1, title: 'Design' }
-          : { ok: false, why: 'not_written' },
+      written:
+        options.writtenDocument ??
+        (async (artifactId) =>
+          documents.has(artifactId)
+            ? { ok: true, version: 1, title: 'Design' }
+            : { ok: false, why: 'not_written' }),
       openComments: async () => options.comments ?? ['Say how it is undone'],
       createFromRemote: async (input) => {
         const id = `doc-${createdDocuments.length + 1}`
@@ -401,6 +417,7 @@ async function harness(
       removed: () => {},
       attention: (task, kind) => events.attention.push(`${task.title}:${kind}`),
       ended: (view, written) => events.ended.push({ view, written }),
+      sessionBound: (sessionId) => events.sessionBound.push(sessionId),
     },
     ...(options.workingLimit ? { workingLimit: options.workingLimit } : {}),
     ...(options.defaultStepAgent
@@ -409,9 +426,11 @@ async function harness(
         ? {}
         : { defaultStepAgent: () => ({ mode: 'auto' as const }) }),
     roleHint: async (ref) => options.roles?.[ref] ?? null,
-    exists: async (file) => files.has(file),
+    exists: options.exists ?? (async (file) => files.has(file)),
     pullRequests: (ids) => ids.flatMap((id) => options.pullRequests?.[id] ?? []),
-    log: () => {},
+    log: (level, message) => {
+      logs.push({ level, message })
+    },
     now: () => 1_000,
     random: () => (++ids).toString(16).padStart(12, '0'),
   }
@@ -425,7 +444,7 @@ async function harness(
   ) => {
     const view = await engine.start(
       {
-        projectPath: '/repo',
+        projectPath: options.projectPath ?? '/repo',
         workflowId: workflowIds[workflow] ?? workflow,
         text: 'Add an export button',
         pace: 'balanced',
@@ -465,6 +484,7 @@ async function harness(
     merges,
     uncommitted,
     documents,
+    logs,
     events,
     start,
     sessionOf,
@@ -3196,5 +3216,1419 @@ describe('Workflow v2 P0: Follow session default, custom models and deadlock rec
     const reopened = await h.engine.reopenRound(task.id, doneRound.id, 'recheck please')
     await h.settle()
     expect(reopened.rounds.filter((r) => r.stepId === 'split').length).toBe(2)
+  })
+
+  it('reopenRound 在 stuck(no_report) 下不触发非重入锁自死锁，能恢复执行且放行后续引擎锁操作', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel')
+    const sid = h.sessionOf(task.id, 'split')
+
+    // 连续两次未交件结束回合，使轮次进入 stuck(no_report)。
+    h.engine.turnEnded(sid, { byUser: false })
+    await h.settle()
+    h.engine.turnEnded(sid, { byUser: false })
+    await h.settle()
+    const stuckRound = h.engine.get(task.id).rounds[0]!
+    expect(stuckRound.state).toBe('stuck')
+    expect(stuckRound.stuck?.reason).toBe('no_report')
+
+    // 关键回归：在 stuck 回合调用 reopenRound 不得在 this.locked() 内重入 retry() 导致永久死锁。
+    const reopened = await h.engine.reopenRound(task.id, stuckRound.id, 'Please report now')
+    expect(reopened.rounds[0]).toMatchObject({
+      id: stuckRound.id,
+      state: 'working',
+      stuck: null,
+    })
+    expect(h.sent.at(-1)?.sessionId).toBe(sid)
+    expect(h.sent.at(-1)?.text).toContain('Please report now')
+
+    // 验证全局 TaskEngine 锁链未被冻结：同引擎新建其他任务以及取消当前任务都能正常完成。
+    const otherTask = await h.start('parallel')
+    expect(otherTask.status).toBe('running')
+    const cancelled = await h.engine.cancel(task.id)
+    expect(cancelled.status).toBe('cancelled')
+  })
+
+  it('reopenRound 在 stuck(session_gone) 下不触发自死锁，可终止旧轮次并拉起新轮次且放行后续锁操作', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel')
+    const oldSid = h.sessionOf(task.id, 'split')
+
+    // 模拟步骤会话丢失进入 stuck(session_gone)。
+    h.engine.sessionGone(oldSid)
+    await h.settle()
+    const stuckRound = h.engine.get(task.id).rounds[0]!
+    expect(stuckRound.state).toBe('stuck')
+    expect(stuckRound.stuck?.reason).toBe('session_gone')
+
+    // 重开卡死轮次：旧轮次变为 stopped，新建第 2 轮并由 pump() 拉起新会话。
+    const reopened = await h.engine.reopenRound(task.id, stuckRound.id, 'Restart after crash')
+    expect(reopened.rounds).toHaveLength(2)
+    expect(reopened.rounds[0]).toMatchObject({ id: stuckRound.id, state: 'stopped' })
+    expect(reopened.rounds[1]).toMatchObject({ stepId: 'split', n: 2 })
+    await h.settle()
+
+    const latest = h.engine.get(task.id)
+    expect(latest.rounds[1]?.state).toBe('working')
+    expect(latest.rounds[1]?.sessionId).toBeTruthy()
+    expect(latest.rounds[1]?.sessionId).not.toBe(oldSid)
+
+    // 后续持锁操作（cancel）应立即放行。
+    const cancelled = await h.engine.cancel(task.id)
+    expect(cancelled.status).toBe('cancelled')
+  })
+
+  it('#4362：慢文档与交付物只读校验在锁外执行，不阻塞同引擎其他步骤 report 及已关闭步骤快速返回 stop', async () => {
+    let releaseDoc!: () => void
+    let releaseFile!: () => void
+    let docStartedResolve!: () => void
+    const docStarted = new Promise<void>((resolve) => {
+      docStartedResolve = resolve
+    })
+    const docGate = new Promise<void>((resolve) => {
+      releaseDoc = resolve
+    })
+    let fileStartedResolve!: () => void
+    const fileStarted = new Promise<void>((resolve) => {
+      fileStartedResolve = resolve
+    })
+    const fileGate = new Promise<void>((resolve) => {
+      releaseFile = resolve
+    })
+
+    const h = await harness({
+      workflows: { reviewed: REVIEWED, parallel: PARALLEL },
+      useRealDefault: true,
+      writtenDocument: async (artifactId) => {
+        if (artifactId === 'art_slow') {
+          docStartedResolve()
+          await docGate
+          return { ok: true, version: 2, title: 'Slow Design Doc' }
+        }
+        return { ok: false, why: 'not_written' }
+      },
+      exists: async (file) => {
+        if (file.endsWith('slow-bundle.dmg')) {
+          fileStartedResolve()
+          await fileGate
+          return true
+        }
+        return true
+      },
+    })
+
+    const docTask = await h.start('reviewed', { model: 'opus' })
+    const parallelTask = await h.start('parallel', { model: 'opus' })
+    const designSid = h.sessionOf(docTask.id, 'design')
+    const splitSid = h.sessionOf(parallelTask.id, 'split')
+
+    // 先把 parallel 的 split 上报完毕并关闭，拉起 front/back。
+    const splitFirst = await h.engine.report(splitSid, done)
+    expect(splitFirst.accepted).toBe(true)
+    await h.settle()
+    const frontSid = h.sessionOf(parallelTask.id, 'front')
+
+    // 发起带慢文档 + 慢文件校验的 report_step（此时卡在文档只读校验阶段）。
+    const slowReportPromise = h.engine.report(designSid, {
+      outcome: 'Done',
+      note: 'hand in slow doc and bundle',
+      artifactId: 'art_slow',
+      deliverables: [
+        { kind: 'file', title: 'Bundle', detail: 'macOS', path: 'dist/slow-bundle.dmg' },
+      ],
+    })
+    await docStarted
+
+    // 文档只读校验挂起期间，已关闭步骤 split 仍应立即返回 stop，不被锁阻塞。
+    const closedWhileDocBlocked = await h.engine.report(splitSid, done)
+    expect(closedWhileDocBlocked.accepted).toBe(false)
+    expect(closedWhileDocBlocked.next).toEqual({ kind: 'stop' })
+
+    // 同一引擎其他活跃步骤 front 也能立即完成 report 并推进，不受慢校验阻塞。
+    const frontResult = await h.engine.report(frontSid, done)
+    expect(frontResult.accepted).toBe(true)
+
+    // 放行文档校验，让其卡在交付物文件 stat() 阶段，验证依然不阻塞其他步骤。
+    releaseDoc()
+    await fileStarted
+    const backSid = h.sessionOf(parallelTask.id, 'back')
+    const backResult = await h.engine.report(backSid, done)
+    expect(backResult.accepted).toBe(true)
+
+    // 最终放行慢文件校验，确认原本的 slowReport 也完整验收进入 reviewing。
+    releaseFile()
+    const slowResult = await slowReportPromise
+    expect(slowResult.accepted).toBe(true)
+    expect(slowResult.next).toEqual({ kind: 'review' })
+    expect(h.engine.get(docTask.id).rounds[0]).toMatchObject({
+      state: 'reviewing',
+      document: { artifactId: 'art_slow', version: 2, title: 'Slow Design Doc' },
+    })
+    h.engine.close()
+  })
+
+  it('#4362：全局锁被长操作占用时已关闭步骤无锁快速返回 stop，排队等待锁超时或取消的 report 绝不迟到推进状态机', async () => {
+    let releaseMerge!: () => void
+    let mergeStartedResolve!: () => void
+    const mergeStarted = new Promise<void>((resolve) => {
+      mergeStartedResolve = resolve
+    })
+    const mergeGate = new Promise<void>((resolve) => {
+      releaseMerge = resolve
+    })
+
+    // 构造一个两步分叉工作流，使分支 end: done 触发 git.merge 长期占用全局锁。
+    const BRANCH_END = `format: 1
+name: BranchEnd
+steps:
+  - id: split
+    name: Split
+    prompt: Split.
+    outcomes:
+      - name: Done
+        to: [a, b]
+  - id: a
+    name: A
+    prompt: A.
+    outcomes:
+      - name: Done
+        end: done
+  - id: b
+    name: B
+    prompt: B.
+    outcomes:
+      - name: Done
+        end: done
+`
+
+    const h = await harness({
+      workflows: { branchEnd: BRANCH_END, reviewed: REVIEWED },
+      useRealDefault: true,
+      merge: async () => {
+        mergeStartedResolve()
+        await mergeGate
+        return { merged: true, conflicts: [], error: null }
+      },
+    })
+
+    const slowTask = await h.start('branchEnd', { model: 'opus' })
+    const targetTask = await h.start('reviewed', { model: 'opus' })
+    h.documents.add('art_ready')
+
+    const splitSid = h.sessionOf(slowTask.id, 'split')
+    expect((await h.engine.report(splitSid, done)).accepted).toBe(true)
+    await h.settle()
+
+    const branchASid = h.sessionOf(slowTask.id, 'a')
+    const targetSid = h.sessionOf(targetTask.id, 'design')
+
+    // 让 branchA 触发 end: done 分支合并，长期占住全局 locked() 队列。
+    const lockHolder = h.engine.report(branchASid, done)
+    await mergeStarted
+
+    // 1. 即使全局锁被占住，已关闭步骤 split 仍应无锁快速返回 stop。
+    const closedFast = await h.engine.report(splitSid, done)
+    expect(closedFast.accepted).toBe(false)
+    expect(closedFast.next).toEqual({ kind: 'stop' })
+
+    // 2. targetTask 排队等锁超过 timeoutMs，应在 lock_wait 阶段立刻返回 timeout 错误。
+    const lockTimeoutError = await h.engine
+      .report(
+        targetSid,
+        { outcome: 'Done', note: 'timed out in lock wait', artifactId: 'art_ready' },
+        { timeoutMs: 40 },
+      )
+      .catch((error: unknown) => error)
+    expect(lockTimeoutError).toBeInstanceOf(ReportAbortError)
+    expect(lockTimeoutError).toMatchObject({
+      code: 'timeout',
+      stage: 'lock_wait',
+    })
+
+    // 3. 排队等锁期间外部 AbortSignal 取消，应在 lock_wait 阶段立刻中止。
+    const ac = new AbortController()
+    const cancelPromise = h.engine.report(
+      targetSid,
+      { outcome: 'Done', note: 'cancelled in lock wait', artifactId: 'art_ready' },
+      { signal: ac.signal, timeoutMs: 5_000 },
+    )
+    // 等待只读校验完成进入锁排队后再取消。
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    ac.abort()
+    await expect(cancelPromise).rejects.toMatchObject({
+      name: 'ReportAbortError',
+      code: 'cancelled',
+      stage: 'lock_wait',
+    })
+
+    // 释放全局锁并让所有排队回调 drain：此前超时和取消的请求绝不得迟到推进 targetTask！
+    releaseMerge()
+    expect((await lockHolder).accepted).toBe(true)
+    await h.settle()
+
+    const targetAfterDrain = h.engine.get(targetTask.id).rounds[0]!
+    expect(targetAfterDrain.state).toBe('working')
+    expect(targetAfterDrain.outcome).toBeNull()
+    expect(targetAfterDrain.document).toBeNull()
+
+    // 之后正常补交一次 report_step 依然可以顺利验收进入 reviewing。
+    const retryOk = await h.engine.report(targetSid, {
+      outcome: 'Done',
+      note: 'clean retry',
+      artifactId: 'art_ready',
+    })
+    expect(retryOk.accepted).toBe(true)
+    expect(retryOk.next).toEqual({ kind: 'review' })
+    h.engine.close()
+  })
+
+  it('#4362：只读文档/文件校验期间超时或取消能提前中止，慢 I/O 迟到完成后绝不推进轮次状态', async () => {
+    let releaseDoc!: () => void
+    let releaseFile!: () => void
+    let fileCheckStartedResolve!: () => void
+    const fileCheckStarted = new Promise<void>((resolve) => {
+      fileCheckStartedResolve = resolve
+    })
+    let allowDocImmediately = false
+
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      useRealDefault: true,
+      writtenDocument: async () => {
+        if (allowDocImmediately) return { ok: true, version: 1, title: 'Spec' }
+        await new Promise<void>((resolve) => {
+          releaseDoc = resolve
+        })
+        return { ok: true, version: 1, title: 'Spec' }
+      },
+      exists: async () => {
+        fileCheckStartedResolve()
+        await new Promise<void>((resolve) => {
+          releaseFile = resolve
+        })
+        return true
+      },
+    })
+
+    const task = await h.start('reviewed', { model: 'opus' })
+    const sid = h.sessionOf(task.id, 'design')
+
+    // 场景 A：文档校验超时。
+    await expect(
+      h.engine.report(
+        sid,
+        { outcome: 'Done', note: 'doc timeout', artifactId: 'art_1' },
+        { timeoutMs: 40 },
+      ),
+    ).rejects.toMatchObject({
+      name: 'ReportAbortError',
+      code: 'timeout',
+      stage: 'verify_document',
+    })
+    // 迟到放行文档校验 Promise，确认状态机未被迟到推进。
+    releaseDoc()
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'working',
+      outcome: null,
+      document: null,
+    })
+
+    // 场景 B：文档通过后，交付物文件 stat() 阶段收到 AbortSignal 取消。
+    allowDocImmediately = true
+    const ac = new AbortController()
+    const fileReportPromise = h.engine.report(
+      sid,
+      {
+        outcome: 'Done',
+        note: 'file cancel',
+        artifactId: 'art_1',
+        deliverables: [{ kind: 'file', title: 'Report', detail: null, path: 'out/a.bin' }],
+      },
+      { signal: ac.signal, timeoutMs: 5_000 },
+    )
+    await fileCheckStarted
+    ac.abort()
+    await expect(fileReportPromise).rejects.toMatchObject({
+      name: 'ReportAbortError',
+      code: 'cancelled',
+      stage: 'verify_deliverables',
+    })
+    // 迟到放行文件校验 Promise，确认状态机依然保持 working。
+    releaseFile()
+    await h.settle()
+    const round = h.engine.get(task.id).rounds[0]!
+    expect(round.state).toBe('working')
+    expect(round.outcome).toBeNull()
+    expect(round.deliverables ?? []).toEqual([])
+    h.engine.close()
+  })
+
+  it('#4362：正常带文档产物与多文件交付物的 report_step 完整验收无回归，且阶段诊断日志严格脱敏', async () => {
+    const absFile = path.resolve('/tmp/secret-customer-release/private-key-installer.dmg')
+    const relResolved = path.resolve('/wt/task', 'artifacts/confidential-report.pdf')
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      useRealDefault: true,
+      files: [absFile, relResolved],
+      writtenDocument: async (artifactId) =>
+        artifactId === 'art_spec_99'
+          ? { ok: true, version: 3, title: 'Top Secret Architecture Doc' }
+          : { ok: false, why: 'not_found' },
+    })
+
+    const task = await h.start('reviewed', { model: 'opus' })
+    const sid = h.sessionOf(task.id, 'design')
+
+    const sensitiveNote = 'PRIVATE_NOTE_TOKEN_XYZ_987654'
+    const sensitiveUrl = 'https://internal.example.com/secret-build/42'
+    const result = await h.engine.report(sid, {
+      outcome: 'Done',
+      note: sensitiveNote,
+      artifactId: 'art_spec_99',
+      deliverables: [
+        {
+          kind: 'file',
+          title: 'Confidential PDF',
+          detail: 'v1',
+          path: 'artifacts/confidential-report.pdf',
+        },
+        { kind: 'file', title: 'Private DMG', detail: 'arm64', path: absFile },
+        { kind: 'link', title: 'Internal Link', detail: null, url: sensitiveUrl },
+      ],
+    })
+
+    expect(result.accepted).toBe(true)
+    expect(result.next).toEqual({ kind: 'review' })
+    expect(result.checks.every((line) => line.ok)).toBe(true)
+
+    const round = h.engine.get(task.id).rounds[0]!
+    expect(round.state).toBe('reviewing')
+    expect(round.document).toEqual({
+      artifactId: 'art_spec_99',
+      version: 3,
+      title: 'Top Secret Architecture Doc',
+    })
+    expect(round.deliverables).toEqual([
+      { kind: 'file', title: 'Confidential PDF', detail: 'v1', path: relResolved },
+      { kind: 'file', title: 'Private DMG', detail: 'arm64', path: absFile },
+      { kind: 'link', title: 'Internal Link', detail: null, url: sensitiveUrl },
+    ])
+
+    // 验证脱敏诊断日志包含关键阶段与耗时，且严禁泄露正文、note、文件路径、标题或 URL。
+    const reportLogs = h.logs
+      .map((entry) => entry.message)
+      .filter((m) => m.startsWith('workflow.report'))
+    expect(
+      reportLogs.some(
+        (m) =>
+          m.includes('workflow.report received') && m.includes('files=2') && m.includes('links=1'),
+      ),
+    ).toBe(true)
+    expect(
+      reportLogs.some(
+        (m) =>
+          m.includes('workflow.report done') &&
+          m.includes('docVerifyMs=') &&
+          m.includes('filesVerifyMs=') &&
+          m.includes('lockWaitMs=') &&
+          m.includes('commitMs=') &&
+          m.includes('totalMs='),
+      ),
+    ).toBe(true)
+    const joined = reportLogs.join('\n')
+    expect(joined).not.toContain(sensitiveNote)
+    expect(joined).not.toContain('private-key-installer.dmg')
+    expect(joined).not.toContain('confidential-report.pdf')
+    expect(joined).not.toContain('Top Secret Architecture Doc')
+    expect(joined).not.toContain(sensitiveUrl)
+    h.engine.close()
+  })
+
+  it('#4362：预检与进锁之间 asking 刚解除时自动退锁重检，不在全局锁内执行只读 I/O', async () => {
+    let livePending = true
+    let docCalls = 0
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      useRealDefault: true,
+      hasPending: () => livePending,
+      writtenDocument: async () => {
+        docCalls++
+        return { ok: true, version: 1, title: 'Design' }
+      },
+    })
+
+    const task = await h.start('reviewed', { model: 'opus' })
+    const sid = h.sessionOf(task.id, 'design')
+
+    // 模拟 round.asking=true 且初始快照时 livePending=true，但在排队进入锁之前待答已清空。
+    h.engine.waiting(sid, true)
+    await h.settle()
+    // 安排在锁队列中先清掉 livePending 与 asking，再紧接着发起 report。
+    h.engine.waiting(sid, false)
+    // 让快照看到 asking=true && livePending=true，随后锁内 waiting(false) 先落地。
+    const reportPromise = h.engine.report(sid, {
+      outcome: 'Done',
+      note: 'after answer',
+      artifactId: 'art_after_ask',
+    })
+    livePending = false
+
+    const res = await reportPromise
+    expect(res.accepted).toBe(true)
+    expect(res.next).toEqual({ kind: 'review' })
+    expect(docCalls).toBe(1)
+    expect(
+      h.logs.some(
+        (entry) =>
+          entry.message.includes('workflow.report done') && entry.message.includes('attempts=2'),
+      ),
+    ).toBe(true)
+    h.engine.close()
+  })
+
+  it('#4271：新建与复用工作流步骤会话时均触发 sessionBound 通知刷新 MCP 工具暴露', async () => {
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      useRealDefault: true,
+      writtenDocument: async () => ({ ok: true, version: 1, title: 'Design' }),
+    })
+
+    const task = await h.start('reviewed', { model: 'opus' })
+    const sid = h.sessionOf(task.id, 'design')
+    expect(h.events.sessionBound).toContain(sid)
+
+    // 汇报并由人工退回重做，引擎复用同一步骤会话时应再次触发 sessionBound。
+    const reported = await h.engine.report(sid, {
+      outcome: 'Done',
+      note: 'First draft',
+      artifactId: 'art_1',
+    })
+    expect(reported.accepted).toBe(true)
+    const firstRound = h.engine.get(task.id).rounds[0]!
+    const countBeforeReuse = h.events.sessionBound.length
+
+    await h.engine.review(task.id, firstRound.id, false, 'Refine section 2')
+    await h.settle()
+    expect(h.events.sessionBound.length).toBeGreaterThan(countBeforeReuse)
+    expect(h.events.sessionBound.at(-1)).toBe(sid)
+    h.engine.close()
+  })
+
+  it('#4408：pinStep 可接管 stuck(no_report) 步骤，仅启动一次新模型并在重启后一致生效，且保留普通 working 的 conflict 保护', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel', { model: 'opus' })
+    const oldSession = h.sessionOf(task.id, 'split')
+
+    // 普通活跃运行中的步骤必须继续返回 conflict，禁止直接覆盖。
+    await expect(
+      h.engine.pinStep(task.id, 'split', { agentId: 'codex', model: 'gpt', effort: 'high' }),
+    ).rejects.toThrow(/conflict|started|不能固定/)
+
+    // 两次未交件结束回合使该步骤进入 stuck(no_report)。
+    h.engine.turnEnded(oldSession, { byUser: false })
+    await h.settle()
+    h.engine.turnEnded(oldSession, { byUser: false })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_report' },
+    })
+
+    // 对 stuck 步骤调用 pinStep 切换新执行者与模型：旧轮次干净停止、替代轮次仅启动一次且不复用旧会话。
+    const createdBefore = h.created.length
+    const pinned = await h.engine.pinStep(task.id, 'split', {
+      agentId: 'codex',
+      model: 'gpt',
+      effort: 'high',
+    })
+    await h.settle()
+
+    expect(pinned.pins.split).toEqual({ agentId: 'codex', model: 'gpt', effort: 'high' })
+    expect(h.cancelled).toContain(oldSession)
+    expect(h.withdrawn).toContain(oldSession)
+    expect(h.created).toHaveLength(createdBefore + 1)
+    expect(h.created.at(-1)).toMatchObject({
+      agentId: 'codex',
+      options: { model: 'gpt', effort: 'high' },
+    })
+
+    const latest = h.engine.get(task.id)
+    const splitRounds = latest.rounds.filter((r) => r.stepId === 'split')
+    expect(splitRounds).toHaveLength(2)
+    expect(splitRounds[0]).toMatchObject({
+      state: 'stopped',
+      stuck: null,
+      asking: false,
+      sessionId: oldSession,
+    })
+    expect(splitRounds[1]).toMatchObject({
+      n: 2,
+      state: 'working',
+      by: { agentId: 'codex', model: 'gpt', effort: 'high' },
+      pickedBy: { kind: 'task_pin' },
+    })
+    expect(splitRounds[1]!.sessionId).not.toBe(oldSession)
+    expect(latest.needs).toEqual([])
+
+    // 新轮次进入普通 working 后，再次 pinStep 仍受 conflict 保护。
+    await expect(
+      h.engine.pinStep(task.id, 'split', { agentId: 'claude-code', model: 'sonnet', effort: null }),
+    ).rejects.toThrow(/conflict|started|不能固定/)
+
+    // 持久化重启恢复后，pins 与当前执行者/模型保持一致，且只恢复新轮次会话而非旧 stopped 轮次。
+    const restarted = await harness({
+      workflows: { parallel: PARALLEL },
+      stored: [...h.store.values()],
+      live: [oldSession, splitRounds[1]!.sessionId!],
+    })
+    const recovered = restarted.engine.get(task.id)
+    expect(recovered.pins.split).toEqual({ agentId: 'codex', model: 'gpt', effort: 'high' })
+    expect(recovered.rounds.filter((r) => r.stepId === 'split').map((r) => r.state)).toEqual([
+      'stopped',
+      'working',
+    ])
+    expect(recovered.rounds[1]?.by).toEqual({ agentId: 'codex', model: 'gpt', effort: 'high' })
+    expect(restarted.sent.every((m) => m.sessionId === splitRounds[1]!.sessionId)).toBe(true)
+    restarted.engine.close()
+    h.engine.close()
+  })
+
+  it('#4408：pinStep 接管 stuck 步骤时严格执行可用性、权限继承、交叉审查与 pick=null 清除逻辑', async () => {
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      useRealDefault: true,
+      agents: [
+        agent('claude-code', ['opus', 'sonnet']),
+        agent('codex', ['gpt']),
+        agent('gemini', ['pro'], { disabled: true }),
+      ],
+    })
+    const [wf] = await h.library.list()
+    const task = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: wf!.id,
+      text: 'Check validation on stuck takeover',
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      permissionMode: 'accept-edits',
+    })
+    await h.settle()
+
+    // 推进到 join（review_of: [front]）：split -> front/back -> join。
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await h.settle()
+    await h.engine.report(h.sessionOf(task.id, 'front'), {
+      outcome: 'Done',
+      note: 'front',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task.id, 'back'), {
+      outcome: 'Done',
+      note: 'back',
+      artifactId: null,
+    })
+    await h.settle()
+
+    const joinSession = h.sessionOf(task.id, 'join')
+    // 使 join 进入 stuck(no_report)。
+    h.engine.turnEnded(joinSession, { byUser: false })
+    await h.settle()
+    h.engine.turnEnded(joinSession, { byUser: false })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')?.state).toBe('stuck')
+
+    // 1. 传入 pick=null（清除 pin）在 stuck 状态下不应误停旧轮次或重复启动。
+    const createdBeforeNull = h.created.length
+    const clearedOnStuck = await h.engine.pinStep(task.id, 'join', null)
+    await h.settle()
+    expect(clearedOnStuck.pins.join).toBeUndefined()
+    expect(clearedOnStuck.rounds.filter((r) => r.stepId === 'join')).toHaveLength(1)
+    expect(clearedOnStuck.rounds.find((r) => r.stepId === 'join')?.state).toBe('stuck')
+    expect(h.created).toHaveLength(createdBeforeNull)
+
+    // 2. 切到已禁用的 agent：旧 stuck 轮次停止，但校验拦截在 waiting.blocked（不启动会话）。
+    const blocked = await h.engine.pinStep(task.id, 'join', {
+      agentId: 'gemini',
+      model: 'pro',
+      effort: null,
+    })
+    await h.settle()
+    expect(blocked.waiting).toEqual([
+      expect.objectContaining({
+        stepId: 'join',
+        blocked: { kind: 'unusable', agentId: 'gemini', why: 'disabled' },
+      }),
+    ])
+    expect(h.created).toHaveLength(createdBeforeNull)
+
+    // 3. 在 blocked 态传入 pick=null 清除 pin：恢复为此前通过交叉审查避开 front（claude-code/opus）的 codex，
+    // 同时新会话完整继承任务级权限策略（accept-edits）。
+    await h.engine.pinStep(task.id, 'join', null)
+    await h.settle()
+    expect(h.created).toHaveLength(createdBeforeNull + 1)
+    const resumedJoin = h.engine.get(task.id).rounds.findLast((r) => r.stepId === 'join')!
+    expect(resumedJoin.state).toBe('working')
+    expect(resumedJoin.by).toEqual({ agentId: 'codex', model: null, effort: null })
+    expect(h.created.at(-1)?.permission).toEqual({ source: 'explicit', level: 'accept-edits' })
+
+    // 4. 若 front 在 stuck 后经 pinStep 改为 codex/gpt 并完成，随后首次启动的 join（review_of: [front]）
+    // 仍严格触发交叉审查避开 codex/gpt。
+    const task2 = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: wf!.id,
+      text: 'Verify cross-review after stuck pin takeover',
+      agentId: 'codex',
+      options: { model: 'gpt' },
+    })
+    await h.settle()
+    await h.engine.report(h.sessionOf(task2.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await h.settle()
+    const front2 = h.sessionOf(task2.id, 'front')
+    h.engine.turnEnded(front2, { byUser: false, cancelled: true })
+    await h.settle()
+    await h.engine.pinStep(task2.id, 'front', { agentId: 'codex', model: 'gpt', effort: null })
+    await h.settle()
+    await h.engine.report(h.sessionOf(task2.id, 'front'), {
+      outcome: 'Done',
+      note: 'front',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task2.id, 'back'), {
+      outcome: 'Done',
+      note: 'back',
+      artifactId: null,
+    })
+    await h.settle()
+    const join2 = h.engine.get(task2.id).rounds.find((r) => r.stepId === 'join')!
+    expect(join2.by?.agentId).toBe('claude-code')
+    expect(join2.reason).toContain('Cross-review switched')
+    h.engine.close()
+  })
+
+  it('#4408：pinStep 接管 stuck(no_pick) 与 stuck(merge_failed) 时清理孤儿 picker 并保留待合并分支', async () => {
+    // 场景 A：stuck(no_pick) 接管后清理旧轮次遗留的 waiting.picker，并仅启动一次新轮次。
+    const hPick = await harness({ workflows: { parallel: PARALLEL } })
+    const taskPick = await hPick.start('parallel', { model: 'opus' })
+    const splitSid = hPick.sessionOf(taskPick.id, 'split')
+    const reported = await hPick.engine.report(splitSid, {
+      outcome: 'Done',
+      note: 'split ready',
+      artifactId: null,
+    })
+    expect(reported.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+    hPick.engine.turnEnded(splitSid, { byUser: false })
+    await hPick.settle()
+    hPick.engine.turnEnded(splitSid, { byUser: false })
+    await hPick.settle()
+    expect(hPick.engine.get(taskPick.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_pick' },
+    })
+
+    await hPick.engine.pinStep(taskPick.id, 'split', {
+      agentId: 'codex',
+      model: 'gpt',
+      effort: null,
+    })
+    await hPick.settle()
+    const afterPick = hPick.engine.get(taskPick.id)
+    expect(afterPick.rounds.filter((r) => r.stepId === 'split').map((r) => r.state)).toEqual([
+      'stopped',
+      'working',
+    ])
+    expect(afterPick.waiting).toEqual([])
+    hPick.engine.close()
+
+    // 场景 B：join 在 merge_failed 卡住后通过 pinStep 换模型，仍保留待合并分支并触发合并。
+    let failMerge = true
+    const hMerge = await harness({
+      workflows: { parallel: PARALLEL },
+      useRealDefault: true,
+      createWorktree: async (_projectPath, req) => {
+        const branch = req.branch ?? 'task-branch'
+        return {
+          path: `/wt/${branch}`,
+          branch,
+          base: 'main',
+          baseOid: 'c0ffee',
+        }
+      },
+      merge: () =>
+        failMerge
+          ? { merged: false, conflicts: [], error: 'merge exploded' }
+          : { merged: true, conflicts: [], error: null },
+    })
+    const taskMerge = await hMerge.start('parallel', { model: 'opus' })
+    await hMerge.engine.report(hMerge.sessionOf(taskMerge.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await hMerge.settle()
+    await hMerge.engine.report(hMerge.sessionOf(taskMerge.id, 'front'), {
+      outcome: 'Done',
+      note: 'front',
+      artifactId: null,
+    })
+    await hMerge.engine.report(hMerge.sessionOf(taskMerge.id, 'back'), {
+      outcome: 'Done',
+      note: 'back',
+      artifactId: null,
+    })
+    await hMerge.settle()
+    expect(hMerge.engine.get(taskMerge.id).rounds.find((r) => r.stepId === 'join')).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'merge_failed' },
+    })
+
+    failMerge = false
+    const mergesBefore = hMerge.merges.length
+    await hMerge.engine.pinStep(taskMerge.id, 'join', {
+      agentId: 'codex',
+      model: 'gpt',
+      effort: null,
+    })
+    await hMerge.settle()
+    const afterMerge = hMerge.engine.get(taskMerge.id)
+    const joinRounds = afterMerge.rounds.filter((r) => r.stepId === 'join')
+    expect(joinRounds.map((r) => r.state)).toEqual(['stopped', 'working'])
+    expect(joinRounds[1]?.by).toEqual({ agentId: 'codex', model: 'gpt', effort: null })
+    expect(hMerge.merges.length).toBeGreaterThan(mergesBefore)
+    hMerge.engine.close()
+  })
+
+  it('#4408：手动停止步骤会话（cancelled）直接收敛为 stuck 且不发 reminder，随后 pinStep 切换模型不报 conflict', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL } })
+    const task = await h.start('parallel', { model: 'opus' })
+    const sid = h.sessionOf(task.id, 'split')
+
+    // 1. 普通步骤回合被手动取消（含 asking 尚未清除的竞态）：直接收敛为 stuck(no_report)，绝不发 reminder 重启会话。
+    h.engine.waiting(sid, true)
+    await h.settle()
+    const sentBefore = h.sent.length
+    h.engine.turnEnded(sid, { byUser: false, cancelled: true })
+    await h.settle()
+
+    expect(h.sent).toHaveLength(sentBefore)
+    expect(h.engine.get(task.id).rounds[0]).toMatchObject({
+      state: 'stuck',
+      asking: false,
+      stuck: { reason: 'no_report' },
+    })
+    expect(h.engine.working(sid)).toBe(false)
+
+    // 立即调用 pinStep 切换模型：顺畅接管，不报 conflict。
+    const pinned = await h.engine.pinStep(task.id, 'split', {
+      agentId: 'codex',
+      model: 'gpt',
+      effort: null,
+    })
+    await h.settle()
+    expect(pinned.rounds.filter((r) => r.stepId === 'split')).toHaveLength(2)
+    const secondSid = h.sessionOf(task.id, 'split')
+    expect(secondSid).not.toBe(sid)
+
+    // 2. 用户在步骤会话里追发消息后手动停止（byUser=true, cancelled=true）：同样收敛为 stuck 而不是滞留在空闲 working。
+    h.engine.turnEnded(secondSid, { byUser: true, cancelled: true })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds[1]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_report' },
+    })
+
+    // 3. picking 阶段被手动停止：直接收敛为 stuck(no_pick) 且不发 reminder。
+    await h.engine.retry(task.id, 'split', null)
+    const report = await h.engine.report(secondSid, {
+      outcome: 'Done',
+      note: 'done',
+      artifactId: null,
+    })
+    expect(report.next).toEqual({ kind: 'pick', steps: ['front', 'back'] })
+    const sentBeforePickCancel = h.sent.length
+    h.engine.turnEnded(secondSid, { byUser: false, cancelled: true })
+    await h.settle()
+    expect(h.sent).toHaveLength(sentBeforePickCancel)
+    expect(h.engine.get(task.id).rounds[1]).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'no_pick' },
+    })
+    h.engine.close()
+  })
+
+  it('#4408：并行分支一方处于 stuck 时保留 LIVE 语义不提前触发 join，换模型完成后正常汇合', async () => {
+    const h = await harness({ workflows: { parallel: PARALLEL }, useRealDefault: true })
+    const task = await h.start('parallel', { model: 'opus' })
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await h.settle()
+
+    const frontSid = h.sessionOf(task.id, 'front')
+    const backSid = h.sessionOf(task.id, 'back')
+
+    // front 被手动取消进入 stuck；back 正常完成。
+    h.engine.turnEnded(frontSid, { byUser: false, cancelled: true })
+    await h.settle()
+    await h.engine.report(backSid, { outcome: 'Done', note: 'back done', artifactId: null })
+    await h.settle()
+
+    // 因为 stuck 仍在 LIVE 集合中，join 必须等待 front，绝不能提前启动。
+    expect(h.engine.get(task.id).rounds.some((r) => r.stepId === 'join')).toBe(false)
+
+    // 通过 pinStep 为 stuck 的 front 切换模型并完成汇报后，join 正常启动。
+    await h.engine.pinStep(task.id, 'front', { agentId: 'codex', model: 'gpt', effort: null })
+    await h.settle()
+    const newFrontSid = h.sessionOf(task.id, 'front')
+    expect(newFrontSid).not.toBe(frontSid)
+    await h.engine.report(newFrontSid, { outcome: 'Done', note: 'front done', artifactId: null })
+    await h.settle()
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')?.state).toBe('working')
+    h.engine.close()
+  })
+
+  it('#4546：多仓库任务容器并行步骤逐仓校验 HEAD、以共享分支名与仓库列表派生分支并逐仓合流', async () => {
+    const repoA = '/proj/repo-a'
+    const repoB = '/proj/repo-b'
+    const containerOf = (branch: string) => `/wt/${branch.replaceAll('/', '-')}`
+    const multiRecord = (branch: string, base: string, withCwd = true) => {
+      const container = containerOf(branch)
+      return {
+        path: container,
+        ...(withCwd ? { cwd: `${container}/repo-a` } : {}),
+        branch,
+        base,
+        baseOid: 'aaa111',
+        repositories: [
+          { repo: repoA, path: `${container}/repo-a`, base, baseOid: 'aaa111' },
+          { repo: repoB, path: `${container}/repo-b`, base, baseOid: 'bbb222' },
+        ],
+      }
+    }
+
+    const createCalls: { base: string; branch?: string; repositories?: string[]; text: string }[] =
+      []
+    const headCalls: string[] = []
+    const mergeCalls: { cwd: string; branch: string }[] = []
+    const containsCalls: { cwd: string; branch: string }[] = []
+
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      useRealDefault: true,
+      createWorktree: async (_projectPath, req) => {
+        createCalls.push({ ...req })
+        const branch = req.branch ?? 'kettu/multi-research'
+        return multiRecord(branch, req.base, createCalls.length === 1)
+      },
+      git: {
+        // 模拟真实多仓库容器：外层容器目录本身并非 Git 仓库（head 返回 null），仅各子仓库有各自 HEAD。
+        head: async (cwd) => {
+          headCalls.push(cwd)
+          if (cwd.endsWith('/repo-a')) return 'aaa111'
+          if (cwd.endsWith('/repo-b')) return 'bbb222'
+          return null
+        },
+        contains: async (cwd, branch) => {
+          containsCalls.push({ cwd, branch })
+          return false
+        },
+        merge: async (cwd, branch) => {
+          mergeCalls.push({ cwd, branch })
+          if (!cwd.endsWith('/repo-a') && !cwd.endsWith('/repo-b')) {
+            return { merged: false, conflicts: [], error: 'not a git repository' }
+          }
+          return { merged: true, conflicts: [], error: null }
+        },
+      },
+    })
+
+    const task = await h.start('parallel', { model: 'opus' })
+    const splitSid = h.sessionOf(task.id, 'split')
+    const mainContainer = containerOf('kettu/multi-research')
+
+    // 分叉前若任一子仓库存在未提交改动，report_step 应能按子仓路径前缀拦截。
+    h.uncommitted.set(`${mainContainer}/repo-b`, ['src/draft.ts'])
+    const blocked = await h.engine.report(splitSid, {
+      outcome: 'Done',
+      note: 'split ready',
+      artifactId: null,
+    })
+    expect(blocked.accepted).toBe(false)
+    expect(blocked.checks.find((c) => c.check === 'committed')).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('repo-b/src/draft.ts'),
+    })
+
+    // 提交改动后顺利分叉，两个并行分支均应启动成功且不报 noCommit。
+    h.uncommitted.delete(`${mainContainer}/repo-b`)
+    const splitReport = await h.engine.report(splitSid, {
+      outcome: 'Done',
+      note: 'split done',
+      artifactId: null,
+    })
+    expect(splitReport.accepted).toBe(true)
+    await h.settle()
+
+    const afterSplit = h.engine.get(task.id)
+    expect(afterSplit.rounds.find((r) => r.stepId === 'front')?.state).toBe('working')
+    expect(afterSplit.rounds.find((r) => r.stepId === 'back')?.state).toBe('working')
+    // 确认从未把外层容器目录传给 git.head()。
+    expect(headCalls.includes(mainContainer)).toBe(false)
+    // 并行分支创建必须以父 lane 共享分支名作为 base，并透传 repositories 源仓库列表。
+    expect(createCalls.slice(1)).toEqual([
+      expect.objectContaining({
+        base: 'kettu/multi-research',
+        branch: 'kettu/multi-research-front',
+        repositories: [repoA, repoB],
+      }),
+      expect.objectContaining({
+        base: 'kettu/multi-research',
+        branch: 'kettu/multi-research-back',
+        repositories: [repoA, repoB],
+      }),
+    ])
+
+    // 两个并行分支完成后在 join 汇聚，验证逐子仓库合流进主任务容器的 repo-a 和 repo-b。
+    await h.engine.report(h.sessionOf(task.id, 'front'), {
+      outcome: 'Done',
+      note: 'front done',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task.id, 'back'), {
+      outcome: 'Done',
+      note: 'back done',
+      artifactId: null,
+    })
+    await h.settle()
+
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')?.state).toBe('working')
+    expect(mergeCalls).toEqual([
+      { cwd: `${mainContainer}/repo-a`, branch: 'kettu/multi-research-front' },
+      { cwd: `${mainContainer}/repo-b`, branch: 'kettu/multi-research-front' },
+      { cwd: `${mainContainer}/repo-a`, branch: 'kettu/multi-research-back' },
+      { cwd: `${mainContainer}/repo-b`, branch: 'kettu/multi-research-back' },
+    ])
+    expect(containsCalls.every((call) => call.cwd !== mainContainer)).toBe(true)
+    h.engine.close()
+  })
+
+  it('#4546：多仓库合流首仓冲突时不丢弃剩余子仓合并，冲突解决提交后继续合流并放行上报', async () => {
+    const repoA = '/proj/repo-a'
+    const repoB = '/proj/repo-b'
+    const containerOf = (branch: string) => `/wt/${branch.replaceAll('/', '-')}`
+    const multiRecord = (branch: string, base: string) => {
+      const container = containerOf(branch)
+      return {
+        path: container,
+        branch,
+        base,
+        baseOid: 'aaa111',
+        repositories: [
+          { repo: repoA, path: `${container}/repo-a`, base, baseOid: 'aaa111' },
+          { repo: repoB, path: `${container}/repo-b`, base, baseOid: 'bbb222' },
+        ],
+      }
+    }
+
+    const mergedPairs = new Set<string>()
+    let repoAConflicting = true
+    const mergeCalls: { cwd: string; branch: string }[] = []
+
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      useRealDefault: true,
+      createWorktree: async (_projectPath, req) =>
+        multiRecord(req.branch ?? 'kettu/multi-conflict', req.base),
+      git: {
+        head: async (cwd) => (cwd.endsWith('/repo-a') || cwd.endsWith('/repo-b') ? 'abc123' : null),
+        contains: async (cwd, branch) => mergedPairs.has(`${cwd}::${branch}`),
+        merging: async (cwd) => repoAConflicting && cwd.endsWith('/repo-a'),
+        conflicts: async (cwd) =>
+          repoAConflicting && cwd.endsWith('/repo-a') ? ['shared.ts'] : [],
+        merge: async (cwd, branch) => {
+          mergeCalls.push({ cwd, branch })
+          if (repoAConflicting && cwd.endsWith('/repo-a') && branch.endsWith('-front')) {
+            return { merged: false, conflicts: ['shared.ts'], error: null }
+          }
+          mergedPairs.add(`${cwd}::${branch}`)
+          return { merged: true, conflicts: [], error: null }
+        },
+      },
+    })
+
+    const task = await h.start('parallel', { model: 'opus' })
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await h.settle()
+    await h.engine.report(h.sessionOf(task.id, 'front'), {
+      outcome: 'Done',
+      note: 'front',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task.id, 'back'), {
+      outcome: 'Done',
+      note: 'back',
+      artifactId: null,
+    })
+    await h.settle()
+
+    const joinSid = h.sessionOf(task.id, 'join')
+    const mainContainer = containerOf('kettu/multi-conflict')
+
+    // 冲突尚未解决前，join 上报应被子仓 merging/conflicts 检测拦截并标明 repo-a/shared.ts。
+    const whileConflicting = await h.engine.report(joinSid, {
+      outcome: 'Pass',
+      note: null,
+      artifactId: null,
+    })
+    expect(whileConflicting.accepted).toBe(false)
+    expect(whileConflicting.checks.find((c) => c.check === 'merged')).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('repo-a/shared.ts'),
+    })
+
+    // 解决并提交 repo-a 冲突（repo-a 现已包含 front 分支），再次 report_step 时应自动继续合流 repo-b 与 back 分支并放行。
+    repoAConflicting = false
+    mergedPairs.add(`${mainContainer}/repo-a::kettu/multi-conflict-front`)
+    const afterResolved = await h.engine.report(joinSid, {
+      outcome: 'Pass',
+      note: null,
+      artifactId: null,
+    })
+    expect(afterResolved.accepted).toBe(true)
+    expect(mergeCalls).toEqual([
+      { cwd: `${mainContainer}/repo-a`, branch: 'kettu/multi-conflict-front' },
+      { cwd: `${mainContainer}/repo-b`, branch: 'kettu/multi-conflict-front' },
+      { cwd: `${mainContainer}/repo-a`, branch: 'kettu/multi-conflict-back' },
+      { cwd: `${mainContainer}/repo-b`, branch: 'kettu/multi-conflict-back' },
+    ])
+    expect(h.engine.get(task.id).status).toBe('done')
+    h.engine.close()
+  })
+
+  it('#4546：多仓库中存在真实 unborn 子仓时仍准确报 noCommit，且旧 start_failed 任务重试后正常续跑', async () => {
+    const repoA = '/proj/repo-a'
+    const repoB = '/proj/repo-b'
+    const containerOf = (branch: string) => `/wt/${branch.replaceAll('/', '-')}`
+    const multiRecord = (branch: string, base: string) => {
+      const container = containerOf(branch)
+      return {
+        path: container,
+        cwd: `${container}/repo-a`,
+        branch,
+        base,
+        baseOid: 'aaa111',
+        repositories: [
+          { repo: repoA, path: `${container}/repo-a`, base, baseOid: 'aaa111' },
+          { repo: repoB, path: `${container}/repo-b`, base, baseOid: 'bbb222' },
+        ],
+      }
+    }
+
+    let repoBHasCommit = false
+    const createCalls: { base: string; branch?: string; repositories?: string[] }[] = []
+
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      useRealDefault: true,
+      createWorktree: async (_projectPath, req) => {
+        createCalls.push({
+          base: req.base,
+          branch: req.branch,
+          ...(req.repositories ? { repositories: req.repositories } : {}),
+        })
+        return multiRecord(req.branch ?? 'kettu/unborn-check', req.base)
+      },
+      git: {
+        head: async (cwd) => {
+          if (cwd.endsWith('/repo-a')) return 'aaa111'
+          if (cwd.endsWith('/repo-b')) return repoBHasCommit ? 'bbb222' : null
+          return null
+        },
+      },
+    })
+
+    const task = await h.start('parallel', { model: 'opus' })
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split done',
+      artifactId: null,
+    })
+    await h.settle()
+
+    // repo-b 为真实 unborn 仓库：两个并行步骤均进入 start_failed，不创建并行 worktree。
+    const stuckTask = h.engine.get(task.id)
+    expect(stuckTask.rounds.find((r) => r.stepId === 'front')).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'start_failed' },
+    })
+    expect(stuckTask.rounds.find((r) => r.stepId === 'back')).toMatchObject({
+      state: 'stuck',
+      stuck: { reason: 'start_failed' },
+    })
+    expect(createCalls).toHaveLength(1)
+
+    // 模拟已落盘的 start_failed 状态在 repo-b 具备提交后重试：保留已完成 split，成功启动两个并行分支。
+    repoBHasCommit = true
+    await h.engine.retry(task.id, 'front', null)
+    await h.engine.retry(task.id, 'back', null)
+    await h.settle()
+
+    const retried = h.engine.get(task.id)
+    expect(retried.rounds.filter((r) => r.stepId === 'split')).toHaveLength(1)
+    expect(retried.rounds.findLast((r) => r.stepId === 'front')?.state).toBe('working')
+    expect(retried.rounds.findLast((r) => r.stepId === 'back')?.state).toBe('working')
+    expect(createCalls.slice(1)).toEqual([
+      {
+        base: 'kettu/unborn-check',
+        branch: 'kettu/unborn-check-front',
+        repositories: [repoA, repoB],
+      },
+      {
+        base: 'kettu/unborn-check',
+        branch: 'kettu/unborn-check-back',
+        repositories: [repoA, repoB],
+      },
+    ])
+    h.engine.close()
+  })
+
+  it('#4546：多仓库并行分支直接 end: done 时逐仓合入主任务容器并支持冲突重试续合', async () => {
+    const repoA = '/proj/repo-a'
+    const repoB = '/proj/repo-b'
+    const containerOf = (branch: string) => `/wt/${branch.replaceAll('/', '-')}`
+    const multiRecord = (branch: string, base: string) => {
+      const container = containerOf(branch)
+      return {
+        path: container,
+        branch,
+        base,
+        baseOid: 'aaa111',
+        repositories: [
+          { repo: repoA, path: `${container}/repo-a`, base, baseOid: 'aaa111' },
+          { repo: repoB, path: `${container}/repo-b`, base, baseOid: 'bbb222' },
+        ],
+      }
+    }
+
+    const mergedPairs = new Set<string>()
+    let conflictOnA = true
+    const mergeCalls: { cwd: string; branch: string }[] = []
+
+    const h = await harness({
+      workflows: { wide: WIDE },
+      useRealDefault: true,
+      createWorktree: async (_projectPath, req) =>
+        multiRecord(req.branch ?? 'kettu/wide-multi', req.base),
+      git: {
+        head: async (cwd) => (cwd.endsWith('/repo-a') || cwd.endsWith('/repo-b') ? 'abc123' : null),
+        contains: async (cwd, branch) => mergedPairs.has(`${cwd}::${branch}`),
+        merge: async (cwd, branch) => {
+          mergeCalls.push({ cwd, branch })
+          if (conflictOnA && cwd.endsWith('/repo-a')) {
+            return { merged: false, conflicts: ['index.ts'], error: null }
+          }
+          mergedPairs.add(`${cwd}::${branch}`)
+          return { merged: true, conflicts: [], error: null }
+        },
+      },
+    })
+
+    const task = await h.start('wide', { model: 'opus' })
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await h.settle()
+
+    const mainContainer = containerOf('kettu/wide-multi')
+    const reportEnd = await h.engine.report(h.sessionOf(task.id, 'a'), {
+      outcome: 'Done',
+      note: 'a done',
+      artifactId: null,
+    })
+    expect(reportEnd.accepted).toBe(true)
+    expect(h.engine.get(task.id).status).toBe('running')
+    expect(h.engine.get(task.id).needs).toContainEqual({
+      kind: 'end_merge',
+      stepId: 'a',
+      conflicts: ['repo-a/index.ts'],
+      error: null,
+    })
+
+    // 解决 repo-a 冲突并提交后点 Retry，跳过已合入的 repo-a 并继续合并 repo-b 直至任务完成。
+    conflictOnA = false
+    mergedPairs.add(`${mainContainer}/repo-a::kettu/wide-multi-a`)
+    await h.engine.retry(task.id, 'a', null)
+    expect(h.engine.get(task.id).status).toBe('done')
+    expect(mergeCalls).toEqual([
+      { cwd: `${mainContainer}/repo-a`, branch: 'kettu/wide-multi-a' },
+      { cwd: `${mainContainer}/repo-b`, branch: 'kettu/wide-multi-a' },
+    ])
+    h.engine.close()
+  })
+
+  it('#4546：真实双独立 Git 仓库多仓库容器端到端分叉、各自新提交与汇聚合并', async () => {
+    const fixture = mkdtempSync(path.join(os.tmpdir(), 'kettu-multi-wf-git-'))
+    dirs.push(fixture)
+    const emptyConfig = path.join(fixture, 'empty.gitconfig')
+    writeFileSync(emptyConfig, '')
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+      GIT_COMMITTER_NAME: 'Fixture',
+      GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: emptyConfig,
+    }
+    const runGit = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim()
+    const commitFile = (cwd: string, file: string, content: string, message: string): void => {
+      writeFileSync(path.join(cwd, file), content)
+      runGit(cwd, 'add', file)
+      runGit(cwd, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message)
+    }
+
+    // 构建两个历史完全独立的真实 Git 仓库，并把项目根设为 repo-a、额外仓库含 repo-b。
+    const repoA = path.join(fixture, 'repo-a')
+    const repoB = path.join(fixture, 'repo-b')
+    mkdirSync(repoA)
+    mkdirSync(repoB)
+    runGit(repoA, 'init', '-q', '-b', 'main')
+    commitFile(repoA, 'a.txt', 'init-a\n', 'init repo-a')
+    runGit(repoB, 'init', '-q', '-b', 'main')
+    commitFile(repoB, 'b.txt', 'init-b\n', 'init repo-b')
+
+    const exec = createExec(() => gitEnv).exec
+    const realTaskGit = createTaskGit(exec)
+    const realWorktrees = createWorktreeGit({
+      exec,
+      platform: process.platform as Platform,
+      homeDir: path.join(fixture, 'home'),
+      random: () => 'fedcba9876',
+    })
+    const wtRoot = path.join(fixture, 'worktrees')
+
+    const h = await harness({
+      projectPath: repoA,
+      workflows: { parallel: PARALLEL },
+      useRealDefault: true,
+      git: realTaskGit,
+      createWorktree: async (projectPath, req) =>
+        realWorktrees.create({
+          projectPath,
+          projectRoot: repoA,
+          projectRepositories: [repoA, repoB],
+          ...(req.repositories ? { repositories: req.repositories } : {}),
+          root: wtRoot,
+          base: req.base,
+          ...(req.branch ? { branch: req.branch } : {}),
+          template: 'kettu/{slug}',
+          text: req.text,
+        }),
+    })
+
+    const task = await h.start('parallel', { model: 'opus' })
+    const waitForState = async (stepId: string, expected: string): Promise<void> => {
+      const deadline = Date.now() + 8_000
+      while (Date.now() < deadline) {
+        const round = h.engine.get(task.id).rounds.findLast((r) => r.stepId === stepId)
+        if (round?.state === expected) return
+        if (round?.state === 'stuck') {
+          throw new Error(
+            `step ${stepId} stuck: ${round.stuck?.reason} (${round.stuck?.detail ?? ''})`,
+          )
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      throw new Error(
+        `timed out waiting for ${stepId} -> ${expected}; rounds=${JSON.stringify(h.engine.get(task.id).rounds)}`,
+      )
+    }
+
+    await waitForState('split', 'working')
+    const splitStep = h.created.find((item) => item.task.stepId === 'split')!
+    const mainWt = splitStep.worktree!
+    expect(mainWt.repositories).toHaveLength(2)
+    expect(mainWt.cwd).not.toBe(mainWt.path)
+    // 外层容器本身确非 Git 仓库（直接 rev-parse HEAD 返回 null）。
+    expect(await realTaskGit.head(mainWt.path)).toBeNull()
+
+    const mainRepoA = mainWt.repositories![0]!.path
+    const mainRepoB = mainWt.repositories![1]!.path
+    // 父分支在两个子仓库各自新增一次提交，确保并行分支均从父分支最新提交起步而非回退到旧默认分支。
+    commitFile(mainRepoA, 'parent-a.txt', 'from-split-a\n', 'split commit in repo-a')
+    commitFile(mainRepoB, 'parent-b.txt', 'from-split-b\n', 'split commit in repo-b')
+
+    const splitRes = await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split finished',
+      artifactId: null,
+    })
+    expect(splitRes.accepted).toBe(true)
+    await waitForState('front', 'working')
+    await waitForState('back', 'working')
+
+    const frontWt = h.created.find((item) => item.task.stepId === 'front')!.worktree!
+    const backWt = h.created.find((item) => item.task.stepId === 'back')!.worktree!
+    expect(frontWt.repositories).toHaveLength(2)
+    expect(backWt.repositories).toHaveLength(2)
+    // 两个并行分支都继承了父分支在两个子仓库的新提交。
+    expect(readFileSync(path.join(frontWt.repositories![0]!.path, 'parent-a.txt'), 'utf8')).toBe(
+      'from-split-a\n',
+    )
+    expect(readFileSync(path.join(frontWt.repositories![1]!.path, 'parent-b.txt'), 'utf8')).toBe(
+      'from-split-b\n',
+    )
+    expect(readFileSync(path.join(backWt.repositories![0]!.path, 'parent-a.txt'), 'utf8')).toBe(
+      'from-split-a\n',
+    )
+    expect(readFileSync(path.join(backWt.repositories![1]!.path, 'parent-b.txt'), 'utf8')).toBe(
+      'from-split-b\n',
+    )
+
+    // front 在 repo-a 提交、back 在 repo-b 提交，然后汇聚进 join。
+    commitFile(frontWt.repositories![0]!.path, 'front-a.txt', 'front-work\n', 'front commit')
+    commitFile(backWt.repositories![1]!.path, 'back-b.txt', 'back-work\n', 'back commit')
+
+    await h.engine.report(h.sessionOf(task.id, 'front'), {
+      outcome: 'Done',
+      note: 'front done',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task.id, 'back'), {
+      outcome: 'Done',
+      note: 'back done',
+      artifactId: null,
+    })
+    await waitForState('join', 'working')
+
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')?.state).toBe('working')
+    expect(readFileSync(path.join(mainRepoA, 'front-a.txt'), 'utf8')).toBe('front-work\n')
+    expect(readFileSync(path.join(mainRepoB, 'back-b.txt'), 'utf8')).toBe('back-work\n')
+
+    const joinRes = await h.engine.report(h.sessionOf(task.id, 'join'), {
+      outcome: 'Pass',
+      note: null,
+      artifactId: null,
+    })
+    expect(joinRes.accepted).toBe(true)
+    expect(h.engine.get(task.id).status).toBe('done')
+    h.engine.close()
   })
 })

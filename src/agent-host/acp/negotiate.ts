@@ -29,6 +29,7 @@ import {
   type AcpHooks,
   type AcpTransport,
 } from './connection'
+import { formatRpcErrorMessage } from './rpc-error'
 import { DELEGATED_SIGN_IN } from './sign-in'
 import { AcpV2Connection } from './v2/connection'
 
@@ -569,7 +570,7 @@ export class DualAcpConnection implements AgentConnection {
   private probeError(error: { code: number; message: string; data?: unknown }): AgentRequestError {
     return new AgentRequestError(
       error.code === AUTH_REQUIRED ? 'auth_required' : 'agent_error',
-      error.message,
+      formatRpcErrorMessage(error),
       error.code,
       error.data,
     )
@@ -579,9 +580,9 @@ export class DualAcpConnection implements AgentConnection {
     return this.requireDelegate().authenticate(methodId, client)
   }
 
-  readAuthStatus(): Promise<void> {
+  readAuthStatus(options?: { force?: boolean }): Promise<void> {
     const d = this.requireDelegate()
-    return d.readAuthStatus ? d.readAuthStatus() : Promise.resolve()
+    return d.readAuthStatus ? d.readAuthStatus(options) : Promise.resolve()
   }
 
   logout(): Promise<void> {

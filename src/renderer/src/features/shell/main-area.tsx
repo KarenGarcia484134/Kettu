@@ -133,7 +133,6 @@ function MainAreaContent() {
   const sidePane = useViewStore((s) => s.sidePane)
   const sideTabs = useViewStore((s) => s.sideTabs)
   const botPagePanel = useViewStore((s) => s.botPagePanel)
-  const seededBotPanels = useViewStore((s) => s.seededBotPanels)
   const terminalPlacement = useViewStore((s) => s.terminalPlacement)
   const boardPlacement = useViewStore((s) => s.boardPlacement)
   const retainedSidePanel = useViewStore((s) => s.retainedSidePanel)
@@ -146,7 +145,6 @@ function MainAreaContent() {
         sidePane,
         sideTabs,
         botPagePanel,
-        seededBotPanels,
         terminalPlacement,
         boardPlacement,
         retainedSidePanel,
@@ -166,7 +164,6 @@ function MainAreaContent() {
     sidePane,
     sideTabs,
     botPagePanel,
-    seededBotPanels,
     terminalPlacement,
     boardPlacement,
     retainedSidePanel,

@@ -51,12 +51,14 @@ import {
   modeOptionIdFor,
   type TaskPermissionPolicy,
 } from '@shared/permission-modes'
+import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import { HostError, invalidParams, notFound } from '../errors'
 import { t } from '../i18n'
+import { pathKey } from '../paths'
 import { SYNTHETIC_MODE_ID } from '../session-updates'
 import type { LogFn, WorktreeRecord } from '../storage'
-import type { TaskGit } from './git'
+import type { MergeResult, TaskGit } from './git'
 import { arrowKey, forwardReach, outcomeOf, stepOf } from './graph'
 import { mergeWorkflowOptions } from './host-agents'
 import type { ResolvedWorkflow, WorkflowLibrary } from './library'
@@ -173,7 +175,7 @@ export interface TaskSessions {
 export interface TaskWorktrees {
   create(
     projectPath: string,
-    request: { base: string; branch?: string; text: string },
+    request: { base: string; branch?: string; repositories?: string[]; text: string },
     first?: Pick<TaskStart, 'agentId' | 'options'>,
   ): Promise<WorktreeRecord>
   /** Removes a worktree that is done with, never one with changes not committed. */
@@ -238,6 +240,8 @@ export interface TaskEvents {
    * workflow an agent wrote for it alone.
    */
   ended?(view: TaskView, written: boolean): void
+  /** 工作流步骤会话完成绑定时触发，用于向已连接的 MCP 会话推送工具列表更新通知。 */
+  sessionBound?(sessionId: string): void
 }
 
 export interface TaskEngineDeps {
@@ -294,6 +298,34 @@ export interface TaskEngineDeps {
   random?(): string
 }
 
+/** 工作流步骤上报的默认服务端执行期限（毫秒），远低于客户端 3 分钟超时。 */
+export const DEFAULT_REPORT_TIMEOUT_MS = 30_000
+
+/** `report_step` 执行生命周期中的关键阶段，用于诊断日志与超时归因。 */
+export type ReportStage =
+  'preflight' | 'verify_document' | 'verify_deliverables' | 'lock_wait' | 'commit'
+
+export type ReportAbortCode = 'timeout' | 'cancelled'
+
+/** 工作流步骤上报因服务端期限到期或外部取消信号中止时抛出的错误。 */
+export class ReportAbortError extends Error {
+  constructor(
+    readonly code: ReportAbortCode,
+    readonly stage: ReportStage,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ReportAbortError'
+  }
+}
+
+export interface ReportOptions {
+  /** 外部取消信号（来自 MCP 请求取消、会话关闭或客户端断连）。 */
+  signal?: AbortSignal
+  /** 服务端执行期限（毫秒），默认 `DEFAULT_REPORT_TIMEOUT_MS`。 */
+  timeoutMs?: number
+}
+
 export interface ReportInput {
   outcome: string | null
   note: string | null
@@ -331,13 +363,17 @@ export interface TaskSessionHooks {
    */
   turnStarted(sessionId: string, turn: { byUser: boolean }): void
   /**
-   * A turn of the session ended; `byUser` when the user's own message started it, `limit` when a
-   * used-up plan limit stopped it, `output` carries the turn reply text for structured reports.
+   * A turn of the session ended; `byUser` when the user's own message started it, `cancelled` when
+   * the turn was explicitly stopped rather than interrupted for a queued send-now message, `limit`
+   * when a used-up plan limit stopped it, `output` carries the turn reply text for structured
+   * reports.
    */
   turnEnded(
     sessionId: string,
     turn: {
       byUser: boolean
+      /** 该回合是否因手动或外部取消而结束（且非队列抢占续发）。 */
+      cancelled?: boolean
       limit?: StepLimit | null
       output?: string | null
       structuredReport?: boolean
@@ -375,10 +411,214 @@ const REMOTE_CALL_TIMEOUT_MS = 15_000
 /** Bound remote session launch calls, allowing a connecting host time to open. */
 const REMOTE_LAUNCH_TIMEOUT_MS = 30_000
 
+/** 锁外只读校验最多重检次数（防止极端并发下锁外快照失效导致在锁内等待只读 I/O）。 */
+const MAX_REPORT_VERIFY_ATTEMPTS = 3
+
 interface RemoteRoundRuntime {
   sawActive: boolean
   baseLastTurnAt: number | null
   inspecting: boolean
+}
+
+interface PrecheckedDeliverable {
+  item: StepDeliverable
+  path: string | null
+  exists: boolean
+}
+
+interface PrecheckedReport {
+  document?: {
+    artifactId: string
+    since: number
+    written: WrittenDocument
+  }
+  deliverables?: {
+    baseFolder: string
+    items: PrecheckedDeliverable[]
+  }
+  uncommitted?: {
+    key: string
+    left: string[]
+  }
+}
+
+const MAX_UNCOMMITTED_LISTED = 50
+
+type MultiRepoWorktree = WorktreeRecord & {
+  repositories: NonNullable<WorktreeRecord['repositories']>
+}
+
+/** 判断 worktree 记录是否为包含子仓库列表的多仓库任务容器。 */
+function isMultiRepoWorktree(
+  worktree: WorktreeRecord | null | undefined,
+): worktree is MultiRepoWorktree {
+  return Boolean(worktree?.repositories && worktree.repositories.length > 0)
+}
+
+/** 返回 worktree 对应的实际工作目录，与会话层 `workDir` 保持一致。 */
+function worktreeWorkDir(worktree: WorktreeRecord): string {
+  return worktree.cwd ?? worktree.path
+}
+
+/** 生成用于锁外预检一致性核对的 worktree 键（多仓库包含所有子仓库路径）。 */
+function worktreeKey(worktree: WorktreeRecord): string {
+  if (!isMultiRepoWorktree(worktree)) return worktree.path
+  return `${worktree.path}\0${worktree.repositories.map((entry) => entry.path).join('\0')}`
+}
+
+/** 规范化源仓库路径键，兼容 Windows 盘符与 POSIX 路径比对。 */
+function repoKey(value: string): string {
+  const platform: Platform = /^[A-Za-z]:[\\/]/.test(value)
+    ? 'win32'
+    : (process.platform as Platform)
+  return pathKey(value, platform)
+}
+
+/** 计算多仓库容器内子仓库的可读前缀，便于区分未提交或冲突文件所属仓库。 */
+function repoLabel(containerPath: string, repoPath: string): string {
+  if (repoKey(containerPath) === repoKey(repoPath)) return ''
+  const rel = path.relative(containerPath, repoPath).replace(/\\/g, '/')
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel
+  return path.basename(repoPath)
+}
+
+function scopeRepoPath(containerPath: string, repoPath: string, file: string): string {
+  const prefix = repoLabel(containerPath, repoPath)
+  return prefix ? `${prefix}/${file}` : file
+}
+
+/** 列出目标 worktree 与来源 worktree 需要逐仓执行合并的子仓库工作树路径。 */
+function mergeTargetsFor(
+  into: WorktreeRecord,
+  source: WorktreeRecord,
+): { path: string; label: string }[] {
+  if (!isMultiRepoWorktree(into)) return [{ path: into.path, label: '' }]
+  const sourceRepos = isMultiRepoWorktree(source)
+    ? new Set(source.repositories.map((entry) => repoKey(entry.repo)))
+    : null
+  return into.repositories
+    .filter((entry) => sourceRepos === null || sourceRepos.has(repoKey(entry.repo)))
+    .map((entry) => ({ path: entry.path, label: repoLabel(into.path, entry.path) }))
+}
+
+interface ReportMetrics {
+  docVerifyMs: number
+  filesVerifyMs: number
+  gitVerifyMs: number
+  lockWaitMs: number
+  commitMs: number
+  attempts: number
+}
+
+interface ReportDeadline {
+  readonly timeoutMs: number
+  readonly aborted: boolean
+  readonly code: ReportAbortCode | null
+  abortByClose(): void
+  throwIfAborted(stage: ReportStage): void
+  race<T>(promise: Promise<T>, stage: ReportStage | (() => ReportStage)): Promise<T>
+  dispose(): void
+}
+
+function reportAbortMessage(code: ReportAbortCode, stage: ReportStage, timeoutMs: number): string {
+  if (code === 'cancelled') {
+    return `report_step was cancelled during ${stage}; the report was not committed.`
+  }
+  switch (stage) {
+    case 'lock_wait':
+      return `report_step timed out after ${timeoutMs}ms while waiting for the workflow engine lock. The report was not committed; please retry report_step.`
+    case 'verify_document':
+      return `report_step timed out after ${timeoutMs}ms while verifying the document artifact. The report was not committed; please retry report_step.`
+    case 'verify_deliverables':
+      return `report_step timed out after ${timeoutMs}ms while checking deliverable files. The report was not committed; please retry report_step.`
+    case 'commit':
+      return `report_step timed out after ${timeoutMs}ms while committing the step report. Please retry or check the step status.`
+    default:
+      return `report_step timed out after ${timeoutMs}ms before validation started. The report was not committed; please retry report_step.`
+  }
+}
+
+/** 创建带服务端超时与外部取消信号联动的可释放 deadline 上下文。 */
+function createReportDeadline(options?: ReportOptions): ReportDeadline {
+  const timeoutMs =
+    options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : DEFAULT_REPORT_TIMEOUT_MS
+  const controller = new AbortController()
+  let abortCode: ReportAbortCode | null = null
+  const trigger = (code: ReportAbortCode, reason: Error) => {
+    if (abortCode !== null) return
+    abortCode = code
+    if (!controller.signal.aborted) controller.abort(reason)
+  }
+  const external = options?.signal
+  const onExternalAbort = () => trigger('cancelled', new Error('Report cancelled'))
+  if (external) {
+    if (external.aborted) onExternalAbort()
+    else external.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer =
+    abortCode === null
+      ? setTimeout(() => trigger('timeout', new Error('Report timed out')), timeoutMs)
+      : null
+  timer?.unref?.()
+
+  const buildError = (stage: ReportStage): ReportAbortError => {
+    const code = abortCode ?? 'cancelled'
+    return new ReportAbortError(code, stage, reportAbortMessage(code, stage, timeoutMs))
+  }
+
+  return {
+    timeoutMs,
+    get aborted(): boolean {
+      return controller.signal.aborted
+    },
+    get code(): ReportAbortCode | null {
+      return abortCode
+    },
+    abortByClose(): void {
+      trigger('cancelled', new Error('Workflow engine closed'))
+    },
+    throwIfAborted(stage: ReportStage): void {
+      if (controller.signal.aborted) throw buildError(stage)
+    },
+    async race<T>(promise: Promise<T>, stage: ReportStage | (() => ReportStage)): Promise<T> {
+      const resolveStage = () => (typeof stage === 'function' ? stage() : stage)
+      if (controller.signal.aborted) {
+        // 避免丢弃的慢 Promise 后续 reject 触发未处理异常。
+        promise.catch(() => {})
+        throw buildError(resolveStage())
+      }
+      promise.catch(() => {})
+      return await new Promise<T>((resolve, reject) => {
+        let settled = false
+        const onAbort = () => {
+          if (settled) return
+          settled = true
+          reject(buildError(resolveStage()))
+        }
+        controller.signal.addEventListener('abort', onAbort, { once: true })
+        promise.then(
+          (value) => {
+            if (settled) return
+            settled = true
+            controller.signal.removeEventListener('abort', onAbort)
+            resolve(value)
+          },
+          (error: unknown) => {
+            if (settled) return
+            settled = true
+            controller.signal.removeEventListener('abort', onAbort)
+            reject(error)
+          },
+        )
+      })
+    },
+    dispose(): void {
+      if (timer !== null) clearTimeout(timer)
+      if (external) external.removeEventListener('abort', onExternalAbort)
+    },
+  }
 }
 
 async function pathExists(file: string): Promise<boolean> {
@@ -409,6 +649,8 @@ export class TaskEngine implements TaskSessionHooks {
   private readonly interruptedRemoteOnBoot = new Set<string>()
   /** Cancel callbacks for in-flight bounded remote bridge calls, drained on close(). */
   private readonly pendingRemoteCalls = new Set<() => void>()
+  /** 在途 report_step 调用的取消句柄集合，引擎关闭时统一中止。 */
+  private readonly activeReports = new Set<() => void>()
   /**
    * Rounds whose non-user turn ended while an unanswered question/request was open, so the usual
    * reminder or stuck handling was paused until the user replies or dismisses the question.
@@ -575,16 +817,42 @@ export class TaskEngine implements TaskSessionHooks {
     this.pendingBootReconcile = []
     for (const cancel of [...this.pendingRemoteCalls]) cancel()
     this.pendingRemoteCalls.clear()
+    for (const cancel of [...this.activeReports]) cancel()
+    this.activeReports.clear()
     if (this.remoteEventsNeeded) {
       this.remoteEventsNeeded = false
       this.deps.remote?.onEventsNeeded?.(false)
     }
   }
 
+  /** 非重入串行互斥锁：持锁回调内禁止调用并等待任何再次获取该锁的方法，复用逻辑需拆为 `*Unlocked`。 */
   private locked<T>(fn: () => Promise<T> | T): Promise<T> {
     const run = this.chain.then(fn, fn)
     this.chain = run.catch(() => {})
     return run
+  }
+
+  /**
+   * 支持超时与取消感知的串行锁排队：若在获得锁前已中止，调用方立刻返回错误，
+   * 排在全局队列中的回调轮到执行时直接空转跳过，绝不迟到推进状态机。
+   */
+  private async lockedCancellable<T>(
+    deadline: ReportDeadline,
+    fn: () => Promise<T> | T,
+  ): Promise<{ value: T; lockWaitMs: number }> {
+    deadline.throwIfAborted('lock_wait')
+    const waitStart = Date.now()
+    let entered = false
+    let lockWaitMs = 0
+    const queued = this.locked(async () => {
+      if (deadline.aborted) return undefined as T
+      entered = true
+      lockWaitMs = Date.now() - waitStart
+      deadline.throwIfAborted('commit')
+      return await fn()
+    })
+    const value = await deadline.race(queued, () => (entered ? 'commit' : 'lock_wait'))
+    return { value, lockWaitMs }
   }
 
   // Reading.
@@ -1379,13 +1647,15 @@ export class TaskEngine implements TaskSessionHooks {
           continue
         }
         const chosen = selected.pick
-        // 退回重做且目标主机、项目和 Agent 均未变化时，复用同一远端会话保留上下文。
+        // 仅在上一轮正常完成（如被退回重做）且目标主机、项目和执行配置均未变化时复用远端会话。
         const resumeRemote =
           previous?.sessionId &&
+          previous.state === 'done' &&
           previous.hostId === targetInfo.hostId &&
           (previous.projectPath ?? null) === targetInfo.projectPath &&
           previous.by?.agentId === chosen.agentId &&
-          previous.by.model === chosen.model
+          previous.by.model === chosen.model &&
+          previous.by.effort === chosen.effort
             ? previous.sessionId
             : null
         task.rounds.push({
@@ -1421,15 +1691,18 @@ export class TaskEngine implements TaskSessionHooks {
         waiting.blocked = blocked
         continue
       }
-      // A session sent back works on in the session it had, when that is still there.
+      // 仅在上一轮正常完成（如被退回重做）且执行者/模型/思考深度未变化时复用旧会话，
+      // 避免对已停止或切换模型的接管轮次误复用旧会话。
       const previous = task.rounds.findLast(
         (r) => r.stepId === step.id && !r.hostId && r.sessionId !== null,
       )
       const resume =
         previous?.sessionId &&
+        previous.state === 'done' &&
         previous.lane === lane &&
         previous.by?.agentId === who.by.agentId &&
         previous.by.model === who.by.model &&
+        previous.by.effort === who.by.effort &&
         this.deps.sessions.has(previous.sessionId)
           ? previous.sessionId
           : null
@@ -1523,18 +1796,20 @@ export class TaskEngine implements TaskSessionHooks {
       if (!merged) return
       const lane = task.lanes.find((l) => l.id === round.lane)!
       const where = {
-        folder: lane.worktree?.path ?? task.projectPath,
+        folder: lane.worktree ? worktreeWorkDir(lane.worktree) : task.projectPath,
         branch: lane.worktree?.branch ?? null,
       }
       // Before the prompt goes, so what the agent writes counts as this round's.
       round.startedAt = this.now()
       let sessionId = round.sessionId
+      let cancelledDuringStart = false
       let delivery: StepSendDelivery = 'sent'
       let delivered = false
       let dropped = false
       if (sessionId && this.deps.sessions.has(sessionId)) {
         const reusedId = sessionId
         this.bySession.set(reusedId, { taskId, roundId })
+        this.deps.events.sessionBound?.(reusedId)
         // A session made for this round before a restart may never have had its first message.
         const own = !task.rounds.some((r) => r !== round && r.sessionId === reusedId)
         const due = () =>
@@ -1615,10 +1890,13 @@ export class TaskEngine implements TaskSessionHooks {
         })
         sessionId = summary.id
         round.sessionId = summary.id
+        cancelledDuringStart =
+          summary.status === 'ready' && summary.lastTurn?.reason === 'cancelled'
         if (this.deps.sessions.usesStructuredReport?.(summary.id) === true) {
           round.structuredReport = true
         }
         this.bySession.set(summary.id, { taskId, roundId })
+        this.deps.events.sessionBound?.(summary.id)
       }
       await this.locked(() => {
         if (round.state !== 'starting') {
@@ -1657,6 +1935,13 @@ export class TaskEngine implements TaskSessionHooks {
           this.pump()
           return
         }
+        if (cancelledDuringStart) {
+          // 启动阶段会话已被手动取消：直接收敛为 stuck，避免残留成空闲的 working 状态。
+          this.stick(round, 'no_report', null)
+          this.save(task)
+          this.pump()
+          return
+        }
         round.state = 'working'
         round.startedAt ??= this.now()
         this.save(task)
@@ -1687,6 +1972,85 @@ export class TaskEngine implements TaskSessionHooks {
     })
   }
 
+  /** 分叉出并行 lane 时计算起点基线：多仓库逐仓校验 HEAD 后采用共享分支名，单仓库保留原 OID 语义。 */
+  private async laneBaseForSplit(worktree: WorktreeRecord): Promise<string | null> {
+    if (!isMultiRepoWorktree(worktree)) {
+      return this.deps.git.head(worktree.path)
+    }
+    const branch = worktree.branch.trim()
+    if (!branch) return null
+    for (const entry of worktree.repositories) {
+      const head = await this.deps.git.head(entry.path)
+      if (!head) return null
+    }
+    return branch
+  }
+
+  /** 聚合检查 worktree 下所有真实 Git 仓库的未提交改动（单仓库原样返回，多仓库带子仓前缀）。 */
+  private async worktreeUncommitted(worktree: WorktreeRecord): Promise<string[]> {
+    if (!isMultiRepoWorktree(worktree)) {
+      return this.deps.git.uncommitted(worktree.path).catch(() => [] as string[])
+    }
+    const left: string[] = []
+    for (const entry of worktree.repositories) {
+      const files = await this.deps.git.uncommitted(entry.path).catch(() => [] as string[])
+      for (const file of files) {
+        left.push(scopeRepoPath(worktree.path, entry.path, file))
+        if (left.length >= MAX_UNCOMMITTED_LISTED) return left
+      }
+    }
+    return left
+  }
+
+  /** 检查 worktree 下所有真实 Git 仓库是否处于未提交合并态，并汇总全部冲突路径。 */
+  private async worktreeMergeState(
+    worktree: WorktreeRecord,
+  ): Promise<{ merging: boolean; conflicts: string[] }> {
+    if (!isMultiRepoWorktree(worktree)) {
+      const merging = await this.deps.git.merging(worktree.path)
+      const conflicts = merging ? await this.deps.git.conflicts(worktree.path) : []
+      return { merging, conflicts }
+    }
+    let merging = false
+    const conflicts: string[] = []
+    for (const entry of worktree.repositories) {
+      if (!(await this.deps.git.merging(entry.path))) continue
+      merging = true
+      const found = await this.deps.git.conflicts(entry.path)
+      for (const file of found) {
+        conflicts.push(scopeRepoPath(worktree.path, entry.path, file))
+      }
+    }
+    return { merging, conflicts }
+  }
+
+  /** 将来源 lane 的共享分支按仓库逐一合入目标 worktree；中途遇冲突时标记是否尚余未处理子仓。 */
+  private async mergeWorktreeBranch(
+    into: WorktreeRecord,
+    source: WorktreeRecord,
+    message: string,
+  ): Promise<MergeResult & { remaining: boolean }> {
+    const targets = mergeTargetsFor(into, source)
+    const branch = source.branch
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i]!
+      if (await this.deps.git.contains(target.path, branch)) continue
+      const result = await this.deps.git.merge(target.path, branch, message)
+      if (!result.merged) {
+        const prefix = target.label
+        return {
+          merged: false,
+          conflicts: prefix
+            ? result.conflicts.map((file) => `${prefix}/${file}`)
+            : result.conflicts,
+          error: result.error !== null && prefix ? `${prefix}: ${result.error}` : result.error,
+          remaining: i < targets.length - 1,
+        }
+      }
+    }
+    return { merged: true, conflicts: [], error: null, remaining: false }
+  }
+
   /** Makes a parallel branch's worktree when its first step starts; true when it is new. */
   private async prepareLane(task: TaskRecord, round: RoundRecord): Promise<boolean> {
     if (round.hostId) return false
@@ -1696,13 +2060,32 @@ export class TaskEngine implements TaskSessionHooks {
       return !task.rounds.some((r) => r !== round && r.startedAt !== null)
     if (lane.worktree || !main.worktree || !this.deps.worktrees) return false
     const parent = task.lanes.find((l) => l.id === lane.parent) ?? main
+    const n = task.lanes.filter((l) => l.id.startsWith(`${round.stepId}~`)).length
+    const branch = `${main.worktree.branch}-${round.stepId}${n > 1 ? `-${n}` : ''}`
+    const text = `${task.title} ${round.stepId}`
+    if (isMultiRepoWorktree(parent.worktree)) {
+      // 多仓库任务容器外层本身不是 Git 仓库：逐一核验各子仓库 HEAD，并以父 lane 共享分支名及仓库列表派生并行容器。
+      for (const entry of parent.worktree.repositories) {
+        const head = await this.deps.git.head(entry.path)
+        if (!head) throw new Error(t('tasks.noCommit'))
+      }
+      const base = parent.worktree.branch.trim()
+      if (!base) throw new Error(t('tasks.noCommit'))
+      lane.worktree = await this.deps.worktrees.create(task.projectPath, {
+        base,
+        branch,
+        repositories: parent.worktree.repositories.map((entry) => entry.repo),
+        text,
+      })
+      this.save(task)
+      return true
+    }
     const base = lane.base ?? (await this.deps.git.head(parent.worktree?.path ?? task.projectPath))
     if (!base) throw new Error(t('tasks.noCommit'))
-    const n = task.lanes.filter((l) => l.id.startsWith(`${round.stepId}~`)).length
     lane.worktree = await this.deps.worktrees.create(task.projectPath, {
       base,
-      branch: `${main.worktree.branch}-${round.stepId}${n > 1 ? `-${n}` : ''}`,
-      text: `${task.title} ${round.stepId}`,
+      branch,
+      text,
     })
     this.save(task)
     return true
@@ -1712,21 +2095,21 @@ export class TaskEngine implements TaskSessionHooks {
   private async mergeArrivals(task: TaskRecord, round: RoundRecord): Promise<boolean> {
     if (!round.merge || round.merge.lanes.length === 0) return true
     const into = task.lanes.find((l) => l.id === round.lane)
-    const folder = into?.worktree?.path ?? task.projectPath
     if (!into?.worktree) {
       round.merge = null
       return true
     }
+    round.merge.conflicts = []
+    round.merge.error = null
     for (const laneId of [...round.merge.lanes]) {
       const lane = task.lanes.find((l) => l.id === laneId)
-      const branch = lane?.worktree?.branch
-      if (!lane || !branch) {
+      const source = lane?.worktree
+      const branch = source?.branch
+      if (!lane || !source || !branch) {
         round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
         continue
       }
-      const result = (await this.deps.git.contains(folder, branch))
-        ? { merged: true, conflicts: [], error: null }
-        : await this.deps.git.merge(folder, branch, `Merge ${branch}`)
+      const result = await this.mergeWorktreeBranch(into.worktree, source, `Merge ${branch}`)
       if (result.merged) {
         lane.state = 'merged'
         round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
@@ -1741,8 +2124,11 @@ export class TaskEngine implements TaskSessionHooks {
         this.pump()
         return false
       }
-      round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
-      lane.state = 'merged'
+      // 多仓库若尚余后续子仓未合入该 lane，保留 laneId 待当前冲突解决提交后继续合入剩余子仓。
+      if (!result.remaining) {
+        round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
+        lane.state = 'merged'
+      }
       break
     }
     this.save(task)
@@ -1753,6 +2139,7 @@ export class TaskEngine implements TaskSessionHooks {
 
   sessionCreated(sessionId: string, ref: SessionTaskRef): void {
     this.bySession.set(sessionId, { taskId: ref.taskId, roundId: ref.roundId })
+    this.deps.events.sessionBound?.(sessionId)
     const found = this.roundOf(ref.taskId, ref.roundId)
     if (!found || found.round.sessionId !== null) return
     found.round.sessionId = sessionId
@@ -1819,6 +2206,7 @@ export class TaskEngine implements TaskSessionHooks {
     sessionId: string,
     turn: {
       byUser: boolean
+      cancelled?: boolean
       limit?: StepLimit | null
       output?: string | null
       structuredReport?: boolean
@@ -1844,11 +2232,21 @@ export class TaskEngine implements TaskSessionHooks {
         if (!found) return
         const { task, round } = found
         const prior = this.resumedFromStuck.get(round.id)
-        if (!prior) return
         if (task.status !== 'running' || (round.state !== 'working' && round.state !== 'picking')) {
           this.resumedFromStuck.delete(round.id)
           return
         }
+        if (turn.cancelled) {
+          // 用户主动停止了步骤会话中的回合：直接收敛为 stuck，避免残留成空闲的 working 阻塞切模型。
+          this.pausedByQuestion.delete(round.id)
+          this.resumedFromStuck.delete(round.id)
+          const reason = prior?.reason ?? (round.state === 'picking' ? 'no_pick' : 'no_report')
+          this.stick(round, reason, prior?.detail ?? null)
+          this.save(task)
+          this.pump()
+          return
+        }
+        if (!prior) return
         if (round.asking) {
           this.pausedByQuestion.add(round.id)
           return
@@ -1867,6 +2265,15 @@ export class TaskEngine implements TaskSessionHooks {
       const { task, round } = found
       if (task.status !== 'running') return
       if (round.state !== 'working' && round.state !== 'picking') return
+      if (turn.cancelled) {
+        // 用户或外部主动取消步骤会话回合时，不再自动发送 reminder 重启会话，直接收敛为 stuck 供重试或切模型接管。
+        this.pausedByQuestion.delete(round.id)
+        this.resumedFromStuck.delete(round.id)
+        this.stick(round, round.state === 'picking' ? 'no_pick' : 'no_report', null)
+        this.save(task)
+        this.pump()
+        return
+      }
       if (round.asking) {
         // The step ended its turn to wait for the user's answer on a non-blocking question.
         this.pausedByQuestion.add(round.id)
@@ -1895,7 +2302,12 @@ export class TaskEngine implements TaskSessionHooks {
       if (!found || found.task.status !== 'running' || found.round.state !== 'working') return null
       const step = stepOf(found.task.workflow, found.round.stepId)
       if (!step) return null
-      return { projectPath: found.task.projectPath, step }
+      const lane = found.task.lanes.find((l) => l.id === found.round.lane)
+      return {
+        projectPath: found.task.projectPath,
+        baseFolder: lane?.worktree ? worktreeWorkDir(lane.worktree) : found.task.projectPath,
+        step,
+      }
     })
     if (!initial) return
 
@@ -1918,6 +2330,13 @@ export class TaskEngine implements TaskSessionHooks {
       } else {
         documentError = 'This host cannot store a structured document artifact.'
       }
+    }
+
+    // 在进入全局锁前完成本地结构化回报的交付物文件存在性校验，避免锁内阻塞磁盘 stat()。
+    let precheckedDeliverables: PrecheckedReport['deliverables']
+    if (parsed.ok && !documentError && parsed.deliverables && parsed.deliverables.length > 0) {
+      const checked = await this.checkDeliverablesReadOnly(initial.baseFolder, parsed.deliverables)
+      precheckedDeliverables = { baseFolder: initial.baseFolder, items: checked }
     }
 
     await this.locked(async () => {
@@ -1960,7 +2379,12 @@ export class TaskEngine implements TaskSessionHooks {
           artifactId: prebuiltDocument?.artifactId ?? null,
           deliverables: parsed.deliverables,
         },
-        { remote: false, structured: true, prebuiltDocument },
+        {
+          remote: false,
+          structured: true,
+          prebuiltDocument,
+          prechecked: precheckedDeliverables ? { deliverables: precheckedDeliverables } : undefined,
+        },
       )
       if (!reportResult.accepted) {
         const failures = reportResult.checks.filter((c) => !c.ok).map((c) => c.detail ?? c.check)
@@ -2769,6 +3193,15 @@ export class TaskEngine implements TaskSessionHooks {
 
       if (round.asking) round.asking = false
 
+      if (summary.lastTurn?.reason === 'cancelled') {
+        // 远端步骤会话被手动取消时直接收敛为 stuck，不再发送 reminder 重新拉起。
+        this.stick(round, 'no_report', null)
+        this.save(task)
+        this.syncRemoteEvents()
+        this.pump()
+        return
+      }
+
       if (!parsed.ok || documentError) {
         const failureText = documentError ?? (parsed.ok ? '' : parsed.detail)
         if (!round.reminded) {
@@ -2848,13 +3281,265 @@ export class TaskEngine implements TaskSessionHooks {
 
   // The step's tools.
 
-  /** A step session's report: checked, then the flow moves or it is refused with why. */
-  report(sessionId: string, input: ReportInput): Promise<ReportResult> {
-    return this.locked(async () => {
-      const found = this.roundOfSession(sessionId)
-      if (!found) throw new HostError('restricted', 'This session does not work on a workflow step')
-      return this.applyReport(found.task, found.round, sessionId, input, { remote: false })
-    })
+  /** 检查当前轮次是否仍开放上报；若已关闭或等待挑人则直接给出拒绝响应（供无锁预检与锁内复核复用）。 */
+  private closedReportResult(task: TaskRecord, round: RoundRecord): ReportResult | null {
+    const waitingPick =
+      task.status === 'running' &&
+      ((round.state === 'picking' && round.picks !== null) || isPickStuck(round))
+    const openForReport =
+      task.status === 'running' &&
+      (round.state === 'working' || round.state === 'starting' || isReportStuck(round))
+    if (openForReport) return null
+    const pendingPickSteps = waitingPick
+      ? round.picks!.needed.filter((s) => !round.picks!.made.includes(s))
+      : []
+    return {
+      accepted: false,
+      checks: [
+        {
+          check: 'step_open',
+          ok: false,
+          detail: waitingPick
+            ? `Your report was accepted already; call pick_step_agents for ${pendingPickSteps.join(', ')}.`
+            : `This step is not open for a report (task status: ${task.status}, round state: ${round.state}). Stop and do not call report_step again.`,
+        },
+      ],
+      next: waitingPick ? { kind: 'pick', steps: pendingPickSteps } : { kind: 'stop' },
+      facts: null,
+    }
+  }
+
+  /** 并发检查交付物中的本地文件是否存在（纯只读 I/O，严禁在全局锁内调用）。 */
+  private async checkDeliverablesReadOnly(
+    baseFolder: string,
+    items: readonly StepDeliverable[],
+  ): Promise<PrecheckedDeliverable[]> {
+    return await Promise.all(
+      items.map(async (item): Promise<PrecheckedDeliverable> => {
+        if (item.kind !== 'file') return { item, path: null, exists: true }
+        const file = path.resolve(baseFolder, item.path)
+        const exists = await this.exists(file)
+        return { item, path: file, exists }
+      }),
+    )
+  }
+
+  /**
+   * 步骤会话上报入口：
+   * 1. 无锁轻量快照与开放态快速路径（已关闭步骤立即返回 stop/pick，不等待全局锁）；
+   * 2. 在全局锁外带服务端 deadline 与 AbortSignal 执行文档元数据、版本及交付文件只读校验；
+   * 3. 排队获取锁（支持提前取消且跳过迟到提交）后仅做轻量状态复核与原子提交。
+   */
+  async report(
+    sessionId: string,
+    input: ReportInput,
+    options?: ReportOptions,
+  ): Promise<ReportResult> {
+    const totalStart = Date.now()
+    const deadline = createReportDeadline(options)
+    const cancelOnClose = () => deadline.abortByClose()
+    this.activeReports.add(cancelOnClose)
+
+    const fileCount = input.deliverables?.filter((item) => item.kind === 'file').length ?? 0
+    const linkCount = input.deliverables?.filter((item) => item.kind === 'link').length ?? 0
+    const metrics: ReportMetrics = {
+      docVerifyMs: 0,
+      filesVerifyMs: 0,
+      gitVerifyMs: 0,
+      lockWaitMs: 0,
+      commitMs: 0,
+      attempts: 0,
+    }
+    let lastTaskId = 'unknown'
+    let lastRoundId = 'unknown'
+    let lastStepId = 'unknown'
+
+    // 脱敏收包诊断日志：仅记录 ID 与计数，绝不记录正文、note 或文件路径。
+    this.deps.log(
+      'info',
+      `workflow.report received session=${sessionId} hasArtifact=${input.artifactId !== null} files=${fileCount} links=${linkCount} timeoutMs=${deadline.timeoutMs}`,
+    )
+
+    try {
+      for (let attempt = 0; attempt < MAX_REPORT_VERIFY_ATTEMPTS; attempt++) {
+        metrics.attempts = attempt + 1
+        deadline.throwIfAborted('preflight')
+
+        // 阶段 1：无锁快照检查——非步骤会话直接报错，已关闭/待挑人轮次零等待快速返回。
+        const snapshot = this.roundOfSession(sessionId)
+        if (!snapshot) {
+          throw new HostError('restricted', 'This session does not work on a workflow step')
+        }
+        const snapTask = snapshot.task
+        const snapRound = snapshot.round
+        lastTaskId = snapTask.id
+        lastRoundId = snapRound.id
+        lastStepId = snapRound.stepId
+
+        const closedFast = this.closedReportResult(snapTask, snapRound)
+        if (closedFast) {
+          this.deps.log(
+            'info',
+            `workflow.report closed_fast session=${sessionId} task=${lastTaskId} round=${lastRoundId} step=${lastStepId} next=${closedFast.next.kind} totalMs=${Date.now() - totalStart}`,
+          )
+          return closedFast
+        }
+
+        const snapStep = stepOf(snapTask.workflow, snapRound.stepId)!
+        const snapLane = snapTask.lanes.find((l) => l.id === snapRound.lane)
+        const snapWorktree = snapLane?.worktree ?? null
+        const snapBaseFolder = snapWorktree ? worktreeWorkDir(snapWorktree) : snapTask.projectPath
+        const snapSince = snapRound.startedAt ?? snapRound.queuedAt
+        const snapOutcome =
+          input.outcome === null
+            ? snapStep.outcomes.length === 1
+              ? snapStep.outcomes[0]!
+              : undefined
+            : outcomeOf(snapStep, input.outcome)
+        const snapSplits = (snapOutcome?.to.length ?? 0) > 1
+        const askingBlocks =
+          snapRound.asking &&
+          (this.deps.sessions.hasPending === undefined || this.deps.sessions.hasPending(sessionId))
+
+        // 阶段 2：在全局锁之外执行所有只读 I/O 校验（文档元数据/版本、交付文件 stat、只读 git 状态）。
+        const prechecked: PrecheckedReport = {}
+        if (!askingBlocks) {
+          if (snapStep.handIn === 'document' && input.artifactId !== null) {
+            deadline.throwIfAborted('verify_document')
+            const docStart = Date.now()
+            const written = await deadline.race(
+              this.deps.documents.written(input.artifactId, sessionId, snapSince),
+              'verify_document',
+            )
+            metrics.docVerifyMs += Date.now() - docStart
+            prechecked.document = {
+              artifactId: input.artifactId,
+              since: snapSince,
+              written,
+            }
+          }
+
+          if (input.deliverables && input.deliverables.length > 0 && fileCount > 0) {
+            deadline.throwIfAborted('verify_deliverables')
+            const filesStart = Date.now()
+            const items = await deadline.race(
+              this.checkDeliverablesReadOnly(snapBaseFolder, input.deliverables),
+              'verify_deliverables',
+            )
+            metrics.filesVerifyMs += Date.now() - filesStart
+            prechecked.deliverables = { baseFolder: snapBaseFolder, items }
+          }
+
+          if (snapWorktree && !snapRound.merge && (snapRound.lane !== MAIN || snapSplits)) {
+            deadline.throwIfAborted('verify_deliverables')
+            const gitStart = Date.now()
+            const left = await deadline.race(
+              this.worktreeUncommitted(snapWorktree),
+              'verify_deliverables',
+            )
+            metrics.gitVerifyMs += Date.now() - gitStart
+            prechecked.uncommitted = { key: worktreeKey(snapWorktree), left }
+          }
+        }
+
+        // 阶段 3：带取消/超时感知地进入全局锁，复核轮次一致性并原子提交。
+        const { value: commitOutcome, lockWaitMs } = await this.lockedCancellable<
+          { kind: 'done'; result: ReportResult } | { kind: 'reverify' }
+        >(deadline, async () => {
+          const commitStart = Date.now()
+          const found = this.roundOfSession(sessionId)
+          if (!found) {
+            throw new HostError('restricted', 'This session does not work on a workflow step')
+          }
+          const { task, round } = found
+          lastTaskId = task.id
+          lastRoundId = round.id
+          lastStepId = round.stepId
+
+          const closedNow = this.closedReportResult(task, round)
+          if (closedNow) {
+            metrics.commitMs += Date.now() - commitStart
+            return { kind: 'done', result: closedNow }
+          }
+
+          // 复核轮次在锁外校验期间是否发生变化，若只读预检缓存缺失或过期则释放锁重检，严禁锁内等待只读 I/O。
+          const step = stepOf(task.workflow, round.stepId)!
+          const stillAskingBlocks =
+            round.asking &&
+            (this.deps.sessions.hasPending === undefined ||
+              this.deps.sessions.hasPending(sessionId))
+          if (!stillAskingBlocks) {
+            const latestSince = round.startedAt ?? round.queuedAt
+            const latestLane = task.lanes.find((l) => l.id === round.lane)
+            const latestWorktree = latestLane?.worktree ?? null
+            const latestBaseFolder = latestWorktree
+              ? worktreeWorkDir(latestWorktree)
+              : task.projectPath
+            const latestOutcome =
+              input.outcome === null
+                ? step.outcomes.length === 1
+                  ? step.outcomes[0]!
+                  : undefined
+                : outcomeOf(step, input.outcome)
+            const latestSplits = (latestOutcome?.to.length ?? 0) > 1
+            const needsDoc = step.handIn === 'document' && input.artifactId !== null
+            const docStale =
+              needsDoc &&
+              (!prechecked.document ||
+                prechecked.document.artifactId !== input.artifactId ||
+                prechecked.document.since !== latestSince)
+            const filesStale =
+              fileCount > 0 &&
+              (!prechecked.deliverables || prechecked.deliverables.baseFolder !== latestBaseFolder)
+            const uncommittedStale =
+              latestWorktree !== null &&
+              !round.merge &&
+              (round.lane !== MAIN || latestSplits) &&
+              (!prechecked.uncommitted ||
+                prechecked.uncommitted.key !== worktreeKey(latestWorktree))
+            if (docStale || filesStale || uncommittedStale) {
+              metrics.commitMs += Date.now() - commitStart
+              return { kind: 'reverify' }
+            }
+          }
+
+          const result = await this.applyReport(task, round, sessionId, input, {
+            remote: false,
+            prechecked,
+            deadline,
+          })
+          metrics.commitMs += Date.now() - commitStart
+          return { kind: 'done', result }
+        })
+        metrics.lockWaitMs += lockWaitMs
+
+        if (commitOutcome.kind === 'reverify') continue
+
+        this.deps.log(
+          'info',
+          `workflow.report done session=${sessionId} task=${lastTaskId} round=${lastRoundId} step=${lastStepId} accepted=${commitOutcome.result.accepted} next=${commitOutcome.result.next.kind} docVerifyMs=${metrics.docVerifyMs} filesVerifyMs=${metrics.filesVerifyMs} gitVerifyMs=${metrics.gitVerifyMs} lockWaitMs=${metrics.lockWaitMs} commitMs=${metrics.commitMs} totalMs=${Date.now() - totalStart} attempts=${metrics.attempts}`,
+        )
+        return commitOutcome.result
+      }
+
+      // 连续多次并发变动仍未能完成一致预检：返回明确重试错误，不挂起也不在锁内强等只读 I/O。
+      throw new ReportAbortError(
+        'timeout',
+        'commit',
+        'report_step could not complete because the step state changed concurrently during verification. Please retry report_step.',
+      )
+    } catch (error) {
+      if (error instanceof ReportAbortError) {
+        this.deps.log(
+          'warn',
+          `workflow.report aborted session=${sessionId} task=${lastTaskId} round=${lastRoundId} step=${lastStepId} code=${error.code} stage=${error.stage} docVerifyMs=${metrics.docVerifyMs} filesVerifyMs=${metrics.filesVerifyMs} gitVerifyMs=${metrics.gitVerifyMs} lockWaitMs=${metrics.lockWaitMs} commitMs=${metrics.commitMs} totalMs=${Date.now() - totalStart} attempts=${metrics.attempts}`,
+        )
+      }
+      throw error
+    } finally {
+      this.activeReports.delete(cancelOnClose)
+      deadline.dispose()
+    }
   }
 
   /** Unified report validation and advancement shared by MCP `report_step` and structured reports. */
@@ -2863,8 +3548,15 @@ export class TaskEngine implements TaskSessionHooks {
     round: RoundRecord,
     sessionId: string,
     input: ReportInput,
-    mode: { remote: boolean; structured?: boolean; prebuiltDocument?: RoundRecord['document'] },
+    mode: {
+      remote: boolean
+      structured?: boolean
+      prebuiltDocument?: RoundRecord['document']
+      prechecked?: PrecheckedReport
+      deadline?: ReportDeadline
+    },
   ): Promise<ReportResult> {
+    const deadline = mode.deadline
     const step = stepOf(task.workflow, round.stepId)!
     const checks: CheckLine<ReportCheck>[] = []
     const line = (check: ReportCheck, ok: boolean, detail: string | null = null) =>
@@ -2875,30 +3567,8 @@ export class TaskEngine implements TaskSessionHooks {
       next: { kind: 'retry' },
       facts: null,
     })
-    const waitingPick =
-      task.status === 'running' &&
-      ((round.state === 'picking' && round.picks !== null) || isPickStuck(round))
-    const openForReport =
-      task.status === 'running' &&
-      (round.state === 'working' || round.state === 'starting' || isReportStuck(round))
-    if (!openForReport) {
-      const pendingPickSteps = waitingPick
-        ? round.picks!.needed.filter((s) => !round.picks!.made.includes(s))
-        : []
-      line(
-        'step_open',
-        false,
-        waitingPick
-          ? `Your report was accepted already; call pick_step_agents for ${pendingPickSteps.join(', ')}.`
-          : `This step is not open for a report (task status: ${task.status}, round state: ${round.state}). Stop and do not call report_step again.`,
-      )
-      return {
-        accepted: false,
-        checks,
-        next: waitingPick ? { kind: 'pick', steps: pendingPickSteps } : { kind: 'stop' },
-        facts: null,
-      }
-    }
+    const closed = this.closedReportResult(task, round)
+    if (closed) return closed
     line('step_open', true)
     if (round.asking) {
       // 与内存活待答卡片强对账：防止不可见或已失效的异步待答永久阻塞 report_step（KR-P4SZS2）。
@@ -2957,11 +3627,17 @@ export class TaskEngine implements TaskSessionHooks {
           'This step hands in a document artifact; pass its id as artifact_id.',
         )
       } else {
-        const written = await this.deps.documents.written(
-          input.artifactId,
-          sessionId,
-          round.startedAt ?? round.queuedAt,
-        )
+        const since = round.startedAt ?? round.queuedAt
+        const preDoc = mode.prechecked?.document
+        const written =
+          preDoc && preDoc.artifactId === input.artifactId && preDoc.since === since
+            ? preDoc.written
+            : await (deadline
+                ? deadline.race(
+                    this.deps.documents.written(input.artifactId, sessionId, since),
+                    'verify_document',
+                  )
+                : this.deps.documents.written(input.artifactId, sessionId, since))
         if (written.ok) {
           document = {
             artifactId: input.artifactId,
@@ -2983,23 +3659,40 @@ export class TaskEngine implements TaskSessionHooks {
       }
     }
     const lane = task.lanes.find((l) => l.id === round.lane)
-    const folder = mode.remote ? null : (lane?.worktree?.path ?? null)
+    const worktree = mode.remote ? null : (lane?.worktree ?? null)
     const deliverables: StepDeliverable[] = []
     if (input.deliverables && input.deliverables.length > 0) {
       const missing: string[] = []
-      for (const item of input.deliverables) {
-        if (item.kind === 'link') {
-          deliverables.push({ ...item })
-          continue
+      const baseFolder = worktree ? worktreeWorkDir(worktree) : task.projectPath
+      const preFiles = mode.prechecked?.deliverables
+      if (!mode.remote && preFiles && preFiles.baseFolder === baseFolder) {
+        for (const checked of preFiles.items) {
+          if (checked.item.kind === 'link') {
+            deliverables.push({ ...checked.item })
+          } else if (checked.exists && checked.path !== null) {
+            deliverables.push({ ...checked.item, path: checked.path })
+          } else {
+            missing.push(checked.item.path)
+          }
         }
-        if (mode.remote) {
-          // 远端交付物文件位于目标主机文件系统上，不在本机检查存在性。
-          deliverables.push({ ...item })
-          continue
+      } else {
+        for (const item of input.deliverables) {
+          if (item.kind === 'link') {
+            deliverables.push({ ...item })
+            continue
+          }
+          if (mode.remote) {
+            // 远端交付物文件位于目标主机文件系统上，不在本机检查存在性。
+            deliverables.push({ ...item })
+            continue
+          }
+          const file = path.resolve(baseFolder, item.path)
+          const exists = await (deadline
+            ? deadline.race(this.exists(file), 'verify_deliverables')
+            : this.exists(file))
+          if (exists) deliverables.push({ ...item, path: file })
+          else missing.push(item.path)
         }
-        const file = path.resolve(folder ?? task.projectPath, item.path)
-        if (await this.exists(file)) deliverables.push({ ...item, path: file })
-        else missing.push(item.path)
       }
       line(
         'deliverables',
@@ -3007,9 +3700,11 @@ export class TaskEngine implements TaskSessionHooks {
         `These files you hand over are not there: ${missing.join(', ')}. Pass paths that exist, absolute or from your folder.`,
       )
     }
-    if (folder && round.merge) {
-      const merging = await this.deps.git.merging(folder)
-      const conflicts = merging ? await this.deps.git.conflicts(folder) : []
+    const hadMerge = Boolean(worktree && round.merge)
+    if (worktree && round.merge) {
+      const { merging, conflicts } = await (deadline
+        ? deadline.race(this.worktreeMergeState(worktree), 'commit')
+        : this.worktreeMergeState(worktree))
       if (merging || conflicts.length > 0) {
         line(
           'merged',
@@ -3018,7 +3713,9 @@ export class TaskEngine implements TaskSessionHooks {
         )
       } else if (round.merge.lanes.length > 0) {
         // The next branch merges now; a conflict there goes back to the agent too.
-        const ok = await this.mergeArrivals(task, round)
+        const ok = await (deadline
+          ? deadline.race(this.mergeArrivals(task, round), 'commit')
+          : this.mergeArrivals(task, round))
         const left = round.merge as RoundRecord['merge']
         if (!ok) return refused()
         if (left && left.conflicts.length > 0) {
@@ -3031,8 +3728,15 @@ export class TaskEngine implements TaskSessionHooks {
       } else line('merged', true)
     }
     const splits = (outcome?.to.length ?? 0) > 1
-    if (folder && (round.lane !== MAIN || splits)) {
-      const left = await this.deps.git.uncommitted(folder).catch(() => [])
+    if (worktree && (round.lane !== MAIN || splits)) {
+      const preUncommitted = mode.prechecked?.uncommitted
+      const currentKey = worktreeKey(worktree)
+      const left =
+        !hadMerge && preUncommitted && preUncommitted.key === currentKey
+          ? preUncommitted.left
+          : await (deadline
+              ? deadline.race(this.worktreeUncommitted(worktree), 'commit')
+              : this.worktreeUncommitted(worktree))
       line(
         'committed',
         left.length === 0,
@@ -3040,6 +3744,18 @@ export class TaskEngine implements TaskSessionHooks {
       )
     }
     if (checks.some((c) => !c.ok) || !outcome) return refused()
+
+    // 原子提交前最后一次确认是否已超时或取消，防止迟到请求推进状态机。
+    deadline?.throwIfAborted('commit')
+
+    const needed = this.picksNeeded(task, round, outcome)
+    const facts =
+      needed.length > 0
+        ? await (deadline
+            ? deadline.race(this.factsFor(task, needed), 'commit')
+            : this.factsFor(task, needed))
+        : null
+    deadline?.throwIfAborted('commit')
 
     const wasUserResumed = this.resumedFromStuck.delete(round.id)
     round.stuck = null
@@ -3061,7 +3777,6 @@ export class TaskEngine implements TaskSessionHooks {
         return { accepted: true, checks, next: { kind: 'stuck' }, facts: null }
       }
     }
-    const needed = this.picksNeeded(task, round, outcome)
     if (needed.length > 0) {
       round.state = 'picking'
       round.picks = { needed, made: [], refusals: 0 }
@@ -3078,7 +3793,7 @@ export class TaskEngine implements TaskSessionHooks {
         accepted: true,
         checks,
         next: { kind: 'pick', steps: needed },
-        facts: await this.factsFor(task, needed),
+        facts,
       }
     }
     const next = await this.afterReport(task, round)
@@ -3272,7 +3987,7 @@ export class TaskEngine implements TaskSessionHooks {
       next = { kind: 'start', steps: [target] }
     } else if (outcome.to.length > 1) {
       const parent = task.lanes.find((l) => l.id === round.lane)!
-      const base = parent.worktree ? await this.deps.git.head(parent.worktree.path) : null
+      const base = parent.worktree ? await this.laneBaseForSplit(parent.worktree) : null
       for (const target of outcome.to) {
         const id = `${target}~${task.lanes.length}`
         task.lanes.push({
@@ -3345,6 +4060,8 @@ export class TaskEngine implements TaskSessionHooks {
   private stopRound(round: RoundRecord): void {
     round.state = 'stopped'
     round.endedAt ??= this.now()
+    round.stuck = null
+    round.limited = null
     this.interruptedRemoteOnBoot.delete(round.id)
     this.leaveWorking(round)
     if (round.sessionId) {
@@ -3372,9 +4089,9 @@ export class TaskEngine implements TaskSessionHooks {
     const main = task.lanes.find((l) => l.id === MAIN)!
     const lane = task.lanes.find((l) => l.id === round.lane)
     if (end === 'done' && lane && lane.id !== MAIN && lane.worktree && main.worktree) {
-      const result = await this.deps.git.merge(
-        main.worktree.path,
-        lane.worktree.branch,
+      const result = await this.mergeWorktreeBranch(
+        main.worktree,
+        lane.worktree,
         `Merge ${lane.worktree.branch}`,
       )
       if (!result.merged) {
@@ -3514,122 +4231,127 @@ export class TaskEngine implements TaskSessionHooks {
 
   /** Lets a step that waits for the user go on, with a note for its agent. */
   retry(taskId: string, stepId: string, note: string | null): Promise<TaskView> {
-    return this.locked(async () => {
-      const task = this.task(taskId)
-      if (task.status !== 'running') throw new HostError('conflict', t('tasks.ended'))
-      const text = note?.trim() || null
-      if (task.ending) {
-        const ending = task.ending
-        const round = task.rounds.find((r) => r.id === ending.roundId)!
-        task.ending = null
-        await this.end(task, round, ending.end)
-        this.save(task)
-        return this.view(task)
-      }
-      const held = task.rounds.findLast(
-        (r) => r.stepId === stepId && WORKING.has(r.state) && r.limited,
-      )
-      const round = task.rounds.findLast((r) => r.stepId === stepId && r.state === 'stuck')
-      if (held) {
-        // It goes on in its session now; a limit still used up holds it again.
-        held.limited = null
-        held.retryNote = text
-        this.pausedByQuestion.delete(held.id)
-        this.resumedFromStuck.delete(held.id)
-        const message = [
-          text,
-          held.structuredReport
-            ? structuredCarryOnPrompt()
-            : carryOnPrompt(held.state === 'picking'),
-        ]
-          .filter(Boolean)
-          .join('\n\n')
-        if (held.sessionId) void this.message(held.sessionId, message)
-      } else if (round?.stuck) {
-        const reason = round.stuck.reason
-        round.stuck = null
-        round.retryNote = text
-        this.resumedFromStuck.delete(round.id)
-        this.interruptedRemoteOnBoot.delete(round.id)
-        if (reason === 'send_back_limit') {
+    return this.locked(() => this.retryUnlocked(taskId, stepId, note))
+  }
+
+  /** 须在持有 `this.locked()` 锁的上下文中调用，避免被 `reopenRound()` 等持锁入口调用时发生自死锁。 */
+  private async retryUnlocked(
+    taskId: string,
+    stepId: string,
+    note: string | null,
+  ): Promise<TaskView> {
+    const task = this.task(taskId)
+    if (task.status !== 'running') throw new HostError('conflict', t('tasks.ended'))
+    const text = note?.trim() || null
+    if (task.ending) {
+      const ending = task.ending
+      const round = task.rounds.find((r) => r.id === ending.roundId)!
+      task.ending = null
+      await this.end(task, round, ending.end)
+      this.save(task)
+      return this.view(task)
+    }
+    const held = task.rounds.findLast(
+      (r) => r.stepId === stepId && WORKING.has(r.state) && r.limited,
+    )
+    const round = task.rounds.findLast((r) => r.stepId === stepId && r.state === 'stuck')
+    if (held) {
+      // It goes on in its session now; a limit still used up holds it again.
+      held.limited = null
+      held.retryNote = text
+      this.pausedByQuestion.delete(held.id)
+      this.resumedFromStuck.delete(held.id)
+      const message = [
+        text,
+        held.structuredReport ? structuredCarryOnPrompt() : carryOnPrompt(held.state === 'picking'),
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+      if (held.sessionId) void this.message(held.sessionId, message)
+    } else if (round?.stuck) {
+      const reason = round.stuck.reason
+      round.stuck = null
+      round.retryNote = text
+      this.resumedFromStuck.delete(round.id)
+      this.interruptedRemoteOnBoot.delete(round.id)
+      if (reason === 'send_back_limit') {
+        const step = stepOf(task.workflow, stepId)!
+        const key = arrowKey(step.id, round.outcome)
+        task.extra[key] = (task.extra[key] ?? 0) + 1
+        const outcome = outcomeOf(step, round.outcome ?? '')!
+        const needed = this.picksNeeded(task, round, outcome)
+        if (needed.length > 0) {
+          round.state = 'picking'
+          round.picks = { needed, made: [], refusals: 0 }
+          if (round.sessionId) void this.message(round.sessionId, reminderPrompt(true))
+        } else await this.afterReport(task, round)
+      } else if (reason === 'no_report' || reason === 'no_pick' || reason === 'picks_refused') {
+        round.state = round.picks ? 'picking' : 'working'
+        round.reminded = false
+        if (round.picks) round.picks.refusals = 0
+        if (round.hostId && round.sessionId) {
           const step = stepOf(task.workflow, stepId)!
-          const key = arrowKey(step.id, round.outcome)
-          task.extra[key] = (task.extra[key] ?? 0) + 1
-          const outcome = outcomeOf(step, round.outcome ?? '')!
-          const needed = this.picksNeeded(task, round, outcome)
-          if (needed.length > 0) {
-            round.state = 'picking'
-            round.picks = { needed, made: [], refusals: 0 }
-            if (round.sessionId) void this.message(round.sessionId, reminderPrompt(true))
-          } else await this.afterReport(task, round)
-        } else if (reason === 'no_report' || reason === 'no_pick' || reason === 'picks_refused') {
-          round.state = round.picks ? 'picking' : 'working'
-          round.reminded = false
-          if (round.picks) round.picks.refusals = 0
-          if (round.hostId && round.sessionId) {
-            const step = stepOf(task.workflow, stepId)!
-            const message = [text, remoteReminderPrompt(step, [])].filter(Boolean).join('\n\n')
-            const rt = this.remoteRuntime.get(round.id)
-            this.remoteRuntime.set(round.id, {
-              sawActive: false,
-              baseLastTurnAt: rt?.baseLastTurnAt ?? null,
-              inspecting: false,
-            })
-            void this.sendRemoteMessage(round.hostId, round.sessionId, message)
-          } else if (round.structuredReport) {
-            const step = stepOf(task.workflow, stepId)!
-            const message = [text, remoteReminderPrompt(step, [])].filter(Boolean).join('\n\n')
-            if (round.sessionId) void this.message(round.sessionId, message)
-          } else {
-            const message = [text, reminderPrompt(round.state === 'picking')]
-              .filter(Boolean)
-              .join('\n\n')
-            if (round.sessionId) void this.message(round.sessionId, message)
-          }
-        } else {
-          // Its session failed or is gone: the same person starts the step again.
-          round.state = 'stopped'
-          round.endedAt ??= this.now()
-          const sessionId =
-            !round.hostId && round.sessionId && this.deps.sessions.has(round.sessionId)
-              ? round.sessionId
-              : null
-          task.rounds.push({
-            ...structuredClone(round),
-            id: this.roundId(task),
-            n: round.n + 1,
-            state: 'queued',
-            pickedBy: { kind: 'previous', roundId: round.id },
-            sessionId: reason === 'merge_failed' ? sessionId : null,
-            queuedAt: this.now(),
-            startedAt: null,
-            endedAt: null,
-            outcome: null,
-            note: null,
-            document: null,
-            stuck: null,
-            asking: false,
-            reminded: false,
-            turned: false,
-            picks: null,
-            retryNote: text,
+          const message = [text, remoteReminderPrompt(step, [])].filter(Boolean).join('\n\n')
+          const rt = this.remoteRuntime.get(round.id)
+          this.remoteRuntime.set(round.id, {
+            sawActive: false,
+            baseLastTurnAt: rt?.baseLastTurnAt ?? null,
+            inspecting: false,
           })
+          void this.sendRemoteMessage(round.hostId, round.sessionId, message)
+        } else if (round.structuredReport) {
+          const step = stepOf(task.workflow, stepId)!
+          const message = [text, remoteReminderPrompt(step, [])].filter(Boolean).join('\n\n')
+          if (round.sessionId) void this.message(round.sessionId, message)
+        } else {
+          const message = [text, reminderPrompt(round.state === 'picking')]
+            .filter(Boolean)
+            .join('\n\n')
+          if (round.sessionId) void this.message(round.sessionId, message)
         }
       } else {
-        const waiting = task.waiting.find((w) => w.stepId === stepId)
-        if (!waiting) throw new HostError('conflict', t('tasks.nothingToRetry'))
-        if (waiting.blocked?.kind === 'host_offline' || waiting.blocked?.kind === 'host_unknown') {
-          await this.refreshRemoteTargets(true)
-        }
-        waiting.blocked = null
-        if (text) waiting.retryNote = text
-        this.advance(task)
+        // Its session failed or is gone: the same person starts the step again.
+        round.state = 'stopped'
+        round.endedAt ??= this.now()
+        const sessionId =
+          !round.hostId && round.sessionId && this.deps.sessions.has(round.sessionId)
+            ? round.sessionId
+            : null
+        task.rounds.push({
+          ...structuredClone(round),
+          id: this.roundId(task),
+          n: round.n + 1,
+          state: 'queued',
+          pickedBy: { kind: 'previous', roundId: round.id },
+          sessionId: reason === 'merge_failed' ? sessionId : null,
+          queuedAt: this.now(),
+          startedAt: null,
+          endedAt: null,
+          outcome: null,
+          note: null,
+          document: null,
+          stuck: null,
+          asking: false,
+          reminded: false,
+          turned: false,
+          picks: null,
+          retryNote: text,
+        })
       }
-      this.save(task)
-      this.syncRemoteEvents()
-      this.pump()
-      return this.view(task)
-    })
+    } else {
+      const waiting = task.waiting.find((w) => w.stepId === stepId)
+      if (!waiting) throw new HostError('conflict', t('tasks.nothingToRetry'))
+      if (waiting.blocked?.kind === 'host_offline' || waiting.blocked?.kind === 'host_unknown') {
+        await this.refreshRemoteTargets(true)
+      }
+      waiting.blocked = null
+      if (text) waiting.retryNote = text
+      this.advance(task)
+    }
+    this.save(task)
+    this.syncRemoteEvents()
+    this.pump()
+    return this.view(task)
   }
 
   cancel(taskId: string): Promise<TaskView> {
@@ -3711,7 +4433,6 @@ export class TaskEngine implements TaskSessionHooks {
       if (step && this.isRemoteStep(task, step)) {
         await this.refreshRemoteTargets()
       }
-      const held = task.rounds.find((r) => r.stepId === stepId && heldWorking(r))
       const resolvedPin = pick
         ? resolveStepPick(
             pick,
@@ -3719,33 +4440,42 @@ export class TaskEngine implements TaskSessionHooks {
             this.deps.agents().find((a) => a.id === pick.agentId),
           )
         : null
-      if (held && resolvedPin && !samePick(held.by, resolvedPin)) {
-        // Someone else takes over the step a plan limit holds: its session stops, carry-on too.
-        this.stopRound(held)
-        held.limited = null
-        task.waiting.push({
-          stepId,
-          since: this.now(),
-          arrivals: [held.lane],
-          sentBack: held.sentBack,
-          retryNote: held.retryNote,
-          blocked: null,
-          picker: null,
-        })
-      }
-      const stuck = task.rounds.findLast((r) => r.stepId === stepId && r.state === 'stuck')
-      if (stuck && resolvedPin) {
-        // 对卡住步骤显式切换新模型/自定义模型时，立即终止旧卡死轮次并按新 Pin 重新排队运行。
-        this.stopRound(stuck)
-        task.waiting.push({
-          stepId,
-          since: this.now(),
-          arrivals: [stuck.lane],
-          sentBack: stuck.sentBack,
-          retryNote: stuck.retryNote,
-          blocked: null,
-          picker: null,
-        })
+      if (task.status === 'running' && resolvedPin) {
+        const held = task.rounds.find((r) => r.stepId === stepId && heldWorking(r))
+        const stuck = task.rounds.findLast((r) => r.stepId === stepId && r.state === 'stuck')
+        // 对限额挂起且换了执行者的轮次，或卡死（stuck）轮次，停止旧轮次并按新 Pin 重新排队运行。
+        const takeover = held && !samePick(held.by, resolvedPin) ? held : stuck ? stuck : undefined
+        if (takeover) {
+          this.stopRound(takeover)
+          // 清理旧轮次曾为下游写入的预选与 picker 绑定，避免孤儿引用残留在任务状态中。
+          for (const [aheadStepId, ahead] of Object.entries(task.ahead)) {
+            if (ahead.roundId === takeover.id) delete task.ahead[aheadStepId]
+          }
+          for (const w of task.waiting) {
+            if (w.picker === takeover.id) w.picker = null
+          }
+          const arrivals = [...new Set([takeover.lane, ...(takeover.merge?.lanes ?? [])])]
+          const existing = task.waiting.find((w) => w.stepId === stepId)
+          if (existing) {
+            for (const lane of arrivals) {
+              if (!existing.arrivals.includes(lane)) existing.arrivals.push(lane)
+            }
+            existing.sentBack = takeover.sentBack
+            existing.retryNote = takeover.retryNote
+            existing.blocked = null
+            existing.picker = null
+          } else {
+            task.waiting.push({
+              stepId,
+              since: this.now(),
+              arrivals,
+              sentBack: takeover.sentBack,
+              retryNote: takeover.retryNote,
+              blocked: null,
+              picker: null,
+            })
+          }
+        }
       }
       const waiting = task.waiting.find((w) => w.stepId === stepId)
       if (waiting) waiting.blocked = null
@@ -3789,12 +4519,12 @@ export class TaskEngine implements TaskSessionHooks {
 
   /** 一键逃生门（KR-N4KHC3）：针对失步/异常停止/卡死的轮次，原地重开新轮次恢复执行。 */
   reopenRound(taskId: string, roundId: string, note: string | null): Promise<TaskView> {
-    return this.locked(() => {
+    return this.locked(async () => {
       const { task, round } = this.mustRound(taskId, roundId)
       if (task.status !== 'running') throw new HostError('conflict', t('tasks.ended'))
       const text = note?.trim() || null
       if (round.state === 'stuck') {
-        return this.retry(taskId, round.stepId, text)
+        return this.retryUnlocked(taskId, round.stepId, text)
       }
       if (round.state === 'working' || round.state === 'picking') {
         round.asking = false

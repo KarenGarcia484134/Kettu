@@ -34,6 +34,11 @@ import {
 } from '@shared/artifact-types'
 import type { SheetResults } from '@shared/artifact-sheet'
 import type {
+  HostSyncApplyRequest,
+  HostSyncApplyResult,
+  HostSyncSnapshot,
+} from '@shared/config-sync-bridge'
+import type {
   ArtifactBrief,
   ArtifactContentResult,
   ArtifactExportResult,
@@ -61,6 +66,12 @@ import {
   type NotificationSoundScenario,
 } from '@shared/notification-sounds'
 import { electronNodeRuntime } from '@shared/node-runtime'
+import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
+import type {
+  PluginSyncBackendAnswer,
+  PluginSyncBackendCall,
+  PluginSyncBackendInfo,
+} from '@shared/plugin-sync'
 import type { PortDevice } from '@shared/remote/device'
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
 import type { HostSettings } from '@shared/settings'
@@ -118,6 +129,26 @@ async function revealLocalPath(target: unknown, isDirectory: unknown): Promise<b
   }
 }
 
+/** 在系统默认浏览器中安全打开受信任的 http/https 链接；协议非法或失败时返回 false。 */
+async function openExternalHttpUrl(
+  target: unknown,
+  openBrowser: (url: string) => Promise<void> = (url) => shell.openExternal(url),
+): Promise<boolean> {
+  if (typeof target !== 'string' || target.length === 0 || target.length > 16_384) {
+    return false
+  }
+  const parsed = URL.parse(target)
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    return false
+  }
+  try {
+    await openBrowser(target)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export interface AgentHostDeps {
   settings(): HostSettings
   /** The only events a page's port takes, as the menu bar panel's; undefined for every event. */
@@ -146,6 +177,14 @@ export interface AgentHostDeps {
   market?: (call: MarketCall) => Promise<MarketCallAnswer>
   /** Resolves the OS system proxy PAC string for an http(s) URL via Electron's proxy stack. */
   resolveSystemProxy?: (url: string) => Promise<string | null>
+  /** 在宿主机系统默认浏览器中打开经 http/https 校验的 OAuth 登录页（默认 `shell.openExternal`）。 */
+  openBrowser?: (url: string) => Promise<void>
+  /** Renders a decision card's HTML or artifact frame preview to a PNG in main. */
+  renderDecisionPreview?: (
+    target:
+      | { kind: 'html'; html: string; width: number; height: number }
+      | { kind: 'artifact'; artifactId: string; version: number; frame: string },
+  ) => Promise<{ png: Buffer; width: number; height: number } | null>
   /** An agent's settings tool reads or changes the settings. */
   settingsCall?: (call: unknown) => SettingsCallAnswer
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
@@ -156,10 +195,18 @@ export interface AgentHostDeps {
   /** Keeps a Bot webhook entry's secret in the key store, or clears it; null once it holds it. */
   botWebhookSecret?: (entryId: unknown, value: unknown) => Promise<string | null>
   botChannelSecret?: (connectionId: unknown, values: unknown) => Promise<string | null>
+  /** 保存或清除（null）模型服务商 API Key；成功落盘后返回 null。 */
+  providerKey?: (providerId: unknown, value: unknown) => Promise<string | null>
   /** The host's first start found the programs of these harnesses; main adds their agents. */
   onFirstStart?(harnesses: unknown): void
   /** The themes plugins bring changed, so main reads them again. */
   onPluginThemes?(): void
+  /** 已启用插件的同步后端列表或动态权限快照变化时通知主进程。 */
+  onPluginStateChanged?(): void
+  /** 插件被禁用或卸载时通知主进程关闭其归属的全部活跃端口隧道。 */
+  onPluginTunnelsClose?(pluginId: string): void
+  /** 处理插件发起的远程数据原语调用（`remote.*`）。 */
+  pluginRemote?: (pluginId: string, call: PluginRemoteCall) => Promise<PluginRemoteAnswer>
   onAttention(message: Extract<HostToMain, { type: 'host:attention' }>): void
   onSound?(scenario: NotificationSoundScenario): void
   /** What waits for the user by session, and a session seen, for the devices' notifications. */
@@ -185,7 +232,7 @@ export interface AgentHostDeps {
   /** The host stopped or crashed; it may start again, and `onReady` says when. */
   onDown?(): void
   /** The artifacts service's port, which the browser's pages must never reach. */
-  onServicePort?(port: number | null): void
+  onServicePort?(port: number | null, externalPort?: number | null): void
   /**
    * A browser tool call for main to run on the session's page. Set after construction, since the
    * pages need the host to send their state.
@@ -232,6 +279,12 @@ const LIST_TIMEOUT_MS = 10_000
 const EXPORT_TIMEOUT_MS = 120_000
 // Reading two days of logs and packing them can take a while on a busy computer.
 const REPORT_TIMEOUT_MS = 120_000
+/** 云同步快照读取等待超时（毫秒）。 */
+const SYNC_SNAPSHOT_TIMEOUT_MS = 15_000
+/** 云同步应用（含远端插件下载安装）等待超时（毫秒）。 */
+const SYNC_APPLY_TIMEOUT_MS = 120_000
+/** 第三方插件云同步后端单次调用超时（毫秒）。 */
+const PLUGIN_SYNC_BACKEND_TIMEOUT_MS = 45_000
 const MAX_FORMAT = 1_000
 const MAX_ARTIFACTS = 1_000_000
 
@@ -435,6 +488,28 @@ export class AgentHost {
     (sessions: UpdateResumeSession[]) => void
   >()
   private nextUpdateResumeId = 1
+  /** 等待 agent-host 回复的云同步快照读取请求。 */
+  private readonly syncSnapshotRequests = new Map<
+    number,
+    (snapshot: HostSyncSnapshot | null) => void
+  >()
+  private nextSyncSnapshotId = 1
+  /** 等待 agent-host 回复的云同步落盘应用请求。 */
+  private readonly syncApplyRequests = new Map<
+    number,
+    (result: HostSyncApplyResult | null) => void
+  >()
+  private nextSyncApplyId = 1
+  /** 等待 agent-host 回复的插件云同步后端调用请求。 */
+  private readonly syncBackendRequests = new Map<
+    number,
+    (answer: PluginSyncBackendAnswer) => void
+  >()
+  private nextSyncBackendId = 1
+  /** 最近一次由 agent-host 同步上来的插件同步后端列表与权限快照。 */
+  private pluginSyncBackends: PluginSyncBackendInfo[] = []
+  private pluginPermissions: Record<string, string[]> = {}
+  private pluginTitles: Record<string, string> = {}
   private readonly frameRequests = new Map<number, (frame: ComputerFrame | null) => void>()
   private nextFrameId = 1
   private readonly reportRequests = new Map<number, (result: ReportBuildResult) => void>()
@@ -702,6 +777,118 @@ export class AgentHost {
         this.updateResumeRequests.get(requestId)?.([])
         this.updateResumeRequests.delete(requestId)
       }
+    })
+  }
+
+  /** 向 agent-host 请求读取 5 个托管同步域的当前快照；未就绪或超时返回 null（优雅降级）。 */
+  readConfigSyncSnapshot(timeoutMs = SYNC_SNAPSHOT_TIMEOUT_MS): Promise<HostSyncSnapshot | null> {
+    if (this.host.state !== 'ready') return Promise.resolve(null)
+    const requestId = this.nextSyncSnapshotId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncSnapshotRequests.delete(requestId)
+        log.warn(`No config sync snapshot answer within ${timeoutMs} ms`)
+        resolve(null)
+      }, timeoutMs)
+      this.syncSnapshotRequests.set(requestId, (snapshot) => {
+        clearTimeout(timer)
+        resolve(snapshot)
+      })
+      if (!this.host.post({ type: 'host:sync-snapshot-request', requestId })) {
+        this.syncSnapshotRequests.get(requestId)?.(null)
+        this.syncSnapshotRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** 将云同步变更下发给 agent-host 的 5 个真实 Store 落盘并刷新 UI；未就绪或超时返回 null。 */
+  applyConfigSyncChanges(
+    request: HostSyncApplyRequest,
+    timeoutMs = SYNC_APPLY_TIMEOUT_MS,
+  ): Promise<HostSyncApplyResult | null> {
+    if (this.host.state !== 'ready') return Promise.resolve(null)
+    const requestId = this.nextSyncApplyId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncApplyRequests.delete(requestId)
+        log.warn(`No config sync apply answer within ${timeoutMs} ms`)
+        resolve(null)
+      }, timeoutMs)
+      this.syncApplyRequests.set(requestId, (result) => {
+        clearTimeout(timer)
+        resolve(result)
+      })
+      if (!this.host.post({ type: 'host:sync-apply-request', requestId, request })) {
+        this.syncApplyRequests.get(requestId)?.(null)
+        this.syncApplyRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** 返回当前已启用插件声明的同步后端列表副本。 */
+  listPluginSyncBackends(): PluginSyncBackendInfo[] {
+    return this.pluginSyncBackends.map((item) => ({ ...item }))
+  }
+
+  /** 返回当前已启用插件的权限与标题快照，供 remote-host 同步鉴权使用。 */
+  pluginPermissionSnapshot(): {
+    permissions: Record<string, string[]>
+    titles: Record<string, string>
+  } {
+    const permissions: Record<string, string[]> = {}
+    for (const [id, list] of Object.entries(this.pluginPermissions)) {
+      permissions[id] = [...list]
+    }
+    return { permissions, titles: { ...this.pluginTitles } }
+  }
+
+  /** 经 agent-host 调用指定第三方同步后端插件的 `sync.*` 事件处理器。 */
+  invokePluginSyncBackend(
+    call: PluginSyncBackendCall,
+    timeoutMs = PLUGIN_SYNC_BACKEND_TIMEOUT_MS,
+  ): Promise<PluginSyncBackendAnswer> {
+    const down: PluginSyncBackendAnswer = {
+      ok: false,
+      code: 'unavailable',
+      message: 'The agent host is down',
+    }
+    if (this.host.state !== 'ready') return Promise.resolve(down)
+    const requestId = this.nextSyncBackendId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncBackendRequests.delete(requestId)
+        log.warn(`No plugin sync backend answer within ${timeoutMs} ms (${call.action})`)
+        resolve({
+          ok: false,
+          code: 'timeout',
+          message: `Sync backend plugin did not answer ${call.action} within ${timeoutMs} ms`,
+        })
+      }, timeoutMs)
+      timer.unref?.()
+      this.syncBackendRequests.set(requestId, (answer) => {
+        clearTimeout(timer)
+        resolve(answer)
+      })
+      if (!this.host.post({ type: 'host:sync-backend-call', requestId, call })) {
+        this.syncBackendRequests.get(requestId)?.(down)
+        this.syncBackendRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** 向 agent-host 投递来自远端同插件的 Tier 2 轻量消息。 */
+  deliverPluginRemoteMessage(
+    pluginId: string,
+    fromHostId: string,
+    channel: string,
+    payload: unknown,
+  ): void {
+    this.host.post({
+      type: 'host:plugin-remote-message',
+      pluginId,
+      fromHostId,
+      channel,
+      payload,
     })
   }
 
@@ -993,6 +1180,89 @@ export class AgentHost {
         this.deps.onPluginThemes?.()
         break
       }
+      case 'host:plugin-state': {
+        this.pluginSyncBackends = Array.isArray(message.syncBackends)
+          ? message.syncBackends.filter(
+              (item): item is PluginSyncBackendInfo =>
+                typeof item === 'object' &&
+                item !== null &&
+                typeof item.id === 'string' &&
+                typeof item.pluginId === 'string' &&
+                typeof item.name === 'string',
+            )
+          : []
+        const nextPermissions: Record<string, string[]> = {}
+        if (
+          typeof message.permissions === 'object' &&
+          message.permissions !== null &&
+          !Array.isArray(message.permissions)
+        ) {
+          for (const [id, perms] of Object.entries(message.permissions)) {
+            if (Array.isArray(perms)) {
+              nextPermissions[id] = perms.filter((p): p is string => typeof p === 'string')
+            }
+          }
+        }
+        const nextTitles: Record<string, string> = {}
+        if (
+          typeof message.titles === 'object' &&
+          message.titles !== null &&
+          !Array.isArray(message.titles)
+        ) {
+          for (const [id, title] of Object.entries(message.titles)) {
+            if (typeof title === 'string') nextTitles[id] = title
+          }
+        }
+        this.pluginPermissions = nextPermissions
+        this.pluginTitles = nextTitles
+        this.deps.onPluginStateChanged?.()
+        break
+      }
+      case 'host:sync-backend-result': {
+        const resolve = this.syncBackendRequests.get(message.requestId)
+        if (!resolve) break
+        this.syncBackendRequests.delete(message.requestId)
+        resolve(
+          typeof message.answer === 'object' && message.answer !== null
+            ? message.answer
+            : { ok: false, code: 'invalid_response', message: 'Invalid sync backend response' },
+        )
+        break
+      }
+      case 'host:plugin-remote-call': {
+        const { callId, pluginId, call } = message
+        if (
+          !Number.isSafeInteger(callId) ||
+          typeof pluginId !== 'string' ||
+          typeof call !== 'object' ||
+          call === null
+        ) {
+          break
+        }
+        const run = this.deps.pluginRemote
+        void (
+          run
+            ? run(pluginId, call)
+            : Promise.resolve<PluginRemoteAnswer>({
+                ok: false,
+                code: 'unavailable',
+                message: 'Remote host bridge is not available.',
+              })
+        )
+          .catch<PluginRemoteAnswer>((error: unknown) => ({
+            ok: false,
+            code: 'failed',
+            message: error instanceof Error ? error.message : String(error),
+          }))
+          .then((answer) => this.host.post({ type: 'plugin-remote-result', callId, answer }))
+        break
+      }
+      case 'host:plugin-tunnels-close': {
+        if (typeof message.pluginId === 'string' && message.pluginId.length > 0) {
+          this.deps.onPluginTunnelsClose?.(message.pluginId)
+        }
+        break
+      }
       case 'host:device-call': {
         const { callId, call } = message
         if (!Number.isSafeInteger(callId) || typeof call !== 'object' || call === null) break
@@ -1076,6 +1346,28 @@ export class AgentHost {
         )
         break
       }
+      case 'host:open-browser': {
+        const { callId, url } = message
+        if (!Number.isSafeInteger(callId)) break
+        void openExternalHttpUrl(url, this.deps.openBrowser).then((ok) =>
+          this.host.post({ type: 'open-browser-result', callId, ok }),
+        )
+        break
+      }
+      case 'host:decision-render': {
+        const { callId, target } = message
+        if (!Number.isSafeInteger(callId)) break
+        const run = this.deps.renderDecisionPreview
+        void (run ? run(target).catch(() => null) : Promise.resolve(null)).then((rendered) =>
+          this.host.post({
+            type: 'decision-render-result',
+            callId,
+            pngBase64: rendered ? rendered.png.toString('base64') : null,
+            ...(rendered ? { width: rendered.width, height: rendered.height } : {}),
+          }),
+        )
+        break
+      }
       case 'host:resolve-proxy': {
         const { callId, url } = message
         if (!Number.isSafeInteger(callId)) break
@@ -1139,6 +1431,17 @@ export class AgentHost {
             ? run(message.connectionId, message.values)
             : Promise.resolve('This build keeps no credentials for Bot channels.')
         ).then((error) => this.host.post({ type: 'bot-channel-secret-result', callId, error }))
+        break
+      }
+      case 'host:provider-key': {
+        const { callId } = message
+        if (!Number.isSafeInteger(callId)) break
+        const run = this.deps.providerKey
+        void (
+          run
+            ? run(message.providerId, message.value)
+            : Promise.resolve('This build keeps no API keys for model providers.')
+        ).then((error) => this.host.post({ type: 'provider-key-result', callId, error }))
         break
       }
       case 'host:settings-call': {
@@ -1281,6 +1584,26 @@ export class AgentHost {
         )
         break
       }
+      case 'host:sync-snapshot': {
+        const resolve = this.syncSnapshotRequests.get(message.requestId)
+        if (!resolve) break
+        this.syncSnapshotRequests.delete(message.requestId)
+        if (message.error) {
+          log.warn(`Agent host failed to read config sync snapshot: ${message.error}`)
+        }
+        resolve(message.snapshot ?? null)
+        break
+      }
+      case 'host:sync-apply': {
+        const resolve = this.syncApplyRequests.get(message.requestId)
+        if (!resolve) break
+        this.syncApplyRequests.delete(message.requestId)
+        if (message.error) {
+          log.warn(`Agent host failed to apply config sync changes: ${message.error}`)
+        }
+        resolve(message.result ?? null)
+        break
+      }
       case 'host:granted':
         this.grants.answered(message.requestId)
         break
@@ -1365,14 +1688,18 @@ export class AgentHost {
         }
         break
       case 'host:service-port': {
-        const port = message.port
+        const validPort = (value: unknown): number | null =>
+          typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value < 65_536
+            ? value
+            : null
         this.deps.onServicePort?.(
-          typeof port === 'number' && Number.isSafeInteger(port) && port > 0 && port < 65_536
-            ? port
-            : null,
+          validPort(message.port),
+          message.externalPort === undefined ? undefined : validPort(message.externalPort),
         )
         break
       }
+      case 'host:external-mcp-status':
+        break
       default:
         log.warn(`Ignored unknown message "${(message as { type: string }).type}"`)
     }
@@ -1454,6 +1781,24 @@ export class AgentHost {
     this.busyRequests.clear()
     for (const resolve of this.updateResumeRequests.values()) resolve([])
     this.updateResumeRequests.clear()
+    for (const resolve of this.syncSnapshotRequests.values()) resolve(null)
+    this.syncSnapshotRequests.clear()
+    for (const resolve of this.syncApplyRequests.values()) resolve(null)
+    this.syncApplyRequests.clear()
+    for (const resolve of this.syncBackendRequests.values()) {
+      resolve({
+        ok: false,
+        code: 'unavailable',
+        message: 'The agent host stopped before answering',
+      })
+    }
+    this.syncBackendRequests.clear()
+    const hadPluginState =
+      this.pluginSyncBackends.length > 0 || Object.keys(this.pluginPermissions).length > 0
+    this.pluginSyncBackends = []
+    this.pluginPermissions = {}
+    this.pluginTitles = {}
+    if (hadPluginState) this.deps.onPluginStateChanged?.()
     this.grants.failAll()
     for (const resolve of this.contentRequests.values()) resolve({ kind: 'failed' })
     this.contentRequests.clear()
@@ -1469,7 +1814,7 @@ export class AgentHost {
     }
     this.runtimeRequests.clear()
     this.deps.onMediaRevoke(null)
-    this.deps.onServicePort?.(null)
+    this.deps.onServicePort?.(null, null)
     this.deps.onRoutinesWorking(false)
     this.deps.onBotWorkWorking(false)
     this.deps.onBadge(0)

@@ -326,11 +326,30 @@ describe('createValidators', () => {
     expect(posix['market.connect']({ serverId: 'app.linear/linear' })).toEqual({
       serverId: 'app.linear/linear',
     })
+    expect(posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: true })).toEqual({
+      serverId: 'app.linear/linear',
+      openOnHost: true,
+    })
+    expect(posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: false })).toEqual({
+      serverId: 'app.linear/linear',
+      openOnHost: false,
+    })
+    rejects(() => posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: 'yes' }))
+    rejects(() => posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: 1 }))
+    rejects(() => posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: null }))
     expect(
       posix['market.disconnect']({ serverId: 'manual:0f8fad5b-d9cb-469f-a165-70867728950e' }),
     ).toEqual({ serverId: 'manual:0f8fad5b-d9cb-469f-a165-70867728950e' })
     rejects(() => posix['market.connect']({ serverId: 'no slash' }))
     rejects(() => posix['market.connect']({}))
+    expect(
+      posix['market.openConnect']({
+        loginId: '0f8fad5b-d9cb-469f-a165-70867728950e',
+        url: 'https://evil.example.com',
+      }),
+    ).toEqual({ loginId: '0f8fad5b-d9cb-469f-a165-70867728950e' })
+    rejects(() => posix['market.openConnect']({ loginId: 'anything' }))
+    rejects(() => posix['market.openConnect']({}))
     expect(
       posix['market.cancelConnect']({ loginId: '0f8fad5b-d9cb-469f-a165-70867728950e' }),
     ).toEqual({ loginId: '0f8fad5b-d9cb-469f-a165-70867728950e' })
@@ -1588,8 +1607,8 @@ describe('promptContent', () => {
     )
   })
 
-  it('limits the prompt to 10 MB in all', () => {
-    const half = 'a'.repeat(5 * 1024 * 1024)
+  it('limits the prompt to 20 MB in all', () => {
+    const half = 'a'.repeat(10 * 1024 * 1024)
     expect(promptContent([{ type: 'text', text: half }])).toHaveLength(1)
     rejects(() =>
       promptContent([
@@ -1598,8 +1617,8 @@ describe('promptContent', () => {
         { type: 'text', text: 'one more byte' },
       ]),
     )
-    // Counted in UTF-8 bytes, not characters.
-    rejects(() => promptContent([{ type: 'text', text: '\u00e9'.repeat(5 * 1024 * 1024 + 1) }]))
+    // 按 UTF-8 字节数统计，而非按字符数统计。
+    rejects(() => promptContent([{ type: 'text', text: '\u00e9'.repeat(10 * 1024 * 1024 + 1) }]))
   })
 })
 
@@ -3835,5 +3854,49 @@ describe('artifact export requests', () => {
     for (const bad of [{ D2: 1 }, [1], [null], [[]], Array.from({ length: 65 }, () => ({}))]) {
       rejects(() => posix['artifacts.export']({ id, version: 2, format: 'xlsx', results: bad }))
     }
+  })
+})
+
+describe('static model provider requests', () => {
+  it('validates provider creation, updates, key mutations, and tests without gateway methods', () => {
+    expect(
+      posix['providers.create']({
+        name: 'DeepSeek',
+        endpoints: { anthropic: 'https://api.deepseek.com/anthropic' },
+        authKind: 'bearer',
+        apiKey: 'sk-deepseek-12345678',
+      }),
+    ).toEqual({
+      name: 'DeepSeek',
+      endpoints: { anthropic: 'https://api.deepseek.com/anthropic' },
+      authKind: 'bearer',
+      apiKey: 'sk-deepseek-12345678',
+    })
+    expect(posix['providers.presets'](undefined)).toBeUndefined()
+    expect(posix['providers.presets']({ refresh: true })).toEqual({ refresh: true })
+    expect(posix['providers.setKey']({ providerId: 'deepseek', apiKey: '  sk-1234  ' })).toEqual({
+      providerId: 'deepseek',
+      apiKey: 'sk-1234',
+    })
+    expect(
+      posix['providers.test']({
+        endpoints: { anthropic: 'http://127.0.0.1:3425' },
+        authKind: 'bearer',
+        apiKey: 'magpie-claude-code',
+      }),
+    ).toEqual({
+      endpoints: { anthropic: 'http://127.0.0.1:3425' },
+      authKind: 'bearer',
+      apiKey: 'magpie-claude-code',
+    })
+    rejects(() => posix['providers.create']({ name: '', endpoints: {} }))
+    rejects(() =>
+      posix['providers.create']({
+        name: 'Bad',
+        endpoints: { chat: 'ftp://example.com/v1' },
+      }),
+    )
+    rejects(() => posix['providers.setKey']({ providerId: 'BAD ID', apiKey: 'sk-1234' }))
+    rejects(() => posix['providers.test']({}))
   })
 })

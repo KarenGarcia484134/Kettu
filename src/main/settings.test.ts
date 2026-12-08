@@ -13,7 +13,10 @@ import {
   APP_ICONS,
   CODE_SIZES,
   CONVERSATION_WIDTHS,
+  DEFAULT_INBOX_MIN_FREE_BYTES,
+  DEFAULT_REMOTE_INBOX_SETTINGS,
   DEFAULT_SETTINGS,
+  INBOX_MIN_FREE_BYTES_MAX,
   TOKEN_UNITS,
 } from '@shared/settings'
 import { CATALOG } from '@shared/settings-catalog'
@@ -847,6 +850,16 @@ describe("a server's tools and projects in a patch", () => {
     expect(() => put({ projects: { mode: 'only', paths: ['work/app'] } })).toThrow()
     expect(() => put({ projects: { mode: 'some', paths: [] } })).toThrow()
   })
+
+  it('keeps optional per-server terminal flag and refuses non-booleans', () => {
+    expect(put({ terminal: false })).toEqual({
+      marketplace: { mcpEdit: { put: [{ ...server, terminal: false }] } },
+    })
+    expect(put({ terminal: true })).toEqual({
+      marketplace: { mcpEdit: { put: [{ ...server, terminal: true }] } },
+    })
+    expect(() => put({ terminal: 'yes' })).toThrow()
+  })
 })
 
 describe('removing what a plugin brought', () => {
@@ -1387,6 +1400,133 @@ describe('the pages the sidebar lists', () => {
     const shown = mergeSettings(hidden, { appearance: { sidebarHidden: ['overview'] } })
     expect(shown.appearance.sidebarHidden).toEqual(['overview'])
     expect(shown.appearance.sidebarOrder).toEqual(ALL)
+  })
+})
+
+describe('the title bar toolbar', () => {
+  const DEFAULT_LEFT = ['pin']
+  const DEFAULT_RIGHT = [
+    'search',
+    'activity',
+    'new-session',
+    'overview',
+    'all-history',
+    'terminal',
+    'settings',
+  ]
+  const DEFAULT_HIDDEN = ['new-session', 'overview', 'all-history', 'terminal', 'settings']
+
+  it('uses the default sides and hidden items until customized', async () => {
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance.toolbarLeft).toEqual(DEFAULT_LEFT)
+    expect(appearance.toolbarRight).toEqual(DEFAULT_RIGHT)
+    expect(appearance.toolbarHidden).toEqual(DEFAULT_HIDDEN)
+  })
+
+  it('keeps stored sides and hidden entries including history on load', async () => {
+    const left = ['pin', 'search']
+    const right = ['activity', 'new-session', 'overview', 'all-history', 'terminal', 'settings']
+    const hidden = ['history', 'overview', 'all-history', 'terminal', 'settings']
+    await save({
+      version: 1,
+      appearance: { toolbarLeft: left, toolbarRight: right, toolbarHidden: hidden },
+    })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance.toolbarLeft).toEqual(left)
+    expect(appearance.toolbarRight).toEqual(right)
+    expect(appearance.toolbarHidden).toEqual(hidden)
+  })
+
+  it('normalizes unknown, duplicate and missing catalog items on load', async () => {
+    await save({
+      version: 1,
+      appearance: {
+        toolbarLeft: ['pin', 'later-button', 'pin'],
+        toolbarRight: ['pin', 'search', 'activity', 7],
+        toolbarHidden: ['history', 'later-button', 'history'],
+      },
+    })
+    const { appearance } = (await SettingsStore.load(dir)).get()
+    expect(appearance.toolbarLeft).toEqual(['pin'])
+    expect(appearance.toolbarRight).toEqual([
+      'search',
+      'activity',
+      'new-session',
+      'overview',
+      'all-history',
+      'terminal',
+      'settings',
+    ])
+    expect(appearance.toolbarHidden).toEqual([
+      'history',
+      'new-session',
+      'overview',
+      'all-history',
+      'terminal',
+      'settings',
+    ])
+  })
+
+  it('falls back to defaults for non-array toolbar fields on load', async () => {
+    for (const bad of ['pin', { pin: true }, null, 3]) {
+      await save({
+        version: 1,
+        appearance: { toolbarLeft: bad, toolbarRight: bad, toolbarHidden: bad },
+      })
+      const { appearance } = (await SettingsStore.load(dir)).get()
+      expect(appearance.toolbarLeft).toEqual(DEFAULT_LEFT)
+      expect(appearance.toolbarRight).toEqual(DEFAULT_RIGHT)
+      expect(appearance.toolbarHidden).toEqual(DEFAULT_HIDDEN)
+    }
+  })
+
+  it('accepts valid toolbar patches and rejects incomplete or invalid ones', () => {
+    const left = ['pin', 'search']
+    const right = ['activity', 'new-session', 'overview', 'all-history', 'terminal', 'settings']
+    expect(
+      validateSettingsPatch({
+        appearance: { toolbarLeft: left, toolbarRight: right, toolbarHidden: ['history'] },
+      }),
+    ).toEqual({
+      appearance: { toolbarLeft: left, toolbarRight: right, toolbarHidden: ['history'] },
+    })
+    expect(validateSettingsPatch({ appearance: { toolbarHidden: [] } })).toEqual({
+      appearance: { toolbarHidden: [] },
+    })
+
+    // Updating only one side, omitting items, duplicating across sides or naming unknown ids fails.
+    expect(() => validateSettingsPatch({ appearance: { toolbarLeft: left } })).toThrow()
+    expect(() => validateSettingsPatch({ appearance: { toolbarRight: right } })).toThrow()
+    expect(() =>
+      validateSettingsPatch({
+        appearance: { toolbarLeft: ['pin', 'search'], toolbarRight: ['search', 'activity'] },
+      }),
+    ).toThrow()
+    expect(() =>
+      validateSettingsPatch({
+        appearance: { toolbarLeft: ['pin'], toolbarRight: ['search', 'activity'] },
+      }),
+    ).toThrow()
+    expect(() => validateSettingsPatch({ appearance: { toolbarHidden: ['toggle'] } })).toThrow()
+    expect(() =>
+      validateSettingsPatch({ appearance: { toolbarHidden: ['history', 'history'] } }),
+    ).toThrow()
+  })
+
+  it('exposes toolbar-pin only on macOS desktop in the settings catalog', () => {
+    const ctx = {
+      desktop: true,
+      cloud: true,
+      agents: [],
+      harnesses: [],
+      modes: {},
+      plugins: [],
+    }
+    const pinEntry = CATALOG['appearance.toolbar-pin']
+    expect(pinEntry.on?.({ ...ctx, platform: 'darwin' }, null)).toBe(true)
+    expect(pinEntry.on?.({ ...ctx, platform: 'win32' }, null)).toBe(false)
+    expect(pinEntry.on?.({ ...ctx, platform: 'linux' }, null)).toBe(false)
+    expect(pinEntry.on?.({ ...ctx, desktop: false, platform: 'darwin' }, null)).toBe(false)
   })
 })
 
@@ -2256,6 +2396,12 @@ describe('host remote read-only vs writable setting split', () => {
       ownRelay: { url: 'https://relay.example.com', pin: null },
       discoverable: false,
       preventSleep: 'ac',
+      allowUserForwards: true,
+      inbox: {
+        dir: join(dir, 'drop'),
+        requireConfirm: true,
+        minFreeBytes: 1024 * 1024 * 1024,
+      },
     }
 
     const part = hostSettingsPart(file)
@@ -2275,6 +2421,12 @@ describe('host remote read-only vs writable setting split', () => {
       ownRelay: { url: 'https://relay.example.com', pin: null },
       discoverable: false,
       preventSleep: 'ac',
+      allowUserForwards: true,
+      inbox: {
+        dir: join(dir, 'drop'),
+        requireConfirm: true,
+        minFreeBytes: 1024 * 1024 * 1024,
+      },
     })
     expect('relayPreference' in part.remote).toBe(false)
     expect('autoUpdateSshDaemons' in part.remote).toBe(false)
@@ -3136,5 +3288,242 @@ describe('renaming default and added agents', () => {
     expect(() => withRenamedAgent(withAdded, 'claude-code~missing', 'Other')).toThrow(
       'No added agent "claude-code~missing"',
     )
+  })
+})
+
+describe('Kettu 内置 MCP 能力组与单工具裁剪配置校验与合并', () => {
+  it('按字段增量合并 mcp.kettu，改 disabledGroups/disabledTools 不覆盖 off，反之亦然', () => {
+    const base = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ mcp: { kettu: { off: ['codex'] } } }),
+    )
+    const withFilters = mergeSettings(
+      base,
+      validateSettingsPatch({
+        mcp: {
+          kettu: {
+            disabledGroups: ['devices', 'devices', 'bots'],
+            disabledTools: ['browser_evaluate', 'browser_evaluate'],
+          },
+        },
+      }),
+    )
+    expect(withFilters.mcp.kettu).toMatchObject({
+      off: ['codex'],
+      disabledGroups: ['devices', 'bots'],
+      disabledTools: ['browser_evaluate'],
+    })
+
+    // 仅更新 off 时保留 disabledGroups 与 disabledTools
+    const afterOff = mergeSettings(
+      withFilters,
+      validateSettingsPatch({ mcp: { kettu: { off: [] } } }),
+    )
+    expect(afterOff.mcp.kettu).toMatchObject({
+      off: [],
+      disabledGroups: ['devices', 'bots'],
+      disabledTools: ['browser_evaluate'],
+    })
+
+    // 传入空数组时清理可选字段，保持 settings.json 干净且不破坏 external 等其他字段
+    const cleared = mergeSettings(
+      afterOff,
+      validateSettingsPatch({ mcp: { kettu: { disabledGroups: [], disabledTools: [] } } }),
+    )
+    expect(cleared.mcp.kettu.off).toEqual([])
+    expect('disabledGroups' in cleared.mcp.kettu).toBe(false)
+    expect('disabledTools' in cleared.mcp.kettu).toBe(false)
+    expect(cleared.mcp.kettu.external).toBeDefined()
+  })
+
+  it('拒绝未知内置分组、空对象与非法工具名，并在读取磁盘时宽容过滤非法项', async () => {
+    expect(() =>
+      validateSettingsPatch({ mcp: { kettu: { disabledGroups: ['not-a-group' as never] } } }),
+    ).toThrow()
+    expect(() => validateSettingsPatch({ mcp: { kettu: { disabledTools: [''] } } })).toThrow()
+    expect(() => validateSettingsPatch({ mcp: { kettu: {} } })).toThrow()
+
+    await save({
+      version: 1,
+      mcp: {
+        kettu: {
+          off: ['codex'],
+          disabledGroups: ['devices', 'invalid-group', 'devices'],
+          disabledTools: ['browser_click', '', 'browser_click'],
+        },
+      },
+    })
+    const loaded = await SettingsStore.load(dir)
+    expect(loaded.get().mcp.kettu).toMatchObject({
+      off: ['codex'],
+      disabledGroups: ['devices'],
+      disabledTools: ['browser_click'],
+    })
+  })
+
+  it('加载旧版 settings.json 时静默忽略已移除的 startedSessions.daily，并拒绝通过 patch 写入', async () => {
+    await save({
+      version: 1,
+      startedSessions: { working: 8, daily: 20, reports: 12 },
+    })
+    const loaded = await SettingsStore.load(dir)
+    expect(loaded.get().startedSessions).toEqual({ working: 8, reports: 12 })
+    expect(() => validateSettingsPatch({ startedSessions: { daily: 20 } as never })).toThrow(
+      /Unknown setting "startedSessions\.daily"/,
+    )
+  })
+})
+
+describe('受控回环端口转发与主机文件收件箱设置 (remote.allowUserForwards / remote.inbox)', () => {
+  it('默认关闭 allowUserForwards 并提供安全的收件箱默认值，向下兼容缺失字段的旧配置文件', async () => {
+    expect(DEFAULT_SETTINGS.remote.allowUserForwards).toBe(false)
+    expect(DEFAULT_SETTINGS.remote.inbox).toEqual({
+      dir: null,
+      requireConfirm: false,
+      minFreeBytes: 512 * 1024 * 1024,
+    })
+    expect(DEFAULT_INBOX_MIN_FREE_BYTES).toBe(512 * 1024 * 1024)
+
+    const fresh = (await SettingsStore.load(dir)).get().remote
+    expect(fresh.allowUserForwards).toBe(false)
+    expect(fresh.inbox).toEqual(DEFAULT_REMOTE_INBOX_SETTINGS)
+
+    // 模拟缺少新字段的旧版 settings.json，应无报错兼容加载并补齐默认值
+    await save({
+      version: 1,
+      remote: { enabled: true, name: 'Legacy Host' },
+    })
+    const legacy = (await SettingsStore.load(dir)).get().remote
+    expect(legacy.name).toBe('Legacy Host')
+    expect(legacy.allowUserForwards).toBe(false)
+    expect(legacy.inbox).toEqual(DEFAULT_REMOTE_INBOX_SETTINGS)
+  })
+
+  it('校验、合并与持久化合法的 allowUserForwards 与 inbox 更新，并支持局部合并', async () => {
+    const customDir = join(dir, 'custom-drop')
+    const patch = validateSettingsPatch({
+      remote: {
+        allowUserForwards: true,
+        inbox: {
+          dir: customDir,
+          requireConfirm: true,
+          minFreeBytes: 256 * 1024 * 1024,
+        },
+      },
+    })
+    const merged = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(merged.remote.allowUserForwards).toBe(true)
+    expect(merged.remote.inbox).toEqual({
+      dir: customDir,
+      requireConfirm: true,
+      minFreeBytes: 256 * 1024 * 1024,
+    })
+
+    // 仅更新单个 inbox 子字段时保留其余子字段
+    const partial = mergeSettings(
+      merged,
+      validateSettingsPatch({ remote: { inbox: { requireConfirm: false } } }),
+    )
+    expect(partial.remote.inbox).toEqual({
+      dir: customDir,
+      requireConfirm: false,
+      minFreeBytes: 256 * 1024 * 1024,
+    })
+
+    // 经 SettingsStore 持久化后再重新读取
+    const store = await SettingsStore.load(dir)
+    store.update({
+      remote: {
+        allowUserForwards: true,
+        inbox: { dir: customDir, requireConfirm: true, minFreeBytes: 1024 * 1024 },
+      },
+    })
+    store.setInboxDir(null)
+    await store.flush()
+
+    const reloaded = (await SettingsStore.load(dir)).get().remote
+    expect(reloaded.allowUserForwards).toBe(true)
+    expect(reloaded.inbox).toEqual({
+      dir: null,
+      requireConfirm: true,
+      minFreeBytes: 1024 * 1024,
+    })
+  })
+
+  it('严格拒绝非法的 allowUserForwards 与 inbox 补丁，并在磁盘损坏时回退安全默认值', async () => {
+    for (const badBool of ['true', 1, null, {}]) {
+      expect(() =>
+        validateSettingsPatch({ remote: { allowUserForwards: badBool as never } }),
+      ).toThrow()
+      expect(() =>
+        validateSettingsPatch({ remote: { inbox: { requireConfirm: badBool as never } } }),
+      ).toThrow()
+    }
+
+    for (const badInbox of [null, 'dir', 42, [], { extra: true }]) {
+      expect(() => validateSettingsPatch({ remote: { inbox: badInbox as never } })).toThrow()
+    }
+
+    const abs = join(dir, 'ok')
+    for (const badDir of [
+      '',
+      'relative/drop',
+      '../escape',
+      `${abs}/../escape`,
+      `${abs}\0evil`,
+      `${abs}\nline`,
+      123,
+    ]) {
+      expect(() => validateSettingsPatch({ remote: { inbox: { dir: badDir as never } } })).toThrow()
+      await save({ version: 1, remote: { inbox: { dir: badDir } } })
+      expect((await SettingsStore.load(dir)).get().remote.inbox.dir).toBeNull()
+    }
+
+    for (const badBytes of [
+      -1,
+      -512,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      INBOX_MIN_FREE_BYTES_MAX + 1,
+      '512',
+      null,
+    ]) {
+      expect(() =>
+        validateSettingsPatch({ remote: { inbox: { minFreeBytes: badBytes as never } } }),
+      ).toThrow()
+      await save({ version: 1, remote: { inbox: { minFreeBytes: badBytes } } })
+      expect((await SettingsStore.load(dir)).get().remote.inbox.minFreeBytes).toBe(
+        DEFAULT_INBOX_MIN_FREE_BYTES,
+      )
+    }
+
+    await save({ version: 1, remote: { allowUserForwards: 'yes' } })
+    expect((await SettingsStore.load(dir)).get().remote.allowUserForwards).toBe(false)
+  })
+
+  it('将 allowUserForwards 与 inbox 划为主机只读设置，拒绝配对设备远程修改并兼容旧主机', () => {
+    expect(readOnlyHostKeys({ remote: { allowUserForwards: true } })).toEqual([
+      'remote.allowUserForwards',
+    ])
+    expect(readOnlyHostKeys({ remote: { inbox: { requireConfirm: false } } })).toEqual([
+      'remote.inbox',
+    ])
+    expect(splitSettingsPatch({ remote: { allowUserForwards: true } }).host).toBeNull()
+    expect(splitSettingsPatch({ remote: { inbox: { dir: null } } }).host).toBeNull()
+
+    // 旧主机省略 allowUserForwards 与 inbox 时安全回落到默认值
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.remote.allowUserForwards
+    delete olderPart.remote.inbox
+    const localChanged = mergeSettings(DEFAULT_SETTINGS, {
+      remote: {
+        allowUserForwards: true,
+        inbox: { dir: join(dir, 'drop'), requireConfirm: true, minFreeBytes: 1024 },
+      },
+    })
+    const applied = withHostSettings(localChanged, olderPart)
+    expect(applied.remote.allowUserForwards).toBe(false)
+    expect(applied.remote.inbox).toEqual(DEFAULT_REMOTE_INBOX_SETTINGS)
   })
 })

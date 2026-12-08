@@ -26,6 +26,7 @@ import { kettuCodeTheme } from '@renderer/features/session/markdown/code-themes'
 import { handleSessionLinkClick } from '@renderer/features/session/open-link'
 import { host } from '@renderer/lib/host'
 import {
+  codeBlockHeads,
   codeHighlight,
   pictures,
   redrawPictures,
@@ -42,6 +43,7 @@ import { spanLines, type FilePassage } from './file-quote'
 import {
   buildHtmlImageBlock,
   collectReaderImages,
+  hasHtmlImages,
   isStandaloneHtmlImages,
   replaceInlineHtmlImages,
   syncGrantedHtmlImages,
@@ -212,10 +214,10 @@ export default function MarkdownReader({
   onComment: (passage: FilePassage, note: string) => Promise<void>
   onAsk: (passage: FilePassage) => void
 }) {
-  const { t } = useTranslation('files')
+  const { t } = useTranslation(['files', 'common'])
   const box = useRef<HTMLDivElement>(null)
   const page = useRef<HTMLDivElement>(null)
-  const read = useMemo(() => codec.read(text), [text])
+  const read = useMemo(() => codec.readForView(text, hasHtmlImages), [text])
   const spans = useMemo(() => blockSpans(text), [text])
   const granted = useGrantedImages(
     useMemo(() => collectReaderImages(read.content), [read]),
@@ -226,6 +228,7 @@ export default function MarkdownReader({
   const extensions = useMemo(
     () => [
       ...documentExtensions({
+        rawSelectable: false,
         heads: Object.fromEntries(
           CALLOUT_KINDS.map((kind) => [
             kind,
@@ -250,6 +253,11 @@ export default function MarkdownReader({
         },
       }),
       codeHighlight(highlight),
+      codeBlockHeads({
+        label: t('common:actions.copy'),
+        copiedLabel: t('common:actions.copied'),
+        write: (code) => navigator.clipboard.writeText(code),
+      }),
       pictures(drawDiagram, theme),
     ],
     [t],

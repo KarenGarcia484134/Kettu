@@ -89,7 +89,6 @@ const GitPane = lazy(() => import('@renderer/features/git/pane/git-pane'))
 const BranchGraphPane = lazy(() => import('@renderer/features/git/pane/branch-graph-pane'))
 const ArtifactsListPane = lazy(() => import('@renderer/features/artifacts/side-list'))
 const PluginPane = lazy(() => import('@renderer/features/plugin-views/plugin-pane'))
-const BotSidePane = lazy(() => import('@renderer/features/bots/bot-side-pane'))
 const BrowserPane = lazy(() =>
   import('@renderer/features/browser/browser-pane').then((module) => ({
     default: module.BrowserPane,
@@ -134,9 +133,10 @@ function usePaneGlide(
   const heldRemote = hostOfPath(currentHeldProjectPath) !== null
   const heldTerminalAllowed = useTerminalAllowed(currentHeldProjectPath)
   const heldSessionId = currentHeldPanel ? panelSession(currentHeldPanel) : null
-  const heldBotMain = useSessionsStore((s) =>
-    (currentHeldPanel ? botOfPanel(currentHeldPanel) !== null : false) ||
-    (heldSessionId ? s.byId[heldSessionId]?.origin === 'bot_main' : false),
+  const heldBotMain = useSessionsStore(
+    (s) =>
+      (currentHeldPanel ? botOfPanel(currentHeldPanel) !== null : false) ||
+      (heldSessionId ? s.byId[heldSessionId]?.origin === 'bot_main' : false),
   )
   const heldPanelClosed = useViewStore((s) =>
     currentHeldPanel && currentHeldPanel !== panel
@@ -230,9 +230,10 @@ export function SidePanelArea({
   const rawPlacement = useViewStore((s) => s.terminalPlacement)
   const placement: TerminalPlacement = phone ? 'side' : rawPlacement
   const panelSessionId = panel ? panelSession(panel) : null
-  const panelBotMain = useSessionsStore((s) =>
-    (panel ? botOfPanel(panel) !== null : false) ||
-    (panelSessionId ? s.byId[panelSessionId]?.origin === 'bot_main' : false),
+  const panelBotMain = useSessionsStore(
+    (s) =>
+      (panel ? botOfPanel(panel) !== null : false) ||
+      (panelSessionId ? s.byId[panelSessionId]?.origin === 'bot_main' : false),
   )
   // Another host's project has its files, its artifacts and this computer's browser through its
   // connection, and its terminal while the host allows it.
@@ -604,10 +605,6 @@ export function SidePanelArea({
                           <SideChatPane key={renderPanel} sessionId={renderPanel} />
                         ) : held === 'artifacts' ? (
                           <ArtifactsListPane panel={renderPanel} projectPath={renderProjectPath} />
-                        ) : held === 'botTasks' ||
-                          held === 'botMemory' ||
-                          held === 'botWorkspace' ? (
-                          <BotSidePane kind={held} panel={renderPanel} />
                         ) : held === 'plugin' ? (
                           <PluginPane panel={renderPanel} projectPath={renderProjectPath} />
                         ) : (

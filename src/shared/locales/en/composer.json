@@ -324,7 +324,7 @@
     "sentAsLink": "{{agent}} doesn't take images. It gets a link to the file and may open it with its own tools.",
     "sentLinked": "Sent as a link to the file",
     "limit": "Only 20 attachments fit in one message",
-    "tooLarge": "These attachments are over 10 MB in all. Remove some to send.",
+    "tooLarge": "These attachments are over 20 MB in all. Remove some to send.",
     "announceAdded": "{{name}} attached",
     "announceRemoved": "{{name}} removed",
     "add": "Add files, photos or a folder",
@@ -388,6 +388,8 @@
     "files": "Files",
     "filesDisambiguated": "Files · Distinct folders highlighted",
     "usedDisambiguated": "Used in this session · Distinct folders highlighted",
+    "bots": "Bots",
+    "botsDirectHint": "Start with @ to hand off directly",
     "browserTabs": "Browser tabs",
     "folder": "Folder",
     "keysMove": "↑↓ to move",
@@ -547,5 +549,29 @@
     "cancel": "Cancel",
     "confirm": "Confirm and delegate",
     "confirmOnHost": "Delegate to {{host}}"
+  },
+  "providers": {
+    "officialGroup": "Official login",
+    "officialGroupWithPlan": "Official · {{plan}}",
+    "localGroupName": "{{name}} · Local proxy",
+    "notRunning": "Not running",
+    "reasoningTag": "Reasoning",
+    "routerModelDesc": "Router group · picked by {{name}}",
+    "routerModelCaption": "{{name}} · {{model}} · picks the model each turn",
+    "handoffInlineNote": "Hands off like switching agents: keeps conversation, rebuilds prompt cache",
+    "handoffCaption": "Hands off like switching agents",
+    "menuAction": "Manage model providers…",
+    "switchNotice": {
+      "title": "Next turn switches to {{target}}",
+      "sameProtocol": "Same-protocol switch takes effect on the next turn; prompt cache rebuilds from scratch.",
+      "thinkingFormat": "{{target}} cannot read reasoning blocks left by {{current}}. The next turn hands off like switching agents: the conversation stays, and prompt cache rebuilds from scratch.",
+      "protocol": "Different wire protocol. The next turn hands off like switching agents: the conversation stays, and prompt cache rebuilds from scratch.",
+      "officialBoundary": "Crossing between official login and a model provider hands off like switching agents: the conversation stays, and prompt cache rebuilds from scratch."
+    },
+    "downNotice": {
+      "localTitle": "{{provider}} isn’t running",
+      "localBody": "This session uses {{target}}, so messages can’t be sent right now. Start {{provider}} and try again, or switch to another model.",
+      "switchModel": "Switch model"
+    }
   }
 }

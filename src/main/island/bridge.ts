@@ -23,7 +23,7 @@ import {
   ISLAND_PROTOCOL,
   islandLine,
   LineReader,
-  parseIslandLine,
+  parseIslandLineResult,
   type AnswerResult,
   type ColorMode,
   type IslandHost,
@@ -115,6 +115,7 @@ export interface IslandBridgeDeps {
 
 export type IslandTarget =
   | { kind: 'session'; hostKey: string; sessionId: string }
+  | { kind: 'overview-request'; hostKey: string; sessionId: string; entryId: string }
   | { kind: 'task'; hostKey: string; taskId: string }
   | { kind: 'new-session' }
 
@@ -581,13 +582,22 @@ export class IslandBridge {
 
   private receive(helper: HelperProcess, line: string): void {
     if (this.helper !== helper) return
-    const message = parseIslandLine(line)
-    if (!message) {
-      this.badLine(helper, 'not a message main takes')
+    const parsed = parseIslandLineResult(line)
+    if (!parsed.ok) {
+      if (this.phase === 'running' && parsed.answerId) {
+        // Release the helper's pending lock when a malformed/oversized answer is rejected.
+        this.send({
+          type: 'answered',
+          id: parsed.answerId,
+          result: 'failed',
+          message: t('island.notWaiting'),
+        })
+      }
+      this.badLine(helper, parsed.reason)
       return
     }
     this.badLines = 0
-    this.handle(message)
+    this.handle(parsed.message)
   }
 
   private handle(message: IslandToMain): void {
@@ -678,7 +688,14 @@ export class IslandBridge {
     this.deps.open(
       owner.taskId !== undefined
         ? { kind: 'task', hostKey: owner.hostKey, taskId: owner.taskId }
-        : { kind: 'session', hostKey: owner.hostKey, sessionId: owner.sessionId },
+        : owner.decisionEntryId !== undefined
+          ? {
+              kind: 'overview-request',
+              hostKey: owner.hostKey,
+              sessionId: owner.sessionId,
+              entryId: owner.decisionEntryId,
+            }
+          : { kind: 'session', hostKey: owner.hostKey, sessionId: owner.sessionId },
     )
   }
 
@@ -705,15 +722,18 @@ export class IslandBridge {
     const sent = this.sent.requests.get(requestKey)
     const call = sent?.answers.get(optionId)
     if (!sent || !call) {
-      this.deps.log.warn('The island answered a request or option it was not sent')
+      this.deps.log.warn(
+        !sent
+          ? `The island answered a request it was not sent (key length ${requestKey.length})`
+          : `The island answered an option it was not sent (option "${optionId.slice(0, 32)}")`,
+      )
       reply({ result: 'failed', message: t('island.notWaiting') })
       return
     }
     const host = this.hosts.get(sent.hostKey)
-    const entryId = requestKey.slice(requestKey.lastIndexOf('#') + 1)
     const waiting = host?.feed.requests
       .get(sent.sessionId)
-      ?.requests.some((request) => request.entryId === entryId)
+      ?.requests.some((request) => request.entryId === sent.entryId)
     if (!host || !waiting) {
       reply({ result: 'elsewhere' })
       return
@@ -732,6 +752,7 @@ export class IslandBridge {
         host.feed.reread(sent.sessionId)
         reply({ result: 'elsewhere' })
       } else {
+        this.deps.log.warn(`Could not answer the island request: ${errorLog(error)}`)
         reply({ result: 'failed', message: errorText(error) })
       }
     } finally {
@@ -821,6 +842,7 @@ export class IslandBridge {
       options: feed.options,
       requests: feed.requests,
       tasks: feed.tasks,
+      botNames: feed.botNames,
     }))
   }
 
