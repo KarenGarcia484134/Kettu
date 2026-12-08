@@ -512,6 +512,9 @@
     "days": "{{count}} 天",
     "daysHours": "{{days}} 天 {{hours}} 小时"
   },
+  "running": {
+    "label": "正在运行"
+  },
   "pinned": {
     "label": "已置顶",
     "sortLabel": "已置顶排序方式"

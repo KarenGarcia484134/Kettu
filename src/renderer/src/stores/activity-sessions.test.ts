@@ -9,6 +9,7 @@ import {
   collectUnreadSessionIds,
   collectUnreadTaskIds,
   countActivitySessions,
+  runningSidebarItems,
 } from '@renderer/features/sidebar/activity-sessions'
 
 function makeProject(path: string, overrides: Partial<Project> = {}): Project {
@@ -292,5 +293,110 @@ describe('activityItems — Workflow 任务接入与统一状态统计 (#4225)',
       away: [remoteHostId],
     })
     expect(remoteAway.map((item) => item.id)).toEqual(['t-local'])
+  })
+})
+
+describe('runningSidebarItems — 侧边栏顶部正在运行分类', () => {
+  it('聚合运行中、启动中、等待审批与后台运行中的会话和任务，排除已完成与已中断，并按最后执行时间降序', () => {
+    const projectA = makeProject('/proj/a')
+    const projectB = makeProject('/proj/b')
+
+    const sWaiting = makeSummary('s-wait', {
+      projectPath: '/proj/a',
+      status: 'awaiting_permission',
+      permissionCount: 1,
+      updatedAt: 100,
+    })
+    const sRunning = makeSummary('s-run', {
+      projectPath: '/proj/b',
+      status: 'running',
+      updatedAt: 120,
+      turnStartedAt: 500,
+    })
+    const sStarting = makeSummary('s-start', {
+      projectPath: '/proj/a',
+      status: 'starting',
+      updatedAt: 250,
+    })
+    const sBg = makeSummary('s-bg', {
+      projectPath: '/proj/b',
+      status: 'ready',
+      updatedAt: 150,
+      stillRunning: { commands: 1, subagents: 0, reportsBack: false },
+    })
+    const sChildActiveParent = makeSummary('s-parent', {
+      projectPath: '/proj/a',
+      status: 'ready',
+      updatedAt: 50,
+    })
+    const sChildActive = makeSummary('s-child', {
+      projectPath: '/proj/a',
+      parentId: 's-parent',
+      status: 'running',
+      updatedAt: 400,
+    })
+    const sUnread = makeSummary('s-unread', {
+      projectPath: '/proj/a',
+      status: 'ready',
+      attention: 'unread',
+      updatedAt: 999,
+    })
+    const sInterrupted = makeSummary('s-interrupted', {
+      projectPath: '/proj/a',
+      status: 'ready',
+      updatedAt: 998,
+      interrupted: { at: 998, reason: 'restart' },
+    })
+    const taskRunning = makeTask('t-run', {
+      projectPath: '/proj/b',
+      updatedAt: 300,
+    })
+
+    const byId = Object.fromEntries(
+      [
+        sWaiting,
+        sRunning,
+        sStarting,
+        sBg,
+        sChildActiveParent,
+        sChildActive,
+        sUnread,
+        sInterrupted,
+      ].map((s) => [s.id, s]),
+    )
+    const items = runningSidebarItems(byId, { 't-run': taskRunning }, [projectA, projectB])
+
+    expect(items.map((i) => i.id)).toEqual([
+      's-run',
+      's-parent',
+      't-run',
+      's-start',
+      's-bg',
+      's-wait',
+    ])
+  })
+
+  it('父会话仍有后台任务运行且子会话留有中断标记时，仍归入 runningSidebarItems 而不被中断掩盖', () => {
+    const project = makeProject('/proj/a')
+    const parent = makeSummary('s-bg-parent', {
+      projectPath: '/proj/a',
+      status: 'ready',
+      updatedAt: 200,
+      stillRunning: { commands: 1, subagents: 0, reportsBack: false },
+    })
+    const interruptedChild = makeSummary('s-int-child', {
+      projectPath: '/proj/a',
+      parentId: 's-bg-parent',
+      status: 'ready',
+      updatedAt: 180,
+      interrupted: { at: 190, reason: 'restart' },
+    })
+
+    const items = runningSidebarItems(
+      { [parent.id]: parent, [interruptedChild.id]: interruptedChild },
+      {},
+      [project],
+    )
+    expect(items.map((item) => item.id)).toEqual(['s-bg-parent'])
   })
 })

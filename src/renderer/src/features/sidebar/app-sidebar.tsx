@@ -121,6 +121,7 @@ import { SignInAgentMark, SignInMarkStack } from './sign-in-mark'
 import { NoProjectMenuItems, PinnedSortMenuItems, ProjectMenuItems } from './project-menu'
 import { ProjectReposCard, ProjectRepoSummaryBadge } from './project-repos-card'
 import { RemoveProjectDialog } from './remove-project'
+import { RunningGroup } from './running-group'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
 import { collapsedFolderStatus, folderStatusText } from './folder-status'
@@ -227,6 +228,13 @@ export function SidebarList() {
           <ActivityView />
         ) : hosts ? (
           <>
+            <RunningGroup
+              projects={projects}
+              stop={stop}
+              hosts={hosts}
+              away={away}
+              onToggle={toggleGroup}
+            />
             <NeedsYouGroup hosts={hosts} away={away} />
             {/* 仅选中单台主机时，Bots 独立成组且项目区隐藏冗余主机头，直接回退为标准 Projects 分组。 */}
             {hosts.length === 1 && (
@@ -277,6 +285,7 @@ export function SidebarList() {
           </>
         ) : (
           <>
+            <RunningGroup projects={projects} stop={stop} onToggle={toggleGroup} />
             <BotsGroup />
             <PinnedGroup
               projects={visibleProjects}
@@ -710,7 +719,7 @@ function ProjectGroup({
   const limited = limitRows(rows, allShown, (row) => rowInSight(row, shownId))
   const toggle = () => toggleGroup(key)
   const groupStop = stop?.kind === 'group' && stop.key === key
-  const tabStopId = stop?.kind === 'session' ? stop.id : null
+  const tabStopId = stop?.kind === 'session' && !stop.inRunning ? stop.id : null
   const newLabel = project ? t('project.newSessionIn', { name }) : t('project.newSessionNoProject')
   const canStart = !project?.missing && !away
   const hasEndContent =
@@ -1029,16 +1038,18 @@ function GroupRow({
 
 /** The Tab stop as a string, which a selector can compare. */
 function tabStopKey(stop: SidebarTabStop | null): string {
-  return stop ? `${stop.kind}:${stop.kind === 'session' ? stop.id : stop.key}` : ''
+  if (!stop) return ''
+  if (stop.kind === 'group') return `group:${stop.key}`
+  return `${stop.inRunning ? 'running-session' : 'session'}:${stop.id}`
 }
 
 function tabStopOf(key: string): SidebarTabStop | null {
   const at = key.indexOf(':')
   if (at < 0) return null
+  const kind = key.slice(0, at)
   const value = key.slice(at + 1)
-  return key.slice(0, at) === 'session'
-    ? { kind: 'session', id: value }
-    : { kind: 'group', key: value }
+  if (kind === 'running-session') return { kind: 'session', id: value, inRunning: true }
+  return kind === 'session' ? { kind: 'session', id: value } : { kind: 'group', key: value }
 }
 
 /** `next`, with the nodes of rows that did not change kept from before, so those rows skip a render. */
@@ -1207,7 +1218,7 @@ function PinnedGroup({
   if (rows.length === 0 && folders.length === 0) return null
   const showHost = showsHostAcrossHosts(hosts)
   const toggle = () => toggleGroup(PINNED_GROUP)
-  const tabStopId = stop?.kind === 'session' ? stop.id : null
+  const tabStopId = stop?.kind === 'session' && !stop.inRunning ? stop.id : null
   const showSortControl = canSort && rows.length > 0
   const sortMenuItems =
     sortMounted || ctxMounted ? (

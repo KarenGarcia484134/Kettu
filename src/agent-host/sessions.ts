@@ -24454,6 +24454,7 @@ export class SessionManager {
           turnStartedAt: null,
           turnStartUsed: null,
           waitingBackground: false,
+          updatedAt: now,
         })
         this.persist(live)
         this.touch(live.id)

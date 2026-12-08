@@ -25,6 +25,7 @@ import {
   byActivity,
   hostGroup,
   hostOfSession,
+  isRunningSidebarNode,
   needsYouSummaries,
   needsYouTree,
   sidebarRows,
@@ -60,9 +61,12 @@ export function NeedsYouGroup({
   const summaries = useSessionsStore(useShallow((s) => needsYouSummaries(s.byId)))
   const shown = (host: string | null) =>
     hosts.includes(host) && !(host !== null && away.includes(host))
+  // Ordinary active workflow tasks and waiting user sessions already appear in the top RunningGroup;
+  // NeedsYouGroup keeps errored sessions and Bot approvals/errors without duplicating rows above it.
   const tasks = useTasksStore(
     useShallow((s) =>
       needingTasks(s.summaries).filter((task) => {
+        if (task.status === 'running') return false
         if (!shown(hostOfPath(task.projectPath))) return false
         const owner = findProjectForPath(projects, task.projectPath)
         return !(owner && isProjectArchived(owner))
@@ -74,10 +78,12 @@ export function NeedsYouGroup({
       sidebarRows(
         needsYouTree(Object.fromEntries(summaries.map((x) => [x.id, x]))).filter((node) => {
           const host = hostOfSession(node.summary)
+          const isBot = node.summary.origin === 'bot_main' || node.summary.origin === 'bot_work'
           return (
             hosts.includes(host) &&
             !(host !== null && away.includes(host)) &&
-            !isSessionInArchivedProject(node.summary, projects)
+            !isSessionInArchivedProject(node.summary, projects) &&
+            (isBot || (node.permissionCount === 0 && !isRunningSidebarNode(node)))
           )
         }),
         tasks,

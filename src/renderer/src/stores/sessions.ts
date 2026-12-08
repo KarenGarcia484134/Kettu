@@ -35,7 +35,7 @@ import {
   type PinnedFolder,
 } from './projects'
 import { listedTasks, needingTasks, pinnedTasks, startedSteps, taskExpanded } from './tasks'
-import { NO_PROJECT_GROUP, PINNED_GROUP, THIS_COMPUTER, type MainView } from './view'
+import { NO_PROJECT_GROUP, PINNED_GROUP, RUNNING_GROUP, THIS_COMPUTER, type MainView } from './view'
 
 interface SessionsStore {
   byId: Record<string, SessionSummary>
@@ -1060,6 +1060,8 @@ export interface SessionNode {
   /** Whether this session or one of its sub-sessions is running; sub-agents run on its badge. */
   running: boolean
   /** The same two for the row alone, with its sub-agents' requests but not its sub-sessions'. */
+  /** All non-archived descendants' and own latest execution timestamp, computed in buildTree. */
+  lastExecutedAt?: number
   own: { permissionCount: number; running: boolean }
 }
 
@@ -1074,6 +1076,70 @@ export function hostOfSession(summary: Pick<SessionSummary, 'projectPath'>): str
  * and archived sessions are listed elsewhere, with their sub-sessions. Routine runs keep their own
  * lists.
  */
+export function sessionLastExecutedAt(summary: SessionSummary): number {
+  return Math.max(summary.updatedAt, summary.turnStartedAt ?? 0, summary.lastTurn?.endedAt ?? 0)
+}
+
+export function nodeLastExecutedAt(node: SessionNode): number {
+  let latest = Math.max(node.lastExecutedAt ?? 0, sessionLastExecutedAt(node.summary))
+  for (const agent of node.subagents) {
+    if (agent.archivedAt != null) continue
+    latest = Math.max(latest, sessionLastExecutedAt(agent))
+  }
+  for (const child of node.children) {
+    if (child.summary.archivedAt != null) continue
+    latest = Math.max(latest, nodeLastExecutedAt(child))
+  }
+  return latest
+}
+
+/** Whether a single non-archived session summary is actively running, waiting on user approval, or running background work. */
+export function isRunningSidebarSummary(summary: SessionSummary): boolean {
+  if (summary.archivedAt != null) return false
+  return (
+    summary.permissionCount > 0 ||
+    summary.attention === 'permission' ||
+    summary.status === 'awaiting_permission' ||
+    summary.status === 'starting' ||
+    isActivelyRunning(summary) ||
+    isWaitingBackground(summary) ||
+    Boolean(summary.stillRunning)
+  )
+}
+
+/** Whether a top-level session node (or any non-archived sub-agent/child under it) belongs in the sidebar Running group. */
+export function isRunningSidebarNode(node: SessionNode): boolean {
+  if (node.summary.archivedAt != null) return false
+  if (isRunningSidebarSummary(node.summary)) return true
+  if (node.subagents.some((agent) => isRunningSidebarSummary(agent))) return true
+  return node.children.some((child) => isRunningSidebarNode(child))
+}
+
+/** Whether a non-archived workflow task belongs in the sidebar Running group. */
+export function isRunningSidebarTask(
+  task: TaskSummary,
+  byId: Record<string, SessionSummary>,
+): boolean {
+  if (task.archivedAt !== null || task.status !== 'running') return false
+  if (task.needsYou || task.error || task.running) return true
+  const stepIds = new Set<string>()
+  for (const step of task.steps) {
+    if (step.state === 'running' || step.state === 'needs_you' || step.state === 'error') {
+      return true
+    }
+    if (step.sessionId) stepIds.add(step.sessionId)
+  }
+  let hasInterruptedStep = false
+  for (const id of stepIds) {
+    const summary = byId[id]
+    if (!summary || summary.archivedAt != null) continue
+    if (isRunningSidebarSummary(summary)) return true
+    if (summary.interrupted != null) hasInterruptedStep = true
+  }
+  // Keep running tasks visible during step handoffs unless they only hold interrupted steps.
+  return !hasInterruptedStep
+}
+
 export function sessionTree(
   byId: Record<string, SessionSummary>,
   projectPath: string | null,
@@ -1088,7 +1154,7 @@ export function sessionTree(
         index.scratchByHost.get(hostId) ?? EMPTY_SUMMARIES,
         (s) => listedOrigin(s) && s.scratch && hostOfSession(s) === hostId,
         (s) => !s.pinnedAt && !s.archivedAt,
-      ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+      ).sort((a, b) => nodeLastExecutedAt(b) - nodeLastExecutedAt(a))
       index.scratchTrees.set(hostId, cached)
     }
     return cached
@@ -1100,7 +1166,7 @@ export function sessionTree(
       index.byProject.get(projectPath) ?? EMPTY_SUMMARIES,
       (s) => listedOrigin(s) && s.projectPath === projectPath,
       (s) => !s.pinnedAt && !s.archivedAt,
-    ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+    ).sort((a, b) => nodeLastExecutedAt(b) - nodeLastExecutedAt(a))
     index.projectTrees.set(projectPath, cached)
   }
   return cached
@@ -1134,7 +1200,7 @@ export function projectSessionTree(
             (findProjectForPath(allProjects, s.projectPath)?.path ?? project.path) ===
               project.path))),
     (s) => !s.pinnedAt && !s.archivedAt,
-  ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+  ).sort((a, b) => nodeLastExecutedAt(b) - nodeLastExecutedAt(a))
 }
 
 /**
@@ -1167,7 +1233,7 @@ export function groupSessionTree(
       ? (s) => listedOrigin(s) && s.scratch && hostOfSession(s) === hostId
       : (s) => listedOrigin(s) && s.projectPath === path,
     (s) => !s.pinnedAt && !s.archivedAt,
-  ).sort((a, b) => b.summary.updatedAt - a.summary.updatedAt)
+  ).sort((a, b) => nodeLastExecutedAt(b) - nodeLastExecutedAt(a))
 }
 
 /** The pinned sessions across the projects as trees, in the order they were pinned. */
@@ -1397,6 +1463,16 @@ function buildTree(
         child.origin === 'subagent' ? n + child.permissionCount + agentWaits(child.id) : n,
       0,
     )
+  // Latest execution timestamp across a session and any nested sub-agents beneath it.
+  const agentLatest = (id: string, seen = new Set<string>()): number => {
+    let latest = 0
+    for (const child of children.get(id) ?? []) {
+      if (child.origin !== 'subagent' || seen.has(child.id)) continue
+      seen.add(child.id)
+      latest = Math.max(latest, sessionLastExecutedAt(child), agentLatest(child.id, seen))
+    }
+    return latest
+  }
   // Sub-sessions at any depth, sub-agents' included, as one level.
   const subSessions = (id: string): SessionSummary[] =>
     kids(id).flatMap((child) =>
@@ -1407,12 +1483,17 @@ function buildTree(
       permissionCount: summary.permissionCount + agentWaits(summary.id),
       running: isActive(summary),
     }
+    let lastExecutedAt = Math.max(sessionLastExecutedAt(summary), agentLatest(summary.id))
+    for (const child of nested) {
+      lastExecutedAt = Math.max(lastExecutedAt, child.lastExecutedAt ?? sessionLastExecutedAt(child.summary))
+    }
     return {
       summary,
       children: nested,
       subagents: kids(summary.id).filter((child) => child.origin === 'subagent'),
       permissionCount: own.permissionCount + nested.reduce((n, k) => n + k.permissionCount, 0),
       running: own.running || nested.some((k) => k.running),
+      lastExecutedAt,
       own,
     }
   }
@@ -1450,6 +1531,7 @@ function sameNode(a: SessionNode, b: SessionNode): boolean {
     a.summary === b.summary &&
     a.permissionCount === b.permissionCount &&
     a.running === b.running &&
+    a.lastExecutedAt === b.lastExecutedAt &&
     a.own.permissionCount === b.own.permissionCount &&
     a.own.running === b.own.running &&
     a.subagents.length === b.subagents.length &&
@@ -1508,8 +1590,8 @@ export const byPin = (row: SidebarRow): number => rowPinnedAt(row)
 
 function rowUpdatedAt(row: SidebarRow): number {
   return row.kind === 'session'
-    ? row.node.summary.updatedAt
-    : Math.max(row.task.updatedAt, row.origin?.summary.updatedAt ?? 0)
+    ? nodeLastExecutedAt(row.node)
+    : Math.max(row.task.updatedAt, row.origin ? nodeLastExecutedAt(row.origin) : 0)
 }
 
 function rowCreatedAt(row: SidebarRow): number {
@@ -1661,7 +1743,9 @@ function hasHostHeadings(view: SidebarView): boolean {
 }
 
 /** The list's one Tab stop: a row by its id, as `visibleOrder` names it, or a group's header. */
-export type SidebarTabStop = { kind: 'session'; id: string } | { kind: 'group'; key: string }
+export type SidebarTabStop =
+  | { kind: 'session'; id: string; inRunning?: true }
+  | { kind: 'group'; key: string }
 
 /**
  * The rows the sidebar lists, in its order: Pinned, then No project's, then each project's. A
@@ -1728,12 +1812,55 @@ export function visibleOrder(
         )
   const folderRows = (folder: PinnedFolder): string[] =>
     folder.project ? projectRows(folder.project) : noProjectRows(folder.hostId)
+  const runningNodes = activeActivityTree(byId).filter(
+    (node) => shown(node) && reachable(node.summary.projectPath) && isRunningSidebarNode(node),
+  )
+  const runningTasks = Object.values(tasks).filter(
+    (task) => shownTask(task) && reachable(task.projectPath) && isRunningSidebarTask(task, byId),
+  )
+  const runningOrder = view.collapsedProjects[RUNNING_GROUP]
+    ? []
+    : [
+        ...runningNodes.map((node) => ({
+          ids: flattenTree([node], expanded),
+          id: node.summary.id,
+          at: nodeLastExecutedAt(node),
+        })),
+        ...runningTasks.map((task) => {
+          let at = task.updatedAt
+          const seenSteps = new Set<string>()
+          for (const step of task.steps) {
+            if (!step.sessionId || seenSteps.has(step.sessionId)) continue
+            seenSteps.add(step.sessionId)
+            const s = byId[step.sessionId]
+            if (s && s.archivedAt == null) at = Math.max(at, sessionLastExecutedAt(s))
+          }
+          for (const s of Object.values(byId)) {
+            if (s.task?.taskId === task.id && s.archivedAt == null && !seenSteps.has(s.id)) {
+              at = Math.max(at, sessionLastExecutedAt(s))
+            }
+          }
+          return { ids: [task.id], id: task.id, at }
+        }),
+      ]
+        .sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .flatMap((entry) => entry.ids)
   const order = [
+    ...runningOrder,
     ...(view.hosts
       ? flatten(
           sidebarRows(
-            needsYouTree(byId).filter((n) => shown(n) && reachable(n.summary.projectPath)),
-            needingTasks(tasks).filter((t) => shownTask(t) && reachable(t.projectPath)),
+            needsYouTree(byId).filter((n) => {
+              const isBot = n.summary.origin === 'bot_main' || n.summary.origin === 'bot_work'
+              return (
+                shown(n) &&
+                reachable(n.summary.projectPath) &&
+                (isBot || (n.permissionCount === 0 && !isRunningSidebarNode(n)))
+              )
+            }),
+            needingTasks(tasks).filter(
+              (t) => t.status !== 'running' && shownTask(t) && reachable(t.projectPath),
+            ),
             byActivity,
           ),
           false,
@@ -1819,22 +1946,13 @@ export function sidebarTabStop(
   tasks: Record<string, TaskSummary> = {},
   noProjects: Readonly<Record<string, NoProject>> = {},
 ): SidebarTabStop | null {
-  if (
-    view.main.kind === 'session' &&
-    isFastVisibleSession(view, byId, projects, tasks, noProjects, view.main.sessionId)
-  ) {
-    return { kind: 'session', id: view.main.sessionId }
-  }
-  const order = visibleOrder(view, byId, projects, tasks, noProjects)
   const front =
     view.main.kind === 'session'
       ? view.main.sessionId
       : view.main.kind === 'task'
         ? view.main.taskId
         : null
-  if (front !== null && order.includes(front)) return { kind: 'session', id: front }
   const hosts = view.hosts ?? [null]
-  const visibleProjects = activeProjects(projects)
   const isArchivedPath = (path: string) => {
     const owner = findProjectForPath(projects, path)
     return owner !== undefined && isProjectArchived(owner)
@@ -1844,6 +1962,47 @@ export function sidebarTabStop(
     !isSessionInArchivedProject(node.summary, projects)
   const shownTask = (task: TaskSummary) =>
     hosts.includes(hostOfPath(task.projectPath)) && !isArchivedPath(task.projectPath)
+  const reachable = (path: string) => !view.away?.includes(hostOfPath(path) ?? '')
+  if (front !== null && !view.collapsedProjects[RUNNING_GROUP]) {
+    const inRunning =
+      view.main.kind === 'session'
+        ? activeActivityTree(byId).some(
+            (node) =>
+              shown(node) &&
+              reachable(node.summary.projectPath) &&
+              isRunningSidebarNode(node) &&
+              flattenTree([node], (id) => view.expandedParents[id] ?? false).includes(front),
+          )
+        : (() => {
+            const task = tasks[front]
+            return (
+              task !== undefined &&
+              shownTask(task) &&
+              reachable(task.projectPath) &&
+              isRunningSidebarTask(task, byId)
+            )
+          })()
+    if (inRunning) return { kind: 'session', id: front, inRunning: true }
+  }
+  if (
+    view.main.kind === 'session' &&
+    isFastVisibleSession(view, byId, projects, tasks, noProjects, view.main.sessionId)
+  ) {
+    return { kind: 'session', id: view.main.sessionId }
+  }
+  const order = visibleOrder(view, byId, projects, tasks, noProjects)
+  if (front !== null && order.includes(front)) return { kind: 'session', id: front }
+  const visibleProjects = activeProjects(projects)
+  if (
+    activeActivityTree(byId).some(
+      (node) => shown(node) && reachable(node.summary.projectPath) && isRunningSidebarNode(node),
+    ) ||
+    Object.values(tasks).some(
+      (task) => shownTask(task) && reachable(task.projectPath) && isRunningSidebarTask(task, byId),
+    )
+  ) {
+    return { kind: 'group', key: RUNNING_GROUP }
+  }
   // A pinned No project shows only while it has sessions; a pinned project shows without.
   if (
     pinnedFolders(visibleProjects, noProjects, hosts).some(

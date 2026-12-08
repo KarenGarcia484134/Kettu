@@ -560,6 +560,9 @@
     "days": "{{count}}d",
     "daysHours": "{{days}}d {{hours}}h"
   },
+  "running": {
+    "label": "Running"
+  },
   "pinned": {
     "label": "Pinned",
     "sortLabel": "Sort pinned items"

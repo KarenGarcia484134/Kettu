@@ -179,9 +179,10 @@ export interface Step {
   at: number
 }
 
-// The No project and Pinned groups' keys in `collapsedProjects`, which no folder's path can take.
+// The No project, Pinned and Running groups' keys in `collapsedProjects`, which no folder's path can take.
 export const NO_PROJECT_GROUP = 'no-project'
 export const PINNED_GROUP = 'pinned'
+export const RUNNING_GROUP = 'running'
 
 /** This computer as the host the sidebar is narrowed to, which has no id of its own. */
 export const THIS_COMPUTER = 'this-computer'

@@ -11,7 +11,13 @@ import {
   isProjectArchived,
   isSessionInArchivedProject,
 } from '@renderer/stores/projects'
-import { activeActivityTree, hostOfSession, type SessionNode } from '@renderer/stores/sessions'
+import {
+  activeActivityTree,
+  hostOfSession,
+  nodeLastExecutedAt,
+  sessionLastExecutedAt,
+  type SessionNode,
+} from '@renderer/stores/sessions'
 import { rowStatus, type RowStatus } from './row-status'
 
 /**
@@ -92,11 +98,11 @@ function hasRunningSubagent(node: SessionNode): boolean {
 }
 
 function activeUpdatedAt(node: SessionNode): number {
-  let latest = Math.max(node.summary.updatedAt, node.summary.interrupted?.at ?? 0)
+  let latest = Math.max(nodeLastExecutedAt(node), node.summary.interrupted?.at ?? 0)
   for (const child of node.children) {
     if (child.summary.archivedAt != null) continue
-    const childLatest = Math.max(child.summary.updatedAt, child.summary.interrupted?.at ?? 0)
-    if (childLatest > latest) latest = childLatest
+    const childInterrupted = child.summary.interrupted?.at ?? 0
+    if (childInterrupted > latest) latest = childInterrupted
   }
   return latest
 }
@@ -138,10 +144,26 @@ function isTaskInArchivedProject(task: TaskSummary, projects: readonly Project[]
   return project !== undefined && isProjectArchived(project)
 }
 
+/** 一次性按 taskId 索引所有未归档步骤会话，避免每个任务重复遍历完整会话表。 */
+function indexTaskStepSessions(
+  byId: Record<string, SessionSummary>,
+): Map<string, SessionSummary[]> {
+  const byTask = new Map<string, SessionSummary[]>()
+  for (const summary of Object.values(byId)) {
+    const taskId = summary.task?.taskId
+    if (!taskId || summary.archivedAt != null) continue
+    let list = byTask.get(taskId)
+    if (!list) byTask.set(taskId, (list = []))
+    list.push(summary)
+  }
+  return byTask
+}
+
 /** 收集与该 Workflow 任务关联的所有未归档步骤会话（按 sessionId 去重）。 */
 function collectTaskStepSessions(
   task: TaskSummary,
   byId: Record<string, SessionSummary>,
+  sessionsByTaskId: ReadonlyMap<string, readonly SessionSummary[]>,
 ): SessionSummary[] {
   const seen = new Set<string>()
   const sessions: SessionSummary[] = []
@@ -153,8 +175,8 @@ function collectTaskStepSessions(
       sessions.push(summary)
     }
   }
-  for (const summary of Object.values(byId)) {
-    if (summary.task?.taskId === task.id && summary.archivedAt == null && !seen.has(summary.id)) {
+  for (const summary of sessionsByTaskId.get(task.id) ?? []) {
+    if (!seen.has(summary.id)) {
       seen.add(summary.id)
       sessions.push(summary)
     }
@@ -166,7 +188,7 @@ function collectTaskStepSessions(
 function activeTaskUpdatedAt(task: TaskSummary, stepSessions: readonly SessionSummary[]): number {
   let latest = task.updatedAt
   for (const session of stepSessions) {
-    const at = Math.max(session.updatedAt, session.interrupted?.at ?? 0)
+    const at = Math.max(sessionLastExecutedAt(session), session.interrupted?.at ?? 0)
     if (at > latest) latest = at
   }
   return latest
@@ -383,14 +405,18 @@ export function activityItems(
 
   const taskItems: ActivityTask[] = []
   const claimedStepSessionIds = new Set<string>()
-
-  for (const task of Object.values(tasks)) {
+  const candidateTasks = Object.values(tasks).filter((task) => {
+    if (task.archivedAt !== null) return false
     const hostId = options?.taskHosts?.[task.id] ?? hostOfPath(task.projectPath)
-    if (hosts ? !hosts.includes(hostId) : hostId !== null) continue
-    if (hostId !== null && away.includes(hostId)) continue
-    if (isTaskInArchivedProject(task, projects)) continue
+    if (hosts ? !hosts.includes(hostId) : hostId !== null) return false
+    if (hostId !== null && away.includes(hostId)) return false
+    return !isTaskInArchivedProject(task, projects)
+  })
+  const sessionsByTaskId = candidateTasks.length > 0 ? indexTaskStepSessions(byId) : null
 
-    const stepSessions = collectTaskStepSessions(task, byId)
+  for (const task of candidateTasks) {
+    const hostId = options?.taskHosts?.[task.id] ?? hostOfPath(task.projectPath)
+    const stepSessions = collectTaskStepSessions(task, byId, sessionsByTaskId!)
     for (const stepSession of stepSessions) {
       claimedStepSessionIds.add(stepSession.id)
     }
@@ -423,6 +449,39 @@ export function activityItems(
       b.updatedAt - a.updatedAt ||
       (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   )
+}
+
+/** Whether an activity bucket belongs to the sidebar's top Running group. */
+export function isRunningSidebarBucket(bucket: ActivityBucket): boolean {
+  return bucket === 'waiting' || bucket === 'running' || bucket === 'background'
+}
+
+/**
+ * Selects non-archived active items (running, starting, waiting for approval, or running in the
+ * background) for the sidebar's top Running group, ordered by last execution time descending.
+ */
+export function runningSidebarItems(
+  byId: Record<string, SessionSummary>,
+  tasks: Record<string, TaskSummary>,
+  projects: readonly Project[],
+  options?: {
+    hosts?: readonly (string | null)[] | null
+    away?: readonly string[]
+    taskHosts?: Record<string, string | null>
+  },
+): ActivityItem[] {
+  const activeTasks: Record<string, TaskSummary> = {}
+  for (const [id, task] of Object.entries(tasks)) {
+    if (task.archivedAt === null && task.status === 'running') activeTasks[id] = task
+  }
+  return activityItems(byId, activeTasks, projects, options)
+    .filter(
+      (item) =>
+        isRunningSidebarBucket(item.bucket) ||
+        (item.kind === 'session' &&
+          (item.status.background !== null || hasRunningSubagent(item.node))),
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
 
 /** Collects all non-archived unread session IDs (top-level, sub-sessions, and task step sessions) across `items`. */
