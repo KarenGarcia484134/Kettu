@@ -31,8 +31,8 @@ import {
 import { messageStream, RpcClosed, RpcError, RpcPeer } from '../codex/rpc'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
-import type { MapperContext, MapperOutput } from '../session-updates'
-import { SessionMapper, tokenTotals } from './mapper'
+import { toolEntryId, type MapperContext, type MapperOutput } from '../session-updates'
+import { mcpTool, SessionMapper, tokenTotals } from './mapper'
 import { configOptions, currentModel, settingsChange, type Choices } from './options'
 import {
   ERROR,
@@ -149,10 +149,20 @@ export function promptParts(blocks: readonly PromptBlock[]): Omit<PromptParams, 
         else text.push(block.uri)
         break
       }
+      case 'audio': {
+        const file = block.uri ? fileOf(block.uri) : null
+        if (file) files.push(file)
+        break
+      }
       case 'resource':
-        text.push(
-          `<file_content path="${fileOf(block.resource.uri) ?? block.resource.uri}">\n${block.resource.text}\n</file_content>`,
-        )
+        if ('text' in block.resource) {
+          text.push(
+            `<file_content path="${fileOf(block.resource.uri) ?? block.resource.uri}">\n${block.resource.text}\n</file_content>`,
+          )
+        } else {
+          const file = fileOf(block.resource.uri)
+          if (file) files.push(file)
+        }
         break
     }
   }
@@ -660,11 +670,14 @@ export class ClineConnection implements AgentConnection {
     return { stopReason: stopReason(result.finishReason), tokens: null, models: [] }
   }
 
-  async collect(sessionId: string, text: string): Promise<string[]> {
+  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
     const texts: string[] = []
     this.collectors.set(sessionId, texts)
     try {
-      await this.prompt(sessionId, [{ type: 'text', text }])
+      await this.prompt(
+        sessionId,
+        typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt,
+      )
     } finally {
       this.collectors.delete(sessionId)
     }
@@ -799,21 +812,28 @@ export class ClineConnection implements AgentConnection {
     if (!session || !target) return { approved: false }
     const asking = this.asking(session, signal)
     try {
+      const mcpOrigin = mcpTool(params.toolName)
+      const ctx = target.context()
+      const output = session.mapper.announce(params.toolCallId, params.toolName, params.input, ctx)
       const answer = await target.requestPermission(
         {
           toolCallId: params.toolCallId,
-          toolEntryId: `t:${params.toolCallId}`,
-          output: session.mapper.announce(
-            params.toolCallId,
-            params.toolName,
-            params.input,
-            target.context(),
-          ),
+          toolEntryId: toolEntryId(ctx, params.toolCallId),
+          output,
           options: [
             { id: OPTION.allow, name: t('permission.allowOnce'), kind: 'allow_once' },
             { id: OPTION.always, name: t('cline.permission.allowAlways'), kind: 'allow_always' },
             { id: OPTION.reject, name: t('dsh.permission.reject'), kind: 'reject_once' },
           ],
+          ...(mcpOrigin
+            ? {
+                mcpTool: {
+                  server: mcpOrigin.server,
+                  tool: mcpOrigin.tool,
+                  rawInput: params.input,
+                },
+              }
+            : {}),
         },
         asking.signal,
       )
@@ -836,7 +856,7 @@ export class ClineConnection implements AgentConnection {
       const answer = await target.requestPermission(
         {
           toolCallId: params.toolCallId,
-          toolEntryId: `t:${params.toolCallId}`,
+          toolEntryId: toolEntryId(target.context(), params.toolCallId),
           output: { patches: [], effects: [] },
           options: [
             ...params.options.map((option, index) => ({

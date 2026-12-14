@@ -24,7 +24,7 @@ import {
   type SignInClient,
 } from '../connection'
 import type { HostedContext } from '../driver'
-import { getEnv } from '../find-command'
+import { deleteEnv, getEnv, type Env } from '../find-command'
 import { t } from '../i18n'
 import {
   formatZCodeError,
@@ -35,12 +35,15 @@ import {
   zcodeProviderForMethod,
 } from './auth'
 import {
+  ZCODE_PERSONAL_PROVIDER_CONFIG_VAR,
   applyZCodeEnvCompat,
   ensureZCodeIsolatedSecret,
   inspectZCodeSignIn,
+  isZCodeIsolatedDir,
   readZCodeModelCatalog,
   zcodeAccountCacheFile,
   zcodeCredentialsFile,
+  zcodeProviderConfigFile,
 } from './credentials'
 import { ZCodeTurnMapper } from './mapper'
 
@@ -107,9 +110,14 @@ async function materializePrompt(
       case 'text':
         if (block.text.length > 0) parts.push(block.text)
         break
+      case 'audio':
+        if (block.uri) parts.push(block.uri)
+        break
       case 'resource':
-        if (block.resource.text.length > 0) {
+        if ('text' in block.resource && block.resource.text.length > 0) {
           parts.push(`--- ${block.resource.uri} ---\n${block.resource.text}`)
+        } else if (!('text' in block.resource)) {
+          parts.push(block.resource.uri)
         }
         break
       case 'resource_link':
@@ -190,8 +198,43 @@ export class ZCodeConnection implements AgentConnection {
     const command = this.context.currentCli
       ? await this.context.currentCli(this.context.spec.command)
       : this.context.spec.command
-    // 若 spec.command 是 node runner（例如运行 zcode.cjs / zcode.mjs），保留其入口参数。
+    // 若 spec.command 是 node / Electron runner（例如运行 zcode.cjs / zcode.mjs），保留其入口参数。
     return { command, baseArgs: this.context.spec.args }
+  }
+
+  /**
+   * 构造子进程启动环境变量：合并探测得到的 `spec.env`（如 ZCode Desktop 自带 CLI 所需的
+   * `ELECTRON_RUN_AS_NODE=1` 与内置/个人 provider config 路径）和实例自身 `context.env`，
+   * 同时确保多账号隔离实例不串用默认主目录的 `provider_config.json`。
+   */
+  private launchEnv(): Env {
+    const specEnv = this.context.spec.env ?? {}
+    const merged: Env = { ...specEnv, ...this.context.env }
+    // ZCode Desktop 自带 CLI 必须保留 Electron Node 运行时标志，避免意外拉起桌面 GUI 窗口。
+    const specElectronAsNode = getEnv(specEnv, 'ELECTRON_RUN_AS_NODE', this.platform)?.trim()
+    if (specElectronAsNode) {
+      deleteEnv(merged, 'ELECTRON_RUN_AS_NODE', this.platform)
+      merged.ELECTRON_RUN_AS_NODE = specElectronAsNode
+    }
+    const explicitPersonal = getEnv(
+      this.context.env,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_VAR,
+      this.platform,
+    )?.trim()
+    const specPersonal = getEnv(specEnv, ZCODE_PERSONAL_PROVIDER_CONFIG_VAR, this.platform)?.trim()
+    if (
+      !explicitPersonal &&
+      specPersonal &&
+      isZCodeIsolatedDir(this.context.env, this.home, this.platform)
+    ) {
+      deleteEnv(merged, ZCODE_PERSONAL_PROVIDER_CONFIG_VAR, this.platform)
+      merged[ZCODE_PERSONAL_PROVIDER_CONFIG_VAR] = zcodeProviderConfigFile(
+        this.context.env,
+        this.home,
+        this.platform,
+      )
+    }
+    return applyZCodeEnvCompat(merged, this.platform)
   }
 
   private async buildConfig(mode: ZCodeMode): Promise<ConfigOption[]> {
@@ -283,7 +326,7 @@ export class ZCodeConnection implements AgentConnection {
       command,
       baseArgs,
       provider,
-      env: this.context.env,
+      env: this.launchEnv(),
       platform: this.platform,
       home: this.home,
       cacheFile: this.cacheFile,
@@ -300,7 +343,7 @@ export class ZCodeConnection implements AgentConnection {
     await runZCodeLogout({
       command,
       baseArgs,
-      env: this.context.env,
+      env: this.launchEnv(),
       platform: this.platform,
       home: this.home,
       cacheFile: this.cacheFile,
@@ -430,7 +473,7 @@ export class ZCodeConnection implements AgentConnection {
         platform: this.platform,
       })
       const { command, baseArgs } = await this.resolveProgram()
-      const env = applyZCodeEnvCompat(this.context.env, this.platform)
+      const env = this.launchEnv()
       const args = [
         ...baseArgs,
         '--prompt',
@@ -453,6 +496,7 @@ export class ZCodeConnection implements AgentConnection {
       const mapper = new ZCodeTurnMapper()
       const target = this.targets.get(sessionId)
       let stdoutBuffer = ''
+      let nonJsonStdout = ''
       let stderr = ''
 
       const processLine = (rawLine: string): void => {
@@ -462,6 +506,7 @@ export class ZCodeConnection implements AgentConnection {
         try {
           parsed = JSON.parse(line)
         } catch {
+          nonJsonStdout += `${line}\n`
           return
         }
         this.context.hooks.traffic('in', parsed)
@@ -522,7 +567,13 @@ export class ZCodeConnection implements AgentConnection {
         return { stopReason: 'cancelled', tokens: mapper.finalTokens, models: [] }
       }
 
-      const failureText = mapper.error ?? (exitCode !== 0 ? stderr.trim() : null)
+      const failureText =
+        mapper.error ??
+        (exitCode !== 0
+          ? stderr.trim() ||
+            nonJsonStdout.trim() ||
+            `zcode exited with code ${exitCode ?? 'unknown'}`
+          : null)
       if (failureText) {
         if (isZCodeAuthError(failureText)) {
           this.context.hooks.authState?.('unauthenticated')
@@ -544,50 +595,74 @@ export class ZCodeConnection implements AgentConnection {
     }
   }
 
-  async collect(sessionId: string, text: string): Promise<string[]> {
+  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
     this.assertOpen()
     const session = this.sessions.get(sessionId)
     if (!session) return []
-    const { command, baseArgs } = await this.resolveProgram()
-    const env = applyZCodeEnvCompat(this.context.env, this.platform)
-    const args = [
-      ...baseArgs,
-      '--prompt',
-      text,
-      '--cwd',
-      session.cwd,
-      '--mode',
-      'plan',
-      '--json',
-      '--no-color',
-    ]
-    if (session.remoteSessionId) args.push('--resume', session.remoteSessionId)
-    let stdout = ''
-    await new Promise<void>((resolve, reject) => {
-      const child = this.context.spawn({ command, args, cwd: session.cwd, env })
-      child.stdin?.end()
-      child.stdout?.on('data', (chunk: Buffer | string) => {
-        stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-      })
-      child.once('error', reject)
-      child.once('close', (code) => {
-        if (code === 0) resolve()
-        else
-          reject(
-            new AgentRequestError('agent_error', `zcode exited with code ${code ?? 'unknown'}`),
-          )
-      })
-    })
+    const blocks: readonly PromptBlock[] =
+      typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt
+    const materialized = await materializePrompt(blocks)
     try {
-      const parsed = JSON.parse(stdout.trim()) as { response?: unknown; sessionId?: unknown }
-      if (typeof parsed.sessionId === 'string' && parsed.sessionId) {
-        session.remoteSessionId = parsed.sessionId
+      if (!materialized.text) return []
+      const { command, baseArgs } = await this.resolveProgram()
+      const env = this.launchEnv()
+      const args = [
+        ...baseArgs,
+        '--prompt',
+        materialized.text,
+        '--cwd',
+        session.cwd,
+        '--mode',
+        'plan',
+        '--json',
+        '--no-color',
+      ]
+      if (session.remoteSessionId) args.push('--resume', session.remoteSessionId)
+      for (const file of materialized.attachFiles) {
+        args.push('--attach', file)
       }
-      return typeof parsed.response === 'string' && parsed.response.trim()
-        ? [parsed.response.trim()]
-        : []
-    } catch {
-      return stdout.trim() ? [stdout.trim()] : []
+      let stdout = ''
+      let stderr = ''
+      await new Promise<void>((resolve, reject) => {
+        const child = this.context.spawn({ command, args, cwd: session.cwd, env })
+        child.stdin?.end()
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+        })
+        child.stderr?.on('data', (chunk: Buffer | string) => {
+          stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+        })
+        child.once('error', (error) => {
+          reject(new AgentRequestError('agent_error', formatZCodeError(error.message)))
+        })
+        child.once('close', (code) => {
+          if (code === 0) {
+            resolve()
+            return
+          }
+          const detail =
+            stderr.trim() || stdout.trim() || `zcode exited with code ${code ?? 'unknown'}`
+          if (isZCodeAuthError(detail)) {
+            this.context.hooks.authState?.('unauthenticated')
+            reject(new AgentRequestError('auth_required', formatZCodeError(detail)))
+            return
+          }
+          reject(new AgentRequestError('agent_error', formatZCodeError(detail)))
+        })
+      })
+      try {
+        const parsed = JSON.parse(stdout.trim()) as { response?: unknown; sessionId?: unknown }
+        if (typeof parsed.sessionId === 'string' && parsed.sessionId) {
+          session.remoteSessionId = parsed.sessionId
+        }
+        return typeof parsed.response === 'string' && parsed.response.trim()
+          ? [parsed.response.trim()]
+          : []
+      } catch {
+        return stdout.trim() ? [stdout.trim()] : []
+      }
+    } finally {
+      await materialized.cleanup()
     }
   }
 

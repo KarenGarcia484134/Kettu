@@ -53,13 +53,13 @@ export function TaskCrumbLink({ task }: { task: TaskSummary }) {
               variant="quiet"
               size="compact"
               aria-label={label}
-              className="ks-crumb h-6.5 min-w-16 shrink-1000 gap-1.5 pr-2 pl-1 font-normal"
+              className="ks-crumb h-6.5 min-w-16 shrink-1000 justify-start gap-1.5 pr-2 pl-1 font-normal"
               onClick={() => backTo({ kind: 'task', taskId: task.id }, () => openTask(task.id))}
             />
           }
         >
-          <TaskRing task={task} size={15} />
-          <span className="ks-crumb__label max-w-40 truncate">{task.title}</span>
+          <TaskRing task={task} size={15} className="shrink-0" />
+          <span className="ks-crumb__label min-w-0 max-w-40 truncate">{task.title}</span>
         </TooltipTrigger>
         <TooltipContent>{label}</TooltipContent>
       </Tooltip>
@@ -111,7 +111,7 @@ export function StepSentBack({ summary }: { summary: SessionSummary }) {
   return (
     <div className="ks-sent-back px-8 pt-3">
       <div
-        className="mx-auto w-full max-w-(--thread-column) rounded-xl bg-(--shell-chip) px-3.5 py-2.5 text-control text-(--shell-ink)"
+        className="ks-sent-back__card mx-auto w-full max-w-(--thread-column) rounded-xl bg-(--shell-chip) px-3.5 py-2.5 text-control text-(--shell-ink)"
         data-selectable=""
       >
         <div className="flex min-w-0 items-center gap-2">

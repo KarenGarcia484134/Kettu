@@ -7,6 +7,8 @@ import {
 } from '@shared/settings'
 import { showColorMode } from '@renderer/lib/color-mode'
 import { applyLanguage } from '@renderer/lib/i18n'
+import { invalidateThemeNoMotion, themeNoMotion } from '@renderer/lib/theme-no-motion'
+import { onThemeStyleChange } from '@renderer/lib/theme-style'
 import { applyUserFonts } from '@renderer/lib/user-fonts'
 import { useSettingsStore, type SettingsStore } from './settings-store'
 import { setThreadWidth } from './thread-width'
@@ -65,6 +67,7 @@ export function applyAppearance(settings: SettingsFile, fade = false): void {
   applyCodeSize(root, codeSize)
   applyConversationWidth(root, conversationWidth)
   root.dataset.reduceMotion = reduceMotion
+  invalidateThemeNoMotion()
   root.style.setProperty('--zoom', String(zoom))
   applyUserFonts(root, fonts)
 }
@@ -102,19 +105,21 @@ export async function initSettings(): Promise<void> {
   applyLanguage(settings.general.language)
 }
 
-/** 当前是否启用了减少动态效果（应用设置或操作系统偏好）。 */
+/** Whether reduced motion is active via app settings, OS preference, or the active theme. */
 export function prefersReducedMotion(): boolean {
   return (
     useSettingsStore.getState().settings.appearance.reduceMotion === 'always' ||
-    (typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    (typeof document !== 'undefined' &&
+      document.documentElement?.dataset?.reduceMotion === 'always') ||
+    getOsReducedMotion() ||
+    themeNoMotion()
   )
 }
 
-/** 响应式订阅减少动态效果状态（合并应用内设置与系统 `prefers-reduced-motion`）。 */
+/** Subscribes to reduced motion (app setting, OS prefers-reduced-motion, or theme no-motion). */
 export function usePrefersReducedMotion(): boolean {
   const always = useSettingsStore((s) => s.settings.appearance.reduceMotion === 'always')
   const osReduced = useSyncExternalStore(subscribeOsReducedMotion, getOsReducedMotion, () => false)
-  return always || osReduced
+  const themeReduced = useSyncExternalStore(onThemeStyleChange, themeNoMotion, () => false)
+  return always || osReduced || themeReduced
 }

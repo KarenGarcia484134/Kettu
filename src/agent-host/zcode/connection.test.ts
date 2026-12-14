@@ -15,7 +15,12 @@ import type { HostedSpawn, HostedSpawnOptions } from '../driver'
 import { newTurnScope, type MapperContext } from '../session-updates'
 import { ZCODE_OAUTH_ZAI } from './auth'
 import { ZCodeConnection } from './connection'
-import { ZCODE_CREDENTIAL_KEYS, zcodeCredentialsFile } from './credentials'
+import {
+  ZCODE_BUILTIN_PROVIDER_CONFIG_VAR,
+  ZCODE_CREDENTIAL_KEYS,
+  ZCODE_PERSONAL_PROVIDER_CONFIG_VAR,
+  zcodeCredentialsFile,
+} from './credentials'
 
 const tempDirs: string[] = []
 
@@ -263,6 +268,199 @@ describe('ZCodeConnection', () => {
     // 登出清理缓存。
     await conn.logout()
     expect(accounts.at(-1)).toEqual({ kind: 'none', label: '', email: null })
+    conn.close()
+  })
+
+  it('启动 ZCode Desktop 自带 CLI 时合并 spec.env（ELECTRON_RUN_AS_NODE 与 provider config）并按隔离目录动态切换个人配置', async () => {
+    const root = await makeTempDir()
+    const home = path.join(root, 'home')
+    const isolated = path.join(root, 'isolated')
+    await mkdir(home, { recursive: true })
+    await mkdir(isolated, { recursive: true })
+
+    const calls: HostedSpawnOptions[] = []
+    const spawn: HostedSpawn = (opts) => {
+      calls.push(opts)
+      return mockChild(({ stdout, close }) => {
+        stdout.write(`${JSON.stringify({ type: 'result', sessionId: 'desk-1', response: 'ok' })}\n`)
+        close(0)
+      }, opts.signal)
+    }
+
+    const builtinConfig = '/opt/ZCode/resources/config/provider/zcode-builtin.json'
+    const defaultPersonalConfig = path.join(home, '.zcode', 'v2', 'provider_config.json')
+    const bundledSpec = {
+      command: '/opt/ZCode/zcode',
+      args: ['/opt/ZCode/resources/glm/zcode.cjs'],
+      env: {
+        ELECTRON_RUN_AS_NODE: '1',
+        NODE_NO_WARNINGS: '1',
+        [ZCODE_BUILTIN_PROVIDER_CONFIG_VAR]: builtinConfig,
+        [ZCODE_PERSONAL_PROVIDER_CONFIG_VAR]: defaultPersonalConfig,
+      },
+      shell: false,
+      display: {
+        command: '/opt/ZCode/zcode',
+        args: ['/opt/ZCode/resources/glm/zcode.cjs'],
+        env: {
+          ELECTRON_RUN_AS_NODE: '1',
+          [ZCODE_BUILTIN_PROVIDER_CONFIG_VAR]: builtinConfig,
+          [ZCODE_PERSONAL_PROVIDER_CONFIG_VAR]: defaultPersonalConfig,
+        },
+      },
+    }
+    const hooks: ConnectionHooks = {
+      traffic: () => {},
+      account: () => {},
+      authState: () => {},
+      ignored: () => {},
+      log: () => {},
+    }
+
+    // 1. 默认实例：透传 ELECTRON_RUN_AS_NODE=1 与默认内置/个人 provider config。
+    const defaultConn = new ZCodeConnection({
+      def: ZCODE,
+      hooks,
+      spec: bundledSpec,
+      env: { HOME: home },
+      home,
+      platform: 'linux',
+      spawn,
+    })
+    await defaultConn.initialize()
+    const s1 = await defaultConn.newSession('/repo')
+    await defaultConn.prompt(s1.sessionId, [{ type: 'text', text: 'hi' }])
+    expect(calls[0]?.command).toBe('/opt/ZCode/zcode')
+    expect(calls[0]?.args.slice(0, 3)).toEqual([
+      '/opt/ZCode/resources/glm/zcode.cjs',
+      '--prompt',
+      'hi',
+    ])
+    expect(calls[0]?.env).toMatchObject({
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_NO_WARNINGS: '1',
+      [ZCODE_BUILTIN_PROVIDER_CONFIG_VAR]: builtinConfig,
+      [ZCODE_PERSONAL_PROVIDER_CONFIG_VAR]: defaultPersonalConfig,
+    })
+    defaultConn.close()
+
+    // 2. 隔离多账号实例：保留 ELECTRON_RUN_AS_NODE 与内置配置，但个人 provider config 自动切向隔离目录。
+    const isolatedConn = new ZCodeConnection({
+      def: ZCODE,
+      hooks,
+      spec: bundledSpec,
+      env: { HOME: home, ZCODE_DATA_BASE_DIR: isolated, ELECTRON_RUN_AS_NODE: '' },
+      home,
+      platform: 'linux',
+      spawn,
+    })
+    await isolatedConn.initialize()
+    const s2 = await isolatedConn.newSession('/repo')
+    await isolatedConn.prompt(s2.sessionId, [{ type: 'text', text: 'isolated' }])
+    expect(calls[1]?.env).toMatchObject({
+      ELECTRON_RUN_AS_NODE: '1',
+      [ZCODE_BUILTIN_PROVIDER_CONFIG_VAR]: builtinConfig,
+      [ZCODE_PERSONAL_PROVIDER_CONFIG_VAR]: path.join(
+        isolated,
+        '.zcode',
+        'v2',
+        'provider_config.json',
+      ),
+    })
+    isolatedConn.close()
+  })
+
+  it('将未选模型与系统凭据存储不可用错误映射为 auth_required 并输出可执行引导', async () => {
+    const root = await makeTempDir()
+    const home = path.join(root, 'home')
+    await mkdir(home, { recursive: true })
+
+    const authStates: string[] = []
+    const hooks: ConnectionHooks = {
+      traffic: () => {},
+      account: () => {},
+      authState: (state) => authStates.push(state),
+      ignored: () => {},
+      log: () => {},
+    }
+
+    let mode: 'select-model-turn-failed' | 'credential-storage-stderr' | 'select-model-stdout' =
+      'select-model-turn-failed'
+    const spawn: HostedSpawn = (opts) =>
+      mockChild(({ stdout, stderr, close }) => {
+        if (mode === 'select-model-turn-failed') {
+          stdout.write(
+            `${JSON.stringify({
+              type: 'turn.failed',
+              payload: {
+                error: 'Select a model before sending a message (traceId: tr-001)',
+              },
+            })}\n`,
+          )
+          close(1)
+          return
+        }
+        if (mode === 'credential-storage-stderr') {
+          stderr.write(
+            'Error: System credential storage is unavailable. Unlock the OS credential store and restart to retry; headless servers require Secret Service, ZCODE_CREDENTIAL_SECRET, or a readable ZCODE_CREDENTIAL_SECRET_FILE of 32–4096 bytes.\n',
+          )
+          close(1)
+          return
+        }
+        stdout.write('Error: Select a model before sending a message (traceId: tr-002)\n')
+        close(1)
+      }, opts.signal)
+
+    const conn = new ZCodeConnection({
+      def: ZCODE,
+      hooks,
+      spec: {
+        command: '/usr/local/bin/zcode',
+        args: [],
+        env: {},
+        shell: false,
+        display: { command: '/usr/local/bin/zcode', args: [], env: {} },
+      },
+      env: { HOME: home },
+      home,
+      platform: 'darwin',
+      cliVersion: '4.0.0',
+      spawn,
+    })
+
+    await conn.initialize()
+    const session = await conn.newSession('/repo')
+    const { target } = createTarget()
+    conn.register(session.sessionId, target)
+
+    // 1. turn.failed with plain string error "Select a model before sending a message"
+    await expect(
+      conn.prompt(session.sessionId, [{ type: 'text', text: 'hello' }]),
+    ).rejects.toMatchObject({
+      kind: 'auth_required',
+      message: expect.stringMatching(/default model|默认模型/i),
+    })
+    expect(authStates.at(-1)).toBe('unauthenticated')
+
+    // 2. stderr "System credential storage is unavailable"
+    mode = 'credential-storage-stderr'
+    await expect(
+      conn.prompt(session.sessionId, [{ type: 'text', text: 'hello again' }]),
+    ).rejects.toMatchObject({
+      kind: 'auth_required',
+      message: expect.stringContaining('CREDENTIAL_SECURE_STORAGE_UNAVAILABLE'),
+    })
+    expect(authStates.at(-1)).toBe('unauthenticated')
+
+    // 3. Non-JSON stdout error on non-zero exit is captured instead of silently succeeding
+    mode = 'select-model-stdout'
+    await expect(
+      conn.prompt(session.sessionId, [{ type: 'text', text: 'hello third' }]),
+    ).rejects.toMatchObject({
+      kind: 'auth_required',
+      message: expect.stringMatching(/default model|默认模型/i),
+    })
+
     conn.close()
   })
 })

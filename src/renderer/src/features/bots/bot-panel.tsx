@@ -21,6 +21,7 @@ import {
   Copy01Icon,
   Delete02Icon,
   Folder01Icon,
+  FolderOpenIcon,
   GitBranchIcon,
   Idea01Icon,
   LaptopIcon,
@@ -33,6 +34,7 @@ import {
   Tick02Icon,
   Upload01Icon,
   ViewIcon,
+  ViewOffSlashIcon,
   WebhookIcon,
   WorkflowSquare01Icon,
 } from '@hugeicons/core-free-icons'
@@ -40,6 +42,7 @@ import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { BotDelivery, BotDeliveryAction } from '@shared/bot-delivery'
+import { aggregateBotNeedsYou, type BotNeedsYouAggregation } from '@shared/bot-needs-you'
 import {
   BOT_SPACE_ADD_MAX_BYTES,
   BOT_TERMINAL_STATUSES,
@@ -67,8 +70,8 @@ import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { basename, clockTime, monthDay, shortDuration } from '@renderer/lib/format'
-import { errorMessage } from '@renderer/lib/host'
+import { basename, clockTime, monthDay, shortAgo, shortDuration } from '@renderer/lib/format'
+import { botHost, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath, onHost } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
@@ -77,12 +80,17 @@ import {
   closeBotMemoryDoc,
   setBotPanelView,
   setBotRecord,
+  takeBotFileFocus,
+  takeBotFolderFocus,
   takeBotTaskFocus,
   useBotPanelStore,
   type BotPanelView,
+  type BotSpaceFileFocus,
   type BotTaskFocus,
 } from '@renderer/stores/bot-panel'
-import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
+import { requestsOfBot, useBotsStore, useBotWorkVisibility } from '@renderer/stores/bots'
+import { useResolvedHostLabel, useResolveHostLabel } from '@renderer/stores/hosts'
+import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
@@ -90,6 +98,7 @@ import { openBotManage, openSession, openTask } from '@renderer/stores/view'
 import { CancelTaskDialog } from '@renderer/features/tasks/task-menu'
 import { BotAvatar } from './bot-avatar'
 import { useBotLastSync } from './bot-last-sync'
+import { useBotChannels } from './bot-page-model'
 import {
   BotMemoryFooter,
   BotMemorySection,
@@ -98,8 +107,21 @@ import {
   BotSpaceSection,
 } from './bot-panel-views'
 import { refreshBotMemory } from './bot-memory-store'
-import { refreshSpace } from './bot-space-store'
-import { useBotTaskExtras, type BotTaskExtra } from './bot-task-extras'
+import { refreshSpace, useSpaceStore } from './bot-space-store'
+import {
+  useBotOpenChatSummaries,
+  useBotRunningWorkflowTasks,
+  useBotTaskExtras,
+  type BotTaskExtra,
+} from './bot-task-extras'
+import {
+  ChatWaitingRow,
+  GrantAskRow,
+  NeedsYouBadge,
+  NeedsYouDismissibleRow,
+  WorkflowRow,
+} from './bot-task-rows'
+import { GroupRow, ReplyRow } from './channel-waits'
 import {
   approvalMinutesLeft,
   botDeliveryOutcome,
@@ -130,6 +152,22 @@ function focusPage(focus: BotTaskFocus | null): TasksPage | null {
   return focus.kind === 'request'
     ? { kind: 'task', id: focus.id }
     : { kind: 'workflow', id: focus.id }
+}
+
+function focusSpaceEntry(botId: string, focus: BotSpaceFileFocus | null): BotWorkspaceEntry | null {
+  if (!focus) return null
+  const list = useSpaceStore.getState().lists[botId]
+  const existing = list
+    ? [...list.notes, ...list.inbox, ...list.temp].find((entry) => entry.path === focus.path)
+    : undefined
+  if (existing && existing.kind === 'file') return existing
+  return {
+    name: basename(focus.path) || focus.path,
+    path: focus.path,
+    kind: 'file',
+    size: 0,
+    updatedAt: 0,
+  }
 }
 
 /** Extracts the first plain sentence from a Bot's ROLE.md text for the profile header. */
@@ -175,16 +213,49 @@ export function BotProfileColumn({
   const focus = useBotPanelStore((s) => (s.focus?.botId === bot.id ? s.focus : null))
   const [tasksPage, setTasksPage] = useState<TasksPage>(() => focusPage(focus) ?? { kind: 'list' })
   const [seenFocus, setSeenFocus] = useState(focus)
+  const [seenView, setSeenView] = useState(view)
   if (focus !== seenFocus) {
     setSeenFocus(focus)
     const next = focusPage(focus)
     if (next) setTasksPage(next)
   }
+  if (view !== seenView) {
+    setSeenView(view)
+    if (view === 'tasks' && !focus) setTasksPage({ kind: 'list' })
+  }
   useEffect(() => {
     if (focus) takeBotTaskFocus()
   }, [focus])
 
-  const [previewFile, setPreviewFile] = useState<BotWorkspaceEntry | null>(null)
+  const fileFocus = useBotPanelStore((s) => (s.fileFocus?.botId === bot.id ? s.fileFocus : null))
+  const folderFocus = useBotPanelStore((s) =>
+    s.folderFocus?.botId === bot.id ? s.folderFocus : null,
+  )
+  const [spaceFolder, setSpaceFolder] = useState<string | null>(() => folderFocus?.path ?? null)
+  const [spaceRefreshSeq, setSpaceRefreshSeq] = useState(0)
+  const [previewFile, setPreviewFile] = useState<BotWorkspaceEntry | null>(() =>
+    focusSpaceEntry(bot.id, fileFocus),
+  )
+  const [seenFileFocus, setSeenFileFocus] = useState(fileFocus)
+  const [seenFolderFocus, setSeenFolderFocus] = useState(folderFocus)
+  if (fileFocus !== seenFileFocus) {
+    setSeenFileFocus(fileFocus)
+    const next = focusSpaceEntry(bot.id, fileFocus)
+    if (next) setPreviewFile(next)
+  }
+  if (folderFocus !== seenFolderFocus) {
+    setSeenFolderFocus(folderFocus)
+    if (folderFocus) {
+      setSpaceFolder(folderFocus.path)
+      setPreviewFile(null)
+    }
+  }
+  useEffect(() => {
+    if (fileFocus) takeBotFileFocus()
+  }, [fileFocus])
+  useEffect(() => {
+    if (folderFocus) takeBotFolderFocus()
+  }, [folderFocus])
   const [scrolled, setScrolled] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [copy, setCopy] = useState<BotRequest | null>(null)
@@ -198,18 +269,30 @@ export function BotProfileColumn({
 
   const requests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
   const proposals = useBotsStore((s) => s.memoryProposals[bot.id])
-  const loadProposals = useBotsStore((s) => s.loadMemoryProposals)
   const addToSpace = useBotsStore((s) => s.addToSpace)
+  const channels = useBotChannels(bot.id)
+  const chatSummaries = useBotOpenChatSummaries(bot)
+  const workflowTasks = useBotRunningWorkflowTasks(bot, requests)
   const now = useNow()
   const extras = useBotTaskExtras(bot)
   const lists = useMemo(() => botTaskLists(requests, now), [requests, now])
+  const needsYou = useMemo(
+    () =>
+      aggregateBotNeedsYou({
+        bot,
+        requests,
+        channels,
+        sessionsById: chatSummaries,
+        workflowTasks,
+        now,
+      }),
+    [bot, channels, chatSummaries, now, requests, workflowTasks],
+  )
 
   useEffect(() => {
-    // 预热 Memory 提案、记忆列表与工作区文件缓存，确保 Tab 首次及反复切换零闪烁。
-    void loadProposals(bot.id).catch(() => {})
+    // 仅预热轻量记忆列表；记忆提案由 BotWorkbench 统一拉取，工作区文件清单延迟至切入「文件」Tab 后按需扫描。
     void refreshBotMemory(bot.id).catch(() => {})
-    void refreshSpace(bot.id).catch(() => {})
-  }, [bot.id, loadProposals])
+  }, [bot.id])
 
   useEffect(() => {
     if (!undo || undoHover) return
@@ -227,7 +310,7 @@ export function BotProfileColumn({
     actions.restore(ids, () => setUndo(null))
   }
 
-  const waitingTasks = lists.you.length + extras.filter((row) => row.group === 'you').length
+  const waitingTasks = needsYou.total
   const waitingMemory = proposals?.length ?? 0
   const runningCount = lists.running.length + extras.filter((row) => row.group === 'running').length
   const workingSlots = requests.filter(holdsBotSlot).length
@@ -251,7 +334,10 @@ export function BotProfileColumn({
   const handleViewChange = (next: BotPanelView) => {
     setBotPanelView(bot.id, next)
     if (next === 'tasks') setTasksPage({ kind: 'list' })
-    if (next !== 'space') setPreviewFile(null)
+    if (next !== 'space') {
+      setPreviewFile(null)
+      setSpaceFolder(null)
+    }
     if (scrollRef.current) scrollRef.current.scrollTop = 0
     setScrolled(false)
   }
@@ -283,7 +369,8 @@ export function BotProfileColumn({
     }
     if (added > 0) {
       toast(t('space.added', { count: added, name: bot.name }), undefined, { tone: 'success' })
-      await refreshSpace(bot.id).catch(() => {})
+      setSpaceRefreshSeq((n) => n + 1)
+      await refreshSpace(bot.id, { force: true }).catch(() => {})
     }
   }
 
@@ -334,7 +421,13 @@ export function BotProfileColumn({
   }
 
   const roleLine = firstRoleSentence(bot.description || bot.roleMarkdown)
-  const visibleNotDone = lists.notDone
+  const visibleNotDone = useMemo(() => {
+    const shownInNeedsYou = new Set<string>()
+    for (const item of needsYou.items) {
+      if ('requestId' in item) shownInNeedsYou.add(item.requestId)
+    }
+    return lists.notDone.filter((req) => !shownInNeedsYou.has(req.id))
+  }, [lists.notDone, needsYou.items])
   const sheetOpen =
     view === 'tasks' && tasksPage.kind === 'list' && dockOpen && visibleNotDone.length >= 2
 
@@ -435,7 +528,7 @@ export function BotProfileColumn({
                 />
               ) : (
                 <>
-                  <div className="kbp-subhead">
+                  <div className="kbp-subhead app-region-no-drag">
                     <button
                       type="button"
                       className="kbp-subhead__back"
@@ -461,8 +554,13 @@ export function BotProfileColumn({
         </div>
       ) : view === 'space' && previewFile !== null ? (
         <div className="kbp-body">
-          <BotSpacePreview bot={bot} entry={previewFile} onBack={() => setPreviewFile(null)} />
-          <BotSpaceFooter botId={bot.id} />
+          <BotSpacePreview
+            bot={bot}
+            entry={previewFile}
+            currentFolder={spaceFolder}
+            onBack={() => setPreviewFile(null)}
+          />
+          <BotSpaceFooter botId={bot.id} currentFolder={spaceFolder} />
         </div>
       ) : (
         <div className="kbp-body" data-sheet={sheetOpen ? 'open' : 'closed'}>
@@ -540,6 +638,7 @@ export function BotProfileColumn({
                   <TaskGroups
                     bot={bot}
                     lists={lists}
+                    needsYou={needsYou}
                     notDoneCount={visibleNotDone.length}
                     extras={extras}
                     now={now}
@@ -552,7 +651,13 @@ export function BotProfileColumn({
                 ) : view === 'memory' ? (
                   <BotMemorySection bot={bot} proposals={proposals ?? []} />
                 ) : (
-                  <BotSpaceSection bot={bot} onSelectFile={setPreviewFile} />
+                  <BotSpaceSection
+                    bot={bot}
+                    currentFolder={spaceFolder}
+                    refreshKey={spaceRefreshSeq}
+                    onOpenFolder={setSpaceFolder}
+                    onSelectFile={setPreviewFile}
+                  />
                 )}
               </div>
             </div>
@@ -591,7 +696,7 @@ export function BotProfileColumn({
           ) : view === 'memory' ? (
             <BotMemoryFooter botName={bot.name} count={bot.memoryCount} />
           ) : (
-            <BotSpaceFooter botId={bot.id} />
+            <BotSpaceFooter botId={bot.id} currentFolder={spaceFolder} />
           )}
         </div>
       )}
@@ -611,14 +716,14 @@ export function BotProfileColumn({
 }
 
 function chatName(chat: Pick<BotChat, 'kind' | 'title'>, t: T): string {
-  if (chat.kind === 'main') return t('chats.main')
-  return chat.title || t('chats.untitled')
+  if (chat.title) return chat.title
+  return chat.kind === 'main' ? t('chats.main') : t('chats.untitled')
 }
 
 interface DismissUndoState {
   ids: string[]
   count: number
-  kind: 'notDone' | 'single'
+  kind: 'notDone' | 'needsYou' | 'single'
 }
 
 const DISMISS_UNDO_MS = 5_000
@@ -653,7 +758,8 @@ interface TaskActions {
   moveToFront(request: BotRequest): void
   move(request: BotRequest, hostId: string | null): void
   moveTargets(request: BotRequest): BotHostTarget[]
-  archive(requests: readonly BotRequest[], kind?: 'notDone' | 'single'): void
+  archive(requests: readonly BotRequest[], kind?: DismissUndoState['kind']): void
+  archiveIds(requestIds: readonly string[], kind?: DismissUndoState['kind']): void
   restore(requestIds: readonly string[], onRestored?: () => void): void
   deliver(request: BotRequest, action: BotDeliveryAction): void
   open(request: BotRequest): void
@@ -677,6 +783,8 @@ function useTaskActions(
   const deliveryAction = useBotsStore((s) => s.deliveryAction)
   const showChat = useBotsStore((s) => s.showChat)
   const targets = useBotsStore((s) => s.targets)
+  const botHome = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
+  const resolveTargetName = useResolveHostLabel(botHome)
   const [busy, setBusy] = useState<string | null>(null)
   const act = (id: string, run: () => Promise<unknown>) => {
     setBusy(id)
@@ -707,7 +815,9 @@ function useTaskActions(
     moveToFront: (request) => act(request.id, () => moveToFront(request.id)),
     move: (request, hostId) => act(request.id, () => moveRequest(request.id, hostId)),
     moveTargets: (request) =>
-      targets.filter((target) => target.online && target.hostId !== request.targetHostId),
+      targets
+        .filter((target) => target.online && target.hostId !== request.targetHostId)
+        .map((target) => ({ ...target, name: resolveTargetName(target.hostId, target.name) })),
     archive: (items, kind) => {
       const ids = items.filter(canArchiveBotRequest).map((item) => item.id)
       if (ids.length === 0) return
@@ -719,6 +829,25 @@ function useTaskActions(
             ids: archived.map((item) => item.id),
             count: archived.length,
             kind: kind ?? (archived.length > 1 ? 'notDone' : 'single'),
+          })
+        }
+      })
+    },
+    archiveIds: (requestIds, kind) => {
+      const byId = useBotsStore.getState().requestsById
+      const safeIds = requestIds.filter((id) => {
+        const req = byId[id]
+        return Boolean(req && req.botId === bot.id && canArchiveBotRequest(req))
+      })
+      if (safeIds.length === 0) return
+      const key = safeIds.length === 1 ? safeIds[0]! : 'archive-all'
+      act(key, async () => {
+        const archived = await archiveRequests(bot.id, safeIds)
+        if (archived.length > 0) {
+          onArchived({
+            ids: archived.map((item) => item.id),
+            count: archived.length,
+            kind: kind ?? (archived.length > 1 ? 'needsYou' : 'single'),
           })
         }
       })
@@ -750,6 +879,7 @@ function useTaskActions(
 function TaskGroups({
   bot,
   lists,
+  needsYou,
   notDoneCount,
   extras,
   now,
@@ -761,6 +891,7 @@ function TaskGroups({
 }: {
   bot: BotView
   lists: ReturnType<typeof botTaskLists>
+  needsYou: BotNeedsYouAggregation
   notDoneCount: number
   extras: BotTaskExtra[]
   now: number
@@ -798,7 +929,6 @@ function TaskGroups({
     tone?: 'fox'
     items: { key: string; node: ReactNode }[]
   }[] = [
-    { key: 'you', title: t('tasks.groups.you'), tone: 'fox', items: rows(lists.you, 'you') },
     { key: 'running', title: t('tasks.groups.running'), items: rows(lists.running, 'running') },
     { key: 'queued', title: t('tasks.groups.queued'), items: rows(lists.queued, 'queued') },
     { key: 'host', title: t('tasks.groups.host'), items: rows(lists.host, 'host') },
@@ -827,7 +957,8 @@ function TaskGroups({
   ].sort((a, b) => b.at - a.at)
 
   const shownActive = activeGroups.filter((group) => group.items.length > 0)
-  const isIdle = shownActive.length === 0
+  const isIdle = needsYou.items.length === 0 && shownActive.length === 0
+  const busyAll = actions.busy === 'archive-all'
 
   return (
     <>
@@ -841,6 +972,96 @@ function TaskGroups({
 
       {isIdle && notDoneCount > 0 && today.length === 0 && (
         <div className="kbp-none-v">{t('tasks.onlyNotDone', { count: notDoneCount })}</div>
+      )}
+
+      {needsYou.items.length > 0 && (
+        <div className="kbp-grp-v" data-bot-needs-you="">
+          <div className="kbp-grp-v__h" data-tone="fox">
+            <span>{t('tasks.groups.you')}</span>
+            <em>{needsYou.total}</em>
+            {!offline && needsYou.dismissibleRequestIds.length > 0 && (
+              <button
+                type="button"
+                className="kbp-grp-v__link kbp-needs-clear"
+                disabled={busyAll}
+                title={t('needsYou.clearDismissibleHint')}
+                onClick={() => actions.archiveIds(needsYou.dismissibleRequestIds, 'needsYou')}
+              >
+                {t('needsYou.clearDismissible')}
+              </button>
+            )}
+          </div>
+          {needsYou.items.map((item) => {
+            switch (item.kind) {
+              case 'request_waiting_user':
+              case 'request_delivery':
+                return (
+                  <div key={item.key}>
+                    <TaskRow
+                      bot={bot}
+                      request={item.request}
+                      now={now}
+                      offline={offline}
+                      onOpen={() => onOpen(item.requestId)}
+                      actions={actions}
+                    />
+                  </div>
+                )
+              case 'request_approval_timeout':
+              case 'request_failed':
+                return (
+                  <div key={item.key}>
+                    <NeedsYouDismissibleRow
+                      bot={bot}
+                      request={item.request}
+                      now={now}
+                      offline={offline}
+                      busy={actions.busy === item.requestId || busyAll}
+                      onOpen={() => onOpen(item.requestId)}
+                      onRetry={() => actions.restart(item.request)}
+                      onDismiss={() => actions.archive([item.request], 'single')}
+                    />
+                  </div>
+                )
+              case 'grant_ask':
+                return (
+                  <div key={item.key}>
+                    <GrantAskRow bot={bot} ask={item.ask} request={item.request} />
+                  </div>
+                )
+              case 'channel_reply':
+                return (
+                  <div key={item.key}>
+                    <ReplyRow bot={bot} reply={item.reply} channel={item.channel} />
+                  </div>
+                )
+              case 'channel_group':
+                return (
+                  <div key={item.key}>
+                    <GroupRow bot={bot} channel={item.channel} group={item.group} />
+                  </div>
+                )
+              case 'workflow_needs_you':
+                return (
+                  <div key={item.key}>
+                    <WorkflowRow bot={bot} task={item.task} />
+                  </div>
+                )
+              case 'chat_waiting':
+                return (
+                  <div key={item.key}>
+                    <ChatWaitingRow
+                      bot={bot}
+                      chat={item.chat}
+                      summary={item.summary}
+                      waitingCount={item.waitingCount}
+                      now={now}
+                    />
+                  </div>
+                )
+            }
+          })}
+        </div>
       )}
 
       {shownActive.map((group) => (
@@ -1390,9 +1611,11 @@ function DismissUndoBar({
 }) {
   const { t } = useTranslation('bots')
   const message =
-    undo.kind === 'notDone' && undo.count > 1
-      ? t('tasks.dismissedNotDone', { count: undo.count })
-      : t('tasks.dismissedOne')
+    undo.kind === 'needsYou'
+      ? t('needsYou.clearedUndo', { count: undo.count })
+      : undo.kind === 'notDone' && undo.count > 1
+        ? t('tasks.dismissedNotDone', { count: undo.count })
+        : t('tasks.dismissedOne')
   return (
     <div
       className="kbp-toast-bar"
@@ -1462,6 +1685,8 @@ function TaskRow({
 }) {
   const { t } = useTranslation('bots')
   const syncedAt = useBotLastSync(bot.id).at
+  const botHome = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
+  const targetHostName = useResolvedHostLabel(request.targetHostId, request.targetHostName, botHome)
   const status = request.status
   const busy = actions.busy === request.id
   const outcome = status === 'delivered' ? botDeliveryOutcome(request.delivery) : null
@@ -1514,6 +1739,13 @@ function TaskRow({
           </span>
           {desc && <span className="kbp-it__d">{desc}</span>}
           <span className="kbp-it__m">
+            <NeedsYouBadge>
+              {choosing
+                ? t('needsYou.kinds.delivery')
+                : interruptedWaiting
+                  ? t('needsYou.kinds.interrupted')
+                  : t('needsYou.kinds.waiting')}
+            </NeedsYouBadge>
             {minutes !== null && !interruptedWaiting && !choosing ? (
               <span>{t('tasks.expiresIn', { count: minutes })}</span>
             ) : (
@@ -1522,6 +1754,10 @@ function TaskRow({
                 {request.branch && <BranchChip branch={request.branch} />}
               </>
             )}
+            <Sep />
+            <span>
+              {shortAgo(request.waitingUserSince ?? request.endedAt ?? request.updatedAt, now)}
+            </span>
           </span>
           {!offline && (
             <div className="kbp-ask__acts">
@@ -1660,7 +1896,7 @@ function TaskRow({
     tile = <Glyph icon={LaptopIcon} size={16} />
     const targets = actions.moveTargets(request)
     const hours = expiryHoursLeft(request, now)
-    desc = t('tasks.hostOffline', { host: request.targetHostName })
+    desc = t('tasks.hostOffline', { host: targetHostName })
     meta = (
       <>
         <TaskOrigin bot={bot} request={request} />
@@ -1743,10 +1979,15 @@ function TaskRow({
 
 function BranchChip({ branch }: { branch: string }) {
   return (
-    <span className="kbp-chip" title={branch}>
-      <Glyph icon={GitBranchIcon} size={11} />
-      {branch}
-    </span>
+    <Tooltip>
+      <TooltipTrigger render={<span className="kbp-chip" />}>
+        <Glyph icon={GitBranchIcon} size={11} />
+        <span className="kbp-chip__text">{branch}</span>
+      </TooltipTrigger>
+      <TooltipContent>
+        <span className="font-mono break-all">{branch}</span>
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -1952,6 +2193,8 @@ function TaskDetail({
   actions: TaskActions
 }) {
   const { t } = useTranslation('bots')
+  const botHome = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
+  const targetHostName = useResolvedHostLabel(request.targetHostId, request.targetHostName, botHome)
   const [confirmKey, setConfirmKey] = useState<string | null>(null)
   const currentConfirmKey = `${request.id}:${request.status}`
   const confirmCleanup = confirmKey === currentConfirmKey
@@ -2052,7 +2295,7 @@ function TaskDetail({
     steps.push({
       state: started ? 'done' : 'todo',
       title: t('tasks.steps.worktree'),
-      detail: [request.branch, request.targetHostName].filter(Boolean).join(' · '),
+      detail: [request.branch, targetHostName].filter(Boolean).join(' · '),
     })
   }
   const workingState: TimelineStep['state'] = !started
@@ -2124,24 +2367,76 @@ function TaskDetail({
 
   const isActiveCleanup = !ended || status === 'approval_timeout' || choosing
   const hasUsableSession = Boolean(request.sessionId) && !sessionLost
+  const workSummary = useSessionsStore((s) =>
+    request.sessionId ? s.byId[request.sessionId] : undefined,
+  )
+  const workVisibility = useBotWorkVisibility(workSummary)
+  const canToggleVisibility = useProjectsStore((s) =>
+    Boolean(
+      !offline &&
+      hasUsableSession &&
+      workSummary &&
+      !request.workspace &&
+      !workSummary.scratch &&
+      findProjectForSession(s.projects, workSummary),
+    ),
+  )
+  const [togglingVisibility, setTogglingVisibility] = useState(false)
+  const toggleVisibility = async () => {
+    if (!workSummary || togglingVisibility) return
+    const next = workVisibility === 'project' ? 'bot_private' : 'project'
+    setTogglingVisibility(true)
+    try {
+      await host('sessions.setBotWorkVisibility', {
+        sessionId: workSummary.id,
+        visibility: next,
+      })
+      toast(t(next === 'project' ? 'work.movedToProject' : 'work.movedToBotPrivate'))
+    } catch (error) {
+      toast(errorMessage(error))
+    } finally {
+      setTogglingVisibility(false)
+    }
+  }
+  const visibilityTool = canToggleVisibility ? (
+    <button
+      type="button"
+      className="kbp-subbar__tool"
+      disabled={togglingVisibility}
+      title={t(workVisibility === 'project' ? 'work.moveToBotPrivate' : 'work.showInProject')}
+      onClick={() => void toggleVisibility()}
+    >
+      <Glyph icon={workVisibility === 'project' ? ViewOffSlashIcon : FolderOpenIcon} size={13} />
+      <span>
+        {t(workVisibility === 'project' ? 'work.moveToBotPrivate' : 'work.showInProject')}
+      </span>
+    </button>
+  ) : null
 
   let inlineTools: ReactNode = null
   if (deliveredClean) {
-    if (!offline && canArchiveBotRequest(request)) {
+    const canDismiss = !offline && canArchiveBotRequest(request)
+    if (visibilityTool || canDismiss) {
       inlineTools = (
-        <button
-          type="button"
-          className="kbp-subbar__tool"
-          disabled={busy}
-          title={t('tasks.dismiss')}
-          onClick={() => {
-            actions.archive([request], 'single')
-            onBack()
-          }}
-        >
-          <Glyph icon={Cancel01Icon} size={13} />
-          <span>{t('tasks.removeFromList')}</span>
-        </button>
+        <>
+          {visibilityTool}
+          {visibilityTool && canDismiss && <span className="kbp-subbar__sep" aria-hidden="true" />}
+          {canDismiss && (
+            <button
+              type="button"
+              className="kbp-subbar__tool"
+              disabled={busy}
+              title={t('tasks.dismiss')}
+              onClick={() => {
+                actions.archive([request], 'single')
+                onBack()
+              }}
+            >
+              <Glyph icon={Cancel01Icon} size={13} />
+              <span>{t('tasks.removeFromList')}</span>
+            </button>
+          )}
+        </>
       )
     }
   } else if (hasUsableSession) {
@@ -2156,6 +2451,12 @@ function TaskDetail({
           <Glyph icon={ViewIcon} size={13} />
           <span>{t('tasks.openSession')}</span>
         </button>
+        {visibilityTool && (
+          <>
+            <span className="kbp-subbar__sep" aria-hidden="true" />
+            {visibilityTool}
+          </>
+        )}
         <span className="kbp-subbar__sep" aria-hidden="true" />
         <button
           type="button"
@@ -2305,7 +2606,7 @@ function TaskDetail({
 
   return (
     <div className="kbp-td-shell">
-      <div className="kbp-subhead">
+      <div className="kbp-subhead app-region-no-drag">
         <button type="button" className="kbp-subhead__back" onClick={onBack}>
           <Glyph icon={ArrowLeft01Icon} size={14} />
           <span>{t('panel.tasks')}</span>
@@ -2358,7 +2659,7 @@ function TaskDetail({
               <span className="kbp-fact-row__k">{t('tasks.detail.where')}</span>
               <span className="kbp-fact-row__v">
                 {request.workspace ? t('tasks.space', { name: bot.name }) : request.projectName} ·{' '}
-                {request.targetHostName}
+                {targetHostName}
               </span>
             </div>
             {request.worktree && (
@@ -2467,7 +2768,7 @@ function WorkflowDetail({
   if (!task) {
     return (
       <div className="kbp-td-shell">
-        <div className="kbp-subhead">
+        <div className="kbp-subhead app-region-no-drag">
           <button type="button" className="kbp-subhead__back" onClick={onBack}>
             <Glyph icon={ArrowLeft01Icon} size={14} />
             <span>{t('panel.tasks')}</span>
@@ -2500,7 +2801,7 @@ function WorkflowDetail({
 
   return (
     <div className="kbp-td-shell">
-      <div className="kbp-subhead">
+      <div className="kbp-subhead app-region-no-drag">
         <button type="button" className="kbp-subhead__back" onClick={onBack}>
           <Glyph icon={ArrowLeft01Icon} size={14} />
           <span>{t('panel.tasks')}</span>

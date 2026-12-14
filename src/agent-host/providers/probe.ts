@@ -1,15 +1,23 @@
-// Connectivity testing and `/v1/models` synchronization for model providers and local gateways.
+// Connectivity testing, single-address 3-protocol detection, and `/v1/models` sync
+// for model providers and local gateways. Gemini endpoints are tested when configured, never
+// detected from a single address.
 
 import {
+  PROVIDER_PROTOCOLS,
   isLocalEndpoints,
+  isLoopbackUrl,
   isModelReasoningLevel,
   isProviderProtocol,
+  splitGeminiEndpoint,
   type ModelReasoningLevel,
   type ProviderAuthKind,
   type ProviderDiscoveredModel,
   type ProviderEndpoints,
+  type ProviderErrorKind,
   type ProviderProbeMode,
   type ProviderProtocol,
+  type ProviderProtocolTestResult,
+  type ProviderTestOutcome,
   type ProviderTestResult,
 } from '@shared/providers'
 import { createRedactor } from '@shared/log/redact'
@@ -17,9 +25,15 @@ import type { Fetch } from '../proxy-fetch'
 import { readLimited } from '../registry'
 
 const PROBE_TIMEOUT_MS = 15_000
+const LOCAL_MODELS_REFRESH_TIMEOUT_MS = 5_000
+const REMOTE_MODELS_REFRESH_TIMEOUT_MS = 10_000
 const MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
 const MAX_ERROR_BODY_BYTES = 4 * 1024
 const ANTHROPIC_VERSION = '2023-06-01'
+/** The protocols a single address is probed for. */
+const DETECTED_PROTOCOLS = ['anthropic', 'chat', 'responses'] as const
+/** Google lists 50 models a page by default; 1000 is its largest page. */
+const GEMINI_MODELS_PAGE_SIZE = 1000
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -32,23 +46,63 @@ function stripTrailingSlash(url: string): string {
 /** Builds the `/models` URL from a protocol base URL. */
 export function modelsEndpointUrl(baseUrl: string, protocol: ProviderProtocol): string {
   const base = stripTrailingSlash(baseUrl)
+  if (protocol === 'gemini') {
+    const { base: root, version } = splitGeminiEndpoint(base)
+    return `${root}/${version}/models?pageSize=${GEMINI_MODELS_PAGE_SIZE}`
+  }
   if (protocol === 'anthropic') {
     return base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`
   }
-  if (/\/v\d+$/.test(base)) return `${base}/models`
+  if (/\/v\d+(?:beta\d*)?(?:\/openai)?$/i.test(base)) return `${base}/models`
   return `${base}/v1/models`
 }
 
-/** Builds the inference endpoint URL for a minimal 1-token probe. */
-function inferenceEndpointUrl(baseUrl: string, protocol: ProviderProtocol): string {
+/** Builds the inference endpoint URL for a protocol probe; Gemini names the model in its path. */
+export function inferenceEndpointUrl(
+  baseUrl: string,
+  protocol: ProviderProtocol,
+  model = 'test',
+): string {
   const base = stripTrailingSlash(baseUrl)
   switch (protocol) {
+    case 'gemini': {
+      const { base: root, version } = splitGeminiEndpoint(base)
+      return `${root}/${version}/models/${encodeURIComponent(model)}:generateContent`
+    }
     case 'anthropic':
       return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`
     case 'chat':
       return `${base}/chat/completions`
     case 'responses':
       return `${base}/responses`
+  }
+}
+
+/**
+ * Derives candidate per-protocol base URLs from one user-entered address.
+ * Strips pasted endpoint suffixes like `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, or `/v1/models`.
+ */
+export function deriveProtocolEndpointsFromBaseUrl(rawBaseUrl: string): {
+  anthropic: string
+  chat: string
+  responses: string
+  modelsUrl: string
+} {
+  let clean = stripTrailingSlash(rawBaseUrl.trim())
+  clean = clean
+    .replace(/\/v1\/(?:messages|chat\/completions|responses|models)$/i, '/v1')
+    .replace(/\/(?:messages|chat\/completions|responses|models)$/i, '')
+  clean = stripTrailingSlash(clean)
+
+  const hasVersionSuffix = /\/v\d+(?:beta\d*)?(?:\/openai)?$/i.test(clean)
+  const openaiBase = hasVersionSuffix ? clean : `${clean}/v1`
+  const anthropicBase = /\/v1$/i.test(clean) ? clean.replace(/\/v1$/i, '') : clean
+
+  return {
+    anthropic: anthropicBase,
+    chat: openaiBase,
+    responses: openaiBase,
+    modelsUrl: `${openaiBase}/models`,
   }
 }
 
@@ -61,6 +115,10 @@ export function buildProviderAuthHeaders(
   const headers: Record<string, string> = { ...(extraHeaders ?? {}) }
   if (protocol === 'anthropic' && !hasHeader(headers, 'anthropic-version')) {
     headers['anthropic-version'] = ANTHROPIC_VERSION
+  }
+  if (protocol === 'gemini') {
+    if (apiKey) headers['x-goog-api-key'] = apiKey
+    return headers
   }
   if (!apiKey || authKind === 'none') return headers
   if (authKind === 'x-api-key') {
@@ -99,8 +157,23 @@ function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] {
   const seen = new Set<string>()
   const out: ProviderDiscoveredModel[] = []
   for (const item of list) {
-    if (!isRecord(item) || typeof item.id !== 'string') continue
-    const id = item.id.trim()
+    if (!isRecord(item)) continue
+    // Gemini lists `models/<id>` names, including models that cannot generate content; Google's
+    // OpenAI-compatible listing uses the same prefix on its ids.
+    const geminiListing =
+      typeof item.id !== 'string' &&
+      typeof item.name === 'string' &&
+      item.name.startsWith('models/')
+    const rawId = geminiListing ? (item.name as string) : item.id
+    if (typeof rawId !== 'string') continue
+    if (
+      geminiListing &&
+      Array.isArray(item.supportedGenerationMethods) &&
+      !item.supportedGenerationMethods.includes('generateContent')
+    ) {
+      continue
+    }
+    const id = rawId.trim().replace(/^models\//, '')
     if (id.length === 0 || id.length > 256 || /\s|\0/.test(id) || seen.has(id)) continue
     seen.add(id)
     const contextWindow =
@@ -109,15 +182,26 @@ function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] {
       parsePositiveInt(item.context_length) ??
       parsePositiveInt(item.max_context_length) ??
       parsePositiveInt(item.max_input_tokens) ??
+      parsePositiveInt(item.inputTokenLimit) ??
       null
     const maxOutputTokens =
       parsePositiveInt(item.max_output_tokens) ??
       parsePositiveInt(item.maxOutputTokens) ??
-      parsePositiveInt(item.max_completion_tokens)
+      parsePositiveInt(item.max_completion_tokens) ??
+      parsePositiveInt(item.outputTokenLimit)
+    const displayName =
+      typeof item.display_name === 'string'
+        ? item.display_name
+        : typeof item.displayName === 'string'
+          ? item.displayName
+          : ''
     const name =
-      typeof item.display_name === 'string' && item.display_name.trim().length > 0
-        ? item.display_name.trim()
-        : typeof item.name === 'string' && item.name.trim().length > 0 && item.name.trim() !== id
+      displayName.trim().length > 0
+        ? displayName.trim()
+        : !geminiListing &&
+            typeof item.name === 'string' &&
+            item.name.trim().length > 0 &&
+            item.name.trim() !== id
           ? item.name.trim()
           : undefined
     const reasoning =
@@ -125,7 +209,9 @@ function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] {
         ? item.reasoning
         : typeof item.supports_reasoning === 'boolean'
           ? item.supports_reasoning
-          : undefined
+          : typeof item.thinking === 'boolean'
+            ? item.thinking
+            : undefined
     let reasoningLevels: ModelReasoningLevel[] | undefined
     if (
       Array.isArray(item.reasoning_levels) &&
@@ -151,11 +237,144 @@ function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] {
   return out
 }
 
-/** Picks the preferred protocol endpoint to probe `/v1/models` against. */
+const INSUFFICIENT_BALANCE_BODY_RE =
+  /insufficient[_\s-]?(?:account[_\s-]?)?(?:balance|quota|credit)|quota[_\s-]?exceeded|out of credits|pre-?deduct.*quota|余额不足|额度不足|预扣费额度失败/i
+
+function classifyHttpError(
+  status: number,
+  bodyText: string,
+): {
+  outcome: ProviderTestOutcome
+  errorKind: ProviderErrorKind
+} {
+  if (status === 401) return { outcome: 'auth_error', errorKind: 'auth_invalid' }
+  if (status === 402) return { outcome: 'error', errorKind: 'insufficient_balance' }
+  if (status === 403) {
+    if (INSUFFICIENT_BALANCE_BODY_RE.test(bodyText)) {
+      return { outcome: 'error', errorKind: 'insufficient_balance' }
+    }
+    return { outcome: 'auth_error', errorKind: 'auth_forbidden' }
+  }
+  if (status === 429) return { outcome: 'error', errorKind: 'rate_limited' }
+  if (status === 404) return { outcome: 'no_models_endpoint', errorKind: 'invalid_address' }
+  if (status === 400 || status === 422) {
+    if (
+      /invalid[_\s-]?api[_\s-]?key|unauthorized|authentication[_\s-]?error|incorrect api key/i.test(
+        bodyText,
+      )
+    ) {
+      return { outcome: 'auth_error', errorKind: 'auth_invalid' }
+    }
+    if (INSUFFICIENT_BALANCE_BODY_RE.test(bodyText)) {
+      return { outcome: 'error', errorKind: 'insufficient_balance' }
+    }
+  }
+  return { outcome: 'error', errorKind: 'error' }
+}
+
+function isAbortiveErrorKind(kind: ProviderErrorKind | null | undefined): boolean {
+  // 403 (`auth_forbidden`) is often scoped to a single protocol, group, or model whitelist on
+  // API relays, so keep probing the remaining protocols instead of short-circuiting them.
+  return kind === 'auth_invalid' || kind === 'insufficient_balance'
+}
+
+const NON_CHAT_MODEL_RE =
+  /(?:^|[/:_-])(?:text-embedding|embedding|embed|rerank|whisper|tts|dall-e|moderation|omni-moderation|sora|suno|midjourney|flux|bge-|m3e-|jina-embeddings)/i
+
+/**
+ * Picks a discovered model id suited to the target protocol for zero-token inference probing.
+ * Sending `{ model }` (still missing `messages`/`input`) avoids 403/503 rejections from relays
+ * whose token/group middleware validates the requested model before schema validation.
+ */
+function pickProbeModelForProtocol(
+  protocol: ProviderProtocol,
+  models: readonly ProviderDiscoveredModel[],
+): string | undefined {
+  if (models.length === 0) return undefined
+  const explicit = models.find((m) => m.protocols?.includes(protocol))
+  if (explicit) return explicit.id
+  const generative = models.filter((m) => !NON_CHAT_MODEL_RE.test(m.id))
+  const pool = generative.length > 0 ? generative : models
+  if (protocol === 'anthropic') {
+    return pool.find((m) => /claude/i.test(m.id))?.id ?? pool[0]!.id
+  }
+  if (protocol === 'responses') {
+    return (
+      pool.find((m) => /(?:^|\/)(?:gpt-|o[1-9](?:[-.]|$)|codex)/i.test(m.id))?.id ?? pool[0]!.id
+    )
+  }
+  if (protocol === 'gemini') {
+    return pool.find((m) => /gemini/i.test(m.id))?.id ?? pool[0]!.id
+  }
+  return pool.find((m) => !/claude/i.test(m.id))?.id ?? pool[0]!.id
+}
+
+function looksUnsupportedBody(bodyText: string): boolean {
+  return /\b(?:404|not found|unknown (?:path|endpoint|route)|unsupported (?:endpoint|path|route))\b/i.test(
+    bodyText,
+  )
+}
+
+function looksLikeAuthBody(bodyText: string): boolean {
+  return /invalid[_\s-]?api[_\s-]?key|unauthorized|authentication[_\s-]?error|incorrect api key|missing[_\s-]?(?:api[_\s-]?key|authorization)/i.test(
+    bodyText,
+  )
+}
+
+function classifyNetworkFailure(
+  error: unknown,
+  isLocal: boolean,
+): {
+  errorKind: ProviderErrorKind
+  message: string
+} {
+  const err = error as Error & { code?: string; cause?: { code?: string } }
+  const code = err?.code ?? err?.cause?.code ?? ''
+  const rawMessage = err?.message ?? 'Connection failed'
+  if (isLocal) {
+    return {
+      errorKind: 'not_running',
+      message: 'Local gateway is not running or could not be reached.',
+    }
+  }
+  if (
+    err?.name === 'TimeoutError' ||
+    err?.name === 'AbortError' ||
+    code === 'ETIMEDOUT' ||
+    /timed? out|abort/i.test(rawMessage)
+  ) {
+    return {
+      errorKind: 'timeout',
+      message: rawMessage,
+    }
+  }
+  return {
+    errorKind: 'timeout',
+    message: rawMessage,
+  }
+}
+
+function mergeDiscoveredModels(
+  base: ProviderDiscoveredModel[],
+  incoming: readonly ProviderDiscoveredModel[],
+): ProviderDiscoveredModel[] {
+  if (incoming.length === 0) return base
+  const seen = new Set(base.map((m) => m.id))
+  const out = [...base]
+  for (const model of incoming) {
+    if (!seen.has(model.id)) {
+      seen.add(model.id)
+      out.push(model)
+    }
+  }
+  return out
+}
+
+/** Picks the preferred protocol endpoint to probe when running minimal_request mode. */
 function pickProbeTarget(
   endpoints: ProviderEndpoints,
 ): { protocol: ProviderProtocol; baseUrl: string } | null {
-  for (const protocol of ['chat', 'responses', 'anthropic'] as const) {
+  for (const protocol of ['chat', 'responses', 'anthropic', 'gemini'] as const) {
     const url = endpoints[protocol]?.trim()
     if (url) return { protocol, baseUrl: url }
   }
@@ -163,7 +382,8 @@ function pickProbeTarget(
 }
 
 export interface ProbeProviderOptions {
-  endpoints: ProviderEndpoints
+  baseUrl?: string
+  endpoints?: ProviderEndpoints
   authKind: ProviderAuthKind
   headers?: Record<string, string>
   apiKey: string | null
@@ -179,18 +399,29 @@ async function runMinimalProbe(
   isLocal: boolean,
 ): Promise<ProviderTestResult> {
   const started = Date.now()
-  const url = inferenceEndpointUrl(target.baseUrl, target.protocol)
+  const model = options.modelId || 'test'
+  const url = inferenceEndpointUrl(target.baseUrl, target.protocol, model)
+  const effectiveAuthKind = isLocal && !options.apiKey ? 'none' : options.authKind
   const headers: Record<string, string> = {
-    ...buildProviderAuthHeaders(target.protocol, options.authKind, options.apiKey, options.headers),
+    ...buildProviderAuthHeaders(
+      target.protocol,
+      effectiveAuthKind,
+      options.apiKey,
+      options.headers,
+    ),
     'content-type': 'application/json',
   }
-  const model = options.modelId || 'test'
   const payload =
-    target.protocol === 'anthropic'
-      ? { model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }
-      : target.protocol === 'responses'
-        ? { model, input: 'hi', max_output_tokens: 1 }
-        : { model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }
+    target.protocol === 'gemini'
+      ? {
+          contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+          generationConfig: { maxOutputTokens: 1 },
+        }
+      : target.protocol === 'anthropic'
+        ? { model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }
+        : target.protocol === 'responses'
+          ? { model, input: 'hi', max_output_tokens: 1 }
+          : { model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }
 
   try {
     const response = await (options.fetch ?? fetch)(url, {
@@ -201,9 +432,16 @@ async function runMinimalProbe(
     })
     const latencyMs = Date.now() - started
     const bodyText = (await readLimited(response, MAX_ERROR_BODY_BYTES)) ?? ''
-    if (response.status === 401 || response.status === 403) {
+    if (
+      response.status === 401 ||
+      response.status === 403 ||
+      response.status === 402 ||
+      response.status === 429
+    ) {
+      const classified = classifyHttpError(response.status, bodyText)
       return {
-        outcome: 'auth_error',
+        outcome: classified.outcome,
+        errorKind: classified.errorKind,
         isLocal,
         latencyMs,
         models: [],
@@ -211,19 +449,30 @@ async function runMinimalProbe(
         message: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
       }
     }
-    // 2xx or a 400 (e.g. unknown model id after passing auth) confirms the endpoint and key.
-    if (response.ok || (response.status === 400 && !/auth|key|token/i.test(bodyText))) {
+    if (response.ok || (response.status === 400 && !looksLikeAuthBody(bodyText))) {
       return {
         outcome: 'ok',
+        errorKind: null,
         isLocal,
         latencyMs,
         models: [],
         httpStatus: response.status,
         message: null,
+        protocols: {
+          [target.protocol]: {
+            protocol: target.protocol,
+            status: 'ok',
+            url: target.baseUrl,
+            latencyMs,
+            httpStatus: response.status,
+          },
+        },
       }
     }
+    const classified = classifyHttpError(response.status, bodyText)
     return {
-      outcome: 'error',
+      outcome: classified.outcome,
+      errorKind: classified.errorKind,
       isLocal,
       latencyMs,
       models: [],
@@ -231,27 +480,524 @@ async function runMinimalProbe(
       message: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
     }
   } catch (error) {
+    const net = classifyNetworkFailure(error, isLocal)
     return {
       outcome: 'unreachable',
+      errorKind: net.errorKind,
       isLocal,
       latencyMs: Date.now() - started,
       models: [],
       httpStatus: null,
-      message: isLocal
-        ? 'Local gateway is not running or could not be reached.'
-        : sanitizeErrorText((error as Error).message, options.apiKey),
+      message: isLocal ? net.message : sanitizeErrorText(net.message, options.apiKey),
     }
+  }
+}
+
+interface SingleProbeOutcome {
+  result: ProviderProtocolTestResult
+  models: ProviderDiscoveredModel[]
+  networkFailed?: boolean
+  noModelsEndpoint?: boolean
+}
+
+/**
+ * Probes an inference endpoint with a zero-token payload (`{}` or `{ model }` without messages/input)
+ * to detect whether the protocol route exists and accepts credentials without generating tokens.
+ */
+async function probeInferenceRoute(
+  protocol: ProviderProtocol,
+  baseUrl: string,
+  options: ProbeProviderOptions,
+  isLocal: boolean,
+  probeModelId?: string,
+): Promise<SingleProbeOutcome> {
+  const started = Date.now()
+  const url = inferenceEndpointUrl(baseUrl, protocol, probeModelId)
+  const effectiveAuthKind = isLocal && !options.apiKey ? 'none' : options.authKind
+  const headers: Record<string, string> = {
+    ...buildProviderAuthHeaders(protocol, effectiveAuthKind, options.apiKey, options.headers),
+    'content-type': 'application/json',
+  }
+  const body =
+    probeModelId && protocol !== 'gemini' ? JSON.stringify({ model: probeModelId }) : '{}'
+  try {
+    const response = await (options.fetch ?? fetch)(url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(options.timeoutMs ?? PROBE_TIMEOUT_MS),
+    })
+    const latencyMs = Date.now() - started
+    const bodyText = (await readLimited(response, MAX_ERROR_BODY_BYTES)) ?? ''
+    if (
+      response.status === 401 ||
+      response.status === 403 ||
+      response.status === 402 ||
+      response.status === 429
+    ) {
+      const classified = classifyHttpError(response.status, bodyText)
+      return {
+        models: [],
+        result: {
+          protocol,
+          status: 'error',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+          error: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
+          errorKind: classified.errorKind,
+        },
+      }
+    }
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      return {
+        models: [],
+        result: {
+          protocol,
+          status: 'unsupported',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+          errorKind: 'invalid_address',
+        },
+      }
+    }
+    if (response.ok || response.status === 400 || response.status === 422) {
+      if (looksLikeAuthBody(bodyText)) {
+        return {
+          models: [],
+          result: {
+            protocol,
+            status: 'error',
+            url: baseUrl,
+            latencyMs,
+            httpStatus: response.status,
+            error: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
+            errorKind: 'auth_invalid',
+          },
+        }
+      }
+      if (looksUnsupportedBody(bodyText)) {
+        return {
+          models: [],
+          result: {
+            protocol,
+            status: 'unsupported',
+            url: baseUrl,
+            latencyMs,
+            httpStatus: response.status,
+            errorKind: 'invalid_address',
+          },
+        }
+      }
+      return {
+        models: [],
+        result: {
+          protocol,
+          status: 'ok',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+        },
+      }
+    }
+    const classified = classifyHttpError(response.status, bodyText)
+    return {
+      models: [],
+      result: {
+        protocol,
+        status: 'error',
+        url: baseUrl,
+        latencyMs,
+        httpStatus: response.status,
+        error: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
+        errorKind: classified.errorKind,
+      },
+    }
+  } catch (error) {
+    const net = classifyNetworkFailure(error, isLocal)
+    return {
+      models: [],
+      networkFailed: true,
+      result: {
+        protocol,
+        status: 'error',
+        url: baseUrl,
+        latencyMs: Date.now() - started,
+        httpStatus: null,
+        error: isLocal ? net.message : sanitizeErrorText(net.message, options.apiKey),
+        errorKind: net.errorKind,
+      },
+    }
+  }
+}
+
+async function probeModelsRoute(
+  protocol: ProviderProtocol,
+  baseUrl: string,
+  options: ProbeProviderOptions,
+  isLocal: boolean,
+): Promise<SingleProbeOutcome> {
+  const started = Date.now()
+  const url = modelsEndpointUrl(baseUrl, protocol)
+  const effectiveAuthKind = isLocal && !options.apiKey ? 'none' : options.authKind
+  const headers = buildProviderAuthHeaders(
+    protocol,
+    effectiveAuthKind,
+    options.apiKey,
+    options.headers,
+  )
+  try {
+    const response = await (options.fetch ?? fetch)(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(options.timeoutMs ?? PROBE_TIMEOUT_MS),
+    })
+    const latencyMs = Date.now() - started
+    if (
+      response.status === 401 ||
+      response.status === 403 ||
+      response.status === 402 ||
+      response.status === 429
+    ) {
+      const bodyText = (await readLimited(response, MAX_ERROR_BODY_BYTES)) ?? ''
+      const classified = classifyHttpError(response.status, bodyText)
+      return {
+        models: [],
+        result: {
+          protocol,
+          status: 'error',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+          error: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
+          errorKind: classified.errorKind,
+        },
+      }
+    }
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      void response.body?.cancel()
+      return {
+        models: [],
+        noModelsEndpoint: true,
+        result: {
+          protocol,
+          status: 'error',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+          error: 'Endpoint does not expose /v1/models.',
+          errorKind: 'invalid_address',
+        },
+      }
+    }
+    if (!response.ok) {
+      const bodyText = (await readLimited(response, MAX_ERROR_BODY_BYTES)) ?? ''
+      const classified = classifyHttpError(response.status, bodyText)
+      return {
+        models: [],
+        result: {
+          protocol,
+          status: 'error',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+          error: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
+          errorKind: classified.errorKind,
+        },
+      }
+    }
+    const text = await readLimited(response, MAX_MODELS_RESPONSE_BYTES)
+    if (text === null) {
+      return {
+        models: [],
+        result: {
+          protocol,
+          status: 'error',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+          error: 'Model listing response was too large.',
+          errorKind: 'error',
+        },
+      }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return {
+        models: [],
+        noModelsEndpoint: true,
+        result: {
+          protocol,
+          status: 'error',
+          url: baseUrl,
+          latencyMs,
+          httpStatus: response.status,
+          error: 'Model listing endpoint did not return JSON.',
+          errorKind: 'invalid_address',
+        },
+      }
+    }
+    return {
+      models: extractDiscoveredModels(parsed),
+      result: {
+        protocol,
+        status: 'ok',
+        url: baseUrl,
+        latencyMs,
+        httpStatus: response.status,
+      },
+    }
+  } catch (error) {
+    const net = classifyNetworkFailure(error, isLocal)
+    return {
+      models: [],
+      networkFailed: true,
+      result: {
+        protocol,
+        status: 'error',
+        url: baseUrl,
+        latencyMs: Date.now() - started,
+        httpStatus: null,
+        error: isLocal ? net.message : sanitizeErrorText(net.message, options.apiKey),
+        errorKind: net.errorKind,
+      },
+    }
+  }
+}
+
+/**
+ * Probes one base address to auto-detect which of the 3 protocols (Anthropic Messages,
+ * OpenAI Chat Completions, OpenAI Responses) it serves, plus its `/v1/models` list.
+ */
+async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<ProviderTestResult> {
+  const rawBaseUrl = options.baseUrl!.trim()
+  const isLocal = isLoopbackUrl(rawBaseUrl)
+  const derived = deriveProtocolEndpointsFromBaseUrl(rawBaseUrl)
+  const protocols: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>> = {}
+  const detectedEndpoints: ProviderEndpoints = {}
+  let models: ProviderDiscoveredModel[] = []
+  let modelsOk = false
+  let modelsLatency: number | null = null
+
+  // Step 1: Try reading `/v1/models` once to fetch models and catch network / balance failures early.
+  // Do not abort on 401 here: Anthropic-only servers often reject OpenAI-style `/v1/models`
+  // with 401 while `/v1/messages` succeeds.
+  const modelsProbe = await probeModelsRoute('chat', derived.chat, options, isLocal)
+  if (modelsProbe.networkFailed) {
+    for (const proto of DETECTED_PROTOCOLS) {
+      protocols[proto] = {
+        protocol: proto,
+        status: proto === 'anthropic' ? 'error' : 'skipped',
+        url: derived[proto],
+        latencyMs: proto === 'anthropic' ? modelsProbe.result.latencyMs : null,
+        httpStatus: null,
+        error: proto === 'anthropic' ? modelsProbe.result.error : null,
+        errorKind: proto === 'anthropic' ? modelsProbe.result.errorKind : null,
+      }
+    }
+    return {
+      outcome: 'unreachable',
+      errorKind: modelsProbe.result.errorKind ?? (isLocal ? 'not_running' : 'timeout'),
+      isLocal,
+      latencyMs: modelsProbe.result.latencyMs,
+      models: [],
+      httpStatus: null,
+      message: modelsProbe.result.error ?? null,
+      protocols,
+      detectedEndpoints,
+    }
+  }
+  if (modelsProbe.result.errorKind === 'insufficient_balance') {
+    for (const proto of DETECTED_PROTOCOLS) {
+      protocols[proto] =
+        proto === 'anthropic'
+          ? { ...modelsProbe.result, protocol: 'anthropic', url: derived.anthropic }
+          : {
+              protocol: proto,
+              status: 'skipped',
+              url: derived[proto],
+              latencyMs: null,
+            }
+    }
+    return {
+      outcome: 'error',
+      errorKind: modelsProbe.result.errorKind,
+      isLocal,
+      latencyMs: modelsProbe.result.latencyMs,
+      models: [],
+      httpStatus: modelsProbe.result.httpStatus ?? null,
+      message: modelsProbe.result.error ?? null,
+      protocols,
+      detectedEndpoints,
+    }
+  }
+  const modelsAuthInvalid = modelsProbe.result.errorKind === 'auth_invalid'
+  if (modelsProbe.result.status === 'ok') {
+    modelsOk = true
+    models = modelsProbe.models
+    modelsLatency = modelsProbe.result.latencyMs
+  }
+
+  // Step 2: Probe each of the 3 inference routes with a zero-token POST to detect support.
+  let abortive: ProviderProtocolTestResult | null = null
+  let firstAuthInvalid: ProviderProtocolTestResult | null = null
+  let firstForbidden: ProviderProtocolTestResult | null = null
+  let firstError: ProviderProtocolTestResult | null = null
+  let anyNetworkFailed = false
+  let anyOk = false
+
+  for (const proto of DETECTED_PROTOCOLS) {
+    if (abortive) {
+      protocols[proto] = {
+        protocol: proto,
+        status: 'skipped',
+        url: derived[proto],
+        latencyMs: null,
+      }
+      continue
+    }
+    const probeModelId = pickProbeModelForProtocol(proto, models)
+    const probe = await probeInferenceRoute(proto, derived[proto], options, isLocal, probeModelId)
+    protocols[proto] = probe.result
+    if (probe.result.status === 'ok') {
+      anyOk = true
+      detectedEndpoints[proto] = derived[proto]
+    } else if (probe.result.errorKind === 'insufficient_balance') {
+      abortive = probe.result
+    } else if (probe.result.errorKind === 'auth_invalid') {
+      if (!firstAuthInvalid) firstAuthInvalid = probe.result
+      if (!firstError) firstError = probe.result
+      // Short-circuit only when `/v1/models` already returned 401 and no protocol has succeeded;
+      // otherwise keep probing so Anthropic-only or OpenAI-only servers with protocol-specific auth still pass.
+      if (!anyOk && modelsAuthInvalid) {
+        abortive = probe.result
+      }
+    } else if (probe.result.errorKind === 'auth_forbidden') {
+      if (!firstForbidden) firstForbidden = probe.result
+      if (!firstError) firstError = probe.result
+    } else if (probe.networkFailed) {
+      anyNetworkFailed = true
+      if (!firstError) firstError = probe.result
+    } else if (probe.result.status === 'error' && !firstError) {
+      firstError = probe.result
+    }
+  }
+
+  // Fallback: if `/v1/models` succeeded with 200 but none of the POST probes returned ok,
+  // assume standard OpenAI Chat compatibility unless auth/permission explicitly rejected them.
+  if (
+    Object.keys(detectedEndpoints).length === 0 &&
+    modelsOk &&
+    !abortive &&
+    !firstAuthInvalid &&
+    !firstForbidden
+  ) {
+    detectedEndpoints.chat = derived.chat
+    protocols.chat = {
+      protocol: 'chat',
+      status: 'ok',
+      url: derived.chat,
+      latencyMs: modelsLatency,
+      httpStatus: 200,
+    }
+  }
+
+  const okProtocols = DETECTED_PROTOCOLS.map((p) => protocols[p]).filter(
+    (r): r is ProviderProtocolTestResult => r?.status === 'ok',
+  )
+
+  if (okProtocols.length > 0) {
+    const bestLatency = okProtocols.reduce<number | null>((acc, r) => {
+      if (r.latencyMs === null) return acc
+      return acc === null ? r.latencyMs : Math.min(acc, r.latencyMs)
+    }, modelsLatency)
+    return {
+      outcome: 'ok',
+      errorKind: null,
+      isLocal,
+      latencyMs: bestLatency,
+      models,
+      httpStatus: 200,
+      message: null,
+      protocols,
+      detectedEndpoints,
+    }
+  }
+
+  const authFailure = abortive ?? firstAuthInvalid
+  if (authFailure) {
+    return {
+      outcome: authFailure.errorKind === 'insufficient_balance' ? 'error' : 'auth_error',
+      errorKind: authFailure.errorKind ?? 'auth_invalid',
+      isLocal,
+      latencyMs: authFailure.latencyMs,
+      models: [],
+      httpStatus: authFailure.httpStatus ?? null,
+      message: authFailure.error ?? null,
+      protocols,
+      detectedEndpoints,
+    }
+  }
+
+  if (firstForbidden) {
+    return {
+      outcome: 'auth_error',
+      errorKind: 'auth_forbidden',
+      isLocal,
+      latencyMs: firstForbidden.latencyMs,
+      models: [],
+      httpStatus: firstForbidden.httpStatus ?? 403,
+      message: firstForbidden.error ?? null,
+      protocols,
+      detectedEndpoints,
+    }
+  }
+
+  if (anyNetworkFailed) {
+    return {
+      outcome: 'unreachable',
+      errorKind: firstError?.errorKind ?? (isLocal ? 'not_running' : 'timeout'),
+      isLocal,
+      latencyMs: firstError?.latencyMs ?? null,
+      models: [],
+      httpStatus: null,
+      message: firstError?.error ?? null,
+      protocols,
+      detectedEndpoints,
+    }
+  }
+
+  const primary = firstError ?? protocols.chat ?? protocols.anthropic ?? null
+  return {
+    outcome: primary?.errorKind === 'invalid_address' ? 'no_models_endpoint' : 'error',
+    errorKind: primary?.errorKind ?? 'invalid_address',
+    isLocal,
+    latencyMs: primary?.latencyMs ?? null,
+    models: [],
+    httpStatus: primary?.httpStatus ?? 404,
+    message: primary?.error ?? 'No supported protocol endpoint was detected at this address.',
+    protocols,
+    detectedEndpoints,
   }
 }
 
 export async function testProviderConnection(
   options: ProbeProviderOptions,
 ): Promise<ProviderTestResult> {
-  const isLocal = isLocalEndpoints(options.endpoints)
-  const target = pickProbeTarget(options.endpoints)
+  if (options.baseUrl && options.baseUrl.trim()) {
+    return probeSingleBaseUrl(options)
+  }
+
+  const endpoints = options.endpoints ?? {}
+  const isLocal = isLocalEndpoints(endpoints)
+  const target = pickProbeTarget(endpoints)
   if (!target) {
     return {
       outcome: 'error',
+      errorKind: 'invalid_address',
       isLocal,
       latencyMs: null,
       models: [],
@@ -263,98 +1009,292 @@ export async function testProviderConnection(
     return runMinimalProbe(target, options, isLocal)
   }
 
-  const started = Date.now()
-  const url = modelsEndpointUrl(target.baseUrl, target.protocol)
-  const headers = buildProviderAuthHeaders(
-    target.protocol,
-    isLocal && !options.apiKey ? 'none' : options.authKind,
-    options.apiKey,
-    options.headers,
-  )
+  const protocols: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>> = {}
+  let models: ProviderDiscoveredModel[] = []
+  let abortive: ProviderProtocolTestResult | null = null
+  let firstForbidden: ProviderProtocolTestResult | null = null
+  let firstError: ProviderProtocolTestResult | null = null
+  let anyNetworkFailed = false
+  let anyNoModelsOnly = false
+  let anyOk = false
+  const probedModelsUrls = new Map<string, SingleProbeOutcome>()
 
-  try {
-    const response = await (options.fetch ?? fetch)(url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(options.timeoutMs ?? PROBE_TIMEOUT_MS),
-    })
-    const latencyMs = Date.now() - started
-    if (response.status === 401 || response.status === 403) {
-      const bodyText = (await readLimited(response, MAX_ERROR_BODY_BYTES)) ?? ''
-      return {
-        outcome: 'auth_error',
+  for (const proto of PROVIDER_PROTOCOLS) {
+    const rawUrl = endpoints[proto]?.trim()
+    if (!rawUrl) {
+      protocols[proto] = {
+        protocol: proto,
+        status: 'unsupported',
+        url: null,
+        latencyMs: null,
+      }
+      continue
+    }
+    if (abortive) {
+      protocols[proto] = {
+        protocol: proto,
+        status: 'skipped',
+        url: rawUrl,
+        latencyMs: null,
+      }
+      continue
+    }
+
+    const modelsUrl = modelsEndpointUrl(rawUrl, proto)
+    let probe: SingleProbeOutcome
+    if (proto === 'responses' && probedModelsUrls.has(modelsUrl)) {
+      // When `responses` shares the exact same base URL as `chat` (e.g. OpenAI `/v1`),
+      // probe `/responses` directly so we verify Responses support separately without double-listing models.
+      probe = await probeInferenceRoute(
+        'responses',
+        rawUrl,
+        options,
         isLocal,
-        latencyMs,
-        models: [],
-        httpStatus: response.status,
-        message: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
+        pickProbeModelForProtocol('responses', models),
+      )
+    } else {
+      probe = await probeModelsRoute(proto, rawUrl, options, isLocal)
+      probedModelsUrls.set(modelsUrl, probe)
+      if (probe.noModelsEndpoint || probe.result.errorKind === 'auth_forbidden') {
+        // Endpoints may omit `/v1/models` (returning 404/405/501/HTML or 403) while inference works,
+        // or omit both `/v1/models` and the inference route (`unsupported`).
+        const fallback = await probeInferenceRoute(
+          proto,
+          rawUrl,
+          options,
+          isLocal,
+          pickProbeModelForProtocol(proto, models),
+        )
+        if (
+          fallback.result.status === 'ok' ||
+          fallback.result.status === 'unsupported' ||
+          isAbortiveErrorKind(fallback.result.errorKind) ||
+          fallback.result.errorKind === 'auth_forbidden'
+        ) {
+          probe = fallback
+        }
       }
     }
-    if (response.status === 404 || response.status === 405 || response.status === 501) {
-      void response.body?.cancel()
-      return {
-        outcome: 'no_models_endpoint',
-        isLocal,
-        latencyMs,
-        models: [],
-        httpStatus: response.status,
-        message: 'Endpoint does not expose /v1/models.',
+
+    protocols[proto] = probe.result
+    if (probe.result.status === 'ok') {
+      anyOk = true
+      models = mergeDiscoveredModels(models, probe.models)
+    } else if (probe.result.errorKind === 'insufficient_balance') {
+      abortive = probe.result
+    } else if (probe.result.errorKind === 'auth_invalid') {
+      if (!anyOk) {
+        abortive = probe.result
+      } else if (!firstError) {
+        firstError = probe.result
       }
-    }
-    if (!response.ok) {
-      const bodyText = (await readLimited(response, MAX_ERROR_BODY_BYTES)) ?? ''
-      return {
-        outcome: 'error',
-        isLocal,
-        latencyMs,
-        models: [],
-        httpStatus: response.status,
-        message: sanitizeErrorText(bodyText || `HTTP ${response.status}`, options.apiKey),
+    } else if (probe.result.errorKind === 'auth_forbidden') {
+      if (!firstForbidden) firstForbidden = probe.result
+      if (!firstError) firstError = probe.result
+    } else if (probe.networkFailed) {
+      anyNetworkFailed = true
+      if (!firstError) firstError = probe.result
+    } else {
+      if (probe.noModelsEndpoint || probe.result.status === 'unsupported') {
+        anyNoModelsOnly = true
       }
+      if (!firstError) firstError = probe.result
     }
-    const text = await readLimited(response, MAX_MODELS_RESPONSE_BYTES)
-    if (text === null) {
-      return {
-        outcome: 'error',
-        isLocal,
-        latencyMs,
-        models: [],
-        httpStatus: response.status,
-        message: 'Model listing response was too large.',
-      }
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      return {
-        outcome: 'no_models_endpoint',
-        isLocal,
-        latencyMs,
-        models: [],
-        httpStatus: response.status,
-        message: 'Model listing endpoint did not return JSON.',
-      }
-    }
-    const models = extractDiscoveredModels(parsed)
+  }
+
+  const okResults = PROVIDER_PROTOCOLS.map((p) => protocols[p]).filter(
+    (r): r is ProviderProtocolTestResult => r?.status === 'ok',
+  )
+  if (okResults.length > 0) {
+    const bestLatency = okResults.reduce<number | null>((acc, r) => {
+      if (r.latencyMs === null) return acc
+      return acc === null ? r.latencyMs : Math.min(acc, r.latencyMs)
+    }, null)
     return {
       outcome: 'ok',
+      errorKind: null,
       isLocal,
-      latencyMs,
+      latencyMs: bestLatency,
       models,
-      httpStatus: response.status,
+      httpStatus: okResults[0]!.httpStatus ?? 200,
       message: null,
+      protocols,
     }
-  } catch (error) {
+  }
+
+  if (abortive) {
+    return {
+      outcome: abortive.errorKind === 'insufficient_balance' ? 'error' : 'auth_error',
+      errorKind: abortive.errorKind ?? 'auth_invalid',
+      isLocal,
+      latencyMs: abortive.latencyMs,
+      models: [],
+      httpStatus: abortive.httpStatus ?? null,
+      message: abortive.error ?? null,
+      protocols,
+    }
+  }
+
+  if (firstForbidden) {
+    return {
+      outcome: 'auth_error',
+      errorKind: 'auth_forbidden',
+      isLocal,
+      latencyMs: firstForbidden.latencyMs,
+      models: [],
+      httpStatus: firstForbidden.httpStatus ?? 403,
+      message: firstForbidden.error ?? null,
+      protocols,
+    }
+  }
+
+  if (anyNetworkFailed) {
     return {
       outcome: 'unreachable',
+      errorKind: firstError?.errorKind ?? (isLocal ? 'not_running' : 'timeout'),
       isLocal,
-      latencyMs: Date.now() - started,
+      latencyMs: firstError?.latencyMs ?? null,
       models: [],
       httpStatus: null,
-      message: isLocal
-        ? 'Local gateway is not running or could not be reached.'
-        : sanitizeErrorText((error as Error).message, options.apiKey),
+      message: firstError?.error ?? null,
+      protocols,
     }
+  }
+
+  return {
+    outcome: anyNoModelsOnly ? 'no_models_endpoint' : 'error',
+    errorKind: firstError?.errorKind ?? 'error',
+    isLocal,
+    latencyMs: firstError?.latencyMs ?? null,
+    models: [],
+    httpStatus: firstError?.httpStatus ?? null,
+    message: firstError?.error ?? null,
+    protocols,
+  }
+}
+
+/**
+ * Fetches upstream `/v1/models` (or Gemini `/v1beta/models`) for configured protocol endpoints
+ * without invoking any inference probe. Deduplicates identical model-list URLs once reached or
+ * confirmed unreachable so multi-protocol providers only issue the minimum GET requests needed.
+ */
+export async function fetchProviderModels(
+  options: ProbeProviderOptions,
+): Promise<ProviderTestResult> {
+  const endpoints = options.endpoints ?? {}
+  const isLocal = isLocalEndpoints(endpoints)
+  const target = pickProbeTarget(endpoints)
+  if (!target) {
+    return {
+      outcome: 'error',
+      errorKind: 'invalid_address',
+      isLocal,
+      latencyMs: null,
+      models: [],
+      httpStatus: null,
+      message: 'No protocol endpoint is configured.',
+    }
+  }
+
+  const effectiveOptions: ProbeProviderOptions = {
+    ...options,
+    timeoutMs:
+      options.timeoutMs ??
+      (isLocal ? LOCAL_MODELS_REFRESH_TIMEOUT_MS : REMOTE_MODELS_REFRESH_TIMEOUT_MS),
+  }
+
+  const protocols: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>> = {}
+  let models: ProviderDiscoveredModel[] = []
+  let firstAuthError: ProviderProtocolTestResult | null = null
+  let firstError: ProviderProtocolTestResult | null = null
+  let anyNetworkFailed = false
+  let anyNoModelsOnly = false
+  let bestLatency: number | null = null
+  let okHttpStatus: number | null = null
+  const succeededUrls = new Set<string>()
+  const unreachableUrls = new Set<string>()
+
+  for (const proto of PROVIDER_PROTOCOLS) {
+    const rawUrl = endpoints[proto]?.trim()
+    if (!rawUrl) continue
+    const modelsUrl = modelsEndpointUrl(rawUrl, proto)
+    if (succeededUrls.has(modelsUrl) || unreachableUrls.has(modelsUrl)) continue
+
+    const probe = await probeModelsRoute(proto, rawUrl, effectiveOptions, isLocal)
+    protocols[proto] = probe.result
+    if (probe.result.status === 'ok') {
+      succeededUrls.add(modelsUrl)
+      models = mergeDiscoveredModels(models, probe.models)
+      if (probe.result.latencyMs !== null) {
+        bestLatency =
+          bestLatency === null
+            ? probe.result.latencyMs
+            : Math.min(bestLatency, probe.result.latencyMs)
+      }
+      if (okHttpStatus === null) okHttpStatus = probe.result.httpStatus ?? 200
+    } else if (probe.networkFailed) {
+      unreachableUrls.add(modelsUrl)
+      anyNetworkFailed = true
+      if (!firstError) firstError = probe.result
+    } else if (
+      probe.result.errorKind === 'auth_invalid' ||
+      probe.result.errorKind === 'auth_forbidden'
+    ) {
+      if (!firstAuthError) firstAuthError = probe.result
+      if (!firstError) firstError = probe.result
+    } else {
+      if (probe.noModelsEndpoint) anyNoModelsOnly = true
+      if (!firstError) firstError = probe.result
+    }
+  }
+
+  if (succeededUrls.size > 0) {
+    return {
+      outcome: 'ok',
+      errorKind: null,
+      isLocal,
+      latencyMs: bestLatency,
+      models,
+      httpStatus: okHttpStatus ?? 200,
+      message: null,
+      protocols,
+    }
+  }
+
+  if (firstAuthError) {
+    return {
+      outcome: 'auth_error',
+      errorKind: firstAuthError.errorKind ?? 'auth_invalid',
+      isLocal,
+      latencyMs: firstAuthError.latencyMs,
+      models: [],
+      httpStatus: firstAuthError.httpStatus ?? null,
+      message: firstAuthError.error ?? null,
+      protocols,
+    }
+  }
+
+  if (anyNetworkFailed) {
+    return {
+      outcome: 'unreachable',
+      errorKind: firstError?.errorKind ?? (isLocal ? 'not_running' : 'timeout'),
+      isLocal,
+      latencyMs: firstError?.latencyMs ?? null,
+      models: [],
+      httpStatus: null,
+      message: firstError?.error ?? null,
+      protocols,
+    }
+  }
+
+  return {
+    outcome: anyNoModelsOnly ? 'no_models_endpoint' : 'error',
+    errorKind: firstError?.errorKind ?? 'error',
+    isLocal,
+    latencyMs: firstError?.latencyMs ?? null,
+    models: [],
+    httpStatus: firstError?.httpStatus ?? null,
+    message: firstError?.error ?? null,
+    protocols,
   }
 }

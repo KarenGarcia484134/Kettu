@@ -208,6 +208,63 @@ describe('dispatchRemoteBotSession', () => {
     expect(sentPayload?.options).toEqual({ model: 'o3', service_tier: 'fast' })
   })
 
+  it('derives worktree allocation from owner permissionMode tier and guards non-full tiers on older hosts', async () => {
+    const callHost = vi.fn<
+      (
+        hostId: string,
+        method: string,
+        payload: unknown,
+      ) => Promise<{ id: string; branch: string | null }>
+    >(async () => ({ id: 'remote-tier-1', branch: 'feat/tier' }))
+
+    // Owner 'auto' and 'accept-edits' forward permissionMode and allocate a worktree.
+    for (const tier of ['auto', 'accept-edits'] as const) {
+      callHost.mockClear()
+      const res = await dispatchRemoteBotSession({
+        call: makeCall({
+          scope: { level: tier === 'auto' ? 'commands' : 'edit', web: true },
+          permissionMode: tier,
+          worktree: true,
+        }),
+        host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+        callHost,
+      })
+      expect(res.ok).toBe(true)
+      const payload = callHost.mock.calls[0]?.[2] as Record<string, unknown> | undefined
+      expect(payload?.permissionMode).toBe(tier)
+      expect(payload?.worktree).toEqual({ base: 'HEAD' })
+    }
+
+    // Owner 'ask' maps to read-only (no worktree even if scope/worktree hinted otherwise).
+    callHost.mockClear()
+    const askRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        scope: { level: 'read', web: true },
+        permissionMode: 'ask',
+        worktree: true,
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(askRes.ok).toBe(true)
+    const askPayload = callHost.mock.calls[0]?.[2] as Record<string, unknown> | undefined
+    expect(askPayload?.permissionMode).toBe('ask')
+    expect(askPayload?.worktree).toBeUndefined()
+
+    // Older remote host lacking SESSION_SCOPE_FEATURE still fails closed for 'auto' / 'accept-edits' / 'ask'.
+    callHost.mockClear()
+    const oldAuto = await dispatchRemoteBotSession({
+      call: makeCall({
+        scope: { level: 'commands', web: true },
+        permissionMode: 'auto',
+      }),
+      host: makeHost([LOAD_FEATURE]),
+      callHost,
+    })
+    expect(oldAuto.ok).toBe(false)
+    expect(callHost).not.toHaveBeenCalled()
+  })
+
   it('forwards registerProject: false when dispatching to an extra authorized folder (#3472)', async () => {
     const callHost = vi.fn<
       (
@@ -246,6 +303,59 @@ describe('dispatchRemoteBotSession', () => {
     })
     const normalPayload = callHost.mock.calls[0]?.[2] as Record<string, unknown> | undefined
     expect(normalPayload?.registerProject).toBeUndefined()
+  })
+
+  it('透传并按远端平台解析 repositories，且不把 worktree/repositories 报错误包成升级提示 (#4476)', async () => {
+    const callHost = vi.fn<
+      (
+        hostId: string,
+        method: string,
+        payload: unknown,
+      ) => Promise<{ id: string; branch: string | null }>
+    >(async () => ({ id: 'remote-multi-1', branch: 'kettu/fix' }))
+
+    const okRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/Projects',
+        scope: { level: 'edit', web: true },
+        worktree: true,
+        repositories: ['kettu', '/srv/Projects/relay'],
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost,
+    })
+    expect(okRes.ok).toBe(true)
+    expect(callHost).toHaveBeenCalledWith(
+      expect.any(String),
+      'sessions.create',
+      expect.objectContaining({
+        worktree: {
+          base: 'HEAD',
+          repositories: ['/srv/Projects/kettu', '/srv/Projects/relay'],
+        },
+      }),
+    )
+
+    // 远端抛出 tooManyRepos 时，应保留原始可选仓库报错，不能被误包成 "Upgrade Kettu" 提示。
+    const tooManyMsg =
+      'Select which repositories to include in this worktree (12 Git repositories found). Pass `repositories` to `start_session`.'
+    const failHost = vi.fn(async () => {
+      throw { code: 'invalid_params', message: tooManyMsg }
+    })
+    const errRes = await dispatchRemoteBotSession({
+      call: makeCall({
+        projectPath: '/srv/Projects',
+        scope: { level: 'edit', web: true },
+        worktree: true,
+      }),
+      host: makeHost([LOAD_FEATURE, SESSION_SCOPE_FEATURE]),
+      callHost: failHost,
+    })
+    expect(errRes.ok).toBe(false)
+    if (!errRes.ok) {
+      expect(errRes.message).toContain('repositories')
+      expect(errRes.message).not.toContain('Upgrade Kettu')
+    }
   })
 })
 

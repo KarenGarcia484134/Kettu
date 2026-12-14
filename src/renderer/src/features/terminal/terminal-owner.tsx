@@ -3,7 +3,7 @@ import { Globe02Icon, LockPasswordIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { AnimatePresence } from 'motion/react'
 import { Trans, useTranslation } from 'react-i18next'
-import { isBotWorkSession } from '@shared/bots'
+import { useSessionBotWorkReadOnly } from '@renderer/stores/bots'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { HeldBubble } from '@renderer/components/control/held-bubble'
 import { PillDock } from '@renderer/components/control/pill-dock'
@@ -12,6 +12,7 @@ import { SurfacePill } from '@renderer/components/control/surface-pill'
 import { useControlAgent } from '@renderer/components/control/use-control-agent'
 import { useHeldBubble } from '@renderer/components/control/use-held-bubble'
 import { addressText } from '@renderer/features/browser/address'
+import { openLinkIn } from '@renderer/features/session/open-link'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import { longAgo } from '@renderer/lib/format'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
@@ -27,7 +28,6 @@ import {
   type TerminalOwner,
   type TerminalState,
 } from '@renderer/stores/terminals'
-import { toggleSidePane } from '@renderer/stores/view'
 import { onHeld } from './xterm-registry'
 
 /** Over a terminal an agent started: who started it and when, with its address and Stop. */
@@ -36,17 +36,14 @@ export function OwnerBar({ terminal, owner }: { terminal: TerminalState; owner: 
   const now = useNow()
   const hostId = hostOfPath(terminal.projectPath)
   const sessionId = terminal.sessionId ?? owner.sessionId
-  const readOnly = useSessionsStore((s) =>
-    isBotWorkSession(sessionId ? s.byId[sessionId] : undefined),
-  )
+  const readOnly = useSessionBotWorkReadOnly(sessionId)
   const running = terminal.busy && terminal.exitCode === null && !terminal.stale
   // Another host's localhost is not this computer's, which the session's browser runs on.
   const url = hostId === null ? terminal.localUrl : null
 
   const openInBrowser = () => {
     if (!sessionId || !url || readOnly) return
-    void window.kettu.browser.navigate(sessionId, url)
-    toggleSidePane(sessionId, 'browser', true)
+    openLinkIn(url, 'session', sessionId)
   }
 
   return (
@@ -134,9 +131,7 @@ export function TerminalControl({
   const control = useTerminalsStore((s) => s.controls[terminal.id] ?? null)
   const hostId = hostOfPath(terminal.projectPath)
   const sessionId = terminal.sessionId ?? owner.sessionId
-  const readOnly = useSessionsStore((s) =>
-    isBotWorkSession(sessionId ? s.byId[sessionId] : undefined),
-  )
+  const readOnly = useSessionBotWorkReadOnly(sessionId)
   const agent = useControlAgent(owner.agentId, hostId)
   const agentName = agent?.name ?? t('agent')
   const bubble = useHeldBubble()

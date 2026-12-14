@@ -13,7 +13,7 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import { harnessOf, type AgentId } from '@shared/agents'
-import { countHostWorkingSessions } from '@shared/bots'
+import { countHostWorkingSessions, type BotWorkVisibility } from '@shared/bots'
 import {
   ACTIVE_DISPATCH_STATUSES,
   type HostBridgeAnswer,
@@ -30,6 +30,7 @@ import {
   type RemoteToolDelivery,
   type RemoteToolMarkReadResult,
   type RemoteToolStopResult,
+  type RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
 import type { FromBot, FromSession, SessionStatus, StopReason, UserContent } from '@shared/thread'
@@ -436,6 +437,7 @@ export class SessionDispatcher {
     options?: Record<string, string | boolean>
     role?: string
     worktree?: boolean
+    repositories?: string[]
     report: boolean
   }): Promise<{ summary: SessionSummary; delegationId: string }> {
     await this.load()
@@ -455,6 +457,17 @@ export class SessionDispatcher {
       hostName: localHostName,
       ...(params.report ? {} : { report: false }),
     }
+    const resolvedRepositories =
+      params.repositories && params.repositories.length > 0 && params.targetProjectPath !== null
+        ? (() => {
+            const targetPath = params.targetHost.platform === 'win32' ? path.win32 : path.posix
+            return params.repositories.map((repo) =>
+              targetPath.isAbsolute(repo)
+                ? repo
+                : targetPath.resolve(params.targetProjectPath!, repo),
+            )
+          })()
+        : undefined
     const createParams: HostBridgeCreateSessionParams = {
       agentId: params.agentId,
       projectPath: params.targetProjectPath,
@@ -465,7 +478,12 @@ export class SessionDispatcher {
       ...(params.role ? { role: params.role } : {}),
       ...(params.title ? { title: params.title } : {}),
       ...(params.worktree && params.targetProjectPath !== null
-        ? { worktree: { base: 'HEAD' } }
+        ? {
+            worktree: {
+              base: 'HEAD',
+              ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
+            },
+          }
         : {}),
       from,
       remoteStartedBy: {
@@ -718,6 +736,20 @@ export class SessionDispatcher {
     }
   }
 
+  /** 取消归档已配对远端主机上的目标会话（幂等，返回是否发生状态变更）。 */
+  async unarchiveRemoteSession(
+    hostId: string,
+    sessionId: string,
+  ): Promise<RemoteToolUnarchiveResult> {
+    const outcome = await this.callBridge<RemoteToolUnarchiveResult>({
+      kind: 'unarchive_session',
+      hostId,
+      sessionId,
+    })
+    this.recentSummaries.delete(this.summaryCacheKey(hostId, sessionId))
+    return outcome
+  }
+
   async renameRemoteSession(hostId: string, sessionId: string, title: string): Promise<void> {
     await this.callBridge<null>({
       kind: 'rename_session',
@@ -725,6 +757,21 @@ export class SessionDispatcher {
       sessionId,
       title,
     })
+  }
+
+  /** 原地切换远端主机上 Bot 工作会话的可见性（`bot_private` ↔ `project`）。 */
+  async setRemoteSessionVisibility(
+    hostId: string,
+    sessionId: string,
+    visibility: BotWorkVisibility,
+  ): Promise<void> {
+    await this.callBridge<null>({
+      kind: 'set_session_visibility',
+      hostId,
+      sessionId,
+      visibility,
+    })
+    this.recentSummaries.delete(this.summaryCacheKey(hostId, sessionId))
   }
 
   /** 安全清除已配对远端主机目标会话的未读标记。 */

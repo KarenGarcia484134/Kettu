@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { parseClosing, parseHello, parseWelcome } from './protocol'
+import { parsePortDevice } from './device'
+import { hello } from './link'
+import {
+  DEVICE_LIST_WATCH_FEATURE,
+  parseClosing,
+  parseHello,
+  parseWelcome,
+  STRUCTURED_DIFF_FEATURE,
+} from './protocol'
 
 const HELLO = {
   type: 'hello',
@@ -66,6 +74,58 @@ describe('the closing for another account', () => {
     expect(parseClosing({ type: 'closing', reason: 'other_account' })).toEqual({
       type: 'closing',
       reason: 'other_account',
+    })
+  })
+})
+
+describe('structured-diff feature negotiation', () => {
+  it('preserves structured-diff in hello, welcome, web link hello, and PortDevice parsing', () => {
+    const parsedHello = parseHello({ ...HELLO, features: [STRUCTURED_DIFF_FEATURE] })
+    expect(parsedHello?.features).toEqual([STRUCTURED_DIFF_FEATURE])
+
+    const parsedWelcome = parseWelcome({ ...WELCOME, features: [STRUCTURED_DIFF_FEATURE] })
+    expect(parsedWelcome?.features).toEqual([STRUCTURED_DIFF_FEATURE])
+
+    const webHello = hello({ kind: 'web', version: '1.0.0', platform: 'macOS' })
+    expect(webHello.features).toContain(STRUCTURED_DIFF_FEATURE)
+
+    const id = '0123456789abcdef0123456789abcdef'
+    expect(parsePortDevice({ id, name: 'Web', structuredDiff: true })).toEqual({
+      id,
+      name: 'Web',
+      structuredDiff: true,
+    })
+    expect(parsePortDevice({ id, name: 'Legacy', structuredDiff: 'yes' })).toEqual({
+      id,
+      name: 'Legacy',
+    })
+  })
+})
+
+describe('device-list-watch feature negotiation', () => {
+  it('preserves device-list-watch in hello, welcome, web link hello, and PortDevice parsing', () => {
+    const parsedHello = parseHello({ ...HELLO, features: [DEVICE_LIST_WATCH_FEATURE] })
+    expect(parsedHello?.features).toEqual([DEVICE_LIST_WATCH_FEATURE])
+
+    const parsedWelcome = parseWelcome({ ...WELCOME, features: [DEVICE_LIST_WATCH_FEATURE] })
+    expect(parsedWelcome?.features).toEqual([DEVICE_LIST_WATCH_FEATURE])
+
+    const webHello = hello({ kind: 'web', version: '1.0.0', platform: 'macOS' })
+    expect(webHello.features).toContain(DEVICE_LIST_WATCH_FEATURE)
+
+    const id = '0123456789abcdef0123456789abcdef'
+    expect(parsePortDevice({ id, name: 'Web', deviceListWatch: true })).toEqual({
+      id,
+      name: 'Web',
+      deviceListWatch: true,
+    })
+    expect(parsePortDevice({ id, name: 'Legacy', deviceListWatch: 'yes' })).toEqual({
+      id,
+      name: 'Legacy',
+    })
+    expect(parsePortDevice({ id, name: 'Legacy', deviceListWatch: false })).toEqual({
+      id,
+      name: 'Legacy',
     })
   })
 })

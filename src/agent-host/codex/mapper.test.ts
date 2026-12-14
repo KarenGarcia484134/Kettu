@@ -21,8 +21,10 @@ import {
   diffHunks,
   fenced,
   IMAGE_GENERATION_MAX_BYTES,
+  normalizeSubagentTitle,
   parseImageGenerationResult,
   stripShellPrefix,
+  subagentPathTitle,
   ThreadMapper,
 } from './mapper'
 
@@ -421,13 +423,20 @@ describe('commands', () => {
 })
 
 describe('diffs', () => {
-  it('reads each hunk of a unified diff as its old and new text', () => {
+  it('reads each hunk of a unified diff as its old and new text with 1-based line starts', () => {
     expect(
       diffHunks('@@ -1,2 +1,2 @@\n a\n-b\n+c\n@@ -9 +9 @@\n-x\n+y\n\\ No newline at end of file\n'),
     ).toEqual([
-      { oldText: 'a\nb', newText: 'a\nc' },
-      { oldText: 'x', newText: 'y' },
+      { oldStart: 1, newStart: 1, oldText: 'a\nb', newText: 'a\nc' },
+      { oldStart: 9, newStart: 9, oldText: 'x', newText: 'y' },
     ])
+    // Zero-count insertion/deletion headers map to 1-based anchor positions and trailing blank lines stay intact.
+    expect(diffHunks('@@ -0,0 +1,2 @@\n+first\n+\n@@ -10,2 +12,0 @@\n-gone1\n-gone2\n')).toEqual([
+      { oldStart: 1, newStart: 1, oldText: '', newText: 'first\n\n' },
+      { oldStart: 10, newStart: 13, oldText: 'gone1\ngone2', newText: '' },
+    ])
+    // Malformed @@ headers fall back to plain oldText/newText without invalid line starts.
+    expect(diffHunks('@@ custom @@\n-a\n+b\n')).toEqual([{ oldText: 'a', newText: 'b' }])
     expect(diffHunks('not a diff')).toBeNull()
   })
 
@@ -450,7 +459,7 @@ describe('diffs', () => {
     expect(entries[0]).toMatchObject({
       locations: [{ path: '/p/b' }, { path: '/p/c' }],
       content: [
-        { type: 'diff', path: '/p/b', oldText: '1', newText: '2' },
+        { type: 'diff', path: '/p/b', oldStart: 1, newStart: 1, oldText: '1', newText: '2' },
         { type: 'diff', path: '/p/c', oldText: 'gone\n', newText: '' },
       ],
     })
@@ -1483,5 +1492,164 @@ describe('imageGeneration', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('subagent titles', () => {
+  it('normalizes prompt snippets and extracts readable leaf labels from agent paths', () => {
+    expect(
+      normalizeSubagentTitle(
+        '<kettu-guide>internal</kettu-guide>\n<subagent_notification>\n  Inspect   auth\n  refresh flow  \n</subagent_notification>',
+      ),
+    ).toBe('Inspect auth refresh flow')
+    expect(normalizeSubagentTitle('   \n\t  ')).toBeNull()
+    const longPrompt = `${'a'.repeat(90)} tail`
+    const normalized = normalizeSubagentTitle(longPrompt)
+    expect(normalized).toBe(`${'a'.repeat(80)}…`)
+    expect(subagentPathTitle('/root/worker/scout')).toBe('scout')
+    expect(subagentPathTitle('root\\nested\\reviewer_1\\')).toBe('reviewer_1')
+    expect(subagentPathTitle('///')).toBeNull()
+  })
+
+  it('backfills a concise fallback title once on collabAgentToolCall without overwriting later formal titles', () => {
+    const longPrompt = `Investigate ${'very long '.repeat(12)}race condition`
+    const { effects } = run([
+      started({
+        type: 'collabAgentToolCall',
+        id: 'call-1',
+        tool: 'spawnAgent',
+        status: 'inProgress',
+        senderThreadId: 'thread-1',
+        receiverThreadIds: ['child-1'],
+        prompt: longPrompt,
+        agentsStates: {},
+      }),
+      completed({
+        type: 'collabAgentToolCall',
+        id: 'call-1',
+        tool: 'spawnAgent',
+        status: 'completed',
+        senderThreadId: 'thread-1',
+        receiverThreadIds: ['child-1'],
+        prompt: longPrompt,
+        agentsStates: {},
+      }),
+      completed({
+        type: 'collabAgentToolCall',
+        id: 'call-2',
+        tool: 'sendInput',
+        status: 'completed',
+        senderThreadId: 'thread-1',
+        receiverThreadIds: ['child-1'],
+        prompt: 'Follow-up instruction',
+        agentsStates: {},
+      }),
+    ])
+
+    const subagentEffects = effects.filter((e) => e.kind === 'subagent')
+    expect(subagentEffects).toHaveLength(3)
+    expect(subagentEffects[0]).toMatchObject({
+      kind: 'subagent',
+      sessionId: 'child-1',
+      canCancel: true,
+      title: normalizeSubagentTitle(longPrompt),
+      description: longPrompt,
+    })
+    expect(subagentEffects[1]).toEqual({
+      kind: 'subagent',
+      sessionId: 'child-1',
+      canCancel: true,
+      description: longPrompt,
+    })
+    expect(subagentEffects[2]).toEqual({
+      kind: 'subagent',
+      sessionId: 'child-1',
+      canCancel: true,
+    })
+  })
+
+  it('derives a fallback title from subAgentActivity.agentPath and respects already-titled subagents', () => {
+    const { effects } = run([
+      started({
+        type: 'subAgentActivity',
+        id: 'sa-1',
+        kind: 'started',
+        agentThreadId: 'child-path',
+        agentPath: '/root/worker/explorer_1',
+      }),
+      completed({
+        type: 'subAgentActivity',
+        id: 'sa-2',
+        kind: 'completed',
+        agentThreadId: 'child-path',
+        agentPath: '/root/worker/explorer_1',
+      }),
+    ])
+
+    expect(effects).toEqual([
+      { kind: 'subagent', sessionId: 'child-path', canCancel: true, title: 'explorer_1' },
+      { kind: 'subagent', sessionId: 'child-path', canCancel: true },
+    ])
+
+    const mapper = new ThreadMapper({}, (id) => id === 'child-formal')
+    const ctx: MapperContext = {
+      thread: threadFromSnapshot({
+        session: {
+          id: 's',
+          agentId: 'codex',
+          projectPath: os.tmpdir(),
+          acpSessionId: 'thread-1',
+          status: 'running',
+          title: null,
+          config: [],
+          commands: [],
+          usage: null,
+          error: null,
+          turnStartedAt: null,
+          turnStartUsed: null,
+          createdAt: 0,
+          updatedAt: 0,
+          parentId: null,
+          origin: 'user',
+          subagent: null,
+          routine: null,
+          queue: [],
+          queuePaused: false,
+        },
+        entries: [],
+        seq: 0,
+      }),
+      replaying: false,
+      cancelling: false,
+      scope: newTurnScope(),
+      now: 1_000,
+      nextId: () => 'e:1',
+      sessionIdFor: () => null,
+    }
+    const callOut = mapper.notification(
+      'item/started',
+      {
+        ...at,
+        item: {
+          type: 'collabAgentToolCall',
+          id: 'call-formal',
+          tool: 'spawnAgent',
+          status: 'inProgress',
+          senderThreadId: 'thread-1',
+          receiverThreadIds: ['child-formal'],
+          prompt: 'Prompt fallback must not overwrite formal title',
+          agentsStates: {},
+        },
+      },
+      ctx,
+    )
+    expect(callOut?.effects.filter((e) => e.kind === 'subagent')).toEqual([
+      {
+        kind: 'subagent',
+        sessionId: 'child-formal',
+        canCancel: true,
+        description: 'Prompt fallback must not overwrite formal title',
+      },
+    ])
   })
 })

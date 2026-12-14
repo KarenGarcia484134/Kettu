@@ -4,9 +4,18 @@
 // asks for, each part read here over the channel. Elsewhere, as over plain http, the page reads a
 // file whole into a blob, and offers a larger one than it can hold for saving instead.
 
+import type { BotWorkspaceFileContent, DeviceBotWorkspaceFileContent } from '@shared/bots'
 import type { DeviceFileContent, FileContent } from '@shared/files'
 import type { MediaGrant, MediaOpenResult } from '@shared/media'
-import type { MediaReadParams, MediaReadResult } from '@shared/remote/streams'
+import type {
+  FileArchiveParams,
+  FileArchiveResult,
+  FileReadParams,
+  FileReadResult,
+  MediaReadParams,
+  MediaReadResult,
+} from '@shared/remote/streams'
+import type { RemoteTransferItem } from '@shared/remote/transfers'
 import type { HostLink } from '@shared/remote/link'
 import { blobOf, holdBlob, releaseBlob } from '@renderer/lib/media-blobs'
 import { MEDIA_PATH, mediaToken, PART_BYTES, type Part, type PartAsk } from './media-ranges'
@@ -44,9 +53,19 @@ type ReadResult =
   | (Omit<Extract<MediaReadResult, { kind: 'granted' }>, 'bytes'> & { bytes: ArrayBuffer })
   | Exclude<MediaReadResult, { kind: 'granted' }>
 
+type FileBytesResult =
+  | (Omit<Extract<FileReadResult, { kind: 'granted' }>, 'bytes'> & { bytes: ArrayBuffer })
+  | Exclude<FileReadResult, { kind: 'granted' }>
+
+type ArchiveBytesResult =
+  | (Omit<Extract<FileArchiveResult, { kind: 'granted' }>, 'bytes'> & { bytes: ArrayBuffer })
+  | Exclude<FileArchiveResult, { kind: 'granted' }>
+
 /** A file a media URL of the page names: where it is on the host, and what it was when granted. */
 interface Known {
+  kind?: 'media' | 'file'
   params: MediaReadParams
+  fileParams?: FileReadParams
   name: string
   mimeType: string
   size: number
@@ -111,6 +130,26 @@ async function readPart(
     return { kind: 'granted', name, mimeType, size, offset, length: 0, bytes: new ArrayBuffer(0) }
   }
   try {
+    if (known.kind === 'file' && known.fileParams) {
+      const read = (await link.request(
+        'file.read',
+        { ...known.fileParams, offset, length },
+        signal,
+      )) as FileBytesResult
+      if (read.kind !== 'granted')
+        return { kind: read.kind === 'not_found' ? 'not_found' : 'failed' }
+      if (read.bytes.byteLength !== read.length) return { kind: 'failed' }
+      known.size = read.size
+      return {
+        kind: 'granted',
+        name: known.name,
+        mimeType: known.mimeType,
+        size: read.size,
+        offset: read.offset,
+        length: read.length,
+        bytes: read.bytes,
+      }
+    }
     const read = (await link.request(
       'media.read',
       { ...known.params, offset, length },
@@ -263,6 +302,24 @@ export function mediaRequest(
   params: unknown,
 ): Promise<unknown> | null {
   if (method === 'media.open') return grant(link, params as MediaReadParams)
+  if (method === 'bots.workspaceRead') {
+    return link.request(method, params).then(async (result) => {
+      if (typeof result !== 'object' || result === null) return result
+      const content = result as DeviceBotWorkspaceFileContent
+      if (!content.mediaFile || !content.workspacePath) return content
+      const rest: BotWorkspaceFileContent = {
+        path: content.path,
+        content: content.content,
+        truncated: content.truncated,
+        size: content.size,
+        binary: content.binary,
+        workspacePath: content.workspacePath,
+      }
+      const opened = await grant(link, { projectPath: content.workspacePath, path: content.path })
+      if (opened.kind !== 'granted') return rest
+      return { ...rest, media: opened.grant } satisfies BotWorkspaceFileContent
+    })
+  }
   if (method !== 'files.read') return null
   const { projectPath } = params as { projectPath: string }
   return link.request(method, params).then(async (result) => {
@@ -341,4 +398,238 @@ export async function saveMedia(
   } finally {
     shown.close()
   }
+}
+
+const activeWebTransfers = new Map<string, AbortController>()
+
+export function cancelWebTransfer(transferId: string): void {
+  activeWebTransfers.get(transferId)?.abort()
+}
+
+/**
+ * Streams any remote file to the browser's downloads using `file.read`:
+ * - When the Service Worker is active, hands the browser a streaming `/media/<token>/<name>?save`
+ *   URL backed by 1 MiB `file.read` range chunks (zero RAM bloat).
+ * - Otherwise (e.g. plain HTTP), streams chunks sequentially into a Blob and triggers download.
+ */
+export async function downloadRemoteFileWeb(
+  link: HostLink,
+  params: { hostId: string; path: string; projectPath?: string; suggestedName?: string },
+  onEvent: (item: RemoteTransferItem) => void,
+): Promise<{ transferId: string }> {
+  const transferId = `web-dl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const startedAt = Date.now()
+  const fileParams: FileReadParams = {
+    path: params.path,
+    ...(params.projectPath ? { projectPath: params.projectPath } : {}),
+  }
+  const about = (await link.request('file.read', {
+    ...fileParams,
+    offset: 0,
+    length: 0,
+  })) as FileBytesResult
+  if (about.kind !== 'granted') {
+    throw new Error(
+      about.kind === 'is_directory'
+        ? 'Target is a directory'
+        : about.kind === 'forbidden'
+          ? 'Permission denied'
+          : 'File not found on host',
+    )
+  }
+  const name = params.suggestedName?.trim() || about.name
+  const size = about.size
+
+  if (await worker) {
+    const token = remember({
+      kind: 'file',
+      params: { projectPath: params.projectPath ?? '', path: params.path },
+      fileParams,
+      name,
+      mimeType: 'application/octet-stream',
+      size,
+    })
+    const url = `${MEDIA_PATH}${token}/${encodeURIComponent(name)}?save`
+    const frame = document.createElement('iframe')
+    frame.hidden = true
+    frame.src = url
+    document.body.append(frame)
+    setTimeout(() => frame.remove(), SAVE_FRAME_MS)
+    onEvent({
+      id: transferId,
+      hostId: params.hostId,
+      direction: 'download',
+      kind: 'file',
+      name,
+      bytesDone: size,
+      bytesTotal: size,
+      state: 'done',
+      startedAt,
+      updatedAt: Date.now(),
+    })
+    return { transferId }
+  }
+
+  const cancel = new AbortController()
+  activeWebTransfers.set(transferId, cancel)
+  const known: Known = {
+    kind: 'file',
+    params: { projectPath: params.projectPath ?? '', path: params.path },
+    fileParams,
+    name,
+    mimeType: 'application/octet-stream',
+    size,
+  }
+  onEvent({
+    id: transferId,
+    hostId: params.hostId,
+    direction: 'download',
+    kind: 'file',
+    name,
+    bytesDone: 0,
+    bytesTotal: size,
+    state: 'running',
+    startedAt,
+    updatedAt: Date.now(),
+  })
+  void (async () => {
+    try {
+      const parts: Blob[] = []
+      let offset = 0
+      let total = size
+      while (offset < total) {
+        const part = await readPart(link, known, offset, PART_BYTES, cancel.signal)
+        if (part.kind === 'cancelled') {
+          onEvent({
+            id: transferId,
+            hostId: params.hostId,
+            direction: 'download',
+            kind: 'file',
+            name,
+            bytesDone: offset,
+            bytesTotal: total,
+            state: 'cancelled',
+            startedAt,
+            updatedAt: Date.now(),
+          })
+          return
+        }
+        if (part.kind !== 'granted') throw new Error('The file is no longer available on its host')
+        if (part.length === 0) break
+        total = part.size
+        parts.push(new Blob([part.bytes]))
+        offset += part.length
+        onEvent({
+          id: transferId,
+          hostId: params.hostId,
+          direction: 'download',
+          kind: 'file',
+          name,
+          bytesDone: offset,
+          bytesTotal: total,
+          state: 'running',
+          startedAt,
+          updatedAt: Date.now(),
+        })
+      }
+      downloadFile(new Blob(parts, { type: 'application/octet-stream' }), name)
+      onEvent({
+        id: transferId,
+        hostId: params.hostId,
+        direction: 'download',
+        kind: 'file',
+        name,
+        bytesDone: total,
+        bytesTotal: total,
+        state: 'done',
+        startedAt,
+        updatedAt: Date.now(),
+      })
+    } catch (error) {
+      onEvent({
+        id: transferId,
+        hostId: params.hostId,
+        direction: 'download',
+        kind: 'file',
+        name,
+        bytesDone: 0,
+        bytesTotal: size,
+        state: cancel.signal.aborted ? 'cancelled' : 'error',
+        error: error instanceof Error ? error.message : String(error),
+        startedAt,
+        updatedAt: Date.now(),
+      })
+    } finally {
+      activeWebTransfers.delete(transferId)
+    }
+  })()
+  return { transferId }
+}
+
+/** Downloads one or more remote files/directories as a live ZIP archive in the browser. */
+export async function downloadRemoteArchiveWeb(
+  link: HostLink,
+  params: { hostId: string; paths: string[]; projectPath?: string; archiveName?: string },
+  onEvent: (item: RemoteTransferItem) => void,
+): Promise<{ transferId: string }> {
+  const transferId = `web-zip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const startedAt = Date.now()
+  const displayName = params.archiveName?.trim() || 'kettu-archive.zip'
+  const cancel = new AbortController()
+  activeWebTransfers.set(transferId, cancel)
+  onEvent({
+    id: transferId,
+    hostId: params.hostId,
+    direction: 'download',
+    kind: 'archive',
+    name: displayName,
+    bytesDone: 0,
+    bytesTotal: null,
+    state: 'running',
+    startedAt,
+    updatedAt: Date.now(),
+  })
+  void (async () => {
+    try {
+      const req: FileArchiveParams = {
+        paths: params.paths,
+        ...(params.projectPath ? { projectPath: params.projectPath } : {}),
+        ...(params.archiveName ? { archiveName: params.archiveName } : {}),
+      }
+      const res = (await link.request('file.archive', req, cancel.signal)) as ArchiveBytesResult
+      if (res.kind !== 'granted') {
+        throw new Error(res.kind === 'forbidden' ? 'Permission denied' : 'No readable files found')
+      }
+      downloadFile(new Blob([res.bytes], { type: 'application/zip' }), res.archiveName)
+      onEvent({
+        id: transferId,
+        hostId: params.hostId,
+        direction: 'download',
+        kind: 'archive',
+        name: res.archiveName,
+        bytesDone: res.bytes.byteLength,
+        bytesTotal: res.bytes.byteLength,
+        state: 'done',
+        startedAt,
+        updatedAt: Date.now(),
+      })
+    } catch (error) {
+      onEvent({
+        id: transferId,
+        hostId: params.hostId,
+        direction: 'download',
+        kind: 'archive',
+        name: displayName,
+        bytesDone: 0,
+        bytesTotal: null,
+        state: cancel.signal.aborted ? 'cancelled' : 'error',
+        error: error instanceof Error ? error.message : String(error),
+        startedAt,
+        updatedAt: Date.now(),
+      })
+    } finally {
+      activeWebTransfers.delete(transferId)
+    }
+  })()
+  return { transferId }
 }

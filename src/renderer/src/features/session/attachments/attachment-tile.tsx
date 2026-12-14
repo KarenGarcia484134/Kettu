@@ -26,8 +26,9 @@ export interface TileView {
 
 /**
  * An attachment: an image as its picture, up to 112 px tall and 224 px wide in the composer so a
- * wide shot stays whole (the thumbnail is 224 px on its longer side), and 92 by 64 in a sent
- * message. Anything else is a 40 px tile with its icon, name and size. One that cannot be sent
+ * wide shot stays whole (the thumbnail is 224 px on its longer side), and up to 160 px tall and
+ * 224 px wide (at least 48 px on each side) in a sent message, with a 92 by 64 placeholder while
+ * loading. Anything else is a 40 px tile with its icon, name and size. One that cannot be sent
  * has a red edge and says why.
  */
 export function AttachmentTile({
@@ -39,7 +40,7 @@ export function AttachmentTile({
   ...props
 }: {
   view: TileView
-  /** An image's size: the composer's picture, or the thread's crop. */
+  /** An image's size: the composer's picture, or the thread's thumbnail. */
   picture?: 'small' | 'large'
   onRemove?: () => void
   removeLabel?: string
@@ -58,11 +59,14 @@ export function AttachmentTile({
         render={
           <div
             {...props}
+            data-attachment-tile={image ? 'image' : 'file'}
             className={cn(
               'group/tile relative shrink-0 cursor-default rounded-2xl outline-none select-none focus-ring',
               image
                 ? picture === 'large'
-                  ? 'h-16 w-23 rounded-code'
+                  ? view.thumb
+                    ? 'inline-flex max-w-[min(calc(var(--spacing)*56),100%)] overflow-hidden rounded-code align-top'
+                    : 'h-16 w-23 rounded-code'
                   : view.thumb
                     ? 'inline-flex'
                     : 'size-28'
@@ -80,7 +84,7 @@ export function AttachmentTile({
               draggable={false}
               className={
                 picture === 'large'
-                  ? 'size-full rounded-[inherit] object-cover'
+                  ? 'block max-h-40 max-w-[min(calc(var(--spacing)*56),100%)] min-h-12 min-w-12 rounded-[inherit] object-cover'
                   : 'block max-h-28 max-w-[min(calc(var(--spacing)*56),100%)] rounded-[inherit]'
               }
             />
@@ -128,7 +132,7 @@ export function AttachmentTile({
                 tabIndex={-1}
                 aria-label={removeLabel}
                 onClick={remove}
-                className="grid size-5 shrink-0 place-items-center rounded-sm text-tertiary hover:text-primary"
+                className="kettu-attachment-file-remove grid size-5 shrink-0 place-items-center rounded-sm text-tertiary hover:text-primary"
               >
                 <Glyph icon={Cancel01Icon} className="size-3" />
               </button>
@@ -157,9 +161,9 @@ export function AttachmentTile({
             tabIndex={-1}
             aria-label={removeLabel}
             onClick={remove}
-            className="absolute -top-1.5 -right-1.5 grid size-4.5 place-items-center rounded-full bg-surface text-icon opacity-0 shadow-card transition-opacity duration-(--duration-fast) group-focus-visible/tile:opacity-100 group-hover/tile:opacity-100 hover:text-primary"
+            className="kettu-attachment-remove focus-ring"
           >
-            <Glyph icon={Cancel01Icon} className="size-2.5" />
+            <Glyph icon={Cancel01Icon} className="size-3" />
           </button>
         )}
       </TooltipTrigger>

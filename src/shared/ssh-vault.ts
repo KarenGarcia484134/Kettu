@@ -2,13 +2,22 @@
 // Servers. Servers and credentials stay local to each host; secrets never cross to clients.
 
 export type SshServerTier = 'standard' | 'production'
+export type SshSignInMode = 'ssh_config' | 'credential'
+export type SshServerSource = 'ssh_config' | 'manual'
+export type SshHostKeyTrustSource = 'user_known_hosts' | 'kettu_known_hosts' | 'vault'
+export type SshRemoteOsFamily = 'linux' | 'darwin' | 'windows' | 'other'
+export type SshServerCheckStatus =
+  'ready' | 'signin_failed' | 'new_host_key' | 'host_key_changed' | 'unreachable' | 'git_only'
+export type SshAuthFailureReason =
+  'password_required' | 'publickey_rejected' | 'too_many_failures' | 'no_credential' | 'other'
 export type SshAuthType = 'managed_key' | 'managed_password' | 'key_file' | 'ssh_agent'
-/** SSH Agent 来源预设：1Password、系统环境变量（SSH_AUTH_SOCK）或自定义套接字路径。 */
+/** SSH agent source preset: system SSH_AUTH_SOCK (default), 1Password, or a custom socket path. */
 export type SshAgentProvider = '1password' | 'system' | 'custom'
 export type SshAccessLevel = 'read' | 'exec'
 /** Lease duration in minutes; 0 means valid until the session ends or is revoked. */
 export type SshLeaseDurationMinutes = 15 | 30 | 0
-export type SshAuditAction = 'grant' | 'revoke' | 'read_file' | 'exec' | 'blocked'
+export type SshAuditAction =
+  'grant' | 'revoke' | 'read_file' | 'exec' | 'list_ports' | 'port_forward' | 'blocked'
 
 /** Hard caps shared between main, agent-host and renderer. */
 export const MAX_MANAGED_SSH_SERVERS = 500
@@ -25,6 +34,13 @@ export const DEFAULT_SSH_EXEC_TIMEOUT_SEC = 60
 export const MAX_SSH_EXEC_TIMEOUT_SEC = 300
 export const DEFAULT_SSH_LEASE_MINUTES: SshLeaseDurationMinutes = 30
 export const SSH_APPROVAL_WAIT_MS = 10 * 60_000
+/** 单会话允许同时保持的 SSH 本地端口转发隧道上限。 */
+export const MAX_SSH_PORT_FORWARDS_PER_SESSION = 8
+/** 单主机全局允许同时保持的 SSH 本地端口转发隧道上限。 */
+export const MAX_SSH_PORT_FORWARDS_TOTAL = 20
+/** 显式指定本地转发端口时的最小非特权端口（省略或传 0 表示随机分配）。 */
+export const MIN_SSH_LOCAL_FORWARD_PORT = 1024
+export const MAX_SSH_PORT_NUMBER = 65535
 
 /** Verified remote host public key fingerprint, checked on every connection. */
 export interface SshHostKey {
@@ -32,6 +48,40 @@ export interface SshHostKey {
   /** OpenSSH SHA-256 format, e.g. `SHA256:...`. */
   fingerprint: string
   verifiedAt: number
+  /** Where this host key is trusted; omitted on legacy ssh2 records (treated as `'vault'`). */
+  trustSource?: SshHostKeyTrustSource
+  /** Path to the known_hosts file trusting this key, when trusted via OpenSSH known_hosts. */
+  trustedFile?: string
+}
+
+/** Host key offered by a server during a check when unverified or changed. */
+export interface SshOfferedHostKey {
+  algorithm: string
+  fingerprint: string
+  /** Base64 wire public key blob, used to write Kettu's known_hosts file on Trust. */
+  publicKeyBase64?: string
+  /** Resolved OpenSSH known_hosts host pattern (e.g. `192.168.2.1` or `[host]:2222`). */
+  hostPattern?: string
+}
+
+/** Expected host key summary recorded when a check detects a host key mismatch. */
+export interface SshExpectedHostKey {
+  algorithm: string
+  fingerprint: string
+  trustedFile?: string
+}
+
+/** Persisted summary of the last connectivity and host-key check for one server. */
+export interface SshServerCheckState {
+  status: SshServerCheckStatus
+  checkedAt: number
+  latencyMs?: number
+  /** Short cause for `unreachable` taken from ssh's output (e.g. `timed out`). */
+  unreachableCause?: string
+  authReason?: SshAuthFailureReason
+  error?: string
+  offeredKey?: SshOfferedHostKey
+  expectedKey?: SshExpectedHostKey
 }
 
 /**
@@ -49,7 +99,7 @@ export interface SshCredentialMeta {
   hasPassphrase?: boolean
   /** Local file path when `authType === 'key_file'` (host-local only, never synced). */
   keyFilePath?: string
-  /** 当 `authType === 'ssh_agent'` 时的 Agent 来源预设（缺省按 `'1password'` 处理）。 */
+  /** SSH agent source preset when `authType === 'ssh_agent'` (defaults to `'system'`). */
   agentProvider?: SshAgentProvider
   /** 当 `authType === 'ssh_agent'` 时的自定义本地套接字或 Windows 命名管道路径。 */
   agentSocketPath?: string
@@ -83,12 +133,35 @@ export interface ManagedSshServer {
   groups: string[]
   tier: SshServerTier
   note: string
+  /** How Kettu connects: system `ssh <alias>` or a Kettu vault credential. */
+  signIn?: SshSignInMode
+  /** Origin of this entry (`'ssh_config'` keeps its resolved address read-only). */
+  source?: SshServerSource
+  /** Resolved ProxyJump target from `~/.ssh/config` for display. */
+  proxyJump?: string
+  /** Path to the SSH config file defining this host alias. */
+  configFile?: string
   jumpServerId?: string
   credentialId?: string
   hostKey?: SshHostKey
+  /** Last detected remote OS family and label from a check. */
+  remoteOs?: SshRemoteOsFamily
+  remoteOsLabel?: string
+  /** Last connectivity / host-key check outcome. */
+  lastCheck?: SshServerCheckState
   updatedAt: number
   /** Soft-delete tombstone retained for forward-compatible sync. */
   deletedAt?: number
+}
+
+/** Returns the effective sign-in mode for a server (`'ssh_config'` vs `'credential'`). */
+export function serverSignInMode(server: Pick<ManagedSshServer, 'signIn'>): SshSignInMode {
+  return server.signIn === 'ssh_config' ? 'ssh_config' : 'credential'
+}
+
+/** True when this server originates from `~/.ssh/config` (address managed in config). */
+export function isConfigSshServer(server: Pick<ManagedSshServer, 'source' | 'signIn'>): boolean {
+  return server.source === 'ssh_config' || server.signIn === 'ssh_config'
 }
 
 /** Safe client-facing snapshot of this host's managed SSH configuration (no secret material). */
@@ -117,6 +190,32 @@ export interface SshAccessLease {
   approvedByDevice: string
 }
 
+/** 远端 SSH 主机上探测到的活跃 TCP LISTEN 监听端口。 */
+export interface SshRemoteListeningPort {
+  port: number
+  bindAddress: string
+  pid: number | null
+  process: string
+  command: string
+}
+
+/** 活跃的托管 SSH 本地 127.0.0.1 端口转发隧道快照。 */
+export interface SshPortForward {
+  id: string
+  sessionId: string
+  serverId: string
+  serverAlias: string
+  /** 仅允许远端回环地址：127.0.0.1 / ::1 / localhost。 */
+  remoteHost: '127.0.0.1' | '::1' | 'localhost'
+  remotePort: number
+  /** 严格绑定在宿主机的 127.0.0.1 回环接口。 */
+  localHost: '127.0.0.1'
+  localPort: number
+  /** 可直接交给内置浏览器预览的本地地址（如 http://127.0.0.1:54321）。 */
+  previewUrl: string
+  createdAt: number
+}
+
 /** One local append-only SSH audit event (no credentials, no command output bodies). */
 export interface SshAuditRecord {
   id: string
@@ -143,13 +242,46 @@ export interface SshTestResult {
   port: number
   username: string
   jumpAlias?: string
-  status: 'verified' | 'new_fingerprint' | 'mismatch' | 'error'
+  status:
+    | 'verified'
+    | 'new_fingerprint'
+    | 'mismatch'
+    | 'auth_failed'
+    | 'git_only'
+    | 'unreachable'
+    | 'error'
   algorithm?: string
   fingerprint?: string
+  /** Base64 wire public key blob for writing into Kettu's known_hosts file on Trust. */
+  publicKeyBase64?: string
+  /** Resolved OpenSSH known_hosts host pattern for this server. */
+  hostPattern?: string
+  trustSource?: SshHostKeyTrustSource
+  trustedFile?: string
   expectedAlgorithm?: string
   expectedFingerprint?: string
+  expectedFile?: string
+  remoteOs?: SshRemoteOsFamily
+  remoteOsLabel?: string
+  unreachableCause?: string
+  authReason?: SshAuthFailureReason
+  /** Refreshed values resolved from `ssh -G <alias>` during a system-ssh check. */
+  resolvedHost?: string
+  resolvedPort?: number
+  resolvedUsername?: string
+  resolvedProxyJump?: string
   latencyMs?: number
   error?: string
+}
+
+/** Input entry for trusting or replacing a server's host key. */
+export interface SshTrustHostKeyEntry {
+  serverId: string
+  algorithm: string
+  fingerprint: string
+  publicKeyBase64?: string
+  hostPattern?: string
+  replace?: boolean
 }
 
 /** Candidate parsed from `~/.ssh/config` or batch CSV for bulk import. */
@@ -162,6 +294,10 @@ export interface SshImportCandidate {
   tier: SshServerTier
   note?: string
   jumpAlias?: string
+  source?: SshServerSource
+  configFile?: string
+  /** True when the host only serves Git (user `git` or a known code host). */
+  gitOnly?: boolean
   alreadyAdded?: boolean
 }
 
@@ -174,6 +310,10 @@ export interface SshServerUpsertInput {
   groups?: string[]
   tier: SshServerTier
   note?: string
+  signIn?: SshSignInMode
+  source?: SshServerSource
+  proxyJump?: string | null
+  configFile?: string | null
   jumpServerId?: string | null
   credentialId?: string | null
 }
@@ -195,12 +335,14 @@ export interface SshBulkUpdatePatch {
   addGroup?: string
   replaceGroups?: string[]
   tier?: SshServerTier
+  signIn?: SshSignInMode
   credentialId?: string | null
 }
 
 export interface SshBatchImportOptions {
   group?: string
   tier?: SshServerTier
+  signIn?: SshSignInMode
   credentialId?: string | null
 }
 
@@ -285,7 +427,43 @@ export function isValidSshUsername(username: string): boolean {
 }
 
 export function isValidSshPort(port: number): boolean {
-  return Number.isSafeInteger(port) && port >= 1 && port <= 65535
+  return Number.isSafeInteger(port) && port >= 1 && port <= MAX_SSH_PORT_NUMBER
+}
+
+/** 允许转发的远端回环主机白名单，严格防止通过 SSH 端口转发穿透远端内网其他主机。 */
+export type SshForwardRemoteHost = '127.0.0.1' | '::1' | 'localhost'
+
+/**
+ * 规范化并严格校验端口转发目标远端主机：
+ * 仅允许回环地址 `127.0.0.1`、`::1`（兼容 `[::1]` 写法）或 `localhost`；缺省时回落为 `127.0.0.1`。
+ * 任何非回环 IP、内网域名或含异常字符的输入均返回 `null`。
+ */
+export function normalizeSshForwardRemoteHost(raw?: string): SshForwardRemoteHost | null {
+  if (raw === undefined) return '127.0.0.1'
+  const trimmed = raw.trim()
+  if (!trimmed) return '127.0.0.1'
+  const lower = trimmed.toLowerCase()
+  if (lower === '127.0.0.1') return '127.0.0.1'
+  if (lower === '::1' || lower === '[::1]') return '::1'
+  if (lower === 'localhost') return 'localhost'
+  return null
+}
+
+/**
+ * 校验可选的本地监听端口：
+ * 省略或传 `0` 表示由操作系统在 `127.0.0.1` 上分配随机可用端口；
+ * 显式指定时必须落在非特权安全范围 `1024..65535`。
+ */
+export function validateSshForwardLocalPort(port: number | undefined): string | null {
+  if (port === undefined || port === 0) return null
+  if (
+    !Number.isSafeInteger(port) ||
+    port < MIN_SSH_LOCAL_FORWARD_PORT ||
+    port > MAX_SSH_PORT_NUMBER
+  ) {
+    return `localPort must be an integer between ${MIN_SSH_LOCAL_FORWARD_PORT} and ${MAX_SSH_PORT_NUMBER} (or omitted for a random port).`
+  }
+  return null
 }
 
 /** 校验 SSH Agent 来源预设值是否合法。 */

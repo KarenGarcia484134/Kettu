@@ -71,6 +71,7 @@
     "tool_calls": "Tool calls",
     "tokens": "Tokens",
     "usage": "Usage",
+    "unlimited": "Unlimited",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -82,7 +83,16 @@
     "minutes": "{{count}}-minute",
     "hours": "{{count}}-hour",
     "days": "{{count}}-day",
+    "budget": "monthly budget",
+    "usage": "usage",
+    "unlimited": "unlimited",
     "scoped": "{{scope}} {{window}}"
+  },
+  "planPool": {
+    "windowUsedUp": "{{pool}} {{window}} used up",
+    "usedUp": "{{pool}} used up",
+    "manyUsedUp": "{{pools}} used up",
+    "separator": ", "
   },
   "planView": {
     "label": "Plan limit display",
@@ -105,5 +115,31 @@
     "restore": "Restore",
     "collapse": "Hide side panel",
     "open": "Show side panel"
+  },
+  "toc": {
+    "title": "Table of contents",
+    "short": "Contents",
+    "show": "Show table of contents",
+    "hide": "Hide table of contents",
+    "count_one": "{{count}} heading",
+    "count_other": "{{count}} headings",
+    "search": "Find a heading",
+    "find": "Find a heading…",
+    "noMatch": "No headings match “{{query}}”",
+    "showAll": "Show all",
+    "expandSection": "Expand section",
+    "collapseSection": "Collapse section",
+    "popMove": "move",
+    "popGo": "jump",
+    "closesOnPick": "closes on pick"
+  },
+  "themeRecovery": {
+    "title": "Built-in theme active (Safe Mode).",
+    "flagMessage": "Kettu started with the built-in theme.",
+    "shortcutMessage": "Switched to the built-in theme via safe-mode shortcut.",
+    "crashMessage": "Switched back to the built-in theme after \"{{name}}\" crashed repeatedly.",
+    "hangMessage": "Switched back to the built-in theme after \"{{name}}\" stopped responding repeatedly.",
+    "keepBuiltin": "Keep built-in theme",
+    "restoreTheme": "Restore theme"
   }
 }

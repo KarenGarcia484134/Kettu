@@ -4,16 +4,18 @@
 
 import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { isComputerApp, isStopShortcut, type ComputerUseStatus } from '../computer-use'
+import { PortRequestError } from '../port-rpc'
+import { DEFAULT_REMOTE_DESKTOP_SETTINGS, isRemoteDesktopQuality } from '../remote-desktop'
 import type { DebugStatus } from '../debug'
 import type { HostToMain } from '../host-control'
-import type { AppInfo, RemotePairingEvent, ReportRecording } from '../ipc'
+import type { AppInfo, RemotePairingEvent, ReportRecording, RunningWork } from '../ipc'
 import type { MarketKeysPatch, MarketKeyState } from '../marketplace'
 import {
   DEFAULT_REMOTE_INBOX_SETTINGS,
   DEFAULT_SETTINGS,
-  isEffortControl,
   isRemotePreventSleep,
   isValidInboxMinFreeBytes,
+  normalizeNewSessionWorkspace,
   type AgentColor,
   type RelayChoice,
   type RemoteInboxSettings,
@@ -39,23 +41,47 @@ import type {
   SshCredentialUpsertInput,
   SshImportCandidate,
   SshServerUpsertInput,
+  SshTrustHostKeyEntry,
   SshVaultSnapshot,
 } from '../ssh-vault'
 import type { AgentId, HarnessId } from '../thread'
 import type {
-  CatalogInstallResult,
-  CatalogState,
+  ThemePackageExportMetadata,
+  ThemeTweak,
+  ThemeTweakAssetCategory,
+  ThemeTweakRecord,
+} from '../theme-tweaks'
+import type {
+  FailedPluginTheme,
   InstalledTheme,
+  ThemeFileError,
   ThemeInstallResult,
   ThemeLoadFailure,
+  ThemeMarketplaceInstallResult,
+  ThemeMarketplaceSource,
 } from '../themes'
-import type { ReleaseNotes, UpdateConfirmationAction, UpdateStatus } from '../updates'
+import type {
+  ReleaseHighlightLang,
+  ReleaseHighlightTheme,
+  ReleaseNotes,
+  ReleaseNotesRange,
+  UpdateConfirmationAction,
+  UpdateStatus,
+} from '../updates'
 import type { DeviceActivity } from './activity'
 import type { DiscoveryRequestEvent, ReverseGrant, ReverseHost } from './discovery'
+import type { ConfigSyncDomainKey, ConfigSyncState } from '../config-sync'
+import type {
+  CleanableStorageCategoryId,
+  StorageCleanResult,
+  StorageScanResult,
+} from '../storage-cleanup'
+import type { HostInboxStatus } from './inbox'
 import type { OwnRelayCheck, OwnRelayInput } from './own-relay'
 import { MAX_REGIONS } from './relay'
 import { isRegionId } from './relay-regions'
 import type { RemoteStatus } from './status'
+import type { DiscoveredLoopbackPort, UserForwardsStatus } from './user-forwards'
 
 /**
  * The settings that take effect on the host, by section: all of it, or the keys in it. A client
@@ -67,18 +93,24 @@ export const HOST_SETTING_KEYS = {
     'sessionTitles',
     'promptSuggestions',
     'continueAfterLimit',
+    'autoResumeAfterUpdate',
+    'autoSwitchAccountOnLimit',
+    'autoArchiveFinishedSessions',
+    'autoArchiveFinishedBotWork',
     'agentPasswords',
+    'strictPermissions',
     'documentProjectFiles',
     'lightModel',
     'localizeUpstreamTitles',
     'sessionTitleConstraints',
     'thinkingTranslationModel',
+    'scratchRoot',
   ],
-  appearance: ['effortControl'],
   agents: 'all',
   addedAgents: 'all',
   disabledAgents: 'all',
   proxy: 'all',
+  agentProxies: 'all',
   terminal: ['shellPath'],
   git: 'all',
   mcp: 'all',
@@ -90,8 +122,9 @@ export const HOST_SETTING_KEYS = {
   updates: 'all',
   diagnostics: 'all',
   computerUse: 'all',
+  remoteDesktop: 'all',
   usage: ['fromComputer'],
-  remote: ['name', 'relayRegions'],
+  remote: ['name', 'relayRegions', 'allowUserForwards', 'allowLanForwards', 'inbox'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
 
 /**
@@ -108,11 +141,23 @@ export const READ_ONLY_HOST_SETTING_KEYS = {
     'ownRelayEnabled',
     'ownRelay',
     'discoverable',
+    'webRemoteAdmin',
     'preventSleep',
-    'allowUserForwards',
-    'inbox',
   ],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
+
+/**
+ * Host remote-access keys that stay read-only by default, but an authenticated web client may
+ * update on a headless daemon when `webRemoteAdmin` is explicitly enabled on that host.
+ */
+export const WEB_REMOTE_ADMIN_SETTING_KEYS = {
+  remote: ['relay', 'ownRelayEnabled', 'discoverable'],
+} as const satisfies Partial<Record<keyof SettingsFile, readonly string[]>>
+
+/** Options controlling whether delegated web-admin remote settings are treated as writable. */
+export interface HostSettingPatchOptions {
+  webRemoteAdmin?: boolean
+}
 
 /** The host's part of the settings file. */
 export interface HostSettingsPart {
@@ -120,6 +165,8 @@ export interface HostSettingsPart {
     SettingsFile['general'],
     'sessionTitles' | 'promptSuggestions' | 'continueAfterLimit' | 'agentPasswords' | 'lightModel'
   > & {
+    /** Require confirmation cards for non-dangerous guardrails; absent from older hosts (defaults to false). */
+    strictPermissions?: SettingsFile['general']['strictPermissions']
     /** Absent from older hosts, which save no document into its project by themselves. */
     documentProjectFiles?: SettingsFile['general']['documentProjectFiles']
     /** Default agent for new sessions on this host; absent from older hosts, which ask each time. */
@@ -130,13 +177,23 @@ export interface HostSettingsPart {
     sessionTitleConstraints?: SettingsFile['general']['sessionTitleConstraints']
     /** Dedicated model override for thinking translations; absent from older hosts, which follow lightModel. */
     thinkingTranslationModel?: SettingsFile['general']['thinkingTranslationModel']
+    /** 无项目（Scratch）会话默认根目录；旧版主机缺省时按默认目录处理。 */
+    scratchRoot?: SettingsFile['general']['scratchRoot']
+    /** Whether to auto-resume interrupted sessions after an update restart; absent from older hosts. */
+    autoResumeAfterUpdate?: SettingsFile['general']['autoResumeAfterUpdate']
+    /** 遇限额时自动切换至同 Harness 同模型就绪备用账号；旧版主机缺省时关闭。 */
+    autoSwitchAccountOnLimit?: SettingsFile['general']['autoSwitchAccountOnLimit']
+    /** 允许智能体在完成后自动归档普通顶层会话；旧版主机缺省时开启。 */
+    autoArchiveFinishedSessions?: SettingsFile['general']['autoArchiveFinishedSessions']
+    /** 允许自动归档已完成的 Bot 工作会话；旧版主机缺省时关闭。 */
+    autoArchiveFinishedBotWork?: SettingsFile['general']['autoArchiveFinishedBotWork']
   }
-  /** 模型与智能体菜单中的思考强度控件样式；旧版主机缺省时回退为分段选择器。 */
-  appearance?: Pick<SettingsFile['appearance'], 'effortControl'>
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
   disabledAgents: SettingsFile['disabledAgents']
   proxy: SettingsFile['proxy']
+  /** Per-agent proxy overrides; absent from older hosts, which follow global. */
+  agentProxies?: SettingsFile['agentProxies']
   terminal: Pick<SettingsFile['terminal'], 'shellPath'>
   git: SettingsFile['git']
   mcp: SettingsFile['mcp']
@@ -153,7 +210,10 @@ export interface HostSettingsPart {
     /** 自定义模型能力档位映射；旧版宿主缺省时为空对象。 */
     customModelTiers?: SettingsFile['workflow']['customModelTiers']
   }
-  startedSessions: SettingsFile['startedSessions']
+  startedSessions: Pick<SettingsFile['startedSessions'], 'working' | 'reports'> & {
+    /** Optional unarchived child limit; absent from older hosts, which fall back to default (null). */
+    unarchived?: SettingsFile['startedSessions']['unarchived']
+  }
   updates: SettingsFile['updates']
   /** Detailed records window of the host; absent from older hosts, which default to off. */
   diagnostics?: SettingsFile['diagnostics']
@@ -171,8 +231,10 @@ export interface HostSettingsPart {
     | 'autoUpdateSshDaemons'
     | 'ownRelay'
     | 'ownRelayEnabled'
+    | 'webRemoteAdmin'
     | 'preventSleep'
     | 'allowUserForwards'
+    | 'allowLanForwards'
     | 'inbox'
   > & {
     relay: boolean
@@ -180,10 +242,14 @@ export interface HostSettingsPart {
     ownRelayEnabled?: boolean
     relayChoice?: RelayChoice
     ownRelay?: SettingsFile['remote']['ownRelay']
+    /** Headless daemon explicit opt-in for web management of relays, discovery, and pairing. */
+    webRemoteAdmin?: boolean
     /** Idle sleep policy on the host; absent from older hosts, which default to off. */
     preventSleep?: SettingsFile['remote']['preventSleep']
-    /** 是否开启受控回环端口转发；旧版主机缺省时按默认关闭处理。 */
+    /** 是否开启受控端口转发；旧版主机缺省时按默认关闭处理。 */
     allowUserForwards?: SettingsFile['remote']['allowUserForwards']
+    /** 是否开启局域网端口转发；旧版主机缺省时按默认关闭处理。 */
+    allowLanForwards?: SettingsFile['remote']['allowLanForwards']
     /** 主机流式文件收件箱配置；旧版主机缺省时使用默认配置。 */
     inbox?: SettingsFile['remote']['inbox']
   }
@@ -196,12 +262,24 @@ export interface HostSettingsPart {
    * 主机的 Computer use 设置；在旧版主机或不支持桌面控制的无头 daemon 上缺省为关闭。
    */
   computerUse?: SettingsFile['computerUse']
+  /** Remote desktop host settings; absent from older hosts or headless daemons without desktop support. */
+  remoteDesktop?: SettingsFile['remoteDesktop']
 }
 
 type Keys = 'all' | readonly string[]
 
 function hostKeys(section: string): Keys | undefined {
   return (HOST_SETTING_KEYS as Record<string, Keys>)[section]
+}
+
+function writableHostKeys(section: string, webRemoteAdmin: boolean): Keys | undefined {
+  const base = hostKeys(section)
+  if (!webRemoteAdmin || base === 'all') return base
+  const extra = (WEB_REMOTE_ADMIN_SETTING_KEYS as Partial<Record<string, readonly string[]>>)[
+    section
+  ]
+  if (!extra) return base
+  return base ? [...base, ...extra] : extra
 }
 
 function pick(value: object, keys: readonly string[], kept: boolean): Record<string, unknown> {
@@ -258,8 +336,10 @@ function remoteOf(
     relayRegions,
     ownRelay,
     ownRelayEnabled,
+    webRemoteAdmin,
     preventSleep,
     allowUserForwards,
+    allowLanForwards,
     inbox,
     ...rest
   } = part
@@ -307,10 +387,12 @@ function remoteOf(
     autoUpdateSshDaemons: localAutoUpdateSshDaemons,
     ownRelayEnabled: ownOn,
     ownRelay: ownRelay ?? null,
+    webRemoteAdmin: webRemoteAdmin === true,
     preventSleep: isRemotePreventSleep(preventSleep)
       ? preventSleep
       : DEFAULT_SETTINGS.remote.preventSleep,
     allowUserForwards: allowUserForwards === true,
+    allowLanForwards: allowLanForwards === true,
     inbox: resolvedInbox,
   }
 }
@@ -342,6 +424,50 @@ function computerUseOf(
       typeof part.stopShortcut === 'string' && isStopShortcut(part.stopShortcut)
         ? part.stopShortcut
         : DEFAULT_SETTINGS.computerUse.stopShortcut,
+  }
+}
+
+/** The host's remote desktop section as a client keeps it, from a host of any version. */
+function remoteDesktopOf(
+  part: HostSettingsPart['remoteDesktop'] | undefined,
+): SettingsFile['remoteDesktop'] {
+  if (!part || typeof part !== 'object') {
+    return structuredClone(DEFAULT_REMOTE_DESKTOP_SETTINGS)
+  }
+  return {
+    enabled:
+      typeof part.enabled === 'boolean' ? part.enabled : DEFAULT_REMOTE_DESKTOP_SETTINGS.enabled,
+    defaultQuality: isRemoteDesktopQuality(part.defaultQuality)
+      ? part.defaultQuality
+      : DEFAULT_REMOTE_DESKTOP_SETTINGS.defaultQuality,
+    autoLockOnDisconnect:
+      typeof part.autoLockOnDisconnect === 'boolean'
+        ? part.autoLockOnDisconnect
+        : DEFAULT_REMOTE_DESKTOP_SETTINGS.autoLockOnDisconnect,
+    smartModifierMap:
+      typeof part.smartModifierMap === 'boolean'
+        ? part.smartModifierMap
+        : DEFAULT_REMOTE_DESKTOP_SETTINGS.smartModifierMap,
+  }
+}
+
+/**
+ * Security guard for remote `settings.update` patches: a paired remote device may disable
+ * remote desktop or tune its quality, but may never transition `remoteDesktop.enabled` from
+ * `false` to `true`. Only the local desktop host itself can enable remote desktop access.
+ */
+export function assertRemoteSettingsPatchAllowed(
+  current: SettingsFile,
+  patch: Record<string, unknown>,
+): void {
+  const rd = patch.remoteDesktop
+  if (typeof rd !== 'object' || rd === null || Array.isArray(rd)) return
+  const enabled = (rd as Record<string, unknown>).enabled
+  if (enabled === true && !current.remoteDesktop.enabled) {
+    throw new PortRequestError({
+      code: 'forbidden',
+      message: 'Remote desktop can only be enabled locally on the host computer',
+    })
   }
 }
 
@@ -380,19 +506,27 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       next.computerUse = computerUseOf(value as HostSettingsPart['computerUse'] | undefined)
       continue
     }
+    if (section === 'remoteDesktop') {
+      next.remoteDesktop = remoteDesktopOf(value as HostSettingsPart['remoteDesktop'] | undefined)
+      continue
+    }
     if (keys === 'all') {
       // A host older than a section or newer field works with defaults for missing keys.
       const fallback = DEFAULT_SETTINGS[section as keyof SettingsFile]
       if (
-        (section === 'git' || section === 'workflow') &&
+        (section === 'git' || section === 'workflow' || section === 'startedSessions') &&
         typeof value === 'object' &&
         value !== null &&
         !Array.isArray(value)
       ) {
-        next[section] = {
+        const merged = {
           ...(structuredClone(fallback) as unknown as Record<string, unknown>),
           ...structuredClone(value as Record<string, unknown>),
         }
+        if (section === 'git') {
+          merged.newSessionWorkspace = normalizeNewSessionWorkspace(merged.newSessionWorkspace)
+        }
+        next[section] = merged
       } else {
         next[section] = structuredClone(value === undefined ? fallback : value)
       }
@@ -412,6 +546,11 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         lightModel: hostGeneral.lightModel
           ? structuredClone(hostGeneral.lightModel)
           : structuredClone(DEFAULT_SETTINGS.general.lightModel),
+        autoResumeAfterUpdate:
+          hostGeneral.autoResumeAfterUpdate ?? DEFAULT_SETTINGS.general.autoResumeAfterUpdate,
+        autoArchiveFinishedSessions:
+          hostGeneral.autoArchiveFinishedSessions ??
+          DEFAULT_SETTINGS.general.autoArchiveFinishedSessions,
         localizeUpstreamTitles:
           hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
         sessionTitleConstraints:
@@ -419,16 +558,10 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         thinkingTranslationModel: hostGeneral.thinkingTranslationModel
           ? structuredClone(hostGeneral.thinkingTranslationModel)
           : structuredClone(DEFAULT_SETTINGS.general.thinkingTranslationModel),
-      }
-      continue
-    }
-    if (section === 'appearance') {
-      const hostAppearance = value as Partial<HostSettingsPart['appearance']> | undefined
-      next.appearance = {
-        ...own,
-        effortControl: isEffortControl(hostAppearance?.effortControl)
-          ? hostAppearance.effortControl
-          : DEFAULT_SETTINGS.appearance.effortControl,
+        scratchRoot:
+          hostGeneral.scratchRoot !== undefined
+            ? hostGeneral.scratchRoot
+            : DEFAULT_SETTINGS.general.scratchRoot,
       }
       continue
     }
@@ -449,7 +582,11 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
 }
 
 /** Read-only host setting sections or keys touched by `patch`, which paired devices may not change. */
-export function readOnlyHostKeys(patch: Record<string, unknown>): string[] {
+export function readOnlyHostKeys(
+  patch: Record<string, unknown>,
+  options?: HostSettingPatchOptions,
+): string[] {
+  const allowWebAdmin = options?.webRemoteAdmin === true
   const touched: string[] = []
   for (const [section, keys] of Object.entries(READ_ONLY_HOST_SETTING_KEYS) as [string, Keys][]) {
     const value = patch[section]
@@ -461,12 +598,17 @@ export function readOnlyHostKeys(patch: Record<string, unknown>): string[] {
     const entries = Object.entries(value as Record<string, unknown>).filter(
       ([, v]) => v !== undefined,
     )
-    const writable = hostKeys(section)
+    const writable = writableHostKeys(section, allowWebAdmin)
     if (entries.length === 0) {
       if (!writable) touched.push(section)
       continue
     }
-    const matched = entries.filter(([key]) => keys.includes(key)).map(([key]) => key)
+    const delegated = allowWebAdmin
+      ? (WEB_REMOTE_ADMIN_SETTING_KEYS as Partial<Record<string, readonly string[]>>)[section]
+      : undefined
+    const matched = entries
+      .filter(([key]) => keys.includes(key) && !delegated?.includes(key))
+      .map(([key]) => key)
     if (matched.length === 0) continue
     if (writable) {
       for (const key of matched) touched.push(`${section}.${key}`)
@@ -478,15 +620,19 @@ export function readOnlyHostKeys(patch: Record<string, unknown>): string[] {
 }
 
 /** A patch split into what the host keeps and what the client keeps; null for an empty side. */
-export function splitSettingsPatch(patch: SettingsPatch): {
+export function splitSettingsPatch(
+  patch: SettingsPatch,
+  options?: HostSettingPatchOptions,
+): {
   host: SettingsPatch | null
   client: SettingsPatch | null
 } {
+  const allowWebAdmin = options?.webRemoteAdmin === true
   const host: Record<string, unknown> = {}
   const client: Record<string, unknown> = {}
   for (const [section, value] of Object.entries(patch) as [string, unknown][]) {
     if (value === undefined) continue
-    const keys = hostKeys(section)
+    const keys = writableHostKeys(section, allowWebAdmin)
     if (keys === 'all') host[section] = value
     else if (!keys) client[section] = value
     else if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -560,6 +706,11 @@ export interface HostInfo extends AppInfo {
    * so users can pair phones without running `kettu pair` over SSH; absent from older hosts.
    */
   remotePair?: boolean
+  /**
+   * Explicit headless daemon opt-in allowing authenticated web clients to manage this host's
+   * relays, discoverability, and device pairing; false on desktop hosts and absent from older hosts.
+   */
+  webRemoteAdmin?: boolean
   /** Resetting remote access to a new identity, which both hosts have; false from older daemons. */
   remoteReset: boolean
   /** Capturing artifact previews, which the desktop app does and the daemon cannot. */
@@ -585,11 +736,23 @@ export interface HostInfo extends AppInfo {
   /** Creating a folder on the host with `paths.mkdir`; absent from hosts before it. */
   mkdir?: boolean
   /**
+   * Attaching an existing folder on the host to a session prompt via `attachments.add` with
+   * `{ folderPath }`; absent from hosts before it.
+   */
+  folderAttachments?: boolean
+  /**
+   * Attaching an existing file on the host to a session prompt via `attachments.add` with
+   * `{ filePath }`; absent from hosts before it.
+   */
+  fileAttachments?: boolean
+  /**
    * Reading the host's computer use state (`computer.status` and read-only `computerUse` in
    * `settings.get`), which the desktop app has and the daemon does not; absent from hosts before
    * it.
    */
   computerUse?: boolean
+  /** Whether this host supports optional Remote Desktop streaming (`remoteDesktop.*`); false on headless daemons. */
+  remoteDesktop?: boolean
   /**
    * Reaching the host's diagnostics (`diagnostics.verboseUntil` in settings, `diagnostics.status`,
    * `diagnostics.clearVerbose`, `diagnostics.startRecording`, `diagnostics.stopRecording`,
@@ -603,6 +766,14 @@ export interface HostInfo extends AppInfo {
   artifactRecords?: ArtifactRecord[]
   /** Supports host-local Managed SSH Servers vault and audit APIs; absent from older hosts. */
   sshVault?: boolean
+  /** Fetches trusted GitHub/Gravatar avatar images as data URLs (`avatars.load`); absent from older hosts. */
+  avatars?: boolean
+  /** Supports remote control of port forwards & file inbox (`forwards.*`, `inbox.status`, writable `allowUserForwards`/`inbox`); absent from older hosts. */
+  remoteDataControl?: boolean
+  /** Supports remote E2EE Cloud Sync management (`sync.*`, `sync.changed`); absent from older hosts. */
+  configSync?: boolean
+  /** Supports lossless storage scanning and safe cleanup (`storage.scan`, `storage.clean`); absent from older hosts. */
+  storage?: boolean
 }
 
 /**
@@ -632,11 +803,26 @@ export const ARTIFACT_RECORDS = [
 ] as const
 export type ArtifactRecord = (typeof ARTIFACT_RECORDS)[number]
 
-/** The host's themes folder: the themes it holds, and why the others fail. */
+/** The host's themes folder: the themes it holds, why others fail, and per-theme tweaks. */
 export interface HostThemes {
   installed: InstalledTheme[]
-  failed: { id: string; failure: ThemeLoadFailure }[]
+  failed: { id: string; failure: ThemeLoadFailure; marketplace?: ThemeMarketplaceSource }[]
+  /** Plugin themes that failed validation, shown to the user rather than silently dropped. */
+  failedPlugins?: FailedPluginTheme[]
+  /** Per-theme user tweaks keyed by theme id (including `kettu` for the built-in theme). */
+  tweaks?: Record<string, ThemeTweakRecord>
 }
+
+export type HostThemeTweakSaveResult =
+  { ok: true; themes: HostThemes } | { ok: false; error: ThemeFileError }
+
+export type HostThemeTweakAssetResult =
+  | { status: 'added'; asset: string; themes: HostThemes }
+  | { status: 'failed'; file: string; error: ThemeFileError | { code: 'unreadable' } }
+
+export type HostThemePackageExportResult =
+  | { status: 'exported'; fileName: string; zipBase64: string; fileCount: number }
+  | { status: 'failed'; error: ThemeFileError }
 
 /**
  * An install's answer to a device: whether the device now shows the theme, as a window does after
@@ -706,11 +892,11 @@ export interface HostAdminContract {
     result: void
   }
   'remote.status': { params: undefined; result: RemoteStatus }
-  /** Host-only: forbidden for paired devices over host-admin RPC. */
+  /** Allowed for paired desktop apps on daemons, or authenticated web clients when `webRemoteAdmin` is on. */
   'remote.pair': { params: undefined; result: number | null }
-  /** Host-only: forbidden for paired devices over host-admin RPC. */
+  /** Closes an active pairing code owned by the calling device. */
   'remote.closePairing': { params: { codeId: number }; result: null }
-  /** Host-only: forbidden for paired devices over host-admin RPC. */
+  /** Answers a pairing confirmation owned by the calling device. */
   'remote.answerPairing': { params: { codeId: number; add: boolean; name: string }; result: null }
   /**
    * The request of a device of the account that waits now, if any; returned only to paired native
@@ -740,7 +926,7 @@ export interface HostAdminContract {
   'remote.retryRelay': { params: undefined; result: null }
   /** Measures latency to every available official relay region on the host. */
   'remote.measureRelays': { params: undefined; result: null }
-  /** Host-only: forbidden for paired devices over host-admin RPC. */
+  /** Allowed only for authenticated web clients on headless daemons with `webRemoteAdmin` enabled. */
   'remote.useOwnRelay': { params: OwnRelayInput; result: OwnRelayCheck }
   'host.info': { params: undefined; result: HostInfo }
   'host.restart': { params: { process: 'agent' | 'terminal' }; result: null }
@@ -764,6 +950,8 @@ export interface HostAdminContract {
   'sharing.unpublish': { params: { id: string }; result: SharingResult }
   'sharing.setAuto': { params: { enabled: boolean }; result: SharingResult }
   'updates.status': { params: undefined; result: UpdateStatus }
+  /** 查询当前宿主上受重启/更新影响的活跃会话、活跃内置终端与后台进程摘要。 */
+  'updates.runningWork': { params: undefined; result: RunningWork }
   'updates.check': { params: undefined; result: UpdateStatus }
   'updates.download': { params: undefined; result: UpdateStatus }
   'updates.cancel': { params: undefined; result: UpdateStatus }
@@ -776,6 +964,19 @@ export interface HostAdminContract {
   'updates.releaseNotes': {
     params: { version: string; revalidate?: boolean }
     result: ReleaseNotes
+  }
+  'updates.releaseNotesRange': {
+    params: { version: string; fromVersion?: string | null; revalidate?: boolean; limit?: number }
+    result: ReleaseNotesRange
+  }
+  'updates.releaseNotesHighlight': {
+    params: {
+      version: string
+      lang: ReleaseHighlightLang
+      theme: ReleaseHighlightTheme
+      revalidate?: boolean
+    }
+    result: string | null
   }
   /** Read-only computer use status of the host (driver and system permissions). */
   'computer.status': { params: undefined; result: ComputerUseStatus }
@@ -793,19 +994,51 @@ export interface HostAdminContract {
    */
   'diagnostics.restartNormally': { params: undefined; result: null }
   'themes.get': { params: undefined; result: HostThemes }
-  /** Installs a theme file the device read, named `file`, or names the theme it would replace. */
+  /** Installs a theme file or zip package the device read, named `file`, or names what it replaces. */
   'themes.add': {
-    params: { file: string; text: string }
+    params: { file: string; text?: string; zipBase64?: string }
     result: DeviceThemeInstall<ThemeInstallResult>
   }
   'themes.replace': { params: { token: string }; result: DeviceThemeInstall<ThemeInstallResult> }
   'themes.remove': { params: { id: string }; result: null }
   /** Where an installed theme's file is on the host. */
   'themes.path': { params: { id: string }; result: string }
-  'themes.catalog': { params: { refresh: boolean }; result: CatalogState }
-  'themes.installCatalog': {
-    params: { id: string }
-    result: DeviceThemeInstall<CatalogInstallResult>
+  'themes.installMarketplace': {
+    params: { listingId: string; update?: boolean; use?: boolean }
+    result: DeviceThemeInstall<ThemeMarketplaceInstallResult>
+  }
+  /** Validated `theme.css` text (base + tweak) for an installed or tweaked theme on the host. */
+  'themes.css': { params: { id: string }; result: string | null }
+  /** User's tweak `theme.css` text for `id` on the host, or empty string when absent. */
+  'themes.readTweakCss': { params: { id: string }; result: string }
+  /** Validated package or tweak asset bytes (base64) and MIME type for a theme on the host. */
+  'themes.asset': {
+    params: { id: string; asset: string }
+    result: { mimeType: string; dataBase64: string } | null
+  }
+  /** Validates and persists per-theme tweaks on the host without mutating base theme files. */
+  'themes.setTweak': {
+    params: { id: string; tweak: ThemeTweak; cssText?: string | null }
+    result: HostThemeTweakSaveResult
+  }
+  /** Clears all per-theme tweaks, CSS, and tweak assets for `id` on the host. */
+  'themes.clearTweak': { params: { id: string }; result: HostThemes }
+  /** Validates and stores a user-picked tweak asset uploaded from a client. */
+  'themes.addTweakAsset': {
+    params: {
+      id: string
+      category: ThemeTweakAssetCategory
+      fileName: string
+      dataBase64: string
+    }
+    result: HostThemeTweakAssetResult
+  }
+  /** Removes a stored tweak asset under `assets/tweaks/` on the host. */
+  'themes.removeTweakAsset': { params: { id: string; asset: string }; result: HostThemes }
+  /** Exports a theme merged with its active tweaks as a validated format 2 `.zip` package. */
+  'themes.exportPackage': {
+    params: { id: string; metadata: ThemePackageExportMetadata }
+    result: HostThemePackageExportResult
   }
   /** An artifact version's preview as a data URL; null when it cannot be captured. */
   'artifacts.thumbnail': {
@@ -845,7 +1078,7 @@ export interface HostAdminContract {
   }
   'sshVault.deleteServers': { params: { ids: string[] }; result: SshVaultSnapshot }
   'sshVault.trustHostKeys': {
-    params: { entries: { serverId: string; algorithm: string; fingerprint: string }[] }
+    params: { entries: SshTrustHostKeyEntry[] }
     result: SshVaultSnapshot
   }
   'sshVault.upsertCredential': {
@@ -863,6 +1096,31 @@ export interface HostAdminContract {
   }
   'sshVault.queryAudit': { params: { query?: SshAuditQuery }; result: SshAuditRecord[] }
   'sshVault.exportAudit': { params: undefined; result: string }
+  /** Fetches a trusted GitHub or Gravatar avatar image on the host and returns a data: URL. */
+  'avatars.load': { params: { url: string }; result: string | null }
+  /** Remote management of port forwards and file inbox for paired owner devices. */
+  'forwards.status': { params: undefined; result: UserForwardsStatus }
+  'forwards.disconnectAll': { params: undefined; result: UserForwardsStatus }
+  'forwards.listPorts': { params: undefined; result: DiscoveredLoopbackPort[] }
+  'inbox.status': { params: undefined; result: HostInboxStatus }
+  /** Remote E2EE Cloud Sync management for paired owner devices. */
+  'sync.status': { params: undefined; result: ConfigSyncState }
+  'sync.now': { params: undefined; result: ConfigSyncState }
+  'sync.setEnabled': { params: { enabled: boolean }; result: ConfigSyncState }
+  'sync.setDomain': {
+    params: { domain: ConfigSyncDomainKey; enabled: boolean }
+    result: ConfigSyncState
+  }
+  'sync.setAutoTrustHandoff': { params: { enabled: boolean }; result: ConfigSyncState }
+  'sync.setRequireExecutableGate': { params: { enabled: boolean }; result: ConfigSyncState }
+  'sync.setBackend': { params: { backendId: string }; result: ConfigSyncState }
+  'sync.handoff': { params: { targetHostId?: string }; result: ConfigSyncState }
+  /** Scans local storage breakdown and executes lossless cleanup on cleanable categories only. */
+  'storage.scan': { params: undefined; result: StorageScanResult }
+  'storage.clean': {
+    params: { categories: CleanableStorageCategoryId[] }
+    result: StorageCleanResult
+  }
 }
 
 export type HostAdminMethod = keyof HostAdminContract
@@ -911,6 +1169,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sharing.openLink': true,
   'sharing.visitors': true,
   'updates.status': true,
+  'updates.runningWork': true,
   'updates.check': true,
   'updates.download': true,
   'updates.cancel': true,
@@ -918,6 +1177,8 @@ const METHODS: Record<HostAdminMethod, true> = {
   'updates.confirm': true,
   'updates.dismiss': true,
   'updates.releaseNotes': true,
+  'updates.releaseNotesRange': true,
+  'updates.releaseNotesHighlight': true,
   'computer.status': true,
   'diagnostics.status': true,
   'diagnostics.startRecording': true,
@@ -929,8 +1190,15 @@ const METHODS: Record<HostAdminMethod, true> = {
   'themes.replace': true,
   'themes.remove': true,
   'themes.path': true,
-  'themes.catalog': true,
-  'themes.installCatalog': true,
+  'themes.installMarketplace': true,
+  'themes.css': true,
+  'themes.readTweakCss': true,
+  'themes.asset': true,
+  'themes.setTweak': true,
+  'themes.clearTweak': true,
+  'themes.addTweakAsset': true,
+  'themes.removeTweakAsset': true,
+  'themes.exportPackage': true,
   'artifacts.thumbnail': true,
   'artifacts.partThumbnail': true,
   'artifacts.png': true,
@@ -950,6 +1218,21 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sshVault.importServers': true,
   'sshVault.queryAudit': true,
   'sshVault.exportAudit': true,
+  'avatars.load': true,
+  'forwards.status': true,
+  'forwards.disconnectAll': true,
+  'forwards.listPorts': true,
+  'inbox.status': true,
+  'sync.status': true,
+  'sync.now': true,
+  'sync.setEnabled': true,
+  'sync.setDomain': true,
+  'sync.setAutoTrustHandoff': true,
+  'sync.setRequireExecutableGate': true,
+  'sync.setBackend': true,
+  'sync.handoff': true,
+  'storage.scan': true,
+  'storage.clean': true,
 }
 
 export function isHostAdminMethod(method: string): method is HostAdminMethod {
@@ -971,6 +1254,9 @@ export type HostAdminEvent =
   | { type: 'diagnostics.changed'; status: DiagnosticsStatus }
   | { type: 'themes.changed'; themes: HostThemes }
   | { type: 'sshVault.changed'; snapshot: SshVaultSnapshot }
+  | { type: 'forwards.changed'; status: UserForwardsStatus }
+  | { type: 'inbox.changed'; status: HostInboxStatus }
+  | { type: 'sync.changed'; state: ConfigSyncState }
   | { type: 'attention'; attention: HostAttention }
 
 /** How a device joined the host: a pairing code, the account, SSH, or a host it added in turn. */
@@ -993,6 +1279,9 @@ const EVENTS: Record<HostAdminEvent['type'], true> = {
   'diagnostics.changed': true,
   'themes.changed': true,
   'sshVault.changed': true,
+  'forwards.changed': true,
+  'inbox.changed': true,
+  'sync.changed': true,
   attention: true,
 }
 
@@ -1008,6 +1297,12 @@ export interface PathCompletion {
   entries: { name: string; kind: 'folder' | 'file'; executable: boolean; repo?: boolean }[]
   /** Whether the typed path itself exists, and what it is. */
   exact: { kind: 'folder' | 'file'; executable: boolean } | null
+  /**
+   * Why `folder` could not be listed: `'denied'` for permission errors (EACCES/EPERM), `'missing'`
+   * when it does not exist or is not a folder, `'unreadable'` for other fs errors. Absent when
+   * `folder` was listed cleanly or on older hosts.
+   */
+  error?: 'denied' | 'missing' | 'unreadable'
 }
 
 const VIAS: readonly string[] = ['code', 'account', 'ssh', 'reverse']

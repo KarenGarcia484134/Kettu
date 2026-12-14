@@ -10,6 +10,7 @@ import {
   Delete02Icon,
   Download04Icon,
   FolderOpenIcon,
+  FolderPinIcon,
   GitBranchIcon,
   Layout2ColumnIcon,
   LinkSquare02Icon,
@@ -23,10 +24,13 @@ import {
   SparklesIcon,
   StopCircleIcon,
   ViewIcon,
+  ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
+import { isActiveBotRequest } from '@shared/bots'
+import { sessionPinScope } from '@shared/session-pin'
 import type { SessionView } from '@shared/thread'
 import {
   archiveSession,
@@ -38,6 +42,7 @@ import {
   pinSession,
   regenerateSessionTitle,
   renameSession,
+  retrySession,
   treeIds,
   unarchiveSession,
 } from '@renderer/app/actions'
@@ -71,9 +76,12 @@ import { PrIcon } from '@renderer/features/git/pr-icon'
 import { modelName } from '@renderer/features/session/conversation-markdown'
 import { exportConversation } from '@renderer/features/session/export-conversation'
 import { sessionLinkProps } from '@renderer/features/session/open-link'
+import { ProjectScriptsMenu } from '@renderer/features/session/project-scripts-menu'
+import type { SessionWorkspaceModel } from '@renderer/features/session/session-header-hooks'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
+import { findBotWorkRequest } from '@renderer/lib/bot-ui-state'
 import { basename, tokens } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
@@ -87,8 +95,10 @@ import {
   usableAgents,
   useAgentsStore,
 } from '@renderer/stores/agents'
+import { useBotsStore, useBotWorkVisibility } from '@renderer/stores/bots'
 import { pullRequestOf, useGitStore } from '@renderer/stores/git'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
+import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
 import { clearSelection } from '@renderer/stores/session-selection'
 import {
   hostOfSession,
@@ -114,13 +124,17 @@ import {
 } from '@renderer/stores/view'
 import {
   ACCELERATORS,
+  archiveWavesForAlone,
+  canArchiveSession,
   canDeleteAtOnce,
   isAccidentalMenuStop,
   isRunning,
   MULTI_ACCELERATORS,
   multiSessionMenuGroups,
+  PIN_SECONDARY,
   QUICK_DELETE,
   resumeCommand,
+  rootSessionIds,
   runSessionMenuAccelerator,
   sessionMenuGroups,
   settle,
@@ -182,23 +196,41 @@ function archiveWithUndo(ids: readonly string[], title: string, subSessions?: bo
   })
 }
 
-/** How many sub-sessions in the list these sessions have, which archiving alone leaves there. */
+/** How many unselected sub-sessions in the list these sessions have, which archiving alone leaves there. */
 function useListedSubSessions(ids: readonly string[]): number {
-  return useSessionsStore((s) => ids.reduce((n, id) => n + listedSubSessions(s.byId, id).length, 0))
+  return useSessionsStore((s) => {
+    const picked = new Set(ids)
+    return ids.reduce(
+      (n, id) => n + listedSubSessions(s.byId, id).filter((child) => !picked.has(child.id)).length,
+      0,
+    )
+  })
 }
 
 function archiveNow(ids: readonly string[], title: string, subSessions: boolean): void {
   // Read before archiving: the question names the sessions as they were.
   const { byId } = useSessionsStore.getState()
   const before = ids.flatMap((id) => (byId[id] ? [byId[id]] : []))
-  void settle(ids, (id) => archiveSession(id, subSessions)).then(({ done, errors }) => {
+  const waves = subSessions ? [rootSessionIds(ids, byId)] : archiveWavesForAlone(ids, byId)
+  const total = waves.reduce((sum, wave) => sum + wave.length, 0)
+  const run = async (): Promise<{ done: string[]; errors: unknown[] }> => {
+    const done: string[] = []
+    const errors: unknown[] = []
+    for (const wave of waves) {
+      const result = await settle(wave, (id) => archiveSession(id, subSessions))
+      done.push(...result.done)
+      errors.push(...result.errors)
+    }
+    return { done, errors }
+  }
+  void run().then(({ done, errors }) => {
     const failure = errors.length > 0 ? errorMessage(errors[0]) : null
     if (done.length === 0) {
       if (failure) toast(failure)
       return
     }
     const archived = failure
-      ? i18n.t('sidebar:row.archivedSome', { done: done.length, total: ids.length, error: failure })
+      ? i18n.t('sidebar:row.archivedSome', { done: done.length, total, error: failure })
       : title
     toast(
       archived,
@@ -240,9 +272,12 @@ export function SessionMenuItems({
   onNewSubSession,
   onDelete,
   subagents,
+  scripts,
 }: {
   summary: SessionSummary
   place?: SessionMenuPlace
+  /** The project's scripts, which the More menu runs and opens the workspace popover to manage. */
+  scripts?: { model: SessionWorkspaceModel; onManage: () => void }
   /** Left out where nothing renames the session, which leaves Rename out of the menu. */
   onRename?: () => void
   /** New session opens for a sub-session, and its composer takes the focus from the menu. */
@@ -251,7 +286,7 @@ export function SessionMenuItems({
   /** The row's sub-agents, which the menu lists as its badge does; left out where it has none. */
   subagents?: readonly SessionSummary[]
 }) {
-  const { t } = useTranslation(['sidebar', 'common', 'shell'])
+  const { t } = useTranslation(['sidebar', 'common', 'shell', 'bots'])
   const pane = usePane()
   const canLeave = place === 'more' && !!pane && !pane.split && pane.view.kind === 'session'
   // The agents of the session's host that can run one now; More options opens New session with
@@ -272,6 +307,22 @@ export function SessionMenuItems({
   const terminal = useTerminalAllowed(summary.projectPath)
   const unread = summary.attention === 'unread'
   const running = isRunning(summary)
+  const botWorkActive = useBotsStore((s) =>
+    summary.origin === 'bot_work'
+      ? isActiveBotRequest(findBotWorkRequest(s.requestsById, summary))
+      : false,
+  )
+  const botWorkVisibility = useBotWorkVisibility(summary)
+  const canToggleBotWorkVisibility = useProjectsStore((s) =>
+    Boolean(
+      summary.origin === 'bot_work' &&
+      !summary.scratch &&
+      findProjectForSession(s.projects, summary),
+    ),
+  )
+  const archiveDisabled =
+    summary.origin === 'bot_work' &&
+    !canArchiveSession(botWorkActive ? { ...summary, activeBotRequest: true } : summary)
   // Only this computer's folders open in its file manager and its editors.
   const local = isLocalProject(summary.projectPath)
   const resume = resumeCommand(summary, hostPath(sessionFolder(summary)))
@@ -294,8 +345,11 @@ export function SessionMenuItems({
     if (terminal) void refreshSessionTerminals(summary.projectPath)
   }, [terminal, summary.projectPath])
 
+  const pinScope = sessionPinScope(summary)
+
   const item = (name: SessionMenuItem) => {
-    const accelerator = ACCELERATORS[name]
+    const accelerator =
+      name === 'pinProject' && pinScope === 'global' ? PIN_SECONDARY : ACCELERATORS[name]
     const shortcut = accelerator && (
       <DropdownMenuShortcut>{shortcutLabel(accelerator)}</DropdownMenuShortcut>
     )
@@ -322,11 +376,7 @@ export function SessionMenuItems({
         )
       case 'retry':
         return (
-          <DropdownMenuItem
-            key={name}
-            {...props}
-            onClick={() => void host('sessions.retry', { sessionId: id })}
-          >
+          <DropdownMenuItem key={name} {...props} onClick={() => void retrySession(id)}>
             <MenuGlyph icon={RefreshIcon} />
             {t('row.retry')}
             {shortcut}
@@ -351,10 +401,60 @@ export function SessionMenuItems({
           <DropdownMenuItem
             key={name}
             {...props}
-            onClick={() => void pinSession(id, !summary.pinnedAt)}
+            onClick={() =>
+              void pinSession(id, !summary.pinnedAt).catch((error: unknown) =>
+                toast(errorMessage(error)),
+              )
+            }
           >
             {summary.pinnedAt ? <MenuGlyph icon={PinOffIcon} /> : <MenuGlyph icon={PinIcon} />}
             {summary.pinnedAt ? t('row.unpin') : t('row.pin')}
+            {shortcut}
+          </DropdownMenuItem>
+        )
+      case 'pinProject':
+        return (
+          <DropdownMenuItem
+            key={name}
+            {...props}
+            onClick={() =>
+              void pinSession(id, true, 'project').catch((error: unknown) =>
+                toast(errorMessage(error)),
+              )
+            }
+          >
+            <MenuGlyph icon={FolderPinIcon} />
+            {t('row.pinProject')}
+            {shortcut}
+          </DropdownMenuItem>
+        )
+      case 'pinGlobal':
+        return (
+          <DropdownMenuItem
+            key={name}
+            {...props}
+            onClick={() =>
+              void pinSession(id, true, 'global').catch((error: unknown) =>
+                toast(errorMessage(error)),
+              )
+            }
+          >
+            <MenuGlyph icon={PinIcon} />
+            {t('row.pinGlobal')}
+            {shortcut}
+          </DropdownMenuItem>
+        )
+      case 'unpin':
+        return (
+          <DropdownMenuItem
+            key={name}
+            {...props}
+            onClick={() =>
+              void pinSession(id, false).catch((error: unknown) => toast(errorMessage(error)))
+            }
+          >
+            <MenuGlyph icon={PinOffIcon} />
+            {t('row.unpin')}
             {shortcut}
           </DropdownMenuItem>
         )
@@ -399,7 +499,13 @@ export function SessionMenuItems({
         )
       case 'fork':
         return (
-          <DropdownMenuItem key={name} {...props} onClick={() => void forkSession(id)}>
+          <DropdownMenuItem
+            key={name}
+            {...props}
+            onClick={() =>
+              void forkSession(id).catch((error: unknown) => toast(errorMessage(error)))
+            }
+          >
             <ForkIcon />
             {summary.worktree && hasLiveWorktree(summary)
               ? t('worktree.forkNew')
@@ -538,6 +644,17 @@ export function SessionMenuItems({
             {shortcut}
           </DropdownMenuItem>
         )
+      case 'projectScripts':
+        return (
+          scripts && (
+            <ProjectScriptsMenu
+              key={name}
+              summary={summary}
+              model={scripts.model}
+              onManage={scripts.onManage}
+            />
+          )
+        )
       case 'closeTerminals':
         return (
           <DropdownMenuItem
@@ -616,6 +733,22 @@ export function SessionMenuItems({
           </DropdownMenuItem>
         )
       case 'archive': {
+        if (archiveDisabled) {
+          return (
+            <DropdownMenuItem
+              key={name}
+              {...props}
+              disabled
+              title={t('row.archiveBotWorkRunningTooltip')}
+            >
+              <MenuGlyph icon={Archive01Icon} />
+              {t('row.archive')}
+              <span className="ml-auto pl-3 text-xs text-tertiary">
+                {t('row.archiveBotWorkRunningHint')}
+              </span>
+            </DropdownMenuItem>
+          )
+        }
         const title = t('row.archived', { title: sessionTitle(summary) })
         if (subSessions === 0) {
           return (
@@ -665,6 +798,42 @@ export function SessionMenuItems({
             {shortcut}
           </DropdownMenuItem>
         )
+      case 'showInProject':
+        return (
+          <DropdownMenuItem
+            key={name}
+            {...props}
+            onClick={() =>
+              void host('sessions.setBotWorkVisibility', {
+                sessionId: id,
+                visibility: 'project',
+              })
+                .then(() => toast(t('bots:work.movedToProject')))
+                .catch((error: unknown) => toast(errorMessage(error)))
+            }
+          >
+            <MenuGlyph icon={FolderOpenIcon} />
+            {t('row.showInProject')}
+          </DropdownMenuItem>
+        )
+      case 'moveToBotPrivate':
+        return (
+          <DropdownMenuItem
+            key={name}
+            {...props}
+            onClick={() =>
+              void host('sessions.setBotWorkVisibility', {
+                sessionId: id,
+                visibility: 'bot_private',
+              })
+                .then(() => toast(t('bots:work.movedToBotPrivate')))
+                .catch((error: unknown) => toast(errorMessage(error)))
+            }
+          >
+            <MenuGlyph icon={ViewOffSlashIcon} />
+            {t('row.moveToBotPrivate')}
+          </DropdownMenuItem>
+        )
     }
   }
 
@@ -681,6 +850,10 @@ export function SessionMenuItems({
     removeWorktree: canRemoveWorktree(summary),
     subagents: listed.length > 0,
     leave: canLeave,
+    botWorkActive,
+    botWorkVisibility,
+    canToggleBotWorkVisibility,
+    scripts: place === 'more' && scripts !== undefined,
   }
   return sessionMenuGroups(summary, context).map((group, index) => (
     <DropdownMenuGroup key={group[0]}>
@@ -775,9 +948,22 @@ export function MultiSessionMenuItems({
     clearSelection()
     void Promise.all(summaries.map(run)).catch((error: unknown) => toast(errorMessage(error)))
   }
+  const activeBotWork = useBotsStore(
+    useShallow((s) =>
+      summaries.map(
+        (summary) =>
+          summary.origin === 'bot_work' &&
+          isActiveBotRequest(findBotWorkRequest(s.requestsById, summary)),
+      ),
+    ),
+  )
   const listed = summaries.map((s) => s.id)
   const subSessions = useListedSubSessions(listed)
-  const groups = multiSessionMenuGroups(summaries, (index) => front[index] ?? false)
+  const groups = multiSessionMenuGroups(
+    summaries,
+    (index) => front[index] ?? false,
+    (index) => activeBotWork[index] ?? false,
+  )
   const shortcut = (accelerator: string | undefined) =>
     accelerator && <DropdownMenuShortcut>{shortcutLabel(accelerator)}</DropdownMenuShortcut>
 
@@ -828,19 +1014,39 @@ export function MultiSessionMenuItems({
                   </DropdownMenuItem>
                 )
               case 'pin':
+              case 'pinProject':
+              case 'pinGlobal':
               case 'unpin':
                 return (
                   <DropdownMenuItem
                     key={name}
                     {...props}
-                    onClick={each((s) => pinSession(s.id, name === 'pin'))}
-                  >
-                    {name === 'pin' ? (
-                      <MenuGlyph icon={PinIcon} />
-                    ) : (
-                      <MenuGlyph icon={PinOffIcon} />
+                    onClick={each((s) =>
+                      pinSession(
+                        s.id,
+                        name !== 'unpin',
+                        name === 'pinProject'
+                          ? 'project'
+                          : name === 'pinGlobal'
+                            ? 'global'
+                            : undefined,
+                      ),
                     )}
-                    {name === 'pin' ? t('row.pin') : t('row.unpin')}
+                  >
+                    {name === 'pinProject' ? (
+                      <MenuGlyph icon={FolderPinIcon} />
+                    ) : name === 'unpin' ? (
+                      <MenuGlyph icon={PinOffIcon} />
+                    ) : (
+                      <MenuGlyph icon={PinIcon} />
+                    )}
+                    {name === 'pinProject'
+                      ? t('row.pinProject')
+                      : name === 'pinGlobal'
+                        ? t('row.pinGlobal')
+                        : name === 'pin'
+                          ? t('row.pin')
+                          : t('row.unpin')}
                   </DropdownMenuItem>
                 )
               case 'archive': {
@@ -1094,28 +1300,6 @@ function useWorkAtStake(ids: readonly string[], open: boolean): WorkItem[] | nul
   return open && read?.key === key ? read.items : null
 }
 
-/**
- * Top-level targets in a multi-session delete: drops any session whose ancestor is also in `ids`,
- * since deleting an ancestor already deletes its descendants on the host.
- */
-function rootDeleteIds(ids: readonly string[], byId: Record<string, SessionSummary>): string[] {
-  const picked = new Set(ids)
-  return [...picked].filter((id) => {
-    let parentId = byId[id]?.parentId ?? null
-    while (parentId) {
-      if (picked.has(parentId)) return false
-      parentId = byId[parentId]?.parentId ?? null
-    }
-    return true
-  })
-}
-
-/**
- * Deletes the picked sessions together: their rows in sight turn to dust and leave the list at
- * once so the surrounding rows collapse without waiting on the host RPC, and any session whose
- * delete fails comes back. First asks about worktrees no other session uses, since the host keeps
- * them on delete and no session would be left to ask from.
- */
 async function deleteAll(ids: readonly string[]): Promise<void> {
   const { byId } = useSessionsStore.getState()
   await offerWorktreeRemoval(
@@ -1123,7 +1307,7 @@ async function deleteAll(ids: readonly string[]): Promise<void> {
     'deleting',
   )
   const dust = await dissolveRows(ids)
-  const roots = rootDeleteIds(ids, useSessionsStore.getState().byId)
+  const roots = rootSessionIds(ids, useSessionsStore.getState().byId)
   const { errors } = await settle(roots, (id) => {
     const affected = treeIds(id)
     return deleteSession(id, {
@@ -1231,8 +1415,8 @@ function DeleteSessionDialogInner({
         .map((target) => agentsOn(s, hostOfSession(target)).byId[target.agentId])
         .find((status) => status?.sharesSignIn)?.harnessName ?? null,
   )
-  // Archive keeps what it archives; a sub-session goes with its parent.
-  const canArchive = targets.length > 0 && targets.every((s) => s.parentId === null)
+  // Archive keeps what it archives for every session that supports archiving.
+  const canArchive = targets.length > 0 && targets.every(canArchiveSession)
   const remove = async () => {
     // Closed first: the rows turn to dust once nothing covers them.
     onOpenChange(false)
@@ -1309,8 +1493,9 @@ function DeleteSessionDialogInner({
         <AlertDialogFooter className="pt-1">
           {canArchive && (
             <Button
-              variant="ghost"
-              className="mr-auto text-secondary"
+              variant="outline"
+              size="dialog"
+              className="sm:mr-auto"
               onClick={() => {
                 onOpenChange(false)
                 clearSelection()

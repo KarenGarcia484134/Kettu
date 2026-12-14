@@ -6,6 +6,8 @@ export interface DraftAttachment {
   /** The composer's own key, stable while the host's record is still being made. */
   key: string
   name: string
+  /** Project-relative path when attached via a workspace mention in the current root. */
+  path?: string
   /** What it is, known before the host's record is: from the paste, the grant or the name. */
   kind: Attachment['type']
   status: 'adding' | 'ready' | 'failed'
@@ -60,4 +62,13 @@ export function patchDraftAttachment(
     draft,
     items.map((item) => (item.key === key ? { ...item, ...changes } : item)),
   )
+}
+
+/** 按唯一附件 key 反查其当前所在草稿 key，用于新建会话切换目标迁移附件后的异步回调定位。 */
+export function findAttachmentDraft(key: string): string | null {
+  const { byDraft } = useAttachmentsStore.getState()
+  for (const [draft, items] of Object.entries(byDraft)) {
+    if (items.some((item) => item.key === key)) return draft
+  }
+  return null
 }

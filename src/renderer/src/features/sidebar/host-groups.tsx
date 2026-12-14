@@ -1,19 +1,35 @@
 // The sidebar with other hosts added: Needs you across the hosts, and each host's heading over
-// its projects, which says whether it is online.
+// its Bots, pins and projects, which says whether it is online.
 
-import { useMemo } from 'react'
-import { Alert02Icon, ArrowRight01Icon } from '@hugeicons/core-free-icons'
+import { useMemo, useState, type ReactNode } from 'react'
+import {
+  Add01Icon,
+  Alert02Icon,
+  ArrowRight01Icon,
+  MoreHorizontalIcon,
+} from '@hugeicons/core-free-icons'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuTrigger,
+} from '@renderer/components/ui/context-menu'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+} from '@renderer/components/ui/dropdown-menu'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { prefetchRemoteDesktopHostStatus } from '@renderer/features/remote-desktop/remote-desktop-client'
 import { HostIcon, OnlineDot } from '@renderer/features/settings/remote-parts'
 import { connectionText, routeName } from '@renderer/features/settings/host-text'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { hostPlatform } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { useOtherHost, type OtherHost } from '@renderer/stores/hosts'
+import { isAway, useOtherHost, type OtherHost } from '@renderer/stores/hosts'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import {
   findProjectForPath,
@@ -37,6 +53,7 @@ import { useHostLabel } from './host-label'
 import { showsHostAcrossHosts } from './host-pill-model'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
+import { RowEnd } from './session-indicator'
 import { SessionRow } from './session-row'
 import { TaskRow } from './task-row'
 
@@ -95,7 +112,7 @@ export function NeedsYouGroup({
   // 仅当多台电脑同时显示时才在行尾标注远端来源主机；单选单台主机时隐藏冗余主机标。
   const showHost = showsHostAcrossHosts(hosts)
   return (
-    <section aria-label={t('needsYou.label')} className="ui-as-side__group">
+    <section aria-label={t('needsYou.label')} data-needs-you-group="" className="ui-as-side__group">
       <div className="ui-as-side__label kettu-host-label">
         <h3>{t('needsYou.label')}</h3>
         <span className="tabular-nums">{rows.length}</span>
@@ -125,8 +142,9 @@ export function NeedsYouGroup({
 }
 
 /**
- * A host's heading over its projects: its name, and whether it is online and how it is reached.
- * It folds the host's projects.
+ * A host's heading in the all-hosts view, the only heading over its Bots, pins and projects: its
+ * system and name, and whether it is online and how it is reached. It folds the host; on hover
+ * its More and New buttons take the end, and its context menu is its More menu.
  */
 export function HostHeading({
   hostId,
@@ -134,6 +152,9 @@ export function HostHeading({
   stop,
   onToggle,
   handleRef,
+  status,
+  menu,
+  addMenu,
 }: {
   hostId: string | null
   open: boolean
@@ -141,17 +162,37 @@ export function HostHeading({
   onToggle: () => void
   /** Where a drag picks the host's group up, with other hosts to move it among. */
   handleRef?: (element: Element | null) => void
+  /** What the folded host holds that is most urgent, before how it is reached. */
+  status?: ReactNode
+  /** The host's menu, built when its More button or context menu opens. */
+  menu: () => ReactNode
+  /** What can be started on the host, built when its New button opens; none while it is away. */
+  addMenu?: () => ReactNode
 }) {
+  const { t } = useTranslation('sidebar')
   const host = useOtherHost(hostId)
   const name = useHostLabel(hostId)
-  const state = host ? <HostStateText host={host} /> : null
-  // 多机分组头中，本机与远端主机统一使用操作系统图标。
+  const [ctxOpen, setCtxOpen] = useState(false)
+  const [ctxMounted, setCtxMounted] = useState(false)
+  if (ctxOpen && !ctxMounted) setCtxMounted(true)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [moreMounted, setMoreMounted] = useState(false)
+  if (moreOpen && !moreMounted) setMoreMounted(true)
+  const [addOpen, setAddOpen] = useState(false)
+  const [addMounted, setAddMounted] = useState(false)
+  if (addOpen && !addMounted) setAddMounted(true)
+  const state = host ? (
+    <span className="kettu-host-label__state">
+      <HostStateText host={host} />
+    </span>
+  ) : null
   const platform = hostId === null ? hostPlatform() : (host?.platform ?? 'linux')
-  return (
+  const row = (
     <button
       ref={handleRef}
       type="button"
       data-sidebar-row=""
+      data-sidebar-group={hostGroup(hostId)}
       tabIndex={stop?.kind === 'group' && stop.key === hostGroup(hostId) ? 0 : -1}
       aria-expanded={open}
       onClick={(event) => {
@@ -160,19 +201,103 @@ export function HostHeading({
       }}
       onKeyDown={(event) => {
         if (event.defaultPrevented) return
-        if (event.key === 'ArrowRight' && !open) onToggle()
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+          event.preventDefault()
+          setMoreOpen(true)
+        } else if (event.key === 'ArrowRight' && !open) onToggle()
         else if (event.key === 'ArrowLeft' && open) onToggle()
       }}
-      className="ui-as-side__label kettu-host-label kettu-side-label"
+      data-kettu-slot="sidebar-item"
+      className="ui-as-side__item ui-as-chat-folder kettu-host-row__item"
     >
-      <HostIcon platform={platform} className="size-[13px] shrink-0" />
-      <span className="kettu-host-label__name">{name}</span>
-      <span className="kettu-side-label__arrow" aria-hidden>
-        <Glyph icon={ArrowRight01Icon} size={12} />
+      <span className="kettu-host-row__logo" aria-hidden>
+        <HostIcon platform={platform} className="size-[13.5px]" />
       </span>
-      <span className="min-w-2 flex-1" />
-      {state}
+      <span className="ui-as-side__text">{name}</span>
+      <span className="ui-as-chat-folder__arrow" aria-hidden>
+        <Glyph icon={ArrowRight01Icon} size={13} />
+      </span>
+      <RowEnd empty={!status && !state}>
+        {status}
+        {state}
+      </RowEnd>
     </button>
+  )
+  const prefetchRemoteDesktop = () => {
+    if (hostId !== null && host && !isAway(host.connection)) {
+      prefetchRemoteDesktopHostStatus(hostId)
+    }
+  }
+  return (
+    <div
+      className="ui-as-chat-folder-row kettu-host-row"
+      data-has-tools=""
+      data-menu={ctxOpen || moreOpen || addOpen || undefined}
+      onPointerEnter={prefetchRemoteDesktop}
+      onFocus={prefetchRemoteDesktop}
+    >
+      <ContextMenu
+        onOpenChange={setCtxOpen}
+        onOpenChangeComplete={(next) => {
+          if (!next) setCtxMounted(false)
+        }}
+      >
+        <ContextMenuTrigger render={row} />
+        {ctxMounted && <ContextMenuContent className="w-56">{menu()}</ContextMenuContent>}
+      </ContextMenu>
+      <span className="ui-as-chat-row__tools">
+        <DropdownMenu
+          open={moreOpen}
+          onOpenChange={setMoreOpen}
+          onOpenChangeComplete={(next) => {
+            if (!next) setMoreMounted(false)
+          }}
+        >
+          <DropdownMenuTrigger
+            render={
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={t('row.moreFor', { title: name })}
+                title={t('row.more')}
+                className="ui-as-chat-row__tool"
+              />
+            }
+          >
+            <Glyph icon={MoreHorizontalIcon} size={15} />
+          </DropdownMenuTrigger>
+          {moreMounted && (
+            <DropdownMenuContent align="start" className="w-56">
+              {menu()}
+            </DropdownMenuContent>
+          )}
+        </DropdownMenu>
+        {addMenu && (
+          <DropdownMenu
+            open={addOpen}
+            onOpenChange={setAddOpen}
+            onOpenChangeComplete={(next) => {
+              if (!next) setAddMounted(false)
+            }}
+          >
+            <DropdownMenuTrigger
+              render={
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={t('hosts.newOn', { name })}
+                  title={t('hosts.new')}
+                  className="ui-as-chat-row__tool"
+                />
+              }
+            >
+              <Glyph icon={Add01Icon} size={14} />
+            </DropdownMenuTrigger>
+            {addMounted && <DropdownMenuContent align="start">{addMenu()}</DropdownMenuContent>}
+          </DropdownMenu>
+        )}
+      </span>
+    </div>
   )
 }
 

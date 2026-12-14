@@ -2,17 +2,25 @@
 
 import { createContext, useContext, type MouseEvent } from 'react'
 import { create } from 'zustand'
+import { isDraftBrowserSession } from '@shared/browser'
 import type { LinkDestination } from '@shared/settings'
+import { isSummaryBotWorkReadOnly } from '@renderer/stores/bots'
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
 import { isMod, isWeb } from '@renderer/lib/platform'
+import { openBotChat } from '@renderer/features/bots/open-bot-chat'
+import { openBotBrowser } from '@renderer/stores/bot-panel'
+import { allPanes } from '@renderer/features/split/layout'
+import { useProjectsStore } from '@renderer/stores/projects'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { iconFor, loadSiteIcons, useSiteIconsStore } from '@renderer/stores/site-icons'
 import {
   hasSessionSidePanel,
   openSession,
+  panelOf,
+  sessionsShown,
   toggleSidePane,
   useViewStore,
 } from '@renderer/stores/view'
@@ -88,17 +96,32 @@ function isHttpUrl(url: string): boolean {
 }
 
 function hasSessionTarget(sessionId: string | null): boolean {
-  if (isWeb || !sessionId || !hasSessionSidePanel(sessionId)) return false
+  if (isWeb || !sessionId) return false
+  if (isDraftBrowserSession(sessionId)) {
+    if (!hasSessionSidePanel(sessionId)) return false
+    const view = useViewStore.getState()
+    if (!sessionsShown(view.main)) return false
+    const projects = useProjectsStore.getState().projects
+    return allPanes(view.layout).some(
+      (pane) =>
+        pane.view.kind === 'new' && panelOf(pane.view, view.projectPath, projects) === sessionId,
+    )
+  }
   const summary = useSessionsStore.getState().byId[sessionId]
-  if (summary?.origin === 'bot_main') return false
+  if (isSummaryBotWorkReadOnly(summary)) return false
+  if (summary?.origin === 'bot_main') {
+    return summary.archivedAt === null
+  }
+  if (!hasSessionSidePanel(sessionId)) return false
   if (summary) return true
   const { main } = useViewStore.getState()
   return main.kind === 'session' && main.sessionId === sessionId
 }
 
 /**
- * Opens a link in the default browser, or in the session's browser in Kettu (selecting a matching
- * tab without reloading or opening a new tab), which the session's side panel then shows.
+ * Opens a link in the default browser, or in the session's browser (built-in or connected external
+ * browser, falling back to the system browser when external is offline). Only reveals Kettu's
+ * built-in browser side panel or Bot browser drawer when the link opened in the built-in browser.
  */
 export function openLinkIn(url: string, destination: LinkDestination, sessionId: string | null) {
   // Either place makes the site one opened from Kettu, which is not asked about as new again.
@@ -106,18 +129,48 @@ export function openLinkIn(url: string, destination: LinkDestination, sessionId:
     .siteOpened(url)
     .catch((e: unknown) => console.warn(`Could not record the link's site: ${errorMessage(e)}`))
   if (destination === 'session' && !isWeb && sessionId && hasSessionTarget(sessionId)) {
+    if (isDraftBrowserSession(sessionId)) {
+      void window.kettu.browser
+        .openLink(sessionId, url)
+        .then((where) => {
+          if (where === 'builtin') toggleSidePane(sessionId, 'browser', true)
+        })
+        .catch((e: unknown) => toast(i18n.t('session:link.openFailed', { error: errorMessage(e) })))
+      return
+    }
     const { main } = useViewStore.getState()
     const summary = useSessionsStore.getState().byId[sessionId]
-    if (main.kind !== 'session' || main.sessionId !== sessionId) {
-      if (!summary) {
-        window.open(url, '_blank', 'noreferrer')
-        return
-      }
-      openSession(sessionId, summary.projectPath)
+    if (summary?.origin === 'bot_main' && summary.bot?.botId) {
+      const botId = summary.bot.botId
+      void window.kettu.browser
+        .openLink(sessionId, url)
+        .then((where) => {
+          if (where !== 'builtin') return
+          const currentMain = useViewStore.getState().main
+          if (currentMain.kind !== 'bot' || currentMain.botId !== botId) {
+            openBotChat(botId, sessionId, null)
+          }
+          openBotBrowser(sessionId, botId)
+        })
+        .catch((e: unknown) => toast(i18n.t('session:link.openFailed', { error: errorMessage(e) })))
+      return
     }
-    toggleSidePane(sessionId, 'browser', true)
-    window.kettu.browser
+    if ((main.kind !== 'session' || main.sessionId !== sessionId) && !summary) {
+      window.open(url, '_blank', 'noreferrer')
+      return
+    }
+    void window.kettu.browser
       .openLink(sessionId, url)
+      .then((where) => {
+        if (where !== 'builtin') return
+        const currentMain = useViewStore.getState().main
+        if (currentMain.kind !== 'session' || currentMain.sessionId !== sessionId) {
+          const currentSummary = useSessionsStore.getState().byId[sessionId]
+          if (!currentSummary) return
+          openSession(sessionId, currentSummary.projectPath)
+        }
+        toggleSidePane(sessionId, 'browser', true)
+      })
       .catch((e: unknown) => toast(i18n.t('session:link.openFailed', { error: errorMessage(e) })))
     return
   }

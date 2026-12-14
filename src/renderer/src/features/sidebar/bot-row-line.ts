@@ -1,6 +1,8 @@
 // 计算侧边栏 Bot 卡片的展示内容：实时状态行、空闲摘要（最新回复/职责）、活跃时间、未读对话与模型短名。
 
 import type { SessionSummary } from '@shared/agent-host'
+import { botDeliveryWaits } from '@shared/bot-delivery'
+import type { BotLiveSidebarState } from '@shared/bot-sidebar-state'
 import {
   BOT_DESCRIPTION_CHARS,
   botDefaultChat,
@@ -13,7 +15,7 @@ import {
 import type { Platform } from '@shared/platform'
 import { isMultiVendorAgent, type AgentId, type ConfigOption } from '@shared/thread'
 import { splitChoiceName, splitQualifier } from '@renderer/features/session/composer/model-list'
-import { collapsedFolderStatus } from './folder-status'
+import { folderStatusCounts } from './folder-status'
 import type { RowStatus } from './row-status'
 
 /** Bot 侧边栏卡片的缩放密度档位：紧凑 S(30px)、舒适 M(38px)、详览 L(44px)。 */
@@ -26,6 +28,7 @@ export function readBotSidebarDensity(value: unknown): BotSidebarDensity {
 
 /** 跨主机任务正在执行或等待的目标电脑信息。 */
 export interface BotLineHost {
+  hostId: string | null
   name: string
   platform: Platform
 }
@@ -65,6 +68,7 @@ export interface BotUnreadState {
 }
 
 const hostOf = (request: BotRequest): BotLineHost => ({
+  hostId: request.targetHostId,
   name: request.targetHostName,
   platform: request.targetPlatform,
 })
@@ -83,45 +87,90 @@ function cleanOneLine(text: string | null | undefined): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+/** 判断两个毫秒时间戳是否处于同一本地自然日，与 BotManager / botTaskLists 的「今日失败」边界一致。 */
+function sameLocalDay(a: number, b: number): boolean {
+  const da = new Date(a)
+  const db = new Date(b)
+  return (
+    da.getFullYear() === db.getFullYear() &&
+    da.getMonth() === db.getMonth() &&
+    da.getDate() === db.getDate()
+  )
+}
+
 /**
  * 按优先级返回 Bot 当前最需要被感知的动态状态：
- * 等你 > 失败 > 暂停 > 在做 > 等电脑上线 > 刚完成未读 > 空闲。
+ * 等你 > 暂停 > 在做 > 等电脑上线 > 今日失败 > 审批超时 > 刚完成未读 > 空闲。
  */
-export function botRowLine(bot: BotView, requests: readonly BotRequest[]): BotLine {
-  const open = requests.filter((r) => r.archivedAt === null)
-  const { rows } = groupBotAttempts(open)
+export function botRowLine(
+  bot: BotView,
+  requests: readonly BotRequest[],
+  now: number = Date.now(),
+  live?: BotLiveSidebarState,
+): BotLine {
+  const isTodayFailed = (r: BotRequest) =>
+    r.status === 'failed' && sameLocalDay(r.endedAt ?? r.updatedAt, now)
+  const isWaitingDelivery = (r: BotRequest) =>
+    r.status === 'delivered' && botDeliveryWaits(r.delivery)
+
+  const open = requests.filter((r) => r.archivedAt === null && !r.supersededBy)
+  const { rows } = groupBotAttempts(requests)
+  const activeRows = rows.filter((r) => r.archivedAt === null && !r.supersededBy)
   const newest = (list: BotRequest[]) => list.sort((a, b) => b.updatedAt - a.updatedAt)[0]
 
-  // 主机已将主对话提问计入 `needsYouCount`，与任务审批一起判定。
-  const workAsking = open.filter((r) => r.status === 'waiting_user' || r.status === 'failed')
-  const waiting = newest(rows.filter((r) => r.status === 'waiting_user'))
-  if (waiting || bot.needsYouCount > workAsking.length) {
-    return { kind: 'needs', title: waiting?.waitingTitle ?? waiting?.title ?? null }
+  // 主机已将主对话提问计入 `needsYouCount`，此处与 BotManager.toView() 口径保持一致，
+  // 避免前几日失败、审批超时或待发出回帖误把进行中的任务顶成「等你」。
+  const workAskingCount = open.filter(
+    (r) =>
+      r.status === 'waiting_user' ||
+      r.status === 'approval_timeout' ||
+      isTodayFailed(r) ||
+      isWaitingDelivery(r),
+  ).length
+  const waiting = newest(
+    activeRows.filter((r) => r.status === 'waiting_user' || isWaitingDelivery(r)),
+  )
+  if (waiting || bot.needsYouCount > workAskingCount || (live && live.liveWaitingCount > 0)) {
+    return {
+      kind: 'needs',
+      title: waiting?.waitingTitle ?? waiting?.title ?? live?.waitingWorkflowTitle ?? null,
+    }
   }
-  const failed = newest(rows.filter((r) => r.status === 'failed'))
-  if (failed) return { kind: 'failed', title: failed.title }
 
-  const working = rows.filter((r) => r.status === 'running' || r.status === 'received')
+  const working = activeRows.filter((r) => r.status === 'running' || r.status === 'received')
   if (bot.paused) return { kind: 'paused', finishing: working.length }
-  const queued = rows.filter((r) => r.status === 'queued')
-  if (working.length > 0 || queued.length > 0 || bot.status === 'running') {
+  const queued = activeRows.filter((r) => r.status === 'queued')
+  if (working.length > 0 || queued.length > 0 || bot.status === 'running' || live?.isLiveWorking) {
     // 仅当全部进行中的任务都落在同一台远端主机上时才附带电脑名。
     const away = working.length > 0 && working.every((r) => r.targetHostId !== null)
     const sameHost = away && working.every((r) => r.targetHostId === working[0]!.targetHostId)
+    const workingCount = Math.max(working.length, live?.liveWorkingCount ?? 0)
     return {
       kind: 'working',
-      title: working.length === 1 && queued.length === 0 ? working[0]!.title : null,
-      working: working.length,
+      title:
+        working.length === 1 && queued.length === 0
+          ? working[0]!.title
+          : working.length === 0 && queued.length === 0
+            ? (live?.singleWorkflowTitle ?? null)
+            : null,
+      working: workingCount,
       queued: queued.length,
       host: sameHost ? hostOf(working[0]!) : null,
     }
   }
 
-  const waitingHost = newest(rows.filter((r) => r.status === 'waiting_host'))
+  const waitingHost = newest(activeRows.filter((r) => r.status === 'waiting_host'))
   if (waitingHost) return { kind: 'waiting-host', host: hostOf(waitingHost) }
 
+  // 仅当无进行中/排队/等待主机任务时，才展示当日未重试覆盖的失败记录。
+  const failed = newest(activeRows.filter(isTodayFailed))
+  if (failed) return { kind: 'failed', title: failed.title }
+
+  const timedOut = newest(activeRows.filter((r) => r.status === 'approval_timeout'))
+  if (timedOut) return { kind: 'needs', title: timedOut.waitingTitle ?? timedOut.title }
+
   if (bot.unread) {
-    const done = rows
+    const done = activeRows
       .filter((r) => r.status === 'delivered')
       .sort((a, b) => (b.endedAt ?? b.updatedAt) - (a.endedAt ?? a.updatedAt))[0]
     if (done) return { kind: 'done', title: done.title }
@@ -285,11 +334,12 @@ export function formatBotModelShort(
  */
 export function botStatus(
   bot: BotView,
-  tree: Parameters<typeof collapsedFolderStatus>[0],
+  tree: Parameters<typeof folderStatusCounts>[0],
   unreadState: Pick<BotUnreadState, 'hasUnread'>,
   away: boolean,
+  live?: BotLiveSidebarState,
 ): RowStatus {
-  const work = collapsedFolderStatus(tree, { collapsed: true, away })?.row
+  const counts = folderStatusCounts(tree, { away })
   if (away) {
     return {
       waiting: 0,
@@ -302,13 +352,15 @@ export function botStatus(
     }
   }
   return {
-    waiting: Math.max(work?.waiting ?? 0, bot.needsYouCount),
-    failed: work?.failed ?? false,
-    // 已暂停的 Bot 头像自显暂停态，主状态不再显示运行中。
-    running: !bot.paused && ((work?.running ?? false) || bot.status === 'running'),
-    interrupted: work?.interrupted ?? false,
+    waiting: Math.max(counts?.waiting ?? 0, bot.needsYouCount, live?.liveWaitingCount ?? 0),
+    failed: (counts?.failed ?? 0) > 0,
+    // Paused Bot avatars show their own paused state; the primary slot does not show running.
+    running:
+      !bot.paused &&
+      ((counts?.running ?? 0) > 0 || bot.status === 'running' || Boolean(live?.isLiveWorking)),
+    interrupted: (counts?.interrupted ?? 0) > 0,
     background: null,
-    starting: work?.starting ?? false,
+    starting: (counts?.starting ?? 0) > 0,
     unread: unreadState.hasUnread,
   }
 }

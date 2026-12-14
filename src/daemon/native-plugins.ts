@@ -12,17 +12,18 @@ import type {
   NativePluginsSnapshot,
   SignedReleaseManifest,
 } from '@shared/native-plugins'
-import type { ProxySettings } from '@shared/settings'
+import type { ProxySettings, SettingsFile } from '@shared/settings'
 import { createLogger } from '../main/log'
 import {
   NativePluginRuntime,
   type NativePluginDataSocketProvisioner,
+  type NativePluginDriver,
   type NativePluginLogger,
   type NativeProcessSpawner,
 } from '../main/native-plugins/host'
 import type { DownloadRouteOptions, NativePluginFetcher } from '../main/native-plugins/manifest'
 import type { SourceChoice } from '../main/update-sources'
-import { proxiedFetch } from './proxy'
+import { ownRelayBypassUrl, proxiedFetch } from './proxy'
 
 /** 无头守护进程数据目录下存放 Tier 3 受管原生插件与 registry.json 的子目录名。 */
 export const DAEMON_NATIVE_PLUGINS_DIR = 'native-plugins'
@@ -33,6 +34,7 @@ export interface DaemonNativePluginsSettings {
     cloud: { enabled: boolean }
     updates: { source: SourceChoice }
     proxy: ProxySettings
+    remote?: Pick<SettingsFile['remote'], 'ownRelayEnabled' | 'ownRelay'>
   }
 }
 
@@ -89,6 +91,7 @@ export class DaemonNativePlugins {
             const fetchWithProxy = proxiedFetch(
               () => options.settings!.get().proxy,
               options.env ?? process.env,
+              () => ownRelayBypassUrl(options.settings!.get()),
             )
             return (url, init) => fetchWithProxy(url, init ?? {})
           })()
@@ -128,6 +131,11 @@ export class DaemonNativePlugins {
   /** 注册或更新一条目录项（非 `headless: true` 的条目在列出与安装时会被自动屏蔽）。 */
   registerEntry(entry: NativePluginManifestEntry, options?: { signed?: boolean }): void {
     this.runtime.registerEntry(entry, options)
+  }
+
+  /** Lets a component be started by its own owner instead of the generic process guard. */
+  registerDriver(driver: NativePluginDriver): void {
+    this.runtime.registerDriver(driver)
   }
 
   /** 批量应用经 Ed25519 验签通过的发版清单。 */

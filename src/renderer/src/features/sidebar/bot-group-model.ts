@@ -1,10 +1,14 @@
 // Pure display helpers for sidebar persistent Bot rows.
 
 import type { TFunction } from 'i18next'
+import { isActivelyRunning, type SessionSummary } from '@shared/agent-host'
+import { shouldShowBotsSectionRunningBadge } from '@shared/bot-sidebar-state'
 import {
   botChannelConnection,
+  botChatOfSession,
   channelModeOf,
   type BotChannelView,
+  type BotRequest,
   type BotView,
 } from '@shared/bots'
 import {
@@ -145,4 +149,106 @@ export function botSidebarSubtitle(
     text: `${t('sidebar.subReady')} · @${bot.handle}`,
     tone: 'muted',
   }
+}
+
+export { shouldShowBotsSectionRunningBadge }
+
+/** 单个主机下 Bot 分区的实时运行统计结果。 */
+export interface HostBotsRunningSummary {
+  /** 当前正在运行中的 Bot 会话/任务总数（按会话 ID 去重，不含排队与等待审批）。 */
+  runningSessions: number
+  /** 当前至少有一个运行中会话/任务的 Bot 数量。 */
+  runningBots: number
+}
+
+/** 判断某条会话摘要是否正在主动执行（不含归档与审批等待态）。 */
+function isSessionActivelyExecuting(summary: SessionSummary): boolean {
+  if (summary.archivedAt !== null) return false
+  if (summary.status === 'awaiting_permission') return false
+  if (summary.origin === 'bot_work' && (summary.directPermissionCount ?? 0) > 0) return false
+  if (summary.origin !== 'bot_work' && summary.permissionCount > 0) return false
+  return isActivelyRunning(summary) || summary.status === 'starting'
+}
+
+/**
+ * 收集单个 Bot 当前真正运行中的去重键集合（覆盖 `bot_work`、未归档开放 `bot_main`、
+ * 绑定该 Bot 的运行中 `routine` 会话以及尚未产出会话摘要的 `running`/`received` 请求）。
+ */
+const EMPTY_BOT_SESSIONS: readonly SessionSummary[] = []
+
+function collectBotRunningKeys(
+  bot: BotView,
+  sessionsById: Record<string, SessionSummary>,
+  requests: readonly BotRequest[],
+  botSessions?: readonly SessionSummary[],
+): Set<string> {
+  const keys = new Set<string>()
+  const candidates = botSessions ?? Object.values(sessionsById)
+  for (const summary of candidates) {
+    if (summary.bot?.botId !== bot.id) continue
+    if (!isSessionActivelyExecuting(summary)) continue
+    if (summary.origin === 'bot_main') {
+      const chat = botChatOfSession(bot, summary.id)
+      if (chat?.archived) continue
+    } else if (summary.origin !== 'bot_work' && summary.origin !== 'routine') {
+      continue
+    }
+    keys.add(`session:${summary.id}`)
+  }
+
+  for (const req of requests) {
+    if (req.botId !== bot.id || req.archivedAt !== null || req.supersededBy) continue
+    if (req.status !== 'running' && req.status !== 'received') continue
+    if (req.sessionId) {
+      const summary = sessionsById[req.sessionId]
+      // 若实时会话已同步到本地且已退出运行或转为等待审批，以会话权威状态为准，避免残留虚高计数。
+      if (summary && !isSessionActivelyExecuting(summary)) continue
+      keys.add(`session:${req.sessionId}`)
+    } else {
+      keys.add(`request:${req.id}`)
+    }
+  }
+
+  if (keys.size === 0 && !bot.paused && bot.status === 'running') {
+    keys.add(`bot:${bot.id}`)
+  }
+  return keys
+}
+
+/** 计算单个 Bot 当前正在运行中的对话与工作会话数量（主机离线时归零）。 */
+export function countBotRunningSessions(
+  bot: BotView,
+  sessionsById: Record<string, SessionSummary>,
+  requests: readonly BotRequest[],
+  away = false,
+): number {
+  if (away) return 0
+  return collectBotRunningKeys(bot, sessionsById, requests).size
+}
+
+/** 汇总某台主机（单机或远端）下全部 Bot 的实时运行会话数与活跃 Bot 数，跨 Bot 按会话 ID 去重。 */
+export function countHostRunningBots(params: {
+  bots: readonly BotView[]
+  sessionsById: Record<string, SessionSummary>
+  requestsById: Record<string, BotRequest>
+  away?: boolean
+  activeBotSessionsByBot?: ReadonlyMap<string, readonly SessionSummary[]>
+}): HostBotsRunningSummary {
+  if (params.away || params.bots.length === 0) {
+    return { runningSessions: 0, runningBots: 0 }
+  }
+  const allRequests = Object.values(params.requestsById)
+  const uniqueKeys = new Set<string>()
+  let runningBots = 0
+  for (const bot of params.bots) {
+    const botSessions = params.activeBotSessionsByBot
+      ? (params.activeBotSessionsByBot.get(bot.id) ?? EMPTY_BOT_SESSIONS)
+      : undefined
+    const keys = collectBotRunningKeys(bot, params.sessionsById, allRequests, botSessions)
+    if (keys.size > 0) {
+      runningBots++
+      for (const key of keys) uniqueKeys.add(key)
+    }
+  }
+  return { runningSessions: uniqueKeys.size, runningBots }
 }

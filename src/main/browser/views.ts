@@ -45,6 +45,7 @@ import type { ThemesState } from '@shared/themes'
 import { forwardedKey } from '../artifacts/guards'
 import { sendEvent } from '../events'
 import { createLogger } from '../log'
+import { notifyWindowChildBlur, notifyWindowChildFocus } from '../window-focus'
 import type { AllowedSites } from '@shared/ipc'
 import {
   ANNOTATE_BINDING,
@@ -525,6 +526,9 @@ export class BrowserViews {
         const browser = this.browsers.get(sessionId)
         if (browser) this.emit(browser)
       },
+      ...(deps.settings
+        ? { strictPermissions: () => deps.settings!().general.strictPermissions === true }
+        : {}),
       ...(deps.originWaitMs !== undefined ? { waitMs: deps.originWaitMs } : {}),
     })
     this.overlay = new PageOverlay({
@@ -548,6 +552,11 @@ export class BrowserViews {
   /** The project a session's browser belongs to, from the agent's call that drives it. */
   setProject(sessionId: string, projectPath: string): void {
     this.origins.setProject(sessionId, projectPath)
+  }
+
+  /** Updates whether external `http(s)` origins require per-site confirmation cards for `sessionId`. */
+  setStrictOrigins(sessionId: string, strict: boolean): void {
+    this.origins.setStrictOrigins(sessionId, strict)
   }
 
   /**
@@ -638,6 +647,31 @@ export class BrowserViews {
     this.disableBrowserAnnotate(browser)
     this.present(browser)
     this.syncOverlay()
+  }
+
+  /**
+   * Hides browser views attached to `window` without closing tabs or interrupting background agent
+   * work, so native views cannot cover recovery UI when a window is revoked or reloads.
+   */
+  hideWindow(window: BrowserWindow): void {
+    let changed = false
+    for (const browser of this.browsers.values()) {
+      const attached =
+        this.tabsOf(browser).some(
+          (tab) => tab.hostWindow === window || tab.devtoolsHostWindow === window,
+        ) || this.visibleWindow() === window
+      if (!attached) continue
+      if (browser.shown || browser.frozen) {
+        browser.shown = false
+        browser.frozen = false
+        this.cancelFreeze(browser)
+        this.syncThrottling(browser)
+        this.disableBrowserAnnotate(browser)
+        this.present(browser)
+        changed = true
+      }
+    }
+    if (changed) this.syncOverlay()
   }
 
   /**
@@ -1688,6 +1722,35 @@ export class BrowserViews {
     if (history?.canGoForward()) history.goForward()
   }
 
+  /**
+   * Routes window-level back/forward navigation (`swipe` / `app-command`) to the focused built-in
+   * browser tab inside `window`. Returns `true` when a built-in browser view owns focus (even if
+   * the page cannot navigate further or is currently agent-held), `false` otherwise.
+   */
+  navigateFocusedHistory(
+    window: BrowserWindow,
+    focused: WebContents | null,
+    direction: 'back' | 'forward',
+  ): boolean {
+    if (!focused) return false
+    for (const tab of this.tabs.values()) {
+      const matchesPage = tab.view?.webContents === focused
+      const matchesDockedDevTools =
+        tab.devtoolsMode === 'docked' && tab.devtoolsView?.webContents === focused
+      if (!matchesPage && !matchesDockedDevTools) continue
+      if (tab.hostWindow !== null && tab.hostWindow !== window) continue
+      if (this.holdsInput(tab) || !this.paneControl(tab.sessionId)) return true
+      const history = tab.view?.webContents.navigationHistory
+      if (direction === 'back') {
+        if (history?.canGoBack()) history.goBack()
+      } else {
+        if (history?.canGoForward()) history.goForward()
+      }
+      return true
+    }
+    return false
+  }
+
   reload(sessionId: string): void {
     const tab = this.selected(sessionId)
     if (tab) this.reloadTab(tab)
@@ -1936,6 +1999,43 @@ export class BrowserViews {
       this.removeBrowser(sessionId, browser, false)
     }
     this.syncOverlay()
+  }
+
+  /**
+   * Atomically re-keys a draft browser instance (preserving all live tabs, WebContentsViews,
+   * DevTools views, console errors, bounds, visibility, and origin allowances) onto a newly
+   * created persisted session without hiding or reloading any page. Returns true when a browser
+   * existed under `fromSessionId` and moved.
+   */
+  transferSession(
+    fromSessionId: string,
+    toSessionId: string,
+    projectPath: string | null = null,
+  ): boolean {
+    if (fromSessionId === toSessionId) return false
+    const browser = this.browsers.get(fromSessionId)
+    if (!browser) return false
+    const existingTarget = this.browsers.get(toSessionId)
+    if (existingTarget) {
+      this.removeBrowser(toSessionId, existingTarget, false)
+    }
+    this.browsers.delete(fromSessionId)
+    browser.sessionId = toSessionId
+    this.browsers.set(toSessionId, browser)
+    for (const tab of this.tabsOf(browser)) {
+      tab.sessionId = toSessionId
+    }
+    const wait = this.originWaits.get(fromSessionId)
+    if (wait) {
+      this.originWaits.delete(fromSessionId)
+      this.originWaits.set(toSessionId, wait)
+    }
+    this.origins.transfer(fromSessionId, toSessionId, projectPath)
+    this.emit(browser)
+    this.emitConsoleErrorsForBrowser(browser)
+    this.syncOverlay()
+    this.scheduleIdleRelease()
+    return true
   }
 
   private browser(sessionId: string): Browser {
@@ -2946,10 +3046,10 @@ export class BrowserViews {
     tab.annotateContextId = null
     tab.annotateOp += 1
     if (!view) return
+    this.deps.closed?.(tab.id)
     if (hostWindow && !hostWindow.isDestroyed()) hostWindow.contentView.removeChildView(view)
     if (!view.webContents.isDestroyed()) view.webContents.close()
     if (keepHostFocus || wasTabFocused) this.restoreHostFocus(hostWindow)
-    this.deps.closed?.(tab.id)
     this.reclaimHiddenWindowIfIdle()
     this.scheduleIdleRelease()
   }
@@ -3238,6 +3338,7 @@ export class BrowserViews {
       if (tab.view?.webContents !== contents) return
       const focusAt = Date.now()
       const hostWindow = tab.hostWindow
+      notifyWindowChildFocus(hostWindow)
       if (!this.isHostWindowFocused(hostWindow)) return
       if (!this.shouldSuppressFocus(tab, focusAt)) return
       this.clearFocusRestore(tab)
@@ -3254,6 +3355,7 @@ export class BrowserViews {
     })
     contents.on('blur', () => {
       this.clearFocusRestore(tab)
+      notifyWindowChildBlur(tab.hostWindow)
     })
     this.silenceDialogs(tab.id, contents)
     contents.once('destroyed', () => {
@@ -3390,6 +3492,14 @@ export class BrowserViews {
         return { action: 'deny' }
       })
     }
+    dtContents.on('focus', () => {
+      if (tab.devtoolsView !== dtView) return
+      notifyWindowChildFocus(tab.devtoolsHostWindow)
+    })
+    dtContents.on('blur', () => {
+      if (tab.devtoolsView !== dtView) return
+      notifyWindowChildBlur(tab.devtoolsHostWindow)
+    })
     dtContents.on('before-input-event', (event, input) => {
       if (pageKey(input, process.platform) === 'devtools') {
         event.preventDefault()
@@ -3785,7 +3895,7 @@ export class BrowserViews {
       return true
     }
     // The app's shortcuts still work while the page has focus, as in an artifact's frame.
-    const key = forwardedKey(input, process.platform)
+    const key = forwardedKey(input, process.platform, this.deps.settings?.().shortcuts?.overrides)
     if (!key) return false
     const window = this.deps.window()
     if (!window || window.isDestroyed()) return true

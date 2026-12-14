@@ -3,8 +3,10 @@
 
 import {
   Children,
+  createContext,
   isValidElement,
   memo,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -16,6 +18,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { anchorBeforeCollapse, useCollapsibleSticky } from "@renderer/lib/collapsible-sticky";
 import { isPageHidden, subscribePageVisibility } from "@renderer/lib/page-visibility";
 
 /*
@@ -44,6 +47,7 @@ export type ToolCallLabels = {
   retry: string;
   showAll: string;
   showLess: string;
+  collapse: string;
   copied: string;
   copy: (what: string) => string;
   announce: (name: string, status: ToolCallStatus, error?: string) => string;
@@ -63,6 +67,7 @@ const LABELS: ToolCallLabels = {
   retry: "Retry",
   showAll: "Show all",
   showLess: "Show less",
+  collapse: "Collapse",
   copied: "Copied",
   copy: (what) => `Copy ${what.toLowerCase()}`,
   announce: (name, status, error) =>
@@ -121,6 +126,10 @@ export type ToolCallCardProps = {
   time?: boolean;
   /** Sweeps a light over the name and summary while running; style its .ui-tcc__glint */
   shine?: boolean;
+  /** Pin the header inside the scroll container when expanded and long (default true) */
+  stickyHeader?: boolean;
+  /** Show a lightweight Collapse bar at the bottom of longer expanded cards (default true) */
+  collapseFooter?: boolean;
   labels?: Partial<ToolCallLabels>;
   className?: string;
   "data-entry-id"?: string;
@@ -146,11 +155,17 @@ export type ToolCallGroupProps = {
   icons?: { key: Key; icon: ReactNode }[];
   /** false shows no time, e.g. when it is not known when the calls started */
   time?: boolean;
+  /** Pin the group header inside the scroll container while expanded (default true) */
+  stickyHeader?: boolean;
+  /** Show a lightweight Collapse bar at the bottom while expanded (default true) */
+  collapseFooter?: boolean;
   labels?: Partial<ToolCallLabels>;
   className?: string;
 };
 
 /* ---------- Card ---------- */
+
+const ToolCallGroupOpenContext = createContext(true);
 
 export function ToolCallCard({
   name,
@@ -175,11 +190,18 @@ export function ToolCallCard({
   headerActions,
   time = true,
   shine = false,
+  stickyHeader = true,
+  collapseFooter = true,
   labels,
   className,
   "data-entry-id": entryId,
 }: ToolCallCardProps) {
   const id = useId();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const sectionsRef = useRef<HTMLDivElement>(null);
+  const cancelAnchorRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => cancelAnchorRef.current?.(), []);
   const L = { ...LABELS, ...labels };
   const bodyless = children === false;
   const inert = bodyless && !onActivate;
@@ -189,6 +211,16 @@ export function ToolCallCard({
     if (openProp === undefined) setOpenState(next);
     onOpenChange?.(next);
   };
+  const parentGroupOpen = useContext(ToolCallGroupOpenContext);
+  const { sticky, stuck } = useCollapsibleSticky({
+    kind: "card",
+    open: open && !bodyless && parentGroupOpen,
+    enabled: stickyHeader && !bodyless,
+    rootRef,
+    headerRef,
+    contentRef: sectionsRef,
+  });
+  const showFooter = !bodyless && collapseFooter && sticky;
 
   // Open on failure, close again on the next run – only while nobody has toggled it by hand
   const [prevStatus, setPrevStatus] = useState(status);
@@ -214,10 +246,22 @@ export function ToolCallCard({
   // 只要调用方传入了 headerActions（即便当前为 null），就保持三段同构 DOM，避免展开/收起时重建时间与箭头动画
   const splitEnd = headerActions !== undefined && chevron === "after";
   const hasActionsSlot = headerActions !== undefined;
+  const collapseFromUser = () => {
+    cancelAnchorRef.current?.();
+    cancelAnchorRef.current = anchorBeforeCollapse(rootRef.current);
+    setAutoOpened(false);
+    setOpen(false);
+  };
   const toggleHead = () => {
     if (bodyless) return onActivate?.();
+    if (open) {
+      collapseFromUser();
+      return;
+    }
+    cancelAnchorRef.current?.();
+    cancelAnchorRef.current = null;
     setAutoOpened(false);
-    setOpen(!open);
+    setOpen(true);
   };
   const statusNode = (
     <span className="ui-tcc__status" key={status}>
@@ -244,10 +288,13 @@ export function ToolCallCard({
 
   return (
     <div
+      ref={rootRef}
       className={["ui-tcc", className].filter(Boolean).join(" ")}
       data-entry-id={entryId}
       data-status={status}
       data-open={open || undefined}
+      data-sticky={sticky || undefined}
+      data-has-foot={showFooter || undefined}
     >
       {/* React 19 hoists this into <head> once, no matter how many cards render */}
       <style href="ui-tool-call-clean" precedence="default">
@@ -258,9 +305,11 @@ export function ToolCallCard({
       </span>
 
       <div
+        ref={headerRef}
         className="ui-tcc__top"
         data-has-actions={hasActionsSlot || undefined}
         data-actions-visible={(headerActions != null && headerActions !== false) || undefined}
+        data-stuck={stuck || undefined}
       >
       <button
         type="button"
@@ -314,7 +363,7 @@ export function ToolCallCard({
       {!bodyless && (
       <div className="ui-tcc__body" id={`${id}-body`} inert={!open}>
         <div className="ui-tcc__clip">
-          <div className="ui-tcc__sections">
+          <div ref={sectionsRef} className="ui-tcc__sections">
             {children !== undefined ? children : (<>
             {status === "error" && (
               <div className="ui-tcc__error">
@@ -347,6 +396,20 @@ export function ToolCallCard({
             )}
             </>)}
           </div>
+          {showFooter && (
+            <div className="ui-tcc__foot">
+              <button
+                type="button"
+                className="ui-tcc__foot-btn"
+                aria-expanded={open}
+                aria-controls={`${id}-body`}
+                onClick={collapseFromUser}
+              >
+                <Chevron />
+                <span>{L.collapse}</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
       )}
@@ -368,14 +431,29 @@ export function ToolCallGroup({
   trail,
   icons: iconsProp,
   time = true,
+  stickyHeader = true,
+  collapseFooter = true,
   labels,
   className,
 }: ToolCallGroupProps) {
   const id = useId();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const cancelAnchorRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => cancelAnchorRef.current?.(), []);
   const L = { ...LABELS, ...labels };
   const runningLabel = runningLabelProp ?? L.usingTools;
   const [openState, setOpenState] = useState(defaultOpen);
   const open = openProp ?? openState;
+  const { sticky, stuck } = useCollapsibleSticky({
+    kind: "group",
+    open,
+    enabled: stickyHeader,
+    rootRef,
+    headerRef,
+    contentRef: listRef,
+  });
 
   // Read the cards' props to summarise them in the header
   const calls = Children.toArray(children)
@@ -402,12 +480,34 @@ export function ToolCallGroup({
   const icons =
     iconsProp ??
     calls.slice(-3).map((c, i, last) => ({ key: calls.length - last.length + i, icon: c.icon ?? <WrenchIcon /> }));
+  const showFooter = collapseFooter && calls.length > 0;
+  const setOpen = (next: boolean) => {
+    if (openProp === undefined) setOpenState(next);
+    onOpenChange?.(next);
+  };
+  const collapseFromUser = () => {
+    cancelAnchorRef.current?.();
+    cancelAnchorRef.current = anchorBeforeCollapse(rootRef.current);
+    setOpen(false);
+  };
+  const toggleHead = () => {
+    if (open) {
+      collapseFromUser();
+      return;
+    }
+    cancelAnchorRef.current?.();
+    cancelAnchorRef.current = null;
+    setOpen(true);
+  };
 
   return (
     <div
+      ref={rootRef}
       className={["ui-tcc-group", className].filter(Boolean).join(" ")}
       data-running={running || undefined}
       data-open={open || undefined}
+      data-sticky={sticky || undefined}
+      data-has-foot={showFooter || undefined}
     >
       <style href="ui-tool-call-clean" precedence="default">
         {css}
@@ -416,17 +516,14 @@ export function ToolCallGroup({
         {running ? runningLabel : `${label ?? count}${failed ? `, ${L.failedCount(failed)}` : ""}`}
       </span>
 
-      <div className="ui-tcc-group__top">
+      <div ref={headerRef} className="ui-tcc-group__top" data-stuck={stuck || undefined}>
       <button
         type="button"
         className="ui-tcc-group__head"
         aria-expanded={open}
         aria-controls={`${id}-list`}
         data-chevron={chevron}
-        onClick={() => {
-          if (openProp === undefined) setOpenState(!open);
-          onOpenChange?.(!open);
-        }}
+        onClick={toggleHead}
       >
         {chevron === "before" && <Chevron />}
         <span className="ui-tcc-group__stack" aria-hidden="true">
@@ -459,7 +556,23 @@ export function ToolCallGroup({
 
       <div className="ui-tcc__body" id={`${id}-list`} inert={!open}>
         <div className="ui-tcc__clip">
-          <div className="ui-tcc-group__list">{children}</div>
+          <ToolCallGroupOpenContext value={open}>
+            <div ref={listRef} className="ui-tcc-group__list">{children}</div>
+          </ToolCallGroupOpenContext>
+          {showFooter && (
+            <div className="ui-tcc-group__foot">
+              <button
+                type="button"
+                className="ui-tcc-group__foot-btn"
+                aria-expanded={open}
+                aria-controls={`${id}-list`}
+                onClick={collapseFromUser}
+              >
+                <Chevron />
+                <span>{L.collapse}</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -1009,6 +1122,8 @@ const css = /* css */ `
 }
 .ui-tcc__head:focus-visible,
 .ui-tcc-group__head:focus-visible,
+.ui-tcc__foot-btn:focus-visible,
+.ui-tcc-group__foot-btn:focus-visible,
 .ui-tcc__copy:focus-visible,
 .ui-tcc__more:focus-visible,
 .ui-tcc__retry:focus-visible {
@@ -1024,6 +1139,8 @@ const css = /* css */ `
   .ui-tcc__top[data-has-actions]:hover { background: var(--ui-tcc-wash-big); }
   .ui-tcc[data-open] > .ui-tcc__top[data-has-actions]:hover { background: none; }
   .ui-tcc-group__head:hover { background: var(--ui-tcc-wash); color: var(--ui-tcc-ink); }
+  .ui-tcc__foot-btn:hover { background: var(--ui-tcc-wash-big); color: var(--ui-tcc-ink); }
+  .ui-tcc-group__foot-btn:hover { background: var(--ui-tcc-wash); color: var(--ui-tcc-ink); }
   .ui-tcc__copy:hover { background: var(--ui-tcc-wash-big); color: var(--ui-tcc-ink); }
   .ui-tcc__more:hover { color: var(--ui-tcc-ink); }
   .ui-tcc__retry:hover { background: var(--ui-tcc-wash-big); }
@@ -1084,7 +1201,8 @@ const css = /* css */ `
 .ui-tcc__status > svg { width: 14px; height: 14px; flex: none; fill: none; stroke-linecap: round; stroke-linejoin: round; }
 .ui-tcc__spinner circle { stroke: var(--ui-tcc-line); stroke-width: 1.6; }
 .ui-tcc__spinner path { stroke: var(--ui-tcc-accent); stroke-width: 1.6; }
-.ui-tcc__spinner { animation: ui-tcc-spin 800ms linear infinite; }
+/* 旋转图标限帧至 20fps 并隔离绘制边界，避免高刷屏空转推高 WindowServer 合成负载 */
+.ui-tcc__spinner { contain: layout paint style; animation: ui-tcc-spin 800ms steps(16, end) infinite; }
 /* Done: a solid blue dot whose white check draws itself */
 .ui-tcc__ok { animation: ui-tcc-pop 460ms cubic-bezier(0.34, 1.56, 0.64, 1) both; }
 .ui-tcc__ok circle { fill: var(--ui-tcc-accent); }
@@ -1123,7 +1241,52 @@ const css = /* css */ `
   grid-template-rows: 1fr;
   opacity: 1;
 }
-.ui-tcc__clip { min-height: 0; overflow: hidden; }
+.ui-tcc__clip { min-height: 0; overflow: clip; }
+.ui-tcc__foot { border-top: 0.5px solid var(--ui-tcc-line); }
+.ui-tcc__foot-btn {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 0 0 10px 10px;
+  color: var(--ui-tcc-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+.ui-tcc__foot-btn .ui-tcc__chevron,
+.ui-tcc-group__foot-btn .ui-tcc__chevron {
+  stroke: currentColor;
+  transform: rotate(180deg);
+}
+.ui-tcc-group__foot {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--ui-tcc-line);
+}
+.ui-tcc-group__foot-btn {
+  all: unset;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  margin-left: -6px;
+  padding: 2px 10px 2px 6px;
+  border-radius: 8px;
+  color: var(--ui-tcc-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
 .ui-tcc__sections {
   display: grid;
   gap: 14px;
@@ -1334,14 +1497,25 @@ const css = /* css */ `
 .ui-tcc-group__time { flex: none; color: var(--ui-tcc-faint); font-variant-numeric: tabular-nums; }
 .ui-tcc-group__list { display: grid; gap: 8px; padding: 6px 0 2px; }
 
-/* A soft light sweeping over "Using tools…" */
+/* 运行态工具标题与摘要：隔离绘制边界并收紧摘要宽度至文字本身，避免全宽透明蒙版高频重绘 */
+.ui-tcc[data-status="running"] :is(.ui-tcc__name, .ui-tcc__summary),
+.ui-tcc-group[data-running] .ui-tcc-group__label {
+  contain: paint style;
+  isolation: isolate;
+}
+.ui-tcc[data-status="running"] .ui-tcc__summary {
+  max-width: fit-content;
+}
+
+/* 扫光文字层：外层与内层同步按 20fps 步进（整除 60/100/120Hz 刷新率），保持顺滑并大幅削减脏帧提交 */
 .ui-tcc__glint {
   position: absolute;
   inset: 0;
+  contain: paint;
   pointer-events: none;
   user-select: none;
   mask: linear-gradient(90deg, transparent 38%, black 50%, transparent 62%) center / 300% 100% no-repeat;
-  animation: ui-tcc-glint 1.8s linear infinite;
+  animation: ui-tcc-glint 1.8s steps(36, end) infinite;
 }
 .ui-tcc__glint > span {
   display: block;
@@ -1349,7 +1523,14 @@ const css = /* css */ `
   color: var(--ui-tcc-shine);
   text-overflow: ellipsis;
   white-space: nowrap;
-  animation: ui-tcc-glint-back 1.8s linear infinite;
+  animation: ui-tcc-glint-back 1.8s steps(36, end) infinite;
+}
+
+/* 折叠工具组及非活跃（inert）区域内的运行态扫光与旋转动画立即暂停，防止离屏隐藏态空转 */
+.ui-tcc-group:not([data-open]) > .ui-tcc__body :is(.ui-tcc__glint, .ui-tcc__glint > span, .ui-tcc__spinner),
+.ui-tcc__body[inert] :is(.ui-tcc__glint, .ui-tcc__glint > span, .ui-tcc__spinner),
+.ui-tcc[inert] :is(.ui-tcc__glint, .ui-tcc__glint > span, .ui-tcc__spinner) {
+  animation-play-state: paused;
 }
 
 @keyframes ui-tcc-in {
@@ -1387,6 +1568,13 @@ const css = /* css */ `
   }
   .ui-tcc__glint { display: none; }
   .ui-tcc__ok path { stroke-dashoffset: 0; }
+}
+/* 同步遵循应用级降动效开关，彻底停播扫光与加载旋转动画 */
+:root[data-reduce-motion="always"] .ui-tcc__glint {
+  display: none;
+}
+:root[data-reduce-motion="always"] .ui-tcc__spinner {
+  animation: none;
 }
 
 /* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */

@@ -100,6 +100,7 @@ export function QueueStack({
   const phone = usePhoneWindow()
   const { queue, queuePaused, status } = session
   const running = status === 'running' || status === 'awaiting_permission'
+  const canInterruptOrSteer = session.origin !== 'subagent' || session.turnStartedAt !== null
   const runState = composerRunState({
     status,
     waitingBackground: session.waitingBackground,
@@ -107,7 +108,11 @@ export function QueueStack({
   })
   const firstSendable = firstSendableQueuedPrompt(queue)
   const canHintShortcut =
-    !phone && !session.heldOutside && runState.activeRunning && !runState.awaiting
+    !phone &&
+    !session.heldOutside &&
+    canInterruptOrSteer &&
+    runState.activeRunning &&
+    !runState.awaiting
   const sessionId = session.id
   const n = queue.length
   const root = useRef<HTMLDivElement>(null)
@@ -176,7 +181,7 @@ export function QueueStack({
     const report = sessionReportFrom(item)
     return (
       <span className="ks-acts">
-        {running && canSendQueuedPromptNow(item) && (
+        {running && canInterruptOrSteer && canSendQueuedPromptNow(item) && (
           <QueueAction
             label={t('queue.sendNow')}
             tip={t(steering ? 'queue.steer' : 'queue.stopAndSend')}
@@ -581,6 +586,16 @@ function decisionEventText(event: FromKettuEvent | undefined, t: Translate): str
   }
   if (event.kind === 'decision_undo') {
     return t('kettuEvent.decisionUndo')
+  }
+  if (event.kind === 'inbox_answer') {
+    if (event.label) {
+      return event.note
+        ? t('kettuEvent.inboxAnswer.withLabelAndNote', { label: event.label, note: event.note })
+        : t('kettuEvent.inboxAnswer.withLabel', { label: event.label })
+    }
+    return event.note
+      ? t('kettuEvent.inboxAnswer.withNote', { note: event.note })
+      : t('kettuEvent.inboxAnswer.bare')
   }
   return null
 }

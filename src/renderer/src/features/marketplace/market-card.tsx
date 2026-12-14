@@ -8,6 +8,8 @@ import {
   communityDescription,
   communityName,
   kettuId,
+  mergeCommunityLocales,
+  pluginContentsLocales,
   type CommunityItem,
 } from '@shared/market-community'
 import type { PublishKind } from '@shared/market-publish'
@@ -19,7 +21,6 @@ import { Button } from '@renderer/components/affect/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage } from '@renderer/lib/host'
-import { currentLocale } from '@renderer/lib/i18n'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { busyKey } from '@renderer/stores/marketplace'
 import { openMarketplace, type MarketplaceTab } from '@renderer/stores/view'
@@ -41,9 +42,15 @@ import { NativePluginIcon } from './native-plugin-icon'
 import { nativePluginItemKey } from './native-plugin-hooks'
 import { usePluginInstall, usePluginOfListing, useSourceReading } from './plugin-hooks'
 import { communitySubject, serverSubject, skillSubject, workflowSubject } from './tile-art'
+import { ThemeDiscoverCard, type ThemeCardVariant } from './theme-cards'
 import { ItemTile } from './tiles'
 import { addCommunityWorkflow, useListingWorkflow } from './workflow-actions'
-import { kettuPublisher, workflowName } from './workflow-model'
+import {
+  communityWorkflowDescription,
+  communityWorkflowName,
+  kettuPublisher,
+  workflowName,
+} from './workflow-model'
 
 /** Blue verified badge shown beside a verified publisher's item name. */
 export function VerifiedBadge() {
@@ -127,7 +134,27 @@ export function MarketCardFrame({
   )
 }
 
-export function MarketCardSkeleton() {
+export function MarketCardSkeleton({ variant = 'compact' }: { variant?: ThemeCardVariant }) {
+  if (variant === 'rich') {
+    return (
+      <div className="mx-card mx-theme-card mx-card--skeleton" aria-hidden="true">
+        <Skeleton className="mx-theme-card__stage" />
+        <div className="mx-card__top">
+          <div className="mx-id mx-card--skeleton__lines">
+            <Skeleton className="k-mkt-skeleton__name" />
+            <Skeleton className="k-mkt-skeleton__line" />
+          </div>
+        </div>
+        <div className="mx-card--skeleton__lines">
+          <Skeleton className="k-mkt-skeleton__line" />
+        </div>
+        <div className="mx-theme-parts-row">
+          <Skeleton className="mx-theme-card--skeleton__pill" />
+          <Skeleton className="mx-theme-card--skeleton__pill" />
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="mx-card mx-card--skeleton" aria-hidden="true">
       <div className="mx-card__top">
@@ -149,10 +176,12 @@ export function DiscoverCard({
   entry,
   tab,
   hideKind = false,
+  themeCard = 'compact',
 }: {
   entry: DiscoverEntry
   tab: MarketplaceTab
   hideKind?: boolean
+  themeCard?: ThemeCardVariant
 }) {
   switch (entry.kind) {
     case 'mcp':
@@ -162,7 +191,14 @@ export function DiscoverCard({
     case 'workflow':
       return <WorkflowDiscoverCard entry={entry.workflow} tab={tab} hideKind={hideKind} />
     case 'community':
-      return <CommunityDiscoverCard item={entry.item} tab={tab} hideKind={hideKind} />
+      return (
+        <CommunityDiscoverCard
+          item={entry.item}
+          tab={tab}
+          hideKind={hideKind}
+          themeCard={themeCard}
+        />
+      )
     case 'native':
       return <NativePluginDiscoverCard plugin={entry.plugin} tab={tab} hideKind={hideKind} />
   }
@@ -331,28 +367,49 @@ function WorkflowDiscoverCard({
       verified={kettu !== null}
       publisher={publisher}
       kindLabel={hideKind ? null : t('kind.workflow')}
-      description={entryDescription({
-        kind: 'workflow',
-        key: entry.id,
-        title: name,
-        subject: workflowSubject(entry),
-        workflow: entry,
-      })}
+      description={entryDescription(
+        {
+          kind: 'workflow',
+          key: entry.id,
+          title: name,
+          subject: workflowSubject(entry),
+          workflow: entry,
+        },
+        i18n.language,
+      )}
       onOpen={open}
       action={<CardInstalled />}
     />
   )
 }
 
-const COMMUNITY_KIND_KEY: Record<PublishKind, 'skill' | 'workflow' | 'plugin' | 'mcp'> = {
+const COMMUNITY_KIND_KEY: Record<PublishKind, 'skill' | 'workflow' | 'plugin' | 'mcp' | 'theme'> = {
   skill: 'skill',
   workflow: 'workflow',
   plugin: 'plugin',
   'agent-plugin': 'plugin',
   'mcp-server': 'mcp',
+  theme: 'theme',
 }
 
 export function CommunityDiscoverCard({
+  item,
+  tab,
+  hideKind = false,
+  themeCard = 'compact',
+}: {
+  item: CommunityItem
+  tab: MarketplaceTab
+  hideKind?: boolean
+  themeCard?: ThemeCardVariant
+}) {
+  if (item.kind === 'theme') {
+    return <ThemeDiscoverCard item={item} tab={tab} hideKind={hideKind} variant={themeCard} />
+  }
+  return <CommunityItemCard item={item} tab={tab} hideKind={hideKind} />
+}
+
+function CommunityItemCard({
   item,
   tab,
   hideKind = false,
@@ -363,8 +420,20 @@ export function CommunityDiscoverCard({
 }) {
   const { t, i18n } = useTranslation('marketplace')
   const locale = i18n.language
-  const name = communityName(item, locale)
-  const description = communityDescription(item, locale)
+  const addedWorkflow = useListingWorkflow(item.kind === 'workflow' ? item.id : null)
+  const installedPlugin = usePluginOfListing(item.kind === 'agent-plugin' ? item.id : null)
+  const localizedItem =
+    item.kind === 'agent-plugin'
+      ? mergeCommunityLocales(item, pluginContentsLocales(installedPlugin?.contents))
+      : item
+  const name =
+    item.kind === 'workflow'
+      ? communityWorkflowName(item, addedWorkflow?.workflow, locale)
+      : communityName(localizedItem, locale)
+  const description =
+    item.kind === 'workflow'
+      ? communityWorkflowDescription(item, addedWorkflow?.workflow, locale)
+      : communityDescription(localizedItem, locale)
   const installsLabel = useInstallsLabel()
   const open = () => openMarketplace({ item: itemKey({ kind: 'community', id: item.id }), tab })
   const publisher = formatPublisherLabel(item.handle, item.official)
@@ -404,7 +473,10 @@ function CommunityCardAction({
   if (item.kind === 'skill') return <CommunitySkillAction item={item} name={name} />
   if (item.kind === 'workflow') return <CommunityWorkflowAction item={item} name={name} tab={tab} />
   if (item.kind === 'agent-plugin') return <CommunityPluginAction item={item} name={name} />
-  return <CommunityServerAction item={item} name={name} onOpen={onOpen} />
+  if (item.kind === 'mcp-server') {
+    return <CommunityServerAction item={item} name={name} onOpen={onOpen} />
+  }
+  return null
 }
 
 function CommunitySkillAction({ item, name }: { item: CommunityItem; name: string }) {
@@ -520,8 +592,8 @@ function NativePluginDiscoverCard({
   tab: MarketplaceTab
   hideKind?: boolean
 }) {
-  const { t } = useTranslation('marketplace')
-  const locale = currentLocale()
+  const { t, i18n } = useTranslation('marketplace')
+  const locale = i18n.language
   const [busy, setBusy] = useState(false)
   const text = nativePluginLocaleText(plugin.manifest, locale)
   const open = () => openMarketplace({ item: nativePluginItemKey(plugin.id), tab, hostId: null })

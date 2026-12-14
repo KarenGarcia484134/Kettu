@@ -10,6 +10,7 @@ import { WORKTREE_ICON } from '@renderer/features/session/worktree/worktree-icon
 import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
+import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { basename, exactCount, tokens } from '@renderer/lib/format'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
@@ -17,7 +18,12 @@ import { sessionFolder } from '@renderer/lib/session-folder'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useGitStore } from '@renderer/stores/git'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
-import { findProjectForSession, projectFolders, useProjectsStore } from '@renderer/stores/projects'
+import {
+  findProjectForPath,
+  findProjectForSession,
+  projectFolders,
+  useProjectsStore,
+} from '@renderer/stores/projects'
 import { isProjectRepository } from '@renderer/stores/project-repos'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { toggleTerminal } from '@renderer/stores/view'
@@ -26,6 +32,27 @@ import { Fold } from './row-parts'
 /** Shortens `/Users/<name>/...` or `/home/<name>/...` prefixes to `~/...` for compact display. */
 function shortenDisplayPath(raw: string): string {
   return raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~')
+}
+
+/** Matches `.kb-proj__branch` inline `max-width` in `board.css` when tags stay on Row 1. */
+const INLINE_BRANCH_MAX_WIDTH = 140
+
+/** Computes a pill's natural width from its unclipped text width so wrap checks never latch on container width. */
+function measurePillWidth(pill: HTMLElement, textEl: HTMLElement, inlineMaxWidth?: number): number {
+  const style = getComputedStyle(pill)
+  const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+  const gapX = parseFloat(style.columnGap) || 0
+  const textWidth = Math.max(textEl.getBoundingClientRect().width, textEl.scrollWidth)
+  let extrasWidth = 0
+  let childCount = 0
+  for (const child of pill.children) {
+    childCount += 1
+    if (child !== textEl) {
+      extrasWidth += child.getBoundingClientRect().width
+    }
+  }
+  const natural = Math.ceil(padX + extrasWidth + textWidth + Math.max(0, childCount - 1) * gapX)
+  return inlineMaxWidth !== undefined ? Math.min(natural, inlineMaxWidth) : natural
 }
 
 /**
@@ -37,9 +64,11 @@ function shortenDisplayPath(raw: string): string {
 export function ProjectCard({
   sessionId,
   summary,
+  projectPath = null,
 }: {
   sessionId: string
-  summary: SessionSummary
+  summary?: SessionSummary
+  projectPath?: string | null
 }) {
   const { t } = useTranslation(['board', 'bots'])
   const tokenUnit = useTokenUnit()
@@ -55,6 +84,10 @@ export function ProjectCard({
   const nameRef = useRef<HTMLSpanElement>(null)
   const nameTrackRef = useRef<HTMLSpanElement>(null)
   const tagsRef = useRef<HTMLSpanElement>(null)
+  const scopeRef = useRef<HTMLSpanElement>(null)
+  const scopeTextRef = useRef<HTMLSpanElement>(null)
+  const branchRef = useRef<HTMLSpanElement>(null)
+  const branchTextRef = useRef<HTMLSpanElement>(null)
   const endRef = useRef<HTMLSpanElement>(null)
 
   useEffect(() => {
@@ -63,34 +96,49 @@ export function ProjectCard({
     return () => clearTimeout(timer)
   }, [copied])
 
-  const isBotMain = summary.origin === 'bot_main'
-  const botRef = summary.bot
+  const isBotMain = summary?.origin === 'bot_main'
+  const botRef = summary?.bot
   const botName = useBotsStore((s) =>
     isBotMain && botRef ? s.byId[botRef.botId]?.name : undefined,
   )
   const resolvedBotName = (botName ?? botRef?.botName ?? '').trim()
-  const project = useProjectsStore((s) => findProjectForSession(s.projects, summary))
-  const workFolder = sessionFolder(summary)
-  const hostId = hostOfPath(workFolder)
+  const project = useProjectsStore((s) =>
+    summary
+      ? findProjectForSession(s.projects, summary)
+      : projectPath
+        ? findProjectForPath(s.projects, projectPath)
+        : undefined,
+  )
+  const workFolder = summary ? sessionFolder(summary) : (projectPath ?? '')
+  const baseProjectPath = summary?.projectPath ?? workFolder
+  const hostId = workFolder ? hostOfPath(workFolder) : null
   const hostInfo = useHostInfo(hostId)
-  const terminalAllowed = useTerminalAllowed(workFolder)
-  const gitStatus = useGitStore((s) => s.status[workFolder] ?? s.status[summary.projectPath])
-  const usage = useThreadsStore((s) => s.replicas[sessionId]?.state?.session.usage ?? null)
-  const context = useThreadsStore((s) => s.replicas[sessionId]?.state?.session.context ?? null)
+  const terminalAllowed = useTerminalAllowed(workFolder || null)
+  const gitStatus = useGitStore(
+    (s) =>
+      (workFolder ? s.status[workFolder] : undefined) ??
+      (summary ? s.status[summary.projectPath] : undefined),
+  )
+  const usage = useThreadsStore((s) =>
+    summary ? (s.replicas[sessionId]?.state?.session.usage ?? null) : null,
+  )
+  const context = useThreadsStore((s) =>
+    summary ? (s.replicas[sessionId]?.state?.session.context ?? null) : null,
+  )
 
   const rawPath = hostPath(workFolder)
   const shortPath = shortenDisplayPath(rawPath)
   const folderName = basename(rawPath)
   const showFolder =
-    !summary.scratch &&
+    !summary?.scratch &&
     !!project &&
-    (projectFolders(project).length > 1 || project.path !== summary.projectPath)
+    (projectFolders(project).length > 1 || project.path !== baseProjectPath)
 
   const projectName = isBotMain
     ? resolvedBotName
       ? t('bots:workbench.spaceNamed', { name: resolvedBotName })
       : t('project.isolatedWorkspace')
-    : summary.scratch
+    : summary?.scratch
       ? t('project.noProject')
       : project
         ? showFolder && folderName !== project.name
@@ -101,14 +149,14 @@ export function ProjectCard({
   const hostScope = hostId === null ? t('project.local') : hostInfo.name || hostId
   const workspaceKind = isBotMain
     ? t('project.botSpace')
-    : summary.worktree
+    : summary?.worktree
       ? t('project.worktree')
       : t('project.mainWorkspace')
   // Bot 主对话不是 Git 仓库，收起态仅展示主机标签，避免误标为「主工作区」。
   const scopeText = isBotMain ? hostScope : `${hostScope} · ${workspaceKind}`
   const workspaceDetail = `${hostScope} · ${workspaceKind}`
 
-  const branch = gitStatus?.head.branch ?? summary.worktree?.branch ?? summary.branch
+  const branch = gitStatus?.head.branch ?? summary?.worktree?.branch ?? summary?.branch ?? null
   const ahead = gitStatus?.upstream?.ahead ?? gitStatus?.base?.ahead ?? 0
   const behind = gitStatus?.upstream?.behind ?? gitStatus?.base?.behind ?? 0
   const changes = gitStatus
@@ -144,22 +192,37 @@ export function ProjectCard({
     const name = nameRef.current
     const nameTrack = nameTrackRef.current
     const tags = tagsRef.current
+    const scope = scopeRef.current
+    const scopeTextEl = scopeTextRef.current
     const end = endRef.current
-    if (!row1 || !mark || !name || !nameTrack || !tags || !end) return
+    if (!row1 || !mark || !name || !nameTrack || !tags || !scope || !scopeTextEl || !end) return
 
     const measure = (): void => {
-      const rowWidth = row1.clientWidth
+      const rowWidth = Math.floor(row1.getBoundingClientRect().width)
       if (rowWidth <= 0) return
-      const markWidth = mark.offsetWidth
-      const endWidth = end.offsetWidth
-      const nameNatural = nameTrack.scrollWidth
-      const tagsWidth = tags.scrollWidth
-      // 4 inline items (mark, name, tags, end) take 3 * 7px flex gaps; wrapped Row 1 (3 items) takes 2 * 7px.
-      const fitsInline = markWidth + nameNatural + tagsWidth + endWidth + 21 <= rowWidth
+      const rowGap = parseFloat(getComputedStyle(row1).columnGap) || 7
+      const tagsGap = parseFloat(getComputedStyle(tags).columnGap) || 6
+      const markWidth = Math.ceil(mark.getBoundingClientRect().width)
+      const endWidth = Math.ceil(end.getBoundingClientRect().width)
+      const nameNatural = Math.ceil(
+        Math.max(nameTrack.getBoundingClientRect().width, nameTrack.scrollWidth),
+      )
+      const scopeWidth = measurePillWidth(scope, scopeTextEl)
+      const branchEl = branchRef.current
+      const branchTextEl = branchTextRef.current
+      const branchWidth =
+        branchEl && branchTextEl
+          ? measurePillWidth(branchEl, branchTextEl, INLINE_BRANCH_MAX_WIDTH)
+          : 0
+      const tagsWidth = branchWidth > 0 ? Math.ceil(scopeWidth + tagsGap + branchWidth) : scopeWidth
+      // 4 inline items (mark, name, tags, end) take 3 flex gaps; wrapped Row 1 (3 items) takes 2 gaps.
+      const inlineGapTotal = Math.ceil(rowGap * 3)
+      const wrappedGapTotal = Math.ceil(rowGap * 2)
+      const fitsInline = markWidth + nameNatural + tagsWidth + endWidth + inlineGapTotal <= rowWidth
       const wrapTags = !fitsInline
       const availableForName = wrapTags
-        ? Math.max(0, rowWidth - markWidth - endWidth - 14)
-        : Math.max(0, rowWidth - markWidth - tagsWidth - endWidth - 21)
+        ? Math.max(0, rowWidth - markWidth - endWidth - wrappedGapTotal)
+        : Math.max(0, rowWidth - markWidth - tagsWidth - endWidth - inlineGapTotal)
       const overflowPx = Math.max(0, Math.ceil(nameNatural - availableForName))
       setRowLayout((current) =>
         current.wrapTags === wrapTags && current.overflowPx === overflowPx
@@ -170,12 +233,20 @@ export function ProjectCard({
 
     measure()
     if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
+    const resizeDefer = createShellResizeDeferrer(row1, measure)
+    const observer = new ResizeObserver(() => {
+      if (resizeDefer.defer()) return
+      measure()
+    })
     observer.observe(row1)
     observer.observe(nameTrack)
-    observer.observe(tags)
+    observer.observe(scope)
+    if (branchRef.current) observer.observe(branchRef.current)
     observer.observe(end)
-    return () => observer.disconnect()
+    return () => {
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
   }, [projectName, scopeText, branch, ctx?.percent, ctxPending])
 
   const nameStyle =
@@ -201,9 +272,9 @@ export function ProjectCard({
       >
         <div ref={row1Ref} className="kb-proj-row1">
           <span ref={markRef} className="kb-proj__mark">
-            {summary.worktree ? (
+            {summary?.worktree ? (
               <PaneIcon icon={WORKTREE_ICON} size={13} />
-            ) : summary.scratch ? (
+            ) : summary?.scratch ? (
               <PaneIcon icon={NO_PROJECT_ICON} size={13} />
             ) : (
               <ProjectMark
@@ -227,11 +298,17 @@ export function ProjectCard({
             </span>
           </span>
           <span ref={tagsRef} className="kb-proj__tags">
-            <span className="kb-proj__scope">{scopeText}</span>
+            <span ref={scopeRef} className="kb-proj__scope" title={scopeText}>
+              <span ref={scopeTextRef} className="kb-proj__scope-text">
+                {scopeText}
+              </span>
+            </span>
             {branch && (
-              <span className="kb-proj__branch" title={branch}>
+              <span ref={branchRef} className="kb-proj__branch" title={branch}>
                 <PaneIcon icon={GitBranchIcon} size={11} />
-                <span className="kb-proj__branch-text">{branch}</span>
+                <span ref={branchTextRef} className="kb-proj__branch-text">
+                  {branch}
+                </span>
               </span>
             )}
           </span>

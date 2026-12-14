@@ -26,13 +26,14 @@ import {
 } from '@shared/report'
 import type { ProxySettings } from '@shared/settings'
 import { version } from '../../package.json'
+import { applyProxy } from '../agent-host/shell-env'
 import { AccountApi, accountBaseUrl, clientInfo } from '../main/account/service'
 import { accountFile, loadAccountDeviceId, readAccount } from '../main/account/store'
 import { readJsonFile } from '../main/json-file'
 import { parseSettingsFile } from '../main/settings-schema'
 import { nodeSystemReleaseForRun } from '../main/system-name'
 import { accountLine, login, logout } from './account'
-import { HELP, parseCommand, type Command } from './args'
+import { HELP, parseCommand, PROXY_HELP, type Command } from './args'
 import {
   callControl,
   connectControl,
@@ -55,18 +56,21 @@ import { NO_SYSTEM_ENCRYPTION, prepareDataFolder, privateFolder } from './key'
 import { followLogs, parseTime, readLogs, type LogFilter } from './logs'
 import { pairDevice, sshTarget } from './pair'
 import { daemonPart, logsOnlyReport, reportsFolder, submitBundle } from './problem-report'
-import { watchRequests } from './requests'
+import { runRequestCommand, watchRequests } from './requests'
 import { DaemonSignIn } from './sign-in'
-import { proxiedFetch } from './proxy'
+import { ownRelayBypassUrl, proxiedFetch } from './proxy'
+import { runProxyCommand, type ProxyCliCommand } from './proxy-cli'
 import { controlSocketPath, DATA_ENV, dataPath, logFolderPath } from './paths'
 import { terminalQuestions } from './questions'
 import {
   devicesReport,
-  requestReport,
   runningReport,
   stoppedReport,
   terminalReport,
+  webAdminReport,
 } from './report'
+import { syncInitReport, syncStatusReport } from './sync-cli'
+import { confirmDaemonRestart, type RestartGuardAction } from './restart-guard'
 import {
   installService,
   restartService,
@@ -77,7 +81,7 @@ import {
   uninstallService,
   type ServiceDeps,
 } from './service'
-import { daemonUserAgent, RELEASES_ENV, releaseSources, update, UpdateError } from './update'
+import { daemonUserAgent, RELEASES_ENV, resolveReleaseSources, update, UpdateError } from './update'
 
 const SUPPORTED: readonly NodeJS.Platform[] = ['darwin', 'linux']
 const START_WAIT_MS = 20_000
@@ -115,6 +119,34 @@ async function statusOf(socket: string): Promise<DaemonStatus | null> {
   } catch (error) {
     if (error instanceof NotRunning) return null
     throw error
+  }
+}
+
+/** 在 `kettu restart` / `kettu update` 重启服务前检查活跃内置终端与服务 cgroup 后台进程并请求确认。 */
+async function confirmServiceRestart(
+  socket: string,
+  running: DaemonStatus,
+  action: RestartGuardAction,
+  force: boolean,
+): Promise<boolean> {
+  const questions = terminalQuestions(process.stdin, process.stdout)
+  try {
+    return await confirmDaemonRestart({
+      action,
+      force,
+      running,
+      platform: process.platform,
+      callerPid: process.pid,
+      fetchBusyWork: (excludePids) => callControl(socket, 'busy.get', { excludePids }, 5_000),
+      terminal: {
+        write: out,
+        error: (message) => void process.stderr.write(`kettu: ${message}\n`),
+        interactive: process.stdin.isTTY === true,
+        ask: (question) => questions.ask(question),
+      },
+    })
+  } finally {
+    questions.close()
   }
 }
 
@@ -156,12 +188,18 @@ function relayPairingWarning(relay: RelayReport): string | null {
 
 function shortPairingConfig(
   proxy: ProxySettings,
+  ownRelayUrl: string | null = null,
 ): { base: string; fetch: ShortPairingFetch } | null {
   try {
     const base = accountBaseUrl(process.env)
     return {
       base,
-      fetch: (url, init) => proxiedFetch(() => proxy, process.env)(url, init ?? {}),
+      fetch: (url, init) =>
+        proxiedFetch(
+          () => proxy,
+          process.env,
+          () => ownRelayUrl,
+        )(url, init ?? {}),
     }
   } catch {
     return null
@@ -198,7 +236,9 @@ async function pair(
           }
         : null
     const settings = await readSettings(data)
-    const shortConfig = settings.cloud.enabled ? shortPairingConfig(settings.proxy) : null
+    const shortConfig = settings.cloud.enabled
+      ? shortPairingConfig(settings.proxy, ownRelayBypassUrl(settings))
+      : null
     return await pairDevice(
       client,
       { write: out, live: process.stdout.isTTY === true, ask: questions.ask },
@@ -350,6 +390,25 @@ async function externalMcp(
   }
 }
 
+/** `kettu web-admin`, with `on` or `off` to change it, through the running daemon. */
+async function webAdmin(
+  socket: string,
+  command: Extract<Command, { kind: 'web-admin' | 'web-admin-set' }>,
+): Promise<number> {
+  try {
+    const report =
+      command.kind === 'web-admin'
+        ? await callControl(socket, 'web-admin.get', undefined)
+        : await callControl(socket, 'web-admin.set', { enabled: command.enabled })
+    out(webAdminReport(report.enabled))
+    return 0
+  } catch (error) {
+    if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
+    if (error instanceof ControlError) throw new Failure(error.message)
+    throw error
+  }
+}
+
 /** `kettu terminal`, with `on` or `off` to change it, through the running daemon. */
 async function terminal(
   socket: string,
@@ -449,13 +508,14 @@ async function runInstallScript(
   script: string,
   args: string[],
   env: Record<string, string>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-update-'))
   try {
     const file = path.join(dir, 'install.sh')
     await writeFile(file, script)
     return await new Promise<number>((resolve, reject) => {
-      spawn('/bin/sh', [file, ...args], { stdio: 'inherit', env: { ...process.env, ...env } })
+      spawn('/bin/sh', [file, ...args], { stdio: 'inherit', env: { ...baseEnv, ...env } })
         .once('error', reject)
         .once('exit', (code, signal) => resolve(code ?? (signal ? 128 : 1)))
     })
@@ -614,7 +674,8 @@ async function report(
         'Look through it before you share it: anyone can download a file attached to a public issue.\n',
     )
 
-    const signIn = daemonSignIn(data, (await readSettings(data)).proxy)
+    const reportSettings = await readSettings(data)
+    const signIn = daemonSignIn(data, reportSettings.proxy, ownRelayBypassUrl(reportSettings))
     let submit = command.submit
     if (!submit && questions) {
       if (!(await signIn.signedIn())) {
@@ -645,7 +706,11 @@ async function report(
 }
 
 /** The sign-in `kettu login` keeps, for the CLI's own requests. */
-function daemonSignIn(data: string, proxy: ProxySettings): DaemonSignIn {
+function daemonSignIn(
+  data: string,
+  proxy: ProxySettings,
+  ownRelayUrl: string | null = null,
+): DaemonSignIn {
   let base: string
   try {
     base = accountBaseUrl(process.env)
@@ -655,7 +720,11 @@ function daemonSignIn(data: string, proxy: ProxySettings): DaemonSignIn {
   return new DaemonSignIn(
     new AccountApi(
       base,
-      proxiedFetch(() => proxy, process.env),
+      proxiedFetch(
+        () => proxy,
+        process.env,
+        () => ownRelayUrl,
+      ),
     ),
     accountFile(data),
     NO_SYSTEM_ENCRYPTION,
@@ -732,7 +801,11 @@ async function account(kind: 'login' | 'logout', data: string, noQr = false): Pr
     const deps = {
       api: new AccountApi(
         base,
-        proxiedFetch(() => settings.proxy, process.env),
+        proxiedFetch(
+          () => settings.proxy,
+          process.env,
+          () => ownRelayBypassUrl(settings),
+        ),
       ),
       file,
       cipher: NO_SYSTEM_ENCRYPTION,
@@ -783,7 +856,26 @@ async function until<T>(check: () => Promise<T | null>, ms: number): Promise<T |
   }
 }
 
-async function run(command: Exclude<Command, { kind: 'help' | 'version' | 'usage' | 'mcp' }>) {
+async function proxyCli(socket: string, data: string, command: ProxyCliCommand): Promise<number> {
+  try {
+    const { text } = await runProxyCommand({
+      socketPath: socket,
+      dataPath: data,
+      command,
+      env: process.env,
+      platform: process.platform,
+    })
+    out(text)
+    return 0
+  } catch (error) {
+    if (error instanceof ControlError) throw new Failure(error.message)
+    throw error
+  }
+}
+
+async function run(
+  command: Exclude<Command, { kind: 'help' | 'proxy-help' | 'version' | 'usage' | 'mcp' }>,
+) {
   const data = dataPath({
     platform: process.platform,
     home: os.homedir(),
@@ -899,6 +991,10 @@ async function run(command: Exclude<Command, { kind: 'help' | 'version' | 'usage
     case 'direct-web':
       return direct(socket, command)
 
+    case 'web-admin':
+    case 'web-admin-set':
+      return webAdmin(socket, command)
+
     case 'terminal':
     case 'terminal-set':
       return terminal(socket, command)
@@ -908,10 +1004,29 @@ async function run(command: Exclude<Command, { kind: 'help' | 'version' | 'usage
     case 'mcp-rotate-token':
       return externalMcp(socket, command)
 
+    case 'sync-status':
+    case 'sync-init':
+    case 'sync-restore':
+    case 'sync-handoff':
+    case 'sync-now':
+    case 'sync-set-enabled':
+    case 'sync-set-domain':
+    case 'sync-set-backend':
+    case 'sync-set-auto-trust':
+    case 'sync-set-gate':
+    case 'sync-reset':
+      return configSyncCli(socket, command)
+
     case 'relay':
     case 'relay-use':
     case 'relay-set':
       return relay(socket, command)
+
+    case 'proxy-status':
+    case 'proxy-set':
+    case 'proxy-clear':
+    case 'proxy-off':
+      return proxyCli(socket, data, command)
 
     case 'report':
       return report(socket, data, logDir, command)
@@ -974,6 +1089,9 @@ async function run(command: Exclude<Command, { kind: 'help' | 'version' | 'usage
             `stop it and start it again with kettu run${command.debug ? ' --debug' : ''}`,
         )
       }
+      if (running && !(await confirmServiceRestart(socket, running, 'restart', command.force))) {
+        return 1
+      }
       if (command.debug) await markDebugRun(data)
       let restarted: boolean
       try {
@@ -1020,18 +1138,49 @@ async function run(command: Exclude<Command, { kind: 'help' | 'version' | 'usage
 
     case 'update': {
       const running = await statusOf(socket)
+      const serviceInstalled = await access(serviceFile(service)).then(
+        () => true,
+        () => false,
+      )
+      const settings = await readSettings(data)
+      const releases = resolveReleaseSources(process.env[RELEASES_ENV], {
+        cloudEnabled: settings.cloud.enabled,
+        source: settings.updates.source,
+      })
+      const ownRelayUrl = ownRelayBypassUrl(settings)
+      const updateFetch = proxiedFetch(
+        () => settings.proxy,
+        process.env,
+        () => ownRelayUrl,
+      )
+      const installBaseEnv = applyProxy(
+        process.env,
+        settings.proxy,
+        process.platform === 'darwin' ? 'darwin' : 'linux',
+        ownRelayUrl ? { ownRelayUrl } : undefined,
+      )
       return update({
         version,
         bundleDir: __dirname,
-        releases: releaseSources(process.env[RELEASES_ENV]),
+        releases,
         userAgent: daemonUserAgent(version, process.platform, process.arch),
-        fetch,
-        service: await access(serviceFile(service)).then(
-          () => true,
-          () => false,
-        ),
+        fetch: ((input, init) => updateFetch(String(input), init ?? {})) as typeof fetch,
+        service: serviceInstalled,
         foreground: running !== null && !running.service,
-        install: runInstallScript,
+        beforeInstall:
+          serviceInstalled && running?.service
+            ? () => confirmServiceRestart(socket, running, 'update', command.force)
+            : undefined,
+        install: (script, args, env) =>
+          runInstallScript(
+            script,
+            args,
+            {
+              ...env,
+              ...(releases.length === 1 && releases[0] ? { [RELEASES_ENV]: releases[0] } : {}),
+            },
+            installBaseEnv,
+          ),
         write: out,
       })
     }
@@ -1058,6 +1207,10 @@ async function main(argv: string[]): Promise<number> {
   const command = parseCommand(argv)
   if (command.kind === 'help') {
     out(HELP)
+    return 0
+  }
+  if (command.kind === 'proxy-help') {
+    out(PROXY_HELP)
     return 0
   }
   if (command.kind === 'version') {
@@ -1125,31 +1278,132 @@ async function requests(
     }
   }
   try {
-    const pending = await callControl(socket, 'requests.get', undefined)
-    const request = pending?.event.request
-    // Once the owner said add, only the device is left to answer.
-    if (command.kind === 'requests' || !pending || request?.state !== 'confirm' || pending.added) {
-      out(requestReport(pending, Date.now()))
-      return command.kind === 'requests' ? 0 : 1
-    }
-    const add = command.kind === 'requests-add'
-    const name = add ? (command.name ?? request.device.name) : ''
-    const answer = await callControl(socket, 'requests.answer', {
-      requestId: pending.event.requestId,
-      add,
-      name,
-    })
-    if (answer === 'gone') {
-      throw new Failure('The request was already answered, or it ended.')
-    }
-    out(
-      add
-        ? request.deviceConfirmed
-          ? `Adding ${name}.\n`
-          : `${name} is added once its user confirms the code.\n`
-        : `Turned down ${request.device.name}.\n`,
+    return await runRequestCommand(
+      socket,
+      command.kind === 'requests' ? { kind: 'requests' } : command,
+      out,
     )
-    return 0
+  } catch (error) {
+    if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
+    if (error instanceof ControlError) throw new Failure(error.message)
+    throw error
+  }
+}
+
+async function configSyncCli(
+  socket: string,
+  command: Extract<
+    Command,
+    {
+      kind:
+        | 'sync-status'
+        | 'sync-init'
+        | 'sync-restore'
+        | 'sync-handoff'
+        | 'sync-now'
+        | 'sync-set-enabled'
+        | 'sync-set-domain'
+        | 'sync-set-backend'
+        | 'sync-set-auto-trust'
+        | 'sync-set-gate'
+        | 'sync-reset'
+    }
+  >,
+): Promise<number> {
+  try {
+    switch (command.kind) {
+      case 'sync-status': {
+        const state = await callControl(socket, 'sync.status', undefined)
+        out(syncStatusReport(state))
+        return 0
+      }
+      case 'sync-init': {
+        const result = await callControl(socket, 'sync.init', undefined, 60_000)
+        out(syncInitReport(result.state, result.recovery))
+        return 0
+      }
+      case 'sync-restore': {
+        const state = await callControl(
+          socket,
+          'sync.restore',
+          { recoveryCode: command.recoveryCode },
+          60_000,
+        )
+        out('Restored master key and pulled encrypted configuration.\n')
+        out(syncStatusReport(state))
+        return 0
+      }
+      case 'sync-handoff': {
+        const state = await callControl(
+          socket,
+          'sync.handoff',
+          command.targetHostId ? { targetHostId: command.targetHostId } : undefined,
+          70_000,
+        )
+        out('Requested sync master key from paired computer over Noise.\n')
+        if (state.handoff?.sasCode && !state.keyInitialized) {
+          out(`Verification code: ${state.handoff.sasCode}\n`)
+        }
+        out(syncStatusReport(state))
+        return 0
+      }
+      case 'sync-now': {
+        const state = await callControl(socket, 'sync.now', undefined, 60_000)
+        out(syncStatusReport(state))
+        return state.status === 'error' ? 1 : 0
+      }
+      case 'sync-set-enabled': {
+        const state = await callControl(
+          socket,
+          'sync.setEnabled',
+          { enabled: command.enabled },
+          60_000,
+        )
+        out(syncStatusReport(state))
+        return 0
+      }
+      case 'sync-set-domain': {
+        const state = await callControl(socket, 'sync.setDomain', {
+          domain: command.domain,
+          enabled: command.enabled,
+        })
+        out(`Sync domain ${command.domain}: ${command.enabled ? 'on' : 'off'}\n`)
+        out(syncStatusReport(state))
+        return 0
+      }
+      case 'sync-set-backend': {
+        const state = await callControl(socket, 'sync.setBackend', {
+          backendId: command.backendId,
+        })
+        out(syncStatusReport(state))
+        return 0
+      }
+      case 'sync-set-auto-trust': {
+        const state = await callControl(socket, 'sync.setAutoTrustHandoff', {
+          enabled: command.enabled,
+        })
+        out(`Auto-trust paired key handoff: ${state.autoTrustPairedKeyHandoff ? 'on' : 'off'}\n`)
+        return 0
+      }
+      case 'sync-set-gate': {
+        const state = await callControl(socket, 'sync.setRequireExecutableGate', {
+          enabled: command.enabled,
+        })
+        out(`Executable asset approval gate: ${state.requireExecutableGate ? 'on' : 'off'}\n`)
+        return 0
+      }
+      case 'sync-reset': {
+        if (!command.yes) {
+          throw new Failure(
+            'Refusing to wipe the remote encrypted sync vault without --yes. Re-run with `kettu sync reset --yes`.',
+          )
+        }
+        const state = await callControl(socket, 'sync.reset', undefined, 60_000)
+        out(`Reset remote encrypted sync vault (vault generation ${state.vaultGeneration}).\n`)
+        out(syncStatusReport(state))
+        return 0
+      }
+    }
   } catch (error) {
     if (error instanceof NotRunning) throw new Failure(error.message, NOT_RUNNING)
     if (error instanceof ControlError) throw new Failure(error.message)
@@ -1220,7 +1474,7 @@ async function remoteHosts(
           'Short pairing codes require Kettu cloud services; paste the full pairing link instead.',
         )
       }
-      const shortConfig = shortPairingConfig(settings.proxy)
+      const shortConfig = shortPairingConfig(settings.proxy, ownRelayBypassUrl(settings))
       if (!shortConfig) {
         client.close()
         throw new Failure('The Kettu account service URL is invalid.')

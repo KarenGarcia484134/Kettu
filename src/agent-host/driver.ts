@@ -6,7 +6,7 @@
 import type { ChildProcess } from 'node:child_process'
 import type { NodeRuntime } from '@shared/host-control'
 import type { Platform } from '@shared/platform'
-import type { ConfigOption } from '@shared/thread'
+import type { AgentId, ConfigOption } from '@shared/thread'
 import type { AgentDefinition, LaunchSpec } from './catalog'
 import type { AgentConnection, ConnectionHooks } from './connection'
 import type { Env } from './find-command'
@@ -57,7 +57,11 @@ export interface DriverContext {
 
 export interface StoredConfig {
   /** Upgrades stored options without starting the agent. */
-  restoreConfig?(config: readonly ConfigOption[], legacy?: unknown): ConfigOption[]
+  restoreConfig?(
+    config: readonly ConfigOption[],
+    legacy?: unknown,
+    agentId?: AgentId,
+  ): ConfigOption[]
 }
 
 export interface ProcessDriver extends StoredConfig {
@@ -108,6 +112,11 @@ export interface HostedContext extends DriverContext {
   claudeSettingsDir?: string
   /** The environment that turns a folder's own config off, for an `acp-folders` agent. */
   folderConfigOff?: Readonly<Record<string, string>>
+  /**
+   * Whether Kettu injects its managed permission modes and tool-call gate into interactive Pi
+   * sessions (opt-in; off by default so Pi stays native). A test may leave it out.
+   */
+  piPermissionModes?: () => boolean
 }
 
 export interface HostedDriver extends StoredConfig {

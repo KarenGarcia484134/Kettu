@@ -8,7 +8,12 @@ import type { AgentId, ConfigOption } from '@shared/thread'
 import { removesHiddenSessions } from './acp/hidden-sessions'
 import type { Caller } from './artifacts/tools'
 import { SERVICE_NAME } from './service-name'
-import { HIDDEN_INSTRUCTIONS, SIDE_INSTRUCTIONS, SIDE_TURN_REMINDER } from './side-chat'
+import {
+  HIDDEN_INSTRUCTIONS,
+  NATIVE_SIDE_BOUNDARY,
+  SIDE_INSTRUCTIONS,
+  SIDE_TURN_REMINDER,
+} from './side-chat'
 
 export const SUGGEST_TOOL = 'suggest_next_message'
 /** Environment variable overriding Antigravity's next-message suggestion route (`marker` | `tool` | `off`). */
@@ -89,7 +94,7 @@ export const SUGGEST_MARKER_PROMPT =
   'At the very end of your final reply in each turn, append a single trailing line ' +
   "`<!--kettu-next: MESSAGE-->` where MESSAGE is one short line in the user's language, written " +
   'as they would type their most likely next message, with no quotes, label, or explanation. ' +
-  'Place it outside any code block. Omit it if nothing likely comes next or while in plan mode. ' +
+  'Place it outside any code block. Omit it if nothing likely comes next. ' +
   'Subagents must not emit it.'
 
 export const SUGGEST_TOOLS: Tool[] = [
@@ -130,6 +135,7 @@ const INTERNAL_PROMPT_PREFIXES: readonly string[] = [
   ...SIDE_INSTRUCTIONS.split('\n'),
   ...HIDDEN_INSTRUCTIONS.split('\n'),
   SIDE_TURN_REMINDER,
+  NATIVE_SIDE_BOUNDARY,
   SUGGEST_QUESTION,
   SUGGEST_PROMPT,
   SUGGEST_MARKER_PROMPT,

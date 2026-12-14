@@ -2,6 +2,8 @@
 
 import {
   PROVIDER_ID_RE,
+  PROVIDER_MAX_BALANCE_SCALE,
+  PROVIDER_MAX_COUNT,
   PROVIDER_MAX_HEADER_NAME_CHARS,
   PROVIDER_MAX_HEADER_VALUE_CHARS,
   PROVIDER_MAX_HEADERS,
@@ -14,6 +16,7 @@ import {
   isModelReasoningLevel,
   isProviderAuthKind,
   isProviderProtocol,
+  parseBalanceJsonPath,
   type ModelPrice,
   type ModelReasoningLevel,
   type ProviderAuthKind,
@@ -24,6 +27,7 @@ import {
   type ProviderModel,
   type ProviderProbeMode,
   type ProviderProtocol,
+  type ProviderRefreshModelsInput,
   type ProviderSyncApplyInput,
   type ProviderTestInput,
   type ProviderUpdatePatch,
@@ -242,6 +246,7 @@ function validateModel(value: unknown): ProviderModel {
   if (reasoningLevels !== undefined) out.reasoningLevels = reasoningLevels
   if (protocols !== undefined) out.protocols = protocols
   if (typeof o.recommended === 'boolean') out.recommended = o.recommended
+  if (typeof o.isNew === 'boolean') out.isNew = o.isNew
   if (typeof o.missingUpstream === 'boolean') out.missingUpstream = o.missingUpstream
   if (typeof o.userModified === 'boolean') out.userModified = o.userModified
   return out
@@ -284,10 +289,37 @@ function validateBalanceSpec(value: unknown): ProviderBalanceSpec | null {
   if (typeof o.reader !== 'string' || !READER_ID_RE.test(o.reader)) {
     throw invalidParams('balanceSpec.reader must be a valid reader id')
   }
-  return {
-    reader: o.reader,
-    ...(o.url !== undefined ? { url: validateHttpUrl(o.url, 'balanceSpec.url') } : {}),
+  const out: ProviderBalanceSpec = { reader: o.reader }
+  if (o.url !== undefined && o.url !== null && o.url !== '') {
+    out.url = validateHttpUrl(o.url, 'balanceSpec.url')
   }
+  if (o.jsonPath !== undefined && o.jsonPath !== null && o.jsonPath !== '') {
+    if (typeof o.jsonPath !== 'string' || !parseBalanceJsonPath(o.jsonPath)) {
+      throw invalidParams('balanceSpec.jsonPath must be a valid dot-separated field path')
+    }
+    out.jsonPath = o.jsonPath.trim()
+  }
+  if (o.currency !== undefined && o.currency !== null && o.currency !== '') {
+    out.currency = validateCurrency(o.currency, 'balanceSpec.currency')
+  }
+  if (o.scale !== undefined && o.scale !== null) {
+    if (
+      typeof o.scale !== 'number' ||
+      !Number.isFinite(o.scale) ||
+      o.scale <= 0 ||
+      o.scale > PROVIDER_MAX_BALANCE_SCALE
+    ) {
+      throw invalidParams('balanceSpec.scale must be a positive number')
+    }
+    out.scale = o.scale
+  }
+  if (out.reader === 'custom') {
+    if (!out.url) throw invalidParams('balanceSpec.url is required for custom balance reader')
+    if (!out.jsonPath) {
+      throw invalidParams('balanceSpec.jsonPath is required for custom balance reader')
+    }
+  }
+  return out
 }
 
 export function validateApiKeyValue(value: unknown, key = 'apiKey'): string {
@@ -326,6 +358,9 @@ export function validateProviderCreate(params: unknown): ProviderCreateInput {
   if (o.presetId !== undefined) {
     out.presetId = o.presetId === null ? null : validateProviderId(o.presetId, 'presetId')
   }
+  if (o.routeId !== undefined) {
+    out.routeId = o.routeId === null ? null : validateProviderId(o.routeId, 'routeId')
+  }
   if (o.followPresetUpdates !== undefined) {
     if (typeof o.followPresetUpdates !== 'boolean') {
       throw invalidParams('followPresetUpdates must be a boolean')
@@ -361,6 +396,9 @@ export function validateProviderUpdate(params: unknown): {
     }
     patch.icon = p.icon
   }
+  if (p.routeId !== undefined) {
+    patch.routeId = p.routeId === null ? null : validateProviderId(p.routeId, 'patch.routeId')
+  }
   if (p.followPresetUpdates !== undefined) {
     if (typeof p.followPresetUpdates !== 'boolean') {
       throw invalidParams('patch.followPresetUpdates must be a boolean')
@@ -373,6 +411,7 @@ export function validateProviderUpdate(params: unknown): {
   if (p.currency !== undefined) {
     patch.currency = p.currency === null ? null : validateCurrency(p.currency, 'patch.currency')
   }
+  if (p.balanceSpec !== undefined) patch.balanceSpec = validateBalanceSpec(p.balanceSpec)
   if (p.budget !== undefined) patch.budget = validateBudget(p.budget)
   if (p.models !== undefined) patch.models = validateModels(p.models)
   return { providerId, patch }
@@ -382,12 +421,17 @@ export function validateProviderTest(params: unknown): ProviderTestInput {
   const o = fields(params)
   const out: ProviderTestInput = {}
   if (o.providerId !== undefined) out.providerId = validateProviderId(o.providerId)
+  if (o.presetId !== undefined) {
+    out.presetId = o.presetId === null ? null : validateProviderId(o.presetId, 'presetId')
+  }
+  if (o.baseUrl !== undefined) out.baseUrl = validateHttpUrl(o.baseUrl, 'baseUrl')
   if (o.endpoints !== undefined) out.endpoints = validateEndpoints(o.endpoints, true)
-  if (out.providerId === undefined && out.endpoints === undefined) {
-    throw invalidParams('Either providerId or endpoints must be provided')
+  if (out.providerId === undefined && out.endpoints === undefined && out.baseUrl === undefined) {
+    throw invalidParams('Either providerId, endpoints, or baseUrl must be provided')
   }
   if (o.authKind !== undefined) out.authKind = validateAuthKind(o.authKind)
   if (o.headers !== undefined) out.headers = validateHeaders(o.headers)
+  if (o.balanceSpec !== undefined) out.balanceSpec = validateBalanceSpec(o.balanceSpec)
   if (o.apiKey !== undefined) {
     out.apiKey = o.apiKey === null || o.apiKey === '' ? null : validateApiKeyValue(o.apiKey)
   }
@@ -428,6 +472,31 @@ export function validateProviderSyncApply(params: unknown): ProviderSyncApplyInp
       ids.push(item)
     }
     out.remove = [...new Set(ids)]
+  }
+  return out
+}
+
+export function validateProviderRefreshModels(
+  params: unknown,
+): ProviderRefreshModelsInput | undefined {
+  if (params === undefined || params === null) return undefined
+  const o = fields(params)
+  const out: ProviderRefreshModelsInput = {}
+  if (o.providerIds !== undefined) {
+    if (!Array.isArray(o.providerIds) || o.providerIds.length > PROVIDER_MAX_COUNT) {
+      throw invalidParams(
+        `providerIds must be an array of at most ${PROVIDER_MAX_COUNT} provider ids`,
+      )
+    }
+    const ids: string[] = []
+    for (const item of o.providerIds) {
+      ids.push(validateProviderId(item))
+    }
+    out.providerIds = [...new Set(ids)]
+  }
+  if (o.force !== undefined) {
+    if (typeof o.force !== 'boolean') throw invalidParams('force must be a boolean')
+    out.force = o.force
   }
   return out
 }

@@ -203,8 +203,54 @@ it('reads stored usages after pending writes for those sessions settle', async (
     },
   })
   expect(await store.usages(['s1', 's-missing'])).toEqual({
-    s1: usage,
+    s1: { ...usage, cost: { amount: 0.15, currency: 'USD', source: 'reported' } },
     's-missing': null,
+  })
+  // 缺失协议层费用时通过 worker 通道聚合 turn_end.usage.costUsd 兜底
+  void store.write('s2', {
+    head: { agentId: 'antigravity', acpSessionId: 'acp-2' },
+    session: {
+      title: null,
+      config: [],
+      commands: [],
+      usage: { ...usage, cost: null },
+      subagent: null,
+      context: null,
+      sideChat: null,
+      speed: null,
+      lastRequest: null,
+    },
+    entries: [
+      { pos: 0, entry: { kind: 'user', id: 'u0', content: [{ type: 'text', text: 'hi' }] } },
+      {
+        pos: 1,
+        entry: {
+          kind: 'turn_end',
+          id: 'e1',
+          stopReason: 'end_turn',
+          durationMs: 500,
+          usage: {
+            models: [
+              {
+                model: 'gemini-4-neon',
+                input: 1000,
+                output: 500,
+                cacheRead: 0,
+                cacheWrite: 0,
+                costUsd: 0.32,
+              },
+            ],
+            costUsd: 0.32,
+          },
+        },
+      },
+    ],
+  })
+  expect(await store.usages(['s2'])).toEqual({
+    s2: {
+      ...usage,
+      cost: { amount: 0.32, currency: 'USD', source: 'estimated' },
+    },
   })
   expect(await store.usages([])).toEqual({})
 })
@@ -639,5 +685,24 @@ describe('Transferable 零拷贝辅助与大线程/Blob 回传', () => {
 
     releaseLoad()
     expect((await slowLoad)?.entries).toHaveLength(1)
+  })
+
+  it('rebuilds the derived search index online across writer and reader workers without losing search', async () => {
+    const store = open((data) => inThreadWorker(data, { startDelayMs: 5, sliceRestMs: 0 }))
+    await store.ready
+
+    await store.write('s-keep', change('alpha-searchable-token'))
+    await store.write('s-temp', change('beta-removed-token'))
+    await store.remove(['s-temp'])
+
+    // Trigger reader search first so IndexReads holds an open read-only handle on search-3.db.
+    const before = await store.search(['alpha-searchable-token'])
+    expect(before.candidates.map((c) => c.sessionId)).toEqual(['s-keep'])
+
+    await store.rebuildSearchIndex()
+
+    const after = await store.search(['alpha-searchable-token'])
+    expect(after.candidates.map((c) => c.sessionId)).toEqual(['s-keep'])
+    expect((await store.search(['beta-removed-token'])).candidates).toEqual([])
   })
 })

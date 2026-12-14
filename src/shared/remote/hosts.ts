@@ -96,6 +96,8 @@ export interface KnownHost {
   /** Its X25519 public key, in base64. */
   publicKey: string
   name: string
+  /** Optional OS hostname reported by the host in its latest welcome, separate from custom `name`. */
+  systemName?: string
   /** Optional local display name (alias) shown for this host in this computer's UI. */
   displayName?: string
   platform: Platform
@@ -191,6 +193,11 @@ export type HostConnection =
 
 export interface HostStatus extends KnownHost {
   connection: HostConnection
+}
+
+/** 判断远端主机当前是否处于已连接在线状态（用于「在线电脑」动态筛选）。 */
+export function isHostOnline(connection: HostConnection | null | undefined): boolean {
+  return connection?.state === 'online'
 }
 
 /**
@@ -464,6 +471,106 @@ export function hostDisplayName(host: Pick<KnownHost, 'name' | 'displayName'>): 
 }
 
 /**
+ * Original OS hostname (or reported host name under a legacy local alias) when distinct from the
+ * host's effective UI display name, or null when not renamed.
+ */
+export function hostOriginalName(
+  host: Pick<KnownHost, 'name' | 'displayName' | 'systemName'>,
+): string | null {
+  const shown = hostDisplayName(host)
+  const system = host.systemName?.trim()
+  if (system && system !== shown) return system
+  return host.displayName && host.displayName !== host.name ? host.name : null
+}
+
+/**
+ * Computes the next canonical `remote.name` patch for a paired host from user input:
+ * clears back to `null` (falling back to the host's OS hostname) when blank or equal to
+ * `host.systemName`, and marks `changed` whenever either the canonical name differs or a legacy
+ * local `displayName` override still needs clearing.
+ */
+export function nextRemoteHostName(
+  host: Pick<KnownHost, 'name' | 'displayName' | 'systemName'>,
+  draft: string,
+): { changed: boolean; value: string | null } {
+  const normalized = normalizeHostDisplayName(draft)
+  const system = host.systemName?.trim() || null
+  const value =
+    normalized === null || (system !== null && normalized === system) ? null : normalized
+  const targetName = value ?? system
+  const canonicalDiffers = targetName === null ? true : targetName !== host.name
+  const hasStaleAlias = host.displayName !== undefined
+  return { changed: canonicalDiffers || hasStaleAlias, value }
+}
+
+/** Minimal hosts snapshot needed to resolve a live UI label for any host id. */
+export interface HostLabelSource {
+  self?: Pick<HostsStatus['self'], 'name'> | null
+  hosts?: readonly Pick<KnownHost, 'id' | 'name' | 'displayName'>[] | null
+  kept?: readonly { id: string; name: string }[] | null
+}
+
+/**
+ * Resolves the live UI label for `hostId` from a hosts snapshot:
+ * - When `hostId` is `undefined` (for example, an SSH endpoint or legacy entry without a host id),
+ *   preserves `fallback` without substituting `self.name` or `homeHostId`.
+ * - When `homeHostId` is non-null, a null `hostId` refers to that remote home host itself (such as
+ *   a remote-hosted Bot's `selfTarget` or home-host grant/request) and resolves through
+ *   `homeHostId`'s live `hostDisplayName`.
+ * - When both `hostId` and `homeHostId` are null, resolves this computer's live `self.name`.
+ * - For a non-null effective host id, uses live `hostDisplayName` from `hosts` once loaded,
+ *   falling back to cached `kept` entries only before initial status loads.
+ * - Falls back to `fallback` (trimmed) or `''` when the host is unknown or unnamed.
+ */
+export function resolveHostDisplayLabel(
+  source: HostLabelSource | null | undefined,
+  hostId: string | null | undefined,
+  fallback?: string | null,
+  homeHostId: string | null = null,
+): string {
+  if (hostId === undefined) return fallback?.trim() || ''
+  const effectiveHostId = hostId ?? homeHostId ?? null
+  if (effectiveHostId === null) {
+    const selfName = source?.self?.name?.trim()
+    if (selfName) return selfName
+    return fallback?.trim() || ''
+  }
+  if (Array.isArray(source?.hosts)) {
+    const live = source.hosts.find((entry) => entry.id === effectiveHostId)
+    if (live) {
+      const name = hostDisplayName(live).trim()
+      if (name) return name
+    }
+    return fallback?.trim() || ''
+  }
+  const kept = source?.kept?.find((entry) => entry.id === effectiveHostId)
+  if (kept) {
+    const name = kept.name.trim()
+    if (name) return name
+  }
+  return fallback?.trim() || ''
+}
+
+/**
+ * Returns paired hosts whose effective `hostDisplayName` changed relative to `previous`
+ * (ignoring newly added or removed hosts).
+ */
+export function diffHostDisplayNames(
+  previous: ReadonlyMap<string, string>,
+  current: readonly Pick<KnownHost, 'id' | 'name' | 'displayName'>[],
+): { hostId: string; hostName: string }[] {
+  const renamed: { hostId: string; hostName: string }[] = []
+  for (const host of current) {
+    const nextName = hostDisplayName(host)
+    const prevName = previous.get(host.id)
+    if (prevName !== undefined && prevName !== nextName) {
+      renamed.push({ hostId: host.id, hostName: nextName })
+    }
+  }
+  return renamed
+}
+
+/**
  * Merges `extra` names into `previous` aliases for a host now named `currentName`: drops the
  * current name and duplicates case-insensitively, keeps newest names first up to
  * `MAX_HOST_ALIASES`, and returns undefined when none remain.
@@ -555,6 +662,7 @@ export function parseKnownHost(value: unknown): KnownHost | null {
   const v = value as Record<string, unknown>
   if (typeof v.id !== 'string' || !DEVICE_ID.test(v.id)) return null
   if (!isText(v.publicKey, 64) || !isText(v.name, 256)) return null
+  if (v.systemName !== undefined && !isHostAlias(v.systemName)) return null
   if (v.displayName !== undefined && !isHostDisplayName(v.displayName)) return null
   if (!isText(v.platform, 64) || !isText(v.version, 64)) return null
   if (!isDeviceName(v.deviceName) || !isTime(v.addedAt)) return null
@@ -580,6 +688,7 @@ export function parseKnownHost(value: unknown): KnownHost | null {
     id: v.id,
     publicKey: v.publicKey,
     name: v.name,
+    ...(v.systemName !== undefined ? { systemName: v.systemName } : {}),
     ...(v.displayName !== undefined ? { displayName: v.displayName } : {}),
     platform: v.platform as Platform,
     version: v.version,

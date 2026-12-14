@@ -3,13 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ALREADY_ANSWERED } from '@shared/agent-host'
 import { buildDecisionFallbackMarkdown, type DecisionOption } from '@shared/decision'
-import { pendingRequest } from '@shared/pending-requests'
 import { needsYou } from '@shared/session-groups'
-import type { DecisionEntry, ThreadEntry } from '@shared/thread'
+import type { DecisionEntry, GenUiEntry, ThreadEntry } from '@shared/thread'
 import type { AgentManager } from '../agents'
+import type { SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
+import type { GenUiCreateRequest } from '../genui/tools'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
 import { SessionManager, type SessionEvents } from '../sessions'
@@ -42,7 +42,10 @@ afterEach(async () => {
 
 const log = () => {}
 
-function sampleDecisionRequest(blocking = false): DecisionCreateRequest {
+function sampleDecisionRequest(
+  blocking = false,
+  title = 'Which header density?',
+): DecisionCreateRequest {
   const options: DecisionOption[] = [
     {
       id: 'curr',
@@ -62,13 +65,13 @@ function sampleDecisionRequest(blocking = false): DecisionCreateRequest {
     },
   ]
   return {
-    title: 'Which header density?',
+    title,
     context: 'Compare before we update the rest of the toolbar.',
     options,
     compare: 'swipe',
     blocking,
     fallbackMarkdown: buildDecisionFallbackMarkdown(
-      'Which header density?',
+      title,
       'Compare before we update the rest of the toolbar.',
       options,
       null,
@@ -86,6 +89,17 @@ function sampleDecisionRequest(blocking = false): DecisionCreateRequest {
       },
     ],
     blobs: [{ hash: PNG_HASH, mime: 'image/png', data: new Uint8Array(TINY_PNG) }],
+  }
+}
+
+function sampleBlockingGenUiRequest(): GenUiCreateRequest {
+  return {
+    mode: 'html',
+    title: 'Confirm deployment parameters',
+    interaction: 'blocking',
+    html: '<div>Confirm</div>',
+    state: {},
+    fallbackMarkdown: 'Confirm deployment parameters',
   }
 }
 
@@ -111,9 +125,13 @@ function storeFromDb(db: ThreadDb): ThreadStore {
   } as unknown as ThreadStore
 }
 
-function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb } = {}) {
+function createHarness(
+  opts: { decisionUndoGraceMs?: number; threads?: ThreadDb; steering?: boolean } = {},
+) {
   let seq = 0
   const prompts: { sessionId: string; blocks: unknown[] }[] = []
+  const steers: { sessionId: string; blocks: unknown[] }[] = []
+  const targets = new Map<string, SessionTarget>()
   let promptGate: { resolve: () => void } | null = null
   const prompt = vi.fn(async (sessionId: string, blocks: unknown[]) => {
     prompts.push({ sessionId, blocks })
@@ -122,7 +140,11 @@ function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb 
         promptGate!.resolve = resolve
       })
     }
-    return { stopReason: 'end_turn', tokens: null, models: null }
+    return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+  })
+  const steer = vi.fn(async (sessionId: string, blocks: unknown[]) => {
+    steers.push({ sessionId, blocks })
+    return 'steered' as const
   })
   const cancel = vi.fn(async () => {
     promptGate?.resolve()
@@ -131,10 +153,15 @@ function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb 
   const connection = {
     newSession: async () => ({ sessionId: `acp-${++seq}`, config: [] }),
     prompt,
+    steer,
     cancel,
     deleteSession: async () => {},
-    register: () => {},
-    unregister: () => {},
+    register: (acpId: string, target: SessionTarget) => {
+      targets.set(acpId, target)
+    },
+    unregister: (acpId: string) => {
+      targets.delete(acpId)
+    },
     isClosed: false,
   }
   const runtime = {
@@ -146,7 +173,7 @@ function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb 
   if (!opts.threads) dbs.push(threads)
   const threadStore = storeFromDb(threads)
 
-  const attention: unknown[] = []
+  const waitingSnapshots: Record<string, string[]>[] = []
   const sessions = new SessionManager({
     platform: 'darwin',
     agents: {
@@ -160,7 +187,10 @@ function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb 
       sessionsChanged: () => {},
       restoreConfig: (_agentId: string, config: unknown[]) => config,
       status: () => ({
-        capabilities: { prompt: { image: false, audio: false, embeddedContext: false } },
+        capabilities: {
+          steering: opts.steering ?? false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
         limits: [],
       }),
       whileOpening: (_agentId: string, start: Promise<unknown>) => start,
@@ -182,15 +212,15 @@ function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb 
     git: () => null,
     events: new Proxy(
       {
-        attention: (...args: unknown[]) => {
-          attention.push(args)
+        waiting: (map: Record<string, string[]>) => {
+          waitingSnapshots.push(structuredClone(map))
         },
       },
       { get: (target, prop) => Reflect.get(target, prop) ?? (() => {}) },
     ) as unknown as SessionEvents,
     settings: () => ({ startModes: {} }) as never,
     timings: {
-      decisionUndoGraceMs: opts.decisionUndoGraceMs ?? 40,
+      decisionUndoGraceMs: opts.decisionUndoGraceMs ?? 25,
       checkpointMs: 5,
     },
   })
@@ -200,9 +230,9 @@ function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb 
     sessions,
     threads,
     prompts,
-    prompt,
-    cancel,
-    attention,
+    steers,
+    targets,
+    waitingSnapshots,
     holdPrompts() {
       promptGate = { resolve: () => {} }
     },
@@ -214,179 +244,285 @@ function createHarness(opts: { decisionUndoGraceMs?: number; threads?: ThreadDb 
   }
 }
 
-describe('SessionManager decision lifecycle', () => {
-  it('tracks non-blocking decisions in permissionCount, sessions.requests (with PNG bytes), and cold reload', async () => {
+describe('SessionManager decision waiting & queue settlement', () => {
+  it('withdraws non-blocking waiting decision cards when the user manually sends a message and keeps permissionCount zero across cold reload', async () => {
     const h = createHarness()
     await h.sessions.load()
     const created = await h.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
-    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Propose header options' }])
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Propose options' }])
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
 
-    const dec = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false))
-    expect(dec).not.toBeNull()
-    expect(dec!.version).toBe(1)
+    const first = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'First'))!
+    const second = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Second'))!
+    expect(h.sessions.summary(created.id).permissionCount).toBe(2)
+    expect(needsYou(h.sessions.summary(created.id))).toBe(true)
 
-    const summary = h.sessions.summary(created.id)
-    expect(summary.permissionCount).toBe(1)
-    expect(needsYou(summary)).toBe(true)
+    // User manually types and sends through the composer (`queue`) instead of clicking the cards.
+    h.holdPrompts()
+    await h.sessions.queue(created.id, [{ type: 'text', text: 'Pick option 1 and implement' }])
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(2))
 
-    const reqs = await h.sessions.requests(created.id, 'inline')
-    expect(reqs.entries).toHaveLength(1)
-    const entry = reqs.entries[0] as DecisionEntry
-    expect(pendingRequest(entry)).toEqual({
-      kind: 'decision',
-      entryId: dec!.entryId,
-      title: 'Which header density?',
-      optionCount: 2,
-    })
-    const firstImg = entry.fallbackImages?.[0]?.image
-    expect(firstImg && firstImg.kind === 'image' && 'data' in firstImg ? firstImg.data : null).toBe(
-      TINY_PNG.toString('base64'),
-    )
+    // Immediately while running, the waiting badge and pending requests are cleared.
+    const runningSummary = h.sessions.summary(created.id)
+    expect(runningSummary.status).toBe('running')
+    expect(runningSummary.permissionCount).toBe(0)
+    expect(runningSummary.attention).not.toBe('permission')
+    expect(needsYou(runningSummary)).toBe(false)
+    expect((await h.sessions.requests(created.id)).entries).toEqual([])
+    expect(h.waitingSnapshots.at(-1)?.[created.id]).toBeUndefined()
 
-    // Shutdown and flush, then reload into a fresh SessionManager (cold record, not live).
+    h.releasePrompt()
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
+
+    const opened = await h.sessions.open(created.id)
+    const entry1 = opened.entries.find((e) => e.id === first.entryId) as DecisionEntry
+    const entry2 = opened.entries.find((e) => e.id === second.entryId) as DecisionEntry
+    expect(entry1.status).toBe('withdrawn')
+    expect(entry2.status).toBe('withdrawn')
+
+    // Cold reload preserves permissionCount === 0 and no lingering pending decision requests.
     h.sessions.shutdown()
     await h.sessions.flush()
     const cold = createHarness({ threads: h.threads })
     await cold.sessions.load()
-    expect(cold.sessions.summary(created.id).permissionCount).toBe(1)
-    const coldReqs = await cold.sessions.requests(created.id)
-    expect(coldReqs.entries).toHaveLength(1)
-    expect(pendingRequest(coldReqs.entries[0]!)).toMatchObject({
-      kind: 'decision',
-      entryId: dec!.entryId,
-    })
+    expect(cold.sessions.summary(created.id).permissionCount).toBe(0)
+    expect(needsYou(cold.sessions.summary(created.id))).toBe(false)
+    expect((await cold.sessions.requests(created.id)).entries).toEqual([])
   })
 
-  it('enforces first-answer-wins, silent undo within grace window, and hold-on undo after dispatch', async () => {
-    const h = createHarness({ decisionUndoGraceMs: 50 })
+  it('keeps unrelated waiting decisions intact when another decision answer or undo wakes the session', async () => {
+    const h = createHarness({ decisionUndoGraceMs: 20 })
     await h.sessions.load()
     const created = await h.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
-    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Show me options' }])
-    await vi.waitFor(() => {
-      expect(h.prompts).toHaveLength(1)
-      expect(h.sessions.summary(created.id).status).toBe('ready')
-    })
-    h.prompts.length = 0
-    const dec = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false))!
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Ask two decisions' }])
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
 
-    // Answer and immediately undo within the grace window: nothing is sent to the agent.
-    await h.sessions.answerDecision({
-      sessionId: created.id,
-      entryId: dec.entryId,
-      kind: 'pick',
-      optionId: 'compact',
-      note: 'Use subtle divider',
-    })
-    expect(h.sessions.summary(created.id).permissionCount).toBe(0)
-    expect(h.prompts).toHaveLength(0)
-
-    const silentUndo = await h.sessions.undoDecision(created.id, dec.entryId)
-    expect(silentUndo).toEqual({ dispatched: false })
-    expect(h.sessions.summary(created.id).permissionCount).toBe(1)
-
-    // Wait past the grace window to confirm the cancelled dispatch never fires.
-    await new Promise((r) => setTimeout(r, 80))
-    expect(h.prompts).toHaveLength(0)
-
-    // Answer again and let the grace window expire: wakes the session with FromKettuEvent.
-    await h.sessions.answerDecision({
-      sessionId: created.id,
-      entryId: dec.entryId,
-      kind: 'pick',
-      optionId: 'compact',
-      note: 'Keep it crisp',
-    })
-
-    // Second answer elsewhere is refused with ALREADY_ANSWERED.
-    await expect(
-      h.sessions.answerDecision({
-        sessionId: created.id,
-        entryId: dec.entryId,
-        kind: 'none',
-      }),
-    ).rejects.toMatchObject({
-      code: 'not_found',
-      data: { reason: ALREADY_ANSWERED },
-    })
-
-    await vi.waitFor(() => expect(h.prompts).toHaveLength(1))
-    const firstText = (h.prompts[0]!.blocks[0] as { text: string }).text
-    expect(firstText).toContain('A · Compact header')
-    expect(firstText).toContain('Switch header to compact spacing')
-    expect(firstText).toContain('Keep it crisp')
-
-    // The thread records a FromKettuEvent decision_answer entry.
-    const snapAfterPick = await h.sessions.open(created.id)
-    const answerMsg = snapAfterPick.entries.find(
-      (e): e is Extract<ThreadEntry, { kind: 'user' }> =>
-        e.kind === 'user' && e.from?.event?.kind === 'decision_answer',
-    )
-    expect(answerMsg?.from?.event).toMatchObject({
-      kind: 'decision_answer',
-      decisionId: dec.entryId,
-      answer: 'pick',
-      optionId: 'compact',
-      note: 'Keep it crisp',
-    })
-
-    // Undo AFTER dispatch sends "Hold on: the user undid the last choice" and reopens the card.
-    const lateUndo = await h.sessions.undoDecision(created.id, dec.entryId)
-    expect(lateUndo).toEqual({ dispatched: true })
-    await vi.waitFor(() => expect(h.prompts).toHaveLength(2))
-    const undoText = (h.prompts[1]!.blocks[0] as { text: string }).text
-    expect(undoText).toContain('Hold on: the user undid the last choice')
-    expect(h.sessions.summary(created.id).permissionCount).toBe(1)
-  })
-
-  it('queues decision answers behind an active turn, cancels only blocking decisions on stop, and withdraws on archive', async () => {
-    const h = createHarness({ decisionUndoGraceMs: 10 })
-    await h.sessions.load()
-    const created = await h.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
-
-    // Start a running turn and hold it open.
-    h.holdPrompts()
-    const turnPromise = h.sessions.prompt(created.id, [{ type: 'text', text: 'Work on step 1' }])
-    await vi.waitFor(() => expect(h.prompts).toHaveLength(1))
-
-    // Post one blocking decision and one non-blocking decision while the turn is running.
-    const blocking = h.sessions.decisionCreated(created.id, sampleDecisionRequest(true))!
-    const nonBlocking = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false))!
+    const d1 = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Card 1'))!
+    const d2 = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Card 2'))!
     expect(h.sessions.summary(created.id).permissionCount).toBe(2)
 
-    // Stopping the turn cancels ONLY the blocking decision; the non-blocking one stays waiting.
-    await h.sessions.cancel(created.id)
-    await turnPromise.catch(() => {})
-    const blockingOutcome = await blocking.answer
-    expect(blockingOutcome).toEqual({ kind: 'ended' })
+    await h.sessions.answerDecision({
+      sessionId: created.id,
+      entryId: d1.entryId,
+      kind: 'pick',
+      optionId: 'compact',
+    })
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(2))
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
 
-    const opened = await h.sessions.open(created.id)
-    const blockingEntry = opened.entries.find((e) => e.id === blocking.entryId) as DecisionEntry
-    const nonBlockingEntry = opened.entries.find(
-      (e) => e.id === nonBlocking.entryId,
-    ) as DecisionEntry
-    expect(blockingEntry.status).toBe('expired')
-    expect(nonBlockingEntry.status).toBe('waiting')
+    // Answering d1 runs a Kettu turn (not a manual user turn) so d2 remains waiting.
+    expect(h.sessions.summary(created.id).permissionCount).toBe(1)
+    const afterAnswer = await h.sessions.open(created.id)
+    expect((afterAnswer.entries.find((e) => e.id === d2.entryId) as DecisionEntry).status).toBe(
+      'waiting',
+    )
+
+    // Undoing d1 after dispatch reopens d1 and runs a Kettu undo turn without clearing d1 or d2.
+    await h.sessions.undoDecision(created.id, d1.entryId)
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(3))
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
+
+    expect(h.sessions.summary(created.id).permissionCount).toBe(2)
+    const afterUndo = await h.sessions.open(created.id)
+    expect((afterUndo.entries.find((e) => e.id === d1.entryId) as DecisionEntry).status).toBe(
+      'waiting',
+    )
+    expect((afterUndo.entries.find((e) => e.id === d2.entryId) as DecisionEntry).status).toBe(
+      'waiting',
+    )
+  })
+
+  it('drops stale queued decision answers when a decision is updated to v2 or withdrawn', async () => {
+    const h = createHarness({ decisionUndoGraceMs: 15 })
+    await h.sessions.load()
+    const created = await h.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+
+    // Hold turn 1 open, create d1 (v1), answer d1 so its decision_answer queues behind turn 1.
+    h.holdPrompts()
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Turn 1' }])
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1))
+
+    const d1 = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Card v1'))!
+    const d2 = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Card 2'))!
+
+    await h.sessions.answerDecision({
+      sessionId: created.id,
+      entryId: d1.entryId,
+      kind: 'none',
+    })
+    await h.sessions.answerDecision({
+      sessionId: created.id,
+      entryId: d2.entryId,
+      kind: 'pick',
+      optionId: 'compact',
+    })
+    // Also queue a normal user message so we verify unrelated queue items stay untouched.
+    await h.sessions.queue(created.id, [{ type: 'text', text: 'Follow-up after turn 1' }])
+
+    await vi.waitFor(async () => {
+      const opened = await h.sessions.open(created.id)
+      const events = opened.session.queue.map((q) => q.from?.event?.kind ?? 'user')
+      expect(events).toContain('decision_answer')
+      expect(opened.session.queue).toHaveLength(3)
+    })
+
+    // Updating d1 to v2 drops d1's stale v1 answer; withdrawing d2 drops d2's queued answer.
+    const v2 = h.sessions.decisionUpdated(
+      created.id,
+      d1.entryId,
+      sampleDecisionRequest(false, 'Card v2'),
+    )
+    expect(v2?.version).toBe(2)
+    h.sessions.decisionWithdrawn(created.id, d2.entryId)
+
+    const beforeRelease = await h.sessions.open(created.id)
+    expect(beforeRelease.session.queue).toHaveLength(1)
+    expect(beforeRelease.session.queue[0]?.from).toBeUndefined()
+
+    // Releasing turn 1 runs ONLY the user follow-up (no ghost v1 answer turn), which also
+    // supersedes d1 (v2) because it is a manual user turn.
+    h.releasePrompt()
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(2))
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
+
+    expect((h.prompts[1]!.blocks[0] as { text: string }).text).toBe('Follow-up after turn 1')
+    expect(h.sessions.summary(created.id).permissionCount).toBe(0)
+  })
+
+  it('withdraws non-blocking waiting decision cards when auto-steering a user follow-up during background wait', async () => {
+    const h = createHarness({ steering: true })
+    await h.sessions.load()
+    const created = await h.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+
+    h.holdPrompts()
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Start background task' }])
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1))
+
+    // Put the running turn into idle background wait (`waitingBackground: true`).
+    const target = [...h.targets.values()][0]!
+    target.apply({ patches: [], effects: [{ kind: 'waitingBackground', waiting: true }] })
+    const dec = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Bg card'))!
     expect(h.sessions.summary(created.id).permissionCount).toBe(1)
 
-    // Updating the non-blocking decision bumps version to v2 and keeps v1 in history.
-    const v2 = h.sessions.decisionUpdated(created.id, nonBlocking.entryId, {
-      ...sampleDecisionRequest(false),
-      title: 'Which header density? (v2)',
-    })
-    expect(v2?.version).toBe(2)
-    const afterV2 = (await h.sessions.open(created.id)).entries.find(
-      (e) => e.id === nonBlocking.entryId,
-    ) as DecisionEntry
-    expect(afterV2.version).toBe(2)
-    expect(afterV2.history).toHaveLength(1)
-    expect(afterV2.history?.[0]?.version).toBe(1)
-
-    // Archiving withdraws any remaining waiting decision cards.
-    await h.sessions.archive(created.id, true)
-    const afterArchive = (await h.sessions.open(created.id)).entries.find(
-      (e) => e.id === nonBlocking.entryId,
-    ) as DecisionEntry
-    expect(afterArchive.status).toBe('withdrawn')
+    // User sends a follow-up while waiting on background work -> tryAutoSteer runs.
+    const queued = await h.sessions.queue(created.id, [{ type: 'text', text: 'Go with compact' }])
+    expect(queued.itemId).toBeNull()
+    expect(h.steers).toHaveLength(1)
     expect(h.sessions.summary(created.id).permissionCount).toBe(0)
+    expect(needsYou(h.sessions.summary(created.id))).toBe(false)
+
+    const opened = await h.sessions.open(created.id)
+    expect((opened.entries.find((e) => e.id === dec.entryId) as DecisionEntry).status).toBe(
+      'withdrawn',
+    )
+
+    h.releasePrompt()
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
+  })
+
+  it('settles blocking & non-blocking decisions and blocking GenUI on user steer, while non-user steer preserves non-blocking decisions', async () => {
+    const h = createHarness({ steering: true })
+    await h.sessions.load()
+    const created = await h.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+
+    h.holdPrompts()
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Run turn' }])
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1))
+
+    // 1. Non-user (kettu) steer settles blocking decision & blocking GenUI, keeping non-blocking decision.
+    const block1 = h.sessions.decisionCreated(created.id, sampleDecisionRequest(true, 'Block 1'))!
+    const async1 = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Async 1'))!
+    const genui1 = h.sessions.genuiCreated(created.id, sampleBlockingGenUiRequest(), 60_000)!
+    expect(h.sessions.summary(created.id).status).toBe('awaiting_permission')
+    expect(h.sessions.summary(created.id).permissionCount).toBe(3)
+
+    const kettuQueued = await h.sessions.queue(
+      created.id,
+      [{ type: 'text', text: 'System notice' }],
+      undefined,
+      undefined,
+      undefined,
+      { kettu: true },
+    )
+    expect(kettuQueued.itemId).not.toBeNull()
+    await h.sessions.steer(created.id, kettuQueued.itemId!)
+
+    expect(await block1.answer).toEqual({ kind: 'withdrawn' })
+    expect(await genui1.answer).toEqual({ kind: 'dismissed' })
+    expect(h.sessions.summary(created.id).status).toBe('running')
+    expect(h.sessions.summary(created.id).permissionCount).toBe(1)
+
+    // 2. Manual user steer settles blocking decision, blocking GenUI, AND the remaining non-blocking decision.
+    const block2 = h.sessions.decisionCreated(created.id, sampleDecisionRequest(true, 'Block 2'))!
+    const genui2 = h.sessions.genuiCreated(created.id, sampleBlockingGenUiRequest(), 60_000)!
+    expect(h.sessions.summary(created.id).status).toBe('awaiting_permission')
+    expect(h.sessions.summary(created.id).permissionCount).toBe(3)
+
+    const userQueued = await h.sessions.queue(created.id, [
+      { type: 'text', text: 'Skip all cards and proceed' },
+    ])
+    expect(userQueued.itemId).not.toBeNull()
+    await h.sessions.steer(created.id, userQueued.itemId!)
+
+    expect(await block2.answer).toEqual({ kind: 'withdrawn' })
+    expect(await genui2.answer).toEqual({ kind: 'dismissed' })
+    expect(h.sessions.summary(created.id).status).toBe('running')
+    expect(h.sessions.summary(created.id).permissionCount).toBe(0)
+    expect(needsYou(h.sessions.summary(created.id))).toBe(false)
+
+    const opened = await h.sessions.open(created.id)
+    const findEntry = (id: string): ThreadEntry | undefined =>
+      opened.entries.find((e) => e.id === id)
+    expect((findEntry(async1.entryId) as DecisionEntry).status).toBe('withdrawn')
+    expect((findEntry(block2.entryId) as DecisionEntry).status).toBe('withdrawn')
+    expect((findEntry(genui2.entryId) as GenUiEntry).status).toBe('dismissed')
+
+    h.releasePrompt()
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
+  })
+
+  it('drops a queued decision_undo prompt when the user manually steers past the reopened card', async () => {
+    const h = createHarness({ decisionUndoGraceMs: 15, steering: true })
+    await h.sessions.load()
+    const created = await h.sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+
+    await h.sessions.prompt(created.id, [{ type: 'text', text: 'Turn 1' }])
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
+
+    const dec = h.sessions.decisionCreated(created.id, sampleDecisionRequest(false, 'Card'))!
+    h.holdPrompts()
+    await h.sessions.answerDecision({
+      sessionId: created.id,
+      entryId: dec.entryId,
+      kind: 'pick',
+      optionId: 'compact',
+    })
+    // Wait until the dispatched answer starts Turn 2 (held open).
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(2))
+
+    // Undo after dispatch reopens the card and queues a `decision_undo` behind Turn 2.
+    const undone = await h.sessions.undoDecision(created.id, dec.entryId)
+    expect(undone).toEqual({ dispatched: true })
+    expect(h.sessions.summary(created.id).permissionCount).toBe(1)
+
+    // User manually queues and steers a direct override while Turn 2 is still running.
+    const userQueued = await h.sessions.queue(created.id, [
+      { type: 'text', text: 'Actually keep compact and move on' },
+    ])
+    expect(userQueued.itemId).not.toBeNull()
+    await h.sessions.steer(created.id, userQueued.itemId!)
+
+    expect(h.sessions.summary(created.id).permissionCount).toBe(0)
+    const afterSteer = await h.sessions.open(created.id)
+    expect(afterSteer.session.queue).toEqual([])
+    expect((afterSteer.entries.find((e) => e.id === dec.entryId) as DecisionEntry).status).toBe(
+      'withdrawn',
+    )
+
+    // Releasing Turn 2 must NOT run the dropped `decision_undo` turn.
+    h.releasePrompt()
+    await vi.waitFor(() => expect(h.sessions.summary(created.id).status).toBe('ready'))
+    expect(h.prompts).toHaveLength(2)
+    expect(h.sessions.summary(created.id).error).toBeUndefined()
   })
 })

@@ -25,12 +25,15 @@ export function CacheNotice({
   estimate,
   used,
   onDismiss,
+  onDisable,
 }: {
   /** The expiry is the provider's documented minimum, not the agent's own. */
   estimate: boolean
   /** The context the message reads again. */
   used: number
   onDismiss: () => void
+  /** Permanently turns off the above-composer cache expiration reminder banner. */
+  onDisable?: () => void
 }) {
   const { t } = useTranslation(['composer', 'common'])
   const tokenUnit = useTokenUnit()
@@ -51,6 +54,13 @@ export function CacheNotice({
             tokens: tokens(used, tokenUnit),
           })}
         </p>
+        {onDisable && (
+          <div className="kettu-cache-notice__actions">
+            <Button variant="ghost" size="xs" onClick={onDisable}>
+              {t('usage.cache.dontShowAgain')}
+            </Button>
+          </div>
+        )}
       </div>
       <Button
         variant="ghost"
@@ -235,6 +245,57 @@ export function ProviderDownNotice({
       <Button
         variant="ghost"
         size="icon-xs"
+        aria-label={t('common:actions.dismiss')}
+        onClick={onDismiss}
+      >
+        <Glyph icon={Cancel01Icon} />
+      </Button>
+    </motion.div>
+  )
+}
+
+/**
+ * Gemini CLI 拒绝在未信任目录切换特权权限模式时显示在输入框上方，提供一键写入
+ * `trustedFolders.json` 并重连切换权限模式的入口。
+ */
+export function GeminiFolderTrustNotice({
+  folderName,
+  modeName,
+  busy = false,
+  onTrust,
+  onDismiss,
+}: {
+  folderName: string
+  modeName: string
+  busy?: boolean
+  onTrust: () => void
+  onDismiss: () => void
+}) {
+  const { t } = useTranslation(['composer', 'common'])
+  return (
+    <motion.div
+      role="alert"
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={fadeExit}
+      transition={glide}
+      className="kettu-cache-notice kmp-switch"
+      data-tone="warn"
+    >
+      <Glyph icon={Alert02Icon} className="mt-0.5 size-4 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <b>{t('geminiTrust.title')}</b>
+        <p>{t('geminiTrust.body', { folder: folderName, mode: modeName })}</p>
+        <div className="kmp-actions">
+          <Button variant="ghost" size="xs" disabled={busy} onClick={onTrust}>
+            {busy ? t('geminiTrust.busy') : t('geminiTrust.action')}
+          </Button>
+        </div>
+      </div>
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        disabled={busy}
         aria-label={t('common:actions.dismiss')}
         onClick={onDismiss}
       >

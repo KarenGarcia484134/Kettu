@@ -70,6 +70,13 @@ export const TOOL_DIGESTS_FEATURE = 'tool-digests'
 export const TOOL_OUTPUT_APPEND_FEATURE = 'tool-output-append'
 
 /**
+ * Structured diff hunk capability: clients advertising this in `hello.features` natively consume
+ * single-hunk inline (`oldStart`/`newStart`/`atStart`/`atEnd`) and multi-hunk (`hunks`) diffs.
+ * Legacy clients without this feature receive transparently expanded plain diffs from the host.
+ */
+export const STRUCTURED_DIFF_FEATURE = 'structured-diff'
+
+/**
  * The welcome's feature of a host that reads its load: `host.load.watch` and `host.load.unwatch`.
  * An older host has neither.
  */
@@ -80,6 +87,21 @@ export const LOAD_FEATURE = 'load'
  * 拉取指定修订号之后的增量变更与删除列表，并配合实时事件中的 `rev` 持续推进修订号。
  */
 export const SESSION_LIST_DELTA_FEATURE = 'session-list-delta'
+
+/**
+ * Lazy archived session loading capability: hosts advertising this in `welcome.features` accept
+ * `excludeArchived` on `sessions.list` and serve `sessions.listArchived`, `sessions.archivedStats`,
+ * and `sessions.summary` for on-demand hydration and aggregate counts.
+ */
+export const ARCHIVED_SESSIONS_LAZY_FEATURE = 'archived-sessions-lazy'
+
+/**
+ * Explicit device list polling capability: hosts advertise this in `welcome.features` to indicate
+ * support for `devices.watchList` / `devices.unwatchList`, and clients advertising it in
+ * `hello.features` only trigger periodic device discovery while actively watching the list.
+ * Legacy clients omitting it keep polling while their device port is open.
+ */
+export const DEVICE_LIST_WATCH_FEATURE = 'device-list-watch'
 
 /**
  * The welcome's feature of a host whose `sessions.create` enforces `scope` and records `bot`

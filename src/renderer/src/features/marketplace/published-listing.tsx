@@ -38,6 +38,7 @@ import {
   useRelist,
   type FolderChoice,
 } from './published-hooks'
+import { FindingsList } from './published-findings'
 import { previewItem } from './published-keys'
 import { MoreMenu } from './published'
 import {
@@ -63,6 +64,7 @@ function kindLabelFor(
   if (kind === 'skill') return t('kind.skill')
   if (kind === 'workflow') return t('kind.workflow')
   if (kind === 'mcp-server') return t('kind.mcp')
+  if (kind === 'theme') return t('kind.theme')
   return t('kind.plugin')
 }
 
@@ -251,6 +253,18 @@ function ListingDetail({
         </div>
       )}
 
+      {heldVer && !listing.takenDown && (heldVer.findings?.length ?? 0) > 0 && (
+        <div className="mx-note mx-note--findings" data-tone="warn" role="status">
+          <Icon icon={Alert02Icon} size={15} />
+          <div className="mx-note__body">
+            <span className="mx-note__text">
+              {t('published.review.heldFindingsTitle', { version: heldVer.version })}
+            </span>
+            <FindingsList findings={heldVer.findings!} />
+          </div>
+        </div>
+      )}
+
       <div className="mx-cols">
         <div className="mx-main">
           {counted && (
@@ -326,7 +340,7 @@ function ListingDetail({
                 <Icon icon={PencilEdit02Icon} size={14} />
                 <span>{t('redesign.listing.changeWhoCanFind')}</span>
               </button>
-              {listing.visibility !== 'private' && !listing.takenDown && (
+              {listing.visibility !== 'private' && !listing.takenDown && !closed && (
                 <button
                   type="button"
                   onClick={() =>
@@ -497,6 +511,10 @@ function ListingVersionRow({
     detailParts.push(t('redesign.listing.replacedBy', { version: replacedBy }))
   }
 
+  const showPrivateFindings =
+    live && listing.visibility === 'private' && (version.findings?.length ?? 0) > 0
+  const showReviewFindings = (held || refused) && (version.findings?.length ?? 0) > 0
+
   return (
     <div
       className="mx-row"
@@ -529,6 +547,13 @@ function ListingVersionRow({
           )}
         </b>
         {detailParts.length > 0 && <small data-selectable="">{detailParts.join(' · ')}</small>}
+        {showReviewFindings && <FindingsList findings={version.findings!} compact />}
+        {showPrivateFindings && (
+          <div className="mx-findings-hint">
+            <small>{t('published.review.privateFindingsNote')}</small>
+            <FindingsList findings={version.findings!} compact />
+          </div>
+        )}
       </div>
       <div className="mx-row__end">
         {refused && (
@@ -588,6 +613,8 @@ function checkText(
       }
     case 'package':
     case 'remote':
+    case 'scan':
+    case 'review':
       return {
         title: t(`published.checks.${check.check}.title`),
         detail: skipped

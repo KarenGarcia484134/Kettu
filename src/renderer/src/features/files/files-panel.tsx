@@ -33,10 +33,15 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useDefaultLayout } from 'react-resizable-panels'
 import { useShallow } from 'zustand/react/shallow'
-import type { FileSearch } from '@shared/files'
+import {
+  initialFilesNarrowDrawerOpen,
+  nextFilesDrawerOpenOnWidthChange,
+  type FileSearch,
+} from '@shared/files'
 import type { ChangeStatus } from '@shared/git'
 import type { ThreadState } from '@shared/thread'
 import { onAppEvent } from '@renderer/app/events'
+import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import {
   DropdownMenu,
@@ -99,6 +104,7 @@ import { FilePreview, Lines } from './file-preview'
 import { FileReviewDock } from './file-review-dock'
 import { FileTabBar } from './file-tabbar'
 import { FileTree, type TreeEdit } from './file-tree'
+import { FileIconProjectContext } from './file-refs'
 import { FileTypeIcon } from './file-type-icon'
 import { mentionPaths } from './mention-lines'
 import {
@@ -150,7 +156,11 @@ interface FilesPanelProps {
  * auto-dismisses when clicking file content, blank space, or switching tabs).
  */
 export default function FilesPanel(props: FilesPanelProps) {
-  return <FilesWorkspace key={`${props.panel}\0${props.projectPath}`} {...props} />
+  return (
+    <FileIconProjectContext value={props.projectPath}>
+      <FilesWorkspace key={`${props.panel}\0${props.projectPath}`} {...props} />
+    </FileIconProjectContext>
+  )
 }
 
 const turnPathKeys = new WeakMap<ThreadState, Map<string, string>>()
@@ -226,20 +236,35 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
   const hasOpenFiles = fileTabs.length > 0
 
   const [railPref, setRailPref] = useState<boolean | null>(() => columnOf(columnKey).railOpen)
-  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(() => initialFilesNarrowDrawerOpen(hasOpenFiles))
+  const [prevHasOpenFiles, setPrevHasOpenFiles] = useState(hasOpenFiles)
 
   const wsRef = useRef<HTMLDivElement>(null)
   const [wide, setWide] = useState(true)
   const prevWideRef = useRef<boolean | null>(null)
 
+  if (prevHasOpenFiles !== hasOpenFiles) {
+    setPrevHasOpenFiles(hasOpenFiles)
+    if (hasOpenFiles && drawerOpen) setDrawerOpen(false)
+  }
+
+  const railOpen = wide ? (railPref ?? !hasOpenFiles) : drawerOpen
+
   const syncWidth = useEffectEvent((nextWide: boolean) => {
     const prevWide = prevWideRef.current
     prevWideRef.current = nextWide
     setWide(nextWide)
+    const nextDrawerOpen = nextFilesDrawerOpenOnWidthChange({
+      prevWide,
+      nextWide,
+      drawerOpen,
+      railOpen,
+      hasOpenFiles,
+    })
+    if (nextDrawerOpen !== drawerOpen) setDrawerOpen(nextDrawerOpen)
     if (prevWide === null || prevWide === nextWide) return
     if (nextWide) {
       if (drawerOpen) {
-        setDrawerOpen(false)
         setRailPref(true)
         saveColumn(columnKey, { railOpen: true })
       } else if (hasOpenFiles && railPref === true) {
@@ -248,8 +273,6 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
         setRailPref(null)
         saveColumn(columnKey, { railOpen: null })
       }
-    } else {
-      setDrawerOpen(false)
     }
   })
 
@@ -261,12 +284,17 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
       syncWidth(el.clientWidth >= WIDE_WORKSPACE_PX)
     }
     check()
-    const observer = new ResizeObserver(check)
+    const resizeDefer = createShellResizeDeferrer(el, check)
+    const observer = new ResizeObserver(() => {
+      if (resizeDefer.defer()) return
+      check()
+    })
     observer.observe(el)
-    return () => observer.disconnect()
+    return () => {
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
   }, [])
-
-  const railOpen = wide ? (railPref ?? !hasOpenFiles) : drawerOpen
 
   const toggleRail = () => {
     if (wide) {
@@ -636,9 +664,22 @@ function FilesRail({
   const primaryBare = useFilesStore((s) => {
     const files = s.byProject[projectPath]
     if (!files || files.error) return false
-    const { paths, folders, ignored, ignoredFolders } = files
-    return paths.length + folders.length + ignored.length + ignoredFolders.length === 0
+    const { paths, folders, ignored, ignoredFolders, externalSymlinks } = files
+    return (
+      paths.length +
+        folders.length +
+        ignored.length +
+        ignoredFolders.length +
+        externalSymlinks.length ===
+      0
+    )
   })
+  const hasIgnored = useFilesStore((s) =>
+    roots.some((root) => {
+      const files = s.byProject[root.path]
+      return !!files && files.ignored.length + files.ignoredFolders.length > 0
+    }),
+  )
   const bare = !multiRoot && primaryBare && edit === null
   const listed = useFilesStore((s) => !!s.byProject[projectPath] && !s.byProject[projectPath].error)
 
@@ -744,7 +785,7 @@ function FilesRail({
                       {t('panel.openInEditor')}
                     </DropdownMenuItem>
                   )}
-                  {isRepo && !bare && (
+                  {(isRepo || hasIgnored) && !bare && (
                     <>
                       <DropdownMenuSeparator />
                       <DropdownMenuCheckboxItem
@@ -1284,7 +1325,7 @@ function FileRow({
       style={{ paddingLeft: 8 }}
       className="kp-node"
     >
-      <FileTypeIcon path={path} className="size-4" />
+      <FileTypeIcon path={path} projectPath={targetRoot ?? projectPath} className="size-4" />
       <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
         <span className="max-w-full shrink-0 truncate text-primary">
           {[...path.slice(nameStart)].map((char, i) =>
@@ -1411,7 +1452,7 @@ function SearchResults({
             const title = multiRoot ? `${row.root.label}/${row.path}` : row.path
             return (
               <div key={`f:${row.root.path}\0${row.path}`} title={title} className="kp-node__group">
-                <FileTypeIcon path={row.path} className="size-4" />
+                <FileTypeIcon path={row.path} projectPath={row.root.path} className="size-4" />
                 <span className="min-w-0 flex-1 truncate">{row.path}</span>
                 {multiRoot && (
                   <span className="shrink-0 pl-2 text-caption font-normal text-disabled">

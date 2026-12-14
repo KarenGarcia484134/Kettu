@@ -7,7 +7,7 @@ export interface ModelRating {
   cost: number
 }
 
-const FAMILIES: [RegExp, ModelRating][] = [
+const FAMILIES: readonly [RegExp, ModelRating][] = [
   [/fable/i, { speed: 1, quality: 5, cost: 5 }],
   [/opus/i, { speed: 2, quality: 5, cost: 4 }],
   [/sonnet/i, { speed: 4, quality: 4, cost: 3 }],
@@ -16,27 +16,35 @@ const FAMILIES: [RegExp, ModelRating][] = [
   [/astra/i, { speed: 1, quality: 5, cost: 5 }],
   [/terra/i, { speed: 3, quality: 4, cost: 3 }],
   [/luna/i, { speed: 5, quality: 3, cost: 2 }],
-  // A vendor's fast tier, such as DeepSeek or Gemini Flash, before the vendor's own row.
-  [/flash|lite|turbo/i, { speed: 5, quality: 3, cost: 1 }],
-  // Gemini 4 系列模型分级，使用非字母数字边界避免误匹配包含子串的其他模型名，并置于 /gemini/i 兜底规则之前。
-  [/(?:^|[^a-z0-9])neon(?:$|[^a-z0-9])/i, { speed: 2, quality: 5, cost: 4 }],
-  [/(?:^|[^a-z0-9])carbon(?:$|[^a-z0-9])/i, { speed: 3, quality: 4, cost: 3 }],
-  [/(?:^|[^a-z0-9])argon(?:$|[^a-z0-9])/i, { speed: 4, quality: 4, cost: 2 }],
-  [/(?:^|[^a-z0-9])hydrogen(?:$|[^a-z0-9])/i, { speed: 5, quality: 3, cost: 1 }],
-  // Before the mini row, which their names contain.
-  [/gemini/i, { speed: 3, quality: 5, cost: 3 }],
+  [/deepseek.*(?:reasoner|r1)/i, { speed: 2, quality: 4, cost: 1 }],
+  [/deepseek.*(?:chat|v3)/i, { speed: 4, quality: 3, cost: 1 }],
+  [/kimi.*turbo/i, { speed: 5, quality: 4, cost: 3 }],
+  [/kimi|\bk2\b/i, { speed: 3, quality: 4, cost: 2 }],
+  [/qwen.*coder/i, { speed: 4, quality: 4, cost: 2 }],
+  [/qwen.*max/i, { speed: 3, quality: 4, cost: 2 }],
+  [/glm.*air|glm.*flash/i, { speed: 5, quality: 3, cost: 1 }],
+  [/glm/i, { speed: 3, quality: 4, cost: 2 }],
+  [/doubao.*code|seed.*code/i, { speed: 4, quality: 4, cost: 1 }],
   [/minimax/i, { speed: 3, quality: 4, cost: 1 }],
+  [/codestral|devstral/i, { speed: 4, quality: 4, cost: 1 }],
+  [/mistral/i, { speed: 4, quality: 4, cost: 2 }],
+  [/mimo/i, { speed: 5, quality: 3, cost: 1 }],
+  [/flash|lite|turbo/i, { speed: 5, quality: 3, cost: 1 }],
+  // Gemini 4 tiers (Carbon/Argon > Neon > Hydrogen) before generic /gemini/i fallback.
+  [/(?:^|[^a-z0-9])(?:carbon|argon)(?:$|[^a-z0-9])/i, { speed: 2, quality: 5, cost: 4 }],
+  [/(?:^|[^a-z0-9])neon(?:$|[^a-z0-9])/i, { speed: 3, quality: 4, cost: 3 }],
+  [/(?:^|[^a-z0-9])hydrogen(?:$|[^a-z0-9])/i, { speed: 5, quality: 3, cost: 1 }],
+  [/gemini/i, { speed: 3, quality: 5, cost: 3 }],
   [/nano/i, { speed: 5, quality: 2, cost: 1 }],
   [/mini/i, { speed: 5, quality: 3, cost: 1 }],
   [/deepseek/i, { speed: 3, quality: 4, cost: 1 }],
-  [/kimi|\bk2\b/i, { speed: 3, quality: 4, cost: 2 }],
-  [/qwen/i, { speed: 3, quality: 4, cost: 2 }],
-  [/glm/i, { speed: 3, quality: 4, cost: 2 }],
+  [/qwen|qwq/i, { speed: 3, quality: 4, cost: 2 }],
+  [/grok.*fast/i, { speed: 5, quality: 4, cost: 1 }],
   [/grok/i, { speed: 3, quality: 4, cost: 3 }],
   [/gpt-?oss/i, { speed: 4, quality: 3, cost: 1 }],
   [/codex/i, { speed: 3, quality: 4, cost: 3 }],
-  [/gpt-?\d/i, { speed: 3, quality: 4, cost: 3 }],
-  [/\bo[134]\b/i, { speed: 2, quality: 5, cost: 4 }],
+  [/gpt-?\d/i, { speed: 3, quality: 5, cost: 4 }],
+  [/\bo[1345]\b|(?:^|[-/])o[1345](?:[-]|$)/i, { speed: 2, quality: 5, cost: 4 }],
 ]
 
 const clamp = (n: number) => Math.min(5, Math.max(1, n))
@@ -47,12 +55,13 @@ export function modelRating(
   older = !!choice.older,
 ): ModelRating | null {
   const text = `${choice.value} ${choice.name}`
-  const found = FAMILIES.find(([pattern]) => pattern.test(text))?.[1]
+  const found = FAMILIES.find(([pattern]) => pattern.test(text))
   if (!found) return null
+  const [, rating] = found
   const long = /\b1m\b|1m context|\[1m\]/i.test(text)
   return {
-    speed: found.speed,
-    quality: clamp(found.quality - (older ? 1 : 0)),
-    cost: clamp(found.cost + (long ? 1 : 0)),
+    speed: rating.speed,
+    quality: clamp(rating.quality - (older ? 1 : 0)),
+    cost: clamp(rating.cost + (long ? 1 : 0)),
   }
 }

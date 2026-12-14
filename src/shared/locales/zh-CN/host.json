@@ -27,9 +27,13 @@
       "subagent": "子智能体没有侧聊",
       "archived": "先恢复这个会话，才能在旁边问",
       "busy": "上一个侧聊问题还没答完",
+      "queueFull": "侧聊最多同时排队 {{max}} 条问题",
       "pickAgent": "{{agent}} 不能侧聊，请选一个智能体来答",
       "cannotAnswer": "{{agent}} 不能替别的会话回答侧聊",
-      "noAnswer": "{{agent}} 没有答上这个问题"
+      "noAnswer": "{{agent}} 没有答上这个问题",
+      "noImages": "{{agent}} 暂不支持在侧聊中接收图片附件",
+      "imageGone": "附带的图片已不可用，请重新添加",
+      "invalidImage": "不支持或已损坏的图片附件"
     },
     "delegate": {
       "notUserSession": "只有普通用户会话才能把任务委派给其他智能体",
@@ -42,6 +46,8 @@
     "cannotLoad": "{{agent}} 不支持加载或恢复会话",
     "cannotSteer": "{{agent}} 不支持在对话进行中接收消息",
     "cannotFork": "{{agent}} 不支持复制会话",
+    "cannotForkAgyVersion": "{{agent}} {{version}} 不支持原生会话分叉，请将 Antigravity CLI 升级至 {{minVersion}} 或更高版本。",
+    "cannotForkAgyUpgrade": "{{agent}} 不支持原生会话分叉，请将 Antigravity CLI 升级至 {{minVersion}} 或更高版本。",
     "cannotForkAt": "{{agent}} 只能从最新一条回复另开会话",
     "noForkPoint": "无法从这条回复另开会话",
     "forkTitle": "{{title}}（副本）",
@@ -51,6 +57,7 @@
     "cannotList": "{{agent}} 无法列出它的会话",
     "notInAgent": "{{agent}} 在这个文件夹里没有这个会话，它可能已被删除。",
     "configBetweenTurns": "{{option}} 只能在两轮对话之间更改",
+    "providerHandoffWhileRunning": "跨协议或跨官方服务商切换需要交接新建原生会话，请等待当前回合结束或新建会话后再切换。",
     "ultracodeDescription": "大型任务的工作流",
     "fastDescription": "输出更快，用量更多",
     "promptTooLarge": "这条消息连同附件超过 20 MB，请移除一些再发送。",
@@ -59,7 +66,8 @@
     "attachmentUnreadable": "Kettu 无法读取 {{name}}。",
     "attachmentDenied": "Kettu 没有读取 {{name}} 的权限。",
     "otherConfigFolder": "这个会话是在配置目录 {{path}} 下开始的，它的智能体已不再使用这个目录，所以无法在这里继续。",
-    "topLevelOnly": "只有顶层会话可以置顶或归档",
+    "topLevelOnly": "只有顶层会话可以置顶",
+    "cannotArchive": "这个会话不能单独归档",
     "archived": "这个会话已归档",
     "projectArchived": "这个会话所属的项目已归档",
     "worktreeGone": "这个会话的工作树和分支都已删除，不能再继续对话。",
@@ -67,7 +75,12 @@
     "untitled": "未命名会话",
     "title": {
       "noContent": "这个会话还没有可用来生成标题的对话内容",
-      "noAgent": "没有可用来生成会话标题的智能体，请在设置里配置轻量模型",
+      "noAgent": "没有可用来生成会话标题的智能体。请先开启可用智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+      "singleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台生成会话标题。请开启其他支持临时会话清理的智能体、更新 {{agent}}，或在「设置 › 通用 › 轻量任务的模型」中更换。",
+      "noHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台生成会话标题。请开启支持临时会话清理的智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+      "pinnedNoHidden": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不支持临时会话无痕清理，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中更换模型，或更新 {{agent}}。",
+      "pinnedUnavailable": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前未开启或不可用，且没有可回退的智能体。请开启该智能体，或在「设置 › 通用 › 轻量任务的模型」中更换模型。",
+      "pinnedUnavailableReason": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不可用，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中切换或修复该智能体：{{reason}}",
       "failed": "{{agent}} 没能重新生成会话标题：{{reason}}"
     },
     "subagent": {
@@ -77,11 +90,14 @@
       "noCancel": "该智能体不允许取消这个子智能体",
       "noConfig": "子智能体会话不能单独配置",
       "closesWithParent": "子智能体会话随父会话一起关闭",
+      "archivedWithParent": "子智能体会话随父会话一起归档",
       "deletedWithParent": "子智能体会话随父会话一起删除",
       "failed": "子智能体运行失败"
     },
     "botWork": {
       "readOnly": "这段工作会话归 Bot 所有，仅可查看。请告诉 Bot，或复制为你的会话来接手。",
+      "archiveRunning": "请先停止这段正在运行的 Bot 工作会话，再进行归档。",
+      "deleteRunning": "请先停止这段正在运行的 Bot 工作会话，再进行删除。",
       "permissionInBot": "请在 Bot 的主对话里处理这个请求。",
       "notBotWork": "这不是一段 Bot 工作会话",
       "autoEscalated": "这段工作会话需要你决定后才能继续。",
@@ -161,6 +177,12 @@
         "noChange": "找不到这次对 MCP 服务器的更改",
         "noUndo": "这次更改不能撤销"
       },
+      "extensionChange": {
+        "gone": "这张扩展卡片已不再等待回答",
+        "answered": "这张扩展卡片已经回答过了",
+        "noChange": "找不到这次对扩展的更改",
+        "noUndo": "这次更改不能撤销"
+      },
       "bot": {
         "gone": "这张 Bot 确认卡片已不再等待回答",
         "answered": "这张 Bot 确认卡片已经回答过了"
@@ -183,6 +205,9 @@
       },
       "setup": {
         "gone": "这张设置引导卡片已不再等待回答"
+      },
+      "fileAccess": {
+        "gone": "这个文件访问权限请求已不再等待回答"
       },
       "mcp": {
         "gone": "这些 MCP 服务器的请求已不再等待回答",
@@ -215,7 +240,7 @@
     },
     "outOfCredit": {
       "title": "{{model}} 余额不足",
-      "titleNoModel": "{{agent}} 的模型服务商余额不足"
+      "titleNoModel": "{{agent}} 的模型 API 余额不足"
     },
     "contextOverflow": {
       "title": "上下文窗口已满",
@@ -226,10 +251,35 @@
       "compacting": "上下文窗口已达到上限，正在压缩上下文后继续…"
     },
     "turnFailed": "本轮对话失败",
+    "protocolConversionFailed": "协议转换失败",
+    "protocolBridgeDownloadFailed": "协议转换组件下载失败",
+    "protocolBridgeUpstreamFailed": "模型服务商返回错误",
+    "protocolBridgeReason": {
+      "network": "无法连接下载服务器。请检查网络或代理后重试。",
+      "integrity": "下载的文件与签名校验值不一致，未安装。",
+      "untrusted": "下载内容的签名校验未通过，未安装。",
+      "not_found": "此版本的 Kettu 没有适用于这台电脑的协议转换组件。",
+      "invalid": "协议转换组件不支持这台电脑。",
+      "io": "无法保存协议转换组件。请检查磁盘空间后重试。",
+      "unknown": "下载时出错，请稍后重试。"
+    },
+    "protocolConversionDetailWithStatus": "HTTP {{status}} · {{detail}}",
+    "protocolConversionFallback": "无法为此 API 转换当前请求或响应。",
+    "protocolBridgeUpstreamFallback": "模型服务商拒绝了该请求。",
+    "limitAutoSwitched": {
+      "title": "已自动切换至 {{to}} 继续",
+      "description": "{{from}} 触发{{limit}}限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
+      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。"
+    },
+    "pendingModelSwitchFailed": {
+      "title": "未能切换到预约的模型",
+      "description": "{{detail}}。为避免按旧模型继续发送，排队消息已暂停。"
+    },
     "archivedByAgent": "{{agent}} 已归档此会话",
     "notArchivedByAgent": {
       "title": "{{agent}} 没有归档此会话",
-      "description": "它要求这一轮结束后归档，但这一轮留下了仍在运行的工作：{{work}}。"
+      "description": "它要求这一轮结束后归档，但这一轮留下了仍在运行的工作：{{work}}。",
+      "disabledDescription": "它要求这一轮结束后归档，但你已关闭「允许智能体归档会话」，已为你保留在侧栏。"
     },
     "scheduledJobs_other": "{{count}} 个定时唤醒",
     "backgroundWork": "后台任务",
@@ -264,6 +314,10 @@
     "botReportStalled": {
       "title": "{{agent}} 未响应工作汇报",
       "description": "唤醒 Bot 并自动重试一次后仍未收到任何输出或工具活动。可点击重试或发送消息继续。"
+    },
+    "forkCarried": {
+      "title": "已从历史消息点另开会话（上下文延续）",
+      "description": "当前 Antigravity CLI 仅原生支持从会话末尾分叉。此分支保留了截至该回复的对话，并在你发送下一条消息时携上述上下文开启新会话。"
     },
     "lostValues": {
       "fork": {
@@ -311,6 +365,10 @@
       "agentSignIn": "{{agent}} 需要先登录后才能继续此会话。",
       "heldOutside": "此会话正在外部终端中打开，请在外部退出后再手动继续。",
       "failed": "自动恢复失败：{{reason}}"
+    },
+    "continueColdCachePaused": {
+      "title": "已暂停自动继续（提示词缓存已过期）",
+      "description": "等待限额重置期间，当前会话的提示词缓存已过期且上下文较大（约 {{tokens}} tokens）。为避免冷缓存全量重写消耗大量额度，已暂停自动继续。你可以选择手动继续、压缩上下文或开启新会话。"
     }
   },
   "attention": {
@@ -318,9 +376,13 @@
     "deviceAccess": "想使用 {{device}}",
     "terminalAccess": "想使用你的终端「{{terminal}}」",
     "tabAccess": "想使用你的标签页「{{tab}}」",
+    "browserTargetAccess": "想切换到浏览器「{{target}}」",
+    "browserUploadAccess_other": "想向 {{site}} 上传 {{count}} 个本地文件",
     "terminalRename": "想把你的终端「{{terminal}}」改名为「{{name}}」",
     "computerApp": "想使用 {{app}}",
     "computerSetup": "想使用你的电脑",
+    "fileAccess": "需要 macOS 文件访问权限",
+    "fileAccessFile": "需要 macOS 权限以访问 {{file}}",
     "controlAsk": {
       "sign_in": "请你登录 {{target}}",
       "code": "请你输入 {{target}} 的验证码",
@@ -360,6 +422,8 @@
     "mcpAdd": "想添加 MCP 服务器「{{name}}」",
     "mcpOn": "想开启 MCP 服务器「{{name}}」",
     "mcpOff": "想关闭 MCP 服务器「{{name}}」",
+    "extensionInstall": "想安装扩展「{{name}}」",
+    "extensionSwitch": "想调整扩展「{{name}}」",
     "botCreate": "想新建 Bot「{{name}}」",
     "botUpdate": "想修改 Bot「{{name}}」",
     "botDelete": "想删除 Bot「{{name}}」",
@@ -381,12 +445,15 @@
     "modeFailed": "{{agent}} 无法设置符合这组权限的模式",
     "pausedTitle": "{{agent}} 的定时任务已暂停",
     "pausedUsed": "{{limit}}限额已用 {{percent}}% · {{time}} 重置",
+    "pausedLeft": "{{limit}}限额剩余 {{percent}}% · {{time}} 重置",
     "pausedReached": "{{limit}}限额已用完 · {{time}} 重置",
     "pausedUsedNoReset": "{{limit}}限额已用 {{percent}}%",
+    "pausedLeftNoReset": "{{limit}}限额剩余 {{percent}}%",
     "pausedReachedNoReset": "{{limit}}限额已用完"
   },
   "planLimitNotice": {
     "near": "{{limit}}限额已用 {{percent}}%",
+    "nearLeft": "{{limit}}限额剩余 {{percent}}%",
     "reached": "{{limit}}限额已用完",
     "reset": "{{limit}}限额已重置",
     "resets": "{{account}} · {{time}} 重置",
@@ -412,6 +479,7 @@
     "tool_calls": "工具调用",
     "tokens": "Token 用量",
     "usage": "用量",
+    "unlimited": "无限制",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -423,6 +491,9 @@
     "minutes": "{{count}} 分钟",
     "hours": "{{count}} 小时",
     "days": "{{count}} 天",
+    "budget": "每月预算",
+    "usage": "用量",
+    "unlimited": "无限制",
     "scoped": "{{scope}} {{window}}"
   },
   "agent": {
@@ -437,9 +508,10 @@
     "closeSessionsFirst": "请先关闭使用 {{agent}} 的会话",
     "stillRunning": "{{agent}} 未能停止，仍在运行，请等它退出后再试",
     "noLogout": "{{agent}} 不支持退出登录",
+    "noClearCredentials": "{{agent}} 不支持通过 Kettu 清除本地凭据",
+    "credentialsNotExpired": "{{agent}} 当前未处于凭据失效状态，无法执行清理",
     "agyIsolationTooOld": "当前 Google Antigravity 版本（{{version}}）不支持多账号隔离登录（需要 agy {{minVersion}} 或更高版本）。请先升级 agy，避免串号写入系统钥匙串。",
     "agyOnly": "{{agent}} 不是 Google Antigravity 智能体",
-    "agyIsolatedOnly": "令牌导入仅支持新增的独立隔离 Google Antigravity 账号（{{agent}} 使用系统钥匙串）",
     "keyInSettings": "{{method}} 要在设置 › 智能体里 {{agent}} 的页面上填写",
     "signInOnComputer": "{{agent}} 在它所在的电脑上打开浏览器登录，请到那台电脑上登录。",
     "signInCancelled": "{{agent}} 的登录已取消。",
@@ -609,6 +681,10 @@
     },
     "cliMissing": "{{agent}} 运行你自己的 {{command}}，但在 PATH 中找不到它。请在「设置 › Harness」中安装。",
     "cliUnsupported": "{{agent}} 找到的 {{path}} 不经 Shell 无法运行。",
+    "cliWindowsShim": "{{agent}} 找到的 {{path}} 是 Windows 脚本垫片，无法直接运行。Windows 下需要原生版 `{{exe}}`，请改用 Windows 原生安装包安装，或在「设置 › Harness」中手动指定 `{{exe}}`。",
+    "cliWindowsShimBoth": "{{agent}} 找到的 {{path}} 是 Windows 脚本垫片，无法直接运行。Windows 下需要原生版 `{{exe}}`，请通过 `{{winget}}` 或官方 PowerShell 安装脚本（`{{script}}`）安装，或在「设置 › Harness」中手动指定 `{{exe}}`。",
+    "cliWindowsShimWinget": "{{agent}} 找到的 {{path}} 是 Windows 脚本垫片，无法直接运行。Windows 下需要原生版 `{{exe}}`，请通过 `{{winget}}` 安装，或在「设置 › Harness」中手动指定 `{{exe}}`。",
+    "cliWindowsShimScript": "{{agent}} 找到的 {{path}} 是 Windows 脚本垫片，无法直接运行。Windows 下需要原生版 `{{exe}}`，请通过官方 PowerShell 安装脚本（`{{script}}`）安装，或在「设置 › Harness」中手动指定 `{{exe}}`。",
     "cliFailed": "{{agent}} 无法读取它的程序的版本：{{reason}}",
     "cliOutdated": "{{agent}} 需要 {{command}} {{required}} 或更高版本，当前安装的是 {{installed}}。请在「设置 › Harness」中更新。",
     "notInstalledByKettu": "{{agent}} 不由 Kettu 安装。",
@@ -617,6 +693,7 @@
       "desktopApp": "{{path}} 是桌面应用，不是命令行程序",
       "desktopAppCommand": "{{path}} 是桌面应用，请改选 {{command}} 命令行程序",
       "needsShell": "{{path}} 只能经 Shell 运行",
+      "windowsShim": "{{path}} 是 Windows 脚本垫片，Windows 下需要原生版 {{exe}}",
       "versionUnread": "{{command}} --version 出错：{{reason}}",
       "noRouter": "这个版本的 Kettu 缺少会话路由"
     }
@@ -655,17 +732,19 @@
     "localUpstream": "此分支跟踪的是本仓库的分支，没有可推送的远程仓库",
     "otherName": "此分支跟踪的是名称不同的 {{upstream}}，请在终端中推送",
     "unknownRemote": "此仓库有多个远程仓库，且没有为此分支指定其中一个",
-    "commitMessageNoAgent": "没有可用来写提交信息的智能体，请先在设置里添加或开启一个",
-    "commitMessageSingleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台生成提交信息。请在设置中开启其他支持临时会话清理的智能体或更新 {{agent}}，也可以手动填写。",
-    "commitMessageNoHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台生成提交信息。请在设置中开启支持临时会话清理的智能体，或手动填写。",
-    "commitMessagePinnedNoHidden": "轻量任务模型已固定为 {{agent}}，但它当前不支持临时会话无痕清理，无法在后台生成提交信息。请在设置中更换轻量任务模型，或更新 {{agent}}。",
-    "commitMessagePinnedUnavailable": "轻量任务模型已固定为 {{agent}}，但它当前未开启或不可用。请在设置中开启该智能体，或更换轻量任务模型。",
+    "commitMessageNoAgent": "没有可用来生成提交信息的智能体。请先开启可用智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+    "commitMessageSingleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台生成提交信息。请开启其他支持临时会话清理的智能体、更新 {{agent}}，或在「设置 › 通用 › 轻量任务的模型」中更换，也可以手动填写。",
+    "commitMessageNoHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台生成提交信息。请开启支持临时会话清理的智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置，也可以手动填写。",
+    "commitMessagePinnedNoHidden": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不支持临时会话无痕清理，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中更换模型，或更新 {{agent}}。",
+    "commitMessagePinnedUnavailable": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前未开启或不可用，且没有可回退的智能体。请开启该智能体，或在「设置 › 通用 › 轻量任务的模型」中更换模型。",
+    "commitMessagePinnedUnavailableReason": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不可用，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中切换或修复该智能体：{{reason}}",
     "commitMessageFailed": "{{agent}} 没能写出提交信息：{{reason}}",
-    "draftNoAgent": "没有可用来写草稿的智能体，请先在设置里添加或开启一个",
-    "draftSingleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台起草 PR。请在设置中开启其他支持临时会话清理的智能体或更新 {{agent}}，也可以手动填写。",
-    "draftNoHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台起草 PR。请在设置中开启支持临时会话清理的智能体，或手动填写。",
-    "draftPinnedNoHidden": "轻量任务模型已固定为 {{agent}}，但它当前不支持临时会话无痕清理，无法在后台起草 PR。请在设置中更换轻量任务模型，或更新 {{agent}}。",
-    "draftPinnedUnavailable": "轻量任务模型已固定为 {{agent}}，但它当前未开启或不可用。请在设置中开启该智能体，或更换轻量任务模型。",
+    "draftNoAgent": "没有可用来起草 PR 的智能体。请先开启可用智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+    "draftSingleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台起草 PR。请开启其他支持临时会话清理的智能体、更新 {{agent}}，或在「设置 › 通用 › 轻量任务的模型」中更换，也可以手动填写。",
+    "draftNoHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台起草 PR。请开启支持临时会话清理的智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置，也可以手动填写。",
+    "draftPinnedNoHidden": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不支持临时会话无痕清理，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中更换模型，或更新 {{agent}}。",
+    "draftPinnedUnavailable": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前未开启或不可用，且没有可回退的智能体。请开启该智能体，或在「设置 › 通用 › 轻量任务的模型」中更换模型。",
+    "draftPinnedUnavailableReason": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不可用，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中切换或修复该智能体：{{reason}}",
     "draftFailed": "{{agent}} 没能写出草稿：{{reason}}",
     "failure": {
       "timeout": "超时",
@@ -673,11 +752,16 @@
       "cwdMissing": "命令运行的文件夹不存在",
       "exitCode": "已退出，退出码 {{code}}",
       "command": "{{command}}：{{detail}}",
-      "ghNotJson": "gh 输出的内容不是 JSON"
+      "ghNotJson": "gh 输出的内容不是 JSON",
+      "glabNotJson": "glab 输出的内容不是 JSON"
     },
     "unusableRemote": "远程名 {{remote}} 不能使用",
     "unusableBranch": "分支名 {{branch}} 不能使用",
     "unusableTag": "标签名 {{tag}} 不能使用",
+    "unusableStashRef": "暂存引用 {{ref}} 不能使用",
+    "unusableStashMessage": "暂存备注过长或包含非法字符",
+    "stashNothingToSave": "没有可暂存的本地更改",
+    "stashNoCommits": "请先完成首次提交，再使用 Stash 暂存更改",
     "discardConflicted": "不会丢弃有冲突的文件：{{path}}",
     "notRepositoryName": "{{name}} 不是有效的仓库名",
     "noPullRequestUrl": "gh 没有输出新 PR 的链接",
@@ -689,9 +773,12 @@
     "unexpected": {
       "pullRequestObject": "gh 的输出不符合预期：不是一个 PR 对象",
       "pullRequestUrl": "PR 的链接不符合预期：{{url}}",
+      "mergeRequestObject": "glab 的输出不符合预期：不是一个 MR 对象",
+      "mergeRequestUrl": "MR 的链接不符合预期：{{url}}",
       "issue": "gh 的输出不符合预期：不是一个 issue",
       "stack": "gh 的输出不符合预期：不是一个 PR 栈",
       "pullRequestList": "gh 的输出不符合预期：不是 PR 列表",
+      "mergeRequestList": "glab 的输出不符合预期：不是 MR 列表",
       "revList": "rev-list 的计数输出不符合预期：{{output}}",
       "show": "git show 对 {{oid}} 的输出不符合预期"
     }
@@ -787,7 +874,9 @@
     "acceptEdits": "允许本会话中的所有修改",
     "allowSession": "本会话始终允许",
     "allowSessionMode": "将本会话切换为{{mode}}模式",
-    "allowSessionDescription": "本会话中后续工具请求不再询问"
+    "allowSessionDescription": "本会话中后续工具请求不再询问",
+    "allowBotMcp": "对此 Bot 始终允许",
+    "allowBotMcpDescription": "在本 Bot 的所有会话中始终允许使用 MCP 工具 {{server}} · {{tool}}"
   },
   "content": {
     "audioTooLarge": "音频，{{size}}，太大，无法显示",
@@ -802,6 +891,10 @@
     "toolCall": "工具调用"
   },
   "antigravity": {
+    "model": {
+      "invalid": "Google Antigravity 模型参数无效（\"{{model}}\"）：不允许传入空字符串或未解析的占位模型 ID。",
+      "notSpecified": "{{agent}} 尚未指定有效模型（plan model not specified）。请先选择可用模型或刷新智能体后重试。"
+    },
     "plan": {
       "title": "计划"
     },
@@ -1013,7 +1106,7 @@
     "account": {
       "none": "未登录",
       "apiKey": "OpenAI API key",
-      "gateway": "自定义模型服务商"
+      "gateway": "自定义模型 API"
     },
     "approval": {
       "allowOnce": "允许一次",
@@ -1216,10 +1309,27 @@
       "account": "DeepSeek 账号",
       "accountDescription": "运行 `dsh web`，在它的网页里登录 DeepSeek"
     },
+    "command": {
+      "compact": {
+        "description": "压缩较早的对话历史"
+      },
+      "plan": {
+        "description": "进入或退出计划模式",
+        "hint": "[off|消息]"
+      },
+      "goal": {
+        "description": "设定或查看长任务的目标",
+        "hint": "[<目标>|clear|edit <目标>|pause|resume]"
+      },
+      "permission": {
+        "description": "切换权限预设",
+        "hint": "<read-only|workspace-write|danger-full-access>"
+      }
+    },
     "account": {
       "account": "DeepSeek 账号",
       "apiKey": "DeepSeek API key",
-      "gateway": "自定义模型服务商"
+      "gateway": "自定义模型 API"
     },
     "balanceExpired": "DeepSeek 账号的登录已过期，在终端里重新登录后才能看到余额。",
     "mode": {
@@ -1290,7 +1400,8 @@
     "loginFailed": "ZCode 登录失败。",
     "loginCancelled": "ZCode 登录已取消。",
     "loginTimedOut": "ZCode 授权超时，请重试登录。",
-    "secureStorageUnavailable": "ZCode 无法访问系统凭据存储（CREDENTIAL_SECURE_STORAGE_UNAVAILABLE）。请先解锁系统钥匙串后重试，或配置 ZCODE_CREDENTIAL_SECRET_FILE，或在 Kettu 中新增隔离的 ZCode 实例。"
+    "secureStorageUnavailable": "ZCode 无法访问系统凭据存储（CREDENTIAL_SECURE_STORAGE_UNAVAILABLE）。请先解锁系统钥匙串后重试，或配置 ZCODE_CREDENTIAL_SECRET_FILE，或在 Kettu 中新增隔离的 ZCode 实例。",
+    "modelNotSelected": "ZCode 尚未选择默认模型。请重新登录 ZCode，或在 ZCode 中选择默认模型后重试。"
   },
   "opencode": {
     "option": {
@@ -1330,7 +1441,62 @@
     "answered": "OpenCode 返回了 {{status}}",
     "usageFailed": "读不了用量。"
   },
+  "omp": {
+    "mode": {
+      "name": "权限模式",
+      "description": "控制 OMP 在执行命令或删除/移动文件前何时询问授权",
+      "default": {
+        "name": "默认",
+        "description": "运行命令及删除、移动文件前先询问"
+      },
+      "auto": {
+        "name": "自动",
+        "description": "安全命令自动放行，风险命令与删除、移动操作先询问"
+      },
+      "plan": {
+        "name": "计划",
+        "description": "只读调研并拟定方案，经你批准后再动手修改"
+      },
+      "fullAccess": {
+        "name": "完全访问",
+        "description": "本会话内 Kettu 不再拦截工具授权"
+      }
+    },
+    "plan": {
+      "title": "计划"
+    }
+  },
   "pi": {
+    "mode": {
+      "name": "权限模式",
+      "description": "控制 Pi 在修改文件或执行命令前何时询问授权",
+      "default": {
+        "name": "默认",
+        "description": "改动文件和运行命令前先询问"
+      },
+      "acceptEdits": {
+        "name": "接受编辑",
+        "description": "工作区内的文件改动自动放行，运行命令前先询问"
+      },
+      "auto": {
+        "name": "自动",
+        "description": "常规改动与安全命令自动放行，删除或敏感操作先询问"
+      },
+      "plan": {
+        "name": "计划",
+        "description": "只读调研并拟定方案，经你批准后再动手修改"
+      },
+      "fullAccess": {
+        "name": "完全访问",
+        "description": "Kettu 不再拦截工具调用（你自装的 Pi 扩展仍正常运行）"
+      }
+    },
+    "plan": {
+      "title": "计划"
+    },
+    "extension": {
+      "dialogReason": "来自 Pi 扩展的交互请求"
+    },
     "tool": {
       "toolSearch": "搜索工具 '{{query}}'",
       "toolSearchAll": "搜索工具",
@@ -1425,7 +1591,8 @@
       "missing": "找不到更新日志：无法定位 pi 的安装包。"
     },
     "permissions": {
-      "requiresExtension": "需要 Pi {{version}} 或更高版本，Kettu 才能强制执行工具权限。"
+      "requiresExtension": "需要 Pi {{version}} 或更高版本，Kettu 才能强制执行工具权限。",
+      "disabled": "Pi 的 Kettu 权限模式未开启。请在「设置 › 智能体 › Pi」中开启后再切换模式。"
     },
     "noAnswer": "pi 没有在 {{seconds}} 秒内响应 {{command}}",
     "refused": "pi 拒绝了这个请求"
@@ -1543,6 +1710,7 @@
     "listingProblem": "这个工作流有问题，所以什么都没装：{{problem}}",
     "cardNotFound": "这张卡片已经不在了",
     "cardAnswered": "这张卡片已经回答过了",
+    "cardInvalidated": "这张工作流建议卡片已作废，无法再启动",
     "cardBusy": "已经在开始了",
     "connectFirst": "先连接 {{name}}",
     "listingChanged": "市场里的这一版和卡片上画的不一样。请让智能体重新给出卡片。",
@@ -1558,6 +1726,8 @@
     "notPerson": "这一步没有在等你回答",
     "noOutcome": "{{step}} 没有“{{outcome}}”这个结果",
     "ended": "这个需求已经结束了",
+    "pausedByBreaker": "该任务已触发全局熔断暂停，请先加时/加轮继续或终止任务",
+    "notPausedByBreaker": "该任务当前未处于全局熔断暂停状态",
     "nothingToRetry": "这一步没有可以重试的",
     "stillRunning": "先取消这个需求，再删除",
     "noteEmpty": "备注不能为空",
@@ -1569,6 +1739,16 @@
     "dropped": "{{title}} 结束了，没有做",
     "cancelled": "{{title}} 已取消",
     "endedBody": "{{workflow}} · {{steps}} 步",
+    "liveReviewing": "等待审阅",
+    "livePerson": "等待你的回答",
+    "liveAwaitingUser": "等待你的回复",
+    "liveAsking": "等待确认",
+    "liveBlocked": "等待处理",
+    "liveCircuitBreaker": "已触发全局熔断保护",
+    "liveLimit": "等待额度重置",
+    "liveRemote": "正在 {{host}} 上运行",
+    "liveStuck": "{{step}} 执行失败",
+    "liveMergeFailed": "分支合并冲突",
     "notWritten": "只有用智能体为它现写的工作流、并且已经做完的需求，才能存下或发布这个工作流",
     "noOrigin": "这条需求开始的那段对话已经不在了",
     "noCommit": "用作起点的分支还没有任何提交"
@@ -1859,11 +2039,13 @@
     "manySkills": "{{url}} 里有 {{count}} 个技能，请指定其中一个的文件夹",
     "notFolder": "{{folder}} 不是文件夹",
     "folderNoSkillFile": "{{folder}} 里没有 {{file}}",
+    "folderChildSkills_other": "{{folder}} 里没有 {{file}}，但包含 {{count}} 个技能子目录，请选择包含 {{file}} 的具体子目录",
     "noFile": "这个技能没有 {{file}}",
     "outside": "技能引用了它自己文件夹之外的文件：{{path}}",
     "link": "技能里有一个链接，Kettu 不会复制链接：{{path}}",
     "tooManyFiles": "技能的文件超过了 {{count}} 个",
     "tooLarge": "技能超过了 {{mb}} MB",
+    "tooLargeDetail": "技能大小为 {{size}}，超过了 {{mb}} MB 上限（最大文件：{{files}}）",
     "github": {
       "timeout": "GitHub 在 {{seconds}} 秒内没有响应",
       "unreachable": "连不上 GitHub：{{reason}}",
@@ -1882,15 +2064,21 @@
     "claudeFailed": "claude 运行失败"
   },
   "report": {
-    "draftNoAgent": "没有可用来起草描述的智能体",
-    "draftSingleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台起草描述。请在设置中开启其他支持临时会话清理的智能体或更新 {{agent}}。",
-    "draftNoHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台起草描述。请在设置中开启支持临时会话清理的智能体。",
-    "draftPinnedNoHidden": "轻量任务模型已固定为 {{agent}}，但它当前不支持临时会话无痕清理，无法在后台起草描述。请在设置中更换轻量任务模型，或更新 {{agent}}。",
-    "draftPinnedUnavailable": "轻量任务模型已固定为 {{agent}}，但它当前未开启或不可用。请在设置中开启该智能体，或更换轻量任务模型。",
+    "draftNoAgent": "没有可用来起草描述的智能体。请先开启可用智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+    "draftSingleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台起草描述。请开启其他支持临时会话清理的智能体、更新 {{agent}}，或在「设置 › 通用 › 轻量任务的模型」中更换。",
+    "draftNoHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台起草描述。请开启支持临时会话清理的智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+    "draftPinnedNoHidden": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不支持临时会话无痕清理，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中更换模型，或更新 {{agent}}。",
+    "draftPinnedUnavailable": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前未开启或不可用，且没有可回退的智能体。请开启该智能体，或在「设置 › 通用 › 轻量任务的模型」中更换模型。",
+    "draftPinnedUnavailableReason": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不可用，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中切换或修复该智能体：{{reason}}",
     "draftFailed": "{{agent}} 没能起草描述：{{reason}}"
   },
   "thought": {
-    "translateNoAgent": "没有可用来翻译思考摘要的智能体，请先在设置里添加或开启一个",
+    "translateNoAgent": "没有可用来翻译思考摘要的智能体。请先开启可用智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+    "translateSingleNoHidden": "{{agent}} 当前不支持临时会话无痕清理，无法在后台翻译思考摘要。请开启其他支持临时会话清理的智能体、更新 {{agent}}，或在「设置 › 通用 › 轻量任务的模型」中更换。",
+    "translateNoHiddenAgent": "当前已启用的智能体均不支持临时会话无痕清理，无法在后台翻译思考摘要。请开启支持临时会话清理的智能体，或在「设置 › 通用 › 轻量任务的模型」中检查配置。",
+    "translatePinnedNoHidden": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不支持临时会话无痕清理，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中更换模型，或更新 {{agent}}。",
+    "translatePinnedUnavailable": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前未开启或不可用，且没有可回退的智能体。请开启该智能体，或在「设置 › 通用 › 轻量任务的模型」中更换模型。",
+    "translatePinnedUnavailableReason": "「设置 › 通用 › 轻量任务的模型」固定为 {{agent}}，但它当前不可用，且没有可回退的智能体。请在「设置 › 通用 › 轻量任务的模型」中切换或修复该智能体：{{reason}}",
     "translateFailed": "{{agent}} 没能翻译这段思考摘要：{{reason}}"
   },
   "hostError": {
@@ -1898,6 +2086,7 @@
     "noFolder": "这个会话没有可以运行命令的文件夹",
     "noArtifactFile": "产物的这个版本里没有文件 {{path}}",
     "showHere": "“显示应用”只能在这台电脑上使用。",
+    "fileAccessHere": "macOS 文件访问权限只能在那台 Mac 上授予。",
     "tooManyRequests": "这台设备等待处理的请求太多了",
     "agentStopping": "智能体正在停止"
   },
@@ -1907,7 +2096,12 @@
   },
   "attachment": {
     "notText": "{{name}} 不是 UTF-8 文本",
-    "grantExpired": "Kettu 已经不能读取这个文件了，请重新添加。"
+    "grantExpired": "Kettu 已经不能读取这个文件了，请重新添加。",
+    "folderMissing": "找不到文件夹 {{name}}。",
+    "notFolder": "{{name}} 不是文件夹。",
+    "fileMissing": "找不到文件 {{name}}。",
+    "isFolder": "{{name}} 是文件夹，不是文件。",
+    "notFile": "{{name}} 不是常规文件。"
   },
   "light": {
     "noModel": "它已不再提供模型 {{model}}",
@@ -1962,6 +2156,7 @@
     "outcomeTwice": "已有另一个结果叫“{{name}}”",
     "personHandsOutcome": "由人完成的步骤要交出结果（outcome）",
     "personNotReviewed": "由人完成的步骤不用审核",
+    "personNotInteractive": "由人完成的步骤不支持多轮对话模式",
     "personNoAgent": "由人完成的步骤不用选智能体",
     "personNoReview": "由人完成的步骤不审核别的步骤",
     "personNoTools": "由人完成的步骤没有会话可以交付工具",
@@ -2046,7 +2241,8 @@
     "starting": "请等会话启动完成",
     "noPoint": "智能体的历史里已经没有这条消息",
     "nothing": "没有可以放回原处的内容",
-    "failed": "没能回到重新编辑的消息：{{reason}}"
+    "failed": "没能回到重新编辑的消息：{{reason}}",
+    "failedMissing": "没能回到重新编辑的消息：{{reason}}。已恢复原有对话，你可以直接继续发送，或新建会话。"
   },
   "branch": {
     "unsupported": "{{agent}} 不支持在同一会话中切换分支",
@@ -2157,7 +2353,11 @@
     "nameTooLong": "项目名称最多 {{max}} 个字符",
     "repositoryOutsideProject": "请选择当前项目内的文件夹",
     "repositoryNotGit": "{{path}} 不是 Git 仓库",
-    "tooManyRepositories": "单个项目最多记住 {{max}} 个深层子仓库"
+    "tooManyRepositories": "单个项目最多记住 {{max}} 个深层子仓库",
+    "groupNameEmpty": "分组名称不能为空",
+    "groupNameTooLong": "分组名称最多 {{max}} 个字符",
+    "tooManyGroups": "每台电脑最多创建 {{max}} 个项目分组",
+    "noGroup": "未找到该项目分组"
   },
   "paths": {
     "alreadyExists": "这里已经存在名为“{{name}}”的文件夹或文件",
@@ -2183,6 +2383,7 @@
     "textTooLarge": "文本超过了 1 MiB",
     "artifactTitle": "标题需要 1 到 {{max}} 个字符，不能只有空白",
     "branchTemplate": "分支名模板最多 {{max}} 个字符",
+    "defaultWorkspace": "默认工作区必须为 inherit、local 或 worktree",
     "copyCount": "要复制的文件最多 {{max}} 个",
     "copyPaths": "要复制的文件必须写成路径",
     "copyEntry": "复制 {{entry}}：{{reason}}",

@@ -1,8 +1,9 @@
 // The settings tools of Kettu's MCP service: an agent finds Kettu's settings with their values,
-// takes the user to a row, and changes rows for them. Full access changes them at once and leaves
-// a line in the thread; any other mode, and the rows that widen what agents, devices or the
-// network may do, wait for the user's answer in a card. Secrets, paths and actions never change
-// through them, and a secret's value never leaves the host.
+// takes the user to a row, and changes rows for them. Interactive user sessions (outside read-only
+// or plan mode) apply ordinary settings at once and leave a line with Undo in the thread; read-only
+// or plan sessions, delegated/background/external sessions, and high-risk security boundary rows
+// always wait for the user's answer in a card. Secrets, paths and actions never change through
+// them, and a secret's value never leaves the host.
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import { CONTROL_WAIT_MS } from '@shared/control'
@@ -22,6 +23,7 @@ import {
   optionWords,
   parseToolId,
   platformKey,
+  settingsPlace,
   present,
   presentRows,
   rowTarget,
@@ -103,12 +105,14 @@ export const SETTINGS_TOOLS: Tool[] = [
     title: "Change Kettu's settings",
     description:
       "Changes one or several rows of Kettu's settings, all of them or none, only when the user " +
-      'asked for it. In Full access it changes them at once and the thread shows a line the user ' +
-      'can undo; in any other mode, and for the rows that widen what agents, devices or the ' +
-      'network may do, the user answers a card in this session, which waits up to 10 minutes. ' +
-      'This call returns within a minute: if it says the user has not answered yet, call it ' +
-      'again with the same changes, which shows no second card and returns what became of this ' +
-      'one. A value the row does not take is an error that lists the values it does. Secrets, ' +
+      'asked for it. Ordinary settings apply at once in interactive user sessions (outside ' +
+      'read-only or plan mode) and the thread shows a line the user can undo; read-only/plan ' +
+      'sessions, delegated/background/external sessions, and high-risk security boundary rows ' +
+      '(remote access, computer use, passwords, external browser access, default start mode, ' +
+      'update download source) wait for the user to answer a card in this session (up to 10 ' +
+      'minutes). This call returns within a minute: if it says the user has not answered yet, ' +
+      'call it again with the same changes, which shows no second card and returns what became of ' +
+      'this one. A value the row does not take is an error that lists the values it does. Secrets, ' +
       'paths and actions never change here: use open_settings so the user does them.',
     inputSchema: {
       type: 'object',
@@ -122,6 +126,12 @@ export const SETTINGS_TOOLS: Tool[] = [
             properties: {
               id: { type: 'string', minLength: 1, maxLength: ID_CHARS },
               value: {
+                anyOf: [
+                  { type: 'boolean' },
+                  { type: 'number' },
+                  { type: 'string' },
+                  { type: 'null' },
+                ],
                 description:
                   'One of the values find_settings lists for the row: true or false for a ' +
                   'switch, a choice’s value, a whole number or a text; null for a choice’s ' +
@@ -174,8 +184,13 @@ export interface SettingsToolsDeps {
   /** Sets a setting a plugin declares, kept in the plugin's own record; throws why it cannot. */
   setPluginSetting(pluginId: string, key: string, value: SettingScalar): Promise<void>
   local(): Promise<LocalFacts>
-  /** The session's mode is Full access now, and it is a session of the user's own. */
-  fullAccess(sessionId: string): boolean
+  /**
+   * Whether the session may apply non-sensitive settings directly without a card: an owner-direct
+   * user session or personal Bot main chat not in read-only or plan mode.
+   */
+  directAccess(sessionId: string): boolean
+  /** True when the caller is a Bot work session (which cannot present settings confirmation cards). */
+  isBotWork?(sessionId: string): boolean
   /** Adds the card to the thread; null for a session Kettu holds no thread for. */
   ask(
     sessionId: string,
@@ -227,6 +242,17 @@ const SECTION_TITLES: Partial<Record<CatalogSection, string>> = {
 
 function sectionTitle(section: CatalogSection): string {
   return SECTION_TITLES[section] ?? `sections.${section}`
+}
+
+/**
+ * The section a row is in, in `words`: a part gathered into another section is named by that
+ * section, and by its own name too when it is a page of its own there.
+ */
+function sectionWords(section: CatalogSection, words: Words): string {
+  if (section === 'marketplace') return words(sectionTitle(section))
+  const place = settingsPlace(section, null)
+  const shown = words(sectionTitle(place.section))
+  return place.item === section ? `${shown} › ${words(sectionTitle(section))}` : shown
 }
 
 /**
@@ -413,8 +439,8 @@ export class SettingsTools {
       const description = this.descriptionOf(row, ctx, words)
       if (description) parts.push(description)
       for (const key of keywordKeys(entry)) parts.push(words(key))
-      parts.push(words(sectionTitle(entry.section)))
-      if (entry.group) parts.push(words(entry.group))
+      parts.push(sectionWords(entry.section, words))
+      if (entry.group) parts.push(words(platformKey(entry.group, ctx.platform)))
     }
     const item = this.itemName(row, ctx)
     if (item) parts.push(item)
@@ -454,16 +480,16 @@ export class SettingsTools {
   /** Where a card and its line put a row: its section and the item's page, without its group. */
   private section(row: Row, ctx: CatalogContext, words: Words): string {
     const item = this.itemName(row, ctx)
-    const section = words(sectionTitle(row.entry.section))
+    const section = sectionWords(row.entry.section, words)
     return item ? `${section} › ${item}` : section
   }
 
   /** Where a row is, its section, the item's page and its group, in `words`. */
   private place(row: Row, ctx: CatalogContext, words: Words): string {
-    const parts = [words(sectionTitle(row.entry.section))]
+    const parts = [sectionWords(row.entry.section, words)]
     const item = this.itemName(row, ctx)
     if (item) parts.push(item)
-    else if (row.entry.group) parts.push(words(row.entry.group))
+    else if (row.entry.group) parts.push(words(platformKey(row.entry.group, ctx.platform)))
     return parts.join(' › ')
   }
 
@@ -499,6 +525,8 @@ export class SettingsTools {
       const option = optionsOf(entry, ctx, row.item).find((o) => sameValue(o.value, value))
       if (option) return this.label(option.label, ctx, words)
     }
+    const labelKey = entry.valueLabel?.(value)
+    if (labelKey) return words(labelKey)
     if (value === null && entry.kind === 'number' && entry.nullable) {
       return words('agentSettings.unlimited')
     }
@@ -523,21 +551,21 @@ export class SettingsTools {
     file: SettingsSnapshot['file'],
   ): { may: 'yes' | 'asks' | 'no'; how: string } {
     const { entry } = row
-    if (changeable(entry) && !lockedNow(row.id, file)) {
+    if (changeable(entry) && !lockedNow(row.id, file, row.item)) {
       if (entry.access === 'raise') {
         return {
           may: 'yes',
-          how: 'you may change it when the user asks; raising it always asks the user in a card, in Full access too, and lowering it asks in a card unless this session is in Full access',
+          how: 'you may change it when the user asks; raising it always asks the user in a card, and lowering it applies directly with inline Undo in interactive sessions outside read-only/plan mode',
         }
       }
       return entry.access === 'ask'
         ? {
             may: 'asks',
-            how: 'you may change it when the user asks; it always asks the user in a card, in Full access too',
+            how: 'you may change it when the user asks; it always asks the user in a card in every mode',
           }
         : {
             may: 'yes',
-            how: 'you may change it when the user asks; it asks in a card unless this session is in Full access',
+            how: 'you may change it when the user asks; it applies directly with inline Undo in interactive sessions outside read-only/plan mode (otherwise it asks in a card)',
           }
     }
     switch (entry.kind) {
@@ -559,7 +587,7 @@ export class SettingsTools {
       case 'list':
         return { may: 'no', how: 'a list: only its count here; open_settings takes the user to it' }
       default:
-        return lockedNow(row.id, file)
+        return lockedNow(row.id, file, row.item)
           ? { may: 'no', how: 'it holds a password, so the user changes it on the page' }
           : {
               may: 'no',
@@ -627,7 +655,7 @@ export class SettingsTools {
     return {
       line,
       section: entry.section,
-      sectionTitle: t(sectionTitle(entry.section)),
+      sectionTitle: sectionWords(entry.section, t),
       found: {
         id,
         place,
@@ -673,6 +701,12 @@ export class SettingsTools {
   }
 
   private async change(caller: Caller, input: unknown, deadline: number): Promise<CallToolResult> {
+    if (this.deps.isBotWork?.(caller.sessionId)) {
+      throw new Refusal(
+        'A Bot work session cannot change Kettu settings or show settings confirmation cards. ' +
+          'Report the requested setting change back to the Bot main conversation so it can handle it with the user.',
+      )
+    }
     const o = fields(input, ['changes'])
     const list = o.changes
     if (!Array.isArray(list) || list.length === 0 || list.length > MAX_CHANGES) {
@@ -718,7 +752,7 @@ export class SettingsTools {
       seen.add(id)
       const place = this.place(row, ctx, this.deps.words)
       const name = this.nameOf(row, ctx, this.deps.words)
-      if (!changeable(row.entry) || lockedNow(row.id, snapshot.file)) {
+      if (!changeable(row.entry) || lockedNow(row.id, snapshot.file, row.item)) {
         problems.push(`${id} (${place} › ${name}): ${this.access(row, snapshot.file).how}.`)
         continue
       }
@@ -766,7 +800,7 @@ export class SettingsTools {
     }
     const already = unchanged.length > 0 ? ` ${unchanged.join(', ')} already had that value.` : ''
     const askAlways = items.some(({ row, from, to }) => asksAlways(row.entry, from, to))
-    if (this.deps.fullAccess(caller.sessionId) && !askAlways) {
+    if (this.deps.directAccess(caller.sessionId) && !askAlways) {
       try {
         await this.applyItems(items, snapshot)
       } catch (error) {

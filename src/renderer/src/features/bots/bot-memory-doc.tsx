@@ -14,6 +14,7 @@ import {
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { defaultBotMemoryDocMode, type BotMemoryDocViewMode } from '@shared/bot-open-targets'
 import { botChatOfSession, botChats, botRequestChatSession, type BotView } from '@shared/bots'
 import {
   MEMORY_BODY_CHARS,
@@ -47,6 +48,7 @@ import { closeBotMemoryDoc, type BotMemoryDocTarget } from '@renderer/stores/bot
 import { useShallow } from 'zustand/react/shallow'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useMemoryChanges } from '@renderer/stores/memory'
+import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { openBotManage, openSession } from '@renderer/stores/view'
 import { openBotChat } from './open-bot-chat'
@@ -71,7 +73,14 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
   const [description, setDescription] = useState('')
   const [body, setBody] = useState('')
   const hydratedRef = useRef<string | null>(target.mode === 'create' ? '__create__' : null)
-  const [mode, setMode] = useState<'edit' | 'preview'>('edit')
+  const defaultMode = defaultBotMemoryDocMode(target.mode)
+  const targetKey = `${bot.id}:${target.mode === 'edit' ? `edit:${target.entryId}` : 'create'}`
+  const [modeTargetKey, setModeTargetKey] = useState(targetKey)
+  const [mode, setMode] = useState<BotMemoryDocViewMode>(() => defaultMode)
+  if (modeTargetKey !== targetKey) {
+    setModeTargetKey(targetKey)
+    setMode(defaultMode)
+  }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
@@ -200,6 +209,10 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
   const sourceSummary = useSessionsStore((s) =>
     sourceSessionId ? s.byId[sourceSessionId] : undefined,
   )
+  useEffect(() => {
+    if (!sourceSessionId || sourceSummary) return
+    void hydrateSessionSummary(sourceSessionId, home)
+  }, [sourceSessionId, sourceSummary, home])
   const sourceLabel = useMemo(() => {
     if (!sourceSessionId) return null
     const chats = botChats(bot)

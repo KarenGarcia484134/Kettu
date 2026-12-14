@@ -1,12 +1,14 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Comment01Icon, Search01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import type { DocHeading } from '@shared/artifact-runtime/document-sheet'
+import { buildMarkdownTocTree, type MarkdownTocNode } from '@shared/markdown-toc'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { TreeView, type TreeNode } from '@renderer/components/affect/tree-view'
 import { setViewerState, useViewerState, type PagesFilter } from '@renderer/stores/artifact-viewer'
 import { ViewerSlot } from './viewer-shell'
+import { useShell } from './viewer-shell-context'
 import { NoneHere } from './viewer-states'
 
 /**
@@ -41,10 +43,14 @@ export function OutlineCard({
   writing?: string | null
 }) {
   const { t } = useTranslation('artifacts')
+  const left = useShell().leftCard
+  const popped = left?.popped ?? false
   const filter = useViewerState(artifactId, (s) => s.pagesFilter)
   const [query, setQuery] = useState('')
   const [searching, setSearching] = useState(false)
   const [folded, setFolded] = useState<string[]>([])
+  const treeRef = useRef<HTMLDivElement>(null)
+  const hoveringRef = useRef(false)
   const needle = query.trim().toLocaleLowerCase()
   const narrowed = needle !== '' || filter !== 'all'
   const commented = [...comments.values()].reduce((sum, n) => sum + n, 0)
@@ -55,7 +61,7 @@ export function OutlineCard({
         (filter === 'changed' && changed.has(h.slug)) ||
         (filter === 'comments' && (comments.get(h.slug) ?? 0) > 0)) &&
       (needle === '' || h.text.toLocaleLowerCase().includes(needle))
-    const node = (h: DocHeading): TreeNode => {
+    const toTreeNode = (h: DocHeading): TreeNode => {
       const count = comments.get(h.slug) ?? 0
       const held = !!writing && writing === h.slug
       return {
@@ -84,36 +90,37 @@ export function OutlineCard({
           ) : undefined,
       }
     }
-    // A heading holds the deeper ones after it; narrowed, one that does not match stays only to
-    // hold one that does.
-    const roots: TreeNode[] = []
+    const tocTree = buildMarkdownTocTree(
+      headings.map((heading) => ({ id: heading.slug, level: heading.level, heading })),
+    )
     const withChildren = new Set<string>()
-    const stack: { level: number; node: TreeNode; kept: boolean }[] = []
-    const attach = (entry: { level: number; node: TreeNode; kept: boolean }) => {
-      const parent = stack[stack.length - 1]
-      if (parent) {
-        parent.node.children = [...(parent.node.children ?? []), entry.node]
-        withChildren.add(parent.node.id)
-      } else roots.push(entry.node)
-    }
-    const prune = (nodes: TreeNode[], kept: ReadonlySet<string>): TreeNode[] =>
-      nodes.flatMap((n) => {
-        const children = n.children ? prune(n.children, kept) : []
-        if (!kept.has(n.id) && children.length === 0) return []
-        return [{ ...n, children: children.length ? children : undefined }]
+    const convert = (
+      nodes: readonly MarkdownTocNode<{ id: string; level: number; heading: DocHeading }>[],
+    ): TreeNode[] =>
+      nodes.flatMap((entry) => {
+        const children = convert(entry.children)
+        if (narrowed && !keep(entry.item.heading) && children.length === 0) return []
+        if (children.length > 0) withChildren.add(entry.item.id)
+        return [
+          {
+            ...toTreeNode(entry.item.heading),
+            children: children.length > 0 ? children : undefined,
+          },
+        ]
       })
-    const kept = new Set<string>()
-    for (const h of headings) {
-      while (stack.length && stack[stack.length - 1]!.level >= h.level) stack.pop()
-      const entry = { level: h.level, node: node(h), kept: keep(h) }
-      if (entry.kept) kept.add(h.slug)
-      attach(entry)
-      stack.push(entry)
-    }
-    return { items: narrowed ? prune(roots, kept) : roots, parents: withChildren }
+    return { items: convert(tocTree), parents: withChildren }
   }, [headings, filter, needle, narrowed, changed, comments, version, marks, writing, t])
 
   const expanded = narrowed ? [...parents] : [...parents].filter((slug) => !folded.includes(slug))
+
+  // Keep the active section visible inside the TOC scroll viewport while reading.
+  useEffect(() => {
+    if (!current || hoveringRef.current || narrowed) return
+    const selectedEl = treeRef.current?.querySelector<HTMLElement>(
+      '[role="treeitem"][aria-selected="true"] > .ui-tvc__row',
+    )
+    selectedEl?.scrollIntoView({ block: 'nearest' })
+  }, [current, narrowed])
 
   return (
     <>
@@ -166,7 +173,16 @@ export function OutlineCard({
               ]}
             />
           </div>
-          <div className="k-pages__tree">
+          <div
+            ref={treeRef}
+            className="k-pages__tree"
+            onPointerEnter={() => {
+              hoveringRef.current = true
+            }}
+            onPointerLeave={() => {
+              hoveringRef.current = false
+            }}
+          >
             {narrowed && items.length === 0 ? (
               <NoneHere
                 text={
@@ -193,7 +209,10 @@ export function OutlineCard({
                 selected={current}
                 onSelect={(slug) => {
                   const heading = headings.find((h) => h.slug === slug)
-                  if (heading) onPick(heading)
+                  if (heading) {
+                    onPick(heading)
+                    if (left?.popped) left.setShown(false)
+                  }
                 }}
                 guides={false}
                 emptyText={
@@ -209,6 +228,17 @@ export function OutlineCard({
               />
             )}
           </div>
+          {popped && (
+            <div className="k-pages__foot">
+              <kbd>↑</kbd>
+              <kbd>↓</kbd>
+              <span>{t('pages.popMove')}</span>
+              <kbd>↵</kbd>
+              <span>{t('pages.popGo')}</span>
+              <span className="k-pages__foot-sp" />
+              <span>{t('pages.closesOnPick')}</span>
+            </div>
+          )}
         </div>
       </ViewerSlot>
     </>

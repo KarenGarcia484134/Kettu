@@ -1,13 +1,17 @@
 import type { TFunction } from 'i18next'
+import { collectWorkflowStepSessions, hasWorkflowSessionWaiting } from '@shared/activity-workflow'
 import { isActivelyRunning, type Project, type SessionSummary } from '@shared/agent-host'
 import {
   botChatOfSession,
   botChats,
   botDefaultChat,
   botRequestChatSession,
+  isBotRequestAwaitingApproval,
+  isBotWorkProjectVisible,
   type BotRequest,
   type BotView,
 } from '@shared/bots'
+import { canArchiveSession } from '@shared/session-archive'
 import type { TaskSummary } from '@shared/workflow'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { taskRowStatus } from '@renderer/features/tasks/model'
@@ -24,6 +28,7 @@ import {
   hostOfSession,
   nodeLastExecutedAt,
   sessionLastExecutedAt,
+  isPersistentCompletedSummary,
   type SessionNode,
 } from '@renderer/stores/sessions'
 import { rowStatus, type RowStatus } from './row-status'
@@ -34,7 +39,7 @@ import { rowStatus, type RowStatus } from './row-status'
  * - `interrupted`: sessions interrupted while running by a restart, update, or crash
  * - `running`: sessions actively running a turn or starting up
  * - `background`: sessions idle between turns with background commands, sub-agents, monitors, or schedules
- * - `completed`: sessions that finished in the background and still have unread replies
+ * - `completed`: unarchived sessions and workflow tasks that finished a run, plus unread Bot chats
  */
 export type ActivityBucket = 'waiting' | 'interrupted' | 'running' | 'background' | 'completed'
 
@@ -89,15 +94,18 @@ export interface ActivityCounts {
   running: number
   background: number
   completed: number
+  unreadCompleted: number
+  total: number
+}
+
+export interface ArchivableCompletedTargets {
+  sessionIds: string[]
+  taskIds: string[]
   total: number
 }
 
 function hasWaitingSummary(summary: SessionSummary): boolean {
-  return (
-    summary.permissionCount > 0 ||
-    summary.attention === 'permission' ||
-    summary.status === 'awaiting_permission'
-  )
+  return hasWorkflowSessionWaiting(summary)
 }
 
 function hasRunningSubagent(node: SessionNode): boolean {
@@ -158,44 +166,12 @@ function isTaskInArchivedProject(task: TaskSummary, projects: readonly Project[]
   return project !== undefined && isProjectArchived(project)
 }
 
-/** 一次性按 taskId 索引所有未归档步骤会话，避免每个任务重复遍历完整会话表。 */
-function indexTaskStepSessions(
-  byId: Record<string, SessionSummary>,
-): Map<string, SessionSummary[]> {
-  const byTask = new Map<string, SessionSummary[]>()
-  for (const summary of Object.values(byId)) {
-    const taskId = summary.task?.taskId
-    if (!taskId || summary.archivedAt != null) continue
-    let list = byTask.get(taskId)
-    if (!list) byTask.set(taskId, (list = []))
-    list.push(summary)
-  }
-  return byTask
-}
-
-/** 收集与该 Workflow 任务关联的所有未归档步骤会话（按 sessionId 去重）。 */
+/** 收集与该 Workflow 任务关联的所有未归档步骤会话及其嵌套子会话（按 sessionId 去重）。 */
 function collectTaskStepSessions(
   task: TaskSummary,
   byId: Record<string, SessionSummary>,
-  sessionsByTaskId: ReadonlyMap<string, readonly SessionSummary[]>,
 ): SessionSummary[] {
-  const seen = new Set<string>()
-  const sessions: SessionSummary[] = []
-  for (const step of task.steps) {
-    if (!step.sessionId || seen.has(step.sessionId)) continue
-    const summary = byId[step.sessionId]
-    if (summary && summary.archivedAt == null) {
-      seen.add(step.sessionId)
-      sessions.push(summary)
-    }
-  }
-  for (const summary of sessionsByTaskId.get(task.id) ?? []) {
-    if (!seen.has(summary.id)) {
-      seen.add(summary.id)
-      sessions.push(summary)
-    }
-  }
-  return sessions
+  return collectWorkflowStepSessions(task, byId)
 }
 
 /** 计算 Workflow 任务及所属步骤会话中的最近活跃时间。 */
@@ -209,12 +185,12 @@ function activeTaskUpdatedAt(task: TaskSummary, stepSessions: readonly SessionSu
 }
 
 /**
- * 将单条 Workflow 任务归类到活动视图优先级桶：
- * - 人工步骤/审阅/错误/卡住/步骤权限请求均优先归入 `waiting`（等你处理）；
- * - 活跃执行中归入 `running`；
- * - 仅剩被中断的步骤会话归入 `interrupted`；
- * - 后台等待归入 `background`；
- * - 已结束且仍有未读（且当前未前台打开）归入 `completed`。
+ * Classifies a workflow task into its Activity view priority bucket:
+ * - manual approval, review, error, or waiting step sessions go to `waiting`;
+ * - active execution goes to `running`;
+ * - interrupted step sessions go to `interrupted`;
+ * - background work goes to `background`;
+ * - ended unarchived tasks stay in `completed` until explicitly archived.
  */
 export function classifyActivityTask(
   task: TaskSummary,
@@ -251,15 +227,10 @@ export function classifyActivityTask(
     return { bucket: 'running', status }
   }
 
-  // 已结束任务：若当前正在查看任务页则直接收尾，否则有未读时归入刚完成。
-  if (activeTaskIds?.has(task.id)) return null
-  const hasUnreadStep = stepSessions.some((s) =>
-    isUnreadCompletedSummary(s, undefined, activeSessionIds),
-  )
-  if (task.unread || hasUnreadStep) {
-    return { bucket: 'completed', status }
-  }
-  return null
+  // Ended unarchived workflow tasks remain in Completed until explicitly archived.
+  void activeTaskIds
+  void activeSessionIds
+  return { bucket: 'completed', status }
 }
 
 function isNodeShown(
@@ -304,8 +275,8 @@ function isUnreadCompletedSummary(
   subagents: readonly SessionSummary[] | undefined,
   activeIds?: ReadonlySet<string>,
 ): boolean {
-  // bot_work 不产生独立未读，完成后统一由 bot_main 汇报收口。
-  if (summary.origin === 'bot_work') return false
+  // bot_work and subagent rows never emit independent unread completed items.
+  if (summary.origin === 'bot_work' || summary.origin === 'subagent') return false
   if (summary.origin === 'bot_main' && summary.empty === true) return false
   return (
     summary.archivedAt == null &&
@@ -315,8 +286,10 @@ function isUnreadCompletedSummary(
   )
 }
 
-function hasUnreadCompleted(node: SessionNode, activeIds?: ReadonlySet<string>): boolean {
+function isCompletedNode(node: SessionNode, activeIds?: ReadonlySet<string>): boolean {
   if (node.summary.origin === 'bot_work') return false
+  if (isPersistentCompletedSummary(node.summary)) return true
+  if (node.children.some((child) => isPersistentCompletedSummary(child.summary))) return true
   if (isUnreadCompletedSummary(node.summary, node.subagents, activeIds)) return true
   return node.children.some((child) =>
     isUnreadCompletedSummary(child.summary, child.subagents, activeIds),
@@ -359,6 +332,7 @@ export function classifyActivityNode(
   )
 
   if (node.summary.origin === 'bot_work') {
+    const directWaitingCount = node.summary.directPermissionCount ?? 0
     const isEscalated = options?.escalatedWorkIds?.has(node.summary.id) ?? false
     const targetMainId = options?.botMainByWorkId?.get(node.summary.id)
     const botId = node.summary.bot?.botId
@@ -368,14 +342,14 @@ export function classifyActivityNode(
         : botId != null && (options?.waitingBotIds?.has(botId) ?? false)
     const ownWaiting = node.own.permissionCount > 0 || hasWaitingSummary(node.summary)
 
-    // 1. 若 bot_work 下的普通子会话自身在等用户审批，直接进入 waiting。
-    if (waitingChild) {
+    // 1. bot_work 存在不经 Bot 上报的直审非工具等待项，或其普通子会话在等用户审批时，直接进入 waiting。
+    if (directWaitingCount > 0 || waitingChild) {
       return {
         bucket: 'waiting',
-        status:
-          isEscalated && coveredByWaitingMain
-            ? { ...status, waiting: Math.max(1, childWaitingCount(node)) }
-            : status,
+        status: {
+          ...status,
+          waiting: Math.max(1, directWaitingCount + childWaitingCount(node)),
+        },
       }
     }
 
@@ -436,7 +410,7 @@ export function classifyActivityNode(
   if (status.background !== null || hasRunningSubagent(node)) {
     return { bucket: 'background', status }
   }
-  if (hasUnreadCompleted(node, activeIds)) {
+  if (isCompletedNode(node, activeIds)) {
     return { bucket: 'completed', status }
   }
   return null
@@ -455,7 +429,7 @@ function resolveEscalatedBotWork(
   const botMainByWorkId = new Map<string, string>()
   if (requestsById) {
     for (const req of Object.values(requestsById)) {
-      if (req.status !== 'waiting_user' || req.archivedAt !== null || !req.sessionId) continue
+      if (!isBotRequestAwaitingApproval(req) || !req.sessionId) continue
       escalatedWorkIds.add(req.sessionId)
       const bot = bots?.[req.botId]
       const targetMain = bot ? botRequestChatSession(bot, req) : null
@@ -568,6 +542,10 @@ export function activitySessions(
       botMainByWorkId,
     })
     if (!classified) continue
+    if (classified.bucket !== 'waiting') {
+      const bot = entry.node.summary.bot?.botId ? bots?.[entry.node.summary.bot.botId] : undefined
+      if (!isBotWorkProjectVisible(entry.node.summary, bot)) continue
+    }
     items.push(buildItem(entry.node, entry.hostId, classified))
   }
 
@@ -622,11 +600,10 @@ export function activityItems(
     if (hostId !== null && away.includes(hostId)) return false
     return !isTaskInArchivedProject(task, projects)
   })
-  const sessionsByTaskId = candidateTasks.length > 0 ? indexTaskStepSessions(byId) : null
 
   for (const task of candidateTasks) {
     const hostId = options?.taskHosts?.[task.id] ?? hostOfPath(task.projectPath)
-    const stepSessions = collectTaskStepSessions(task, byId, sessionsByTaskId!)
+    const stepSessions = collectTaskStepSessions(task, byId)
     for (const stepSession of stepSessions) {
       claimedStepSessionIds.add(stepSession.id)
     }
@@ -646,7 +623,7 @@ export function activityItems(
     })
   }
 
-  // 双重防重：步骤会话本就因 origin='task' 被 activeActivityTree 排除，此处再按已认领集合兜底过滤，绝不重复计数。
+  // 双重防重：步骤会话及其派生子会话全部聚合进对应工作流主条目，绝不在活动视图单独刷屏或重复计数。
   const sessionItems = activitySessions(byId, projects, {
     hosts,
     away,
@@ -654,7 +631,21 @@ export function activityItems(
     bots: options?.bots,
     requestsById: options?.requestsById,
     escalatedWorkIds: options?.escalatedWorkIds,
-  }).filter((item) => !claimedStepSessionIds.has(item.id))
+  })
+    .filter((item) => !claimedStepSessionIds.has(item.id))
+    .map((item) =>
+      item.node.children.some((child) => claimedStepSessionIds.has(child.summary.id))
+        ? {
+            ...item,
+            node: {
+              ...item.node,
+              children: item.node.children.filter(
+                (child) => !claimedStepSessionIds.has(child.summary.id),
+              ),
+            },
+          }
+        : item,
+    )
 
   const items: ActivityItem[] = [...sessionItems, ...taskItems]
 
@@ -798,21 +789,56 @@ export function collectInterruptedSessionIds(
   return ids
 }
 
+/**
+ * Collects archivable top-level session IDs and ended workflow task IDs currently in the
+ * `completed` bucket for the "Archive all completed" bulk action.
+ *
+ * Never includes running, waiting, interrupted, background, or non-archivable rows (such as
+ * `bot_main`).
+ */
+export function collectArchivableCompletedTargets(
+  items: readonly ActivityItem[],
+): ArchivableCompletedTargets {
+  const sessionIds: string[] = []
+  const taskIds: string[] = []
+  for (const item of items) {
+    if (item.bucket !== 'completed') continue
+    if (item.kind === 'task') {
+      if (item.task.archivedAt === null && item.task.status !== 'running') {
+        taskIds.push(item.task.id)
+      }
+      continue
+    }
+    if (canArchiveSession(item.node.summary)) {
+      sessionIds.push(item.node.summary.id)
+    }
+  }
+  return {
+    sessionIds,
+    taskIds,
+    total: sessionIds.length + taskIds.length,
+  }
+}
+
 /** Counts activity items (sessions + workflow tasks) per bucket and overall. */
 export function countActivitySessions(
-  items: readonly Pick<ActivityItem, 'bucket'>[],
+  items: readonly (Pick<ActivityItem, 'bucket'> & { status?: Pick<RowStatus, 'unread'> })[],
 ): ActivityCounts {
   let waiting = 0
   let interrupted = 0
   let running = 0
   let background = 0
   let completed = 0
+  let unreadCompleted = 0
   for (const item of items) {
     if (item.bucket === 'waiting') waiting++
     else if (item.bucket === 'interrupted') interrupted++
     else if (item.bucket === 'running') running++
     else if (item.bucket === 'background') background++
-    else completed++
+    else {
+      completed++
+      if (item.status?.unread) unreadCompleted++
+    }
   }
   return {
     waiting,
@@ -820,6 +846,7 @@ export function countActivitySessions(
     running,
     background,
     completed,
+    unreadCompleted,
     total: waiting + interrupted + running + background + completed,
   }
 }
@@ -829,12 +856,12 @@ export function activityButtonTone(counts: ActivityCounts): ActivityBucket | nul
   if (counts.waiting > 0) return 'waiting'
   if (counts.interrupted > 0) return 'interrupted'
   if (counts.running > 0) return 'running'
-  if (counts.completed > 0) return 'completed'
+  if (counts.unreadCompleted > 0) return 'completed'
   if (counts.background > 0) return 'background'
   return null
 }
 
-/** 格式化活动视图条目的次要上下文副标题：区分普通项目会话、Bot 对话（含外部渠道）与 Bot 工作会话。 */
+/** 格式化活动视图条目的次要上下文副标题：区分普通项目会话、工作流进度、Bot 对话（含外部渠道）与 Bot 工作会话。 */
 export function activityContextText(
   item: Pick<ActivitySession, 'projectName'> &
     Partial<Pick<ActivitySession, 'botRole' | 'botName'>>,
@@ -842,6 +869,7 @@ export function activityContextText(
     noProjectLabel: string
     botLabel?: string
     channelLabel?: string | null
+    progressText?: string | null
     hostName?: string | null
     showHost: boolean
     separator: string
@@ -857,13 +885,16 @@ export function activityContextText(
   } else {
     parts.push(item.projectName ?? options.noProjectLabel)
   }
+  if (options.progressText) {
+    parts.push(options.progressText)
+  }
   if (options.showHost && options.hostName) {
     parts.push(options.hostName)
   }
   return parts.join(options.separator)
 }
 
-/** Concise localized summary of active and completed unread sessions for tooltips and a11y. */
+/** Concise localized summary of active and completed items for tooltips and a11y. */
 export function activitySummaryText(
   t: TFunction<'sidebar'>,
   counts: ActivityCounts,

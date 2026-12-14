@@ -71,21 +71,35 @@ function visibleEdges(list: HTMLElement, row: HTMLElement): Edges {
 }
 
 /**
- * One highlight for a list's rows that glides to whichever row Base UI marks `data-highlighted`.
+ * One highlight for a list's rows that glides to whichever row Base UI marks `data-highlighted`,
+ * or rests on the row matching `rest` while none is.
  * Place it as the first child of the positioned element the rows scroll in; the rows then draw no
  * highlight of their own. Rows may also scroll in containers of their own inside that element: the
  * highlight follows them and is cut where their rows are.
  */
-export function GlideHighlight({ className }: { className?: string }) {
+export function GlideHighlight({ className, rest }: { className?: string; rest?: string }) {
   const ref = useRef<HTMLSpanElement>(null)
   const [box, setBox] = useState<Box | null>(null)
 
   useLayoutEffect(() => {
     const list = ref.current?.parentElement
     if (!list) return
-    // `glides` is false for a scroll, which moves the row under the highlight, not to another row.
+    let activeRow: HTMLElement | null = null
+    let resizeObserver: ResizeObserver | null = null
+    const syncActiveRow = (row: HTMLElement | null) => {
+      if (row === activeRow) return
+      if (resizeObserver && activeRow) resizeObserver.unobserve(activeRow)
+      activeRow = row
+      if (resizeObserver && row) resizeObserver.observe(row)
+    }
+    // `glides` is false for a scroll or resize, which moves or resizes the row under the highlight,
+    // not to another row.
     const measure = (glides: boolean) => {
-      const row = list.querySelector<HTMLElement>('[data-highlighted]')
+      const row =
+        list.querySelector<HTMLElement>('[data-highlighted]') ??
+        (rest ? list.querySelector<HTMLElement>(rest) : null)
+      const sameRow = row !== null && row === activeRow
+      syncActiveRow(row)
       if (!row) {
         setBox(null)
         return
@@ -102,6 +116,7 @@ export function GlideHighlight({ className }: { className?: string }) {
       const clip = cut
         ? `inset(${inset(edges.top - y)} ${inset(x + width - edges.right)} ${inset(y + height - edges.bottom)} ${inset(edges.left - x)})`
         : null
+      const shouldGlide = glides && !sameRow
       setBox((last) =>
         last &&
         last.x === x &&
@@ -110,12 +125,17 @@ export function GlideHighlight({ className }: { className?: string }) {
         last.height === height &&
         last.clip === clip
           ? last
-          : { x, y, width, height, clip, glides: glides && last !== null },
+          : { x, y, width, height, clip, glides: shouldGlide && last !== null },
       )
     }
     const place = () => measure(true)
+    const syncSize = () => measure(false)
     const follow = (event: Event) => {
       if (event.target !== list) measure(false)
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(syncSize)
+      resizeObserver.observe(list)
     }
     place()
     const observer = new MutationObserver(place)
@@ -123,15 +143,16 @@ export function GlideHighlight({ className }: { className?: string }) {
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ['data-highlighted'],
+      attributeFilter: rest ? ['data-highlighted', 'data-checked'] : ['data-highlighted'],
     })
     // A scroll does not bubble, so a container inside the list is heard in the capture phase.
     list.addEventListener('scroll', follow, true)
     return () => {
       observer.disconnect()
+      resizeObserver?.disconnect()
       list.removeEventListener('scroll', follow, true)
     }
-  }, [])
+  }, [rest])
 
   return (
     <motion.span

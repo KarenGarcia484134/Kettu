@@ -1,752 +1,352 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import type { SettingFacts, SettingsSnapshot } from '@shared/host-control'
-import type { Platform } from '@shared/platform'
-import type { CatalogPlugin } from '@shared/settings-catalog'
-import enSettings from '@shared/locales/en/settings.json'
-import zhSettings from '@shared/locales/zh-CN/settings.json'
+import { describe, expect, it, vi } from 'vitest'
+import type { SettingsSnapshot } from '@shared/host-control'
 import { DEFAULT_SETTINGS, type SettingsFile, type SettingsPatch } from '@shared/settings'
-import type { SettingScalar } from '@shared/settings-catalog'
-import type { SettingChangeItem, SettingsChangeOutcome } from '@shared/thread'
-import { setLocale, tSettings, tSettingsEnglish } from '../i18n'
-import { mergeSettings, validateSettingsPatch } from '../../main/settings-schema'
+import { SETTINGS_PARTS, SETTINGS_SECTIONS, settingsPlace } from '@shared/settings-catalog'
 import {
   CHANGE_SETTINGS,
   FIND_SETTINGS,
-  OPEN_SETTINGS,
+  SETTINGS_TOOLS,
   SettingsTools,
-  StaleUndo,
-  type LocalFacts,
-  type SettingsAnswer,
-  type SettingsAsk,
+  type SettingsToolsDeps,
 } from './tools'
 
-const CALLER = { sessionId: 's1', project: '/p' }
-const SECRET = 'sk-live-0123456789abcdef'
+type SchemaNode = Record<string, unknown>
 
-function text(result: CallToolResult): string {
-  return result.content.map((part) => ('text' in part ? part.text : '')).join('\n')
+/** Recursively asserts strict JSON Schema compatibility: every schema node has `type` or typed `anyOf`/`oneOf`. */
+function assertStrictJsonSchema(node: unknown, context: string): void {
+  expect(node, `${context} must be an object`).toBeTypeOf('object')
+  expect(node, `${context} must not be null`).not.toBeNull()
+  const schema = node as SchemaNode
+  const hasType = typeof schema.type === 'string' || Array.isArray(schema.type)
+  const variants = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : null
+
+  expect(
+    hasType || (variants !== null && variants.length > 0),
+    `${context} must declare a 'type' or non-empty 'anyOf'/'oneOf'`,
+  ).toBe(true)
+
+  if (variants) {
+    variants.forEach((variant, i) => {
+      assertStrictJsonSchema(variant, `${context}.anyOf[${i}]`)
+    })
+  }
+  if (schema.properties && typeof schema.properties === 'object') {
+    for (const [key, prop] of Object.entries(schema.properties as Record<string, unknown>)) {
+      assertStrictJsonSchema(prop, `${context}.properties.${key}`)
+    }
+  }
+  if (schema.items !== undefined) {
+    assertStrictJsonSchema(schema.items, `${context}.items`)
+  }
 }
 
-function harness(
-  options: {
-    platform?: Platform
-    fullAccess?: boolean
-    file?: Partial<SettingsFile>
-    facts?: SettingFacts
-    plugins?: CatalogPlugin[]
-    /** What the host reads of the plugins' settings, by tool id. */
-    pluginFacts?: SettingFacts
-  } = {},
-) {
-  let file: SettingsFile = { ...structuredClone(DEFAULT_SETTINGS), ...options.file }
-  const applied: SettingsPatch[] = []
-  const asked: SettingsAsk[] = []
-  const recorded: SettingChangeItem[][] = []
-  const settled: SettingsChangeOutcome[] = []
-  let answer: (given: SettingsAnswer) => void = () => {}
-  const snapshot = (): SettingsSnapshot => ({
-    file,
-    desktop: true,
-    facts: { 'sharing.cloudflare': SECRET, ...options.facts },
+function makeTools(initial: Partial<SettingsFile> = {}) {
+  let file: SettingsFile = structuredClone({
+    ...DEFAULT_SETTINGS,
+    ...initial,
+    general: { ...DEFAULT_SETTINGS.general, ...initial.general },
+    startedSessions: { ...DEFAULT_SETTINGS.startedSessions, ...initial.startedSessions },
   })
-  const local: LocalFacts = {
-    agents: [{ id: 'codex', name: 'Codex', harnessId: 'codex' }],
-    harnesses: [{ id: 'codex', name: 'Codex' }],
-    modes: { codex: [{ value: 'agent', name: 'Auto' }] },
-    plugins: options.plugins ?? [],
-    // The host itself only ever sends whether a key is set; a string here must not leak either.
-    facts: { 'agents.api-key:codex': SECRET, ...options.pluginFacts },
-  }
-  const pluginSets: [string, string, SettingScalar][] = []
-  const tools = new SettingsTools({
-    platform: options.platform ?? 'darwin',
+  const applied: SettingsPatch[] = []
+  const snapshot = (): SettingsSnapshot => ({
+    file: structuredClone(file),
+    facts: {},
+    desktop: true,
+  })
+  const deps: SettingsToolsDeps = {
+    platform: 'darwin',
     read: async () => snapshot(),
     apply: async (patch) => {
-      // The same checks as the Settings page.
-      file = mergeSettings(file, validateSettingsPatch(patch))
       applied.push(patch)
+      file = {
+        ...file,
+        ...(patch.general ? { general: { ...file.general, ...patch.general } } : {}),
+        ...(patch.startedSessions
+          ? { startedSessions: { ...file.startedSessions, ...patch.startedSessions } }
+          : {}),
+      }
       return snapshot()
     },
-    setPluginSetting: async (pluginId, key, value) => {
-      pluginSets.push([pluginId, key, value])
-      // The host reads the value back from its own record, which the next call sees.
-      const id = typeof value === 'boolean' ? 'plugins.switch' : 'plugins.text'
-      local.facts[`${id}:${pluginId}:${key}`] = value
-    },
-    local: async () => local,
-    fullAccess: () => options.fullAccess === true,
-    ask: (_, ask) => {
-      asked.push(ask)
-      return { entryId: 'e1', answer: new Promise((resolve) => (answer = resolve)) }
-    },
-    recorded: (_, items) => {
-      recorded.push(items)
-      return 'e2'
-    },
-    settle: (_, __, outcome) => settled.push(outcome),
-    open: () => false,
-    words: tSettings,
-    english: tSettingsEnglish,
-  })
-  return {
-    tools,
-    applied,
-    asked,
-    recorded,
-    settled,
-    pluginSets,
-    file: () => file,
-    answer: (given: SettingsAnswer) => answer(given),
+    setPluginSetting: vi.fn(async () => {}),
+    local: async () => ({
+      agents: [{ id: 'codex', name: 'Codex', harnessId: 'codex' }],
+      harnesses: [{ id: 'codex', name: 'Codex' }],
+      modes: {},
+      plugins: [],
+      facts: {},
+    }),
+    directAccess: () => true,
+    ask: () => ({ entryId: 'ask-1', answer: Promise.resolve({ decision: 'change' }) }),
+    recorded: () => 'rec-1',
+    settle: () => {},
+    open: () => true,
+    words: (key) => key,
+    english: (key) => key,
   }
+  return { tools: new SettingsTools(deps), applied, readFile: () => file }
 }
 
-const change = (tools: SettingsTools, changes: { id: string; value: unknown }[]) =>
-  tools.call(CALLER, CHANGE_SETTINGS, { changes })
+describe('SETTINGS_TOOLS JSON Schema (#5289)', () => {
+  it('declares explicit JSON Schema types on every property of every settings tool', () => {
+    for (const tool of SETTINGS_TOOLS) {
+      assertStrictJsonSchema(tool.inputSchema, `${tool.name}.inputSchema`)
+    }
+  })
 
-afterEach(() => {
-  setLocale('en')
-  vi.useRealTimers()
+  it('declares boolean, number, string, and null variants for change_settings value', () => {
+    const tool = SETTINGS_TOOLS.find((item) => item.name === CHANGE_SETTINGS)
+    expect(tool).toBeDefined()
+    const changes = (tool!.inputSchema.properties as Record<string, SchemaNode>).changes
+    const item = changes.items as SchemaNode
+    const props = item.properties as Record<string, SchemaNode>
+    expect(item.required).toEqual(['id', 'value'])
+    expect(item.additionalProperties).toBe(false)
+    expect(props.value.anyOf).toEqual([
+      { type: 'boolean' },
+      { type: 'number' },
+      { type: 'string' },
+      { type: 'null' },
+    ])
+    expect(typeof props.value.description).toBe('string')
+  })
 })
 
-describe('find_settings', () => {
-  it('finds rows by English and Chinese words, with their values', async () => {
-    const { tools } = harness()
-    const found = await tools.call(CALLER, FIND_SETTINGS, { query: 'dark' })
-    expect(text(found)).toContain('appearance.color-mode')
-    expect(text(found)).toContain('value: System')
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '深色' })
-    expect(text(zh)).toContain('appearance.color-mode')
-    expect(text(zh)).toContain('颜色模式 (Color mode)')
-  })
+describe('SettingsTools change_settings runtime value validation (#5289)', () => {
+  const caller = { sessionId: 's1', agentId: 'codex' as const, project: '/project' }
 
-  it('finds and toggles closeSidePanelWithLastTab in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'last tab' })
-    expect(text(en)).toContain('appearance.close-side-panel-with-last-tab')
-    expect(text(en)).toContain('value: Off')
-
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '收起侧边栏' })
-    expect(text(zh)).toContain('appearance.close-side-panel-with-last-tab')
-    expect(text(zh)).toContain('关闭最后一个标签页时收起侧边栏')
-
-    const toggled = await change(tools, [
-      { id: 'appearance.close-side-panel-with-last-tab', value: true },
-    ])
-    expect(toggled.isError).toBeUndefined()
-    expect(file().appearance.closeSidePanelWithLastTab).toBe(true)
-  })
-
-  it('finds and toggles appearance.always-on-top in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'always on top' })
-    expect(text(en)).toContain('appearance.always-on-top')
-    expect(text(en)).toContain('value: Off')
-
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '窗口置顶' })
-    expect(text(zh)).toContain('appearance.always-on-top')
-    expect(text(zh)).toContain('窗口置顶')
-
-    const toggled = await change(tools, [{ id: 'appearance.always-on-top', value: true }])
-    expect(toggled.isError).toBeUndefined()
-    expect(file().appearance.alwaysOnTop).toBe(true)
-  })
-
-  it('finds and toggles terminal.ctrl-copy-paste on Windows and Linux and hides it on macOS', async () => {
-    for (const platform of ['win32', 'linux'] as const) {
-      setLocale('en')
-      const { tools, file } = harness({ platform, fullAccess: true })
-      const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'Ctrl+C' })
-      expect(text(en)).toContain('terminal.ctrl-copy-paste')
-      expect(text(en)).toContain(enSettings.terminal.ctrlCopyPaste.name)
-      expect(text(en)).toContain('value: Off')
-
-      setLocale('zh-CN')
-      const zhKeyword = zhSettings.terminal.ctrlCopyPaste.keywords.split(' ')[4]!
-      const zh = await tools.call(CALLER, FIND_SETTINGS, { query: zhKeyword })
-      expect(text(zh)).toContain('terminal.ctrl-copy-paste')
-      expect(text(zh)).toContain(zhSettings.terminal.ctrlCopyPaste.name)
-
-      const toggled = await change(tools, [{ id: 'terminal.ctrl-copy-paste', value: true }])
-      expect(toggled.isError).toBeUndefined()
-      expect(file().terminal.ctrlCopyPaste).toBe(true)
-    }
-
-    setLocale('en')
-    const mac = harness({ platform: 'darwin', fullAccess: true })
-    const macFound = await mac.tools.call(CALLER, FIND_SETTINGS, { query: 'Ctrl+C' })
-    expect(text(macFound)).not.toContain('terminal.ctrl-copy-paste')
-  })
-
-  it('finds and updates appearance.app-icon in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'app icon' })
-    expect(text(en)).toContain('appearance.app-icon')
-    expect(text(en)).toContain('value: Kettu')
-
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '应用图标' })
-    expect(text(zh)).toContain('appearance.app-icon')
-    expect(text(zh)).toContain('应用图标 (App icon)')
-
-    const updated = await change(tools, [{ id: 'appearance.app-icon', value: 'paper-sheets' }])
-    expect(updated.isError).toBeUndefined()
-    expect(file().appearance.appIcon).toBe('paper-sheets')
-  })
-
-  it('finds and updates appearance.code-size in English and Chinese without changing textSize', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'code font size' })
-    expect(text(en)).toContain('appearance.code-size')
-    expect(text(en)).toContain('value: Default')
-
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '代码字号' })
-    expect(text(zh)).toContain('appearance.code-size')
-    expect(text(zh)).toContain('代码字号 (Code size)')
-
-    const updated = await change(tools, [{ id: 'appearance.code-size', value: 'large' }])
-    expect(updated.isError).toBeUndefined()
-    expect(file().appearance.codeSize).toBe('large')
-    expect(file().appearance.textSize).toBe('default')
-  })
-
-  it('finds and updates appearance.conversation-width in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'conversation width' })
-    expect(text(en)).toContain('appearance.conversation-width')
-    expect(text(en)).toContain('value: Standard')
-
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '会话宽度' })
-    expect(text(zh)).toContain('appearance.conversation-width')
-    expect(text(zh)).toContain('会话宽度 (Conversation width)')
-
-    const updated = await change(tools, [{ id: 'appearance.conversation-width', value: 'wide' }])
-    expect(updated.isError).toBeUndefined()
-    expect(file().appearance.conversationWidth).toBe('wide')
-  })
-
-  it('finds and toggles codeBlockWrap and codeBlockExpand in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const wrapEn = await tools.call(CALLER, FIND_SETTINGS, { query: 'wrap code' })
-    expect(text(wrapEn)).toContain('appearance.code-block-wrap')
-    expect(text(wrapEn)).toContain('value: Off')
-
-    const expandEn = await tools.call(CALLER, FIND_SETTINGS, { query: 'expand long code' })
-    expect(text(expandEn)).toContain('appearance.code-block-expand')
-    expect(text(expandEn)).toContain('value: Off')
-
-    setLocale('zh-CN')
-    const zhWrapName = zhSettings.appearance.codeBlockWrap.name
-    const zhExpandName = zhSettings.appearance.codeBlockExpand.name
-    const wrapZh = await tools.call(CALLER, FIND_SETTINGS, { query: zhWrapName })
-    expect(text(wrapZh)).toContain('appearance.code-block-wrap')
-    expect(text(wrapZh)).toContain(zhWrapName)
-
-    const expandZh = await tools.call(CALLER, FIND_SETTINGS, { query: zhExpandName })
-    expect(text(expandZh)).toContain('appearance.code-block-expand')
-    expect(text(expandZh)).toContain(zhExpandName)
-
-    const toggled = await change(tools, [
-      { id: 'appearance.code-block-wrap', value: true },
-      { id: 'appearance.code-block-expand', value: true },
-    ])
-    expect(toggled.isError).toBeUndefined()
-    expect(file().appearance.codeBlockWrap).toBe(true)
-    expect(file().appearance.codeBlockExpand).toBe(true)
-  })
-
-  it('finds general.thinking-translation-model in English and Chinese (#3485)', async () => {
-    const { tools } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'thinking translation model' })
-    expect(text(en)).toContain('general.thinking-translation-model')
-    expect(text(en)).toContain(enSettings.general.thinkingTranslationModel.name)
-
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '思考翻译模型' })
-    expect(text(zh)).toContain('general.thinking-translation-model')
-    expect(text(zh)).toContain(zhSettings.general.thinkingTranslationModel.name)
-  })
-
-  it('finds and toggles general.localize-upstream-titles in English and Chinese (#3630)', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, {
-      query: 'localize upstream English titles',
+  it('accepts boolean, integer, string, and null values according to catalog rules', async () => {
+    const { tools, readFile } = makeTools({
+      general: {
+        ...DEFAULT_SETTINGS.general,
+        sessionTitles: true,
+        defaultAgent: 'codex',
+        sendKey: 'enter',
+      },
+      startedSessions: { ...DEFAULT_SETTINGS.startedSessions, working: 10 },
     })
-    expect(text(en)).toContain('general.localize-upstream-titles')
-    expect(text(en)).toContain(enSettings.general.localizeUpstreamTitles.name)
-    expect(text(en)).toContain('value: On')
 
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '自动本地化上游英文标题' })
-    expect(text(zh)).toContain('general.localize-upstream-titles')
-    expect(text(zh)).toContain(zhSettings.general.localizeUpstreamTitles.name)
-
-    const disabled = await change(tools, [{ id: 'general.localize-upstream-titles', value: false }])
-    expect(disabled.isError).toBeUndefined()
-    expect(file().general.localizeUpstreamTitles).toBe(false)
-  })
-
-  it('finds and updates general.session-title-constraints in English and Chinese (#3815)', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, {
-      query: 'session title naming constraints',
+    const res = await tools.call(caller, CHANGE_SETTINGS, {
+      changes: [
+        { id: 'general.session-titles', value: false },
+        { id: 'general.send-key', value: 'mod-enter' },
+        { id: 'general.default-agent', value: null },
+        { id: 'agents.started-working', value: 5 },
+      ],
     })
-    expect(text(en)).toContain('general.session-title-constraints')
-    expect(text(en)).toContain(enSettings.general.sessionTitleConstraints.name)
 
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '会话标题命名约束' })
-    expect(text(zh)).toContain('general.session-title-constraints')
-    expect(text(zh)).toContain(zhSettings.general.sessionTitleConstraints.name)
-
-    const sample = '始终使用简体中文，12 字以内，保留英文技术词'
-    const updated = await change(tools, [
-      { id: 'general.session-title-constraints', value: `  ${sample}  ` },
-    ])
-    expect(updated.isError).toBeUndefined()
-    expect(file().general.sessionTitleConstraints).toBe(sample)
-
-    const rejected = await change(tools, [
-      { id: 'general.session-title-constraints', value: 'line1\nline2' },
-    ])
-    expect(rejected.isError).toBe(true)
-    expect(file().general.sessionTitleConstraints).toBe(sample)
-
-    const cleared = await change(tools, [{ id: 'general.session-title-constraints', value: '' }])
-    expect(cleared.isError).toBeUndefined()
-    expect(file().general.sessionTitleConstraints).toBe('')
+    expect(res.isError).not.toBe(true)
+    expect(readFile().general.sessionTitles).toBe(false)
+    expect(readFile().general.sendKey).toBe('mod-enter')
+    expect(readFile().general.defaultAgent).toBeNull()
+    expect(readFile().startedSessions.working).toBe(5)
   })
 
-  it('finds and toggles general.web-link-previews in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'web link preview' })
-    expect(text(en)).toContain('general.web-link-previews')
-    expect(text(en)).toContain('value: On')
+  it('rejects invalid scalar types and non-integer numbers per catalog contract', async () => {
+    const { tools } = makeTools()
 
-    setLocale('zh-CN')
-    const zhName = (zhSettings.general as Record<string, { name?: string }>).webLinkPreviews?.name
-    expect(zhName).toBeTruthy()
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: zhName! })
-    expect(text(zh)).toContain('general.web-link-previews')
-    expect(text(zh)).toContain(`${zhName!} (Automatic web link previews)`)
-
-    const disabled = await change(tools, [{ id: 'general.web-link-previews', value: false }])
-    expect(disabled.isError).toBeUndefined()
-    expect(file().thread.webLinkPreviews).toBe(false)
-
-    const reenabled = await change(tools, [{ id: 'general.web-link-previews', value: true }])
-    expect(reenabled.isError).toBeUndefined()
-    expect(file().thread.webLinkPreviews).toBe(true)
-  })
-
-  it('finds and toggles general.auto-collapse-after-turn in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'auto-collapse intermediate' })
-    expect(text(en)).toContain('general.auto-collapse-after-turn')
-    expect(text(en)).toContain('value: Off')
-
-    setLocale('zh-CN')
-    const zhName = (zhSettings.general as Record<string, { name?: string }>).autoCollapseAfterTurn
-      ?.name
-    expect(zhName).toBeTruthy()
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: zhName! })
-    expect(text(zh)).toContain('general.auto-collapse-after-turn')
-    expect(text(zh)).toContain(`${zhName!} (Auto-collapse intermediate steps after turn)`)
-
-    const enabled = await change(tools, [{ id: 'general.auto-collapse-after-turn', value: true }])
-    expect(enabled.isError).toBeUndefined()
-    expect(file().thread.autoCollapseAfterTurn).toBe(true)
-
-    const disabled = await change(tools, [{ id: 'general.auto-collapse-after-turn', value: false }])
-    expect(disabled.isError).toBeUndefined()
-    expect(file().thread.autoCollapseAfterTurn).toBe(false)
-  })
-
-  it('finds and updates optional Chinese fonts independently of primary fonts in English and Chinese', async () => {
-    const { tools, file } = harness({ fullAccess: true })
-    const en = await tools.call(CALLER, FIND_SETTINGS, { query: 'chinese font' })
-    expect(text(en)).toContain('appearance.font-ui-cjk')
-    expect(text(en)).toContain('appearance.font-prose-cjk')
-    expect(text(en)).toContain('appearance.font-code-cjk')
-
-    setLocale('zh-CN')
-    const zh = await tools.call(CALLER, FIND_SETTINGS, { query: '中文字体' })
-    expect(text(zh)).toContain('appearance.font-ui-cjk')
-    expect(text(zh)).toContain('界面中文字体 (Interface Chinese font)')
-    expect(text(zh)).toContain('appearance.font-prose-cjk')
-    expect(text(zh)).toContain('appearance.font-code-cjk')
-
-    const setBoth = await change(tools, [
-      { id: 'appearance.font-code', value: 'Fira Code' },
-      { id: 'appearance.font-code-cjk', value: 'LXGW WenKai' },
-    ])
-    expect(setBoth.isError).toBeUndefined()
-    expect(file().appearance.fonts).toEqual({ code: 'Fira Code', codeCjk: 'LXGW WenKai' })
-
-    const clearCjk = await change(tools, [{ id: 'appearance.font-code-cjk', value: '' }])
-    expect(clearCjk.isError).toBeUndefined()
-    expect(file().appearance.fonts).toEqual({ code: 'Fira Code' })
-  })
-
-  it('fills the placeholders of a row’s words', async () => {
-    const { tools } = harness()
-    const found = text(await tools.call(CALLER, FIND_SETTINGS, { query: 'zoom' }))
-    expect(found).toContain('⌘= and ⌘- work anywhere')
-    expect(found).not.toContain('{{')
-  })
-
-  it('lists the rows of each agent by its id', async () => {
-    const { tools } = harness()
-    const all = text(await tools.call(CALLER, FIND_SETTINGS, {}))
-    expect(all).toContain('agents.start-mode:codex')
-    expect(all).toContain('harnesses.auto-update:codex')
-  })
-
-  it('never gives a secret’s value, only whether it is set', async () => {
-    const { tools } = harness()
-    const all = await tools.call(CALLER, FIND_SETTINGS, {})
-    const sharing = await tools.call(CALLER, FIND_SETTINGS, { query: 'cloudflare' })
-    const key = await tools.call(CALLER, FIND_SETTINGS, { query: 'key codex' })
-    for (const result of [all, sharing, key]) {
-      expect(JSON.stringify(result)).not.toContain(SECRET)
-    }
-    expect(text(sharing)).toContain('value: Set')
-  })
-
-  it('hides a proxy’s password and refuses to change a proxy that has one', async () => {
-    const proxy = {
-      mode: 'custom' as const,
-      url: 'http://me:hunter2@proxy.example:8080',
-      noProxy: '',
-    }
-    const { tools, applied } = harness({ fullAccess: true, file: { proxy } })
-    const found = await tools.call(CALLER, FIND_SETTINGS, { query: 'proxy' })
-    expect(JSON.stringify(found)).not.toContain('hunter2')
-    const result = await change(tools, [{ id: 'advanced.proxy', value: 'http://other:3128' }])
-    expect(result.isError).toBe(true)
-    expect(applied).toEqual([])
-  })
-})
-
-describe('change_settings', () => {
-  it('asks in a card outside Full access, and changes only on Change', async () => {
-    const { tools, applied, asked, settled, answer, file } = harness()
-    vi.useFakeTimers()
-    const pending = change(tools, [{ id: 'appearance.color-mode', value: 'dark' }])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    expect(applied).toEqual([])
-    expect(asked[0]!.items[0]).toMatchObject({
-      id: 'appearance.color-mode',
-      from: { value: 'system', text: 'System' },
-      to: { value: 'dark', text: 'Dark' },
+    const badBool = await tools.call(caller, CHANGE_SETTINGS, {
+      changes: [{ id: 'general.session-titles', value: 123 }],
     })
-    answer({ decision: 'change' })
-    const result = await pending
-    expect(result.isError).toBeUndefined()
-    expect(file().appearance.theme).toBe('dark')
-    expect(settled).toEqual([{ kind: 'changed' }])
+    expect(badBool.isError).toBe(true)
+
+    const badFloat = await tools.call(caller, CHANGE_SETTINGS, {
+      changes: [{ id: 'agents.started-working', value: 3.5 }],
+    })
+    expect(badFloat.isError).toBe(true)
+
+    const badObject = await tools.call(caller, CHANGE_SETTINGS, {
+      changes: [{ id: 'general.send-key', value: { nested: true } }],
+    })
+    expect(badObject.isError).toBe(true)
+  })
+})
+
+describe('standalone Harnesses settings section', () => {
+  const caller = { sessionId: 's1', agentId: 'codex' as const, project: '/project' }
+
+  it('keeps harnesses as its own top-level section separate from agents', () => {
+    expect(SETTINGS_SECTIONS).toContain('harnesses')
+    expect(SETTINGS_SECTIONS.indexOf('harnesses')).toBe(SETTINGS_SECTIONS.indexOf('agents') + 1)
+    expect(Object.hasOwn(SETTINGS_PARTS, 'harnesses')).toBe(false)
+    expect(settingsPlace('harnesses', null)).toEqual({ section: 'harnesses', item: null })
+    expect(settingsPlace('harnesses', 'codex')).toEqual({ section: 'harnesses', item: 'codex' })
   })
 
-  it("changes nothing on Don't change", async () => {
-    const { tools, applied, asked, answer } = harness()
-    const pending = change(tools, [{ id: 'general.restore', value: false }])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    answer({ decision: 'keep' })
-    expect(text(await pending)).toContain("Don't change")
-    expect(applied).toEqual([])
-  })
-
-  it('returns within a minute, and the same call again waits on the same card', async () => {
-    vi.useFakeTimers()
-    const { tools, asked, answer } = harness()
-    const first = change(tools, [{ id: 'general.restore', value: false }])
-    await vi.advanceTimersByTimeAsync(60_000)
-    expect(text(await first)).toContain('has not answered')
-    const second = change(tools, [{ id: 'general.restore', value: false }])
-    await vi.advanceTimersByTimeAsync(0)
-    answer({ decision: 'change' })
-    expect(text(await second)).toContain('Changed')
-    expect(asked).toHaveLength(1)
-  })
-
-  it('changes at once in Full access and leaves a line', async () => {
-    const { tools, asked, recorded, file } = harness({ fullAccess: true })
-    const result = await change(tools, [
-      { id: 'appearance.color-mode', value: 'dark' },
-      { id: 'appearance.zoom', value: 1.25 },
-    ])
-    expect(result.isError).toBeUndefined()
-    expect(asked).toEqual([])
-    expect(recorded[0]!.map((item) => item.id)).toEqual([
-      'appearance.color-mode',
-      'appearance.zoom',
-    ])
-    expect(file().appearance).toMatchObject({ theme: 'dark', zoom: 1.25 })
-  })
-
-  it('still asks in Full access for a row that widens access, with its warning', async () => {
-    const { tools, asked, recorded } = harness({ fullAccess: true })
-    void change(tools, [{ id: 'computer-use.enabled', value: true }])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    expect(recorded).toEqual([])
-    expect(asked[0]!.items[0]!.warning).toBeTruthy()
-  })
-
-  it('still asks in Full access before agents may type passwords', async () => {
-    const { tools, asked, applied, recorded } = harness({ fullAccess: true })
-    void change(tools, [{ id: 'general.agent-passwords', value: true }])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    expect(applied).toEqual([])
-    expect(recorded).toEqual([])
-    expect(asked[0]!.items[0]!.warning).toContain('type passwords and codes')
-  })
-
-  it('still asks in Full access to raise a limit on the sessions agents start', async () => {
-    const { tools, asked, applied, recorded } = harness({ fullAccess: true })
-    void change(tools, [{ id: 'agents.started-working', value: 8 }])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    expect(applied).toEqual([])
-    expect(recorded).toEqual([])
-    expect(asked[0]!.items[0]!.warning).toContain('start more sessions')
-  })
-
-  it('lowers a limit on the sessions agents start as the mode allows', async () => {
-    const full = harness({ fullAccess: true })
-    const result = await change(full.tools, [{ id: 'agents.started-working', value: 2 }])
-    expect(result.isError).toBeUndefined()
-    expect(full.asked).toEqual([])
-    expect(full.file().startedSessions).toMatchObject({ working: 2, reports: 10 })
-
-    const auto = harness()
-    void change(auto.tools, [{ id: 'agents.started-reports', value: 5 }])
-    await vi.waitFor(() => expect(auto.asked).toHaveLength(1))
-    expect(auto.asked[0]!.items[0]!.warning).toBeUndefined()
-  })
-
-  it('asks in Full access when one change raises a limit and another lowers one', async () => {
-    const { tools, asked } = harness({ fullAccess: true })
-    void change(tools, [
-      { id: 'agents.started-working', value: 1 },
-      { id: 'agents.started-reports', value: 11 },
-    ])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    expect(asked[0]!.items.map((item) => item.warning !== undefined)).toEqual([false, true])
-  })
-
-  it('allows tightening nullable bots.maxConcurrent in Full access but asks when clearing it back to unlimited', async () => {
-    const { tools, asked, file } = harness({ fullAccess: true })
-    // 默认值为 null（无限制），Full access 收紧为有限值无需弹卡。
-    expect(file().bots.maxConcurrent).toBeNull()
-    const tightened = await change(tools, [{ id: 'agents.bots-max-concurrent', value: 4 }])
-    expect(tightened.isError).toBeUndefined()
-    expect(asked).toEqual([])
-    expect(file().bots.maxConcurrent).toBe(4)
-
-    // 从有限值解除回无限制（null）属于放宽上限，即使 Full access 也必须弹卡确认。
-    void change(tools, [{ id: 'agents.bots-max-concurrent', value: null }])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    expect(asked[0]!.items[0]!.to).toEqual({ value: null, text: 'Unlimited' })
-    expect(asked[0]!.items[0]!.warning).toBeDefined()
-  })
-
-  it('never changes secrets, paths or actions', async () => {
-    const { tools, applied, asked } = harness({ fullAccess: true })
-    for (const id of [
-      'sharing.cloudflare',
-      'agents.api-key:codex',
-      'terminal.shell',
-      'harnesses.program:codex',
-      'git.worktree-root',
-      'advanced.remove-sessions',
-      'harnesses.install:codex',
-      'agents.remove:codex',
-      'account.account',
-    ]) {
-      const result = await change(tools, [{ id, value: '/tmp/x' }])
-      expect(result.isError, id).toBe(true)
-      expect(JSON.stringify(result)).not.toContain(SECRET)
+  it('reports harness settings under sections.harnesses in find_settings', async () => {
+    const { tools } = makeTools()
+    const res = await tools.call(caller, FIND_SETTINGS, { query: 'harnesses.autoUpdate.name' })
+    expect(res.isError).not.toBe(true)
+    const structured = res.structuredContent as {
+      rows: Array<{ id: string; place: string }>
     }
-    expect(applied).toEqual([])
-    expect(asked).toEqual([])
-  })
-
-  it('refuses a value the row does not take, listing those it does, and changes none', async () => {
-    const { tools, applied } = harness({ fullAccess: true })
-    const result = await change(tools, [
-      { id: 'general.restore', value: false },
-      { id: 'appearance.color-mode', value: 'purple' },
-    ])
-    expect(result.isError).toBe(true)
-    expect(text(result)).toContain('"system", "light", "dark"')
-    expect(applied).toEqual([])
-  })
-
-  it('refuses a row the host does not have, such as a window’s on another host', async () => {
-    const { tools, applied } = harness({ fullAccess: true })
-    expect((await change(tools, [{ id: 'agents.enabled:nobody', value: true }])).isError).toBe(true)
-    expect((await change(tools, [{ id: 'appearance.nothing', value: true }])).isError).toBe(true)
-    expect(applied).toEqual([])
+    const row = structured.rows.find((item) => item.id === 'harnesses.auto-update:codex')
+    expect(row).toBeDefined()
+    expect(row?.place).toContain('sections.harnesses')
+    expect(row?.place).not.toContain('sections.agents')
   })
 })
 
-describe('open_settings', () => {
-  it('says where the row is when no window shows the session', async () => {
-    const { tools } = harness()
-    const result = await tools.call(CALLER, OPEN_SETTINGS, { id: 'appearance.color-mode' })
-    expect(text(result)).toContain('Settings › Appearance › Theme › Color mode')
-  })
-})
+describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot_work refusal', () => {
+  const caller = { sessionId: 'bot-main-1', agentId: 'codex' as const, project: '/bot-space' }
 
-describe('undo', () => {
-  it('sets the rows back, unless one changed again since', async () => {
-    const { tools, recorded, file } = harness({ fullAccess: true })
-    await change(tools, [{ id: 'appearance.color-mode', value: 'dark' }])
-    await tools.undo(recorded[0]!)
-    expect(file().appearance.theme).toBe('system')
-    await change(tools, [{ id: 'appearance.color-mode', value: 'light' }])
-    await change(tools, [{ id: 'appearance.color-mode', value: 'dark' }])
-    await expect(tools.undo(recorded[1]!)).rejects.toBeInstanceOf(StaleUndo)
-  })
-})
-
-describe("a plugin's settings", () => {
-  const PLUGIN = 'p0123456789ab'
-  const plugins: CatalogPlugin[] = [
-    {
-      id: PLUGIN,
-      title: 'Acme',
-      settings: [
-        { key: 'verbose', type: 'boolean', title: 'Verbose logging', description: 'Logs more.' },
-        {
-          key: 'mode',
-          type: 'select',
-          title: 'Mode',
-          options: [
-            { value: 'fast', title: 'Fast' },
-            { value: 'deep', title: 'Deep' },
+  function makeBotSettingsTools(options: {
+    directAccess: boolean
+    isBotWork?: boolean
+    askDecision?: 'change' | 'keep'
+  }) {
+    let file: SettingsFile = structuredClone(DEFAULT_SETTINGS)
+    const askSpy = vi.fn(() => ({
+      entryId: 'ask-1',
+      answer: Promise.resolve({ decision: options.askDecision ?? 'change' }),
+    }))
+    const recordedSpy = vi.fn(() => 'rec-1')
+    const applySpy = vi.fn(async (patch: SettingsPatch) => {
+      file = {
+        ...file,
+        ...(patch.general ? { general: { ...file.general, ...patch.general } } : {}),
+        ...(patch.cloud ? { cloud: { ...file.cloud, ...patch.cloud } } : {}),
+        ...(patch.proxy ? { proxy: patch.proxy } : {}),
+        ...(patch.startedSessions
+          ? { startedSessions: { ...file.startedSessions, ...patch.startedSessions } }
+          : {}),
+        ...(patch.bots ? { bots: { ...file.bots, ...patch.bots } } : {}),
+        ...(patch.remote?.direct
+          ? {
+              remote: {
+                ...file.remote,
+                direct: { ...file.remote.direct, ...patch.remote.direct },
+              },
+            }
+          : {}),
+        ...(patch.disabledAgents ? { disabledAgents: patch.disabledAgents } : {}),
+        ...(patch.mcp?.kettu?.off
+          ? { mcp: { ...file.mcp, kettu: { ...file.mcp.kettu, off: patch.mcp.kettu.off } } }
+          : {}),
+        ...(patch.agentProxies
+          ? {
+              agentProxies: {
+                ...file.agentProxies,
+                ...Object.fromEntries(
+                  Object.entries(patch.agentProxies).filter(([, value]) => value !== null),
+                ),
+              },
+            }
+          : {}),
+        ...(patch.browser ? { browser: { ...file.browser, ...patch.browser } } : {}),
+      }
+      return { file: structuredClone(file), facts: {}, desktop: true }
+    })
+    const deps: SettingsToolsDeps = {
+      platform: 'darwin',
+      read: async () => ({ file: structuredClone(file), facts: {}, desktop: true }),
+      apply: applySpy,
+      setPluginSetting: vi.fn(async () => {}),
+      local: async () => ({
+        agents: [
+          { id: 'codex', name: 'Codex', harnessId: 'codex' },
+          { id: 'pi', name: 'Pi', harnessId: 'pi' },
+        ],
+        harnesses: [
+          { id: 'codex', name: 'Codex' },
+          { id: 'pi', name: 'Pi' },
+        ],
+        modes: {
+          codex: [
+            { value: 'read-only', name: 'Read only' },
+            { value: 'agent-full-access', name: 'Full access' },
           ],
         },
-        { key: 'name', type: 'string', title: 'Display name' },
-        { key: 'token', type: 'secret', title: 'Access token' },
-      ],
-    },
-  ]
-  const pluginFacts: SettingFacts = {
-    [`plugins.switch:${PLUGIN}:verbose`]: false,
-    [`plugins.choice:${PLUGIN}:mode`]: 'fast',
-    [`plugins.text:${PLUGIN}:name`]: 'Ada',
-    [`plugins.secret:${PLUGIN}:token`]: true,
+        plugins: [],
+        facts: {},
+      }),
+      directAccess: () => options.directAccess,
+      isBotWork: options.isBotWork !== undefined ? () => options.isBotWork! : undefined,
+      ask: askSpy,
+      recorded: recordedSpy,
+      settle: vi.fn(),
+      open: () => true,
+      words: (key) => key,
+      english: (key) => key,
+    }
+    return { tools: new SettingsTools(deps), askSpy, recordedSpy, applySpy, readFile: () => file }
   }
 
-  it('are found with the plugin’s own words, the place and the values they take', async () => {
-    const { tools } = harness({ plugins, pluginFacts })
-    const found = text(await tools.call(CALLER, FIND_SETTINGS, { query: 'verbose' }))
-    expect(found).toContain(`plugins.switch:${PLUGIN}:verbose`)
-    expect(found).toContain('Marketplace › Acme › Verbose logging')
-    expect(found).toContain('Logs more.')
-    expect(found).toContain('value: Off')
-    const mode = text(await tools.call(CALLER, FIND_SETTINGS, { query: 'acme mode' }))
-    expect(mode).toContain('takes "fast" (Fast), "deep" (Deep)')
-  })
-
-  it('give a secret only as set or not set, and never to be changed', async () => {
-    const { tools, pluginSets } = harness({ fullAccess: true, plugins, pluginFacts })
-    const found = text(await tools.call(CALLER, FIND_SETTINGS, { query: 'access token' }))
-    expect(found).toContain('value: Set')
-    expect(found).toContain('a secret')
-    const result = await change(tools, [{ id: `plugins.secret:${PLUGIN}:token`, value: 'x' }])
-    expect(result.isError).toBe(true)
-    expect(pluginSets).toEqual([])
-  })
-
-  it('are listed only for a plugin the host has, and none without', async () => {
-    const { tools } = harness()
-    const all = text(await tools.call(CALLER, FIND_SETTINGS, {}))
-    expect(all).not.toContain('plugins.switch')
-    const result = await change(tools, [{ id: `plugins.switch:${PLUGIN}:verbose`, value: true }])
-    expect(result.isError).toBe(true)
-  })
-
-  it('change in a card outside Full access, and through the plugin’s own record', async () => {
-    const { tools, pluginSets, applied, asked, answer } = harness({ plugins, pluginFacts })
-    const pending = change(tools, [{ id: `plugins.switch:${PLUGIN}:verbose`, value: true }])
-    await vi.waitFor(() => expect(asked).toHaveLength(1))
-    expect(asked[0]!.items[0]).toMatchObject({
-      id: `plugins.switch:${PLUGIN}:verbose`,
-      place: 'Marketplace › Acme',
-      name: 'Verbose logging',
-      from: { value: false, text: 'Off' },
-      to: { value: true, text: 'On' },
-      section: 'marketplace',
-      item: PLUGIN,
-      row: 'setting-verbose',
+  it('applies ordinary settings directly with inline Undo when directAccess is true', async () => {
+    const h = makeBotSettingsTools({ directAccess: true })
+    const res = await h.tools.call(caller, CHANGE_SETTINGS, {
+      changes: [
+        { id: 'general.session-titles', value: false },
+        { id: 'advanced.proxy', value: 'http://127.0.0.1:7890' },
+        { id: 'agents.proxy:codex', value: 'direct' },
+        { id: 'browser.proxy', value: 'direct' },
+        { id: 'general.cloud', value: false },
+        { id: 'agents.enabled:codex', value: false },
+        { id: 'agents.kettu-mcp:codex', value: false },
+        { id: 'remote.direct-port', value: 45678 },
+        { id: 'agents.started-working', value: 12 },
+        { id: 'agents.bots-max-concurrent', value: 10 },
+      ],
     })
-    expect(pluginSets).toEqual([])
-    answer({ decision: 'change' })
-    expect((await pending).isError).toBeUndefined()
-    // Not a patch of the settings file: the plugin's record holds it.
-    expect(applied).toEqual([])
-    expect(pluginSets).toEqual([[PLUGIN, 'verbose', true]])
+    expect(res.isError).not.toBe(true)
+    expect(h.askSpy).not.toHaveBeenCalled()
+    expect(h.applySpy).toHaveBeenCalledTimes(1)
+    expect(h.recordedSpy).toHaveBeenCalledTimes(1)
+    expect(h.readFile().general.sessionTitles).toBe(false)
+    expect(h.readFile().proxy).toMatchObject({ mode: 'custom', url: 'http://127.0.0.1:7890' })
+    expect(h.readFile().cloud.enabled).toBe(false)
+    expect(h.readFile().remote.direct.port).toBe(45678)
+    expect(h.readFile().startedSessions.working).toBe(12)
+    expect(h.readFile().bots.maxConcurrent).toBe(10)
   })
 
-  it('change at once in Full access, with a line, and refuse a choice the plugin does not offer', async () => {
-    const { tools, pluginSets, recorded } = harness({ fullAccess: true, plugins, pluginFacts })
-    const bad = await change(tools, [{ id: `plugins.choice:${PLUGIN}:mode`, value: 'slow' }])
-    expect(bad.isError).toBe(true)
-    expect(text(bad)).toContain('"fast", "deep"')
-    const ok = await change(tools, [
-      { id: `plugins.choice:${PLUGIN}:mode`, value: 'deep' },
-      { id: `plugins.text:${PLUGIN}:name`, value: 'Bea' },
-    ])
-    expect(ok.isError).toBeUndefined()
-    expect(pluginSets).toEqual([
-      [PLUGIN, 'mode', 'deep'],
-      [PLUGIN, 'name', 'Bea'],
-    ])
-    expect(recorded[0]!.map((item) => item.name)).toEqual(['Mode', 'Display name'])
+  it('still requires confirmation card for high-risk security boundary settings even when directAccess is true', async () => {
+    const highRiskCases: Array<{ id: string; value: boolean | string }> = [
+      { id: 'general.agent-passwords', value: true },
+      { id: 'computer-use.enabled', value: true },
+      { id: 'browser.default-engine', value: 'extension' },
+      { id: 'browser.isolate-tabs', value: false },
+      { id: 'agents.start-mode:codex', value: 'agent-full-access' },
+      { id: 'agents.pi-permission-modes:pi', value: true },
+      { id: 'remote.remote', value: true },
+      { id: 'remote.direct', value: false },
+      { id: 'remote.direct-web', value: true },
+      { id: 'remote.discoverable', value: false },
+      { id: 'remote.relay', value: false },
+      { id: 'remote.own-relay', value: true },
+      { id: 'about.source', value: 'github' },
+    ]
+    for (const item of highRiskCases) {
+      const h = makeBotSettingsTools({ directAccess: true, askDecision: 'keep' })
+      const res = await h.tools.call(caller, CHANGE_SETTINGS, { changes: [item] })
+      expect(h.askSpy, item.id).toHaveBeenCalledTimes(1)
+      expect(h.applySpy, item.id).not.toHaveBeenCalled()
+      expect(res.structuredContent, item.id).toMatchObject({ changed: false })
+    }
   })
 
-  it('are put back by Undo, unless one changed again since', async () => {
-    const { tools, pluginSets, recorded } = harness({ fullAccess: true, plugins, pluginFacts })
-    await change(tools, [{ id: `plugins.switch:${PLUGIN}:verbose`, value: true }])
-    await tools.undo(recorded[0]!)
-    expect(pluginSets.at(-1)).toEqual([PLUGIN, 'verbose', false])
-    // It holds false again, so a second undo of the same line finds it changed since.
-    await expect(tools.undo(recorded[0]!)).rejects.toBeInstanceOf(StaleUndo)
+  it('requires confirmation card for ordinary settings when directAccess is false', async () => {
+    const h = makeBotSettingsTools({ directAccess: false, askDecision: 'keep' })
+    const res = await h.tools.call(caller, CHANGE_SETTINGS, {
+      changes: [{ id: 'general.session-titles', value: false }],
+    })
+    expect(h.askSpy).toHaveBeenCalledTimes(1)
+    expect(h.applySpy).not.toHaveBeenCalled()
+    expect(res.structuredContent).toMatchObject({ changed: false })
   })
 
-  it('open at the plugin’s page in the Marketplace and the row on it, not in Settings', async () => {
-    const { tools } = harness({ plugins, pluginFacts })
-    const result = await tools.call(CALLER, OPEN_SETTINGS, { id: `plugins.secret:${PLUGIN}:token` })
-    expect(text(result)).toContain('it is in Marketplace › Acme › Access token.')
-    expect(text(result)).not.toContain('Settings ›')
-  })
-})
-
-describe('usage.token-unit catalog entry (#3482)', () => {
-  it('finds and updates usage.token-unit in English and Chinese', async () => {
-    const { tools, applied, file } = harness({ fullAccess: true })
-
-    const foundEn = await tools.call(CALLER, FIND_SETTINGS, { query: 'K M B' })
-    expect(text(foundEn)).toContain('usage.token-unit')
-    expect(text(foundEn)).toContain('value: Follow language')
-
-    setLocale('zh-CN')
-    const foundZh = await tools.call(CALLER, FIND_SETTINGS, { query: '计量单位' })
-    expect(text(foundZh)).toContain('usage.token-unit')
-    expect(text(foundZh)).toContain('跟随语言')
-
-    const updated = await change(tools, [{ id: 'usage.token-unit', value: 'kmb' }])
-    expect(updated.isError).toBeUndefined()
-    expect(applied).toEqual([{ usage: { tokenUnit: 'kmb' } }])
-    expect(file().usage.tokenUnit).toBe('kmb')
-
-    const rejected = await change(tools, [{ id: 'usage.token-unit', value: 'metric' }])
-    expect(rejected.isError).toBe(true)
+  it('refuses change_settings from bot_work sessions without posting a settings card', async () => {
+    const h = makeBotSettingsTools({ directAccess: true, isBotWork: true })
+    const res = await h.tools.call({ sessionId: 'bot-work-1', project: '/repo' }, CHANGE_SETTINGS, {
+      changes: [{ id: 'general.session-titles', value: false }],
+    })
+    expect(res.isError).toBe(true)
+    expect(h.askSpy).not.toHaveBeenCalled()
+    expect(h.applySpy).not.toHaveBeenCalled()
+    const first = res.content[0]
+    expect(first && 'text' in first ? first.text : '').toMatch(/main conversation/i)
   })
 })

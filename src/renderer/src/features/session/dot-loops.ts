@@ -1,56 +1,276 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react'
-import type { DotAnimation } from './turn-dot-patterns'
+import { subscribePageVisibility, subscribeWindowBlurred } from '@renderer/lib/page-visibility'
+import { onThemeStyleChange } from '@renderer/lib/theme-style'
+import { prefersReducedMotion } from '@renderer/stores/settings'
+import {
+  CELLS,
+  DOT_FRAME_INTERVAL_MS,
+  dotPatternDurationMs,
+  sampleDotOpacities,
+  type DotPattern,
+} from './turn-dot-patterns'
 
-// The dots' loops are Web Animations, not CSS animations: CSS animations on staggered delays had
-// the renderer restyle them on every frame, which these avoid. Like the CSS loops they replace,
-// they hold their frame with reduced motion, chosen in the system or in Settings, while the
-// window is hidden or another app has the focus, and while scrolled out of view.
-interface Loop {
-  animations: Animation[]
-  paused: boolean
-  visible: boolean
+/** 单个九点动画实例的模式与倍速描述。 */
+export interface DotLoopSpec {
+  pattern: DotPattern
+  slower: number
 }
 
-const loops = new Set<Loop>()
-const observedLoops = new WeakMap<Element, Loop>()
-let visibilityObserver: IntersectionObserver | null = null
-let following = false
+/** 调度器内部追踪的单个九点动画实例。 */
+export interface DotLoopEntry {
+  readonly pattern: DotPattern
+  readonly slower: number
+  paused: boolean
+  visible: boolean
+  elapsedMs: number
+  lastTickAt: number | null
+  lastOpacities: (number | null)[]
+  applyCellOpacity(index: number, opacity: number): void
+  resetCells(): void
+}
+
+/** Status glint cycle aligned to 27 dot beats (1620 ms at 60 ms per beat). */
+export const STATUS_GLINT_DURATION_MS = DOT_FRAME_INTERVAL_MS * 27
+
+/** Cyclic indicator stepped on the shared dot-loop beat. */
+export interface BeatLoopEntry {
+  readonly durationMs: number
+  paused: boolean
+  visible: boolean
+  elapsedMs: number
+  lastTickAt: number | null
+  onBeat(progress: number): void
+  reset(): void
+}
+
+export type SchedulerEntry = DotLoopEntry | BeatLoopEntry
+
+function isBeatLoopEntry(entry: SchedulerEntry): entry is BeatLoopEntry {
+  return 'onBeat' in entry
+}
+
+function entryDurationMs(entry: SchedulerEntry): number {
+  if (isBeatLoopEntry(entry)) {
+    return Number.isFinite(entry.durationMs) && entry.durationMs > 0
+      ? entry.durationMs
+      : DOT_FRAME_INTERVAL_MS
+  }
+  return dotPatternDurationMs(entry.pattern, entry.slower)
+}
+
+export interface DotLoopSchedulerDeps {
+  /** 采样周期（毫秒），默认 60ms（约 16.67fps）。 */
+  intervalMs?: number
+  /** 判断全局是否处于暂停状态（页面隐藏、窗口失焦或开启减弱动效）。 */
+  isHeld: () => boolean
+  /** 单调时钟来源，默认使用 performance.now。 */
+  now?: () => number
+  setInterval?: (fn: () => void, ms: number) => ReturnType<typeof globalThis.setInterval>
+  clearInterval?: (id: ReturnType<typeof globalThis.setInterval>) => void
+}
+
+/**
+ * 九点状态动画的共享限帧调度器：
+ * 全页面所有可见且活跃的 `TurnDots` / `BackgroundDots` 共用同一个低频节拍定时器，
+ * 在同一帧内批量更新已变化的圆点透明度，避免高刷屏（100Hz/120Hz）下连续动画或相位错开导致的满帧合成。
+ * 当窗口失焦、隐藏、开启减弱动效或全部实例滚出视口时立刻停表，实现后台零唤醒。
+ */
+export class DotLoopScheduler {
+  private readonly entries = new Set<SchedulerEntry>()
+  private readonly intervalMs: number
+  private readonly isHeld: () => boolean
+  private readonly now: () => number
+  private readonly scheduleInterval: (
+    fn: () => void,
+    ms: number,
+  ) => ReturnType<typeof globalThis.setInterval>
+  private readonly cancelInterval: (id: ReturnType<typeof globalThis.setInterval>) => void
+  private timer: ReturnType<typeof globalThis.setInterval> | null = null
+
+  constructor(deps: DotLoopSchedulerDeps) {
+    this.intervalMs = deps.intervalMs ?? DOT_FRAME_INTERVAL_MS
+    this.isHeld = deps.isHeld
+    this.now = deps.now ?? (() => performance.now())
+    this.scheduleInterval = deps.setInterval ?? ((fn, ms) => globalThis.setInterval(fn, ms))
+    this.cancelInterval = deps.clearInterval ?? ((id) => globalThis.clearInterval(id))
+  }
+
+  /** 当前是否正在驱动全局限帧定时器（供测试与诊断验证按需启停）。 */
+  isRunning(): boolean {
+    return this.timer !== null
+  }
+
+  /** 当前注册的动画实例数。 */
+  size(): number {
+    return this.entries.size
+  }
+
+  /** 注册实例并立即绘制其初始帧，按需启动全局定时器。 */
+  add(entry: SchedulerEntry): void {
+    this.entries.add(entry)
+    this.paint(entry)
+    if (!this.isHeld() && !entry.paused && entry.visible) {
+      entry.lastTickAt = this.now()
+    } else {
+      entry.lastTickAt = null
+    }
+    this.syncTimer()
+  }
+
+  /** 注销实例并还原其圆点样式；若已无活跃实例则立刻停表。 */
+  remove(entry: SchedulerEntry): void {
+    if (!this.entries.delete(entry)) return
+    entry.lastTickAt = null
+    if (isBeatLoopEntry(entry)) entry.reset()
+    else entry.resetCells()
+    this.syncTimer()
+  }
+
+  /** Updates manual pause state, preserving phase and ensuring the shared timer stays synced. */
+  setPaused(entry: SchedulerEntry, paused: boolean): void {
+    if (entry.paused === paused) {
+      if (!paused && entry.visible && !this.isHeld()) {
+        if (entry.lastTickAt === null) entry.lastTickAt = this.now()
+        this.syncTimer()
+      }
+      return
+    }
+    this.freezeElapsed(entry)
+    entry.paused = paused
+    if (!paused && entry.visible && !this.isHeld()) {
+      entry.lastTickAt = this.now()
+    }
+    this.syncTimer()
+  }
+
+  /** Updates viewport visibility (driven by IntersectionObserver) and resumes timer when visible. */
+  setVisible(entry: SchedulerEntry, visible: boolean): void {
+    if (entry.visible === visible) {
+      if (visible && !entry.paused && !this.isHeld()) {
+        if (entry.lastTickAt === null) entry.lastTickAt = this.now()
+        this.syncTimer()
+      }
+      return
+    }
+    this.freezeElapsed(entry)
+    entry.visible = visible
+    if (visible && !entry.paused && !this.isHeld()) {
+      entry.lastTickAt = this.now()
+    }
+    this.syncTimer()
+  }
+
+  /** 响应窗口聚焦/失焦、页面显隐或减弱动效变更，统一切换停表或续播。 */
+  refreshHeld(): void {
+    const held = this.isHeld()
+    const currentNow = this.now()
+    for (const entry of this.entries) {
+      if (held || entry.paused || !entry.visible) {
+        this.freezeElapsed(entry, currentNow)
+      } else if (entry.lastTickAt === null) {
+        entry.lastTickAt = currentNow
+      }
+    }
+    this.syncTimer()
+  }
+
+  /** 单次共享节拍：所有活跃且可见实例对齐到同一时刻推进相位并仅写入发生变化的圆点。 */
+  tick(): void {
+    if (this.isHeld()) {
+      this.refreshHeld()
+      return
+    }
+    const currentNow = this.now()
+    let activeCount = 0
+    for (const entry of this.entries) {
+      if (entry.paused || !entry.visible) {
+        this.freezeElapsed(entry, currentNow)
+        continue
+      }
+      activeCount += 1
+      const durationMs = entryDurationMs(entry)
+      const delta = entry.lastTickAt === null ? 0 : Math.max(0, currentNow - entry.lastTickAt)
+      entry.elapsedMs = (entry.elapsedMs + delta) % durationMs
+      entry.lastTickAt = currentNow
+      this.paint(entry)
+    }
+    if (activeCount === 0) this.stopTimer()
+  }
+
+  private freezeElapsed(entry: SchedulerEntry, currentNow = this.now()): void {
+    if (entry.lastTickAt !== null) {
+      const durationMs = entryDurationMs(entry)
+      const delta = Math.max(0, currentNow - entry.lastTickAt)
+      entry.elapsedMs = (entry.elapsedMs + delta) % durationMs
+      entry.lastTickAt = null
+    }
+  }
+
+  private paint(entry: SchedulerEntry): void {
+    if (isBeatLoopEntry(entry)) {
+      const durationMs = entryDurationMs(entry)
+      entry.onBeat((((entry.elapsedMs / durationMs) % 1) + 1) % 1)
+      return
+    }
+    const opacities = sampleDotOpacities(entry.pattern, entry.elapsedMs, entry.slower)
+    for (let i = 0; i < opacities.length; i++) {
+      const next = opacities[i]
+      if (next === null || next === undefined) continue
+      if (entry.lastOpacities[i] === next) continue
+      entry.lastOpacities[i] = next
+      entry.applyCellOpacity(i, next)
+    }
+  }
+
+  private hasActiveEntry(): boolean {
+    if (this.isHeld()) return false
+    for (const entry of this.entries) {
+      if (!entry.paused && entry.visible) return true
+    }
+    return false
+  }
+
+  private syncTimer(): void {
+    if (this.hasActiveEntry()) {
+      if (this.timer === null) {
+        this.timer = this.scheduleInterval(() => this.tick(), this.intervalMs)
+      }
+    } else {
+      this.stopTimer()
+    }
+  }
+
+  private stopTimer(): void {
+    if (this.timer === null) return
+    this.cancelInterval(this.timer)
+    this.timer = null
+  }
+}
 
 function held(): boolean {
+  if (typeof document === 'undefined') return true
   const root = document.documentElement
   return (
     root.hasAttribute('data-page-hidden') ||
     root.hasAttribute('data-window-blurred') ||
-    root.dataset.reduceMotion === 'always' ||
-    (typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    prefersReducedMotion()
   )
 }
 
-function apply(loop: Loop, hold: boolean): void {
-  for (const animation of loop.animations) {
-    if (hold || loop.paused || !loop.visible) animation.pause()
-    else animation.play()
-  }
-}
-
-function holdOrPlay(): void {
-  const hold = held()
-  for (const loop of loops) apply(loop, hold)
-}
+const sharedScheduler = new DotLoopScheduler({ isHeld: held })
+const observedEntries = new WeakMap<Element, SchedulerEntry>()
+const observedContainers = new Set<Element>()
+let visibilityObserver: IntersectionObserver | null = null
+let following = false
 
 function getVisibilityObserver(): IntersectionObserver | null {
   if (typeof IntersectionObserver !== 'function') return null
   visibilityObserver ??= new IntersectionObserver(
     (entries) => {
-      const hold = held()
       for (const entry of entries) {
-        const targetLoop = observedLoops.get(entry.target)
-        if (!targetLoop) continue
-        const nextVisible = entry.isIntersecting
-        if (targetLoop.visible === nextVisible) continue
-        targetLoop.visible = nextVisible
-        apply(targetLoop, hold)
+        const targetEntry = observedEntries.get(entry.target)
+        if (!targetEntry) continue
+        sharedScheduler.setVisible(targetEntry, entry.isIntersecting || entry.intersectionRatio > 0)
       }
     },
     { rootMargin: '64px 0px' },
@@ -58,64 +278,192 @@ function getVisibilityObserver(): IntersectionObserver | null {
   return visibilityObserver
 }
 
-function follow(): void {
-  if (following) return
-  following = true
-  new MutationObserver(holdOrPlay).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['data-page-hidden', 'data-window-blurred', 'data-reduce-motion'],
-  })
-  if (typeof window.matchMedia === 'function') {
-    window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', holdOrPlay)
-  }
+function reobserveContainer(container: Element): void {
+  const observer = visibilityObserver
+  if (!observer || !container.isConnected) return
+  observer.unobserve(container)
+  observer.observe(container)
 }
 
 /**
- * Runs each cell's loop on the element at the same index of `cells`, from the start of the loops
- * whenever `dots` changes; null `dots` leaves every cell at rest. `paused` holds the current frame.
+ * Re-probes currently non-visible running containers so IntersectionObserver immediately delivers
+ * fresh visibility after focus restoration, page show, or pane/tab switches.
+ */
+function reobserveHiddenEntries(): void {
+  if (held() || observedContainers.size === 0 || !visibilityObserver) return
+  for (const container of observedContainers) {
+    const entry = observedEntries.get(container)
+    if (!entry || entry.paused || entry.visible) continue
+    reobserveContainer(container)
+  }
+}
+
+function wake(): void {
+  sharedScheduler.refreshHeld()
+  reobserveHiddenEntries()
+}
+
+function follow(): void {
+  if (following || typeof document === 'undefined') return
+  following = true
+  new MutationObserver(wake).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-page-hidden', 'data-window-blurred', 'data-reduce-motion'],
+  })
+  subscribePageVisibility(wake)
+  subscribeWindowBlurred(wake)
+  if (typeof window !== 'undefined') {
+    if (typeof window.matchMedia === 'function') {
+      window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', wake)
+    }
+    window.addEventListener('focus', wake)
+    window.addEventListener('pageshow', wake)
+  }
+  onThemeStyleChange(wake)
+}
+
+/**
+ * Drives the frame-paced opacity loop for a 3x3 dot grid; when `spec` is null all dots stay still.
+ * Pauses on `paused`, page hide, OS window blur, reduced motion, or while scrolled out of view.
  */
 export function useDotLoops(
-  cells: RefObject<(Element | null)[]>,
-  dots: readonly (DotAnimation | null)[] | null,
+  cells: RefObject<((Element & ElementCSSInlineStyle) | null)[]>,
+  spec: DotLoopSpec | null,
   paused = false,
 ): void {
-  const loop = useRef<Loop | null>(null)
+  const entryRef = useRef<DotLoopEntry | null>(null)
+  const containerRef = useRef<Element | null>(null)
+  const pattern = spec?.pattern ?? null
+  const slower = spec?.slower ?? 1
+
   useLayoutEffect(() => {
-    if (!dots) return
-    const animations: Animation[] = []
+    if (!pattern) return
+    const snapshot = cells.current.slice(0, CELLS.length)
+    if (!snapshot.some(Boolean)) return
     let container: Element | null = null
-    dots.forEach((dot, i) => {
-      const cell = cells.current[i]
-      if (dot && typeof cell?.animate === 'function') {
-        if (!container) container = cell.parentElement
-        animations.push(cell.animate(dot.keyframes, dot.timing))
+    for (const cell of snapshot) {
+      if (cell?.parentElement) {
+        container = cell.parentElement
+        break
       }
-    })
-    if (!animations.length) return
+    }
     follow()
-    const current: Loop = { animations, paused: false, visible: true }
-    loop.current = current
-    loops.add(current)
+    // Start paused to paint frame 0; the synchronous effect below applies `paused` before paint.
+    const current: DotLoopEntry = {
+      pattern,
+      slower,
+      paused: true,
+      visible: true,
+      elapsedMs: 0,
+      lastTickAt: null,
+      lastOpacities: Array.from({ length: CELLS.length }, () => null),
+      applyCellOpacity: (index, opacity) => {
+        const cell = snapshot[index]
+        if (cell) cell.style.opacity = String(opacity)
+      },
+      resetCells: () => {
+        for (const cell of snapshot) {
+          if (cell) cell.style.opacity = ''
+        }
+      },
+    }
+    entryRef.current = current
+    containerRef.current = container
+    sharedScheduler.add(current)
     const observer = container ? getVisibilityObserver() : null
     if (observer && container) {
-      observedLoops.set(container, current)
+      observedEntries.set(container, current)
+      observedContainers.add(container)
       observer.observe(container)
     }
     return () => {
       if (observer && container) {
         observer.unobserve(container)
-        observedLoops.delete(container)
+        if (observedEntries.get(container) === current) {
+          observedEntries.delete(container)
+          observedContainers.delete(container)
+        }
       }
-      loops.delete(current)
-      if (loop.current === current) loop.current = null
-      for (const animation of animations) animation.cancel()
+      sharedScheduler.remove(current)
+      if (entryRef.current === current) entryRef.current = null
+      if (containerRef.current === container) containerRef.current = null
     }
-  }, [cells, dots])
-  // Runs after the loops start too, so a held dot keeps the frame its delay starts it on.
+  }, [cells, pattern, slower])
+
   useLayoutEffect(() => {
-    const current = loop.current
+    const current = entryRef.current
     if (!current) return
-    current.paused = paused
-    apply(current, held())
-  }, [dots, paused])
+    sharedScheduler.setPaused(current, paused)
+    if (!paused && !current.visible && containerRef.current) {
+      reobserveContainer(containerRef.current)
+    }
+  }, [pattern, slower, paused])
+}
+
+/**
+ * Steps a status glint's `--ks-glint-progress` CSS property on the shared dot-loop beat.
+ * Shares hold (page hide, window blur, reduced motion) and offscreen visibility pausing with dots.
+ */
+export function useStatusGlint(
+  target: RefObject<(Element & ElementCSSInlineStyle) | null>,
+  paused = false,
+): void {
+  const entryRef = useRef<BeatLoopEntry | null>(null)
+  const containerRef = useRef<Element | null>(null)
+
+  useLayoutEffect(() => {
+    const el = target.current
+    if (!el) return
+    // Observe the stationary parent label; the glint itself translates outside contain: paint.
+    const container = el.parentElement ?? el
+    follow()
+    let lastValue: string | null = null
+    // Start paused to paint frame 0; the synchronous effect below applies `paused` before paint.
+    const current: BeatLoopEntry = {
+      durationMs: STATUS_GLINT_DURATION_MS,
+      paused: true,
+      visible: true,
+      elapsedMs: 0,
+      lastTickAt: null,
+      onBeat: (progress) => {
+        const value = String(Math.round(progress * 10000) / 10000)
+        if (value === lastValue) return
+        lastValue = value
+        el.style.setProperty('--ks-glint-progress', value)
+      },
+      reset: () => {
+        el.style.removeProperty('--ks-glint-progress')
+      },
+    }
+    entryRef.current = current
+    containerRef.current = container
+    sharedScheduler.add(current)
+    const observer = getVisibilityObserver()
+    if (observer) {
+      observedEntries.set(container, current)
+      observedContainers.add(container)
+      observer.observe(container)
+    }
+    return () => {
+      if (observer) {
+        observer.unobserve(container)
+        if (observedEntries.get(container) === current) {
+          observedEntries.delete(container)
+          observedContainers.delete(container)
+        }
+      }
+      sharedScheduler.remove(current)
+      if (entryRef.current === current) entryRef.current = null
+      if (containerRef.current === container) containerRef.current = null
+    }
+  }, [target])
+
+  useLayoutEffect(() => {
+    const current = entryRef.current
+    if (!current) return
+    sharedScheduler.setPaused(current, paused)
+    if (!paused && !current.visible && containerRef.current) {
+      reobserveContainer(containerRef.current)
+    }
+  }, [paused])
 }

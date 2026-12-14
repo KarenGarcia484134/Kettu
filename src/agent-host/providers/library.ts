@@ -7,10 +7,15 @@ import { addLogSecret, removeLogSecret } from '@shared/log/process-log'
 import type { HostSyncModelProviderItem } from '@shared/config-sync-bridge'
 import {
   PROVIDER_ID_RE,
+  PROVIDER_MAX_BALANCE_SCALE,
   PROVIDER_MAX_COUNT,
+  PROVIDER_MAX_MODELS,
+  PROVIDER_PROTOCOLS,
   isLocalEndpoints,
+  isLoopbackUrl,
   isProviderAuthKind,
   maskKeyLast4,
+  parseBalanceJsonPath,
   type ModelPrice,
   type ModelProvider,
   type ProviderAuthKind,
@@ -18,12 +23,18 @@ import {
   type ProviderBalanceSpec,
   type ProviderBudget,
   type ProviderCreateInput,
+  type ProviderDiscoveredModel,
   type ProviderEndpoints,
+  type ProviderErrorKind,
   type ProviderKind,
   type ProviderModel,
   type ProviderPreset,
   type ProviderPresetManifest,
   type ProviderPresetsState,
+  type ProviderProtocol,
+  type ProviderProtocolTestResult,
+  type ProviderRefreshModelsInput,
+  type ProviderRefreshModelsResult,
   type ProviderStatus,
   type ProviderSyncApplyInput,
   type ProviderSyncModelsResult,
@@ -33,12 +44,15 @@ import {
 } from '@shared/providers'
 import { HostError } from '../errors'
 import type { Fetch } from '../proxy-fetch'
-import { readProviderBalance } from './balance'
+import { detectProviderBalance, readProviderBalance } from './balance'
 import type { ProviderLibraryService } from './index'
 import {
   PROVIDERS_MANIFEST_KEYS,
   PROVIDERS_MANIFEST_URL,
+  endpointsMatchRoute,
   fetchProviderManifest,
+  hasLegacyYuyuEndpoints,
+  inferPresetRoute,
   loadBundledProviderManifest,
   mergePresetIntoProvider,
   parseProviderManifest,
@@ -46,10 +60,18 @@ import {
   verifyProviderManifest,
   type SignedProviderManifest,
 } from './manifest'
-import { testProviderConnection } from './probe'
+import { fetchProviderModels, testProviderConnection } from './probe'
 
 const STORE_VERSION = 1
 const MANIFEST_REFRESH_TIMEOUT_MS = 15_000
+const MANIFEST_INITIAL_DELAY_MS = 60_000
+const MANIFEST_REFRESH_INTERVAL_MS = 60 * 60_000
+/** Minimum interval between automatic `/v1/models` checks for loopback local proxies. */
+export const LOCAL_MODELS_FRESH_MS = 5_000
+/** Minimum interval between automatic `/v1/models` checks for remote providers. */
+export const REMOTE_MODELS_FRESH_MS = 60_000
+const AUTO_ENABLE_MAX_ADDED = 20
+const AUTO_ENABLE_CURATED_MAX_UPSTREAM = 30
 /** 敏感请求头名识别正则（与主进程 provider.ts 保持一致，避免同步覆盖本机敏感头或写入远端凭据）。 */
 const SENSITIVE_HEADER_NAME_RE =
   /(?:^|[_-])(?:api[_-]?key|apikey|token|secret|password|passwd|passphrase|credential|private[_-]?key|auth|authorization|bearer|cookie|session[_-]?key|gateway[_-]?key|access[_-]?key|client[_-]?secret|pat|jwt)(?:$|[_-])/i
@@ -90,6 +112,8 @@ interface StoredProvider {
   icon: string
   kind: ProviderKind
   presetId: string | null
+  routeId?: string | null
+  endpointsModified?: boolean
   followPresetUpdates: boolean
   endpoints: ProviderEndpoints
   authKind: ProviderAuthKind
@@ -124,6 +148,8 @@ export interface ProviderLibraryDeps {
   manifestUrl?: string
   manifestKeys?: readonly string[]
   bundledManifest?: ProviderPresetManifest
+  /** When false (for example GitHub-only or offline local mode), skips remote manifest requests. */
+  canUseDownloadService?: () => boolean
   now?: () => number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
 }
@@ -148,12 +174,208 @@ function slugifyProviderId(raw: string): string {
   return base && PROVIDER_ID_RE.test(base) ? base : 'provider'
 }
 
+const VALID_ERROR_KINDS = new Set<ProviderErrorKind>([
+  'auth_invalid',
+  'auth_forbidden',
+  'insufficient_balance',
+  'rate_limited',
+  'invalid_address',
+  'timeout',
+  'not_running',
+  'error',
+])
+
+function sanitizeProtocolResults(
+  raw: unknown,
+): Partial<Record<ProviderProtocol, ProviderProtocolTestResult>> | undefined {
+  if (!isRecord(raw)) return undefined
+  const out: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>> = {}
+  let count = 0
+  for (const proto of PROVIDER_PROTOCOLS) {
+    const entry = raw[proto]
+    if (!isRecord(entry)) continue
+    const st = entry.status
+    if (st !== 'ok' && st !== 'error' && st !== 'skipped' && st !== 'unsupported') continue
+    out[proto] = {
+      protocol: proto,
+      status: st,
+      url: typeof entry.url === 'string' ? entry.url : null,
+      latencyMs: typeof entry.latencyMs === 'number' ? entry.latencyMs : null,
+      ...(typeof entry.httpStatus === 'number' ? { httpStatus: entry.httpStatus } : {}),
+      ...(typeof entry.error === 'string' ? { error: entry.error } : {}),
+      ...(typeof entry.errorKind === 'string' &&
+      VALID_ERROR_KINDS.has(entry.errorKind as ProviderErrorKind)
+        ? { errorKind: entry.errorKind as ProviderErrorKind }
+        : {}),
+    }
+    count++
+  }
+  return count > 0 ? out : undefined
+}
+
 function defaultStatus(): ProviderStatus {
   return { state: 'unknown', checkedAt: null, latencyMs: null, error: null }
 }
 
+function cloneBalanceSpec(
+  spec: ProviderBalanceSpec | null | undefined,
+): ProviderBalanceSpec | null {
+  if (!spec) return null
+  return {
+    reader: spec.reader,
+    ...(spec.url !== undefined ? { url: spec.url } : {}),
+    ...(spec.jsonPath !== undefined ? { jsonPath: spec.jsonPath } : {}),
+    ...(spec.currency !== undefined ? { currency: spec.currency } : {}),
+    ...(spec.scale !== undefined ? { scale: spec.scale } : {}),
+  }
+}
+
+function sameBalanceSpec(
+  a: ProviderBalanceSpec | null | undefined,
+  b: ProviderBalanceSpec | null | undefined,
+): boolean {
+  const left = a ?? null
+  const right = b ?? null
+  if (left === null && right === null) return true
+  if (left === null || right === null) return false
+  return (
+    left.reader === right.reader &&
+    (left.url ?? '') === (right.url ?? '') &&
+    (left.jsonPath ?? '') === (right.jsonPath ?? '') &&
+    (left.currency ?? '') === (right.currency ?? '') &&
+    left.scale === right.scale
+  )
+}
+
+function deserializeBalanceSpec(raw: unknown): ProviderBalanceSpec | null {
+  if (!isRecord(raw) || typeof raw.reader !== 'string' || !PROVIDER_ID_RE.test(raw.reader)) {
+    return null
+  }
+  const spec: ProviderBalanceSpec = { reader: raw.reader }
+  if (typeof raw.url === 'string' && raw.url.trim().length > 0) {
+    spec.url = raw.url.trim()
+  }
+  if (typeof raw.jsonPath === 'string' && parseBalanceJsonPath(raw.jsonPath)) {
+    spec.jsonPath = raw.jsonPath.trim()
+  }
+  if (typeof raw.currency === 'string' && /^[A-Z]{3,8}$/.test(raw.currency.trim().toUpperCase())) {
+    spec.currency = raw.currency.trim().toUpperCase()
+  }
+  if (
+    typeof raw.scale === 'number' &&
+    Number.isFinite(raw.scale) &&
+    raw.scale > 0 &&
+    raw.scale <= PROVIDER_MAX_BALANCE_SCALE
+  ) {
+    spec.scale = raw.scale
+  }
+  if (spec.reader === 'custom' && (!spec.url || !spec.jsonPath)) return null
+  return spec
+}
+
 function cloneProvider(provider: StoredProvider): StoredProvider {
   return structuredClone(provider)
+}
+
+/**
+ * Reconciles a provider's cached models against a fresh upstream `/v1/models` listing:
+ * - Removes `synced` models that disappeared upstream and flags `preset`/`custom` models as
+ *   `missingUpstream` (clearing the flag if they reappear).
+ * - Refreshes metadata on unchanged models unless the user edited them (`userModified`).
+ * - Appends newly discovered models, auto-enabling them for local/curated catalogs while
+ *   keeping explicit user toggles untouched.
+ */
+export function mergeUpstreamModels(
+  currentModels: readonly ProviderModel[],
+  upstream: readonly ProviderDiscoveredModel[],
+  options: {
+    isLocal: boolean
+    isLocalPreset?: boolean
+    presetId: string | null
+  },
+): { changed: boolean; models: ProviderModel[] } {
+  if (upstream.length === 0) {
+    if (!options.isLocal || currentModels.length === 0) {
+      return { changed: false, models: [...currentModels] }
+    }
+    let changed = false
+    const nextModels = currentModels.map((model) => {
+      if (model.missingUpstream) return model
+      changed = true
+      return { ...model, missingUpstream: true }
+    })
+    return { changed, models: nextModels }
+  }
+
+  const upstreamById = new Map<string, ProviderDiscoveredModel>()
+  for (const item of upstream) {
+    if (!upstreamById.has(item.id)) upstreamById.set(item.id, item)
+  }
+
+  const existingIds = new Set(currentModels.map((m) => m.id))
+  let addedCount = 0
+  for (const id of upstreamById.keys()) {
+    if (!existingIds.has(id)) addedCount++
+  }
+
+  const existingEnabled = currentModels.filter((m) => m.enabled).length
+  const allExistingEnabled = currentModels.length === 0 || existingEnabled === currentModels.length
+  const isLocalLike = options.isLocal || options.isLocalPreset === true
+  const isSmallCuratedCatalog =
+    addedCount <= AUTO_ENABLE_MAX_ADDED &&
+    (allExistingEnabled || upstreamById.size <= AUTO_ENABLE_CURATED_MAX_UPSTREAM)
+  const shouldAutoEnableNew =
+    isLocalLike ||
+    (options.presetId === null && isSmallCuratedCatalog) ||
+    (allExistingEnabled && addedCount <= AUTO_ENABLE_MAX_ADDED)
+
+  const nextModels: ProviderModel[] = []
+  for (const model of currentModels) {
+    const match = upstreamById.get(model.id)
+    if (!match) {
+      if (model.source === 'synced') {
+        continue
+      }
+      nextModels.push(model.missingUpstream ? model : { ...model, missingUpstream: true })
+      continue
+    }
+    const base: ProviderModel = { ...model }
+    if (base.missingUpstream !== undefined) delete base.missingUpstream
+    if (!model.userModified) {
+      if (match.name !== undefined) base.name = match.name
+      if (match.contextWindow !== null) base.contextWindow = match.contextWindow
+      if (match.maxOutputTokens !== undefined) base.maxOutputTokens = match.maxOutputTokens
+      if (match.reasoning !== undefined) base.reasoning = match.reasoning
+      if (match.reasoningLevels !== undefined) base.reasoningLevels = [...match.reasoningLevels]
+      if (match.protocols !== undefined) base.protocols = [...match.protocols]
+    }
+    nextModels.push(base)
+  }
+
+  for (const discovered of upstreamById.values()) {
+    if (existingIds.has(discovered.id)) continue
+    if (nextModels.length >= PROVIDER_MAX_MODELS) break
+    nextModels.push({
+      id: discovered.id,
+      ...(discovered.name !== undefined ? { name: discovered.name } : {}),
+      contextWindow: discovered.contextWindow,
+      ...(discovered.maxOutputTokens !== undefined
+        ? { maxOutputTokens: discovered.maxOutputTokens }
+        : {}),
+      ...(discovered.reasoning !== undefined ? { reasoning: discovered.reasoning } : {}),
+      ...(discovered.reasoningLevels !== undefined
+        ? { reasoningLevels: [...discovered.reasoningLevels] }
+        : {}),
+      ...(discovered.protocols !== undefined ? { protocols: [...discovered.protocols] } : {}),
+      price: null,
+      enabled: shouldAutoEnableNew,
+      isNew: true,
+      source: 'synced',
+    })
+  }
+
+  const changed = JSON.stringify(nextModels) !== JSON.stringify(currentModels)
+  return { changed, models: changed ? nextModels : [...currentModels] }
 }
 
 export class ProviderLibrary implements ProviderLibraryService {
@@ -167,8 +389,14 @@ export class ProviderLibrary implements ProviderLibraryService {
   private readonly log: (level: 'info' | 'warn' | 'error', message: string) => void
 
   private cachedManifest: ProviderPresetManifest | null = null
+  private manifestReadAt = 0
+  private inFlightRefresh: Promise<boolean> | null = null
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null
+  private stopped = false
   private readonly entries = new Map<string, StoredProvider>()
   private readonly secretKeys = new Map<string, string>()
+  private readonly modelsCheckedAt = new Map<string, number>()
+  private readonly inFlightModelRefresh = new Map<string, Promise<boolean>>()
   private keysPlainText = false
   private readonly listeners = new Set<() => void>()
   private writeQueue: Promise<void> = Promise.resolve()
@@ -186,6 +414,38 @@ export class ProviderLibrary implements ProviderLibraryService {
 
   async load(): Promise<void> {
     await Promise.all([this.loadManifestCache(), this.loadProvidersFile()])
+    await this.reconcileLoadedProviders()
+  }
+
+  /**
+   * Schedules background manifest checks after startup and hourly thereafter, staying out of the
+   * critical startup path and respecting `canUseDownloadService`.
+   */
+  scheduleManifestRefresh(
+    delayMs = MANIFEST_INITIAL_DELAY_MS,
+    intervalMs = MANIFEST_REFRESH_INTERVAL_MS,
+  ): void {
+    if (this.stopped || this.refreshTimer) return
+    const elapsed = this.manifestReadAt > 0 ? this.now() - this.manifestReadAt : Infinity
+    const nextDelay =
+      this.manifestReadAt > 0 && elapsed < intervalMs
+        ? Math.max(delayMs, intervalMs - elapsed)
+        : delayMs
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null
+      void this.refreshManifest().then(() => {
+        if (!this.stopped) this.scheduleManifestRefresh(intervalMs, intervalMs)
+      })
+    }, nextDelay)
+    this.refreshTimer.unref?.()
+  }
+
+  stop(): void {
+    this.stopped = true
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer)
+      this.refreshTimer = null
+    }
   }
 
   private async loadManifestCache(): Promise<void> {
@@ -209,6 +469,7 @@ export class ProviderLibrary implements ProviderLibraryService {
         return
       }
       this.cachedManifest = verified.manifest
+      this.manifestReadAt = typeof parsed.readAt === 'number' ? parsed.readAt : 0
     } catch {
       // Missing or unreadable cache falls back cleanly to bundled presets.
     }
@@ -243,7 +504,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     if (typeof raw.name !== 'string' || raw.name.trim().length === 0) return null
     if (!isRecord(raw.endpoints)) return null
     const endpoints: ProviderEndpoints = {}
-    for (const protocol of ['anthropic', 'chat', 'responses'] as const) {
+    for (const protocol of PROVIDER_PROTOCOLS) {
       if (typeof raw.endpoints[protocol] === 'string' && raw.endpoints[protocol].trim()) {
         endpoints[protocol] = raw.endpoints[protocol].trim()
       }
@@ -270,6 +531,9 @@ export class ProviderLibrary implements ProviderLibraryService {
         if (typeof v === 'string') headers[k] = v
       }
     }
+    const protocols = isRecord(raw.status)
+      ? sanitizeProtocolResults(raw.status.protocols)
+      : undefined
     const status: ProviderStatus = isRecord(raw.status)
       ? {
           state:
@@ -282,6 +546,14 @@ export class ProviderLibrary implements ProviderLibraryService {
           checkedAt: typeof raw.status.checkedAt === 'number' ? raw.status.checkedAt : null,
           latencyMs: typeof raw.status.latencyMs === 'number' ? raw.status.latencyMs : null,
           error: typeof raw.status.error === 'string' ? raw.status.error : null,
+          ...(typeof raw.status.errorKind === 'string' &&
+          VALID_ERROR_KINDS.has(raw.status.errorKind as ProviderErrorKind)
+            ? { errorKind: raw.status.errorKind as ProviderErrorKind }
+            : {}),
+          ...(typeof raw.status.httpStatus === 'number'
+            ? { httpStatus: raw.status.httpStatus }
+            : {}),
+          ...(protocols ? { protocols } : {}),
         }
       : defaultStatus()
 
@@ -292,18 +564,18 @@ export class ProviderLibrary implements ProviderLibraryService {
       kind,
       presetId:
         typeof raw.presetId === 'string' && PROVIDER_ID_RE.test(raw.presetId) ? raw.presetId : null,
+      ...(typeof raw.routeId === 'string' && PROVIDER_ID_RE.test(raw.routeId)
+        ? { routeId: raw.routeId }
+        : {}),
+      ...(typeof raw.endpointsModified === 'boolean'
+        ? { endpointsModified: raw.endpointsModified }
+        : {}),
       followPresetUpdates: raw.followPresetUpdates === true,
       endpoints,
       authKind,
       headers,
       currency: typeof raw.currency === 'string' ? raw.currency : null,
-      balanceSpec:
-        !local && isRecord(raw.balanceSpec) && typeof raw.balanceSpec.reader === 'string'
-          ? {
-              reader: raw.balanceSpec.reader,
-              ...(typeof raw.balanceSpec.url === 'string' ? { url: raw.balanceSpec.url } : {}),
-            }
-          : null,
+      balanceSpec: !local ? deserializeBalanceSpec(raw.balanceSpec) : null,
       balance: !local && isRecord(raw.balance) ? (raw.balance as unknown as ProviderBalance) : null,
       budget: isRecord(raw.budget) ? (raw.budget as unknown as ProviderBudget) : null,
       status,
@@ -358,6 +630,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       icon: stored.icon,
       kind: isLocal && stored.kind !== 'plugin' ? 'local' : stored.kind,
       presetId: stored.presetId,
+      ...(stored.routeId ? { routeId: stored.routeId } : {}),
       followPresetUpdates: stored.followPresetUpdates,
       isLocal,
       endpoints: { ...stored.endpoints },
@@ -369,10 +642,10 @@ export class ProviderLibrary implements ProviderLibraryService {
         ...(secret !== null && this.keysPlainText ? { plainText: true } : {}),
       },
       currency: stored.currency,
-      balanceSpec: isLocal ? null : stored.balanceSpec ? { ...stored.balanceSpec } : null,
+      balanceSpec: isLocal ? null : cloneBalanceSpec(stored.balanceSpec),
       balance: isLocal ? null : stored.balance ? structuredClone(stored.balance) : null,
       budget: stored.budget ? { ...stored.budget } : null,
-      status: { ...stored.status },
+      status: structuredClone(stored.status),
       models: structuredClone(stored.models),
       createdAt: stored.createdAt,
       updatedAt: stored.updatedAt,
@@ -414,6 +687,20 @@ export class ProviderLibrary implements ProviderLibraryService {
   }
 
   async refreshManifest(): Promise<boolean> {
+    if (this.deps.canUseDownloadService && !this.deps.canUseDownloadService()) {
+      return false
+    }
+    if (this.inFlightRefresh) return this.inFlightRefresh
+    const task = this.runManifestRefresh()
+    this.inFlightRefresh = task
+    try {
+      return await task
+    } finally {
+      if (this.inFlightRefresh === task) this.inFlightRefresh = null
+    }
+  }
+
+  private async runManifestRefresh(): Promise<boolean> {
     try {
       const body = await fetchProviderManifest({
         timeoutMs: MANIFEST_REFRESH_TIMEOUT_MS,
@@ -429,7 +716,10 @@ export class ProviderLibrary implements ProviderLibraryService {
       }
       await this.saveManifestCache(verified.signed)
       this.cachedManifest = verified.manifest
-      await this.applyPresetUpdates(verified.manifest)
+      const entriesChanged = await this.applyPresetUpdates(verified.manifest, { notify: false })
+      if (entriesChanged || verified.manifest.sequence > currentSequence) {
+        this.notify()
+      }
       return true
     } catch (error) {
       this.log('warn', `Could not refresh provider manifest: ${(error as Error).message}`)
@@ -438,16 +728,62 @@ export class ProviderLibrary implements ProviderLibraryService {
   }
 
   private async saveManifestCache(signed: SignedProviderManifest): Promise<void> {
+    const readAt = this.now()
     const cache: StoredManifestCache = {
       version: 1,
-      readAt: this.now(),
+      readAt,
       payload: signed.payload,
       signature: signed.signature,
     }
+    this.manifestReadAt = readAt
     await writeAtomicJson(this.manifestCacheFile, cache)
   }
 
-  private async applyPresetUpdates(manifest: ProviderPresetManifest): Promise<void> {
+  private isPresetStandardEndpoints(preset: ProviderPreset, endpoints: ProviderEndpoints): boolean {
+    if (endpointsMatchRoute(endpoints, preset.endpoints)) return true
+    if (preset.routes?.some((r) => endpointsMatchRoute(endpoints, r.endpoints))) return true
+    return false
+  }
+
+  private async reconcileLoadedProviders(): Promise<void> {
+    const manifest = this.activeManifest().manifest
+    const yuyuPreset = manifest.presets.find((p) => p.id === 'yuyu') ?? null
+    let healed = false
+    if (yuyuPreset) {
+      for (const [id, stored] of this.entries) {
+        const legacyEndpoints = hasLegacyYuyuEndpoints(stored.endpoints)
+        const needsBalance =
+          stored.presetId === 'yuyu' &&
+          stored.balanceSpec === null &&
+          Boolean(yuyuPreset.balance) &&
+          !isLocalEndpoints(stored.endpoints)
+        if (!legacyEndpoints && !needsBalance) continue
+        const route = yuyuPreset.routes?.[0] ?? null
+        this.entries.set(id, {
+          ...stored,
+          ...(legacyEndpoints
+            ? {
+                endpoints: { ...yuyuPreset.endpoints },
+                ...(route ? { routeId: route.id } : {}),
+                endpointsModified: false,
+              }
+            : {}),
+          ...(needsBalance ? { balanceSpec: cloneBalanceSpec(yuyuPreset.balance) } : {}),
+          updatedAt: this.now(),
+        })
+        healed = true
+      }
+    }
+    const updatedFromManifest = await this.applyPresetUpdates(manifest, { notify: false })
+    if (healed && !updatedFromManifest) {
+      await this.persist()
+    }
+  }
+
+  private async applyPresetUpdates(
+    manifest: ProviderPresetManifest,
+    options?: { notify?: boolean },
+  ): Promise<boolean> {
     const byId = new Map(manifest.presets.map((preset) => [preset.id, preset]))
     let anyChanged = false
     for (const [id, stored] of this.entries) {
@@ -455,11 +791,20 @@ export class ProviderLibrary implements ProviderLibraryService {
       const preset = byId.get(stored.presetId)
       if (!preset) continue
       const view = this.toPublicView(stored)
-      const merged = mergePresetIntoProvider(view, preset)
-      if (!merged.changed) continue
+      const merged = mergePresetIntoProvider(view, preset, {
+        endpointsModified: stored.endpointsModified === true,
+      })
+      const adoptBalance =
+        stored.balanceSpec === null &&
+        Boolean(preset.balance) &&
+        !isLocalEndpoints(merged.endpoints)
+      if (!merged.changed && !adoptBalance) continue
       this.entries.set(id, {
         ...stored,
         endpoints: merged.endpoints,
+        routeId: merged.routeId,
+        ...(hasLegacyYuyuEndpoints(stored.endpoints) ? { endpointsModified: false } : {}),
+        ...(adoptBalance ? { balanceSpec: cloneBalanceSpec(preset.balance) } : {}),
         models: merged.models,
         updatedAt: this.now(),
       })
@@ -467,8 +812,9 @@ export class ProviderLibrary implements ProviderLibraryService {
     }
     if (anyChanged) {
       await this.persist()
-      this.notify()
+      if (options?.notify !== false) this.notify()
     }
+    return anyChanged
   }
 
   private allocateId(preferred?: string, presetId?: string | null, name?: string): string {
@@ -512,12 +858,22 @@ export class ProviderLibrary implements ProviderLibraryService {
         ? presetModelsToProviderModels(preset.models)
         : []
 
+    const resolvedRoute = preset ? inferPresetRoute(preset, input.endpoints, input.routeId) : null
+    const endpointsModified =
+      preset && !isLocal ? !this.isPresetStandardEndpoints(preset, input.endpoints) : false
+
     const stored: StoredProvider = {
       id,
       name: input.name,
       icon: input.icon ?? preset?.icon ?? (isLocal ? 'local' : 'custom'),
       kind: isLocal ? 'local' : preset ? 'preset' : 'custom',
       presetId: preset ? preset.id : (input.presetId ?? null),
+      ...(resolvedRoute
+        ? { routeId: resolvedRoute.id }
+        : input.routeId
+          ? { routeId: input.routeId }
+          : {}),
+      ...(endpointsModified ? { endpointsModified: true } : {}),
       followPresetUpdates: input.followPresetUpdates ?? Boolean(preset),
       endpoints: { ...input.endpoints },
       // 本机反代（如 Magpie / CLIProxy / OneAPI）可能要求 Bearer / x-api-key 鉴权，
@@ -528,8 +884,8 @@ export class ProviderLibrary implements ProviderLibraryService {
       balanceSpec: isLocal
         ? null
         : input.balanceSpec !== undefined
-          ? input.balanceSpec
-          : (preset?.balance ?? null),
+          ? cloneBalanceSpec(input.balanceSpec)
+          : cloneBalanceSpec(preset?.balance),
       balance: null,
       budget: input.budget ?? null,
       status: defaultStatus(),
@@ -560,14 +916,57 @@ export class ProviderLibrary implements ProviderLibraryService {
 
     const nextEndpoints = patch.endpoints ? { ...patch.endpoints } : current.endpoints
     const isLocal = isLocalEndpoints(nextEndpoints)
+    const preset = current.presetId ? this.findPreset(current.presetId) : null
+    const inferredRoute = preset
+      ? inferPresetRoute(
+          preset,
+          nextEndpoints,
+          patch.routeId !== undefined ? patch.routeId : current.routeId,
+        )
+      : null
+    const nextRouteId =
+      patch.routeId !== undefined
+        ? patch.routeId
+        : patch.endpoints && preset
+          ? (inferredRoute?.id ?? null)
+          : (current.routeId ?? null)
+    const nextEndpointsModified =
+      patch.endpoints && preset && !isLocal
+        ? !this.isPresetStandardEndpoints(preset, nextEndpoints)
+        : (current.endpointsModified ?? false)
+
+    const nextStatus: ProviderStatus = structuredClone(current.status)
+    if (patch.endpoints && nextStatus.protocols) {
+      for (const proto of PROVIDER_PROTOCOLS) {
+        const prevUrl = current.endpoints[proto]?.trim() ?? ''
+        const nextUrl = nextEndpoints[proto]?.trim() ?? ''
+        if (prevUrl !== nextUrl) {
+          delete nextStatus.protocols[proto]
+        }
+      }
+      if (Object.keys(nextStatus.protocols).length === 0) {
+        delete nextStatus.protocols
+      }
+    }
+
+    const nextBalanceSpec = isLocal
+      ? null
+      : patch.balanceSpec !== undefined
+        ? cloneBalanceSpec(patch.balanceSpec)
+        : cloneBalanceSpec(current.balanceSpec)
+    const balanceSpecChanged = !sameBalanceSpec(current.balanceSpec, nextBalanceSpec)
+
     const updated: StoredProvider = {
       ...cloneProvider(current),
       ...(patch.name !== undefined ? { name: patch.name } : {}),
       ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
+      routeId: nextRouteId,
+      endpointsModified: nextEndpointsModified,
       ...(patch.followPresetUpdates !== undefined
         ? { followPresetUpdates: patch.followPresetUpdates }
         : {}),
       endpoints: nextEndpoints,
+      status: nextStatus,
       ...(patch.authKind !== undefined ? { authKind: patch.authKind } : {}),
       ...(patch.headers !== undefined ? { headers: { ...patch.headers } } : {}),
       ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
@@ -579,12 +978,15 @@ export class ProviderLibrary implements ProviderLibraryService {
           : current.kind === 'local' && !isLocal
             ? 'custom'
             : current.kind,
-      balanceSpec: isLocal ? null : current.balanceSpec,
-      balance: isLocal ? null : current.balance,
+      balanceSpec: nextBalanceSpec,
+      balance: isLocal || balanceSpecChanged ? null : current.balance,
       updatedAt: this.now(),
     }
 
     this.entries.set(providerId, updated)
+    if (patch.endpoints || patch.authKind !== undefined || patch.headers !== undefined) {
+      this.modelsCheckedAt.delete(providerId)
+    }
     await this.persist()
     this.notify()
     return this.toPublicView(updated)
@@ -606,6 +1008,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     }
 
     current.updatedAt = this.now()
+    this.modelsCheckedAt.delete(providerId)
     await this.persist()
     this.notify()
     return this.toPublicView(current)
@@ -622,6 +1025,7 @@ export class ProviderLibrary implements ProviderLibraryService {
 
     current.balance = null
     current.updatedAt = this.now()
+    this.modelsCheckedAt.delete(providerId)
     await this.persist()
     this.notify()
     return this.toPublicView(current)
@@ -631,6 +1035,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     const existed = this.entries.delete(providerId)
     const prevSecret = this.secretKeys.get(providerId)
     this.secretKeys.delete(providerId)
+    this.modelsCheckedAt.delete(providerId)
     if (prevSecret) removeLogSecret(prevSecret)
     // Always clear any stored secret even if metadata was already missing.
     await this.deps.saveSecretKey(providerId, null)
@@ -660,7 +1065,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     }
 
     const endpoints: ProviderEndpoints = {}
-    for (const protocol of ['anthropic', 'chat', 'responses'] as const) {
+    for (const protocol of PROVIDER_PROTOCOLS) {
       const raw = item.endpoints?.[protocol]
       if (typeof raw === 'string' && raw.trim().length > 0) {
         endpoints[protocol] = sanitizeSyncEndpointUrl(raw)
@@ -811,6 +1216,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       throw new HostError('not_found', `Provider "${input.providerId}" was not found.`)
     }
     const endpoints = input.endpoints ?? existing?.endpoints ?? {}
+    const isLocal = input.baseUrl ? isLoopbackUrl(input.baseUrl) : isLocalEndpoints(endpoints)
     const apiKey =
       input.apiKey !== undefined
         ? input.apiKey
@@ -818,13 +1224,12 @@ export class ProviderLibrary implements ProviderLibraryService {
           ? (this.secretKeys.get(input.providerId) ?? null)
           : null
     const authKind =
-      input.authKind ??
-      existing?.authKind ??
-      (isLocalEndpoints(endpoints) && !apiKey ? 'none' : 'bearer')
+      input.authKind ?? existing?.authKind ?? (isLocal && !apiKey ? 'none' : 'bearer')
     const headers = input.headers ?? existing?.headers ?? {}
 
     if (apiKey) addLogSecret(apiKey)
     const result = await testProviderConnection({
+      ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
       endpoints,
       authKind,
       headers,
@@ -833,6 +1238,84 @@ export class ProviderLibrary implements ProviderLibraryService {
       probeMode: input.probeMode,
       fetch: this.fetchFn,
     })
+
+    // Optionally read balance on a passing non-local connection test so Add dialog / Detail view show it immediately.
+    const preset = input.presetId
+      ? this.findPreset(input.presetId)
+      : existing?.presetId
+        ? this.findPreset(existing.presetId)
+        : null
+    const balanceSpec =
+      input.balanceSpec !== undefined
+        ? input.balanceSpec
+        : existing
+          ? existing.balanceSpec
+          : (preset?.balance ?? null)
+    const hasNonGeminiEndpoint = Boolean(
+      endpoints.anthropic || endpoints.chat || endpoints.responses || input.baseUrl,
+    )
+    const shouldAutoDetectBalance =
+      balanceSpec?.reader === 'auto' ||
+      (Boolean(existing) &&
+        balanceSpec === null &&
+        input.balanceSpec === undefined &&
+        !preset?.noBalanceApi &&
+        hasNonGeminiEndpoint)
+    let balance: ProviderBalance | null | undefined
+    let detectedBalanceSpec: ProviderBalanceSpec | null = null
+    if (
+      (result.outcome === 'ok' || result.outcome === 'no_models_endpoint') &&
+      !result.isLocal &&
+      (balanceSpec || shouldAutoDetectBalance) &&
+      (apiKey || authKind === 'none')
+    ) {
+      const balanceEndpoints: ProviderEndpoints =
+        Object.keys(endpoints).length > 0
+          ? endpoints
+          : (result.detectedEndpoints ?? (input.baseUrl ? { chat: input.baseUrl } : {}))
+      try {
+        if (shouldAutoDetectBalance) {
+          const detected = await detectProviderBalance(
+            {
+              isLocal: false,
+              endpoints: balanceEndpoints,
+              authKind,
+              balanceSpec,
+              currency: existing?.currency ?? preset?.currency ?? null,
+              headers,
+            },
+            apiKey,
+            this.fetchFn,
+            this.now(),
+          )
+          if (detected) {
+            balance = detected.balance
+            detectedBalanceSpec = detected.spec
+            result.balance = detected.balance
+            result.detectedBalanceSpec = detected.spec
+          }
+        } else if (balanceSpec) {
+          balance = await readProviderBalance(
+            {
+              isLocal: false,
+              endpoints: balanceEndpoints,
+              authKind,
+              balanceSpec,
+              currency: existing?.currency ?? preset?.currency ?? null,
+              headers,
+            },
+            apiKey,
+            this.fetchFn,
+            this.now(),
+          )
+          if (balance && (balance.total !== null || balance.unlimited)) {
+            result.balance = balance
+          }
+        }
+      } catch {
+        // Balance lookup is best-effort and must not fail a passing connection test.
+      }
+    }
 
     if (existing) {
       const checkedAt = this.now()
@@ -849,6 +1332,42 @@ export class ProviderLibrary implements ProviderLibraryService {
         checkedAt,
         latencyMs: result.latencyMs,
         error: state === 'connected' ? null : result.message,
+        errorKind: state === 'connected' ? null : (result.errorKind ?? null),
+        httpStatus: result.httpStatus ?? null,
+        ...(result.protocols ? { protocols: result.protocols } : {}),
+      }
+      if (
+        detectedBalanceSpec &&
+        (!existing.balanceSpec || existing.balanceSpec.reader === 'auto')
+      ) {
+        existing.balanceSpec = cloneBalanceSpec(detectedBalanceSpec)
+      } else if (
+        shouldAutoDetectBalance &&
+        !detectedBalanceSpec &&
+        (result.outcome === 'ok' || result.outcome === 'no_models_endpoint') &&
+        existing.balanceSpec?.reader === 'auto'
+      ) {
+        existing.balanceSpec = null
+      }
+      if (balance && (balance.total !== null || balance.unlimited || existing.balance === null)) {
+        existing.balance = balance
+      }
+      if (
+        result.outcome === 'ok' &&
+        input.probeMode !== 'minimal_request' &&
+        input.endpoints === undefined &&
+        input.baseUrl === undefined
+      ) {
+        this.modelsCheckedAt.set(existing.id, checkedAt)
+        const merged = mergeUpstreamModels(existing.models, result.models, {
+          isLocal: isLocalEndpoints(existing.endpoints),
+          isLocalPreset: preset?.category === 'local',
+          presetId: existing.presetId,
+        })
+        if (merged.changed) {
+          existing.models = merged.models
+          existing.updatedAt = checkedAt
+        }
       }
       await this.persist()
       this.notify()
@@ -863,7 +1382,24 @@ export class ProviderLibrary implements ProviderLibraryService {
     if (view.isLocal || !view.balanceSpec) return null
 
     const apiKey = this.secretKeys.get(providerId) ?? null
-    const balance = await readProviderBalance(view, apiKey, this.fetchFn, this.now())
+    const now = this.now()
+    let balance: ProviderBalance | null
+    if (view.balanceSpec.reader === 'auto') {
+      const detected = await detectProviderBalance(view, apiKey, this.fetchFn, now)
+      if (detected) {
+        current.balanceSpec = cloneBalanceSpec(detected.spec)
+        balance = detected.balance
+      } else {
+        balance = {
+          total: null,
+          currency: view.balanceSpec.currency ?? view.currency ?? 'USD',
+          fetchedAt: now,
+          error: 'No supported balance endpoint was detected.',
+        }
+      }
+    } else {
+      balance = await readProviderBalance(view, apiKey, this.fetchFn, now)
+    }
     current.balance = balance
     await this.persist()
     this.notify()
@@ -874,12 +1410,11 @@ export class ProviderLibrary implements ProviderLibraryService {
     const current = this.entries.get(providerId)
     if (!current) throw new HostError('not_found', `Provider "${providerId}" was not found.`)
     const apiKey = this.secretKeys.get(providerId) ?? null
-    const probe = await testProviderConnection({
+    const probe = await fetchProviderModels({
       endpoints: current.endpoints,
       authKind: current.authKind,
       headers: current.headers,
       apiKey,
-      probeMode: 'models',
       fetch: this.fetchFn,
     })
 
@@ -889,6 +1424,9 @@ export class ProviderLibrary implements ProviderLibraryService {
         probe.message ?? 'Could not fetch /v1/models from provider.',
       )
     }
+
+    const checkedAt = this.now()
+    this.modelsCheckedAt.set(providerId, checkedAt)
 
     const upstreamIds = new Set(probe.models.map((model) => model.id))
     const currentIds = new Set(current.models.map((model) => model.id))
@@ -915,12 +1453,24 @@ export class ProviderLibrary implements ProviderLibraryService {
     }
     current.status = {
       state: 'connected',
-      checkedAt: this.now(),
+      checkedAt,
       latencyMs: probe.latencyMs,
       error: null,
+      errorKind: null,
+      httpStatus: probe.httpStatus ?? 200,
+      ...(probe.protocols
+        ? {
+            protocols: {
+              ...(current.status.protocols ?? {}),
+              ...probe.protocols,
+            },
+          }
+        : current.status.protocols
+          ? { protocols: current.status.protocols }
+          : {}),
     }
     if (flaggedChanged) {
-      current.updatedAt = this.now()
+      current.updatedAt = checkedAt
     }
     await this.persist()
     this.notify()
@@ -954,6 +1504,151 @@ export class ProviderLibrary implements ProviderLibraryService {
     await this.persist()
     this.notify()
     return this.toPublicView(current)
+  }
+
+  /**
+   * Refreshes upstream `/v1/models` for selected (or all) providers using per-provider freshness
+   * cooldowns and in-flight deduplication, persisting and notifying only when models or reachability
+   * actually changed.
+   */
+  async refreshModels(input?: ProviderRefreshModelsInput): Promise<ProviderRefreshModelsResult> {
+    if (this.stopped) return { updatedIds: [] }
+    const force = input?.force === true
+    const targetIds = input?.providerIds
+      ? [...new Set(input.providerIds)].filter((id) => this.entries.has(id))
+      : [...this.entries.keys()]
+    if (targetIds.length === 0) return { updatedIds: [] }
+
+    const results = await Promise.allSettled(
+      targetIds.map(async (providerId) => {
+        const updated = await this.refreshSingleProviderModels(providerId, force)
+        return updated ? providerId : null
+      }),
+    )
+
+    const updatedIds: string[] = []
+    for (const res of results) {
+      if (res.status === 'fulfilled' && res.value !== null) {
+        updatedIds.push(res.value)
+      }
+    }
+    return { updatedIds }
+  }
+
+  private refreshSingleProviderModels(providerId: string, force: boolean): Promise<boolean> {
+    const existingTask = this.inFlightModelRefresh.get(providerId)
+    if (existingTask) return existingTask
+
+    const entry = this.entries.get(providerId)
+    if (!entry) return Promise.resolve(false)
+    const isLocal = isLocalEndpoints(entry.endpoints)
+    const freshMs = isLocal ? LOCAL_MODELS_FRESH_MS : REMOTE_MODELS_FRESH_MS
+    const lastChecked = this.modelsCheckedAt.get(providerId) ?? 0
+    if (!force && lastChecked > 0 && this.now() - lastChecked < freshMs) {
+      return Promise.resolve(false)
+    }
+
+    const task = this.runSingleProviderModelsRefresh(providerId)
+    this.inFlightModelRefresh.set(providerId, task)
+    return task.finally(() => {
+      if (this.inFlightModelRefresh.get(providerId) === task) {
+        this.inFlightModelRefresh.delete(providerId)
+      }
+    })
+  }
+
+  private async runSingleProviderModelsRefresh(providerId: string): Promise<boolean> {
+    const snapshot = this.entries.get(providerId)
+    if (!snapshot) return false
+    const endpointsSnapshot = { ...snapshot.endpoints }
+    const isLocal = isLocalEndpoints(endpointsSnapshot)
+    const apiKey = this.secretKeys.get(providerId) ?? null
+    const authKind = snapshot.authKind
+    const headers = { ...snapshot.headers }
+
+    const probe = await fetchProviderModels({
+      endpoints: endpointsSnapshot,
+      authKind,
+      headers,
+      apiKey,
+      fetch: this.fetchFn,
+    })
+
+    const current = this.entries.get(providerId)
+    if (!current || this.stopped) return false
+    // Skip applying stale probe results if the provider's endpoints changed while in flight.
+    if (JSON.stringify(current.endpoints) !== JSON.stringify(endpointsSnapshot)) {
+      return false
+    }
+
+    const checkedAt = this.now()
+    this.modelsCheckedAt.set(providerId, checkedAt)
+
+    if (probe.outcome === 'ok') {
+      const preset = current.presetId ? this.findPreset(current.presetId) : null
+      const merged = mergeUpstreamModels(current.models, probe.models, {
+        isLocal: isLocalEndpoints(current.endpoints),
+        isLocalPreset: preset?.category === 'local',
+        presetId: current.presetId,
+      })
+      const statusChanged = current.status.state !== 'connected'
+      if (!merged.changed && !statusChanged) {
+        return false
+      }
+      if (merged.changed) {
+        current.models = merged.models
+        current.updatedAt = checkedAt
+      }
+      if (statusChanged) {
+        current.status = {
+          state: 'connected',
+          checkedAt,
+          latencyMs: probe.latencyMs,
+          error: null,
+          errorKind: null,
+          httpStatus: probe.httpStatus ?? 200,
+          ...(probe.protocols
+            ? {
+                protocols: {
+                  ...(current.status.protocols ?? {}),
+                  ...probe.protocols,
+                },
+              }
+            : current.status.protocols
+              ? { protocols: current.status.protocols }
+              : {}),
+        }
+      }
+      await this.persist()
+      this.notify()
+      return true
+    }
+
+    if (probe.outcome === 'unreachable' && isLocal && current.status.state !== 'unreachable') {
+      current.status = {
+        state: 'unreachable',
+        checkedAt,
+        latencyMs: probe.latencyMs,
+        error: probe.message,
+        errorKind: probe.errorKind ?? 'not_running',
+        httpStatus: null,
+        ...(probe.protocols
+          ? {
+              protocols: {
+                ...(current.status.protocols ?? {}),
+                ...probe.protocols,
+              },
+            }
+          : current.status.protocols
+            ? { protocols: current.status.protocols }
+            : {}),
+      }
+      await this.persist()
+      this.notify()
+      return true
+    }
+
+    return false
   }
 
   onChange(listener: () => void): () => void {

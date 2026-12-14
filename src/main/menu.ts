@@ -1,6 +1,13 @@
 import { app, BrowserWindow, Menu, type MenuItemConstructorOptions } from 'electron'
 import type { AppCommand } from '@shared/ipc'
 import type { ZoomStep } from '@shared/settings'
+import {
+  menuRegistersAcceleratorOnMac,
+  resolveShortcut,
+  toElectronAccelerator,
+  type CustomizableShortcutId,
+  type CustomShortcutOverrides,
+} from '@shared/shortcuts'
 import { isDebugRun } from './debug-mode'
 import { sendCommand, sendEvent } from './events'
 import { t } from './i18n'
@@ -17,29 +24,54 @@ export interface MenuDeps {
   alwaysOnTop(): boolean
   /** 切换主窗口置顶状态。 */
   toggleAlwaysOnTop(): void
+  /** 读取当前自定义快捷键覆写表，用于动态同步 macOS 菜单加速器。 */
+  shortcuts?(): CustomShortcutOverrides
+  enterThemeSafeMode?(): void
+  /** Reloads the target main window without restarting background hosts. */
+  reloadWindow?(window: BrowserWindow | null): void
   reportProblem(): void
 }
 
-// A second Cmd+Q within this long quits; the first only shows a hint.
-const QUIT_PRESS_MS = 2000
+// A second Mod+Q within this long quits; the first only shows a hint.
+export const QUIT_PRESS_MS = 2000
 let quitHintExpiresAt = 0
+let quitHintWindow: BrowserWindow | null = null
 
-/** Quits at once when the key press cannot be seen to be answered, else on the second press. */
-function quitFromMenu(event: Electron.KeyboardEvent): void {
-  const window = currentWindow()
+export interface QuitByShortcutOptions {
+  /** 是否由键盘快捷键触发（菜单点击直接退出，不弹二次按键提示）。 */
+  triggeredByAccelerator?: boolean
+  /** 触发该快捷键的目标主窗口；缺省时回退到当前聚焦窗口。 */
+  window?: BrowserWindow | null
+}
+
+/**
+ * 快捷键触发的二次按键退出（macOS Cmd+Q / Windows & Linux Ctrl+Q）：
+ * 当窗口不可见、最小化、非快捷键触发或仍在倒计时窗口内再次按下时直接退出；否则显示 2 秒居中提示。
+ */
+export function requestQuitByShortcut(options?: QuitByShortcutOptions): void {
+  const candidate =
+    options?.window && !options.window.isDestroyed() ? options.window : currentWindow()
   const now = Date.now()
-  const seen = !!window && window.isVisible() && !window.isMinimized()
+  const seen = !!candidate && candidate.isVisible() && !candidate.isMinimized()
   const armed = now < quitHintExpiresAt
-  if (!event.triggeredByAccelerator || !seen || armed) {
-    if (seen && armed) {
-      sendEvent(window.webContents, 'app:command', { kind: 'quit-hint', countdown: null })
+  const byShortcut = options?.triggeredByAccelerator ?? true
+  if (!byShortcut || !seen || armed) {
+    if (armed) {
+      if (quitHintWindow && !quitHintWindow.isDestroyed()) {
+        sendEvent(quitHintWindow.webContents, 'app:command', { kind: 'quit-hint', countdown: null })
+      }
+      if (seen && candidate !== quitHintWindow) {
+        sendEvent(candidate.webContents, 'app:command', { kind: 'quit-hint', countdown: null })
+      }
     }
     quitHintExpiresAt = 0
+    quitHintWindow = null
     app.quit()
     return
   }
   quitHintExpiresAt = now + QUIT_PRESS_MS
-  sendEvent(window.webContents, 'app:command', {
+  quitHintWindow = candidate
+  sendEvent(candidate.webContents, 'app:command', {
     kind: 'quit-hint',
     countdown: { expiresAt: quitHintExpiresAt, duration: QUIT_PRESS_MS },
   })
@@ -64,6 +96,17 @@ export function installMenu(deps: MenuDeps): void {
     return
   }
   const name = app.name
+  const shortcutOverrides = deps.shortcuts?.()
+  // 动态解析菜单加速器：未覆写的默认 Mod 项保持原生注册，用户覆写或非 Mod 项仅展示提示并交由渲染进程做焦点隔离。
+  const menuAccelerator = (
+    id: CustomizableShortcutId,
+  ): Pick<MenuItemConstructorOptions, 'accelerator' | 'registerAccelerator'> => {
+    const binding = resolveShortcut(id, shortcutOverrides)
+    const accelerator = toElectronAccelerator(binding, 'darwin')
+    return menuRegistersAcceleratorOnMac(id, shortcutOverrides)
+      ? { accelerator }
+      : { accelerator, registerAccelerator: false }
+  }
   const toggleDevToolsItem: MenuItemConstructorOptions = {
     label: t('menu.toggleDevTools'),
     accelerator: 'Alt+Cmd+I',
@@ -76,7 +119,14 @@ export function installMenu(deps: MenuDeps): void {
       if (win instanceof BrowserWindow) win.webContents.toggleDevTools()
     },
   }
-  // An installed build opens developer tools only in a debug run, and reloads in none.
+  const reloadWindowItem: MenuItemConstructorOptions | null = deps.reloadWindow
+    ? {
+        label: t('menu.reloadWindow'),
+        click: (_item, win) => deps.reloadWindow?.(win instanceof BrowserWindow ? win : null),
+      }
+    : null
+  // An installed build opens developer tools only in a debug run; Reload Window stays available
+  // as a main-process recovery action that keeps background hosts running.
   const development: MenuItemConstructorOptions[] = !app.isPackaged
     ? [
         { type: 'separator' },
@@ -84,9 +134,11 @@ export function installMenu(deps: MenuDeps): void {
         { role: 'forceReload', label: t('menu.forceReload') },
         toggleDevToolsItem,
       ]
-    : isDebugRun()
-      ? [{ type: 'separator' }, toggleDevToolsItem]
-      : []
+    : [
+        ...(reloadWindowItem || isDebugRun() ? [{ type: 'separator' as const }] : []),
+        ...(reloadWindowItem ? [reloadWindowItem] : []),
+        ...(isDebugRun() ? [toggleDevToolsItem] : []),
+      ]
   const template: MenuItemConstructorOptions[] = [
     {
       label: name,
@@ -102,7 +154,7 @@ export function installMenu(deps: MenuDeps): void {
         { type: 'separator' },
         {
           label: t('menu.settings'),
-          accelerator: 'Cmd+,',
+          ...menuAccelerator('settings'),
           click: () => sendCommand({ kind: 'open-settings' }),
         },
         { type: 'separator' },
@@ -115,7 +167,8 @@ export function installMenu(deps: MenuDeps): void {
         {
           label: t('menu.quit', { name }),
           accelerator: 'Cmd+Q',
-          click: (_item, _window, event) => quitFromMenu(event),
+          click: (_item, _window, event) =>
+            requestQuitByShortcut({ triggeredByAccelerator: event.triggeredByAccelerator }),
         },
       ],
     },
@@ -124,17 +177,17 @@ export function installMenu(deps: MenuDeps): void {
       submenu: [
         {
           label: t('menu.openProject'),
-          accelerator: 'Cmd+O',
+          ...menuAccelerator('openProject'),
           click: () => sendCommand({ kind: 'open-project' }),
         },
         {
           label: t('menu.newSession'),
-          accelerator: 'Cmd+N',
+          ...menuAccelerator('newSession'),
           click: () => sendCommand({ kind: 'new-session' }),
         },
         {
           label: t('menu.newSessionNoProject'),
-          accelerator: 'CmdOrCtrl+Shift+N',
+          ...menuAccelerator('newSessionNoProject'),
           click: () => sendCommand({ kind: 'new-session-no-project' }),
         },
         { type: 'separator' },
@@ -181,7 +234,7 @@ export function installMenu(deps: MenuDeps): void {
       submenu: [
         {
           label: t('menu.toggleSidebar'),
-          accelerator: 'Cmd+B',
+          ...menuAccelerator('toggleSidebar'),
           click: () => toCurrentWindow({ kind: 'toggle-sidebar' }),
         },
         { type: 'separator' },
@@ -241,7 +294,7 @@ export function installMenu(deps: MenuDeps): void {
           label: t('menu.alwaysOnTop'),
           type: 'checkbox',
           checked: deps.alwaysOnTop(),
-          accelerator: 'Shift+Cmd+P',
+          ...menuAccelerator('toggleAlwaysOnTop'),
           click: () => deps.toggleAlwaysOnTop(),
         },
         { type: 'separator' },
@@ -252,7 +305,19 @@ export function installMenu(deps: MenuDeps): void {
       // The role puts macOS's search field for the menus at the top.
       role: 'help',
       label: t('menu.help'),
-      submenu: [{ label: t('menu.reportProblem'), click: () => deps.reportProblem() }],
+      submenu: [
+        ...(deps.enterThemeSafeMode
+          ? [
+              {
+                label: t('menu.safeTheme'),
+                accelerator: 'Cmd+Alt+Shift+T',
+                click: () => deps.enterThemeSafeMode?.(),
+              },
+              { type: 'separator' as const },
+            ]
+          : []),
+        { label: t('menu.reportProblem'), click: () => deps.reportProblem() },
+      ],
     },
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))

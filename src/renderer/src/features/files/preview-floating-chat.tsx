@@ -27,6 +27,8 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { UserContent } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { eventOriginTarget } from '@renderer/lib/affect-popover'
+import { queryProtectedOverlayLayers } from '@renderer/lib/protected-surface'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { GitHostContext } from '@renderer/features/git/gh-reference-data'
@@ -34,7 +36,7 @@ import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
 import { Markdown } from '@renderer/features/session/markdown'
 import { BackgroundDots, TurnDots } from '@renderer/features/session/turn-dots'
 import type { RunningPhase } from '@renderer/features/session/turn-dot-patterns'
-import { turnPhase } from '@renderer/features/session/turn-phase'
+import { replicaTurnPhase } from '@renderer/features/session/turn-phase'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import { errorMessage, host } from '@renderer/lib/host'
 import { formatShortcut, isMod } from '@renderer/lib/platform'
@@ -104,9 +106,11 @@ function hasBlockingInnerOverlay(target: EventTarget | null): boolean {
       return true
     }
   }
-  return Array.from(document.querySelectorAll<HTMLElement>(INNER_OVERLAY_SELECTOR)).some(
-    (el) => !el.closest('[inert]') && isElementVisible(el),
-  )
+  const candidates = [
+    ...document.querySelectorAll<HTMLElement>(INNER_OVERLAY_SELECTOR),
+    ...(queryProtectedOverlayLayers(INNER_OVERLAY_SELECTOR) as HTMLElement[]),
+  ]
+  return candidates.some((el) => !el.closest('[inert]') && isElementVisible(el))
 }
 
 export interface PreviewFloatingChatProps {
@@ -132,7 +136,7 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
 
   const summary = useSessionsStore((s) => s.byId[sessionId])
   const threadState = useThreadsStore((s) => s.replicas[sessionId]?.state ?? null)
-  const phaseInfo = useThreadsStore(useShallow((s) => turnPhase(s.replicas[sessionId]?.state)))
+  const phaseInfo = useThreadsStore(useShallow((s) => replicaTurnPhase(s.replicas[sessionId])))
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
   const availability = useNoteSendAvailability(sessionId)
 
@@ -270,7 +274,7 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
         isExplicitlyMaximized: useViewStore.getState().sidePaneMaximized,
         isComposing: event.isComposing || event.keyCode === 229,
         defaultPrevented: event.defaultPrevented,
-        hasInnerOverlay: hasBlockingInnerOverlay(event.target),
+        hasInnerOverlay: hasBlockingInnerOverlay(eventOriginTarget(event)),
       })
       if (action === 'ignore') return
       event.preventDefault()
@@ -657,7 +661,11 @@ function FeedItemRow({ item, hostId }: { item: PreviewChatFeedItem; hostId: stri
     return (
       <div className="kfc-msg--agent">
         <GitHostContext value={hostId}>
-          <Markdown markdown={item.markdown} streaming={item.streaming} />
+          <Markdown
+            markdown={item.markdown}
+            streaming={item.streaming}
+            textLineage={item.textLineage}
+          />
         </GitHostContext>
       </div>
     )

@@ -182,7 +182,7 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
   const draft = useAttachmentsStore(selectDraft(request.draft ?? ''))
   const all = useMemo(() => {
     const items = [
-      ...(thread ? threadItems(thread) : []),
+      ...(thread ? threadItems(thread, request.projectPath) : []),
       ...(request.draft ? draftItems(request.draft, draft) : []),
     ]
     return items.some((item) => item.key === request.item.key) ? items : [...items, request.item]
@@ -197,6 +197,23 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
   }, [])
   const sourceOf = useCallback(
     (item: ViewerItem): Source => {
+      if (item.source.kind === 'grant') {
+        const failed = sources.get(item.key)
+        if (failed) return failed
+        const { grant } = item.source
+        if (grant.kind === 'audio' || grant.kind === 'document' || grant.tooLarge) {
+          return { state: 'gone' }
+        }
+        return {
+          state: 'ready',
+          kind: grant.kind,
+          src: grant.url,
+          mimeType: grant.mimeType,
+          size: grant.size,
+          url: grant.url,
+          bytes: null,
+        }
+      }
       if (item.source.kind !== 'bytes') return sources.get(item.key) ?? { state: 'loading' }
       // Carried bytes are ready at once; only a failure to play them is kept.
       const failed = sources.get(item.key)
@@ -683,7 +700,7 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
         }
         className={
           canvas
-            ? 'fixed inset-0 z-50 bg-viewer-canvas-scrim backdrop-blur-md'
+            ? 'fixed inset-0 z-50 bg-viewer-canvas-scrim backdrop-blur-(--blur-medium)'
             : 'fixed inset-0 z-50 bg-viewer-scrim'
         }
       />
@@ -725,7 +742,7 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
               <TooltipContent side="bottom" align="start" className="max-w-md break-all">
                 <span className="flex flex-col gap-0.5">
                   {name}
-                  {facts && <span className="text-background/60 tabular">{facts}</span>}
+                  {facts && <span className="text-tooltip-fg/60 tabular">{facts}</span>}
                 </span>
               </TooltipContent>
             </Tooltip>

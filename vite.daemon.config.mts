@@ -5,9 +5,13 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
+import { csstreeInlineData } from './tools/build/csstree-inline-data'
 import { pageRuntime } from './tools/build/page-runtime'
 import { ssh2PureJs } from './tools/build/ssh2-pure-js'
-import { standaloneThirdPartyNotices } from './tools/build/third-party-notices'
+import {
+  protocolBridgeNotice,
+  standaloneThirdPartyNotices,
+} from './tools/build/third-party-notices'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const source = (file: string): string => fileURLToPath(new URL(file, import.meta.url))
@@ -44,8 +48,9 @@ export default defineConfig({
   plugins: [
     noElectron(),
     ssh2PureJs(),
+    csstreeInlineData(),
     pluginEngine(),
-    standaloneThirdPartyNotices(root, ['node-pty']),
+    standaloneThirdPartyNotices(root, ['node-pty'], [protocolBridgeNotice(root)]),
     pageRuntime(source('src/shared/artifact-runtime/runtime.ts')),
   ],
   build: {

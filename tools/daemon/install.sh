@@ -8,18 +8,22 @@
 # ~/.local/share/kettu/versions/<version>, links ~/.local/bin/kettu to it and sets up the daemon's
 # service. `kettu update` runs it again for a newer release. Pass options after `sh -s --`:
 #
-#   --version <version>  Install that release instead of the latest
-#   --no-service         Do not set up the service, as in a container; run `kettu run` instead
+#   --version <version>       Install that release instead of the latest
+#   --no-service              Do not set up the service, as in a container; run `kettu run` instead
+#   --local-archive <path>    Install from a local package archive verified against KETTU_CHECKSUMS
 #
 # KETTU_RELEASES_URL names the one place to download releases from, laid out as GitHub's.
 # KETTU_CHECKSUMS holds the text of kettu-daemon-sha256sums.txt that the caller has already
 # verified; the checksums are then not downloaded, and the package must match them.
+# KETTU_PACKAGE_FILE names a pre-downloaded package archive to verify against KETTU_CHECKSUMS and
+# install locally without re-downloading; if missing or invalid, it falls back to remote download.
 set -eu
 
 downloads=https://download.kettu.sh
 github=https://github.com/KettuAI/Kettu/releases
 wanted=''
 service=1
+local_archive=''
 
 say() { printf '%s\n' "$*"; }
 fail() {
@@ -40,6 +44,15 @@ while [ $# -gt 0 ]; do
       ;;
     --no-service)
       service=0
+      shift
+      ;;
+    --local-archive)
+      [ $# -ge 2 ] || fail '--local-archive needs a file path'
+      local_archive=$2
+      shift 2
+      ;;
+    --local-archive=*)
+      local_archive=${1#--local-archive=}
       shift
       ;;
     -h | --help)
@@ -80,15 +93,27 @@ if [ "$os" = linux ]; then
   esac
 fi
 
-# A place that cannot be reached, or stops sending, gives way to the next one soon.
+# 不可达或持续低速的源尽快让位给下一候选源；最后一个源放宽低速门槛但限制重试次数防卡死。
+# 仅在实际发起远端下载时要求存在 curl 或 wget，离线机器经 --local-archive / KETTU_PACKAGE_FILE 安装不依赖二者。
+download_tool=''
 if command -v curl > /dev/null 2>&1; then
+  download_tool=curl
   download() {
-    curl -fsSL --retry 3 --connect-timeout 10 --speed-limit 1 --speed-time 15 -o "$2" "$1"
+    if [ "${3:-0}" = 1 ]; then
+      curl -fsSL --retry 1 --connect-timeout 10 --speed-limit 16384 --speed-time 15 -o "$2" "$1"
+    else
+      curl -fsSL --retry 2 --connect-timeout 10 --speed-limit 1024 --speed-time 20 -o "$2" "$1"
+    fi
   }
 elif command -v wget > /dev/null 2>&1; then
-  download() { wget -q -T 15 -O "$2" "$1"; }
-else
-  fail 'Downloading needs curl or wget'
+  download_tool=wget
+  download() {
+    if [ "${3:-0}" = 1 ]; then
+      wget -q -T 15 --tries=1 -O "$2" "$1"
+    else
+      wget -q -T 20 --tries=2 -O "$2" "$1"
+    fi
+  }
 fi
 if command -v sha256sum > /dev/null 2>&1; then
   sha256() { sha256sum "$1" | awk '{ print $1 }'; }
@@ -147,25 +172,78 @@ if [ -n "${KETTU_CHECKSUMS+set}" ]; then
   given=1
   printf '%s\n' "$KETTU_CHECKSUMS" > "$work/sums"
 fi
+expected_checksum() {
+  awk -v name="$file" '$2 == name || $2 == "*" name { print $1; exit }' "$work/sums"
+}
+# 若调用方显式指定 --local-archive 或预下载 KETTU_PACKAGE_FILE，且同时提供了已验签的 KETTU_CHECKSUMS，
+# 则优先本地校验并零拷贝解压；显式 --local-archive 绝不回落网络下载，亦绝不跳过 SHA-256 校验。
+archive=''
+use_local_package() {
+  if [ -n "$local_archive" ]; then
+    case /$local_archive/ in
+      */../*) fail "Unsafe local archive path '$local_archive'; nothing was installed" ;;
+    esac
+    if [ "$given" = 0 ]; then
+      fail '--local-archive requires verified KETTU_CHECKSUMS; nothing was installed'
+    fi
+    expected=$(expected_checksum)
+    if [ -z "$expected" ]; then
+      fail "The checksums given list no $file; nothing was installed"
+    fi
+    if [ -L "$local_archive" ] || [ ! -f "$local_archive" ] || [ ! -r "$local_archive" ]; then
+      fail "Local archive $local_archive is missing or not a regular file; nothing was installed"
+    fi
+    if [ "$(sha256 "$local_archive")" != "$expected" ]; then
+      fail "Local archive $local_archive does not match its checksum; nothing was installed"
+    fi
+    archive=$local_archive
+    say "Using verified local package $file"
+    return 0
+  fi
+  [ -n "${KETTU_PACKAGE_FILE:-}" ] || return 1
+  if [ "$given" = 0 ]; then
+    say 'Ignoring KETTU_PACKAGE_FILE without verified KETTU_CHECKSUMS; falling back to download' >&2
+    return 1
+  fi
+  expected=$(expected_checksum)
+  if [ -z "$expected" ]; then
+    fail "The checksums given list no $file; nothing was installed"
+  fi
+  if [ ! -f "$KETTU_PACKAGE_FILE" ] || [ ! -r "$KETTU_PACKAGE_FILE" ]; then
+    say "Local package $KETTU_PACKAGE_FILE is missing; falling back to download" >&2
+    return 1
+  fi
+  if [ "$(sha256 "$KETTU_PACKAGE_FILE")" != "$expected" ]; then
+    say "Local package $KETTU_PACKAGE_FILE does not match its checksum; falling back to download" >&2
+    return 1
+  fi
+  archive=$KETTU_PACKAGE_FILE
+  say "Using verified local package $file"
+}
 # Downloads the package from one place, and the checksums too unless the caller gave them, and
 # checks the package, or sets why not.
 fetch() {
+  has_fallback=${2:-0}
   if [ -n "$wanted" ]; then
     from=$1/download/v$wanted
   else
     from=$1/latest/download
   fi
+  rm -f "$work/$file"
   say "Downloading $file from $1"
-  if ! download "$from/$file" "$work/$file"; then
+  if ! download "$from/$file" "$work/$file" "$has_fallback"; then
+    rm -f "$work/$file"
     why="Could not download $from/$file"
     return 1
   fi
-  if [ "$given" = 0 ] && ! download "$from/kettu-daemon-sha256sums.txt" "$work/sums"; then
+  if [ "$given" = 0 ] && ! download "$from/kettu-daemon-sha256sums.txt" "$work/sums" "$has_fallback"; then
+    rm -f "$work/$file"
     why="Could not download $from/kettu-daemon-sha256sums.txt"
     return 1
   fi
-  expected=$(awk -v name="$file" '$2 == name || $2 == "*" name { print $1; exit }' "$work/sums")
+  expected=$(expected_checksum)
   if [ -z "$expected" ]; then
+    rm -f "$work/$file"
     if [ "$given" = 1 ]; then
       why="The checksums given list no $file"
     else
@@ -174,19 +252,25 @@ fetch() {
     return 1
   fi
   if [ "$(sha256 "$work/$file")" != "$expected" ]; then
+    rm -f "$work/$file"
     why="$file from $from does not match its checksum"
     return 1
   fi
+  archive=$work/$file
 }
 why=''
-if [ -n "${KETTU_RELEASES_URL:-}" ]; then
-  fetch "$KETTU_RELEASES_URL" || fail "$why; nothing was installed"
-elif ! fetch "$downloads"; then
-  say "$why; trying GitHub" >&2
-  fetch "$github" || fail "$why; nothing was installed"
+if ! use_local_package; then
+  [ -n "$download_tool" ] || fail 'Downloading needs curl or wget'
+  if [ -n "${KETTU_RELEASES_URL:-}" ]; then
+    fetch "$KETTU_RELEASES_URL" 0 || fail "$why; nothing was installed"
+  elif ! fetch "$downloads" 1; then
+    say "$why; trying GitHub" >&2
+    fetch "$github" 0 || fail "$why; nothing was installed"
+  fi
 fi
 
-tar -xzf "$work/$file" -C "$work"
+tar -xzf "$archive" -C "$work"
+if [ "$archive" = "$work/$file" ]; then rm -f "$work/$file"; fi
 package=$work/kettu-daemon-$os-$arch
 [ -x "$package/bin/kettu" ] || fail "$file holds no bin/kettu; nothing was installed"
 if ! version=$("$package/bin/kettu" --version 2>&1); then

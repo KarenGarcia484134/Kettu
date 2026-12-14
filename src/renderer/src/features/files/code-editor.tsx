@@ -27,7 +27,13 @@ import {
 } from '@codemirror/view'
 import { styleTags, tags } from '@lezer/highlight'
 import { basicSetup, EditorView } from 'codemirror'
+import {
+  customExtensionsForLanguage,
+  fileNameFromPath,
+  fileNameWithLowercaseExtension,
+} from '@shared/code-language'
 import type { FileContent } from '@shared/files'
+import type { MarkdownModeAnchor } from '@shared/markdown-scroll-anchor'
 import { useCodeThemes } from '@renderer/features/session/markdown/code-themes'
 import { useDark } from '@renderer/hooks/use-dark'
 import { i18n } from '@renderer/lib/i18n'
@@ -37,7 +43,6 @@ import { editorTheme } from './code-theme'
 import { mountCodeEditorView, reconfigureEditorThemeIfNeeded } from './code-editor-init'
 import { noteRange } from './code-note-mark'
 import { lineBreakOf, lineChange } from './editor-text'
-import { nameOf } from './paths'
 
 type TextContent = Extract<FileContent, { kind: 'text' }>
 
@@ -66,16 +71,34 @@ function yamlAsCodeBlocks(support: LanguageSupport): LanguageSupport {
   return new LanguageSupport(language, support.support)
 }
 
-const LANGUAGES = languages.map((description) =>
-  description.name === 'YAML'
-    ? LanguageDescription.of({
-        name: description.name,
-        alias: description.alias,
-        extensions: description.extensions,
-        load: () => description.load().then(yamlAsCodeBlocks),
-      })
-    : description,
-)
+const LANGUAGES = languages.map((description) => {
+  if (description.name === 'YAML') {
+    return LanguageDescription.of({
+      name: description.name,
+      alias: description.alias,
+      extensions: description.extensions,
+      ...(description.filename ? { filename: description.filename } : {}),
+      load: () => description.load().then(yamlAsCodeBlocks),
+    })
+  }
+  const extraExtensions = customExtensionsForLanguage(description.name)
+  if (extraExtensions.length === 0) return description
+  return LanguageDescription.of({
+    name: description.name,
+    alias: [...description.alias, ...extraExtensions],
+    extensions: [...description.extensions, ...extraExtensions],
+    ...(description.filename ? { filename: description.filename } : {}),
+    load: () => description.load(),
+  })
+})
+
+function matchEditorLanguage(filePath: string): LanguageDescription | null {
+  const fileName = fileNameFromPath(filePath)
+  const exact = LanguageDescription.matchFilename(LANGUAGES, fileName)
+  if (exact) return exact
+  const loweredExt = fileNameWithLowercaseExtension(filePath)
+  return loweredExt !== fileName ? LanguageDescription.matchFilename(LANGUAGES, loweredExt) : null
+}
 
 // The search panel's rules match CodeMirror's own `.cm-panel.cm-search` so they win over it.
 const chrome = EditorView.theme({
@@ -446,7 +469,7 @@ function createBuffer(
     EditorState.lineSeparator.of(lineBreakOf(content.text)),
     theme.of(colors),
     language.of([]),
-    loadLanguage(LanguageDescription.matchFilename(LANGUAGES, nameOf(filenamePath))),
+    loadLanguage(matchEditorLanguage(filenamePath)),
     readOnly.of(EditorState.readOnly.of(!content.editable)),
     marked,
     noteRange,
@@ -543,6 +566,9 @@ export default function CodeEditor({
   draftRange = null,
   onGutterSelect,
   onEditorBlur,
+  initialAnchor,
+  onConsumeInitialAnchor,
+  registerAnchorCapture,
 }: {
   projectPath: string
   panel: string
@@ -553,6 +579,11 @@ export default function CodeEditor({
   draftRange?: [number, number] | null
   onGutterSelect?: (range: [number, number], anchor: GutterSelectionAnchor) => void
   onEditorBlur?: () => void
+  /** One-shot source anchor when switching from Markdown Preview into Edit mode (#4758). */
+  initialAnchor?: MarkdownModeAnchor | null
+  onConsumeInitialAnchor?: () => void
+  /** Registers a synchronous editor top-line anchor reader for switching Edit -> Preview (#4758). */
+  registerAnchorCapture?: (capture: (() => MarkdownModeAnchor | null) | null) => void
 }) {
   const box = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
@@ -668,6 +699,35 @@ export default function CodeEditor({
       view.current = null
     }
   }, [projectPath, panel, file.path, file.resets])
+
+  useEffect(() => {
+    if (!registerAnchorCapture) return
+    registerAnchorCapture(() => {
+      const editor = view.current
+      if (!editor || editor.state.doc.lines === 0) return null
+      const scroller = editor.scrollDOM
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      const ratio = maxScroll > 0 ? scroller.scrollTop / maxScroll : 0
+      const block = editor.lineBlockAtHeight(Math.max(0, scroller.scrollTop))
+      const line = editor.state.doc.lineAt(block.from).number
+      return { line, ratio }
+    })
+    return () => registerAnchorCapture(null)
+  }, [registerAnchorCapture])
+
+  // Apply one-shot anchor from Preview -> Edit without mutating document, dirty flag, or undo stack.
+  useEffect(() => {
+    const editor = view.current
+    if (!editor || !initialAnchor || editor.state.doc.lines === 0) return
+    onConsumeInitialAnchor?.()
+    const rawLine = Number.isFinite(initialAnchor.line) ? Math.trunc(initialAnchor.line) : 1
+    const line = Math.min(Math.max(rawLine, 1), editor.state.doc.lines)
+    const at = editor.state.doc.line(line).from
+    editor.dispatch({
+      effects: EditorView.scrollIntoView(at, { y: 'start', yMargin: 8 }),
+      annotations: Transaction.addToHistory.of(false),
+    })
+  }, [initialAnchor, onConsumeInitialAnchor, projectPath, file.path, file.resets])
 
   useEffect(() => {
     let latest = true

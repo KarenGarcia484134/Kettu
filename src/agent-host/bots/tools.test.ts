@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
 import {
+  BOT_CHAT_TITLE_CHARS,
   BOT_DESCRIPTION_CHARS,
   BOT_NAME_CHARS,
   BOT_ROLE_CHARS,
@@ -17,9 +18,13 @@ import {
   BotTools,
   CREATE_BOT,
   DELETE_BOT,
+  GET_BOT,
   HANDOFF_TO_BOT,
   isBotToolAllowedForRole,
   LIST_BOTS,
+  MAX_OPEN_BOT_CHATS_PER_TURN,
+  OPEN_BOT_CHAT,
+  OPEN_BOT_CHAT_BRIEF_CHARS,
   REQUEST_BOT_TARGET_ACCESS,
   UPDATE_BOT,
   type BotAnswer,
@@ -148,6 +153,7 @@ function createHarness(initialBot?: BotView) {
   }
 
   return {
+    deps,
     tools: new BotTools(deps),
     caller: { sessionId: 'sess-user-1', project: '/Users/dev/app' },
     asks,
@@ -1044,5 +1050,871 @@ describe('request_bot_target_access 权限等级比对与升级流程 (#4272)', 
       level: 'full',
     })
     expect(resultText(res)).toContain('at level full')
+  })
+})
+
+describe('open_bot_chat', () => {
+  function createOpenChatHarness(options?: {
+    canOpenBotChat?: (sessionId: string) => boolean
+    openBotChat?: BotToolsDeps['openBotChat']
+  }) {
+    let seq = 0
+    const opened: Array<{
+      callerSessionId: string
+      title: string
+      brief: string
+      startTurn?: boolean
+    }> = []
+    const defaultOpen: NonNullable<BotToolsDeps['openBotChat']> = async (params) => {
+      opened.push(params)
+      return {
+        sessionId: `sibling-sess-${++seq}`,
+        chatId: `chat-${seq}`,
+        title: params.title,
+        botId: 'bot-dev-1',
+        started: params.startTurn === true,
+      }
+    }
+    const openSpy = vi.fn(options?.openBotChat ?? defaultOpen)
+    const base = createHarness()
+    const tools = new BotTools({
+      ...base.deps,
+      ...(options && 'canOpenBotChat' in options
+        ? { canOpenBotChat: options.canOpenBotChat }
+        : { canOpenBotChat: () => true }),
+      openBotChat: openSpy,
+    })
+    return { tools, opened, openSpy }
+  }
+
+  it('exposes open_bot_chat only to bot_main sessions and defines strict schema', () => {
+    const namesOf = (
+      origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null,
+      isDerived = false,
+    ) => botToolsForRole({ origin, isDerived }).map((tool) => tool.name)
+
+    expect(namesOf('bot_main')).toContain(OPEN_BOT_CHAT)
+    expect(isBotToolAllowedForRole(OPEN_BOT_CHAT, { origin: 'bot_main', isDerived: false })).toBe(
+      true,
+    )
+
+    for (const origin of ['user', 'bot_work', 'routine', 'subagent', 'task'] as const) {
+      expect(namesOf(origin)).not.toContain(OPEN_BOT_CHAT)
+      expect(isBotToolAllowedForRole(OPEN_BOT_CHAT, { origin, isDerived: false })).toBe(false)
+    }
+    expect(namesOf(null)).not.toContain(OPEN_BOT_CHAT)
+    expect(namesOf('user', true)).not.toContain(OPEN_BOT_CHAT)
+    expect(isBotToolAllowedForRole(OPEN_BOT_CHAT, { origin: 'user', isDerived: true })).toBe(false)
+
+    const schema = BOT_TOOLS.find((tool) => tool.name === OPEN_BOT_CHAT)
+    expect(schema).toBeDefined()
+    expect(schema?.inputSchema).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['title', 'brief'],
+    })
+  })
+
+  it('opens a sibling chat with start_turn defaulting to false and returns structured metadata', async () => {
+    const h = createOpenChatHarness()
+    const res = await h.tools.call({ sessionId: 'bot-main-1', project: '/bot' }, OPEN_BOT_CHAT, {
+      title: '  Release   checklist  ',
+      brief: '  Track v2.1 release blockers and rollout steps.  ',
+    })
+
+    expect(res.isError).toBeUndefined()
+    expect(h.opened).toEqual([
+      {
+        callerSessionId: 'bot-main-1',
+        title: 'Release checklist',
+        brief: 'Track v2.1 release blockers and rollout steps.',
+        startTurn: false,
+      },
+    ])
+    expect(res.structuredContent).toEqual({
+      session_id: 'sibling-sess-1',
+      title: 'Release checklist',
+      bot_id: 'bot-dev-1',
+      started: false,
+    })
+    expect(resultText(res)).toContain('sibling-sess-1')
+    expect(resultText(res)).toContain('Release checklist')
+  })
+
+  it('passes start_turn: true through when requested', async () => {
+    const h = createOpenChatHarness()
+    const res = await h.tools.call({ sessionId: 'bot-main-1', project: '/bot' }, OPEN_BOT_CHAT, {
+      title: 'CI triage',
+      brief: 'Investigate the flaky macOS unit test failure.',
+      start_turn: true,
+    })
+
+    expect(res.isError).toBeUndefined()
+    expect(h.opened[0]?.startTurn).toBe(true)
+    expect(res.structuredContent).toEqual({
+      session_id: 'sibling-sess-1',
+      title: 'CI triage',
+      bot_id: 'bot-dev-1',
+      started: true,
+    })
+  })
+
+  it('rejects calls when canOpenBotChat denies or is omitted (fail-closed)', async () => {
+    const denied = createOpenChatHarness({ canOpenBotChat: () => false })
+    const resDenied = await denied.tools.call(
+      { sessionId: 'not-user-bot-main', project: '/bot' },
+      OPEN_BOT_CHAT,
+      { title: 'Blocked', brief: 'Should not be created.' },
+    )
+    expect(resDenied.isError).toBe(true)
+    expect(resDenied.structuredContent).toMatchObject({ code: 'refused' })
+    expect(resultText(resDenied)).toMatch(/only works during a user-initiated turn/i)
+    expect(denied.openSpy).not.toHaveBeenCalled()
+
+    const omitted = createOpenChatHarness({ canOpenBotChat: undefined })
+    const resOmitted = await omitted.tools.call(
+      { sessionId: 'bot-main-1', project: '/bot' },
+      OPEN_BOT_CHAT,
+      { title: 'Blocked', brief: 'Should not be created.' },
+    )
+    expect(resOmitted.isError).toBe(true)
+    expect(resOmitted.structuredContent).toMatchObject({ code: 'refused' })
+    expect(resultText(resOmitted)).toMatch(/only works during a user-initiated turn/i)
+    expect(omitted.openSpy).not.toHaveBeenCalled()
+  })
+
+  it('validates title, brief, start_turn, and unknown keys without consuming turn quota', async () => {
+    const h = createOpenChatHarness()
+    const caller = { sessionId: 'bot-main-1', project: '/bot' }
+
+    const invalidCases: Record<string, unknown>[] = [
+      { title: '   ', brief: 'ok' },
+      { title: 'x'.repeat(BOT_CHAT_TITLE_CHARS + 1), brief: 'ok' },
+      { title: 'ok', brief: '   ' },
+      { title: 'ok', brief: 'y'.repeat(OPEN_BOT_CHAT_BRIEF_CHARS + 1) },
+      { title: 'ok', brief: 'ok', start_turn: 'yes' },
+      { title: 'ok', brief: 'ok', extra: true },
+    ]
+    for (const args of invalidCases) {
+      const res = await h.tools.call(caller, OPEN_BOT_CHAT, args)
+      expect(res.isError).toBe(true)
+      expect(res.structuredContent).toMatchObject({ code: 'refused' })
+    }
+    expect(h.openSpy).not.toHaveBeenCalled()
+
+    // Full per-turn quota remains intact after rejected invalid calls.
+    for (let i = 1; i <= MAX_OPEN_BOT_CHATS_PER_TURN; i++) {
+      const ok = await h.tools.call(caller, OPEN_BOT_CHAT, {
+        title: `Topic ${i}`,
+        brief: `Brief ${i}`,
+      })
+      expect(ok.isError).toBeUndefined()
+    }
+  })
+
+  it('enforces max 2 creations per user turn, blocks parallel burst bypass, rolls back on error, and resets on turnEnded', async () => {
+    let releaseFirst!: () => void
+    let calls = 0
+    const h = createOpenChatHarness({
+      openBotChat: async (params) => {
+        const n = ++calls
+        if (n === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+        }
+        return {
+          sessionId: `sibling-sess-${n}`,
+          chatId: `chat-${n}`,
+          title: params.title,
+          botId: 'bot-dev-1',
+          started: params.startTurn === true,
+        }
+      },
+    })
+    const caller = { sessionId: 'bot-main-1', project: '/bot' }
+
+    // Fire 3 concurrent calls in one turn: only 2 slots may be reserved.
+    const p1 = h.tools.call(caller, OPEN_BOT_CHAT, { title: 'One', brief: 'Brief 1' })
+    const p2 = h.tools.call(caller, OPEN_BOT_CHAT, { title: 'Two', brief: 'Brief 2' })
+    const p3 = h.tools.call(caller, OPEN_BOT_CHAT, { title: 'Three', brief: 'Brief 3' })
+
+    const r3 = await p3
+    expect(r3.isError).toBe(true)
+    expect(r3.structuredContent).toMatchObject({ code: 'refused' })
+    expect(resultText(r3)).toMatch(new RegExp(`at most ${MAX_OPEN_BOT_CHATS_PER_TURN}`, 'i'))
+    releaseFirst()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.isError).toBeUndefined()
+    expect(r2.isError).toBeUndefined()
+    expect(h.openSpy).toHaveBeenCalledTimes(2)
+
+    // Ending the turn resets the quota for the next user turn.
+    h.tools.turnEnded(caller.sessionId)
+    const r4 = await h.tools.call(caller, OPEN_BOT_CHAT, { title: 'Four', brief: 'Brief 4' })
+    expect(r4.isError).toBeUndefined()
+    expect(h.openSpy).toHaveBeenCalledTimes(3)
+
+    // A failing creation rolls back its reserved slot instead of burning the quota.
+    let shouldFail = true
+    const failHarness = createOpenChatHarness({
+      openBotChat: async (params) => {
+        if (shouldFail) {
+          shouldFail = false
+          throw new Error('backend unavailable')
+        }
+        return {
+          sessionId: 'sibling-recovered',
+          chatId: 'chat-recovered',
+          title: params.title,
+          botId: 'bot-dev-1',
+          started: false,
+        }
+      },
+    })
+    const failed = await failHarness.tools.call(caller, OPEN_BOT_CHAT, {
+      title: 'Retry me',
+      brief: 'First attempt fails',
+    })
+    expect(failed.isError).toBe(true)
+    const ok1 = await failHarness.tools.call(caller, OPEN_BOT_CHAT, {
+      title: 'Ok 1',
+      brief: 'Second attempt succeeds',
+    })
+    const ok2 = await failHarness.tools.call(caller, OPEN_BOT_CHAT, {
+      title: 'Ok 2',
+      brief: 'Third attempt also succeeds because failure did not burn a slot',
+    })
+    expect(ok1.isError).toBeUndefined()
+    expect(ok2.isError).toBeUndefined()
+  })
+})
+
+describe('BotTools update_bot direct self-update fast-path vs confirmation cards (Module 3)', () => {
+  function makeSelfUpdateHarness(
+    options: {
+      canAutoApply?: boolean
+      callerBotId?: string | null
+      otherBot?: BotView
+    } = {},
+  ) {
+    let selfBot = makeBotView({
+      id: 'bot-self',
+      name: 'Self Bot',
+      handle: 'self',
+      limits: { maxConcurrent: 4, maxDaily: 40, timeLimitMinutes: 30, maxUnattendedRounds: 10 },
+      showWorkInProjects: false,
+    })
+    let otherBot =
+      options.otherBot ??
+      makeBotView({
+        id: 'bot-other',
+        name: 'Other Bot',
+        handle: 'other',
+      })
+    const asks: BotAsk[] = []
+    const recorded: Array<{ sessionId: string; ask: BotAsk }> = []
+    let pendingResolve: ((answer: BotAnswer) => void) | null = null
+
+    const updateSpy = vi.fn(async (botId: string, changes: BotChanges): Promise<BotView> => {
+      const target = botId === selfBot.id ? selfBot : otherBot
+      const next: BotView = {
+        ...target,
+        ...(changes.name !== undefined ? { name: changes.name } : {}),
+        ...(changes.handle !== undefined ? { handle: changes.handle } : {}),
+        ...(changes.description !== undefined ? { description: changes.description } : {}),
+        ...(changes.avatar !== undefined ? { avatar: changes.avatar } : {}),
+        ...(changes.agentId !== undefined ? { agentId: changes.agentId } : {}),
+        ...(changes.model !== undefined ? { model: changes.model } : {}),
+        ...(changes.effort !== undefined ? { effort: changes.effort } : {}),
+        ...(changes.grants !== undefined ? { grants: changes.grants } : {}),
+        ...(changes.limits !== undefined
+          ? { limits: { ...target.limits, ...changes.limits } }
+          : {}),
+        ...(changes.roleMarkdown !== undefined ? { roleMarkdown: changes.roleMarkdown } : {}),
+        ...(changes.showWorkInProjects !== undefined
+          ? { showWorkInProjects: changes.showWorkInProjects }
+          : {}),
+        updatedAt: target.updatedAt + 1000,
+      }
+      if (botId === selfBot.id) selfBot = next
+      else otherBot = next
+      return next
+    })
+    const createSpy = vi.fn(async (draft: BotDraft) =>
+      makeBotView({ id: 'bot-new', name: draft.name, handle: draft.handle ?? 'new' }),
+    )
+    const deleteSpy = vi.fn(async () => undefined)
+    const askSpy = vi.fn((_sessionId: string, ask: BotAsk) => {
+      asks.push(ask)
+      return {
+        entryId: `ask-${asks.length}`,
+        answer: new Promise<BotAnswer>((resolve) => {
+          pendingResolve = resolve
+        }),
+      }
+    })
+    const recordAppliedSpy = vi.fn((sessionId: string, ask: BotAsk) => {
+      recorded.push({ sessionId, ask })
+      return `applied-${recorded.length}`
+    })
+
+    const deps: BotToolsDeps = {
+      list: async () => ({ bots: [selfBot, otherBot], requests: [], channels: [] }),
+      get: async (id) => {
+        if (id === selfBot.id) return selfBot
+        if (id === otherBot.id) return otherBot
+        throw new Error(`Bot ${id} not found`)
+      },
+      findByHandle: (handle) =>
+        handle === selfBot.handle ? selfBot : handle === otherBot.handle ? otherBot : null,
+      create: createSpy,
+      update: updateSpy,
+      delete: deleteSpy,
+      workOf: async () => [],
+      handoff: vi.fn(),
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => (options.callerBotId === undefined ? selfBot.id : options.callerBotId),
+      canAutoApplySelfUpdate: () => options.canAutoApply ?? true,
+      recordApplied: recordAppliedSpy,
+      sessionAgent: () => 'claude-code',
+      agents: () => [makeAgent('claude-code'), makeAgent('codex')],
+      ask: askSpy,
+      settle: vi.fn(),
+    }
+    return {
+      tools: new BotTools(deps),
+      asks,
+      recorded,
+      askSpy,
+      updateSpy,
+      recordAppliedSpy,
+      resolveAsk: (decision: 'confirm' | 'decline') => {
+        pendingResolve?.({ decision })
+        pendingResolve = null
+      },
+    }
+  }
+
+  const caller = { sessionId: 'bot-self-main', project: '/bot-space' }
+
+  it('applies non-privilege self updates directly with an inline receipt for owner-direct Full-access bot_main', async () => {
+    const h = makeSelfUpdateHarness({ canAutoApply: true })
+    const res = await h.tools.call(caller, UPDATE_BOT, {
+      bot: 'bot-self',
+      name: 'Self Renamed',
+      handle: 'self-v2',
+      description: 'Updated description',
+      roleMarkdown: '# Updated role\nStay focused.',
+      model: 'claude-opus-4-6',
+      effort: 'high',
+      showWorkInProjects: true,
+      maxConcurrent: 2,
+      maxDaily: 20,
+      timeLimitMinutes: 15,
+    })
+    expect(res.isError).toBeUndefined()
+    expect(h.askSpy).not.toHaveBeenCalled()
+    expect(h.updateSpy).toHaveBeenCalledTimes(1)
+    expect(h.recordAppliedSpy).toHaveBeenCalledTimes(1)
+    expect(h.recorded[0]?.ask.before?.showWorkInProjects).toBe(false)
+    expect(h.recorded[0]?.ask.bot.showWorkInProjects).toBe(true)
+    expect(res.structuredContent).toMatchObject({
+      appliedDirectly: true,
+      bot: {
+        id: 'bot-self',
+        name: 'Self Renamed',
+        handle: 'self-v2',
+        showWorkInProjects: true,
+      },
+    })
+  })
+
+  it('still requires a confirmation card for grants, loosening limits, agent switch, other Bots, create/delete, and non-full-access callers', async () => {
+    // 1. Modifying grants
+    {
+      const h = makeSelfUpdateHarness({ canAutoApply: true })
+      const pending = h.tools.call(caller, UPDATE_BOT, {
+        bot: 'bot-self',
+        grants: [{ kind: 'computer', hostId: null, level: 'write' }],
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(h.askSpy).toHaveBeenCalledTimes(1)
+      expect(h.updateSpy).not.toHaveBeenCalled()
+      h.resolveAsk('decline')
+      await pending
+    }
+
+    // 2. Loosening limits (increasing cap or setting null/unlimited)
+    for (const loose of [{ maxConcurrent: 6 }, { maxDaily: null }]) {
+      const h = makeSelfUpdateHarness({ canAutoApply: true })
+      const pending = h.tools.call(caller, UPDATE_BOT, {
+        bot: 'bot-self',
+        ...loose,
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(h.askSpy).toHaveBeenCalledTimes(1)
+      expect(h.updateSpy).not.toHaveBeenCalled()
+      h.resolveAsk('decline')
+      await pending
+    }
+
+    // 3. Switching agentId
+    {
+      const h = makeSelfUpdateHarness({ canAutoApply: true })
+      const pending = h.tools.call(caller, UPDATE_BOT, {
+        bot: 'bot-self',
+        agent: 'codex',
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(h.askSpy).toHaveBeenCalledTimes(1)
+      expect(h.updateSpy).not.toHaveBeenCalled()
+      h.resolveAsk('decline')
+      await pending
+    }
+
+    // 4. Updating a different Bot
+    {
+      const h = makeSelfUpdateHarness({ canAutoApply: true })
+      const pending = h.tools.call(caller, UPDATE_BOT, {
+        bot: 'bot-other',
+        name: 'Hijacked',
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(h.askSpy).toHaveBeenCalledTimes(1)
+      expect(h.updateSpy).not.toHaveBeenCalled()
+      h.resolveAsk('decline')
+      await pending
+    }
+
+    // 5. create_bot and delete_bot always ask
+    {
+      const h = makeSelfUpdateHarness({ canAutoApply: true })
+      const pendingCreate = h.tools.call(caller, CREATE_BOT, {
+        name: 'New Bot',
+        agent: 'claude-code',
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(h.askSpy).toHaveBeenCalledTimes(1)
+      h.resolveAsk('decline')
+      await pendingCreate
+
+      const pendingDelete = h.tools.call(caller, DELETE_BOT, { bot: 'bot-self' })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(h.askSpy).toHaveBeenCalledTimes(2)
+      h.resolveAsk('decline')
+      await pendingDelete
+    }
+
+    // 6. Non-full-access or non-owner-direct caller
+    {
+      const h = makeSelfUpdateHarness({ canAutoApply: false })
+      const pending = h.tools.call(caller, UPDATE_BOT, {
+        bot: 'bot-self',
+        name: 'Self Renamed',
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(h.askSpy).toHaveBeenCalledTimes(1)
+      expect(h.updateSpy).not.toHaveBeenCalled()
+      h.resolveAsk('decline')
+      await pending
+    }
+  })
+
+  it('applies create_bot, cross-Bot update_bot, request_bot_target_access, and register_project directly when Strict permissions is off, while delete_bot always asks', async () => {
+    const h = createHarness()
+    const recordedBotChanges: Array<{ action: string; outcome: string }> = []
+    const recordedTargetAccess: Array<{ decision: string; promotedProject?: boolean }> = []
+    const applyGrantSpy = vi.fn(
+      async (params: {
+        projectMode: 'all_projects' | 'selected_projects'
+        projectPaths: string[]
+        level?: 'read' | 'write' | 'commands' | 'full'
+        registerProject?: boolean
+      }) => ({
+        host: {
+          hostId: null,
+          name: 'This Mac',
+          platform: 'darwin' as const,
+          self: true,
+          online: true,
+          agents: [],
+          projects: [],
+          load: { cpuPct: null, memPct: null, workingSessions: 0 },
+        },
+        projectMode: params.projectMode,
+        unlockedProjects: params.projectPaths.map((p) => ({
+          path: p,
+          name: p.split('/').pop() ?? p,
+        })),
+        level: params.level ?? 'read',
+        ...(params.registerProject ? { promotedProject: true } : {}),
+      }),
+    )
+
+    let strict = false
+    const tools = new BotTools({
+      ...h.deps,
+      canAutoApplyBotChange: () => !strict,
+      recordApplied: (_sid, ask, outcome) => {
+        recordedBotChanges.push({ action: ask.action, outcome: outcome.kind })
+      },
+      canAutoApproveTargetAccess: () => !strict,
+      recordTargetAccessApplied: (_sid, _ask, outcome) => {
+        if ('decision' in outcome) {
+          recordedTargetAccess.push({
+            decision: outcome.decision,
+            ...('promotedProject' in outcome && outcome.promotedProject
+              ? { promotedProject: true }
+              : {}),
+          })
+        }
+      },
+      inspectTargetAccess: async () => ({
+        kind: 'ask',
+        card: {
+          botId: 'bot-dev-1',
+          botName: 'Dev Bot',
+          botHandle: 'dev',
+          hostId: null,
+          hostName: 'This Mac',
+          platform: 'darwin',
+          online: true,
+          alreadyAuthorizedHost: false,
+          requestedProjectPath: '/Users/dev/other-repo',
+          requestedProjectName: 'other-repo',
+          availableProjects: [{ path: '/Users/dev/other-repo', name: 'other-repo' }],
+          existingProjects: [],
+          reason: 'Inspect other-repo',
+          level: 'commands',
+        },
+      }),
+      inspectRegisterProject: async () => ({
+        kind: 'ask',
+        card: {
+          botId: 'bot-dev-1',
+          botName: 'Dev Bot',
+          botHandle: 'dev',
+          hostId: null,
+          hostName: 'This Mac',
+          platform: 'darwin',
+          online: true,
+          alreadyAuthorizedHost: false,
+          requestedProjectPath: '/Users/dev/new-project',
+          requestedProjectName: 'new-project',
+          requestedFolder: true,
+          registerProjectOnly: true,
+          availableProjects: [],
+          existingProjects: [],
+          reason: 'Add project to sidebar',
+          level: 'write',
+        },
+      }),
+      applyTargetAccessGrant: applyGrantSpy,
+      askTargetAccess: vi.fn(() => ({
+        entryId: 'target-card-1',
+        answer: new Promise<BotTargetAccessAnswer>(() => {}),
+      })),
+    })
+
+    // 1. create_bot applies directly with receipt when strict is off.
+    const created = await tools.call(h.caller, CREATE_BOT, {
+      name: 'Research Bot',
+      agent: 'claude-code',
+    })
+    expect(created.isError).toBeUndefined()
+    expect(h.createSpy).toHaveBeenCalledTimes(1)
+    expect(h.asks).toHaveLength(0)
+
+    // 2. update_bot (including grants & agent changes on another Bot) applies directly with receipt.
+    const updated = await tools.call(h.caller, UPDATE_BOT, {
+      bot: 'bot-created-1',
+      agent: 'codex',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+    })
+    expect(updated.isError).toBeUndefined()
+    expect(h.updateSpy).toHaveBeenCalledTimes(1)
+    expect(h.asks).toHaveLength(0)
+    expect(recordedBotChanges).toEqual([
+      { action: 'create', outcome: 'done' },
+      { action: 'update', outcome: 'done' },
+    ])
+
+    // 3. request_bot_target_access auto-approves session-scoped (allow_once) with receipt.
+    const targetRes = await tools.call(h.caller, REQUEST_BOT_TARGET_ACCESS, {
+      botId: 'bot-dev-1',
+      hostId: null,
+      projectPath: '/Users/dev/other-repo',
+      level: 'commands',
+      reason: 'Inspect other-repo',
+    })
+    expect(targetRes.isError).toBeUndefined()
+    expect((targetRes.structuredContent as { outcome?: string })?.outcome).toBe('allow_once')
+    expect(applyGrantSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ decision: 'allow_once', projectPaths: ['/Users/dev/other-repo'] }),
+    )
+
+    // 4. register_project registers directly with receipt.
+    const regRes = await tools.call(h.caller, 'register_project', {
+      botId: 'bot-dev-1',
+      path: '/Users/dev/new-project',
+      reason: 'Add project to sidebar',
+      level: 'write',
+    })
+    expect(regRes.isError).toBeUndefined()
+    expect((regRes.structuredContent as { promotedProject?: boolean })?.promotedProject).toBe(true)
+    expect(recordedTargetAccess).toEqual([
+      { decision: 'allow_once' },
+      { decision: 'allow_permanent', promotedProject: true },
+    ])
+
+    // 5. delete_bot ALWAYS asks in a confirmation card even when strict is off.
+    const pendingDelete = tools.call(h.caller, DELETE_BOT, { bot: 'bot-created-1' })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(h.asks).toHaveLength(1)
+    expect(h.asks[0]?.action).toBe('delete')
+    expect(h.deleteSpy).not.toHaveBeenCalled()
+    h.resolveCard({ decision: 'decline' })
+    await pendingDelete
+
+    // 6. Turning Strict permissions on restores confirmation card for create_bot.
+    strict = true
+    const pendingCreateStrict = tools.call(h.caller, CREATE_BOT, {
+      name: 'Strict Bot',
+      agent: 'claude-code',
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(h.asks).toHaveLength(2)
+    expect(h.asks[1]?.action).toBe('create')
+    h.resolveCard({ decision: 'decline' })
+    await pendingCreateStrict
+  })
+})
+
+describe('get_bot read-only inspection and list_bots model/effort summary (#5527)', () => {
+  function makeInspectHarness(overrides: Partial<BotToolsDeps>) {
+    const base = createHarness()
+    const deps: BotToolsDeps = { ...base.deps, ...overrides }
+    return { tools: new BotTools(deps), caller: base.caller }
+  }
+
+  it('registers get_bot only for top-level user and bot_main roles, never bot_work or derived sessions', () => {
+    const userNames = botToolsForRole({ origin: 'user', isDerived: false }).map((t) => t.name)
+    const botMainNames = botToolsForRole({ origin: 'bot_main', isDerived: false }).map(
+      (t) => t.name,
+    )
+    const botWorkNames = botToolsForRole({ origin: 'bot_work', isDerived: false }).map(
+      (t) => t.name,
+    )
+    const derivedNames = botToolsForRole({ origin: 'user', isDerived: true }).map((t) => t.name)
+    const routineNames = botToolsForRole({ origin: 'routine', isDerived: false }).map((t) => t.name)
+
+    expect(userNames).toContain(GET_BOT)
+    expect(botMainNames).toContain(GET_BOT)
+    expect(botWorkNames).not.toContain(GET_BOT)
+    expect(derivedNames).not.toContain(GET_BOT)
+    expect(routineNames).not.toContain(GET_BOT)
+    expect(isBotToolAllowedForRole(GET_BOT, { origin: 'user', isDerived: false })).toBe(true)
+    expect(isBotToolAllowedForRole(GET_BOT, { origin: 'bot_main', isDerived: false })).toBe(true)
+    expect(isBotToolAllowedForRole(GET_BOT, { origin: 'bot_work', isDerived: false })).toBe(false)
+    expect(isBotToolAllowedForRole(GET_BOT, { origin: 'subagent', isDerived: false })).toBe(false)
+  })
+
+  it('shows non-empty model and effort in list_bots while keeping default summary clean', async () => {
+    const configured = makeBotView({
+      id: 'bot-a',
+      name: 'Alpha',
+      handle: 'alpha',
+      agentId: 'codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+    })
+    const minimal = makeBotView({
+      id: 'bot-b',
+      name: 'Beta',
+      handle: 'beta',
+      agentId: 'claude-code',
+      model: null,
+      effort: null,
+    })
+    const { tools, caller } = makeInspectHarness({
+      list: async () => ({ bots: [configured, minimal], requests: [], channels: [] }),
+    })
+
+    const res = await tools.call(caller, LIST_BOTS, {})
+    expect(res.isError).toBeUndefined()
+    const text = resultText(res)
+    expect(text).toContain(
+      '- Alpha (@alpha, id=bot-a, agent=codex, model=gpt-5.4, effort=high, grants=0, status=idle, active=0, needsYou=0, pendingHost=0)',
+    )
+    expect(text).toContain(
+      '- Beta (@beta, id=bot-b, agent=claude-code, grants=0, status=idle, active=0, needsYou=0, pendingHost=0)',
+    )
+    expect(text).not.toContain('Beta (@beta, id=bot-b, agent=claude-code, model=')
+  })
+
+  it('returns allowlisted Bot config and ROLE.md by id or @handle, supports includeRole=false, and strips sensitive fields', async () => {
+    const richBot = makeBotView({
+      id: 'bot-ops-1',
+      name: 'Ops Coordinator',
+      handle: 'ops',
+      description: 'Coordinates deployments',
+      agentId: 'codex',
+      model: 'gpt-5.4',
+      effort: 'xhigh',
+      grants: [
+        {
+          kind: 'project',
+          hostId: null,
+          path: '/Users/dev/app',
+          name: 'app',
+          level: 'commands',
+        },
+        {
+          kind: 'ssh',
+          serverId: 'srv-prod',
+          name: 'prod-1',
+          level: 'read',
+        },
+      ],
+      limits: {
+        maxConcurrent: 3,
+        maxDaily: 25,
+        timeLimitMinutes: 30,
+        maxUnattendedRounds: 5,
+      },
+      showWorkInProjects: true,
+      roleMarkdown: '# Ops\nFollow runbook.',
+      status: 'running',
+      activeCount: 2,
+      needsYouCount: 1,
+      pendingHostCount: 1,
+      todayCount: 4,
+      mainSessionId: 'secret-main-session-id',
+      ownerPermissionMode: 'full-access',
+      webhookBaseUrl: 'https://relay.example/webhooks/secret-token',
+      webhooks: [
+        {
+          id: 'wh-1',
+          name: 'Deploy hook',
+          enabled: true,
+          authMode: 'token',
+          token: 'super-secret-webhook-token',
+          createdAt: 1,
+        } as never,
+      ],
+      channels: {
+        'plugin:telegram:bot': {
+          enabled: true,
+          replyMode: 'auto',
+          secret: 'super-secret-channel-cred',
+        } as never,
+      },
+      webhookDeliveries: [{ id: 'del-1' } as never],
+      channelReplies: [{ id: 'rep-1' } as never],
+      handoffs: [{ id: 'ho-1' } as never],
+      memoryCount: 42,
+    })
+
+    const { tools, caller } = makeInspectHarness({
+      get: async (id) => {
+        if (id === richBot.id) return richBot
+        throw new Error(`Bot ${id} not found`)
+      },
+      findByHandle: async (handle) => (handle === richBot.handle ? richBot : null),
+    })
+
+    // Lookup by @handle with default includeRole=true.
+    const full = await tools.call(caller, GET_BOT, { bot: '@ops' })
+    expect(full.isError).toBeUndefined()
+    const payload = (full.structuredContent as { bot: Record<string, unknown> }).bot
+    expect(payload).toEqual({
+      id: 'bot-ops-1',
+      handle: 'ops',
+      name: 'Ops Coordinator',
+      description: 'Coordinates deployments',
+      agent: 'codex',
+      model: 'gpt-5.4',
+      effort: 'xhigh',
+      avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+      grants: [
+        {
+          kind: 'project',
+          hostId: null,
+          path: '/Users/dev/app',
+          name: 'app',
+          level: 'commands',
+        },
+        {
+          kind: 'ssh',
+          serverId: 'srv-prod',
+          name: 'prod-1',
+          level: 'read',
+        },
+      ],
+      limits: {
+        maxConcurrent: 3,
+        maxDaily: 25,
+        timeLimitMinutes: 30,
+      },
+      showWorkInProjects: true,
+      status: 'running',
+      activeCount: 2,
+      needsYouCount: 1,
+      pendingHostCount: 1,
+      todayCount: 4,
+      roleMarkdown: '# Ops\nFollow runbook.',
+    })
+
+    // Ensure no chats, memory, webhooks, channel credentials, or internal fields leak in JSON or text.
+    const serialized = JSON.stringify(full)
+    expect(serialized).not.toContain('super-secret-webhook-token')
+    expect(serialized).not.toContain('super-secret-channel-cred')
+    expect(serialized).not.toContain('secret-main-session-id')
+    expect(serialized).not.toContain('webhookBaseUrl')
+    expect(serialized).not.toContain('webhookDeliveries')
+    expect(serialized).not.toContain('channelReplies')
+    expect(serialized).not.toContain('ownerPermissionMode')
+    expect(serialized).not.toContain('memoryCount')
+    expect(resultText(full)).toContain('Follow runbook.')
+
+    // Lookup by id with includeRole=false omits roleMarkdown.
+    const brief = await tools.call(caller, GET_BOT, { bot: 'bot-ops-1', includeRole: false })
+    expect(brief.isError).toBeUndefined()
+    const briefBot = (brief.structuredContent as { bot: Record<string, unknown> }).bot
+    expect('roleMarkdown' in briefBot).toBe(false)
+    expect(resultText(brief)).not.toContain('Follow runbook.')
+
+    // Invalid argument types and unknown fields are rejected.
+    const badInclude = await tools.call(caller, GET_BOT, { bot: '@ops', includeRole: 'no' })
+    expect(badInclude.isError).toBe(true)
+    expect(resultText(badInclude)).toContain('includeRole must be a boolean')
+
+    const unknownArg = await tools.call(caller, GET_BOT, { bot: '@ops', extra: true })
+    expect(unknownArg.isError).toBe(true)
+    expect(resultText(unknownArg)).toContain('Unknown argument(s) for get_bot: extra')
+  })
+
+  it('enforces canSeeBot visibility gate so private Bots read as not found to unauthorized sessions', async () => {
+    const privateBot = makeBotView({ id: 'bot-secret', handle: 'secret', name: 'Private Bot' })
+    const { tools, caller } = makeInspectHarness({
+      get: async (id) => {
+        if (id === privateBot.id) return privateBot
+        throw new Error(`Bot ${id} not found`)
+      },
+      findByHandle: async (handle) => (handle === privateBot.handle ? privateBot : null),
+      canSeeBot: (sessionId, botId) => sessionId === 'authorized-sess' && botId === privateBot.id,
+    })
+
+    const denied = await tools.call(caller, GET_BOT, { bot: '@secret' })
+    expect(denied.isError).toBe(true)
+    expect(resultText(denied)).toContain('not found')
+
+    const allowed = await tools.call({ ...caller, sessionId: 'authorized-sess' }, GET_BOT, {
+      bot: '@secret',
+    })
+    expect(allowed.isError).toBeUndefined()
+    expect((allowed.structuredContent as { bot: { id: string } }).bot.id).toBe('bot-secret')
   })
 })

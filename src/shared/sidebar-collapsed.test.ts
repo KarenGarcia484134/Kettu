@@ -1,0 +1,553 @@
+import { describe, expect, it } from 'vitest'
+import type { Project, SessionSummary } from './agent-host'
+import { projectGroupCollapseKey } from './project-groups'
+import {
+  classifyCollapsedFolderSession,
+  classifyCollapsedFolderTask,
+  collectCollapsedFolderStatus,
+  collectVisibleSidebarOrder,
+  type CollapsedSessionNode,
+  type CollapsedSidebarRow,
+  type VisibleOrderHostEntry,
+  type VisibleOrderPinnedFolder,
+  type VisibleOrderView,
+} from './sidebar-collapsed'
+import { hostGroupKey, noProjectGroupKey, SIDEBAR_PINNED_GROUP } from './sidebar-reveal'
+import type { TaskStepSummary, TaskSummary } from './workflow'
+
+const REMOTE_HOST_ID = '0123456789abcdef0123456789abcdef'
+
+function onRemoteHost(path: string): string {
+  return `kettu-host:${REMOTE_HOST_ID}:${path}`
+}
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+  return {
+    path: '/workspace/alpha',
+    name: 'Alpha',
+    missing: false,
+    lastOpenedAt: 1000,
+    pinnedAt: null,
+    archivedAt: null,
+    sessionSort: 'activity',
+    ...overrides,
+  }
+}
+
+function makeSession(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: 's1',
+    agentId: 'claude-code',
+    projectPath: '/workspace/alpha',
+    scratch: false,
+    title: 'Session',
+    status: 'ready',
+    attention: 'none',
+    permissionCount: 0,
+    createdAt: 1000,
+    updatedAt: 2000,
+    parentId: null,
+    origin: 'user',
+    routine: null,
+    description: null,
+    missing: false,
+    branch: null,
+    pr: null,
+    cache: null,
+    model: null,
+    pinnedAt: null,
+    archivedAt: null,
+    acpSessionId: null,
+    ...overrides,
+  }
+}
+
+function makeNode(
+  summaryOverrides: Partial<SessionSummary> = {},
+  nodeOverrides: Partial<Omit<CollapsedSessionNode, 'summary'>> = {},
+): CollapsedSessionNode {
+  const summary = makeSession(summaryOverrides)
+  const children = nodeOverrides.children ?? []
+  const subagents = nodeOverrides.subagents ?? []
+  const ownRunning =
+    summary.status === 'awaiting_permission' ||
+    (summary.status === 'running' && summary.phase !== 'waiting_background')
+  const ownPermissions =
+    summary.permissionCount + subagents.reduce((total, agent) => total + agent.permissionCount, 0)
+  const own = nodeOverrides.own ?? {
+    permissionCount: ownPermissions,
+    running: ownRunning,
+  }
+  return {
+    summary,
+    children,
+    subagents,
+    own,
+    permissionCount:
+      nodeOverrides.permissionCount ??
+      own.permissionCount + children.reduce((total, child) => total + child.permissionCount, 0),
+    running: nodeOverrides.running ?? (own.running || children.some((child) => child.running)),
+  }
+}
+
+function makeStep(overrides: Partial<TaskStepSummary> = {}): TaskStepSummary {
+  return {
+    id: 'step-1',
+    name: 'Plan',
+    agentId: 'claude-code',
+    state: 'done',
+    rounds: 1,
+    sessionId: 'step-s1',
+    startedAt: 1000,
+    endedAt: 2000,
+    ...overrides,
+  }
+}
+
+function makeTask(overrides: Partial<TaskSummary> = {}): TaskSummary {
+  return {
+    id: 'task-1',
+    projectPath: '/workspace/alpha',
+    title: 'Ship feature',
+    workflowId: 'wf-1',
+    workflowName: 'Ship',
+    status: 'done',
+    end: 'done',
+    steps: [],
+    at: 1,
+    needsYou: false,
+    error: false,
+    running: false,
+    branch: null,
+    worktreePath: null,
+    agents: ['claude-code'],
+    pinnedAt: null,
+    archivedAt: null,
+    unread: false,
+    createdAt: 1000,
+    updatedAt: 2000,
+    ...overrides,
+  }
+}
+
+function sessionRow(node: CollapsedSessionNode): CollapsedSidebarRow {
+  return { kind: 'session', id: node.summary.id, node }
+}
+
+function taskRow(task: TaskSummary, origin?: CollapsedSessionNode): CollapsedSidebarRow {
+  return origin ? { kind: 'task', id: task.id, task, origin } : { kind: 'task', id: task.id, task }
+}
+
+describe('collectCollapsedFolderStatus', () => {
+  it('returns null when empty, all items are idle or archived, or the host is away', () => {
+    expect(collectCollapsedFolderStatus([])).toBeNull()
+    expect(
+      collectCollapsedFolderStatus([
+        makeNode({ id: 'idle', status: 'ready' }),
+        makeNode({ id: 'arch-run', status: 'running', archivedAt: 1234 }),
+      ]),
+    ).toBeNull()
+    expect(
+      collectCollapsedFolderStatus([makeNode({ id: 'run', status: 'running' })], { away: true }),
+    ).toBeNull()
+  })
+
+  it('prioritizes running, starting, and background sessions ahead of historical failed, interrupted, and unread items', () => {
+    const failedNode = makeNode({ id: 'failed', status: 'failed', attention: 'error' })
+    const interruptedNode = makeNode({
+      id: 'interrupted',
+      status: 'ready',
+      interrupted: { at: 1500, reason: 'restart' },
+    })
+    const unreadNode = makeNode({ id: 'unread', status: 'ready', attention: 'unread' })
+
+    // Active running beats failed/interrupted/unread.
+    const withRunning = collectCollapsedFolderStatus([
+      failedNode,
+      interruptedNode,
+      unreadNode,
+      makeNode({ id: 'run', status: 'running', phase: 'writing' }),
+    ])
+    expect(withRunning).toMatchObject({
+      kind: 'running',
+      hasWaiting: false,
+      hasRunning: true,
+      counts: {
+        waiting: 0,
+        running: 1,
+        starting: 0,
+        background: 0,
+        failed: 1,
+        interrupted: 1,
+        unread: 1,
+      },
+    })
+
+    // Starting beats failed/interrupted/unread when no session is actively running yet.
+    const withStarting = collectCollapsedFolderStatus([
+      failedNode,
+      interruptedNode,
+      makeNode({ id: 'start', status: 'starting' }),
+    ])
+    expect(withStarting).toMatchObject({
+      kind: 'starting',
+      hasWaiting: false,
+      hasRunning: true,
+      counts: { starting: 1, failed: 1, interrupted: 1 },
+    })
+
+    // Background running beats failed/interrupted/unread when no turn is actively streaming.
+    const withBackground = collectCollapsedFolderStatus([
+      failedNode,
+      unreadNode,
+      makeNode({
+        id: 'bg',
+        status: 'ready',
+        stillRunning: { commands: 1, subagents: 2, reportsBack: true },
+      }),
+    ])
+    expect(withBackground).toMatchObject({
+      kind: 'background',
+      hasWaiting: false,
+      hasRunning: true,
+      background: { commands: 1, subagents: 2 },
+      counts: { background: 1, failed: 1, unread: 1 },
+    })
+
+    // Without any running/starting/background work, falls back to failed -> interrupted -> unread.
+    expect(collectCollapsedFolderStatus([failedNode, interruptedNode, unreadNode])?.kind).toBe(
+      'failed',
+    )
+    expect(collectCollapsedFolderStatus([interruptedNode, unreadNode])?.kind).toBe('interrupted')
+    expect(collectCollapsedFolderStatus([unreadNode])?.kind).toBe('unread')
+  })
+
+  it('surfaces waiting approval alongside running work when both exist across sessions, sub-agents, or tasks', () => {
+    const waitingNode = makeNode({
+      id: 'wait',
+      status: 'awaiting_permission',
+      permissionCount: 1,
+    })
+    const runningNode = makeNode({ id: 'run', status: 'running', phase: 'thinking' })
+
+    expect(collectCollapsedFolderStatus([waitingNode])).toMatchObject({
+      kind: 'waiting',
+      hasWaiting: true,
+      hasRunning: false,
+      counts: { waiting: 1, running: 0 },
+    })
+
+    expect(collectCollapsedFolderStatus([waitingNode, runningNode])).toMatchObject({
+      kind: 'waiting',
+      hasWaiting: true,
+      hasRunning: true,
+      counts: { waiting: 1, running: 1 },
+    })
+
+    // A session awaiting permission on one sub-agent while a sibling sub-agent is actively running
+    // also marks concurrent running so both cues appear together.
+    const mixedSubagents = makeNode(
+      { id: 'parent', status: 'ready' },
+      {
+        subagents: [
+          makeSession({
+            id: 'a-wait',
+            origin: 'subagent',
+            parentId: 'parent',
+            status: 'awaiting_permission',
+            permissionCount: 1,
+          }),
+          makeSession({
+            id: 'a-run',
+            origin: 'subagent',
+            parentId: 'parent',
+            status: 'running',
+            phase: 'writing',
+          }),
+        ],
+      },
+    )
+    expect(collectCollapsedFolderStatus([mixedSubagents])).toMatchObject({
+      kind: 'waiting',
+      hasWaiting: true,
+      hasRunning: true,
+      hasConcurrentRunning: true,
+    })
+  })
+
+  it('counts running sub-sessions, running sub-agents, bot_work internal waits, and workflow tasks accurately', () => {
+    const parentWithChildAndSubagent = makeNode(
+      { id: 'p1', status: 'ready' },
+      {
+        subagents: [
+          makeSession({
+            id: 'sub-a',
+            origin: 'subagent',
+            parentId: 'p1',
+            status: 'running',
+            phase: 'thinking',
+          }),
+        ],
+        children: [
+          makeNode({
+            id: 'child-bg',
+            parentId: 'p1',
+            status: 'running',
+            phase: 'waiting_background',
+          }),
+        ],
+      },
+    )
+    const botWorkWaiting = makeNode({
+      id: 'bot-w',
+      origin: 'bot_work',
+      status: 'awaiting_permission',
+      permissionCount: 1,
+      attention: 'unread',
+    })
+    const runningTask = makeTask({ id: 't1', status: 'running', running: true })
+
+    expect(classifyCollapsedFolderSession(botWorkWaiting)).toBe('running')
+    expect(classifyCollapsedFolderTask(runningTask)).toBe('running')
+
+    const status = collectCollapsedFolderStatus([parentWithChildAndSubagent, botWorkWaiting], {
+      tasks: [runningTask],
+    })
+    expect(status).toMatchObject({
+      kind: 'running',
+      hasWaiting: false,
+      hasRunning: true,
+      counts: {
+        waiting: 0,
+        running: 3,
+        background: 1,
+        unread: 0,
+      },
+    })
+  })
+})
+
+describe('collectVisibleSidebarOrder (visibleOrder)', () => {
+  function runOrder(params: {
+    view: VisibleOrderView
+    needsYou?: readonly CollapsedSidebarRow[]
+    pinnedFolders?: readonly VisibleOrderPinnedFolder<Project>[]
+    pinnedRows?: readonly CollapsedSidebarRow[]
+    pinnedRowsByHost?: Readonly<Record<string, readonly CollapsedSidebarRow[]>>
+    hostEntries?: Readonly<Record<string, readonly VisibleOrderHostEntry<Project>[]>>
+    byProject?: Readonly<Record<string, readonly CollapsedSidebarRow[]>>
+    noProject?: Readonly<Record<string, readonly CollapsedSidebarRow[]>>
+    expandedTasks?: ReadonlySet<string>
+  }): string[] {
+    return collectVisibleSidebarOrder<Project, CollapsedSessionNode, CollapsedSidebarRow>(
+      params.view,
+      {
+        needsYouRows: () => params.needsYou ?? [],
+        pinnedFolders: () => params.pinnedFolders ?? [],
+        pinnedRows: (hostId) =>
+          hostId === undefined
+            ? [...(params.pinnedRows ?? []), ...Object.values(params.pinnedRowsByHost ?? {}).flat()]
+            : (params.pinnedRowsByHost?.[hostId ?? ''] ?? []),
+        hostEntries: (hostId) => params.hostEntries?.[hostId ?? ''] ?? [],
+        projectRows: (project) => params.byProject?.[project.path] ?? [],
+        noProjectRows: (hostId) => params.noProject?.[hostId ?? ''] ?? [],
+        isTaskExpanded: (row) =>
+          params.expandedTasks?.has(row.id) ?? params.view.expandedParents[row.id] ?? false,
+      },
+    )
+  }
+
+  it('folds all rows completely when a project or No-project folder is collapsed, even for running, waiting, open, or unread sessions', () => {
+    const projectA = makeProject({ path: '/work/a', name: 'A' })
+    const projectB = makeProject({ path: '/work/b', name: 'B' })
+
+    const rowsA: CollapsedSidebarRow[] = [
+      sessionRow(makeNode({ id: 'run', status: 'running', phase: 'writing' })),
+      sessionRow(makeNode({ id: 'wait', status: 'awaiting_permission', permissionCount: 1 })),
+      sessionRow(makeNode({ id: 'start', status: 'starting' })),
+      sessionRow(makeNode({ id: 'bg-wait', status: 'running', phase: 'waiting_background' })),
+      sessionRow(makeNode({ id: 'unread', status: 'ready', attention: 'unread' })),
+      sessionRow(makeNode({ id: 'open-primary', status: 'ready' })),
+      sessionRow(makeNode({ id: 'idle', status: 'ready' })),
+    ]
+    const rowsB: CollapsedSidebarRow[] = [sessionRow(makeNode({ id: 'b-idle', status: 'ready' }))]
+
+    const order = runOrder({
+      view: {
+        main: { kind: 'session', sessionId: 'open-primary' },
+        collapsedProjects: { '/work/a': true, [noProjectGroupKey(null)]: true },
+        expandedParents: {},
+      },
+      hostEntries: {
+        '': [
+          { kind: 'no-project', key: noProjectGroupKey(null) },
+          { kind: 'project', key: '/work/a', project: projectA },
+          { kind: 'project', key: '/work/b', project: projectB },
+        ],
+      },
+      noProject: {
+        '': [sessionRow(makeNode({ id: 'scratch-run', scratch: true, status: 'running' }))],
+      },
+      byProject: { '/work/a': rowsA, '/work/b': rowsB },
+    })
+
+    expect(order).toEqual(['b-idle'])
+  })
+
+  it('hides contents under collapsed Pinned, named project group, host heading, and pinned folders', () => {
+    const localProj = makeProject({ path: '/work/local' })
+    const groupedProj = makeProject({ path: '/work/grouped', groupId: 'g1' })
+    const pinnedProj = makeProject({ path: '/work/pinned', pinnedAt: 100 })
+    const remoteProj = makeProject({ path: onRemoteHost('/srv/app') })
+    const groupKey = projectGroupCollapseKey(null, 'g1')
+
+    const baseSources = {
+      pinnedFolders: [{ project: pinnedProj, hostId: null }],
+      pinnedRowsByHost: { '': [sessionRow(makeNode({ id: 'pin-s', pinnedAt: 200 }))] },
+      hostEntries: {
+        '': [
+          { kind: 'no-project' as const, key: noProjectGroupKey(null) },
+          { kind: 'project' as const, key: localProj.path, project: localProj },
+          { kind: 'group' as const, key: groupKey, projects: [groupedProj] },
+        ],
+        [REMOTE_HOST_ID]: [{ kind: 'project' as const, key: remoteProj.path, project: remoteProj }],
+      },
+      noProject: {
+        '': [sessionRow(makeNode({ id: 'scratch-run', scratch: true, status: 'running' }))],
+      },
+      byProject: {
+        [pinnedProj.path]: [sessionRow(makeNode({ id: 'pinned-proj-run', status: 'running' }))],
+        [localProj.path]: [sessionRow(makeNode({ id: 'local-run', status: 'running' }))],
+        [groupedProj.path]: [sessionRow(makeNode({ id: 'grouped-run', status: 'running' }))],
+        [remoteProj.path]: [
+          sessionRow(
+            makeNode({ id: 'remote-run', projectPath: remoteProj.path, status: 'running' }),
+          ),
+        ],
+      },
+    }
+
+    expect(
+      runOrder({
+        ...baseSources,
+        view: {
+          main: { kind: 'launch' },
+          hosts: [null, REMOTE_HOST_ID],
+          collapsedProjects: {
+            [pinnedProj.path]: true,
+            [groupKey]: true,
+            [hostGroupKey(REMOTE_HOST_ID)]: true,
+          },
+          expandedParents: {},
+        },
+      }),
+    ).toEqual(['pin-s', 'scratch-run', 'local-run'])
+
+    expect(
+      runOrder({
+        ...baseSources,
+        view: {
+          main: { kind: 'launch' },
+          collapsedProjects: { [SIDEBAR_PINNED_GROUP]: true },
+          expandedParents: {},
+        },
+      }),
+    ).toEqual(['scratch-run', 'local-run', 'grouped-run'])
+  })
+
+  it('lists each host pins under its own heading in multi-host view', () => {
+    const pinnedLocal = makeProject({ path: '/work/pinned', pinnedAt: 100 })
+    const localProj = makeProject({ path: '/work/local' })
+    const remoteProj = makeProject({ path: onRemoteHost('/srv/app') })
+    const sources = {
+      pinnedFolders: [{ project: pinnedLocal, hostId: null }],
+      pinnedRowsByHost: {
+        '': [sessionRow(makeNode({ id: 'pin-local', pinnedAt: 200 }))],
+        [REMOTE_HOST_ID]: [
+          sessionRow(makeNode({ id: 'pin-remote', projectPath: remoteProj.path, pinnedAt: 300 })),
+        ],
+      },
+      hostEntries: {
+        '': [{ kind: 'project' as const, key: localProj.path, project: localProj }],
+        [REMOTE_HOST_ID]: [{ kind: 'project' as const, key: remoteProj.path, project: remoteProj }],
+      },
+      byProject: {
+        [pinnedLocal.path]: [sessionRow(makeNode({ id: 'pinned-proj-run', status: 'running' }))],
+        [localProj.path]: [sessionRow(makeNode({ id: 'local-run', status: 'running' }))],
+        [remoteProj.path]: [
+          sessionRow(makeNode({ id: 'remote-run', projectPath: remoteProj.path })),
+        ],
+      },
+    }
+
+    // A Pinned group folded before the hosts showed together no longer hides anything there.
+    expect(
+      runOrder({
+        ...sources,
+        view: {
+          main: { kind: 'launch' },
+          hosts: [null, REMOTE_HOST_ID],
+          collapsedProjects: { [SIDEBAR_PINNED_GROUP]: true },
+          expandedParents: {},
+        },
+      }),
+    ).toEqual(['pinned-proj-run', 'pin-local', 'local-run', 'pin-remote', 'remote-run'])
+
+    expect(
+      runOrder({
+        ...sources,
+        view: {
+          main: { kind: 'launch' },
+          hosts: [null, REMOTE_HOST_ID],
+          collapsedProjects: { [hostGroupKey(null)]: true },
+          expandedParents: {},
+        },
+      }),
+    ).toEqual(['pin-remote', 'remote-run'])
+
+    expect(
+      runOrder({
+        ...sources,
+        view: { main: { kind: 'launch' }, collapsedProjects: {}, expandedParents: {} },
+      }),
+    ).toEqual(['pinned-proj-run', 'pin-local', 'pin-remote', 'local-run'])
+  })
+
+  it('flattens expanded sub-sessions and workflow tasks in open projects and deduplicates Needs you', () => {
+    const project = makeProject({ path: '/work/a' })
+    const parentNode = makeNode(
+      { id: 'parent', status: 'ready' },
+      {
+        children: [
+          makeNode({
+            id: 'child-wait',
+            parentId: 'parent',
+            status: 'awaiting_permission',
+            permissionCount: 1,
+          }),
+        ],
+      },
+    )
+    const originNode = makeNode({ id: 'origin-s', status: 'ready' })
+    const task = makeTask({
+      id: 'task-1',
+      status: 'running',
+      running: true,
+      steps: [makeStep({ id: 'build', sessionId: 'step-build', rounds: 1, startedAt: 1000 })],
+    })
+
+    const order = runOrder({
+      view: {
+        main: { kind: 'session', sessionId: 'step-build' },
+        hosts: [null],
+        collapsedProjects: {},
+        expandedParents: { parent: true, 'task-1': true },
+      },
+      needsYou: [sessionRow(parentNode)],
+      hostEntries: { '': [{ kind: 'project', key: '/work/a', project }] },
+      byProject: { '/work/a': [sessionRow(parentNode), taskRow(task, originNode)] },
+    })
+
+    expect(order).toEqual(['parent', 'child-wait', 'task-1', 'origin-s', 'step-build'])
+  })
+})

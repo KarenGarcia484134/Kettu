@@ -28,6 +28,9 @@ export type SignInFailure =
   /** This computer could not start it: no loopback port, or no browser. */
   | 'local'
 
+/** 已登录账号因代理故障导致刷新凭证或拉取账号信息失败的原因分类（恢复后自动清除）。 */
+export type AccountRefreshProblem = 'socks-proxy-auth' | 'proxy'
+
 export interface AccountProfile {
   id: string
   email: string
@@ -41,8 +44,8 @@ export interface AccountPlan {
   id: string
   /** In the app's language. */
   name: string
-  /** How many clients may be signed in at once. */
-  maxDevices: number
+  /** How many clients may be signed in at once; null when unlimited. */
+  maxDevices: number | null
   storageBytes: number
 }
 
@@ -79,6 +82,8 @@ export type AccountStatus =
       pointsUrl: string
       /** The sign-in is kept without the system's encryption, as on Linux without a keyring. */
       plainText: boolean
+      /** 最近一次刷新账号凭证/状态失败的原因（健康时省略）。 */
+      refreshProblem?: AccountRefreshProblem
     }
 
 export const SIGNED_OUT: AccountStatus = { state: 'signed-out', reason: null, failure: null }

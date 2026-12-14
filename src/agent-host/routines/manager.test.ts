@@ -2,9 +2,12 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import type { SessionSummary } from '@shared/agent-host'
+import type { PlanLimit, SessionSummary } from '@shared/agent-host'
+import type { LimitView } from '@shared/plan-limits'
+import type { Platform } from '@shared/platform'
 import type { Routine, RoutineRun, RoutineView } from '@shared/routines'
 import { nextRuns } from '@shared/schedule'
+import { setLocale } from '../i18n'
 import { routinesFile, type JsonFile, type RoutinesFile } from '../storage'
 import type { ThreadStore } from '../threads/store'
 import type { RoutineCallName, RoutineCalls, RoutineRunStats } from './calls'
@@ -138,6 +141,12 @@ function setup(overrides?: {
   file?: JsonFile<RoutinesFile>
   initialRoutines?: Routine[]
   bots?: RoutineBotBridge
+  platform?: Platform
+  timings?: { minuteMs: number }
+  limits?: () => readonly PlanLimit[]
+  limitView?: () => LimitView
+  onCancel?: (sessionId: string, manager: RoutinesManager) => Promise<void> | void
+  summaryOf?: (sessionId: string) => SessionSummary | null
   sessionSummary?: (
     params: Parameters<RoutineSessions['createRun']>[0],
     id: string,
@@ -161,12 +170,14 @@ function setup(overrides?: {
   const shown = new Map<string, RoutineView>()
   const events: string[] = []
   const attention: string[] = []
+  const paused: { agentId: string; title: string; body: string }[] = []
   const live = new Set<string>()
   let project: Promise<void> = Promise.resolve()
   let creating: Promise<void> = Promise.resolve()
   let now = NOW
   let timer: (() => void) | null = null
   const createdRuns: Parameters<RoutineSessions['createRun']>[0][] = []
+  const cancelledSessions: string[] = []
   const sessions: RoutineSessions = {
     // A session starts after its folder is resolved, as the sessions manager starts one.
     createRun: async (params) => {
@@ -179,14 +190,17 @@ function setup(overrides?: {
         ? overrides.sessionSummary(params, id)
         : ({ id, branch: null } as SessionSummary)
     },
-    cancel: async () => {},
+    cancel: async (sessionId) => {
+      cancelledSessions.push(sessionId)
+      await overrides?.onCancel?.(sessionId, manager)
+    },
     // A deleted session leaves the index before the delete settles.
     delete: async (sessionId) => {
       live.delete(sessionId)
       manager.hooks.sessionGone(sessionId)
     },
     has: (sessionId) => live.has(sessionId),
-    summary: () => null,
+    summary: (sessionId) => overrides?.summaryOf?.(sessionId) ?? null,
   }
   const manager: RoutinesManager = new RoutinesManager({
     userDataPath: '/data',
@@ -194,12 +208,15 @@ function setup(overrides?: {
     threads: store as unknown as ThreadStore,
     sessions,
     agents: {
-      limits: () => [],
+      limits: () => overrides?.limits?.() ?? [],
       modelOption: () => undefined,
       readLimits: async () => {},
       name: () => 'Claude Code',
     },
     ...(overrides?.bots ? { bots: overrides.bots } : {}),
+    ...(overrides?.platform ? { platform: overrides.platform } : {}),
+    ...(overrides?.timings ? { timings: overrides.timings } : {}),
+    ...(overrides?.limitView ? { limitView: overrides.limitView } : {}),
     log: () => {},
     events: {
       changed: (view) => {
@@ -213,7 +230,7 @@ function setup(overrides?: {
       run: () => {},
       working: () => {},
       attention: (kind, sessionId) => attention.push(`${kind} ${sessionId}`),
-      paused: () => {},
+      paused: (agentId, title, body) => paused.push({ agentId, title, body }),
     },
     resolveProject: async (folder) => {
       await project
@@ -252,6 +269,10 @@ function setup(overrides?: {
     timer = null
     fire?.()
   }
+  /** 仅推进逻辑时钟，不触发调度器定时回调，用于校验超时墙钟计算。 */
+  const setNow = (at: number): void => {
+    now = at
+  }
   /** Starts a run and its first turn; resolves with its session. */
   const running = async (): Promise<string> => {
     await manager.load()
@@ -269,12 +290,15 @@ function setup(overrides?: {
     saved,
     shown,
     events,
+    paused,
     attention,
     live,
     createdRuns,
+    cancelledSessions,
     holdProject,
     holdCreate,
     advance,
+    setNow,
     running,
   }
 }
@@ -674,5 +698,193 @@ describe('RoutinesManager', () => {
       worktree: false,
       branch: null,
     })
+  })
+
+  it('times out a run that stays in waiting state once timeLimitMinutes elapses (#3821)', async () => {
+    const shortRoutine: Routine = { ...ROUTINE, timeLimitMinutes: 15 }
+    const h = setup({
+      initialRoutines: [shortRoutine],
+      timings: { minuteMs: 2 },
+      onCancel: (sessionId, manager) => {
+        // 模拟 sessions.cancel 清理挂起权限并结束回合：waiting(false) 绝不能将已超时运行拉回 running。
+        manager.hooks.waiting(sessionId, false)
+        manager.hooks.turnEnded(sessionId, {
+          stopReason: 'cancelled',
+          error: null,
+          output: null,
+          usage: null,
+          changedFiles: [],
+        })
+      },
+    })
+    const sessionId = await h.running()
+
+    // 进入等待审批状态，验证超时计时器未被清除，到达 15*2=30ms 上限后自动中止并落库 timed_out。
+    h.manager.hooks.waiting(sessionId, true, 'Read outside file')
+    await settle()
+    expect(h.shown.get(ID)?.activeRun?.status).toBe('waiting')
+
+    await vi.waitFor(() => expect(h.cancelledSessions).toEqual([sessionId]), { timeout: 1000 })
+    await settle()
+    expect(h.shown.get(ID)?.activeRun).toBeNull()
+    expect(h.shown.get(ID)?.lastRun?.status).toBe('timed_out')
+    expect(h.attention.some((item) => item.startsWith('routine-ended '))).toBe(true)
+  })
+
+  it('counts waiting duration toward timeLimitMinutes when resuming or waking from sleep (#3821)', async () => {
+    const shortRoutine: Routine = { ...ROUTINE, timeLimitMinutes: 15 }
+    const h = setup({
+      initialRoutines: [shortRoutine],
+      timings: { minuteMs: 1000 },
+      onCancel: (sessionId, manager) => {
+        manager.hooks.turnEnded(sessionId, {
+          stopReason: 'cancelled',
+          error: null,
+          output: null,
+          usage: null,
+          changedFiles: [],
+        })
+      },
+    })
+    const sessionId = await h.running()
+
+    // 工作 5 个模拟分钟后进入 waiting，再推进 12 个模拟分钟（总耗时 17 > 15），唤醒后立即超时中止。
+    h.setNow(NOW + 5_000)
+    h.manager.hooks.waiting(sessionId, true, 'Read outside file')
+    await settle()
+    expect(h.shown.get(ID)?.activeRun?.status).toBe('waiting')
+
+    h.setNow(NOW + 17_000)
+    h.manager.power('resume')
+    await vi.waitFor(() => expect(h.cancelledSessions).toEqual([sessionId]), { timeout: 1000 })
+    await settle()
+    expect(h.shown.get(ID)?.activeRun).toBeNull()
+    expect(h.shown.get(ID)?.lastRun?.status).toBe('timed_out')
+    expect(h.shown.get(ID)?.lastRun?.workingMs).toBe(5_000)
+  })
+
+  it('persists, deduplicates, clears readRoots and strips them for Bot-bound routines (#3821)', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-routines-roots-'))
+    try {
+      const file1 = routinesFile(dir, () => {})
+      const h1 = setup({ file: file1, platform: 'win32' })
+      await h1.manager.load()
+
+      const standalone = await h1.manager.create({
+        name: 'Sync tracker',
+        prompt: 'Read tracker',
+        agentId: 'claude-code',
+        projectPath: 'C:\\Work\\BioTracker',
+        readRoots: ['C:\\Users\\Me\\Desktop\\other', 'c:\\users\\me\\desktop\\other\\'],
+        options: [],
+        trigger: { kind: 'schedule', schedule: { kind: 'weekly', days: [1], time: '09:00' } },
+        scope: { level: 'commands', web: false },
+        timeLimitMinutes: 15,
+        keptRunSessions: 100,
+      })
+      expect(standalone.readRoots).toEqual(['C:\\Users\\Me\\Desktop\\other'])
+
+      const botBound = await h1.manager.create({
+        name: 'Bot routine with roots',
+        prompt: 'Read tracker',
+        agentId: 'claude-code',
+        projectPath: 'C:\\Work\\BioTracker',
+        readRoots: ['C:\\Users\\Me\\Desktop\\other'],
+        botId: 'bot-1',
+        options: [],
+        trigger: { kind: 'schedule', schedule: { kind: 'weekly', days: [1], time: '09:00' } },
+        scope: { level: 'read', web: false },
+        timeLimitMinutes: 15,
+        keptRunSessions: 100,
+      })
+      await file1.flush()
+
+      // 重载后验证持久化，且启动时仅独立定时任务透传 readRoots，Bot 绑定任务不绕过 Bot 授权。
+      const file2 = routinesFile(dir, () => {})
+      const h2 = setup({ file: file2, platform: 'win32' })
+      await h2.manager.load()
+      const listed = (await h2.manager.list()).routines
+      expect(listed.find((r) => r.id === standalone.id)?.readRoots).toEqual([
+        'C:\\Users\\Me\\Desktop\\other',
+      ])
+
+      await h2.manager.runNow(standalone.id)
+      await settle()
+      expect(h2.createdRuns[0]?.readRoots).toEqual(['C:\\Users\\Me\\Desktop\\other'])
+
+      await h2.manager.runNow(botBound.id)
+      await settle()
+      expect(h2.createdRuns[1]?.readRoots).toBeUndefined()
+
+      // 清空 readRoots 后字段从视图与磁盘中一并移除。
+      const cleared = await h2.manager.update(standalone.id, { readRoots: [] })
+      expect(cleared.readRoots).toBeUndefined()
+      expect('readRoots' in cleared).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('formats routine pause alerts in remaining mode when limitView is left', async () => {
+    const nearLimit: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 92,
+      resetsAt: null,
+      state: 'warning',
+      observedAt: NOW,
+    }
+    try {
+      setLocale('en')
+      let currentLimits: PlanLimit[] = []
+      const enHost = setup({ limits: () => currentLimits, limitView: () => 'left' })
+      await enHost.manager.load()
+      currentLimits = [nearLimit]
+      enHost.manager.limitsChanged('claude-code')
+      expect(enHost.paused).toHaveLength(1)
+      expect(enHost.paused[0]?.body).toBe('5-hour limit 8% left')
+
+      setLocale('zh-CN')
+      let zhLimits: PlanLimit[] = []
+      const zhHost = setup({ limits: () => zhLimits, limitView: () => 'left' })
+      await zhHost.manager.load()
+      zhLimits = [nearLimit]
+      zhHost.manager.limitsChanged('claude-code')
+      expect(zhHost.paused).toHaveLength(1)
+      expect(zhHost.paused[0]?.body).toBe('5 小时限额剩余 8%')
+    } finally {
+      setLocale('en')
+    }
+  })
+
+  it('settles timed_out and cancelled runs immediately when sessions.cancel returns on an idle session (#5510)', async () => {
+    const shortRoutine: Routine = { ...ROUTINE, timeLimitMinutes: 15 }
+    const h = setup({
+      initialRoutines: [shortRoutine],
+      timings: { minuteMs: 1 },
+      // Simulate a session stuck in ready/idle with no active turn: cancel resolves without turnEnded.
+      onCancel: () => {},
+      summaryOf: (id) => ({ id, status: 'ready' }) as SessionSummary,
+    })
+    const sessionId = await h.running()
+
+    await vi.waitFor(() => expect(h.cancelledSessions).toEqual([sessionId]), { timeout: 1000 })
+    await settle()
+    expect(h.shown.get(ID)?.activeRun).toBeNull()
+    expect(h.shown.get(ID)?.lastRun?.status).toBe('timed_out')
+
+    // Manual cancelRun also settles immediately when the session is already idle with no turn.
+    const hCancel = setup({
+      initialRoutines: [ROUTINE],
+      onCancel: () => {},
+      summaryOf: (id) => ({ id, status: 'ready' }) as SessionSummary,
+    })
+    await hCancel.running()
+    const activeRunId = hCancel.shown.get(ID)?.activeRun?.id
+    expect(activeRunId).toBeTruthy()
+    await hCancel.manager.cancelRun(activeRunId!)
+    await settle()
+    expect(hCancel.shown.get(ID)?.activeRun).toBeNull()
+    expect(hCancel.shown.get(ID)?.lastRun?.status).toBe('cancelled')
   })
 })

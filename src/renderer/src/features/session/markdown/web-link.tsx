@@ -1,5 +1,4 @@
 import {
-  createContext,
   isValidElement,
   useContext,
   useEffect,
@@ -21,6 +20,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { githubReferenceFromLink, type GitHubReference } from '@shared/git'
 import type { DefaultBrowser } from '@shared/ipc'
+import type { IconGapProps } from '@shared/markdown-icon-link-gap'
 import type { PluginLinkCard } from '@shared/plugin-refs'
 import { DEFAULT_SETTINGS, type LinkDestination } from '@shared/settings'
 import {
@@ -64,6 +64,7 @@ import {
   type LinkPlan,
 } from '../link-open'
 import { openLinkIn, rememberDestination, useLinkSessionId } from '../open-link'
+import { InsideLink } from './live'
 import { LinkCardView, PluginReferenceCard, PluginReferenceText } from './plugin-link'
 import {
   clipLinkTitle,
@@ -117,13 +118,15 @@ function SiteTile({ url, inline = true }: { url: string; inline?: boolean }) {
   // Asks again when the icon goes, as it does when the browser's data is cleared.
   useEffect(() => requestSiteIcon(url), [url, unknown])
   const tile = cn(
-    'inline-flex size-4 shrink-0 items-center justify-center overflow-hidden rounded-[3px] leading-none',
+    'inline-flex size-4 shrink-0 items-center justify-center overflow-hidden rounded-(--link-icon-radius) leading-none',
     inline && 'relative -top-[1.5px] mr-1.5 align-middle',
   )
   if (isLocalLink(url)) {
     return (
       <span
         aria-hidden
+        data-kettu-slot="link-icon"
+        data-local=""
         className={cn(
           tile,
           'bg-[color-mix(in_srgb,var(--thread-fox)_14%,transparent)] text-(--thread-fox)',
@@ -135,13 +138,17 @@ function SiteTile({ url, inline = true }: { url: string; inline?: boolean }) {
   }
   if (icon) {
     return (
-      <span aria-hidden className={tile}>
+      <span aria-hidden data-kettu-slot="link-icon" className={cn(tile, 'bg-(--link-icon-bg)')}>
         <SiteIconImage src={icon} className="size-full object-contain" />
       </span>
     )
   }
   return (
-    <span aria-hidden className={cn(tile, 'text-tertiary')}>
+    <span
+      aria-hidden
+      data-kettu-slot="link-icon"
+      className={cn(tile, 'bg-(--link-icon-bg) text-tertiary')}
+    >
       <HugeiconsIcon icon={Globe02Icon} strokeWidth={1.9} aria-hidden className="size-3.5" />
     </span>
   )
@@ -198,12 +205,21 @@ function splitFirst(text: string): [string, string] {
 /**
  * The tile and the text, which keeps its first character on the tile's line, so a long link
  * wraps without leaving the tile and its piece of line behind. A bare address shows its host in
- * medium weight and the rest of it in the tertiary gray, without its scheme.
+ * medium weight and the rest of it in the tertiary gray, without its scheme, unless `preserveText`
+ * keeps the original written address verbatim.
  */
-function LinkText({ url, children }: { url: string; children: ReactNode }) {
+function LinkText({
+  url,
+  preserveText = false,
+  children,
+}: {
+  url: string
+  preserveText?: boolean
+  children: ReactNode
+}) {
   const tile = <SiteTile url={url} />
   const text = textOf(children)
-  const bare = isBareLink(text, url) ? bareParts(url) : null
+  const bare = !preserveText && isBareLink(text, url) ? bareParts(url) : null
   if (bare) {
     const [first, host] = splitFirst(bare.host)
     return (
@@ -305,14 +321,13 @@ function MenuPreview({
   )
 }
 
-interface WebLinkProps {
+interface WebLinkProps extends IconGapProps {
   url: string
   children?: ReactNode
+  /** Keep the original written text instead of hiding the scheme or swapping in a page title. */
+  preserveText?: boolean
   confirm: ComponentType<LinkConfirmProps>
 }
-
-// Set within a link's text, where another link, such as a linked badge's image, is drawn as text.
-const InsideLink = createContext(false)
 
 /**
  * A web link in the thread: its site's icon and its text over one line. A click opens it where
@@ -325,7 +340,14 @@ export function WebLink(props: WebLinkProps) {
   return <OuterWebLink {...props} />
 }
 
-function OuterWebLink({ url, children, confirm: Confirm }: WebLinkProps) {
+function OuterWebLink({
+  url,
+  children,
+  preserveText = false,
+  confirm: Confirm,
+  'data-icon-gap-start': iconGapStart,
+  'data-icon-gap-end': iconGapEnd,
+}: WebLinkProps) {
   const { t } = useTranslation('session')
   const { sessionId, context } = useLinkContext()
   const thread = useSettingsStore((s) => s.settings.thread)
@@ -349,6 +371,7 @@ function OuterWebLink({ url, children, confirm: Confirm }: WebLinkProps) {
 
   const label = children ?? url
   const bare = isBareLink(textOf(label), url)
+  const formatBare = bare && !preserveText
   const reference = useMemo<GitHubReference | null>(() => githubReferenceFromLink(url), [url])
   // A link a plugin knows, which is plain until the plugin's card for it has come.
   const {
@@ -401,6 +424,9 @@ function OuterWebLink({ url, children, confirm: Confirm }: WebLinkProps) {
           rel="noreferrer"
           draggable={false}
           data-streamdown="link"
+          data-kettu-slot="link"
+          data-icon-gap-start={iconGapStart}
+          data-icon-gap-end={iconGapEnd}
           onClick={(event) => {
             event.preventDefault()
             openFromClick(isMod(event))
@@ -412,7 +438,7 @@ function OuterWebLink({ url, children, confirm: Confirm }: WebLinkProps) {
           }}
           className={cn(
             'thread-link rounded-xs outline-none focus-ring',
-            bare && '[overflow-wrap:anywhere]',
+            (bare || preserveText) && '[overflow-wrap:anywhere]',
           )}
         />
       }
@@ -421,17 +447,19 @@ function OuterWebLink({ url, children, confirm: Confirm }: WebLinkProps) {
   const text = (
     <InsideLink value>
       {reference ? (
-        <ReferenceText reference={reference} bare={bare}>
+        <ReferenceText reference={reference} bare={formatBare}>
           {label}
         </ReferenceText>
       ) : pluginLink ? (
-        <PluginReferenceText link={pluginLink} bare={bare}>
+        <PluginReferenceText link={pluginLink} bare={formatBare}>
           {label}
         </PluginReferenceText>
-      ) : webPreview && bare ? (
+      ) : webPreview && formatBare ? (
         <WebPreviewText url={url} card={webPreview} />
       ) : (
-        <LinkText url={url}>{label}</LinkText>
+        <LinkText url={url} preserveText={preserveText}>
+          {label}
+        </LinkText>
       )}
     </InsideLink>
   )

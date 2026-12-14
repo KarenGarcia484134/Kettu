@@ -6,8 +6,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactElement,
   type ReactNode,
 } from 'react'
+import { Combobox as ComboboxPrimitive } from '@base-ui/react/combobox'
 import { ArrowRight01Icon, Search01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
@@ -38,7 +40,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@renderer/components/u
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
 import { ChoiceName } from '@renderer/features/session/composer/control-row'
-import { EffortDial } from '@renderer/features/session/composer/effort-dial'
 import {
   dialStops,
   shownLevel,
@@ -133,6 +134,8 @@ export function AgentMenu({
   label: buttonLabel,
   only,
   action = null,
+  trigger,
+  align = 'end',
 }: {
   agentId: AgentId | null
   onChoose: (agentId: AgentId, model: string | null) => void
@@ -146,6 +149,10 @@ export function AgentMenu({
   only?: (status: AgentStatus) => boolean
   /** An action under the list that answers for the menu, such as going back to Auto. */
   action?: { label: string; icon: ReactNode; onSelect: () => void } | null
+  /** Optional custom trigger button rendered directly via Base UI Combobox.Trigger. */
+  trigger?: ReactElement
+  /** Horizontal alignment of the popup relative to the trigger. */
+  align?: 'start' | 'center' | 'end'
   /** Opens as it mounts, for a menu another control opened in its place. */
   defaultOpen?: boolean
   /** It closed, chosen or not, for Base UI's reason, or none when it closed itself. */
@@ -212,7 +219,14 @@ export function AgentMenu({
         const live = preparedFor({ prepared }, hostId, status.id)?.summary?.prepared
         const own = values && status.id === agentId ? values : picksOf({ picks }, hostId, status.id)
         if (live) {
-          base = preparedConfig(live.config, entry?.levels ?? {}, own, entry?.noLevels)
+          base = preparedConfig(
+            live.config,
+            entry?.levels ?? {},
+            own,
+            entry?.noLevels,
+            entry?.speeds,
+            entry?.noSpeeds,
+          )
         } else if (entry) {
           base = startConfig(entry, own)
         }
@@ -334,10 +348,16 @@ export function AgentMenu({
     )
   }
 
-  // The rail and the pane keep the sizes they had while a search narrows them, so nothing jumps.
+  // Keep the rail and pane steady while searching or switching agents so the popup never shrinks
+  // out from under the pointer when anchored above its trigger.
   const onQuery = (next: string) => {
     if (!searching && next.trim() && body.current && rail.current) {
-      setSize({ rail: rail.current.offsetWidth, height: body.current.offsetHeight })
+      const railWidth = rail.current.offsetWidth
+      const bodyHeight = body.current.offsetHeight
+      setSize((prev) => ({
+        rail: railWidth,
+        height: Math.max(prev?.height ?? 0, bodyHeight),
+      }))
     }
     setQuery(next)
   }
@@ -385,7 +405,9 @@ export function AgentMenu({
         itemToStringLabel={label}
         autoHighlight
       >
-        {modelOnly ? (
+        {trigger ? (
+          <ComboboxPrimitive.Trigger render={trigger} />
+        ) : modelOnly ? (
           <ComboboxTrigger
             render={
               <Button
@@ -426,7 +448,7 @@ export function AgentMenu({
             />
           </ComboboxTrigger>
         )}
-        <ComboboxContent align="end" sideOffset={6} className="flex flex-col">
+        <ComboboxContent align={align} sideOffset={6} className="flex flex-col">
           <ComboboxInput
             showTrigger={false}
             placeholder={t(
@@ -471,6 +493,13 @@ export function AgentMenu({
               orientation="vertical"
               value={shown}
               onValueChange={(next: AgentId) => {
+                if (body.current) {
+                  const bodyHeight = body.current.offsetHeight
+                  setSize((prev) => ({
+                    rail: prev?.rail ?? rail.current?.offsetWidth ?? 0,
+                    height: Math.max(prev?.height ?? 0, bodyHeight),
+                  }))
+                }
                 setShown(next)
                 setQuery('')
               }}
@@ -479,13 +508,13 @@ export function AgentMenu({
               <div
                 ref={body}
                 className="flex min-h-0 flex-1 p-1.5"
-                style={searching && size ? { minHeight: size.height } : undefined}
+                style={size ? { minHeight: size.height } : undefined}
               >
                 {/* With the models alone the rail is one agent, so only its pane shows. */}
                 {!modelOnly && (
                   <TabsList
                     ref={rail}
-                    style={searching && size ? { minWidth: size.rail } : undefined}
+                    style={searching && size && size.rail > 0 ? { minWidth: size.rail } : undefined}
                     variant="rail"
                     activateOnFocus
                     aria-label={t('newSession.agentMenu.agents')}
@@ -512,6 +541,11 @@ export function AgentMenu({
                     hostId={hostId}
                     hostLabel={hostLabel}
                     config={shown ? (configs.get(shown) ?? null) : null}
+                    agentSupportsEffort={Boolean(
+                      shownStatus &&
+                      (shownStatus.harnessId === 'claude-code' ||
+                        Object.keys(entries[shownStatus.id]?.levels ?? {}).length > 0),
+                    )}
                     loaded={loaded}
                     opening={
                       liveOwn && shown === agentId
@@ -837,6 +871,7 @@ function Pane({
   hostId,
   hostLabel,
   config,
+  agentSupportsEffort,
   loaded,
   opening,
   failure,
@@ -853,6 +888,8 @@ function Pane({
   hostId: string | null
   hostLabel: string
   config: ConfigOption[] | null
+  /** Whether the agent supports adjustable effort on at least some models. */
+  agentSupportsEffort: boolean
   loaded: boolean
   /** The agent's prepared session, or its first read of options, is under way. */
   opening: boolean
@@ -869,6 +906,7 @@ function Pane({
   onOption: (agentId: AgentId, optionId: string, value: string | boolean) => void
 }) {
   const { t } = useTranslation('session')
+  const { t: tc } = useTranslation('composer')
   if (!status) return null
   const name = status.name
   const need = agentNeed(status)
@@ -877,6 +915,13 @@ function Pane({
   const loading = !loaded || startingUp
   const model = config?.find((o) => o.category === 'model')
   const effort = config?.find((o) => o.category === 'thought_level')
+  const effortUnsupported = Boolean(
+    !loading &&
+    isSelect(model) &&
+    model.choices.length > 0 &&
+    !isSelect(effort) &&
+    agentSupportsEffort,
+  )
   const modelSelects =
     config?.filter((o): o is SelectOption => o.category === 'model_config' && isSelect(o)) ?? []
   const switches = config?.filter((o) => o.type === 'boolean') ?? []
@@ -1060,11 +1105,26 @@ function Pane({
       )}
       {!searching &&
         config &&
-        (isSelect(effort) || modelSelects.length > 0 || switches.length > 0) && (
+        (isSelect(effort) ||
+          effortUnsupported ||
+          modelSelects.length > 0 ||
+          switches.length > 0) && (
           <div className="kettu-am-settings">
             {isSelect(model) && <ComboboxSeparator />}
-            {isSelect(effort) && (
+            {isSelect(effort) ? (
               <PaneEffort effort={effort} onPick={(v) => onOption(status.id, effort.id, v)} />
+            ) : (
+              effortUnsupported && (
+                <div className="flex h-7 items-center justify-between gap-2 px-2 text-xs">
+                  <span className="font-medium text-muted-foreground">{tc('controls.effort')}</span>
+                  <span
+                    className="min-w-0 truncate text-[11px] text-muted-foreground"
+                    title={tc('controls.effortUnsupportedHint')}
+                  >
+                    {tc('controls.effortUnsupported')}
+                  </span>
+                </div>
+              )
             )}
             {modelSelects.map((option) => (
               <PaneSelect
@@ -1118,23 +1178,12 @@ function PaneSelect({ option, onPick }: { option: SelectOption; onPick: (value: 
   )
 }
 
-/** The shown agent's effort on the dial or as segments, as the composer's model menu has it. */
+/** The shown agent's effort as segments, as the composer's model menu has it. */
 function PaneEffort({ effort, onPick }: { effort: SelectOption; onPick: (value: string) => void }) {
   const { t } = useTranslation('composer')
   const labelId = useId()
-  const control = useSettingsStore((s) => s.settings.appearance.effortControl)
   const { stops, shown } = dialStops(effort, String(effort.value))
   const label = effort.name || t('controls.effort')
-  if (control === 'dial')
-    return (
-      <EffortDial
-        label={label}
-        stops={stops}
-        value={shown}
-        onChange={onPick}
-        className="kettu-am-dial"
-      />
-    )
   return (
     <div>
       <div

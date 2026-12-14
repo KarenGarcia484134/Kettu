@@ -1,7 +1,7 @@
 // 侧边栏 Bots 分区：单机视图中独立置于项目列表上方，多机视图中置于每台电脑项目上方。
 // 每条 Bot 为与会话行一致的平铺两行结构，右键与 `...` 菜单完全对齐 ProjectMenuItems 视觉规范。
 
-import { memo, useMemo, useState, type ReactNode } from 'react'
+import { lazy, memo, Suspense, useMemo, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
   Archive01Icon,
@@ -15,6 +15,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
+import { collectBotWorkflowTasks, resolveBotLiveSidebarState } from '@shared/bot-sidebar-state'
 import {
   BOT_WORKING_STATUSES,
   botChats,
@@ -40,7 +41,6 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { toast } from '@renderer/components/ui/toast'
 import { BotAvatar, type BotAvatarSize } from '@renderer/features/bots/bot-avatar'
-import { DeleteBotDialog } from '@renderer/features/bots/delete-bot-dialog'
 import { useBotChannels } from '@renderer/features/bots/bot-page-model'
 import { ChannelMark } from '@renderer/features/bots/channel-mark'
 import { TurnDots } from '@renderer/features/session/turn-dots'
@@ -52,27 +52,42 @@ import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName } from '@renderer/stores/agents'
+import { openBotColumn } from '@renderer/stores/bot-panel'
 import { botsOn, requestsOfBot, useBotsStore } from '@renderer/stores/bots'
-import { useOtherHost } from '@renderer/stores/hosts'
+import { useOtherHost, useResolvedHostLabel } from '@renderer/stores/hosts'
 import {
+  activeBotSessionsByBotId,
   botWorkTrees,
   sessionTitle,
   useSessionsStore,
   type SessionNode,
 } from '@renderer/stores/sessions'
+import { useTasksStore } from '@renderer/stores/tasks'
 import {
+  botsGroupKey,
   closeBotManage,
+  isBotsGroupOpen,
   openBot,
   openBotEditor,
   openNewSession,
   setBotDensity,
   THIS_COMPUTER,
   toggleBotExpanded,
+  toggleBotsGroup,
   useViewStore,
   type BotSidebarDensity,
 } from '@renderer/stores/view'
+import {
+  countBotRunningSessions,
+  countHostRunningBots,
+  shouldShowBotsSectionRunningBadge,
+} from './bot-group-model'
 import { BotMenuItems, BotSizeMenuItems, BotSubChatDialogs, BotSubChatMenuItems } from './bot-menu'
 import { startNewBotChat } from './bot-menu-model'
+
+const DeleteBotDialog = lazy(() =>
+  import('@renderer/features/bots/delete-bot-dialog').then((m) => ({ default: m.DeleteBotDialog })),
+)
 import {
   botIdleSummary,
   botLastActivityAt,
@@ -86,6 +101,7 @@ import {
   type BotLineHost,
   type BotUnreadState,
 } from './bot-row-line'
+import { SidebarRunningPill } from './nav-ends'
 import { hasSessionIndicator } from './row-status'
 import { RowEnd, SessionIndicator } from './session-indicator'
 import { SortableGroup, SortableList } from './sortable-list'
@@ -98,11 +114,6 @@ const DENSITY_AVATAR_SIZE: Record<BotSidebarDensity, BotAvatarSize> = {
   compact: 32,
   comfortable: 38,
   detailed: 44,
-}
-
-/** 单个主机下 Bot 分区的折叠存储键。 */
-function botsGroup(hostId: string | null): string {
-  return `bots:${hostId ?? THIS_COMPUTER}`
 }
 
 /** 获取指定主机的 Bot 列表，按本机拖拽排序优先，其余按创建时间排序。 */
@@ -137,6 +148,162 @@ function openBotSmart(botId: string, unreadState: BotUnreadState, viewing: boole
 }
 
 /**
+ * 订阅指定主机下所有 Bot 的实时运行会话总数：返回原始数值，仅在运行数真正变化时触发重渲染。
+ */
+function useHostBotsRunningCount(hostId: string | null, away: boolean): number {
+  const bots = useBotsStore(useShallow((s) => botsOn(s.byId, s.homes, hostId)))
+  const requestsById = useBotsStore((s) => s.requestsById)
+  const pendingCount = useBotsStore((s) => {
+    if (away) return 0
+    let count = 0
+    for (const bot of bots) {
+      if (bot.paused) continue
+      if (
+        Boolean(s.pendingMain?.[bot.id]) ||
+        botChats(bot).some((chat) => !chat.archived && Boolean(s.pendingChat?.[chat.id]))
+      ) {
+        count++
+      }
+    }
+    return count
+  })
+  const sessionRunning = useSessionsStore(
+    (s) =>
+      countHostRunningBots({
+        bots,
+        sessionsById: s.byId,
+        requestsById,
+        away,
+        activeBotSessionsByBot: activeBotSessionsByBotId(s.byId),
+      }).runningSessions,
+  )
+  return Math.max(sessionRunning, pendingCount)
+}
+
+/**
+ * Collapsible Bots section header for single-host view: collapse toggle, running badge,
+ * hover/context row-size menu, and New Bot action.
+ */
+function BotsSectionHeader({
+  label,
+  open,
+  runningCount,
+  showSizeControl,
+  showAdd,
+  density,
+  hostId,
+  onToggle,
+}: {
+  label: string
+  open: boolean
+  runningCount: number
+  showSizeControl: boolean
+  showAdd: boolean
+  density: BotSidebarDensity
+  hostId: string | null
+  onToggle: () => void
+}) {
+  const { t } = useTranslation('bots')
+  const [sizeOpen, setSizeOpen] = useState(false)
+  const [sizeMounted, setSizeMounted] = useState(false)
+  const [ctxOpen, setCtxOpen] = useState(false)
+  const [ctxMounted, setCtxMounted] = useState(false)
+  const sizeMenuItems =
+    sizeMounted || ctxMounted ? <BotSizeMenuItems value={density} onChange={setBotDensity} /> : null
+  const showRunningBadge = shouldShowBotsSectionRunningBadge({ open, runningCount })
+  const runningLabel = showRunningBadge ? t('sidebar.runningCount', { count: runningCount }) : ''
+
+  const headerButton = (
+    <button
+      type="button"
+      data-sidebar-row=""
+      data-bots-group-toggle={botsGroupKey(hostId)}
+      tabIndex={-1}
+      aria-expanded={open}
+      onClick={onToggle}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowRight' && !open) onToggle()
+        else if (event.key === 'ArrowLeft' && open) onToggle()
+      }}
+      className="ui-as-side__label kettu-host-label kettu-side-label"
+    >
+      <span className="kettu-host-label__name">{label}</span>
+      <span className="kettu-side-label__arrow" aria-hidden>
+        <Glyph icon={ArrowRight01Icon} size={12} />
+      </span>
+      {showRunningBadge && (
+        <SidebarRunningPill
+          count={runningCount}
+          label={runningLabel}
+          tone="subtle"
+          className="kettu-bot-section-running"
+        />
+      )}
+    </button>
+  )
+
+  return (
+    <div className="kettu-host-head kettu-bots-head" data-menu={sizeOpen || ctxOpen || undefined}>
+      {showSizeControl ? (
+        <ContextMenu
+          onOpenChange={(next) => {
+            setCtxOpen(next)
+            if (next) setCtxMounted(true)
+          }}
+          onOpenChangeComplete={(next) => {
+            if (!next) setCtxMounted(false)
+          }}
+        >
+          <ContextMenuTrigger render={headerButton} />
+          {ctxMounted && <ContextMenuContent>{sizeMenuItems}</ContextMenuContent>}
+        </ContextMenu>
+      ) : (
+        headerButton
+      )}
+      {showSizeControl && (
+        <DropdownMenu
+          open={sizeOpen}
+          onOpenChange={(next) => {
+            setSizeOpen(next)
+            if (next) setSizeMounted(true)
+          }}
+          onOpenChangeComplete={(next) => {
+            if (!next) setSizeMounted(false)
+          }}
+        >
+          <DropdownMenuTrigger
+            render={
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={t('sidebar.menu.rowSize')}
+                title={t('sidebar.menu.rowSize')}
+                className="ui-as-chat-row__tool kettu-bot-size-tool"
+              />
+            }
+          >
+            <Glyph icon={UnfoldMoreIcon} size={13.5} />
+          </DropdownMenuTrigger>
+          {sizeMounted && <DropdownMenuContent align="start">{sizeMenuItems}</DropdownMenuContent>}
+        </DropdownMenu>
+      )}
+      {showAdd && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={t('sidebar.add')}
+          title={t('sidebar.add')}
+          onClick={() => openBotEditor(null, { hostId })}
+          className="ui-as-chat-row__tool kettu-add-project"
+        >
+          <Glyph icon={Add01Icon} size={14} />
+        </button>
+      )}
+    </div>
+  )
+}
+
+/**
  * 单主机视图下位于项目列表上方的 Bots 分区：支持折叠、对齐 Pinned 的悬停行尺寸菜单（含右键）及新建 Bot。
  */
 export function BotsGroup({
@@ -149,117 +316,35 @@ export function BotsGroup({
   const { t } = useTranslation('bots')
   const loaded = useBotsStore((s) => s.loaded)
   const botCount = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length)
+  const runningCount = useHostBotsRunningCount(hostId, away)
   const density = useViewStore((s) => s.botDensity)
-  const key = botsGroup(hostId)
-  const open = useViewStore((s) => !s.collapsedProjects[key])
-  const [sizeOpen, setSizeOpen] = useState(false)
-  const [sizeMounted, setSizeMounted] = useState(false)
-  const [ctxOpen, setCtxOpen] = useState(false)
-  const [ctxMounted, setCtxMounted] = useState(false)
+  const open = useViewStore((s) => isBotsGroupOpen(s.collapsedProjects, hostId))
   if (!loaded) return null
-  const toggle = () => toggleFold(key)
-  const showSizeControl = botCount > 0
-  const sizeMenuItems =
-    sizeMounted || ctxMounted ? <BotSizeMenuItems value={density} onChange={setBotDensity} /> : null
-
-  const headerButton = (
-    <button
-      type="button"
-      data-sidebar-row=""
-      tabIndex={-1}
-      aria-expanded={open}
-      onClick={toggle}
-      onKeyDown={(event) => {
-        if (event.key === 'ArrowRight' && !open) toggle()
-        else if (event.key === 'ArrowLeft' && open) toggle()
-      }}
-      className="ui-as-side__label kettu-host-label kettu-side-label"
-    >
-      <span className="kettu-host-label__name">{t('sidebar.section')}</span>
-      <span className="kettu-side-label__arrow" aria-hidden>
-        <Glyph icon={ArrowRight01Icon} size={12} />
-      </span>
-    </button>
-  )
+  const label = t('sidebar.section')
 
   return (
-    <section aria-label={t('sidebar.section')} className="ui-as-side__group">
-      <div className="kettu-host-head" data-menu={sizeOpen || ctxOpen || undefined}>
-        {showSizeControl ? (
-          <ContextMenu
-            onOpenChange={(next) => {
-              setCtxOpen(next)
-              if (next) setCtxMounted(true)
-            }}
-            onOpenChangeComplete={(next) => {
-              if (!next) setCtxMounted(false)
-            }}
-          >
-            <ContextMenuTrigger render={headerButton} />
-            {ctxMounted && <ContextMenuContent>{sizeMenuItems}</ContextMenuContent>}
-          </ContextMenu>
-        ) : (
-          headerButton
-        )}
-        {showSizeControl && (
-          <DropdownMenu
-            open={sizeOpen}
-            onOpenChange={(next) => {
-              setSizeOpen(next)
-              if (next) setSizeMounted(true)
-            }}
-            onOpenChangeComplete={(next) => {
-              if (!next) setSizeMounted(false)
-            }}
-          >
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={t('sidebar.menu.rowSize')}
-                  title={t('sidebar.menu.rowSize')}
-                  className="ui-as-chat-row__tool kettu-bot-size-tool"
-                />
-              }
-            >
-              <Glyph icon={UnfoldMoreIcon} size={13.5} />
-            </DropdownMenuTrigger>
-            {sizeMounted && (
-              <DropdownMenuContent align="start">{sizeMenuItems}</DropdownMenuContent>
-            )}
-          </DropdownMenu>
-        )}
-        {!away && (
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={t('sidebar.add')}
-            title={t('sidebar.add')}
-            onClick={() => openBotEditor(null, { hostId })}
-            className="ui-as-chat-row__tool kettu-add-project"
-          >
-            <Glyph icon={Add01Icon} size={14} />
-          </button>
-        )}
-      </div>
+    <section aria-label={label} className="ui-as-side__group">
+      <BotsSectionHeader
+        label={label}
+        open={open}
+        runningCount={runningCount}
+        showSizeControl={botCount > 0}
+        showAdd={!away}
+        density={density}
+        hostId={hostId}
+        onToggle={() => toggleBotsGroup(hostId)}
+      />
       {open && <BotList hostId={hostId} away={away} />}
     </section>
   )
 }
 
-/**
- * 多主机视图下每台电脑顶部的 Bot 列表，与下方项目以轻量间距分隔。
- */
+/** A host's Bots under its heading in the all-hosts view, with no heading of their own. */
 export function HostBots({ hostId, away }: { hostId: string | null; away: boolean }) {
-  const has = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length > 0)
-  if (!has) return null
-  return (
-    <>
-      <BotList hostId={hostId} away={away} />
-      <div aria-hidden className="kettu-bots-split" />
-    </>
-  )
+  const loaded = useBotsStore((s) => s.loaded)
+  const botCount = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length)
+  if (!loaded || botCount === 0) return null
+  return <BotList hostId={hostId} away={away} />
 }
 
 /** 单台电脑下的 Bot 列表，支持拖拽排序。 */
@@ -366,6 +451,14 @@ const BotRow = memo(function BotRow({
   const tree = useSessionsStore(
     useShallow((s) => botWorkTrees(s.byId).get(bot.id) ?? EMPTY_BOT_TREES),
   )
+  const hasPendingSend = useBotsStore(
+    (s) =>
+      Boolean(s.pendingMain?.[bot.id]) ||
+      openChats.some((chat) => Boolean(s.pendingChat?.[chat.id])),
+  )
+  const workflowTasks = useTasksStore(
+    useShallow((s) => collectBotWorkflowTasks(bot, requests, s.summaries)),
+  )
   const channels = useBotChannels(bot.id)
 
   const modelChoices = useAgentOptionsStore(
@@ -378,7 +471,24 @@ const BotRow = memo(function BotRow({
     [bot.agentId, bot.model, modelChoices],
   )
 
-  const line = useMemo(() => botRowLine(bot, requests), [bot, requests])
+  const liveState = useMemo(
+    () =>
+      resolveBotLiveSidebarState({
+        bot,
+        openChats,
+        chatSummaries,
+        workSummaries: tree.map((node) => node.summary),
+        workflowTasks,
+        hasPendingSend,
+        away,
+      }),
+    [away, bot, chatSummaries, hasPendingSend, openChats, tree, workflowTasks],
+  )
+
+  const line = useMemo(
+    () => botRowLine(bot, requests, undefined, liveState),
+    [bot, liveState, requests],
+  )
   const idleSummary = useMemo(
     () => botIdleSummary(bot, openChats, chatSummaries, requests),
     [bot, openChats, chatSummaries, requests],
@@ -388,9 +498,23 @@ const BotRow = memo(function BotRow({
     [bot, openChats, chatSummaries, viewing],
   )
   const status = useMemo(
-    () => botStatus(bot, tree, unreadState, away),
-    [bot, tree, unreadState, away],
+    () => botStatus(bot, tree, unreadState, away, liveState),
+    [bot, tree, unreadState, away, liveState],
   )
+  const runningSessionCount = useMemo(() => {
+    const ownSummaries: Record<string, SessionSummary> = { ...chatSummaries }
+    for (const node of tree) ownSummaries[node.summary.id] = node.summary
+    return Math.max(
+      countBotRunningSessions(bot, ownSummaries, requests, away),
+      liveState.liveWorkingCount,
+    )
+  }, [bot, chatSummaries, tree, requests, away, liveState.liveWorkingCount])
+  const showRowRunningBadge =
+    !away && status.waiting === 0 && !status.failed && runningSessionCount > 0
+  const openNeedsYou = () => {
+    openBot(bot.id)
+    openBotColumn(bot.id, 'tasks')
+  }
   const lastActivityAt = useMemo(
     () => botLastActivityAt(bot, openChats, chatSummaries, requests),
     [bot, openChats, chatSummaries, requests],
@@ -464,7 +588,7 @@ const BotRow = memo(function BotRow({
           name={bot.name}
           botId={bot.id}
           size={avatarSize}
-          status={bot.status}
+          status={liveState.effectiveStatus}
           surface="sidebar"
           className={cn(
             'kettu-bot-card__avatar',
@@ -485,17 +609,45 @@ const BotRow = memo(function BotRow({
           )}
           <span className="kettu-bot-row__top-end">
             <BotRowTime away={away} running={status.running} lastActivityAt={lastActivityAt} />
-            <RowEnd empty={!hasSessionIndicator(status, null)}>
-              <SessionIndicator status={status} expiring={null} />
-            </RowEnd>
+            {showRowRunningBadge ? (
+              <SidebarRunningPill
+                count={runningSessionCount}
+                label={t('bots:sidebar.runningCount', { count: runningSessionCount })}
+                className="ml-0"
+              />
+            ) : !away && status.waiting > 0 ? (
+              <RowEnd empty={false}>
+                <span
+                  role="button"
+                  tabIndex={-1}
+                  data-bot-needs-dot=""
+                  aria-label={t('bots:sidebar.openNeedsYou')}
+                  title={t('bots:sidebar.openNeedsYou')}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    openNeedsYou()
+                  }}
+                  className="inline-flex cursor-pointer items-center justify-center rounded-full"
+                >
+                  <SessionIndicator status={status} expiring={null} />
+                </span>
+              </RowEnd>
+            ) : (
+              <RowEnd empty={!hasSessionIndicator(status, null)}>
+                <SessionIndicator status={status} expiring={null} />
+              </RowEnd>
+            )}
           </span>
         </span>
         <BotRowSub
+          home={home}
           line={line}
           idleSummary={idleSummary}
           away={away}
           homeName={homeName}
           unread={status.unread}
+          onOpenNeedsYou={!away ? openNeedsYou : undefined}
         />
       </span>
     </button>
@@ -605,18 +757,20 @@ const BotRow = memo(function BotRow({
       )}
 
       {deleteOpen && (
-        <DeleteBotDialog
-          bot={bot}
-          open={deleteOpen}
-          onOpenChange={setDeleteOpen}
-          onDeleted={() => {
-            const main = useViewStore.getState().main
-            if ((main.kind === 'bot' || main.kind === 'bot-edit') && main.botId === bot.id) {
-              closeBotManage()
-              openNewSession(null, null)
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <DeleteBotDialog
+            bot={bot}
+            open={deleteOpen}
+            onOpenChange={setDeleteOpen}
+            onDeleted={() => {
+              const main = useViewStore.getState().main
+              if ((main.kind === 'bot' || main.kind === 'bot-edit') && main.botId === bot.id) {
+                closeBotManage()
+                openNewSession(null, null)
+              }
+            }}
+          />
+        </Suspense>
       )}
     </div>
   )
@@ -624,19 +778,26 @@ const BotRow = memo(function BotRow({
 
 /** 卡片第二行：高可读实时状态、最新消息预览或职责摘要。 */
 function BotRowSub({
+  home,
   line,
   idleSummary,
   away,
   homeName,
   unread,
+  onOpenNeedsYou,
 }: {
+  home: string | null
   line: BotLine
   idleSummary: BotIdleSummary
   away: boolean
   homeName: string | undefined
   unread: boolean
+  onOpenNeedsYou?: () => void
 }) {
   const { t } = useTranslation('bots')
+  const lineHost =
+    line.kind === 'working' ? line.host : line.kind === 'waiting-host' ? line.host : null
+  const resolvedLineHostName = useResolvedHostLabel(lineHost?.hostId, lineHost?.name, home)
   const hostMark = (host: BotLineHost) => <HostIcon platform={host.platform} className="size-3" />
 
   if (away && homeName) {
@@ -654,7 +815,22 @@ function BotRowSub({
     case 'needs':
       content = (
         <>
-          <span className="kettu-bot-row__tag" data-tone="attention">
+          <span
+            role={onOpenNeedsYou ? 'button' : undefined}
+            tabIndex={onOpenNeedsYou ? -1 : undefined}
+            title={onOpenNeedsYou ? t('sidebar.openNeedsYou') : undefined}
+            onPointerDown={onOpenNeedsYou ? (event) => event.stopPropagation() : undefined}
+            onClick={
+              onOpenNeedsYou
+                ? (event) => {
+                    event.stopPropagation()
+                    onOpenNeedsYou()
+                  }
+                : undefined
+            }
+            className={cn('kettu-bot-row__tag', onOpenNeedsYou && 'cursor-pointer hover:underline')}
+            data-tone="attention"
+          >
             {t('sidebar.line.needsYou')}
           </span>
           {line.title && <span className="kettu-bot-row__summary">{line.title}</span>}
@@ -691,7 +867,7 @@ function BotRowSub({
           {line.host && (
             <span className="kettu-bot-row__host-chip">
               {hostMark(line.host)}
-              <span>{line.host.name}</span>
+              <span>{resolvedLineHostName}</span>
             </span>
           )}
         </>
@@ -702,7 +878,7 @@ function BotRowSub({
       content = (
         <span className="kettu-bot-row__host-chip">
           {hostMark(line.host)}
-          <span>{t('sidebar.line.waitingFor', { host: line.host.name })}</span>
+          <span>{t('sidebar.line.waitingFor', { host: resolvedLineHostName })}</span>
         </span>
       )
       break
@@ -791,6 +967,8 @@ function BotSubChats({
   const archiveChat = useBotsStore((s) => s.archiveChat)
   const restoreChat = useBotsStore((s) => s.restoreChat)
   const setDefaultChat = useBotsStore((s) => s.setDefaultChat)
+  const pendingMain = useBotsStore((s) => Boolean(s.pendingMain?.[bot.id]))
+  const pendingChat = useBotsStore((s) => s.pendingChat)
   const [renameTarget, setRenameTarget] = useState<BotChat | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<BotChat | null>(null)
 
@@ -867,7 +1045,9 @@ function BotSubChats({
           const isDefault = defaultChat?.id === chat.id
           const selected = viewing && activeChatId === chat.id
           const isWaiting = (summary?.permissionCount ?? 0) > 0 || chatReqState.waiting.has(chat.id)
+          const isPending = Boolean(pendingChat?.[chat.id]) || (isDefault && pendingMain)
           const isRunning =
+            isPending ||
             summary?.status === 'running' ||
             summary?.status === 'starting' ||
             summary?.status === 'awaiting_permission' ||
@@ -1072,13 +1252,4 @@ function BotSubChatRow({
       </span>
     </div>
   )
-}
-
-function toggleFold(key: string): void {
-  useViewStore.setState((s) => {
-    const collapsedProjects = { ...s.collapsedProjects }
-    if (collapsedProjects[key]) delete collapsedProjects[key]
-    else collapsedProjects[key] = true
-    return { collapsedProjects }
-  })
 }

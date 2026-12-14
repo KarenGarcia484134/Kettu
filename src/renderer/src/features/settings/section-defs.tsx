@@ -22,11 +22,11 @@ import { useShallow } from 'zustand/react/shallow'
 import type { AgentStatus } from '@shared/agent-host'
 import type { ArtifactConsentRow } from '@shared/artifact-capabilities'
 import { originLabel } from '@shared/browser'
+import { isHarnessInstalled } from '@shared/harness-install-state'
 import { hostDisplayName } from '@shared/remote/hosts'
-import { USER_FONT_ROLES } from '@shared/settings'
+import { DEFAULT_SETTINGS, USER_FONT_ROLES } from '@shared/settings'
 import type { AgentId, HarnessId } from '@shared/thread'
-import { ALWAYS_ON_TOP_SHORTCUT } from '@renderer/app/always-on-top'
-import { programHere } from '@renderer/features/agents/harness-problem'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { basename, mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
@@ -42,13 +42,14 @@ import {
   platform,
 } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
-import { agentName, awaitsPackage, harnessStatuses, usableAgents } from '@renderer/stores/agents'
+import { agentName, harnessStatuses, usableAgents } from '@renderer/stores/agents'
 import {
   BrowserDefaultEngine,
   BrowserExternalConnectionRow,
   BrowserIdleDetach,
   BrowserIsolateTabs,
 } from './browser-engine-rows'
+import { BrowserProxyRow } from './browser-proxy-row'
 import { useAccountStore } from '@renderer/stores/account'
 import { artifactListShown, useArtifactsStore } from '@renderer/stores/artifacts'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
@@ -63,10 +64,6 @@ import {
   openSettingsItem,
   useViewStore,
 } from '@renderer/stores/view'
-import {
-  CheckAllUpdatesButton,
-  FleetUpdateCard,
-} from '@renderer/features/updates/fleet-update-card'
 import { canCustomizeToolbarPin, toolbarRow } from '@renderer/features/shell/toolbar-model'
 import { pageRow } from '@renderer/features/sidebar/sidebar-pages'
 import {
@@ -83,6 +80,8 @@ import {
   UpdateRow,
 } from './about-section'
 import { AppIconTiles } from './app-icon-section'
+import { EffortStyleSection } from './effort-style-section'
+import { TrayIconSection } from './tray-icon-section'
 import { useIdleSessionRows } from './idle-sessions'
 import { IslandManageRow } from './island-row'
 import { NotificationSoundRow } from './notification-sound-row'
@@ -132,6 +131,7 @@ import {
   HostsNote,
   OtherAccountHosts,
   SelfRow,
+  ThisComputerNameChoice,
 } from './hosts-section'
 import { ClientRelayNodesSummary } from './client-relay-nodes'
 import {
@@ -164,6 +164,7 @@ import {
   AutoExpandDepthChoice,
   AutoExpandToolsChoice,
   AutoFixMaxFailures,
+  AutoHideFloatingBoard,
   BackgroundFetch,
   BoardPlacement,
   ClearBrowsingData,
@@ -175,7 +176,6 @@ import {
   ConfirmLinks,
   ConversationWidth,
   DefaultAgent,
-  EffortControl,
   FontSize,
   GeneralSwitch,
   GuidedQuestions,
@@ -193,24 +193,29 @@ import {
   OpenLinksIn,
   OutlineSummaries,
   PromptCacheDropNotice,
+  PromptCacheExpiryNotice,
   ReduceMotion,
   RememberedSitesList,
+  RestoreAttachmentsOnCancel,
+  RestorePromptOnCancel,
   RunningSend,
   SendKey,
   ShellPicker,
+  SidebarAutoFollow,
   SidebarHover,
   TerminalCtrlCopyPaste,
   WebLinkPreviews,
   WebNotificationsNote,
   TextSize,
   ThoughtExpandChoice,
+  NewSessionWorkspaceChoice,
   WorktreeLocation,
   Zoom,
 } from './sections'
 import { useAllowedSites } from './allowed-sites'
 import { SidebarCard } from './sidebar-pages'
 import { ToolbarCard } from './toolbar-settings'
-import { ThemeTiles } from './theme-section'
+import { ThemeRow } from './theme-section'
 import {
   ClearRecord,
   FromComputer,
@@ -219,6 +224,7 @@ import {
   SyncLogs,
   SyncModelPrices,
   TokenUnitChoice,
+  UsageIndicatorsChoice,
 } from './usage-section'
 import { BrowserNameField, ForgetHost, OtherWebHosts, WebHostRow } from './web-host-section'
 
@@ -242,6 +248,23 @@ export function useGeneralSection(): SectionDef {
   const thread = group('thread', t('general.groups.thread'))
   const autoExpandTools = useSettingsStore((s) => s.settings.thread.autoExpandTools)
   const startup = group('startup', t('general.groups.startup'))
+  const tray = group(
+    'tray',
+    t(
+      isMac
+        ? 'general.groups.menuBar'
+        : isWindows
+          ? 'general.groups.notificationArea'
+          : 'general.groups.systemTray',
+    ),
+  )
+  const trayIconLabel = t(
+    isMac
+      ? 'general.trayIcon.nameMac'
+      : isWindows
+        ? 'general.trayIcon.nameWindows'
+        : 'general.trayIcon.nameLinux',
+  )
   const cloud = group('cloud', t('general.groups.cloud'), {
     note: <GroupNote>{t('general.cloud.note')}</GroupNote>,
   })
@@ -290,6 +313,17 @@ export function useGeneralSection(): SectionDef {
         group: sessions,
         render: () => (
           <GeneralSwitch field="restoreLastSession" label={t('general.restore.name')} />
+        ),
+      },
+      {
+        id: 'auto-resume-after-update',
+        setting: 'general.auto-resume-after-update',
+        group: sessions,
+        render: () => (
+          <GeneralSwitch
+            field="autoResumeAfterUpdate"
+            label={t('general.autoResumeAfterUpdate.name')}
+          />
         ),
       },
       {
@@ -366,6 +400,12 @@ export function useGeneralSection(): SectionDef {
         ),
       },
       {
+        id: 'tray-icon',
+        setting: 'general.tray-icon',
+        group: tray,
+        render: () => <GeneralSwitch field="trayIcon" label={trayIconLabel} />,
+      },
+      {
         id: 'cloud',
         setting: 'general.cloud',
         group: cloud,
@@ -386,6 +426,11 @@ export function useGeneralSection(): SectionDef {
 export function useConversationSection(): SectionDef {
   const { t } = useTranslation('settings')
   const board = group('board', t('conversation.groups.board'))
+  const composer = group('composer', t('conversation.groups.composer'))
+  const boardPlacement = useViewStore((s) => s.boardPlacement)
+  const restorePromptOnCancel = useHostScope().useSettingsStore(
+    (s) => s.settings.thread.restorePromptOnCancel ?? DEFAULT_SETTINGS.thread.restorePromptOnCancel,
+  )
   return {
     id: 'conversation',
     title: t('sections.conversation'),
@@ -399,6 +444,21 @@ export function useConversationSection(): SectionDef {
         render: () => <BoardPlacement />,
       },
       {
+        id: 'auto-hide-floating-board',
+        setting: 'conversation.auto-hide-floating-board',
+        description:
+          boardPlacement === 'floating'
+            ? undefined
+            : t('conversation.autoHideFloatingBoard.descriptionDisabled'),
+        group: board,
+        render: () => (
+          <AutoHideFloatingBoard
+            label={t('conversation.autoHideFloatingBoard.name')}
+            disabled={boardPlacement !== 'floating'}
+          />
+        ),
+      },
+      {
         id: 'new-session-board',
         setting: 'conversation.new-session-board',
         group: board,
@@ -410,12 +470,76 @@ export function useConversationSection(): SectionDef {
         group: group('question', t('conversation.groups.question')),
         render: () => <GuidedQuestions label={t('conversation.guidedQuestions.name')} />,
       },
+      {
+        id: 'restore-prompt-on-cancel',
+        setting: 'conversation.restore-prompt-on-cancel',
+        group: composer,
+        render: () => (
+          <RestorePromptOnCancel label={t('conversation.restorePromptOnCancel.name')} />
+        ),
+      },
+      {
+        id: 'restore-attachments-on-cancel',
+        setting: 'conversation.restore-attachments-on-cancel',
+        description: restorePromptOnCancel
+          ? undefined
+          : t('conversation.restoreAttachmentsOnCancel.descriptionDisabled'),
+        group: composer,
+        render: () => (
+          <RestoreAttachmentsOnCancel
+            label={t('conversation.restoreAttachmentsOnCancel.name')}
+            disabled={!restorePromptOnCancel}
+          />
+        ),
+      },
+      {
+        id: 'prompt-cache-expiry-notice',
+        setting: 'conversation.prompt-cache-expiry-notice',
+        group: composer,
+        render: () => (
+          <PromptCacheExpiryNotice label={t('conversation.promptCacheExpiryNotice.name')} />
+        ),
+      },
+      {
+        id: 'auto-switch-account-on-limit',
+        setting: 'conversation.auto-switch-account-on-limit',
+        group: group('limits', t('conversation.groups.limits')),
+        render: () => (
+          <GeneralSwitch
+            field="autoSwitchAccountOnLimit"
+            label={t('conversation.autoSwitchAccountOnLimit.name')}
+          />
+        ),
+      },
+      {
+        id: 'auto-archive-finished-bot-work',
+        setting: 'conversation.auto-archive-finished-bot-work',
+        group: group('archive', t('conversation.groups.archive')),
+        render: () => (
+          <GeneralSwitch
+            field="autoArchiveFinishedBotWork"
+            label={t('conversation.autoArchiveFinishedBotWork.name')}
+          />
+        ),
+      },
+      {
+        id: 'auto-archive-finished-sessions',
+        setting: 'conversation.auto-archive-finished-sessions',
+        group: group('archive', t('conversation.groups.archive')),
+        render: () => (
+          <GeneralSwitch
+            field="autoArchiveFinishedSessions"
+            label={t('conversation.autoArchiveFinishedSessions.name')}
+          />
+        ),
+      },
     ],
   }
 }
 
 export function useAppearanceSection(): SectionDef {
   const { t } = useTranslation('settings')
+  const themeGroup = group('theme', t('appearance.groups.theme'))
   const scale = group('scale', t('appearance.groups.scale'))
   const fonts = group('fonts', t('appearance.groups.fonts'), {
     card: () => <FontsCard />,
@@ -441,13 +565,28 @@ export function useAppearanceSection(): SectionDef {
         ? 'appearance.appIcon.descriptionWindows'
         : 'appearance.appIcon.descriptionLinux',
   )
+  const trayIconGroupLabel = t(
+    isMac
+      ? 'appearance.groups.trayIconMac'
+      : isWindows
+        ? 'appearance.groups.trayIconWindows'
+        : 'appearance.groups.trayIconLinux',
+  )
+  const trayIconDescription = t(
+    isMac
+      ? 'appearance.trayIcon.descriptionMac'
+      : isWindows
+        ? 'appearance.trayIcon.descriptionWindows'
+        : 'appearance.trayIcon.descriptionLinux',
+  )
   const zoomKeys = [formatShortcut('Mod+='), formatShortcut('Mod+-')] as const
   const zoomDescription = t('appearance.zoom.description', {
     zoomIn: zoomKeys[0],
     zoomOut: zoomKeys[1],
   })
+  const alwaysOnTopShortcut = useFormattedShortcut('toggleAlwaysOnTop')
   const alwaysOnTopDescription = t('appearance.alwaysOnTop.description', {
-    shortcut: formatShortcut(ALWAYS_ON_TOP_SHORTCUT),
+    shortcut: alwaysOnTopShortcut,
   })
   return {
     id: 'appearance',
@@ -458,16 +597,29 @@ export function useAppearanceSection(): SectionDef {
       {
         id: 'theme',
         setting: 'appearance.theme',
-        group: group('theme', t('appearance.groups.theme'), {
-          actions: <ColorMode />,
-          plain: true,
-        }),
+        group: themeGroup,
         layout: 'custom',
-        render: () => <ThemeTiles />,
+        render: () => <ThemeRow />,
       },
       {
         id: 'color-mode',
         setting: 'appearance.color-mode',
+        group: themeGroup,
+        render: () => <ColorMode />,
+      },
+      {
+        id: 'effort-style',
+        setting: 'appearance.effort-style',
+        group: group('model-picker', t('appearance.groups.modelPicker'), {
+          description: t('appearance.effortStyle.description'),
+          plain: true,
+        }),
+        layout: 'custom',
+        render: () => <EffortStyleSection />,
+      },
+      {
+        id: 'effort-glow',
+        setting: 'appearance.effort-glow',
         searchOnly: true,
         render: () => null,
       },
@@ -480,6 +632,22 @@ export function useAppearanceSection(): SectionDef {
         }),
         layout: 'custom',
         render: () => <AppIconTiles />,
+      },
+      {
+        id: 'tray-icon-style',
+        setting: 'appearance.tray-icon-style',
+        group: group('tray-icon', trayIconGroupLabel, {
+          description: trayIconDescription,
+          plain: true,
+        }),
+        layout: 'custom',
+        render: () => <TrayIconSection />,
+      },
+      {
+        id: 'tray-icon-color',
+        setting: 'appearance.tray-icon-color',
+        searchOnly: true,
+        render: () => null,
       },
       {
         id: 'zoom',
@@ -569,6 +737,12 @@ export function useAppearanceSection(): SectionDef {
         render: () => <SidebarHover label={t('appearance.sidebarHover.name')} />,
       },
       {
+        id: 'sidebar-auto-follow',
+        setting: 'appearance.sidebar-auto-follow',
+        group: sidebar,
+        render: () => <SidebarAutoFollow label={t('appearance.sidebarAutoFollow.name')} />,
+      },
+      {
         id: 'close-side-panel-with-last-tab',
         setting: 'appearance.close-side-panel-with-last-tab',
         group: sidebar,
@@ -583,12 +757,6 @@ export function useAppearanceSection(): SectionDef {
         group: sidebar,
         render: () => null,
       })),
-      {
-        id: 'effort-control',
-        setting: 'appearance.effort-control',
-        group: group('model-menu', t('appearance.groups.modelMenu')),
-        render: () => <EffortControl />,
-      },
       {
         id: 'reduce-motion',
         setting: 'appearance.reduce-motion',
@@ -789,13 +957,14 @@ export function useAccountSection(): SectionDef {
 export function useUsageSection(): SectionDef {
   const { t } = useTranslation('usage')
   const onHost = useHostContext()
-  const { hostId, useSettingsStore, useUsageStore } = useHostScope()
+  const { hostId, useAgentsStore, useSettingsStore, useUsageStore } = useHostScope()
   const fromComputer = useSettingsStore((s) => s.settings.usage.fromComputer)
   // Strings only: the status is a new object at every step of a scan.
   const logIds = useUsageStore(useShallow((s) => (s.status?.logs ?? []).map((log) => log.agentId)))
   const logPlaces = useUsageStore(
     useShallow((s) => (s.status?.logs ?? []).map((log) => log.locations.join(' '))),
   )
+  const logLiveNames = useAgentsStore(useShallow((s) => logIds.map((id) => s.byId[id]?.name ?? '')))
   const sources = group('sources', t('settings.groups.sources'))
   const rows: RowDef[] = [
     {
@@ -815,7 +984,10 @@ export function useUsageSection(): SectionDef {
       ...logIds.map((agentId, i): RowDef => ({
         id: `logs-${agentId}`,
         setting: 'usage.logs',
-        item: { name: agentName(agentId, hostId), description: logPlaces[i] ?? '' },
+        item: {
+          name: logLiveNames[i] || agentName(agentId, hostId),
+          description: logPlaces[i] ?? '',
+        },
         group: logGroup,
         layout: 'custom',
         render: () => <LogRow agentId={agentId} />,
@@ -829,6 +1001,12 @@ export function useUsageSection(): SectionDef {
       setting: 'usage.sidebar',
       group: display,
       render: () => <SidebarEnd />,
+    },
+    {
+      id: 'indicators',
+      setting: 'usage.indicators',
+      group: display,
+      render: () => <UsageIndicatorsChoice />,
     },
     {
       id: 'token-unit',
@@ -891,6 +1069,14 @@ export function useAgentsSection(): SectionDef {
       group: sessions,
       render: () => (
         <GeneralSwitch field="promptSuggestions" label={t('general.promptSuggestions.name')} />
+      ),
+    },
+    {
+      id: 'strict-permissions',
+      setting: 'general.strict-permissions',
+      group: sessions,
+      render: () => (
+        <GeneralSwitch field="strictPermissions" label={t('general.strictPermissions.name')} />
       ),
     },
     {
@@ -1023,7 +1209,7 @@ export function useHarnessesSection(): SectionDef {
   const environment = useAgentsStore((s) => s.environment)
   // Installed: its program is on the machine, too old or waiting for Node.js included, with any
   // package Kettu adds for it.
-  const installed = harnesses.filter((h) => programHere(h) && !awaitsPackage(h) && !h.uninstalled)
+  const installed = harnesses.filter(isHarnessInstalled)
   const missing = harnesses.filter((h) => !installed.includes(h))
   const groups = {
     installed: {
@@ -1117,6 +1303,7 @@ export function useTerminalSection(): SectionDef {
 export function useGitSection(): SectionDef {
   const { t } = useTranslation('settings')
   const tools = group('tools', t('git.groups.tools'))
+  const worktrees = group('worktrees', t('git.groups.worktrees'))
   return {
     id: 'git',
     title: t('sections.git'),
@@ -1142,9 +1329,15 @@ export function useGitSection(): SectionDef {
         render: () => <BackgroundFetch />,
       },
       {
+        id: 'new-session-workspace',
+        setting: 'git.new-session-workspace',
+        group: worktrees,
+        render: () => <NewSessionWorkspaceChoice />,
+      },
+      {
         id: 'worktree-root',
         setting: 'git.worktree-root',
-        group: group('worktrees', t('git.groups.worktrees')),
+        group: worktrees,
         render: () => <WorktreeLocation />,
       },
       {
@@ -1173,6 +1366,7 @@ export function useBrowserSection(): SectionDef {
   const links = group('links-from-agents', t('browser.groups.links'))
   const engineGroup = group('engine', t('browser.groups.engine'))
   const externalSafetyGroup = group('external-safety', t('browser.groups.externalSafety'))
+  const networkGroup = group('network', t('browser.groups.network'))
   const engineRows: RowDef[] = isWeb
     ? []
     : [
@@ -1200,6 +1394,14 @@ export function useBrowserSection(): SectionDef {
           setting: 'browser.idle-detach',
           group: externalSafetyGroup,
           render: () => <BrowserIdleDetach label={t('browser.externalSafety.idleDetach.name')} />,
+        },
+        {
+          id: 'proxy',
+          setting: 'browser.proxy',
+          description: t('browser.proxy.description'),
+          group: networkGroup,
+          layout: 'block',
+          render: (text) => <BrowserProxyRow label={text} />,
         },
       ]
   const brought = useBroughtSites()
@@ -1512,7 +1714,7 @@ export function useHostsSection(): SectionDef {
 
 function useDesktopHostsSection(): SectionDef {
   const { t } = useTranslation('settings')
-  const active = useViewStore((s) => s.settings.open && s.settings.section === 'hosts')
+  const active = useViewStore((s) => s.settings.open && s.settings.section === 'remote')
   const status = useHostsStore((s) => s.status)
   const relayPreference = useSettingsStore((s) => s.settings.remote.relayPreference)
   const discovered = useDiscoveredHosts(active)
@@ -1526,13 +1728,11 @@ function useDesktopHostsSection(): SectionDef {
     void loadHosts()
   }, [active])
   const hosts = status?.hosts
-  const hasRemoteHosts = (hosts?.length ?? 0) > 0
   const hasSshHosts = (hosts ?? []).some((host) => Boolean(host.ssh))
   const list = group('hosts', t('hosts.connectedGroup'), {
     count: status ? 1 + (hosts?.length ?? 0) : undefined,
     actions: (
       <>
-        {hasRemoteHosts && <CheckAllUpdatesButton />}
         <ConnectPhoneButton />
         <AddHostButton />
       </>
@@ -1669,6 +1869,12 @@ function useDesktopHostsSection(): SectionDef {
       ),
     })
   }
+  rows.push({
+    id: 'this-computer-name',
+    setting: 'hosts.this-computer-name',
+    group: group('naming', t('hosts.naming.group')),
+    render: () => <ThisComputerNameChoice label={t('hosts.naming.name')} />,
+  })
   // Only render the SSH daemon auto-update switch when at least one SSH host exists.
   if (hasSshHosts) {
     const sshUpdates = group('ssh-updates', t('hosts.sshUpdates.group'))
@@ -1685,12 +1891,9 @@ function useDesktopHostsSection(): SectionDef {
     description: t('pages.hosts'),
     icon: ServerStack02Icon,
     hero: (
-      <>
-        <PageHeader id="settings-hosts" title={t('sections.hosts')}>
-          {t('pages.hosts')}
-        </PageHeader>
-        <FleetUpdateCard />
-      </>
+      <PageHeader id="settings-hosts" title={t('sections.hosts')}>
+        {t('pages.hosts')}
+      </PageHeader>
     ),
     rows,
     itemPage: (id: string) => <HostPage id={id} />,
@@ -1716,7 +1919,7 @@ function usePublishedTitles(some: boolean): ReadonlyMap<string, string> {
 
 export function useSharingSection(): SectionDef {
   const { t } = useTranslation('settings')
-  const active = useViewStore((s) => s.settings.open && s.settings.section === 'sharing')
+  const active = useViewStore((s) => s.settings.open && s.settings.section === 'artifacts')
   const { hostId, sharing } = useHostScope()
   const { useSharingStore } = sharing
   const account = useSharingStore((s) => s.status?.cloudflare ?? null)

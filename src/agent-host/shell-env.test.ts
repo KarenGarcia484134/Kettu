@@ -1,148 +1,371 @@
-// Tests for shell-env helpers: defaultShell fallback and loopback NO_PROXY merging under proxies.
+// Unit tests for shell-env proxy resolution: global proxy, per-agent follow/direct/custom overrides,
+// case-insensitive stripping, Windows single-case writes, and loopback NO_PROXY guarantees (#3108).
 
 import { describe, expect, it } from 'vitest'
+import type { Platform } from '@shared/platform'
+import type { AgentProxySettings, ProxySettings } from '@shared/settings'
+import type { Env } from './find-command'
 import {
+  applyAgentProxy,
   applyProxy,
-  defaultShell,
   ensureLoopbackNoProxy,
   EnvironmentService,
+  extractNoProxyHost,
   mergeLoopbackNoProxy,
+  stripProxyEnv,
 } from './shell-env'
 
-describe('defaultShell', () => {
-  it('prefers an absolute SHELL from the environment', () => {
-    expect(defaultShell('linux', { SHELL: '/usr/bin/zsh' }, '/bin/bash')).toBe('/usr/bin/zsh')
+function createEnvService(options: { platform: Platform; baseEnv: Env }): EnvironmentService {
+  return new EnvironmentService({
+    platform: options.platform,
+    nodeRuntime: { command: process.execPath, env: {} },
+    baseEnv: options.baseEnv,
+    resolve: async ({ baseEnv }) => ({
+      env: baseEnv,
+      source: 'inherited',
+      shell: null,
+      durationMs: 0,
+      warning: null,
+    }),
+    probe: async () => ({ nodeVersion: null, npmPath: null, nodePath: null }),
   })
+}
 
-  it('falls back to the passwd login shell before /bin/sh when SHELL is missing', () => {
-    expect(defaultShell('linux', {}, '/bin/bash')).toBe('/bin/bash')
-    expect(defaultShell('darwin', {}, '/bin/bash')).toBe('/bin/bash')
-  })
-
-  it('ignores non-interactive or relative user shells and falls back to platform defaults', () => {
-    expect(defaultShell('linux', {}, '/usr/sbin/nologin')).toBe('/bin/sh')
-    expect(defaultShell('linux', {}, '/bin/false')).toBe('/bin/sh')
-    expect(defaultShell('linux', {}, 'bash')).toBe('/bin/sh')
-    expect(defaultShell('linux', {}, null)).toBe('/bin/sh')
-    expect(defaultShell('darwin', {}, null)).toBe('/bin/zsh')
-  })
-})
-
-describe('mergeLoopbackNoProxy', () => {
-  it('补全缺失的回环地址并去重保留用户原有项顺序', () => {
-    expect(mergeLoopbackNoProxy('')).toBe('localhost,127.0.0.1,::1')
-    expect(mergeLoopbackNoProxy('.corp.local, 10.0.0.0/8')).toBe(
-      '.corp.local,10.0.0.0/8,localhost,127.0.0.1,::1',
-    )
-    expect(mergeLoopbackNoProxy('LOCALHOST, .corp.local, 127.0.0.1, .CORP.LOCAL')).toBe(
-      'localhost,.corp.local,127.0.0.1,::1',
-    )
-  })
-
-  it('规范化 Windows 分号分隔、换行与 <local> 标记', () => {
-    expect(mergeLoopbackNoProxy('<local>')).toBe('<local>,localhost,127.0.0.1,::1')
-    expect(mergeLoopbackNoProxy('10.*; *.corp.local; <LOCAL>; ; 127.0.0.1\n::1')).toBe(
-      '10.*,*.corp.local,<local>,127.0.0.1,::1,localhost',
-    )
-  })
-})
-
-describe('applyProxy 与 ensureLoopbackNoProxy', () => {
-  it('无代理变量时不注入 NO_PROXY', () => {
-    const base = { PATH: '/usr/bin', HTTP_PROXY: '   ' }
-    expect(applyProxy(base, { mode: 'environment' }, 'darwin')).toBe(base)
-    expect(applyProxy(base, { mode: 'environment' }, 'win32')).toBe(base)
-    expect(ensureLoopbackNoProxy({ PATH: 'C:\\Windows' }, 'win32')).toEqual({
-      PATH: 'C:\\Windows',
+describe('stripProxyEnv and loopback NO_PROXY helpers', () => {
+  it('strips HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY in every letter case', () => {
+    const cleaned = stripProxyEnv({
+      PATH: '/usr/bin',
+      HOME: '/Users/alice',
+      HTTP_PROXY: 'http://a:1',
+      http_proxy: 'http://a:1',
+      HTTPS_PROXY: 'http://b:2',
+      https_proxy: 'http://b:2',
+      ALL_PROXY: 'socks5://c:3',
+      all_proxy: 'socks5://c:3',
+      NO_PROXY: '.corp',
+      no_proxy: '.corp',
+      Http_Proxy: 'http://mixed:4',
+      No_Proxy: 'mixed.local',
+      CUSTOM_VAR: 'keep',
+    })
+    expect(cleaned).toEqual({
+      PATH: '/usr/bin',
+      HOME: '/Users/alice',
+      CUSTOM_VAR: 'keep',
     })
   })
 
-  it('自定义代理模式下强制合并回环 NO_PROXY，POSIX 双写大小写，Windows 仅写大写并去重旧键', () => {
-    const posix = applyProxy(
-      { http_proxy: 'http://old:1', no_proxy: '.old.local', KEEP: '1' },
-      { mode: 'custom', url: 'http://127.0.0.1:7890', noProxy: '.corp.local; <local>' },
+  it('merges user NO_PROXY lists with localhost, 127.0.0.1, and ::1 without duplicates', () => {
+    expect(mergeLoopbackNoProxy('')).toBe('localhost,127.0.0.1,::1')
+    expect(mergeLoopbackNoProxy('.internal; LOCALHOST\n10.0.0.0/8, <LOCAL>')).toBe(
+      '.internal,localhost,10.0.0.0/8,<local>,127.0.0.1,::1',
+    )
+  })
+
+  it('adds loopback NO_PROXY only when an active proxy variable exists', () => {
+    const clean = { PATH: '/usr/bin' }
+    expect(ensureLoopbackNoProxy(clean, 'darwin')).toBe(clean)
+
+    const withPosix = ensureLoopbackNoProxy(
+      { PATH: '/usr/bin', https_proxy: 'http://127.0.0.1:7890', no_proxy: '.corp' },
       'darwin',
     )
-    expect(posix).toEqual({
-      KEEP: '1',
-      HTTP_PROXY: 'http://127.0.0.1:7890',
-      http_proxy: 'http://127.0.0.1:7890',
-      HTTPS_PROXY: 'http://127.0.0.1:7890',
-      https_proxy: 'http://127.0.0.1:7890',
-      NO_PROXY: '.corp.local,<local>,localhost,127.0.0.1,::1',
-      no_proxy: '.corp.local,<local>,localhost,127.0.0.1,::1',
-    })
+    expect(withPosix.NO_PROXY).toBe('.corp,localhost,127.0.0.1,::1')
+    expect(withPosix.no_proxy).toBe('.corp,localhost,127.0.0.1,::1')
 
-    const win = applyProxy(
-      { Http_Proxy: 'http://old:1', No_Proxy: '<local>', no_proxy: 'old.local', KEEP: '1' },
-      { mode: 'custom', url: 'socks5://127.0.0.1:1080', noProxy: '' },
+    const withWin = ensureLoopbackNoProxy(
+      { PATH: 'C:\\Windows', https_proxy: 'http://127.0.0.1:7890', no_proxy: '.corp' },
       'win32',
     )
+    expect(withWin.NO_PROXY).toBe('.corp,localhost,127.0.0.1,::1')
+    expect('no_proxy' in withWin).toBe(false)
+  })
+})
+
+describe('applyAgentProxy (#3108)', () => {
+  const baseWithOsProxy: Env = {
+    PATH: '/usr/bin',
+    HTTP_PROXY: 'http://os-proxy:8080',
+    http_proxy: 'http://os-proxy:8080',
+    HTTPS_PROXY: 'http://os-proxy:8080',
+    https_proxy: 'http://os-proxy:8080',
+    ALL_PROXY: 'socks5://os-proxy:1080',
+    all_proxy: 'socks5://os-proxy:1080',
+    NO_PROXY: '.os.local',
+    no_proxy: '.os.local',
+    Http_Proxy: 'http://mixed-os:8080',
+  }
+
+  const globalCustom: ProxySettings = {
+    mode: 'custom',
+    url: 'http://global-proxy:8888',
+    noProxy: '.global.local',
+  }
+
+  it('follows global environment or custom proxy when override is absent or follow', () => {
+    for (const override of [undefined, { mode: 'follow' } as AgentProxySettings]) {
+      const envInherited = applyAgentProxy(
+        baseWithOsProxy,
+        { mode: 'environment' },
+        override,
+        'darwin',
+      )
+      expect(envInherited).toEqual(applyProxy(baseWithOsProxy, { mode: 'environment' }, 'darwin'))
+      expect(envInherited.HTTPS_PROXY).toBe('http://os-proxy:8080')
+      expect(envInherited.NO_PROXY).toBe('.os.local,localhost,127.0.0.1,::1')
+
+      const envGlobalCustom = applyAgentProxy(baseWithOsProxy, globalCustom, override, 'darwin')
+      expect(envGlobalCustom).toEqual(applyProxy(baseWithOsProxy, globalCustom, 'darwin'))
+      expect(envGlobalCustom.HTTP_PROXY).toBe('http://global-proxy:8888')
+      expect(envGlobalCustom.HTTPS_PROXY).toBe('http://global-proxy:8888')
+      expect(envGlobalCustom.http_proxy).toBe('http://global-proxy:8888')
+      expect(envGlobalCustom.https_proxy).toBe('http://global-proxy:8888')
+      expect(envGlobalCustom.ALL_PROXY).toBeUndefined()
+      expect(envGlobalCustom.all_proxy).toBeUndefined()
+      expect(envGlobalCustom.NO_PROXY).toBe('.global.local,localhost,127.0.0.1,::1')
+      expect(envGlobalCustom.no_proxy).toBe('.global.local,localhost,127.0.0.1,::1')
+    }
+  })
+
+  it('strips all proxy environment variables in direct mode even when global or OS proxy is set', () => {
+    for (const globalProxy of [{ mode: 'environment' } as ProxySettings, globalCustom]) {
+      for (const platform of ['darwin', 'linux', 'win32'] as const) {
+        const direct = applyAgentProxy(baseWithOsProxy, globalProxy, { mode: 'direct' }, platform)
+        expect(direct).toEqual({ PATH: '/usr/bin' })
+        for (const key of Object.keys(direct)) {
+          expect(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']).not.toContain(
+            key.toUpperCase(),
+          )
+        }
+      }
+    }
+  })
+
+  it('applies custom HTTP proxy with both upper/lower keys on POSIX and uppercase-only on Windows', () => {
+    const custom: AgentProxySettings = {
+      mode: 'custom',
+      url: '  http://agent-proxy:7890  ',
+      noProxy: '  .cn, .deepseek.com  ',
+    }
+
+    const mac = applyAgentProxy(baseWithOsProxy, globalCustom, custom, 'darwin')
+    expect(mac).toEqual({
+      PATH: '/usr/bin',
+      HTTP_PROXY: 'http://agent-proxy:7890',
+      http_proxy: 'http://agent-proxy:7890',
+      HTTPS_PROXY: 'http://agent-proxy:7890',
+      https_proxy: 'http://agent-proxy:7890',
+      NO_PROXY: '.cn,.deepseek.com,localhost,127.0.0.1,::1',
+      no_proxy: '.cn,.deepseek.com,localhost,127.0.0.1,::1',
+    })
+
+    const win = applyAgentProxy(baseWithOsProxy, globalCustom, custom, 'win32')
     expect(win).toEqual({
-      KEEP: '1',
+      PATH: '/usr/bin',
+      HTTP_PROXY: 'http://agent-proxy:7890',
+      HTTPS_PROXY: 'http://agent-proxy:7890',
+      NO_PROXY: '.cn,.deepseek.com,localhost,127.0.0.1,::1',
+    })
+  })
+
+  it('sets ALL_PROXY (and lowercase on POSIX) for custom SOCKS proxies with loopback NO_PROXY', () => {
+    const socks: AgentProxySettings = {
+      mode: 'custom',
+      url: 'socks5://127.0.0.1:1080',
+      noProxy: '',
+    }
+
+    const linux = applyAgentProxy(baseWithOsProxy, globalCustom, socks, 'linux')
+    expect(linux).toEqual({
+      PATH: '/usr/bin',
+      HTTP_PROXY: 'socks5://127.0.0.1:1080',
+      http_proxy: 'socks5://127.0.0.1:1080',
+      HTTPS_PROXY: 'socks5://127.0.0.1:1080',
+      https_proxy: 'socks5://127.0.0.1:1080',
+      ALL_PROXY: 'socks5://127.0.0.1:1080',
+      all_proxy: 'socks5://127.0.0.1:1080',
+      NO_PROXY: 'localhost,127.0.0.1,::1',
+      no_proxy: 'localhost,127.0.0.1,::1',
+    })
+
+    const win = applyAgentProxy(baseWithOsProxy, globalCustom, socks, 'win32')
+    expect(win).toEqual({
+      PATH: '/usr/bin',
       HTTP_PROXY: 'socks5://127.0.0.1:1080',
       HTTPS_PROXY: 'socks5://127.0.0.1:1080',
       ALL_PROXY: 'socks5://127.0.0.1:1080',
       NO_PROXY: 'localhost,127.0.0.1,::1',
     })
-    expect(Object.keys(win).filter((key) => key.toUpperCase() === 'NO_PROXY')).toEqual(['NO_PROXY'])
+  })
+})
+
+describe('EnvironmentService per-agent proxy isolation (#3108)', () => {
+  it('isolates per-agent proxy overrides from global agentEnv() and other agents', async () => {
+    const service = createEnvService({
+      platform: 'darwin',
+      baseEnv: {
+        PATH: '/usr/bin',
+        HTTP_PROXY: 'http://shell-proxy:8080',
+        https_proxy: 'http://shell-proxy:8080',
+      },
+    })
+    await service.ready()
+    service.setProxy({
+      mode: 'custom',
+      url: 'http://global-proxy:7890',
+      noProxy: '.corp.local',
+    })
+    service.setConfigFolders({
+      'claude-code': { variable: 'CLAUDE_CONFIG_DIR', path: '/tmp/claude-default' },
+      'claude-code~work': { variable: 'CLAUDE_CONFIG_DIR', path: '/tmp/claude-work' },
+    })
+    service.setAgentProxies({
+      deepseek: { mode: 'direct' },
+      'claude-code~work': {
+        mode: 'custom',
+        url: 'socks5://127.0.0.1:10808',
+        noProxy: '.work.internal',
+      },
+    })
+
+    // Global agentEnv() (used by git, npx, harness installs/updates, Kettu) stays on global proxy.
+    const globalEnv = service.agentEnv()
+    expect(globalEnv.HTTPS_PROXY).toBe('http://global-proxy:7890')
+    expect(globalEnv.ALL_PROXY).toBeUndefined()
+    expect(globalEnv.NO_PROXY).toBe('.corp.local,localhost,127.0.0.1,::1')
+    expect(globalEnv.CLAUDE_CONFIG_DIR).toBeUndefined()
+
+    // Agent without override follows global proxy and gets its own config folder.
+    const defaultClaude = service.agentEnv('claude-code')
+    expect(defaultClaude.HTTPS_PROXY).toBe('http://global-proxy:7890')
+    expect(defaultClaude.https_proxy).toBe('http://global-proxy:7890')
+    expect(defaultClaude.NO_PROXY).toBe('.corp.local,localhost,127.0.0.1,::1')
+    expect(defaultClaude.CLAUDE_CONFIG_DIR).toBe('/tmp/claude-default')
+
+    // Direct agent has all proxy variables removed even though both shell and global have proxies.
+    const directDeepSeek = service.agentEnv('deepseek')
+    expect(directDeepSeek.HTTP_PROXY).toBeUndefined()
+    expect(directDeepSeek.http_proxy).toBeUndefined()
+    expect(directDeepSeek.HTTPS_PROXY).toBeUndefined()
+    expect(directDeepSeek.https_proxy).toBeUndefined()
+    expect(directDeepSeek.ALL_PROXY).toBeUndefined()
+    expect(directDeepSeek.NO_PROXY).toBeUndefined()
+    expect(directDeepSeek.PATH).toBe('/usr/bin')
+
+    // Added instance uses its own SOCKS5 proxy + its own config folder without touching default claude-code.
+    const workClaude = service.agentEnv('claude-code~work')
+    expect(workClaude.HTTP_PROXY).toBe('socks5://127.0.0.1:10808')
+    expect(workClaude.HTTPS_PROXY).toBe('socks5://127.0.0.1:10808')
+    expect(workClaude.ALL_PROXY).toBe('socks5://127.0.0.1:10808')
+    expect(workClaude.all_proxy).toBe('socks5://127.0.0.1:10808')
+    expect(workClaude.NO_PROXY).toBe('.work.internal,localhost,127.0.0.1,::1')
+    expect(workClaude.CLAUDE_CONFIG_DIR).toBe('/tmp/claude-work')
+
+    // Updating overrides live switches deepseek back to following global immediately.
+    service.setAgentProxies({
+      'claude-code~work': { mode: 'direct' },
+    })
+    expect(service.agentEnv('deepseek').HTTPS_PROXY).toBe('http://global-proxy:7890')
+    expect(service.agentEnv('claude-code~work').HTTPS_PROXY).toBeUndefined()
+    expect(service.agentEnv('claude-code~work').CLAUDE_CONFIG_DIR).toBe('/tmp/claude-work')
+  })
+})
+
+describe('proxy off mode and automatic ownRelay NO_PROXY bypass (#5159)', () => {
+  it('extracts normalized hostnames and IPs for NO_PROXY from relay URLs', () => {
+    expect(extractNoProxyHost('https://relay.example.com:8443/v1')).toBe('relay.example.com')
+    expect(extractNoProxyHost('https://RELAY.EXAMPLE.COM./')).toBe('relay.example.com')
+    expect(extractNoProxyHost('https://10.20.30.40:4443')).toBe('10.20.30.40')
+    expect(extractNoProxyHost('https://[FD00::1]:8443')).toBe('fd00::1')
+    expect(extractNoProxyHost('')).toBeNull()
+    expect(extractNoProxyHost('not-a-url')).toBeNull()
+    expect(extractNoProxyHost(null)).toBeNull()
   })
 
-  it('继承系统代理（任意大小写 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY）时自动补全回环 NO_PROXY', () => {
-    // Windows 下继承混合大小写代理且原有 NO_PROXY 仅为 <local> 或分号分隔。
+  it('strips all proxy variables when global proxy mode is off', () => {
+    const base: Env = {
+      PATH: '/usr/bin',
+      HTTP_PROXY: 'http://127.0.0.1:7897',
+      https_proxy: 'http://127.0.0.1:7897',
+      ALL_PROXY: 'socks5://127.0.0.1:7897',
+      NO_PROXY: '.corp.local',
+    }
+    expect(
+      applyProxy(base, { mode: 'off' }, 'linux', { ownRelayUrl: 'https://relay.internal:4443' }),
+    ).toEqual({ PATH: '/usr/bin' })
+    expect(
+      applyAgentProxy(base, { mode: 'off' }, { mode: 'follow' }, 'linux', {
+        ownRelayUrl: 'https://relay.internal:4443',
+      }),
+    ).toEqual({ PATH: '/usr/bin' })
+  })
+
+  it('merges ownRelay host into NO_PROXY without duplicating or clobbering user entries', () => {
+    const custom: ProxySettings = {
+      mode: 'custom',
+      url: 'http://127.0.0.1:7897',
+      noProxy: '.corp.local, 10.0.0.0/8',
+    }
+    const linux = applyProxy({ PATH: '/usr/bin' }, custom, 'linux', {
+      ownRelayUrl: 'https://relay.selfhosted.io:4443',
+    })
+    expect(linux.NO_PROXY).toBe(
+      '.corp.local,10.0.0.0/8,localhost,127.0.0.1,::1,relay.selfhosted.io',
+    )
+    expect(linux.no_proxy).toBe(linux.NO_PROXY)
+
+    // Already present (different case): no duplicate added, user casing preserved.
+    const deduped = applyProxy(
+      { PATH: '/usr/bin' },
+      { mode: 'custom', url: 'http://127.0.0.1:7897', noProxy: 'Relay.SelfHosted.IO,.corp.local' },
+      'linux',
+      { ownRelayUrl: 'https://relay.selfhosted.io:4443' },
+    )
+    expect(deduped.NO_PROXY).toBe('Relay.SelfHosted.IO,.corp.local,localhost,127.0.0.1,::1')
+
+    // Environment mode with active proxy also merges IPv6 ownRelay host (uppercase-only on Windows).
     const win = applyProxy(
-      {
-        Http_Proxy: 'http://127.0.0.1:7897',
-        No_Proxy: '<local>;*.internal.corp',
-        no_proxy: '10.0.0.0/8',
-      },
+      { PATH: 'C:\\Windows', HTTPS_PROXY: 'http://proxy.corp:8080', no_proxy: '.internal' },
       { mode: 'environment' },
       'win32',
+      { ownRelayUrl: 'https://[fd00::42]:4443' },
     )
-    expect(win).toEqual({
-      Http_Proxy: 'http://127.0.0.1:7897',
-      NO_PROXY: '10.0.0.0/8,<local>,*.internal.corp,localhost,127.0.0.1,::1',
-    })
-    expect(Object.keys(win).filter((key) => key.toUpperCase() === 'NO_PROXY')).toEqual(['NO_PROXY'])
+    expect(win.NO_PROXY).toBe('.internal,localhost,127.0.0.1,::1,fd00::42')
+    expect('no_proxy' in win).toBe(false)
 
-    // POSIX 下继承小写 all_proxy 且原 NO_PROXY 与 no_proxy 各有不同绕过项。
-    const linux = applyProxy(
-      {
-        all_proxy: 'socks5://127.0.0.1:10808',
-        NO_PROXY: '.corp.local',
-        no_proxy: '.dev.local,.corp.local',
-      },
-      { mode: 'environment' },
-      'linux',
-    )
-    expect(linux).toEqual({
-      all_proxy: 'socks5://127.0.0.1:10808',
-      NO_PROXY: '.corp.local,.dev.local,localhost,127.0.0.1,::1',
-      no_proxy: '.corp.local,.dev.local,localhost,127.0.0.1,::1',
-    })
+    // No active proxy in environment mode: leaves env untouched.
+    const clean: Env = { PATH: '/usr/bin' }
+    expect(
+      applyProxy(clean, { mode: 'environment' }, 'linux', {
+        ownRelayUrl: 'https://relay.selfhosted.io:4443',
+      }),
+    ).toBe(clean)
   })
 
-  it('EnvironmentService.agentEnv 在所有 Agent 环境下均补全回环 NO_PROXY', () => {
-    const winService = new EnvironmentService({
-      platform: 'win32',
-      nodeRuntime: { command: 'C:\\Kettu\\Kettu.exe', env: {} },
-      baseEnv: {
-        HTTPS_PROXY: 'http://127.0.0.1:7890',
-        no_proxy: '<local>;*.corp.local',
-      },
+  it('propagates ownRelayUrl through EnvironmentService to global and per-agent environments', async () => {
+    const service = createEnvService({
+      platform: 'linux',
+      baseEnv: { PATH: '/usr/bin' },
     })
-    const winEnv = winService.agentEnv('codex')
-    expect(winEnv.NO_PROXY).toBe('<local>,*.corp.local,localhost,127.0.0.1,::1')
-    expect(winEnv.no_proxy).toBeUndefined()
+    await service.ready()
+    service.setProxy({
+      mode: 'custom',
+      url: 'http://127.0.0.1:7897',
+      noProxy: '.corp.local',
+    })
+    service.setOwnRelayUrl('https://10.20.30.40:4443')
+    service.setAgentProxies({
+      deepseek: { mode: 'direct' },
+      'claude-code': { mode: 'custom', url: 'http://127.0.0.1:9000', noProxy: '.ai.local' },
+    })
 
-    const macService = new EnvironmentService({
-      platform: 'darwin',
-      nodeRuntime: { command: '/usr/local/bin/node', env: {} },
-      baseEnv: {},
-    })
-    macService.setProxy({ mode: 'custom', url: 'http://127.0.0.1:7890', noProxy: '' })
-    const macEnv = macService.agentEnv('codex')
-    expect(macEnv.NO_PROXY).toBe('localhost,127.0.0.1,::1')
-    expect(macEnv.no_proxy).toBe('localhost,127.0.0.1,::1')
+    expect(service.agentEnv().NO_PROXY).toBe('.corp.local,localhost,127.0.0.1,::1,10.20.30.40')
+    expect(service.agentEnv('claude-code').NO_PROXY).toBe(
+      '.ai.local,localhost,127.0.0.1,::1,10.20.30.40',
+    )
+    expect(service.agentEnv('deepseek').NO_PROXY).toBeUndefined()
+
+    service.setOwnRelayUrl(null)
+    expect(service.agentEnv().NO_PROXY).toBe('.corp.local,localhost,127.0.0.1,::1')
   })
 })

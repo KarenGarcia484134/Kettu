@@ -80,6 +80,35 @@ export type ThreadStatus =
   | { type: 'systemError' }
   | { type: 'active'; activeFlags: string[] }
 
+export interface SubAgentThreadSpawnSource {
+  parent_thread_id?: string | null
+  parentThreadId?: string | null
+  depth?: number
+  agent_path?: string | null
+  agentPath?: string | null
+  agent_nickname?: string | null
+  agentNickname?: string | null
+  agent_role?: string | null
+  agentRole?: string | null
+}
+
+export type SubAgentSource =
+  | string
+  | {
+      thread_spawn?: SubAgentThreadSpawnSource | null
+      threadSpawn?: SubAgentThreadSpawnSource | null
+      other?: string | null
+    }
+
+export type ThreadSessionSource =
+  | ThreadSourceKind
+  | {
+      custom?: string
+      subAgent?: SubAgentSource | null
+      sub_agent?: SubAgentSource | null
+      [key: string]: unknown
+    }
+
 export interface Thread {
   id: string
   /** Set for a subagent's thread. */
@@ -100,6 +129,8 @@ export interface Thread {
   agentNickname: string | null
   agentRole: string | null
   name: string | null
+  title?: string | null
+  source?: ThreadSessionSource | null
   turns: Turn[]
 }
 
@@ -156,6 +187,7 @@ export type ThreadSourceKind = 'cli' | 'vscode' | 'exec' | 'appServer' | 'unknow
 export interface ThreadListParams {
   cursor?: string | null
   limit?: number | null
+  modelProviders?: string[] | null
   sourceKinds?: ThreadSourceKind[] | null
   cwd?: string | string[] | null
 }
@@ -467,8 +499,30 @@ export type AuthMode = string
 
 export interface RateLimitWindow {
   usedPercent: number
-  windowDurationMins: number | null
+  windowDurationMins?: number | null
   /** Unix seconds. */
+  resetsAt?: number | null
+}
+
+export interface CreditsSnapshot {
+  hasCredits: boolean
+  unlimited: boolean
+  /** 剩余信用点数/余额字符串（如 `"766.76"`），无余额或无限额时可能为 `null`。 */
+  balance: string | null
+  /** `/backend-api/wham/usage` 返回的超额耗尽标记（可选）。 */
+  overageLimitReached?: boolean | null
+}
+
+export interface SpendControlLimitSnapshot {
+  /** 消费限额单位（`"usd"` / `"credit"`），旧版 app-server 可能省略。 */
+  unit?: string | null
+  /** 当前周期限额上限字符串（如 `"5682.00"` 或 `"250000"`）。 */
+  limit: string
+  /** 当前周期已用额度字符串（如 `"958.26"`）。 */
+  used: string
+  /** 剩余百分比（0-100）。 */
+  remainingPercent: number
+  /** 重置时间戳（Unix 秒）。 */
   resetsAt: number | null
 }
 
@@ -479,6 +533,18 @@ export interface RateLimitSnapshot {
   planType?: PlanType | null
   primary: RateLimitWindow | null
   secondary: RateLimitWindow | null
+  /** 账号信用点数与余额快照（企业版或加购额度账号返回）。 */
+  credits?: CreditsSnapshot | null
+  /** 企业版个人/工作空间消费上限快照（如每月美元或积分限额）。 */
+  individualLimit?: SpendControlLimitSnapshot | null
+  /** 后端上报的消费上限触达状态。 */
+  spendControlReached?: boolean | null
+  /** 后端上报的限额触达类型（如 `workspace_member_usage_limit_reached`）。 */
+  rateLimitReachedType?: string | null
+  /** `/backend-api/wham/usage` 返回的速率限额是否允许继续请求（可选）。 */
+  allowed?: boolean | null
+  /** `/backend-api/wham/usage` 返回的速率限额是否已触达（可选）。 */
+  limitReached?: boolean | null
 }
 
 export interface GetAccountRateLimitsResponse {

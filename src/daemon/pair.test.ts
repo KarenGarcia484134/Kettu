@@ -16,6 +16,7 @@ import {
 import { changePort } from './direct'
 import { pairDevice, terminalQr } from './pair'
 import { terminalQuestions } from './questions'
+import { runRequestCommand } from './requests'
 
 const cleanups: (() => Promise<void>)[] = []
 
@@ -55,6 +56,7 @@ async function startControl(overrides: Partial<ControlHandlers>): Promise<string
   }
   const handlers: ControlHandlers = {
     status: stub,
+    'busy.get': stub,
     'host.socket': stub,
     'devices.list': stub,
     'devices.remove': stub,
@@ -68,6 +70,8 @@ async function startControl(overrides: Partial<ControlHandlers>): Promise<string
     'direct.add': stub,
     'direct.remove': stub,
     'direct.web': stub,
+    'web-admin.get': stub,
+    'web-admin.set': stub,
     'terminal.get': stub,
     'terminal.set': stub,
     'relay.get': stub,
@@ -87,6 +91,19 @@ async function startControl(overrides: Partial<ControlHandlers>): Promise<string
     'mcp.external.get': stub,
     'mcp.external.set': stub,
     'mcp.external.rotateToken': stub,
+    'sync.status': stub,
+    'sync.init': stub,
+    'sync.restore': stub,
+    'sync.handoff': stub,
+    'sync.now': stub,
+    'sync.setEnabled': stub,
+    'sync.setDomain': stub,
+    'sync.setBackend': stub,
+    'sync.setAutoTrustHandoff': stub,
+    'sync.setRequireExecutableGate': stub,
+    'sync.reset': stub,
+    'proxy.get': stub,
+    'proxy.set': stub,
     ...overrides,
   }
   const server = await serveControl(socketPath, handlers, () => {})
@@ -131,15 +148,18 @@ describe('kettu pair 与 direct port 的 -y/--yes 参数解析', () => {
   it('拒绝其他命令传入 -y/--yes 以及重复或带值写法，并更新帮助文案', () => {
     expect(parseCommand(['status', '-y'])).toEqual({
       kind: 'usage',
-      message: "'-y' is only for kettu pair and kettu direct port",
+      message:
+        "'-y' is only for kettu pair, kettu direct port, kettu restart, kettu update and kettu sync reset",
     })
     expect(parseCommand(['direct', '--yes'])).toEqual({
       kind: 'usage',
-      message: "'--yes' is only for kettu pair and kettu direct port",
+      message:
+        "'--yes' is only for kettu pair, kettu direct port, kettu restart, kettu update and kettu sync reset",
     })
     expect(parseCommand(['requests', '--watch', '--yes'])).toEqual({
       kind: 'usage',
-      message: "'--yes' is only for kettu pair and kettu direct port",
+      message:
+        "'--yes' is only for kettu pair, kettu direct port, kettu restart, kettu update and kettu sync reset",
     })
     expect(parseCommand(['pair', '--yes=true']).kind).toBe('usage')
     expect(parseCommand(['pair', '-y', '--yes']).kind).toBe('usage')
@@ -622,5 +642,86 @@ describe('changePort 原有 -y/--yes 行为回归保护', () => {
     expect(codeWithYes).toBe(0)
     expect(ask).not.toHaveBeenCalled()
     expect(portCalls).toEqual([5555])
+  })
+})
+
+describe('runRequestCommand (#4978)', () => {
+  it('allows re-running requests add <name> to correct the device name while waiting for confirmation', async () => {
+    let added = false
+    let addedName: string | undefined
+    const answers: { requestId: number; add: boolean; name: string }[] = []
+
+    const socketPath = await startControl({
+      'requests.get': async () => ({
+        event: {
+          requestId: 19,
+          request: {
+            state: 'confirm',
+            code: '654321',
+            startedAt: 0,
+            expiresAt: 120_000,
+            deviceConfirmed: false,
+            transcript: { hash: 'a', hostNonce: 'b', deviceNonce: 'c' },
+            device: sampleDevice({ name: 'MacBook Air' }),
+          },
+        },
+        added,
+        ...(addedName ? { addedName } : {}),
+      }),
+      'requests.answer': async (params) => {
+        answers.push(params)
+        if (params.add) {
+          added = true
+          addedName = params.name
+        }
+        return null
+      },
+    })
+
+    const out1: string[] = []
+    expect(
+      await runRequestCommand(socketPath, { kind: 'requests-add', name: 'WrongName' }, (t) =>
+        out1.push(t),
+      ),
+    ).toBe(0)
+    expect(out1.join('')).toContain('WrongName is added once its user confirms the code.')
+
+    const reportOut: string[] = []
+    expect(
+      await runRequestCommand(
+        socketPath,
+        { kind: 'requests' },
+        (t) => reportOut.push(t),
+        () => 1000,
+      ),
+    ).toBe(0)
+    expect(reportOut.join('')).toContain('Added as WrongName, waiting for MacBook Air')
+    expect(reportOut.join('')).toContain('kettu requests add <name>')
+
+    // Re-running `kettu requests add` without a name keeps the report and exits 1.
+    const noNameOut: string[] = []
+    expect(
+      await runRequestCommand(
+        socketPath,
+        { kind: 'requests-add', name: null },
+        (t) => noNameOut.push(t),
+        () => 1000,
+      ),
+    ).toBe(1)
+
+    // Re-running `kettu requests add <corrected>` updates the pending name.
+    const out2: string[] = []
+    expect(
+      await runRequestCommand(socketPath, { kind: 'requests-add', name: '  CorrectName  ' }, (t) =>
+        out2.push(t),
+      ),
+    ).toBe(0)
+    expect(out2.join('')).toContain(
+      'Updated name to CorrectName; waiting for MacBook Air to confirm the code.',
+    )
+    expect(answers).toEqual([
+      { requestId: 19, add: true, name: 'WrongName' },
+      { requestId: 19, add: true, name: 'CorrectName' },
+    ])
   })
 })

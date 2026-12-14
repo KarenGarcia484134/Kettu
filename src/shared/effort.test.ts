@@ -1,40 +1,63 @@
 import { describe, expect, it } from 'vitest'
-import { carriedEffort, carriedLevel } from './effort'
 import type { ConfigOption } from './thread'
+import { carriedEffort, loweredEffort, loweredLevel, lowestEffort } from './effort'
 
-const level = (values: string[], value = values[0]!): ConfigOption => ({
-  id: 'thought_level',
-  name: 'Thinking Level',
-  category: 'thought_level',
-  type: 'select',
-  value,
-  choices: values.map((v) => ({ value: v, name: v })),
-})
+function effortOption(
+  value: string,
+  values: readonly string[],
+  id = 'thought_level',
+): ConfigOption {
+  return {
+    id,
+    name: 'Thinking',
+    category: 'thought_level',
+    type: 'select',
+    value,
+    choices: values.map((choice) => ({ value: choice, name: choice })),
+  }
+}
 
-describe('the effort a model change carries', () => {
-  it('keeps an effort the new model offers', () => {
-    expect(carriedEffort(['low', 'medium', 'high'], 'medium')).toBe('medium')
+describe('effort selection helpers', () => {
+  it('picks the lowest ranked effort offered across Codex, Pi and OpenCode conventions', () => {
+    expect(lowestEffort(['high', 'medium', 'low', 'none'])).toBe('none')
+    expect(lowestEffort(['high', 'medium', 'low', 'off'])).toBe('off')
+    expect(lowestEffort(['high', 'medium', 'low', 'minimal'])).toBe('minimal')
+    expect(lowestEffort(['xhigh', 'high', 'medium', 'low'])).toBe('low')
+    expect(lowestEffort(['high', 'medium'])).toBe('medium')
+    expect(lowestEffort(['default', 'custom'])).toBeNull()
+    expect(lowestEffort([])).toBeNull()
   })
 
-  it('moves an effort the new model lacks to the nearest lower level it offers', () => {
-    expect(carriedEffort(['low', 'medium', 'high'], 'xhigh')).toBe('high')
-    expect(carriedEffort(['low', 'high'], 'max')).toBe('high')
-    expect(carriedEffort(['low', 'medium', 'high', 'xhigh'], 'ultra')).toBe('xhigh')
-    expect(carriedEffort(['minimal', 'high'], 'medium')).toBe('minimal')
-    // The order is the levels', not the list's.
-    expect(carriedEffort(['high', 'low', 'medium'], 'xhigh')).toBe('high')
+  it('lowers thinking effort for lightweight forks without raising already-low or default levels', () => {
+    // Codex and Pi ranked choices.
+    expect(loweredEffort(['none', 'low', 'medium', 'high'], 'high')).toBe('none')
+    expect(loweredEffort(['off', 'minimal', 'low', 'medium', 'high'], 'high')).toBe('off')
+    expect(loweredEffort(['minimal', 'low', 'medium', 'high'], 'xhigh')).toBe('minimal')
+    expect(loweredEffort(['low', 'medium', 'high', 'xhigh'], 'high')).toBe('low')
+    expect(loweredEffort(['low', 'medium', 'high'], 'low')).toBeNull()
+    expect(loweredEffort(['medium', 'high'], 'high')).toBe('medium')
+    expect(loweredEffort(['medium', 'high'], 'medium')).toBeNull()
+    expect(loweredEffort(['medium', 'high'], 'low')).toBeNull()
+    expect(loweredEffort(['high'], 'high')).toBeNull()
+    expect(loweredEffort(['low', 'medium', 'high'], null)).toBe('low')
+
+    // OpenCode variants with a trailing 'default' (no-variant) choice.
+    expect(loweredEffort(['low', 'high', 'default'], 'high')).toBe('low')
+    expect(loweredEffort(['low', 'high', 'default'], 'default')).toBe('low')
+    expect(loweredEffort(['low', 'high', 'default'], 'low')).toBeNull()
+    expect(loweredEffort(['medium', 'high', 'default'], 'high')).toBe('medium')
+    expect(loweredEffort(['medium', 'high', 'default'], 'medium')).toBeNull()
+    expect(loweredEffort(['medium', 'high', 'default'], 'default')).toBeNull()
+    expect(loweredEffort(['high', 'max', 'default'], 'max')).toBe('default')
+    expect(loweredEffort(['high', 'default'], 'high')).toBe('default')
+    expect(loweredEffort(['high', 'default'], 'default')).toBeNull()
   })
 
-  it("leaves the model's default when it offers nothing lower or no level is named alike", () => {
-    expect(carriedEffort(['high', 'xhigh'], 'low')).toBeNull()
-    expect(carriedEffort([], 'xhigh')).toBeNull()
-    expect(carriedEffort(['low', 'high'], 'turbo')).toBeNull()
-    expect(carriedEffort(['default', 'low'], 'default')).toBe('default')
-  })
-
-  it("reads a model's level option, and none for a model without one", () => {
-    expect(carriedLevel(level(['low', 'medium', 'high']), 'xhigh')).toBe('high')
-    expect(carriedLevel(level(['low', 'medium', 'high', 'xhigh']), 'xhigh')).toBe('xhigh')
-    expect(carriedLevel(undefined, 'xhigh')).toBeNull()
+  it('resolves loweredLevel from a ConfigOption and keeps carriedEffort intact', () => {
+    expect(loweredLevel(effortOption('high', ['off', 'minimal', 'low', 'high']))).toBe('off')
+    expect(loweredLevel(effortOption('high', ['low', 'high', 'default'], 'effort'))).toBe('low')
+    expect(loweredLevel(effortOption('low', ['low', 'high', 'default'], 'effort'))).toBeNull()
+    expect(loweredLevel(undefined)).toBeNull()
+    expect(carriedEffort(['low', 'medium'], 'high')).toBe('medium')
   })
 })

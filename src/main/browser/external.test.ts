@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { IDLE_CONTROL } from '@shared/control'
@@ -150,10 +153,28 @@ class MockChromeCdpServer {
             })
           case 'DOM.resolveNode':
             return reply({ object: { objectId: 'obj-42' } })
-          case 'Runtime.callFunctionOn':
+          case 'DOM.describeNode':
+            return reply({ node: { backendNodeId: 42 } })
+          case 'Runtime.callFunctionOn': {
+            const fn = String(params.functionDeclaration ?? '')
+            if (fn.includes("type !== 'file'")) {
+              return reply({
+                result: { value: { ok: true, viaLabel: false, multiple: true, disabled: false } },
+              })
+            }
             return reply({ result: { value: { x: 120, y: 80, covered: null, inside: true } } })
-          case 'Runtime.evaluate':
+          }
+          case 'Runtime.evaluate': {
+            const expr = String(params.expression ?? '')
+            if (expr.includes('querySelector(sel)')) {
+              return reply({
+                result: { type: 'object', subtype: 'node', objectId: 'obj-file-42' },
+              })
+            }
             return reply({ result: { type: 'string', value: 'ok' } })
+          }
+          case 'DOM.setFileInputFiles':
+            return reply({})
           default:
             return reply({})
         }
@@ -220,6 +241,7 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
   async function setup(options?: {
     readOnly?: boolean
     allowOrigins?: boolean
+    offline?: boolean
     browserSettings?: Partial<SettingsFile['browser']>
   }) {
     const server = new MockChromeCdpServer()
@@ -279,14 +301,17 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
       agentTabClosed: (sessionId) => toolsRef.current!.agentTabClosed(sessionId),
       onSessionState: vi.fn(),
       log: vi.fn(),
-      discoverPort: async () => ({
-        browserId: 'chrome',
-        browserName: 'Google Chrome',
-        port: server.port,
-        wsPath: '/devtools/browser/test-id',
-        portPath: '/tmp/DevToolsActivePort',
-        wsUrl,
-      }),
+      discoverPort: async () =>
+        options?.offline
+          ? null
+          : {
+              browserId: 'chrome',
+              browserName: 'Google Chrome',
+              port: server.port,
+              wsPath: '/devtools/browser/test-id',
+              portPath: '/tmp/DevToolsActivePort',
+              wsUrl,
+            },
     })
     cleanups.push(() => external.disconnect())
 
@@ -479,5 +504,241 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
     // 切换后应同时向旧标签下发 idle（撤销护盾）并向新选中标签下发 agent（恢复护盾）。
     expect(evals.some((e) => e.expr.includes('"kind":"idle"'))).toBe(true)
     expect(evals.some((e) => e.expr.includes('"kind":"agent"'))).toBe(true)
+  })
+
+  it('lists and switches to Chrome direct (autoconnect) via browser_targets and browser_select_target (#4814)', async () => {
+    const { tools } = await setup({ browserSettings: { defaultEngine: 'builtin' } })
+
+    const before = await tools.call(1, 's-auto', 'browser_targets', {})
+    expect('result' in before).toBe(true)
+    if (!('result' in before)) return
+    expect(before.result.value).toMatchObject({
+      engine: 'builtin',
+      defaultEngine: 'builtin',
+      isolated: false,
+      currentTarget: { id: 'builtin', engine: 'builtin' },
+      targets: [
+        expect.objectContaining({
+          id: 'autoconnect',
+          mode: 'autoconnect',
+          browserName: 'Google Chrome',
+          online: false,
+        }),
+      ],
+    })
+
+    // 首次从 builtin 切到 autoconnect 需要审批。
+    const needAllow = await tools.call(2, 's-auto', 'browser_select_target', {
+      target: 'autoconnect',
+    })
+    expect('error' in needAllow && needAllow.error.code).toBe('needs_allow')
+
+    // 审批后建立连接并切换成功。
+    const switched = await tools.call(
+      3,
+      's-auto',
+      'browser_select_target',
+      { target: 'autoconnect' },
+      '',
+      undefined,
+      undefined,
+      { allowTarget: 'autoconnect' },
+    )
+    expect('result' in switched && switched.result.value).toMatchObject({
+      switched: true,
+      engine: 'autoconnect',
+      currentTarget: { id: 'autoconnect', mode: 'autoconnect', online: true },
+    })
+
+    const after = await tools.call(4, 's-auto', 'browser_targets', {})
+    expect('result' in after && after.result.value).toMatchObject({
+      engine: 'autoconnect',
+      currentTarget: { id: 'autoconnect', online: true },
+      targets: [expect.objectContaining({ id: 'autoconnect', online: true, current: true })],
+    })
+  })
+
+  it('uploads local files over Chrome direct (autoconnect) via DOM.setFileInputFiles after approval (#4602)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-autoconnect-upload-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const localFile = path.join(dir, '合同 附件.docx')
+    await writeFile(localFile, Buffer.from('docx-binary-content'))
+
+    const { server, tools } = await setup()
+    const nav = await tools.call(1, 's-upload', 'browser_navigate', {
+      url: 'https://upload.example.com/docs',
+    })
+    expect('result' in nav).toBe(true)
+
+    const needAllow = await tools.call(2, 's-upload', 'browser_upload_file', {
+      selector: 'input[type="file"]',
+      paths: [localFile],
+    })
+    expect('error' in needAllow).toBe(true)
+    if (!('error' in needAllow)) return
+    expect(needAllow.error.code).toBe('needs_allow')
+    expect(needAllow.error.upload).toMatchObject({
+      site: 'upload.example.com',
+      url: 'https://upload.example.com/docs',
+      files: [{ name: '合同 附件.docx', size: Buffer.byteLength('docx-binary-content') }],
+    })
+    expect(server.commands.some((c) => c.method === 'DOM.setFileInputFiles')).toBe(false)
+
+    const uploaded = await tools.call(
+      3,
+      's-upload',
+      'browser_upload_file',
+      { selector: 'input[type="file"]', paths: [localFile] },
+      '',
+      undefined,
+      undefined,
+      { allowUpload: needAllow.error.upload!.id },
+    )
+    expect('result' in uploaded).toBe(true)
+    const cdpUpload = server.commands.find((c) => c.method === 'DOM.setFileInputFiles')
+    expect(cdpUpload?.params).toEqual({
+      backendNodeId: 42,
+      files: [needAllow.error.upload!.files[0]!.path],
+    })
+  })
+
+  it('transfers draft external browser mode and tabs to a created session and prunes abandoned drafts (#4907)', async () => {
+    const { external, server } = await setup({ browserSettings: { defaultEngine: 'builtin' } })
+    const draftKey = 'new-session:/Users/dev/project-ext'
+    const abandonedKey = 'new-session:/Users/dev/project-abandoned'
+
+    server.targets.set('chrome-tab-1', {
+      targetId: 'chrome-tab-1',
+      type: 'page',
+      title: 'Docs',
+      url: 'https://docs.example.com',
+    })
+
+    external.setSessionEngine(draftKey, 'autoconnect')
+    external.setSessionEngine(abandonedKey, 'autoconnect')
+    await external.shareTab(draftKey, 'chrome-tab-1', { makeActive: true })
+    external.setActiveSession({
+      sessionId: draftKey,
+      title: 'New session',
+      agentName: null,
+      readOnly: false,
+    })
+
+    expect(external.transferSession(draftKey, 'sess-real')).toBe(true)
+    expect(external.engineOf('sess-real')).toBe('autoconnect')
+    expect(external.sessionState('sess-real').tabs.map((tab) => tab.id)).toEqual(['chrome-tab-1'])
+    expect(external.engineOf(draftKey)).toBe('builtin')
+    expect(external.sessionState(draftKey).tabs).toEqual([])
+
+    // Pruning via setSessions keeps the promoted real session and drops the abandoned draft.
+    external.setSessions(['sess-real'])
+    expect(external.engineOf('sess-real')).toBe('autoconnect')
+    expect(external.engineOf(abandonedKey)).toBe('builtin')
+  })
+
+  it('opens user-clicked session links in Chrome direct, reuses matching session tabs, isolates private tabs, and falls back when offline (#4976)', async () => {
+    const offlineCtx = await setup({ offline: true })
+    await expect(offlineCtx.external.openLink('s-off', 'https://example.com')).resolves.toBe(false)
+    expect(offlineCtx.external.sessionState('s-off').tabs).toEqual([])
+
+    const { server, views, external } = await setup()
+
+    for (const bad of ['javascript:alert(1)', 'chrome://settings', 'file:///etc/passwd']) {
+      await expect(external.openLink('s-link', bad)).rejects.toThrow(/http or https/)
+    }
+
+    // First click with no linked tab connects lazily, opens a Chrome tab directly, and activates it
+    // without attaching a debugger session or invoking agent origin approval.
+    await expect(external.openLink('s-link', 'http://localhost:3000/dashboard/')).resolves.toBe(
+      true,
+    )
+    const afterFirst = external.sessionState('s-link')
+    expect(afterFirst.connected).toBe(true)
+    expect(afterFirst.tabs).toHaveLength(1)
+    expect(afterFirst.tabs[0]?.url).toBe('http://localhost:3000/dashboard/')
+    expect(afterFirst.agentTab).toBe(afterFirst.tabs[0]?.id)
+    expect(server.commands.some((c) => c.method === 'Target.attachToTarget')).toBe(false)
+    expect(views.checkOrigin).not.toHaveBeenCalled()
+
+    const firstTargetId = afterFirst.tabs[0]!.id
+    expect(
+      server.commands.some(
+        (c) => c.method === 'Target.activateTarget' && c.params.targetId === firstTargetId,
+      ),
+    ).toBe(true)
+
+    // Re-clicking the same canonical URL activates the existing session tab without creating a duplicate.
+    const createsBefore = server.commands.filter((c) => c.method === 'Target.createTarget').length
+    await expect(external.openLink('s-link', 'http://localhost:3000/dashboard')).resolves.toBe(true)
+    expect(server.commands.filter((c) => c.method === 'Target.createTarget')).toHaveLength(
+      createsBefore,
+    )
+    expect(external.sessionState('s-link').tabs).toHaveLength(1)
+
+    // Clicking a URL matching a private Chrome tab creates a fresh session tab instead of exposing
+    // the private tab, and preserves the session's existing agentTab.
+    await expect(external.openLink('s-link', 'https://mail.google.com/')).resolves.toBe(true)
+    const afterSecond = external.sessionState('s-link')
+    expect(afterSecond.tabs).toHaveLength(2)
+    expect(afterSecond.agentTab).toBe(firstTargetId)
+    expect(afterSecond.tabs.some((tab) => tab.id === 'priv-1')).toBe(false)
+  })
+
+  it('clears stale direct-connection lastError in status() when port availability changes (#4212)', async () => {
+    let available = false
+    const external = new ExternalBrowserManager({
+      env: {
+        platform: 'darwin',
+        home: '/tmp',
+        localAppData: null,
+        configHome: null,
+        programFiles: [],
+      },
+      settings: () => ({
+        ...DEFAULT_SETTINGS,
+        browser: { ...DEFAULT_SETTINGS.browser, defaultEngine: 'autoconnect' },
+      }),
+      control: () => IDLE_CONTROL,
+      isInjecting: () => false,
+      checkOrigin: async () => 'allow',
+      watchTarget: vi.fn(),
+      reattachedTarget: vi.fn(),
+      forgetTarget: vi.fn(),
+      dialogOpened: vi.fn(),
+      userTakeOver: vi.fn(),
+      userHandBack: vi.fn(),
+      userAnswerAsk: vi.fn(),
+      agentTabClosed: vi.fn(),
+      onSessionState: vi.fn(),
+      log: vi.fn(),
+      discoverPort: async () =>
+        available
+          ? {
+              browserId: 'chrome',
+              browserName: 'Google Chrome',
+              port: 9222,
+              wsPath: '/devtools/browser/test-id',
+              portPath: '/tmp/DevToolsActivePort',
+              wsUrl: 'ws://127.0.0.1:9222/devtools/browser/test-id',
+            }
+          : null,
+    })
+    cleanups.push(() => external.disconnect())
+
+    const failed = await external.testConnection()
+    expect(failed.connected).toBe(false)
+    expect(failed.port).toBeNull()
+    expect(failed.error).toContain('External Chrome is not connected')
+
+    // While DevToolsActivePort is still absent, status() keeps the current error.
+    const stillOffline = await external.status()
+    expect(stillOffline.error).toContain('External Chrome is not connected')
+
+    // Once DevToolsActivePort appears, re-probing via status() clears the stale unavailable error.
+    available = true
+    const ready = await external.status()
+    expect(ready.connected).toBe(false)
+    expect(ready.port).toBe(9222)
+    expect(ready.error).toBeNull()
   })
 })

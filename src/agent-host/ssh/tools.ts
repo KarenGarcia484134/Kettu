@@ -1,6 +1,7 @@
 // Managed SSH MCP tools for Kettu's built-in MCP server:
-//   ssh_list_servers, ssh_request_access, ssh_read_file, ssh_exec
-// All four tools are pre-allowed at agent start so Kettu's own cards are the single approval gate.
+//   ssh_list_servers, ssh_request_access, ssh_read_file, ssh_exec,
+//   ssh_list_ports, ssh_forward_port, ssh_stop_forward
+// All tools are pre-allowed at agent start so Kettu's own cards are the single approval gate.
 // Tools are exposed only when managed SSH is enabled and at least one server is configured.
 
 import { randomUUID } from 'node:crypto'
@@ -10,16 +11,24 @@ import {
   DEFAULT_SSH_EXEC_TIMEOUT_SEC,
   DEFAULT_SSH_LEASE_MINUTES,
   isLikelySecretFile,
+  isValidSshPort,
   MAX_SSH_BATCH_CONCURRENCY,
   MAX_SSH_EXEC_TIMEOUT_SEC,
+  MAX_SSH_PORT_FORWARDS_PER_SESSION,
+  MAX_SSH_PORT_NUMBER,
   MAX_SSH_READ_BYTES,
   MAX_SSH_READ_LINES,
+  MIN_SSH_LOCAL_FORWARD_PORT,
+  normalizeSshForwardRemoteHost,
   resolveSshTargets,
+  serverSignInMode,
   validateSshCommand,
+  validateSshForwardLocalPort,
   type ManagedSshServer,
   type SshAccessLevel,
   type SshAuditRecord,
   type SshLeaseDurationMinutes,
+  type SshPortForward,
   type SshSecretsPush,
   type SshVaultSnapshot,
 } from '@shared/ssh-vault'
@@ -38,13 +47,31 @@ import type {
 import type { Caller } from '../artifacts/tools'
 import { SshClientPool, SshHostKeyMismatchError, SshUnverifiedHostError } from './client-pool'
 import { evaluateSshExecPolicy, SshLeaseManager, type SshSessionMode } from './policy'
+import {
+  parseRemoteListeningPortsOutput,
+  REMOTE_PORT_PROBE_COMMAND,
+  SshPortForwardManager,
+  SshPortForwardPolicyError,
+} from './port-forward'
+import type { SystemSshTransportOptions } from './system-transport'
 
 export const SSH_LIST_SERVERS = 'ssh_list_servers'
 export const SSH_REQUEST_ACCESS = 'ssh_request_access'
 export const SSH_READ_FILE = 'ssh_read_file'
 export const SSH_EXEC = 'ssh_exec'
+export const SSH_LIST_PORTS = 'ssh_list_ports'
+export const SSH_FORWARD_PORT = 'ssh_forward_port'
+export const SSH_STOP_FORWARD = 'ssh_stop_forward'
 
-export const SSH_TOOL_NAMES = [SSH_LIST_SERVERS, SSH_REQUEST_ACCESS, SSH_READ_FILE, SSH_EXEC]
+export const SSH_TOOL_NAMES = [
+  SSH_LIST_SERVERS,
+  SSH_REQUEST_ACCESS,
+  SSH_READ_FILE,
+  SSH_EXEC,
+  SSH_LIST_PORTS,
+  SSH_FORWARD_PORT,
+  SSH_STOP_FORWARD,
+]
 
 const NAMES = new Set(SSH_TOOL_NAMES)
 
@@ -85,9 +112,10 @@ export const SSH_TOOLS: Tool[] = [
     description:
       'Requests a time-limited session access lease for one or more managed SSH servers (by alias ' +
       'or "group:<name>"). Always displays an approval card to the user. If the user has not ' +
-      'answered within ~45s, returns status "pending"; call again with the same arguments to ' +
-      "continue waiting without opening a second card. In a Bot's session, asks the user to " +
-      'grant the Bot one server instead, for this session or for good.',
+      'answered within ~20s, returns status "pending" (not yet approved or denied); call again ' +
+      'with the exact same arguments to continue waiting without opening a second card, or end ' +
+      'the turn and Kettu will keep the card open and notify you once the user responds. In a ' +
+      "Bot's session, asks the user to grant the Bot one server instead, for this session or for good.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -167,7 +195,11 @@ export const SSH_TOOLS: Tool[] = [
       'Executes a non-interactive shell command on one or more managed SSH servers (by alias or ' +
       '"group:<name>"). Requires an active "exec" lease. Production servers, high-risk commands, ' +
       'and batches over 3 servers always ask for explicit confirmation (even in Full Access) and ' +
-      'support canary-first execution with automatic circuit breaking on error.',
+      'support canary-first execution with automatic circuit breaking on error. If confirmation is ' +
+      'required and the user has not answered within ~20s, returns status "pending" (the command ' +
+      'has NOT executed yet): call again with the exact same arguments to keep waiting without ' +
+      'opening a second card, and do not skip ahead assuming it ran; if your turn ends first, ' +
+      'the approval card stays open and Kettu will notify you once the user answers.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -205,6 +237,90 @@ export const SSH_TOOLS: Tool[] = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  },
+  {
+    name: SSH_LIST_PORTS,
+    title: 'List listening TCP ports over managed SSH',
+    description:
+      'Probes active TCP LISTEN ports (bind address, port, PID, and process name) on a managed ' +
+      'SSH server, automatically supporting Linux (ss / netstat) and macOS (lsof). Requires an ' +
+      'active session access lease ("read" or "exec") and a verified host fingerprint.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: 'Target server alias.',
+        },
+      },
+      required: ['server'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: SSH_FORWARD_PORT,
+    title: 'Forward a remote loopback SSH port to local 127.0.0.1',
+    description:
+      'Creates a local TCP tunnel bound strictly to 127.0.0.1 over a verified managed SSH ' +
+      'session, returning a local preview URL (e.g. http://127.0.0.1:xxxxx) ready for ' +
+      'browser_navigate. Only remote loopback targets (127.0.0.1, ::1, localhost) are allowed ' +
+      `to prevent internal network pivoting (limit ${MAX_SSH_PORT_FORWARDS_PER_SESSION} per session). ` +
+      'Tunnels automatically close when the SSH lease expires, the session ends, or the connection drops.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: 'Target server alias.',
+        },
+        remotePort: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_SSH_PORT_NUMBER,
+          description: 'Remote TCP port to forward (1..65535).',
+        },
+        remoteHost: {
+          type: 'string',
+          enum: ['127.0.0.1', '::1', 'localhost'],
+          description:
+            'Remote loopback address (default "127.0.0.1"). Services listening on 0.0.0.0 or :: are reachable via 127.0.0.1 or ::1.',
+        },
+        localPort: {
+          type: 'integer',
+          minimum: MIN_SSH_LOCAL_FORWARD_PORT,
+          maximum: MAX_SSH_PORT_NUMBER,
+          description: `Optional local 127.0.0.1 port (${MIN_SSH_LOCAL_FORWARD_PORT}..${MAX_SSH_PORT_NUMBER}); omit for an OS-assigned random port.`,
+        },
+      },
+      required: ['server', 'remotePort'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: SSH_STOP_FORWARD,
+    title: 'Stop or list active SSH port forwards',
+    description:
+      'Closes an active SSH port forward belonging to this session by id, or lists all active ' +
+      'SSH port forwards for this session when id is omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 64,
+          description: 'Forward id returned by ssh_forward_port; omit to list active forwards.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
 ]
 
@@ -283,6 +399,11 @@ export interface SshToolsDeps {
   recordAlert(sessionId: string, draft: SshAlertDraft): void
   audit(record: SshAuditRecord): void
   onLeasesChanged?(leases: ReturnType<SshLeaseManager['listActive']>): void
+  onForwardsChanged?(forwards: SshPortForward[]): void
+  /** 可选覆盖单会话并发端口转发上限（主要用于单测）。 */
+  maxForwardsPerSession?: number
+  /** 可选覆盖主机全局并发端口转发上限（主要用于单测）。 */
+  maxForwardsTotal?: number
   /**
    * For a Bot's session, the Bot's name and the SSH servers it is granted at the level this
    * session may use them; null for any other session.
@@ -298,7 +419,11 @@ export interface SshToolsDeps {
     sessionId: string,
     grant: { serverId: string; level: SshAccessLevel; name: string; permanent: boolean },
   ): Promise<void>
+  /** Reports the outcome of an SSH approval card back to the session after its turn ended. */
+  tell?(sessionId: string, text: string): void
   waitMs?: number
+  /** Options forwarded to the system-ssh transport (app data path, test overrides). */
+  systemTransport?: SystemSshTransportOptions
 }
 
 export interface BotSshGrants {
@@ -315,7 +440,45 @@ export interface BotSshGrant {
 
 interface PendingJob {
   key: string
+  sessionId: string
+  kindLabel: string
+  summaryLabel: string
   promise: Promise<CallToolResult>
+  turn: number
+  waiting: number
+  came: string | null
+  silent: boolean
+  told: boolean
+}
+
+function formatJobOutcome(result: CallToolResult): string {
+  const text = result.content
+    .flatMap((item) => (item.type === 'text' ? [item.text] : []))
+    .join('\n')
+    .trim()
+  const structured = result.structuredContent as
+    { results?: readonly SshExecNodeOutcome[] } | undefined
+  if (!structured?.results || structured.results.length === 0) return text
+  const snippets: string[] = []
+  let budget = 1_500
+  for (const node of structured.results) {
+    const body = [node.stdout, node.stderr, node.error].filter(Boolean).join('\n').trim()
+    const header = `${node.alias} (${node.status}${node.exitCode !== null ? `, exit ${node.exitCode}` : ''})`
+    if (!body) {
+      snippets.push(header)
+      continue
+    }
+    const maxBody = Math.min(400, Math.max(0, budget - header.length - 4))
+    if (maxBody <= 0) {
+      snippets.push(header)
+      continue
+    }
+    const preview = body.length > maxBody ? `${body.slice(0, maxBody)}...` : body
+    const entry = `${header}:\n${preview}`
+    snippets.push(entry)
+    budget -= entry.length
+  }
+  return snippets.length > 0 ? `${text}\n${snippets.join('\n')}` : text
 }
 
 function reply(text: string, data: Record<string, unknown>): CallToolResult {
@@ -340,7 +503,7 @@ function toEntryTargets(
 ): SshEntryTarget[] {
   const byId = new Map(allServers.map((s) => [s.id, s]))
   return servers.map((s) => {
-    const jumpAlias = s.jumpServerId ? byId.get(s.jumpServerId)?.alias : undefined
+    const jumpAlias = s.jumpServerId ? byId.get(s.jumpServerId)?.alias : s.proxyJump
     return {
       id: s.id,
       alias: s.alias,
@@ -367,18 +530,29 @@ const BOT_ASK_HINT =
   ' If it is a server the Bot has no grant for, call ssh_request_access to ask the user.'
 
 export class SshTools {
-  readonly pool = new SshClientPool()
+  readonly pool: SshClientPool
   readonly leases: SshLeaseManager
+  readonly portForwards: SshPortForwardManager
   private readonly pendingJobs = new Map<string, PendingJob>()
   private readonly sessionAborts = new Map<string, Set<AbortController>>()
   private readonly waitMs: number
 
   constructor(private readonly deps: SshToolsDeps) {
+    this.pool = new SshClientPool(deps.systemTransport)
     this.waitMs = deps.waitMs ?? CONTROL_WAIT_MS
+    this.portForwards = new SshPortForwardManager({
+      maxPerSession: deps.maxForwardsPerSession,
+      maxTotal: deps.maxForwardsTotal,
+      onChanged: (active) => this.deps.onForwardsChanged?.(active),
+    })
     this.leases = new SshLeaseManager(
       (lease, reason) => {
+        // 先回收与该租约关联的端口转发隧道，再强制断开对应 SSH 连接，杜绝端口泄漏。
+        const stoppedForwards = this.portForwards.stopByServers(lease.sessionId, lease.serverIds)
         const closed = this.pool.disconnectServers(lease.sessionId, lease.serverIds)
         this.deps.markLeaseRevokedOnEntry?.(lease.sessionId, lease.id, closed)
+        const forwardNote =
+          stoppedForwards.length > 0 ? `, ${stoppedForwards.length} port forward(s) stopped` : ''
         this.deps.audit({
           id: randomUUID(),
           timestamp: Date.now(),
@@ -390,10 +564,10 @@ export class SshTools {
           tier: lease.tier,
           summary:
             reason === 'expired'
-              ? `Lease expired (${closed} connections closed)`
+              ? `Lease expired (${closed} connections closed${forwardNote})`
               : reason === 'session'
-                ? `Session ended (${closed} connections closed)`
-                : `Lease revoked (${closed} connections closed)`,
+                ? `Session ended (${closed} connections closed${forwardNote})`
+                : `Lease revoked (${closed} connections closed${forwardNote})`,
           ok: true,
         })
       },
@@ -414,18 +588,90 @@ export class SshTools {
       for (const ac of controllers) ac.abort()
     }
     this.sessionAborts.clear()
+    for (const job of this.pendingJobs.values()) job.silent = true
+    this.pendingJobs.clear()
+    this.portForwards.stopAll()
     this.leases.revokeAll()
     this.pool.disconnectAll()
   }
 
-  /** Called when a session stops, archives, or is deleted. */
+  /**
+   * 在单轮对话结束时调用：中止在途 `ssh_exec` 命令并释放无隧道占用的连接，
+   * 保留仍处于有效租约内的活跃端口转发隧道；同时保留待审批卡片任务，
+   * 待用户后续作答后将结果回报给会话。
+   */
+  abortTurn(sessionId: string): void {
+    const controllers = this.sessionAborts.get(sessionId)
+    if (controllers) {
+      for (const ac of controllers) ac.abort()
+      this.sessionAborts.delete(sessionId)
+    }
+    this.pool.disconnectSession(sessionId, { keepHeld: true })
+    for (const job of [...this.pendingJobs.values()]) {
+      if (job.sessionId !== sessionId) continue
+      if (job.told) {
+        if (this.pendingJobs.get(job.key) === job) this.pendingJobs.delete(job.key)
+        continue
+      }
+      job.turn++
+      job.waiting = 0
+      if (job.came !== null) this.tellJob(job)
+    }
+  }
+
+  /** Called when a session stops permanently, archives, or is deleted. */
   abortSession(sessionId: string): void {
     const controllers = this.sessionAborts.get(sessionId)
     if (controllers) {
       for (const ac of controllers) ac.abort()
       this.sessionAborts.delete(sessionId)
     }
+    for (const job of [...this.pendingJobs.values()]) {
+      if (job.sessionId !== sessionId) continue
+      job.silent = true
+      if (this.pendingJobs.get(job.key) === job) this.pendingJobs.delete(job.key)
+    }
+    this.portForwards.stopBySession(sessionId)
     this.pool.disconnectSession(sessionId)
+  }
+
+  /** 当服务器从配置中移除或信任指纹被变更/清除时，立即回收受影响的转发隧道与底层连接。 */
+  onVaultServersInvalidated(serverIds: readonly string[]): void {
+    if (serverIds.length === 0) return
+    this.portForwards.stopByServerIds(serverIds)
+    this.pool.disconnectServersAcrossSessions(serverIds)
+  }
+
+  /** 供 Host RPC / 界面活跃隧道管理条一键断开单条、单会话或全部转发隧道。 */
+  stopForwardsFromUi(options: { id?: string; sessionId?: string; all?: boolean }): number {
+    let stopped: SshPortForward[] = []
+    if (options.all) {
+      stopped = this.portForwards.stopAll()
+    } else if (options.id) {
+      const one = this.portForwards.stop(options.id)
+      if (one) stopped = [one]
+    } else if (options.sessionId) {
+      stopped = this.portForwards.stopBySession(options.sessionId)
+    }
+    if (stopped.length > 0) {
+      const serverAliases = [...new Set(stopped.map((f) => f.serverAlias))]
+      this.deps.audit({
+        id: randomUUID(),
+        timestamp: Date.now(),
+        hostName: this.deps.hostName(),
+        sessionId: stopped.length === 1 ? stopped[0]!.sessionId : (options.sessionId ?? 'host'),
+        agentName: 'User',
+        action: 'port_forward',
+        servers: serverAliases,
+        summary:
+          stopped.length === 1
+            ? `Stopped port forward ${stopped[0]!.id} (${stopped[0]!.remoteHost}:${stopped[0]!.remotePort} -> 127.0.0.1:${stopped[0]!.localPort})`
+            : `Stopped ${stopped.length} port forward(s)`,
+        approvedByDevice: this.deps.hostName(),
+        ok: true,
+      })
+    }
+    return stopped.length
   }
 
   /** The session's mode and agent; a Bot's session is named after its Bot in the audit log. */
@@ -471,6 +717,12 @@ export class SshTools {
         return this.handleReadFile(args, caller, snap, bot)
       case SSH_EXEC:
         return this.handleExec(args, caller, snap, bot)
+      case SSH_LIST_PORTS:
+        return this.handleListPorts(args, caller, snap, bot)
+      case SSH_FORWARD_PORT:
+        return this.handleForwardPort(args, caller, snap, bot)
+      case SSH_STOP_FORWARD:
+        return this.handleStopForward(args, caller, bot)
       default:
         return failed(`Unknown SSH tool: ${name}`)
     }
@@ -508,7 +760,9 @@ export class SshTools {
         note: s.note,
         username: s.username,
         port: s.port,
-        fingerprintVerified: Boolean(s.hostKey),
+        fingerprintVerified:
+          Boolean(s.hostKey) ||
+          (serverSignInMode(s) === 'ssh_config' && s.lastCheck?.status === 'ready'),
         activeLease: lease
           ? { leaseId: lease.id, level: lease.level, expiresAt: lease.expiresAt }
           : null,
@@ -548,7 +802,7 @@ export class SshTools {
     if (!server || matched.length > 1) {
       return failed('A Bot asks for one server at a time; name a single server alias.')
     }
-    if (!server.hostKey) {
+    if (!(await this.pool.isServerHostTrusted(server))) {
       this.deps.recordAlert(caller.sessionId, {
         alertKind: 'unverified_host',
         serverId: server.id,
@@ -583,7 +837,12 @@ export class SshTools {
 
     const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
     return this.runSegmentedJob(
-      `bot-access:${caller.sessionId}:${level}:${server.id}`,
+      {
+        key: `bot-access:${caller.sessionId}:${level}:${server.id}`,
+        sessionId: caller.sessionId,
+        kindLabel: 'SSH authorization',
+        summaryLabel: `Bot SSH access request for "${server.alias}"`,
+      },
       async () => {
         const asked = ask(caller.sessionId, {
           serverId: server.id,
@@ -678,8 +937,11 @@ export class SshTools {
     }
     if (matched.length === 0) return failed('No matching servers found.')
 
-    // Pre-trust policy: refuse servers without a verified host fingerprint.
-    const unverified = matched.filter((s) => !s.hostKey)
+    // Pre-trust policy: refuse servers without a verified host key.
+    const trustChecks = await Promise.all(
+      matched.map(async (s) => ({ server: s, trusted: await this.pool.isServerHostTrusted(s) })),
+    )
+    const unverified = trustChecks.filter((c) => !c.trusted).map((c) => c.server)
     if (unverified.length > 0) {
       for (const server of unverified.slice(0, 3)) {
         this.deps.recordAlert(caller.sessionId, {
@@ -700,77 +962,89 @@ export class SshTools {
       .map((s) => s.id)
       .sort()
       .join(',')}:${reason}`
-    return this.runSegmentedJob(jobKey, async () => {
-      const asked = this.deps.askAccess(caller.sessionId, {
-        targets: toEntryTargets(matched, snap.routes),
-        ...(groupLabels.length === 1 ? { groupLabel: groupLabels[0] } : {}),
-        requestedLevel,
-        reason,
-        defaultDurationMinutes,
-      })
-      if (!asked) return failed('This session cannot display an SSH authorization card.')
-
-      const answer = await asked.answer
-      if (answer.decision === 'allow' || answer.decision === 'allow_readonly') {
-        const grantedLevel: SshAccessLevel =
-          answer.decision === 'allow_readonly' ? 'read' : requestedLevel
-        const lease = this.leases.grant({
-          sessionId: caller.sessionId,
-          agentName: sessionInfo.agentName,
-          servers: matched,
+    return this.runSegmentedJob(
+      {
+        key: jobKey,
+        sessionId: caller.sessionId,
+        kindLabel: 'SSH access approval',
+        summaryLabel: `SSH access request for ${matched.map((s) => s.alias).join(', ')}`,
+      },
+      async () => {
+        const asked = this.deps.askAccess(caller.sessionId, {
+          targets: toEntryTargets(matched, snap.routes),
           ...(groupLabels.length === 1 ? { groupLabel: groupLabels[0] } : {}),
-          level: grantedLevel,
-          durationMinutes: answer.durationMinutes,
-          approvedByDevice: deviceLabel(answer.device, this.deps.hostName()),
+          requestedLevel,
+          reason,
+          defaultDurationMinutes,
         })
-        this.deps.settleAccess(
-          caller.sessionId,
-          asked.entryId,
-          {
-            kind: 'granted',
-            leaseId: lease.id,
+        if (!asked) return failed('This session cannot display an SSH authorization card.')
+
+        const answer = await asked.answer
+        if (answer.decision === 'allow' || answer.decision === 'allow_readonly') {
+          const grantedLevel: SshAccessLevel =
+            answer.decision === 'allow_readonly' ? 'read' : requestedLevel
+          const lease = this.leases.grant({
+            sessionId: caller.sessionId,
+            agentName: sessionInfo.agentName,
+            servers: matched,
+            ...(groupLabels.length === 1 ? { groupLabel: groupLabels[0] } : {}),
             level: grantedLevel,
             durationMinutes: answer.durationMinutes,
-          },
-          answer.device,
-        )
-        this.deps.audit({
-          id: randomUUID(),
-          timestamp: Date.now(),
-          hostName: this.deps.hostName(),
-          sessionId: caller.sessionId,
-          agentName: sessionInfo.agentName,
-          action: 'grant',
-          servers: lease.serverAliases,
-          tier: lease.tier,
-          summary: `${grantedLevel === 'read' ? 'Read-only' : 'Read & Execute'} lease · ${answer.durationMinutes === 0 ? 'this session' : `${answer.durationMinutes} min`}`,
-          approvedByDevice: lease.approvedByDevice,
-          ok: true,
-        })
-        return reply(
-          `Granted ${grantedLevel} SSH access to ${matched.length} server(s) (${lease.serverAliases.join(', ')}).`,
-          {
-            status: 'granted',
-            leaseId: lease.id,
-            level: grantedLevel,
+            approvedByDevice: deviceLabel(answer.device, this.deps.hostName()),
+          })
+          this.deps.settleAccess(
+            caller.sessionId,
+            asked.entryId,
+            {
+              kind: 'granted',
+              leaseId: lease.id,
+              level: grantedLevel,
+              durationMinutes: answer.durationMinutes,
+            },
+            answer.device,
+          )
+          this.deps.audit({
+            id: randomUUID(),
+            timestamp: Date.now(),
+            hostName: this.deps.hostName(),
+            sessionId: caller.sessionId,
+            agentName: sessionInfo.agentName,
+            action: 'grant',
             servers: lease.serverAliases,
-            expiresAt: lease.expiresAt,
-          },
-        )
-      }
+            tier: lease.tier,
+            summary: `${grantedLevel === 'read' ? 'Read-only' : 'Read & Execute'} lease · ${answer.durationMinutes === 0 ? 'this session' : `${answer.durationMinutes} min`}`,
+            approvedByDevice: lease.approvedByDevice,
+            ok: true,
+          })
+          return reply(
+            `Granted ${grantedLevel} SSH access to ${matched.length} server(s) (${lease.serverAliases.join(', ')}).`,
+            {
+              status: 'granted',
+              leaseId: lease.id,
+              level: grantedLevel,
+              servers: lease.serverAliases,
+              expiresAt: lease.expiresAt,
+            },
+          )
+        }
 
-      const kind =
-        answer.decision === 'expired' ? 'expired' : answer.decision === 'ended' ? 'ended' : 'denied'
-      this.deps.settleAccess(caller.sessionId, asked.entryId, { kind }, answer.device)
-      return failed(
-        kind === 'expired'
-          ? 'SSH access request timed out without a response.'
-          : kind === 'ended'
-            ? 'SSH access request ended before approval.'
-            : 'User denied the SSH access request.',
-        { status: kind },
-      )
-    })
+        const kind =
+          answer.decision === 'expired'
+            ? 'expired'
+            : answer.decision === 'ended'
+              ? 'ended'
+              : 'denied'
+        this.deps.settleAccess(caller.sessionId, asked.entryId, { kind }, answer.device)
+        return failed(
+          kind === 'expired'
+            ? 'SSH access request timed out without a response.'
+            : kind === 'ended'
+              ? 'SSH access request ended before approval.'
+              : 'User denied the SSH access request.',
+          { status: kind },
+        )
+      },
+    )
   }
 
   private async handleReadFile(
@@ -916,7 +1190,10 @@ export class SshTools {
       )
     }
 
-    const unverified = matched.filter((s) => !s.hostKey)
+    const execTrustChecks = await Promise.all(
+      matched.map(async (s) => ({ server: s, trusted: await this.pool.isServerHostTrusted(s) })),
+    )
+    const unverified = execTrustChecks.filter((c) => !c.trusted).map((c) => c.server)
     if (unverified.length > 0) {
       for (const s of unverified.slice(0, 3)) {
         this.deps.recordAlert(caller.sessionId, {
@@ -966,131 +1243,139 @@ export class SshTools {
       .map((s) => s.id)
       .sort()
       .join(',')}:${cwd ?? ''}:${command}`
-    return this.runSegmentedJob(jobKey, async () => {
-      const asked = this.deps.askExec(caller.sessionId, draft)
-      if (!asked) return failed('This session cannot display an SSH execution approval card.')
+    return this.runSegmentedJob(
+      {
+        key: jobKey,
+        sessionId: caller.sessionId,
+        kindLabel: 'SSH execution approval',
+        summaryLabel: `SSH command on ${matched.map((s) => s.alias).join(', ')}`,
+      },
+      async () => {
+        const asked = this.deps.askExec(caller.sessionId, draft)
+        if (!asked) return failed('This session cannot display an SSH execution approval card.')
 
-      const answer = await asked.answer
-      if (answer.decision !== 'run') {
-        const kind =
-          answer.decision === 'expired'
-            ? 'expired'
-            : answer.decision === 'ended'
-              ? 'ended'
-              : 'denied'
+        const answer = await asked.answer
+        if (answer.decision !== 'run') {
+          const kind =
+            answer.decision === 'expired'
+              ? 'expired'
+              : answer.decision === 'ended'
+                ? 'ended'
+                : 'denied'
+          this.deps.updateExec(caller.sessionId, asked.entryId, {
+            phase: 'settled',
+            outcome: { kind },
+            device: answer.device,
+          })
+          return failed(
+            kind === 'expired'
+              ? 'SSH execution approval timed out.'
+              : kind === 'ended'
+                ? 'SSH execution approval ended before confirmation.'
+                : 'User denied the SSH command.',
+            { status: kind },
+          )
+        }
+
+        const approver = deviceLabel(answer.device, this.deps.hostName())
+        const useCanary = answer.canary && matched.length > 1
+        if (!useCanary) {
+          return this.executeTargets({
+            sessionId: caller.sessionId,
+            agentName: sessionInfo.agentName,
+            entryId: asked.entryId,
+            servers: matched,
+            snap,
+            command,
+            cwd,
+            timeoutSec,
+            approvedByDevice: approver,
+            device: answer.device,
+          })
+        }
+
+        // Stage 1: run canary on one chosen node.
+        const canaryServer = matched.find((s) => s.alias === answer.canaryAlias) ?? matched[0]!
+        const remaining = matched.filter((s) => s.id !== canaryServer.id)
+        const startedAt = Date.now()
         this.deps.updateExec(caller.sessionId, asked.entryId, {
-          phase: 'settled',
-          outcome: { kind },
+          phase: 'canary_running',
+          progress: { completed: 0, total: matched.length, currentAlias: canaryServer.alias },
           device: answer.device,
         })
-        return failed(
-          kind === 'expired'
-            ? 'SSH execution approval timed out.'
-            : kind === 'ended'
-              ? 'SSH execution approval ended before confirmation.'
-              : 'User denied the SSH command.',
-          { status: kind },
-        )
-      }
 
-      const approver = deviceLabel(answer.device, this.deps.hostName())
-      const useCanary = answer.canary && matched.length > 1
-      if (!useCanary) {
-        return this.executeTargets({
+        const canaryNode = await this.execSingleNode({
           sessionId: caller.sessionId,
           agentName: sessionInfo.agentName,
-          entryId: asked.entryId,
-          servers: matched,
+          server: canaryServer,
           snap,
           command,
           cwd,
           timeoutSec,
-          approvedByDevice: approver,
-          device: answer.device,
         })
-      }
 
-      // Stage 1: run canary on one chosen node.
-      const canaryServer = matched.find((s) => s.alias === answer.canaryAlias) ?? matched[0]!
-      const remaining = matched.filter((s) => s.id !== canaryServer.id)
-      const startedAt = Date.now()
-      this.deps.updateExec(caller.sessionId, asked.entryId, {
-        phase: 'canary_running',
-        progress: { completed: 0, total: matched.length, currentAlias: canaryServer.alias },
-        device: answer.device,
-      })
-
-      const canaryNode = await this.execSingleNode({
-        sessionId: caller.sessionId,
-        agentName: sessionInfo.agentName,
-        server: canaryServer,
-        snap,
-        command,
-        cwd,
-        timeoutSec,
-      })
-
-      // Stage 2: present Card 3 with actual canary output and wait for Continue / Stop.
-      this.deps.updateExec(caller.sessionId, asked.entryId, {
-        phase: 'pending_rollout',
-        canaryResult: canaryNode,
-        progress: { completed: 1, total: matched.length },
-      })
-
-      const rollout = await this.deps.askRollout(caller.sessionId, asked.entryId)
-      if (rollout.decision !== 'continue') {
-        const skippedNodes: SshExecNodeOutcome[] = remaining.map((s) => ({
-          serverId: s.id,
-          alias: s.alias,
-          status: 'skipped',
-          exitCode: null,
-          durationMs: 0,
-        }))
-        const allNodes = [canaryNode, ...skippedNodes]
-        const outcome: SshExecOutcome = {
-          kind: 'canary_stopped',
-          nodes: allNodes,
-          stoppedAtAlias: canaryNode.alias,
-          durationMs: Date.now() - startedAt,
-        }
+        // Stage 2: present Card 3 with actual canary output and wait for Continue / Stop.
         this.deps.updateExec(caller.sessionId, asked.entryId, {
-          phase: 'settled',
-          outcome,
+          phase: 'pending_rollout',
+          canaryResult: canaryNode,
+          progress: { completed: 1, total: matched.length },
+        })
+
+        const rollout = await this.deps.askRollout(caller.sessionId, asked.entryId)
+        if (rollout.decision !== 'continue') {
+          const skippedNodes: SshExecNodeOutcome[] = remaining.map((s) => ({
+            serverId: s.id,
+            alias: s.alias,
+            status: 'skipped',
+            exitCode: null,
+            durationMs: 0,
+          }))
+          const allNodes = [canaryNode, ...skippedNodes]
+          const outcome: SshExecOutcome = {
+            kind: 'canary_stopped',
+            nodes: allNodes,
+            stoppedAtAlias: canaryNode.alias,
+            durationMs: Date.now() - startedAt,
+          }
+          this.deps.updateExec(caller.sessionId, asked.entryId, {
+            phase: 'settled',
+            outcome,
+            device: rollout.device ?? answer.device,
+          })
+          this.recordExecAudit(
+            caller.sessionId,
+            sessionInfo.agentName,
+            matched,
+            command,
+            allNodes,
+            `Canary stopped after ${canaryNode.alias} (exit ${canaryNode.exitCode ?? 'err'})`,
+            deviceLabel(rollout.device ?? answer.device, this.deps.hostName()),
+            canaryNode.status === 'ok',
+          )
+          return reply(
+            `Canary finished on ${canaryNode.alias} (status: ${canaryNode.status}, exit ${canaryNode.exitCode ?? 'null'}). ` +
+              `Rollout stopped before remaining ${remaining.length} server(s).`,
+            { status: 'canary_stopped', canary: canaryNode, results: allNodes },
+          )
+        }
+
+        // Stage 3: roll out to remaining servers with bounded concurrency and circuit breaker.
+        return this.executeTargets({
+          sessionId: caller.sessionId,
+          agentName: sessionInfo.agentName,
+          entryId: asked.entryId,
+          servers: remaining,
+          priorNodes: [canaryNode],
+          startedAt,
+          snap,
+          command,
+          cwd,
+          timeoutSec,
+          approvedByDevice: deviceLabel(rollout.device ?? answer.device, this.deps.hostName()),
           device: rollout.device ?? answer.device,
         })
-        this.recordExecAudit(
-          caller.sessionId,
-          sessionInfo.agentName,
-          matched,
-          command,
-          allNodes,
-          `Canary stopped after ${canaryNode.alias} (exit ${canaryNode.exitCode ?? 'err'})`,
-          deviceLabel(rollout.device ?? answer.device, this.deps.hostName()),
-          canaryNode.status === 'ok',
-        )
-        return reply(
-          `Canary finished on ${canaryNode.alias} (status: ${canaryNode.status}, exit ${canaryNode.exitCode ?? 'null'}). ` +
-            `Rollout stopped before remaining ${remaining.length} server(s).`,
-          { status: 'canary_stopped', canary: canaryNode, results: allNodes },
-        )
-      }
-
-      // Stage 3: roll out to remaining servers with bounded concurrency and circuit breaker.
-      return this.executeTargets({
-        sessionId: caller.sessionId,
-        agentName: sessionInfo.agentName,
-        entryId: asked.entryId,
-        servers: remaining,
-        priorNodes: [canaryNode],
-        startedAt,
-        snap,
-        command,
-        cwd,
-        timeoutSec,
-        approvedByDevice: deviceLabel(rollout.device ?? answer.device, this.deps.hostName()),
-        device: rollout.device ?? answer.device,
-      })
-    })
+      },
+    )
   }
 
   private async executeTargets(options: {
@@ -1353,37 +1638,98 @@ export class SshTools {
   }
 
   /**
-   * Keeps long-running approval cards under harness MCP call timeouts (~60s): returns a `pending`
+   * Keeps long-running approval cards under harness MCP call timeouts (~30s): returns a `pending`
    * status after `waitMs` and reuses the same promise when the agent retries with the same key.
+   * If the agent's turn ends before the user answers, the card stays open and Kettu reports the
+   * outcome back to the session once the user responds.
    */
   private async runSegmentedJob(
-    key: string,
+    meta: { key: string; sessionId: string; kindLabel: string; summaryLabel: string },
     run: () => Promise<CallToolResult>,
   ): Promise<CallToolResult> {
-    let job = this.pendingJobs.get(key)
+    let job = this.pendingJobs.get(meta.key)
     if (!job) {
-      const promise = run().finally(() => {
-        if (this.pendingJobs.get(key) === job) {
-          this.pendingJobs.delete(key)
+      const created: PendingJob = {
+        key: meta.key,
+        sessionId: meta.sessionId,
+        kindLabel: meta.kindLabel,
+        summaryLabel: meta.summaryLabel,
+        promise: null!,
+        turn: 0,
+        waiting: 0,
+        came: null,
+        silent: false,
+        told: false,
+      }
+      created.promise = run().then((result) => {
+        const status = (result.structuredContent as { status?: unknown } | undefined)?.status
+        if (status === 'ended' || status === 'expired') {
+          created.silent = true
         }
+        return result
       })
-      job = { key, promise }
-      this.pendingJobs.set(key, job)
+      void created.promise.then(
+        (result) => this.jobCame(created, formatJobOutcome(result)),
+        (error: unknown) =>
+          this.jobCame(created, error instanceof Error ? error.message : String(error)),
+      )
+      job = created
+      this.pendingJobs.set(meta.key, job)
     }
 
+    const turn = job.turn
+    job.waiting++
+    const taken = () => job.turn === turn && !job.told
     let timer: NodeJS.Timeout | null = null
     const timeout = new Promise<'pending'>((resolve) => {
       timer = setTimeout(() => resolve('pending'), this.waitMs)
     })
-    const race = await Promise.race([job.promise, timeout])
-    if (timer) clearTimeout(timer)
-    if (race === 'pending') {
-      return reply(
-        'Still waiting for the user to answer the SSH approval card. Call this tool again with the exact same arguments to continue waiting without showing a second card.',
-        { status: 'pending' },
-      )
+    try {
+      const race = await Promise.race([job.promise, timeout])
+      if (race === 'pending') {
+        return reply(
+          `Still waiting for the user to answer the ${job.kindLabel} card — this action has NOT been approved or executed yet. ` +
+            'Do NOT skip this step or move on to subsequent commands assuming it succeeded or failed. ' +
+            'Call this tool again with the exact same arguments to continue waiting without showing a second card. ' +
+            'If your turn ends first, the card stays open and Kettu will notify you once the user responds.',
+          { status: 'pending', executed: false, actionRequired: 'retry_same_args' },
+        )
+      }
+      if (taken() && this.pendingJobs.get(job.key) === job) {
+        this.pendingJobs.delete(job.key)
+      }
+      return race
+    } catch (error) {
+      if (taken() && this.pendingJobs.get(job.key) === job) {
+        this.pendingJobs.delete(job.key)
+      }
+      throw error
+    } finally {
+      if (job.turn === turn) job.waiting--
+      if (timer) clearTimeout(timer)
     }
-    return race
+  }
+
+  private jobCame(job: PendingJob, text: string): void {
+    job.came = text
+    if (job.silent) {
+      if (this.pendingJobs.get(job.key) === job) this.pendingJobs.delete(job.key)
+      return
+    }
+    if (job.waiting === 0 && job.turn > 0) this.tellJob(job)
+  }
+
+  private tellJob(job: PendingJob): void {
+    if (job.told || job.came === null) return
+    job.told = true
+    if (job.silent || !this.deps.tell) {
+      if (this.pendingJobs.get(job.key) === job) this.pendingJobs.delete(job.key)
+      return
+    }
+    this.deps.tell(
+      job.sessionId,
+      `What became of the ${job.summaryLabel}, which an earlier turn of yours opened: ${job.came}`,
+    )
   }
 
   private trackAbort(sessionId: string, ac: AbortController): void {
@@ -1400,5 +1746,268 @@ export class SshTools {
     if (!set) return
     set.delete(ac)
     if (set.size === 0) this.sessionAborts.delete(sessionId)
+  }
+
+  /** 探测目标托管 SSH 服务器的活跃 TCP LISTEN 监听端口（自动兼容 Linux 与 macOS）。 */
+  private async handleListPorts(
+    args: Record<string, unknown>,
+    caller: Caller,
+    snap: SessionVault,
+    bot: BotSshContext,
+  ): Promise<CallToolResult> {
+    const alias = typeof args.server === 'string' ? args.server.trim() : ''
+    if (!alias) return failed('"server" alias is required.')
+
+    const server = snap.servers.find((s) => s.alias.toLowerCase() === alias.toLowerCase())
+    if (!server) return failed(`Unknown managed SSH server "${alias}".${bot ? BOT_ASK_HINT : ''}`)
+
+    const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
+    if (sessionInfo.unattended) {
+      return failed('Unattended sessions cannot probe remote SSH ports in MVP.')
+    }
+    if (!bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')) {
+      return failed(
+        `No active SSH access lease for "${server.alias}". Call ssh_request_access first.`,
+      )
+    }
+    if (!(await this.pool.isServerHostTrusted(server))) {
+      this.deps.recordAlert(caller.sessionId, {
+        alertKind: 'unverified_host',
+        serverId: server.id,
+        alias: server.alias,
+        endpoint: formatEndpoint(server),
+      })
+      return failed(
+        `Server "${server.alias}" has no trusted host fingerprint. Verify it in Settings › SSH Servers first.`,
+        { status: 'unverified_host', server: server.alias },
+      )
+    }
+
+    try {
+      const res = await this.pool.exec({
+        sessionId: caller.sessionId,
+        server,
+        allServers: snap.routes,
+        credentials: snap.credentials,
+        secrets: this.deps.secrets(),
+        command: REMOTE_PORT_PROBE_COMMAND,
+        timeoutSec: 15,
+      })
+      const parsed = parseRemoteListeningPortsOutput(res.stdout)
+      if (parsed.unsupported) {
+        return failed(
+          `Could not probe listening ports on "${server.alias}": neither ss, lsof, nor netstat is available on the remote host.`,
+          { server: server.alias, status: 'unsupported' },
+        )
+      }
+
+      this.deps.audit({
+        id: randomUUID(),
+        timestamp: Date.now(),
+        hostName: this.deps.hostName(),
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        action: 'list_ports',
+        servers: [server.alias],
+        tier: server.tier,
+        summary: `Detected ${parsed.ports.length} listening TCP port(s)`,
+        ok: true,
+      })
+
+      const lines = parsed.ports.map((p) => {
+        const procPart = p.process ? ` process=${p.process}` : ''
+        const pidPart = p.pid !== null ? ` pid=${p.pid}` : ''
+        return `- :${p.port} (${p.bindAddress})${pidPart}${procPart}`
+      })
+      const text =
+        parsed.ports.length > 0
+          ? `Listening TCP ports on ${server.alias} (${parsed.ports.length}):\n${lines.join('\n')}\nUse ssh_forward_port (remoteHost defaults to 127.0.0.1) to preview a service locally.`
+          : `No listening TCP ports detected on ${server.alias}.`
+      return reply(text, {
+        server: server.alias,
+        count: parsed.ports.length,
+        ports: parsed.ports,
+      })
+    } catch (error) {
+      return this.handleConnectionError(error, caller.sessionId, sessionInfo.agentName)
+    }
+  }
+
+  /** 建立托管 SSH 本地 127.0.0.1 隧道，严格限定仅转发远端回环地址防内网穿透。 */
+  private async handleForwardPort(
+    args: Record<string, unknown>,
+    caller: Caller,
+    snap: SessionVault,
+    bot: BotSshContext,
+  ): Promise<CallToolResult> {
+    const alias = typeof args.server === 'string' ? args.server.trim() : ''
+    const remotePort =
+      typeof args.remotePort === 'number' && Number.isFinite(args.remotePort)
+        ? Math.floor(args.remotePort)
+        : Number.NaN
+    if (!alias || !isValidSshPort(remotePort)) {
+      return failed('Valid "server" alias and "remotePort" (1..65535) are required.')
+    }
+
+    const rawRemoteHost = args.remoteHost === undefined ? undefined : String(args.remoteHost)
+    const remoteHost = normalizeSshForwardRemoteHost(rawRemoteHost)
+
+    const rawLocalPort =
+      typeof args.localPort === 'number' && Number.isFinite(args.localPort)
+        ? args.localPort
+        : args.localPort === undefined
+          ? undefined
+          : Number.NaN
+    const localPortError =
+      rawLocalPort !== undefined && Number.isNaN(rawLocalPort)
+        ? 'localPort must be a valid integer.'
+        : validateSshForwardLocalPort(rawLocalPort)
+
+    const server = snap.servers.find((s) => s.alias.toLowerCase() === alias.toLowerCase())
+    if (!server) return failed(`Unknown managed SSH server "${alias}".${bot ? BOT_ASK_HINT : ''}`)
+
+    const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
+    if (sessionInfo.unattended) {
+      return failed('Unattended sessions cannot open SSH port forwards in MVP.')
+    }
+    if (!bot && !this.leases.hasAccess(caller.sessionId, [server.id], 'read')) {
+      return failed(
+        `No active SSH access lease for "${server.alias}". Call ssh_request_access first.`,
+      )
+    }
+
+    // 严守仅转发远端回环地址防内网穿透，命中拦截时同步写入安全阻断审计日志。
+    if (!remoteHost) {
+      this.deps.audit({
+        id: randomUUID(),
+        timestamp: Date.now(),
+        hostName: this.deps.hostName(),
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        action: 'blocked',
+        servers: [server.alias],
+        tier: server.tier,
+        summary: `Blocked non-loopback SSH port forward target (${rawRemoteHost}:${remotePort})`,
+        approvedByDevice: 'Policy gate',
+        ok: false,
+      })
+      return failed(
+        `Refused to forward non-loopback remoteHost "${rawRemoteHost}". Only remote loopback addresses (127.0.0.1, ::1, localhost) are allowed to prevent internal network pivoting.`,
+        { code: 'non_loopback', server: server.alias, remoteHost: rawRemoteHost },
+      )
+    }
+
+    if (localPortError) {
+      return failed(localPortError, { code: 'invalid_port' })
+    }
+
+    if (!(await this.pool.isServerHostTrusted(server))) {
+      this.deps.recordAlert(caller.sessionId, {
+        alertKind: 'unverified_host',
+        serverId: server.id,
+        alias: server.alias,
+        endpoint: formatEndpoint(server),
+      })
+      return failed(
+        `Server "${server.alias}" has no trusted host fingerprint. Verify it in Settings › SSH Servers first.`,
+        { status: 'unverified_host', server: server.alias },
+      )
+    }
+
+    try {
+      const { forward, reused } = await this.portForwards.start({
+        sessionId: caller.sessionId,
+        serverId: server.id,
+        serverAlias: server.alias,
+        remoteHost,
+        remotePort,
+        ...(rawLocalPort !== undefined ? { localPort: rawLocalPort } : {}),
+        acquireLease: () =>
+          this.pool.acquireForForward({
+            sessionId: caller.sessionId,
+            server,
+            allServers: snap.routes,
+            credentials: snap.credentials,
+            secrets: this.deps.secrets(),
+          }),
+      })
+
+      this.deps.audit({
+        id: randomUUID(),
+        timestamp: Date.now(),
+        hostName: this.deps.hostName(),
+        sessionId: caller.sessionId,
+        agentName: sessionInfo.agentName,
+        action: 'port_forward',
+        servers: [server.alias],
+        tier: server.tier,
+        summary: `${reused ? 'Reused' : 'Started'} port forward ${forward.id}: ${forward.remoteHost}:${forward.remotePort} -> 127.0.0.1:${forward.localPort}`,
+        ok: true,
+      })
+
+      const verb = reused ? 'Reusing active SSH port forward' : 'Forwarded'
+      return reply(
+        `${verb} ${server.alias} ${forward.remoteHost}:${forward.remotePort} -> ${forward.previewUrl} (id: ${forward.id}). Open ${forward.previewUrl} with browser_navigate or close with ssh_stop_forward.`,
+        { ...forward, reused },
+      )
+    } catch (error) {
+      if (error instanceof SshPortForwardPolicyError) {
+        return failed(error.message, { code: error.code })
+      }
+      return this.handleConnectionError(error, caller.sessionId, sessionInfo.agentName)
+    }
+  }
+
+  /** 按 ID 关闭当前会话的端口转发隧道；不传 ID 时列出当前会话全部活跃隧道。 */
+  private handleStopForward(
+    args: Record<string, unknown>,
+    caller: Caller,
+    bot: BotSshContext,
+  ): CallToolResult {
+    const sessionInfo = this.sessionInfoOf(caller.sessionId, bot)
+    if (sessionInfo.unattended) {
+      return failed('Unattended sessions cannot manage SSH port forwards in MVP.')
+    }
+    if (args.id !== undefined && typeof args.id !== 'string') {
+      return failed('"id" must be a non-empty string when provided.')
+    }
+    const id = typeof args.id === 'string' ? args.id.trim() : ''
+    if (!id) {
+      const active = this.portForwards.list(caller.sessionId)
+      const lines = active.map(
+        (f) => `- ${f.id}: ${f.serverAlias} ${f.remoteHost}:${f.remotePort} -> ${f.previewUrl}`,
+      )
+      return reply(
+        active.length > 0
+          ? `Active SSH port forwards (${active.length}):\n${lines.join('\n')}`
+          : 'No active SSH port forwards in this session.',
+        { count: active.length, forwards: active },
+      )
+    }
+
+    const stopped = this.portForwards.stop(id, { sessionId: caller.sessionId })
+    if (!stopped) {
+      return reply(`SSH port forward "${id}" was not found in this session.`, {
+        id,
+        stopped: false,
+      })
+    }
+
+    this.deps.audit({
+      id: randomUUID(),
+      timestamp: Date.now(),
+      hostName: this.deps.hostName(),
+      sessionId: caller.sessionId,
+      agentName: sessionInfo.agentName,
+      action: 'port_forward',
+      servers: [stopped.serverAlias],
+      summary: `Stopped port forward ${stopped.id} (${stopped.remoteHost}:${stopped.remotePort} -> 127.0.0.1:${stopped.localPort})`,
+      ok: true,
+    })
+
+    return reply(
+      `Stopped SSH port forward ${stopped.id} (${stopped.serverAlias} ${stopped.remoteHost}:${stopped.remotePort} -> ${stopped.previewUrl}).`,
+      { id: stopped.id, stopped: true, forward: stopped },
+    )
   }
 }

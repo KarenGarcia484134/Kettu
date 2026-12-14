@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
-import { TOKEN_UNITS, type SettingsFile } from '@shared/settings'
-import type { AgentId } from '@shared/thread'
+import {
+  TOKEN_UNITS,
+  USAGE_INDICATORS,
+  type SettingsFile,
+  type UsageIndicator,
+} from '@shared/settings'
+import { harnessOf, isDefaultAgent, type AgentId } from '@shared/thread'
 import type { UsagePriceStatus } from '@shared/usage'
 import { RefreshIcon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { Icon } from '@renderer/components/affect/app-shell'
@@ -30,6 +35,7 @@ import {
   CONFIRM,
   ControlError,
   DangerButton,
+  Pill,
   Segmented,
   SetButton,
   SettingSelect,
@@ -96,8 +102,8 @@ function dateText(at: number): string {
 const NO_LOCATIONS: string[] = []
 
 export function LogRow({ agentId }: { agentId: AgentId }) {
-  const { hostId, useUsageStore, request } = useHostScope()
-  const { t } = useTranslation(['usage', 'common'])
+  const { hostId, useAgentsStore, useUsageStore, request } = useHostScope()
+  const { t } = useTranslation(['usage', 'common', 'settings'])
   const now = useNow()
   // Values only: the status is a new object at every step of a scan.
   const log = useUsageStore(
@@ -109,18 +115,34 @@ export function LogRow({ agentId }: { agentId: AgentId }) {
         first: found?.first ?? null,
         syncedAt: found?.syncedAt ?? null,
         error: found?.error ?? null,
+        sharedWith: found?.sharedWith ?? null,
       }
     }),
   )
   const locations = useUsageStore(
     useShallow((s) => s.status?.logs.find((l) => l.agentId === agentId)?.locations ?? NO_LOCATIONS),
   )
+  const hasOthers = useUsageStore((s) =>
+    isDefaultAgent(agentId)
+      ? (s.status?.logs ?? []).some(
+          (l) => l.agentId !== agentId && harnessOf(l.agentId) === agentId,
+        )
+      : false,
+  )
+  const liveName = useAgentsStore((s) => s.byId[agentId]?.name)
+  const liveSharedName = useAgentsStore((s) =>
+    log.sharedWith ? s.byId[log.sharedWith]?.name : undefined,
+  )
   const scanning = useUsageStore((s) => s.status?.scanning != null)
   const [open, setOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const name = agentName(agentId, hostId)
+  const name = liveName ?? agentName(agentId, hostId)
+  const sharedWithName = log.sharedWith
+    ? (liveSharedName ?? agentName(log.sharedWith, hostId))
+    : null
   const facts: string[] = []
-  if (log.found === null) facts.push(scanning ? t('page.syncing') : t('settings.notRead'))
+  if (sharedWithName) facts.push(t('settings.sharedWith', { agent: sharedWithName }))
+  else if (log.found === null) facts.push(scanning ? t('page.syncing') : t('settings.notRead'))
   else if (!log.found) facts.push(t('settings.notFound'))
   else if (log.first !== null) {
     facts.push(
@@ -131,7 +153,9 @@ export function LogRow({ agentId }: { agentId: AgentId }) {
       }),
     )
   } else facts.push(t('settings.coversNone'))
-  if (log.syncedAt !== null) facts.push(t('settings.synced', { ago: mediumAgo(log.syncedAt, now) }))
+  if (!sharedWithName && log.syncedAt !== null) {
+    facts.push(t('settings.synced', { ago: mediumAgo(log.syncedAt, now) }))
+  }
   const shownError = error ?? log.error
 
   const reimport = async () => {
@@ -147,8 +171,13 @@ export function LogRow({ agentId }: { agentId: AgentId }) {
     <>
       <div className="ui-sg-row">
         <Thing
-          mark={<AgentTile agent={agentId} size={24} />}
-          name={<span className="k-name">{name}</span>}
+          mark={<AgentTile agent={agentId} size={24} hostId={hostId} />}
+          name={
+            <>
+              <span className="k-name">{name}</span>
+              {hasOthers && <Pill>{t('settings:agents.default')}</Pill>}
+            </>
+          }
         >
           <ItemLine>
             {shownError ? (
@@ -167,7 +196,10 @@ export function LogRow({ agentId }: { agentId: AgentId }) {
           </ItemLine>
         </Thing>
         <span className="ui-sg-control">
-          <SetButton disabled={!log.found || scanning} onClick={() => setOpen(true)}>
+          <SetButton
+            disabled={sharedWithName !== null || !log.found || scanning}
+            onClick={() => setOpen(true)}
+          >
             {t('settings.reimport.button')}
           </SetButton>
         </span>
@@ -299,6 +331,46 @@ export function SyncModelPrices() {
       </div>
       <ControlError error={error} />
     </div>
+  )
+}
+
+/** The tray shows a plan's reset time only once it is used up, so `reset` is no longer a choice. */
+const TRAY_INDICATORS = USAGE_INDICATORS.filter((item) => item !== 'reset')
+
+export function UsageIndicatorsChoice() {
+  const { useSettingsStore } = useHostScope()
+  const { t } = useTranslation('usage')
+  const selected = useSettingsStore((s) => s.settings.usage.indicators)
+  const [apply, error] = useApply()
+  const toggle = (item: UsageIndicator) => {
+    const active = selected.includes(item)
+    const next = active
+      ? selected.filter((entry) => entry !== item)
+      : USAGE_INDICATORS.filter((entry) => entry === item || selected.includes(entry))
+    void apply({ usage: { indicators: next } })
+  }
+  return (
+    <>
+      <ControlError error={error} />
+      <div className="k-multi-pills" role="group" aria-label={t('settings.indicators.name')}>
+        {TRAY_INDICATORS.map((item) => {
+          const on = selected.includes(item)
+          return (
+            <button
+              key={item}
+              type="button"
+              aria-pressed={on}
+              data-active={on ? '' : undefined}
+              className="k-multi-pill"
+              onClick={() => toggle(item)}
+            >
+              {on && <Icon icon={Tick02Icon} size={13} />}
+              <span>{t(`settings.indicators.${item}`)}</span>
+            </button>
+          )
+        })}
+      </div>
+    </>
   )
 }
 

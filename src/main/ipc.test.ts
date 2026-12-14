@@ -45,14 +45,18 @@ const {
   browserFindOptions,
   browserFindText,
   browserTabId,
+  canReloadWindow,
   isTrusted,
+  isValidBrowserSessionId,
   mayUse,
   notificationSoundPresetArg,
+  openSessionBrowserLink,
   registerTrayIpc,
+  registerWindowReloadIpc,
   whenSettled,
 } = await import('./ipc')
-const { watchSubframes } = await import('./subframes')
-const { createDevToolsWindow, markOverlay, markPanel } = await import('./window')
+const { isRevoked, watchSubframes } = await import('./subframes')
+const { createDevToolsWindow, markOverlay, markPanel, reloadMainWindow } = await import('./window')
 
 const ARTIFACT = 'kettu-artifact://0123456789abcdef0123456789/'
 const GENUI = 'kettu-genui://0123456789abcdef0123456789abcdef/'
@@ -108,26 +112,46 @@ function eventFrom(contents: FakeContents): IpcMainEvent {
   return { sender: contents, senderFrame: contents.mainFrame } as unknown as IpcMainEvent
 }
 
-function watch(contents: FakeContents): void {
+function watch(contents: FakeContents, onRestored?: () => void): void {
   watchSubframes(contents as unknown as WebContents, {
     isOpenedArtifact: (origin) => origin === ARTIFACT.slice(0, -1),
     isOpenedIsolatedFrame: (url) => url === GENUI,
     onRevoked: () => {},
+    onRestored,
   })
 }
 
 describe('isTrusted', () => {
   it("refuses the app's own page once a frame of it was refused, until it loads again", () => {
     const contents = new FakeContents()
-    watch(contents)
+    const restored = vi.fn()
+    watch(contents, restored)
     expect(isTrusted(eventFrom(contents))).toBe(true)
 
     contents.commit(contents.addFrame(), 'about:srcdoc')
     expect(isTrusted(eventFrom(contents))).toBe(false)
+    expect(isRevoked(contents as unknown as WebContents)).toBe(true)
+
+    // A navigation that still has frames keeps the window revoked.
+    contents.emit('did-navigate', {}, contents.mainFrame.url, -1, '')
+    expect(isTrusted(eventFrom(contents))).toBe(false)
+    expect(restored).not.toHaveBeenCalled()
+
+    // While revoked, beforeunload cannot cancel a recovery reload.
+    const preventRevoked = vi.fn()
+    contents.emit('will-prevent-unload', { preventDefault: preventRevoked })
+    expect(preventRevoked).toHaveBeenCalledTimes(1)
 
     contents.mainFrame.frames = []
     contents.emit('did-navigate', {}, contents.mainFrame.url, -1, '')
     expect(isTrusted(eventFrom(contents))).toBe(true)
+    expect(isRevoked(contents as unknown as WebContents)).toBe(false)
+    expect(restored).toHaveBeenCalledTimes(1)
+
+    // Once restored, will-prevent-unload is left alone.
+    const preventNormal = vi.fn()
+    contents.emit('will-prevent-unload', { preventDefault: preventNormal })
+    expect(preventNormal).not.toHaveBeenCalled()
   })
 
   it('keeps trusting a window that frames a main-opened isolated GenUI URL, and revokes unknown ones', () => {
@@ -138,6 +162,180 @@ describe('isTrusted', () => {
 
     contents.commit(contents.addFrame(), 'kettu-genui://ffffffffffffffffffffffffffffffff/')
     expect(isTrusted(eventFrom(contents))).toBe(false)
+  })
+})
+
+describe('app:reload-window recovery boundary', () => {
+  it('allows a revoked or pending main window to reload itself and restores trust on commit', () => {
+    const contents = new FakeContents()
+    const window = {
+      id: 7,
+      webContents: contents,
+      isDestroyed: () => false,
+    }
+    windows.set(contents, window)
+    const restored = vi.fn()
+    watch(contents, restored)
+
+    const reload = vi.fn((win: unknown) => {
+      expect(win).toBe(window)
+      contents.mainFrame.frames = []
+      contents.emit('did-navigate', {}, contents.mainFrame.url, 200, 'OK')
+    })
+    registerWindowReloadIpc(reload)
+    const listener = ipcListeners.get('app:reload-window')
+    expect(listener).toBeTypeOf('function')
+
+    // Revoke the window via an untrusted subframe; normal IPC is refused, reload still works.
+    contents.commit(contents.addFrame(), 'about:srcdoc')
+    expect(isTrusted(eventFrom(contents))).toBe(false)
+    expect(canReloadWindow(eventFrom(contents))).toBe(true)
+
+    listener!(eventFrom(contents))
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(isTrusted(eventFrom(contents))).toBe(true)
+    expect(restored).toHaveBeenCalledTimes(1)
+
+    // Also works immediately while a subframe is pending without waiting for commit timeout.
+    contents.addFrame()
+    listener!(eventFrom(contents))
+    expect(reload).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects app:reload-window from subframes, non-index pages, panels, overlays, DevTools, destroyed windows, or extra args', () => {
+    const reload = vi.fn()
+    registerWindowReloadIpc(reload)
+    const listener = ipcListeners.get('app:reload-window')!
+
+    const mainContents = new FakeContents()
+    const mainWindow = { id: 1, webContents: mainContents, isDestroyed: () => false }
+    windows.set(mainContents, mainWindow)
+
+    // Extra arguments are rejected.
+    listener(eventFrom(mainContents), 'unexpected')
+    expect(reload).not.toHaveBeenCalled()
+
+    // Subframes cannot trigger window reload.
+    const subframe = mainContents.addFrame()
+    const subframeEvent = {
+      sender: mainContents,
+      senderFrame: subframe,
+    } as unknown as IpcMainEvent
+    expect(canReloadWindow(subframeEvent)).toBe(false)
+    listener(subframeEvent)
+    expect(reload).not.toHaveBeenCalled()
+
+    // Null senderFrame is rejected.
+    const nullFrameEvent = { sender: mainContents, senderFrame: null } as unknown as IpcMainEvent
+    expect(canReloadWindow(nullFrameEvent)).toBe(false)
+    listener(nullFrameEvent)
+    expect(reload).not.toHaveBeenCalled()
+
+    // Non-index URLs (remote or tray) are rejected.
+    const remoteContents = new FakeContents()
+    remoteContents.mainFrame.url = 'https://example.com/'
+    windows.set(remoteContents, { id: 2, webContents: remoteContents, isDestroyed: () => false })
+    expect(canReloadWindow(eventFrom(remoteContents))).toBe(false)
+    listener(eventFrom(remoteContents))
+    expect(reload).not.toHaveBeenCalled()
+
+    // Tray panel is rejected even if URL looks like index.
+    const panelContents = new FakeContents()
+    const panelWindow = { id: 3, webContents: panelContents, isDestroyed: () => false }
+    windows.set(panelContents, panelWindow)
+    markPanel(panelWindow as never)
+    expect(canReloadWindow(eventFrom(panelContents))).toBe(false)
+    expect(mayUse(eventFrom(panelContents), 'app:reload-window')).toBe(false)
+    listener(eventFrom(panelContents))
+    expect(reload).not.toHaveBeenCalled()
+
+    // Page overlay is rejected.
+    const overlayContents = new FakeContents()
+    windows.set(overlayContents, {
+      id: 4,
+      webContents: overlayContents,
+      isDestroyed: () => false,
+    })
+    markOverlay(overlayContents as unknown as WebContents)
+    expect(canReloadWindow(eventFrom(overlayContents))).toBe(false)
+    expect(mayUse(eventFrom(overlayContents), 'app:reload-window')).toBe(false)
+    listener(eventFrom(overlayContents))
+    expect(reload).not.toHaveBeenCalled()
+
+    // Popped-out DevTools window is rejected.
+    const dtWindow = createDevToolsWindow('DevTools - Test')
+    const dtContents = new FakeContents()
+    windows.set(dtContents, dtWindow)
+    expect(canReloadWindow(eventFrom(dtContents))).toBe(false)
+    expect(mayUse(eventFrom(dtContents), 'app:reload-window')).toBe(false)
+    listener(eventFrom(dtContents))
+    expect(reload).not.toHaveBeenCalled()
+
+    // Destroyed window or mismatched webContents is rejected.
+    const destroyedContents = new FakeContents()
+    windows.set(destroyedContents, {
+      id: 5,
+      webContents: destroyedContents,
+      isDestroyed: () => true,
+    })
+    expect(canReloadWindow(eventFrom(destroyedContents))).toBe(false)
+    listener(eventFrom(destroyedContents))
+    expect(reload).not.toHaveBeenCalled()
+
+    const mismatchedContents = new FakeContents()
+    windows.set(mismatchedContents, {
+      id: 6,
+      webContents: mainContents,
+      isDestroyed: () => false,
+    })
+    expect(canReloadWindow(eventFrom(mismatchedContents))).toBe(false)
+    listener(eventFrom(mismatchedContents))
+    expect(reload).not.toHaveBeenCalled()
+  })
+
+  it('reloadMainWindow hides views via callback, reloads index pages, falls back when crashed, and ignores panels', () => {
+    const beforeReload = vi.fn()
+    const reloadSpy = vi.fn()
+    const loadUrlSpy = vi.fn(async () => {})
+    const indexWindow = {
+      isDestroyed: () => false,
+      loadURL: loadUrlSpy,
+      webContents: {
+        isDestroyed: () => false,
+        getURL: () => 'http://localhost:5173/',
+        isCrashed: () => false,
+        reload: reloadSpy,
+      },
+    }
+    expect(reloadMainWindow(indexWindow as never, beforeReload)).toBe(true)
+    expect(beforeReload).toHaveBeenCalledWith(indexWindow)
+    expect(reloadSpy).toHaveBeenCalledTimes(1)
+    expect(loadUrlSpy).not.toHaveBeenCalled()
+
+    const crashedWindow = {
+      isDestroyed: () => false,
+      loadURL: loadUrlSpy,
+      webContents: {
+        isDestroyed: () => false,
+        getURL: () => 'http://localhost:5173/',
+        isCrashed: () => true,
+        reload: reloadSpy,
+      },
+    }
+    expect(reloadMainWindow(crashedWindow as never, beforeReload)).toBe(true)
+    expect(loadUrlSpy).toHaveBeenCalledWith('http://localhost:5173')
+
+    const panelWindow = {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        getURL: () => 'http://localhost:5173/',
+        reload: vi.fn(),
+      },
+    }
+    markPanel(panelWindow as never)
+    expect(reloadMainWindow(panelWindow as never)).toBe(false)
+    expect(reloadMainWindow(null)).toBe(false)
   })
 })
 
@@ -391,6 +589,26 @@ describe('browser find and DevTools IPC validation', () => {
     windows.set(contents, dtWindow)
     expect(mayUse(eventFrom(contents), 'settings:get')).toBe(false)
     expect(mayUse(eventFrom(contents), 'browser:set-devtools')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'window:color-mode')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'app:quit-shortcut')).toBe(false)
+  })
+
+  it('window:color-mode 与 app:quit-shortcut 仅允许主窗口发送，拒绝托盘面板与覆盖层页面', () => {
+    const mainContents = new FakeContents()
+    expect(mayUse(eventFrom(mainContents), 'window:color-mode')).toBe(true)
+    expect(mayUse(eventFrom(mainContents), 'app:quit-shortcut')).toBe(true)
+
+    const panelContents = new FakeContents()
+    const panelWindow = {}
+    windows.set(panelContents, panelWindow)
+    markPanel(panelWindow as unknown as Electron.BrowserWindow)
+    expect(mayUse(eventFrom(panelContents), 'window:color-mode')).toBe(false)
+    expect(mayUse(eventFrom(panelContents), 'app:quit-shortcut')).toBe(false)
+
+    const overlayContents = new FakeContents()
+    markOverlay(overlayContents as unknown as WebContents)
+    expect(mayUse(eventFrom(overlayContents), 'window:color-mode')).toBe(false)
+    expect(mayUse(eventFrom(overlayContents), 'app:quit-shortcut')).toBe(false)
   })
 })
 
@@ -401,6 +619,145 @@ describe('notificationSoundPresetArg', () => {
     }
     for (const bad of [undefined, null, '', 'Glass', '../glass.wav', 'beep', 42, {}]) {
       expect(() => notificationSoundPresetArg(bad)).toThrow()
+    }
+  })
+})
+
+describe('isValidBrowserSessionId', () => {
+  it('accepts persisted session ids up to 256 chars and draft keys up to 4096 chars (#4907)', () => {
+    expect(isValidBrowserSessionId('s_01abc')).toBe(true)
+    expect(isValidBrowserSessionId('a'.repeat(256))).toBe(true)
+    expect(isValidBrowserSessionId('a'.repeat(257))).toBe(false)
+
+    const longDraft = `new-session:/${'segment/'.repeat(50)}repo`
+    expect(longDraft.length).toBeGreaterThan(256)
+    expect(isValidBrowserSessionId(longDraft)).toBe(true)
+    expect(isValidBrowserSessionId(`new-session:${'x'.repeat(4_084)}`)).toBe(true)
+    expect(isValidBrowserSessionId(`new-session:${'x'.repeat(4_085)}`)).toBe(false)
+
+    for (const bad of ['', null, undefined, 123, 'new-session:/bad\0path', 's\0id']) {
+      expect(isValidBrowserSessionId(bad)).toBe(false)
+    }
+  })
+})
+
+describe('openSessionBrowserLink', () => {
+  it('routes built-in, connected external, offline external fallback, read-only, and invalid URLs (#4976)', async () => {
+    const builtinOpen = vi.fn()
+    const externalOpen = vi.fn(async () => true)
+    const systemOpen = vi.fn(async () => {})
+
+    // Built-in engine delegates to BrowserViews.openLink.
+    await expect(
+      openSessionBrowserLink('s1', 'https://example.com/a', {
+        browserViews: { isReadOnly: () => false, openLink: builtinOpen },
+        externalBrowser: { engineOf: () => 'builtin', openLink: externalOpen },
+        openExternal: systemOpen,
+      }),
+    ).resolves.toBe('builtin')
+    expect(builtinOpen).toHaveBeenCalledWith('s1', 'https://example.com/a')
+    expect(externalOpen).not.toHaveBeenCalled()
+    expect(systemOpen).not.toHaveBeenCalled()
+
+    builtinOpen.mockClear()
+
+    // Connected Desktop extension or Chrome direct opens in the external browser.
+    await expect(
+      openSessionBrowserLink('s2', 'https://example.com/b', {
+        browserViews: { isReadOnly: () => false, openLink: builtinOpen },
+        externalBrowser: { engineOf: () => 'extension', openLink: externalOpen },
+        openExternal: systemOpen,
+      }),
+    ).resolves.toBe('external')
+    expect(externalOpen).toHaveBeenCalledWith('s2', 'https://example.com/b')
+    expect(builtinOpen).not.toHaveBeenCalled()
+    expect(systemOpen).not.toHaveBeenCalled()
+
+    externalOpen.mockReset().mockResolvedValue(false)
+
+    // Offline external browser cleanly falls back to the system browser instead of a hidden built-in view.
+    await expect(
+      openSessionBrowserLink('s3', 'http://localhost:5173', {
+        browserViews: { isReadOnly: () => false, openLink: builtinOpen },
+        externalBrowser: { engineOf: () => 'autoconnect', openLink: externalOpen },
+        openExternal: systemOpen,
+      }),
+    ).resolves.toBe('system')
+    expect(externalOpen).toHaveBeenCalledWith('s3', 'http://localhost:5173/')
+    expect(systemOpen).toHaveBeenCalledWith('http://localhost:5173/')
+    expect(builtinOpen).not.toHaveBeenCalled()
+
+    externalOpen.mockClear()
+    systemOpen.mockClear()
+
+    // Read-only Bot work sessions ignore browser:open-link without touching built-in or external drivers.
+    await expect(
+      openSessionBrowserLink('bot-ro', 'https://example.com', {
+        browserViews: { isReadOnly: () => true, openLink: builtinOpen },
+        externalBrowser: { engineOf: () => 'extension', openLink: externalOpen },
+        openExternal: systemOpen,
+      }),
+    ).resolves.toBe('ignored')
+    expect(builtinOpen).not.toHaveBeenCalled()
+    expect(externalOpen).not.toHaveBeenCalled()
+    expect(systemOpen).not.toHaveBeenCalled()
+
+    // Non-http(s) URLs are rejected before touching any driver or shell.openExternal.
+    for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'chrome://settings']) {
+      await expect(
+        openSessionBrowserLink('s4', bad, {
+          browserViews: { isReadOnly: () => false, openLink: builtinOpen },
+          externalBrowser: { engineOf: () => 'extension', openLink: externalOpen },
+          openExternal: systemOpen,
+        }),
+      ).rejects.toThrow(/http or https/)
+    }
+    expect(externalOpen).not.toHaveBeenCalled()
+    expect(systemOpen).not.toHaveBeenCalled()
+  })
+
+  it('resolves only regular files strictly inside a local Bot workspace for Save As', async () => {
+    const { mkdir, mkdtemp, realpath, rm, symlink, writeFile } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { resolveLocalBotWorkspaceFile } = await import('./bot-export')
+
+    const userData = await mkdtemp(join(tmpdir(), 'kettu-bot-save-'))
+    const botId = 'bot-aabbcc112233'
+    const workspace = join(userData, 'bots', botId, 'workspace')
+    const outside = join(userData, 'outside')
+    try {
+      await mkdir(join(workspace, 'notes', 'sub'), { recursive: true })
+      await mkdir(outside, { recursive: true })
+      const target = join(workspace, 'notes', 'sub', 'diagram.png')
+      await writeFile(target, Buffer.from([1, 2, 3, 4]))
+      const secret = join(outside, 'secret.txt')
+      await writeFile(secret, 'secret', 'utf8')
+      await symlink(secret, join(workspace, 'escape.txt'))
+
+      const resolved = await resolveLocalBotWorkspaceFile(userData, botId, 'notes/sub/diagram.png')
+      expect(resolved).toEqual({
+        targetReal: await realpath(target),
+        fileName: 'diagram.png',
+      })
+
+      await expect(
+        resolveLocalBotWorkspaceFile(userData, '../evil', 'notes/sub/diagram.png'),
+      ).rejects.toThrow(/botId/i)
+      await expect(resolveLocalBotWorkspaceFile(userData, botId, '../bot.json')).rejects.toThrow(
+        /\.\./,
+      )
+      await expect(resolveLocalBotWorkspaceFile(userData, botId, '/etc/passwd')).rejects.toThrow(
+        /relative/i,
+      )
+      await expect(resolveLocalBotWorkspaceFile(userData, botId, 'notes/sub')).rejects.toThrow(
+        /not a file/i,
+      )
+      await expect(resolveLocalBotWorkspaceFile(userData, botId, 'escape.txt')).rejects.toThrow(
+        /symlink/i,
+      )
+    } finally {
+      await rm(userData, { recursive: true, force: true })
     }
   })
 })

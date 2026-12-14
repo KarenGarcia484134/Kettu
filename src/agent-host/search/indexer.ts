@@ -2,6 +2,7 @@
 // committed write is applied at once, and a reconcile finds what the index missed, which is also
 // how the first build goes, a session at a time between the worker's other requests.
 
+import path from 'node:path'
 import type { ThreadWrite } from '../threads/model'
 import type { ThreadDb } from '../threads/db'
 import { isIndexDamaged, type IndexLog, SearchIndex } from './index'
@@ -24,11 +25,25 @@ const WINDOW = 100
 // A build of fewer sessions than this is not announced: it is a few sessions that fell behind.
 const ANNOUNCE_FROM = 5
 
+interface DeferredSession {
+  /**
+   * The `source.updated_at` mark expected in `search-3.db` when deferral began (null if no row
+   * existed yet). Every write since `baseMark` has been applied except `positions`.
+   */
+  baseMark: number | null
+  /** Entry positions whose latest committed write is still streaming or running. */
+  positions: Set<number>
+}
+
 export class Indexer {
   private timer: ReturnType<typeof setTimeout> | null = null
   private working = false
+  private activeReconcile: Promise<void> | null = null
+  private cancelCurrent = false
+  private rebuilding: Promise<void> | null = null
   private again = false
   private stopped = false
+  private readonly deferred = new Map<string, DeferredSession>()
 
   constructor(
     private readonly db: ThreadDb,
@@ -54,6 +69,7 @@ export class Indexer {
 
   stop(): void {
     this.stopped = true
+    this.deferred.clear()
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
     this.index.close()
@@ -70,24 +86,115 @@ export class Indexer {
       const to = this.db.threadState(sessionId)?.updatedAt
       if (to === undefined) return
       const changes = messageChanges(change.entries)
-      if (change.replace) this.index.replace(sessionId, changes.upserts, to)
-      else {
-        // What an edit from a message set aside is no longer in the conversation.
-        const cut = change.cut === undefined ? [] : (change.setAside ?? []).map(({ pos }) => pos)
-        const removed = [...changes.removed, ...cut]
-        this.index.apply(sessionId, { ...changes, removed }, { from: before, to })
+      if (change.replace) {
+        if (changes.deferred.length === 0) {
+          this.index.replace(sessionId, changes.upserts, to)
+          this.deferred.delete(sessionId)
+          return
+        }
+        // Keep settled entries searchable via a stale mark (to - 1) so a crash before streaming
+        // settles still triggers reconcile on next startup.
+        const staleMark = to - 1
+        this.index.replace(sessionId, changes.upserts, staleMark)
+        this.deferred.set(sessionId, {
+          baseMark: staleMark,
+          positions: new Set(changes.deferred),
+        })
+        return
       }
+
+      const existing = this.deferred.get(sessionId)
+      const deferredPositions = existing ? new Set(existing.positions) : new Set<number>()
+      if (change.cut !== undefined) {
+        for (const pos of deferredPositions) {
+          if (pos >= change.cut) deferredPositions.delete(pos)
+        }
+      }
+      const deferredInWrite = new Set(changes.deferred)
+      for (const { pos } of change.entries) {
+        if (deferredInWrite.has(pos)) deferredPositions.add(pos)
+        else deferredPositions.delete(pos)
+      }
+
+      const cut = change.cut
+      const removed = changes.removed
+
+      if (deferredPositions.size > 0) {
+        let baseMark = existing ? existing.baseMark : before
+        // If this write created a new session with settled searchable entries alongside streaming
+        // ones, seed a stale source row (to - 1) so settled entries are searchable immediately
+        // while keeping the session stale in case of a mid-stream crash.
+        let mark: { from: number | null; to: number } | null = null
+        if (baseMark === null && changes.upserts.length > 0) {
+          baseMark = to - 1
+          mark = { from: null, to: baseMark }
+        }
+        if (
+          changes.upserts.length > 0 ||
+          removed.length > 0 ||
+          cut !== undefined ||
+          mark !== null
+        ) {
+          this.index.apply(sessionId, { upserts: changes.upserts, removed, cut }, mark)
+        }
+        this.deferred.set(sessionId, { baseMark, positions: deferredPositions })
+        return
+      }
+
+      const from = existing ? existing.baseMark : before
+      this.index.apply(sessionId, { upserts: changes.upserts, removed, cut }, { from, to })
+      if (existing) this.deferred.delete(sessionId)
     })
   }
 
   /** Drops sessions whose threads were removed. */
   removed(sessionIds: readonly string[]): void {
+    for (const sessionId of sessionIds) this.deferred.delete(sessionId)
     this.guard(() => this.index.remove(sessionIds))
   }
 
   /** The thread database was replaced, so what the index holds may be of threads that are gone. */
   recovered(): void {
+    this.deferred.clear()
     this.schedule(0)
+  }
+
+  /**
+   * Online lossless rebuild of the derived search index: pauses any in-flight reconcile, deletes
+   * the current and obsolete index files, opens a fresh incremental-vacuum index, re-indexes all
+   * threads from the read-only thread database in slices, and checkpoints the WAL.
+   */
+  rebuild(): Promise<void> {
+    if (this.rebuilding) return this.rebuilding
+    this.rebuilding = this.runRebuild().finally(() => {
+      this.rebuilding = null
+    })
+    return this.rebuilding
+  }
+
+  private async runRebuild(): Promise<void> {
+    if (this.stopped) return
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    this.again = false
+    if (this.activeReconcile) {
+      this.cancelCurrent = true
+      await this.activeReconcile.catch(() => undefined)
+      this.cancelCurrent = false
+    }
+    if (this.stopped) return
+    this.deferred.clear()
+    this.index.close()
+    SearchIndex.remove(this.file)
+    SearchIndex.removeObsolete(path.dirname(this.file))
+    this.index = SearchIndex.open(this.file, this.log)
+    await this.reconcile()
+    if (!this.stopped) {
+      this.index.reclaim()
+      this.index.checkpointTruncate()
+    }
   }
 
   /** Runs `change`, and gives a failure to `failed`: the index is derived, so none is fatal. */
@@ -101,6 +208,7 @@ export class Indexer {
 
   private failed(error: unknown): void {
     if (this.stopped) return
+    this.deferred.clear()
     const reason = error instanceof Error ? error.message : String(error)
     if (isIndexDamaged(error)) {
       this.log('warn', `Search index is damaged, built again: ${reason}`)
@@ -133,24 +241,29 @@ export class Indexer {
    * Makes the index match the thread database: drops sessions it no longer has, and reads in
    * those whose mark differs, newest first.
    */
-  private async reconcile(): Promise<void> {
-    if (this.stopped) return
+  private reconcile(): Promise<void> {
+    if (this.stopped) return Promise.resolve()
     if (this.working) {
       this.again = true
-      return
+      return this.activeReconcile ?? Promise.resolve()
     }
     this.working = true
-    try {
-      do {
-        this.again = false
-        await this.catchUp()
-      } while (this.again && !this.stopped)
-    } catch (error) {
-      this.failed(error)
-    } finally {
-      this.working = false
-    }
-    if (!this.stopped) this.options.onIdle?.()
+    const run = (async () => {
+      try {
+        do {
+          this.again = false
+          await this.catchUp()
+        } while (this.again && !this.stopped && !this.cancelCurrent)
+      } catch (error) {
+        this.failed(error)
+      } finally {
+        this.working = false
+        this.activeReconcile = null
+      }
+      if (!this.stopped && !this.cancelCurrent) this.options.onIdle?.()
+    })()
+    this.activeReconcile = run
+    return run
   }
 
   private async catchUp(): Promise<void> {
@@ -163,24 +276,40 @@ export class Indexer {
     if (announce) this.index.setBuild({ done: 0, total: stale.length })
     let done = 0
     for (const sessionId of stale) {
-      if (this.stopped) return
-      for (const step = this.read(sessionId); !step.next().done;) await this.rest()
+      if (this.stopped || this.cancelCurrent) return
+      for (const step = this.read(sessionId); !step.next().done;) {
+        await this.rest()
+        if (this.stopped || this.cancelCurrent) return
+      }
       done++
       if (announce) this.index.setBuild({ done, total: stale.length })
       await this.rest()
     }
-    if (announce) this.index.setBuild(null)
-    // 本轮重建或覆盖旧会话索引后执行一次受限增量回收，避免空闲页长期滞留。
-    if (!this.stopped) this.index.reclaim()
+    if (announce && !this.cancelCurrent) this.index.setBuild(null)
+    // Run a bounded incremental vacuum after rebuilding or overwriting stale session rows.
+    if (!this.stopped && !this.cancelCurrent) this.index.reclaim()
   }
 
   /** The sessions whose index is behind their thread, newest first; drops those that are gone. */
   private stale(): string[] {
     const threads = this.db.threadMarks()
     const known = this.index.marks()
-    this.index.remove([...known.keys()].filter((id) => !threads.has(id)))
+    const gone = [...known.keys()].filter((id) => !threads.has(id))
+    for (const id of gone) this.deferred.delete(id)
+    this.index.remove(gone)
     return [...threads]
-      .filter(([id, mark]) => known.get(id) !== mark)
+      .filter(([id, mark]) => {
+        const indexed = known.get(id)
+        if (indexed === mark) return false
+        const deferred = this.deferred.get(id)
+        if (
+          deferred &&
+          (deferred.baseMark === null ? indexed === undefined : indexed === deferred.baseMark)
+        ) {
+          return false
+        }
+        return true
+      })
       .sort((a, b) => b[1] - a[1])
       .map(([id]) => id)
   }
@@ -189,6 +318,7 @@ export class Indexer {
   private *read(sessionId: string): Generator<void> {
     const state = this.db.threadState(sessionId)
     if (!state) {
+      this.deferred.delete(sessionId)
       this.index.remove([sessionId])
       return
     }
@@ -199,8 +329,21 @@ export class Indexer {
     }
     // Read after the last range: what was written meanwhile was applied as it came.
     const mark = this.db.threadState(sessionId)?.updatedAt
-    if (mark === undefined) this.index.remove([sessionId])
-    else this.index.setMark(sessionId, mark)
+    if (mark === undefined) {
+      this.deferred.delete(sessionId)
+      this.index.remove([sessionId])
+      return
+    }
+    const deferred = this.deferred.get(sessionId)
+    if (deferred) {
+      // Keep a stale mark while live streaming entries remain deferred so a crash still reconciles,
+      // and re-anchor baseMark so settling advances source.updated_at without another full scan.
+      const staleMark = mark - 1
+      this.index.setMark(sessionId, staleMark)
+      deferred.baseMark = staleMark
+    } else {
+      this.index.setMark(sessionId, mark)
+    }
   }
 
   private rest(): Promise<void> {

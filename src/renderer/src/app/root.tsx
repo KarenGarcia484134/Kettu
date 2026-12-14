@@ -1,13 +1,18 @@
 import { MotionConfig } from 'motion/react'
 import { ErrorBoundary } from '@renderer/components/ui/error-boundary'
+import { themeNoMotion } from '@renderer/lib/theme-no-motion'
 import { useSettingsStore } from '@renderer/stores/settings'
+import { useThemesStore } from '@renderer/stores/themes'
 import { App } from './app'
 
-/** Every Motion animation honors the Reduce motion setting, and the OS setting under System. */
+/** Every Motion animation honors Reduce motion, the OS setting under System, and theme no-motion. */
 export function Root() {
   const reduceMotion = useSettingsStore((s) => s.settings.appearance.reduceMotion)
+  const shownTheme = useThemesStore((s) => s.shown)
+  // Re-read the cached token whenever the active theme changes; OS reduce-motion always wins.
+  const noMotion = shownTheme !== null && themeNoMotion()
   return (
-    <MotionConfig reducedMotion={reduceMotion === 'always' ? 'always' : 'user'}>
+    <MotionConfig reducedMotion={reduceMotion === 'always' || noMotion ? 'always' : 'user'}>
       <ErrorBoundary label="root" reload className="h-svh bg-(--bg-app)">
         <App />
       </ErrorBoundary>

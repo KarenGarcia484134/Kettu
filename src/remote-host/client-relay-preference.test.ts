@@ -11,6 +11,7 @@ import { FakeRelays } from '@shared/remote/fake-relay'
 import { parseClientRelayNodes, type HostConnection } from '@shared/remote/hosts'
 import { hello, HostLink, type LinkRoute } from '@shared/remote/link'
 import { generateKeyPair } from '@shared/remote/noise'
+import { PathTimes } from '@shared/remote/paths'
 import type { DirectAddress } from '@shared/remote/protocol'
 import {
   importRelayKey,
@@ -415,6 +416,15 @@ describe('HostClient relay preference routing and credential isolation', () => {
     // Clearing back to 'auto' restores global preference.
     expect(t.client.setHostRelayRoute(t.host.id, 'auto')).toBe(true)
     expect(t.client.preferredRelayUrl(t.host.relay, t.host.id)).toBe(OWN)
+
+    // PathTimes failure cooldown deprioritizes a just-dropped low-RTT relay behind healthy backups.
+    t.client.setRelayPreference('auto')
+    const times = new PathTimes(() => 10_000)
+    times.failed(`relay ${OWN}`)
+    times.failed(`relay ${HK}`)
+    expect(
+      t.client.regionRoutes(t.host.relay, t.host.id, undefined, times).map((r) => r.url),
+    ).toEqual([SH, MAIN, OWN, HK])
   })
 
   it(
@@ -454,9 +464,10 @@ describe('HostClient relay preference routing and credential isolation', () => {
       const lastPrefer = t.receivedPrefers.at(-1) as { regions?: string[] }
       expect(lastPrefer.regions?.[0]).toBe('sh-1')
 
-      // ClientRelayNodes snapshot reflects active preference, inUse flag, and round-trips through parser.
+      // ClientRelayNodes snapshot reflects active preference, inUse flag, sorting (inUse first, then RTT), and round-trips through parser.
       const nodes = t.client.relayNodes()
       expect(nodes.preference).toBe('official:sh-1')
+      expect(nodes.official[0]).toMatchObject({ id: 'sh-1', inUse: true })
       expect(nodes.official.find((n) => n.id === 'sh-1')?.inUse).toBe(true)
       expect(nodes.official.find((n) => n.id === 'hk-1')?.inUse).toBe(false)
       expect(nodes.own).toEqual([{ origin: OWN, rtt: 8, inUse: false }])

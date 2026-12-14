@@ -13,6 +13,8 @@ import type { FormField, FormValues, PendingElicitation, ToolEntry } from '@shar
 import { emitAppEvent } from '@renderer/app/events'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { ApprovalCard } from '@renderer/components/affect/approval-card'
+import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
+import { containsActiveElement } from '@renderer/lib/protected-surface'
 import { SegmentedControl } from '@renderer/components/segmented-control'
 import { Calendar } from '@renderer/components/ui/calendar'
 import { Checkbox } from '@renderer/components/ui/checkbox'
@@ -293,12 +295,14 @@ export function ElicitationCard({
   entry,
   agentName,
   className,
+  respondSessionId,
 }: {
   ref: Ref<HTMLDivElement>
   sessionId: string
   entry: ToolEntry
   agentName: string
   className?: string
+  respondSessionId?: string
 }) {
   const permission = entry.permission!
   const request = permission.elicitation!
@@ -310,6 +314,7 @@ export function ElicitationCard({
       request={request}
       agentName={agentName}
       className={className}
+      respondSessionId={respondSessionId}
     />
   ) : (
     <LinkCard
@@ -319,6 +324,7 @@ export function ElicitationCard({
       request={request}
       agentName={agentName}
       className={className}
+      respondSessionId={respondSessionId}
     />
   )
 }
@@ -330,6 +336,7 @@ function FormCard({
   request,
   agentName,
   className,
+  respondSessionId,
 }: {
   ref: Ref<HTMLDivElement>
   sessionId: string
@@ -337,12 +344,14 @@ function FormCard({
   request: Extract<PendingElicitation, { kind: 'form' }>
   agentName: string
   className?: string
+  respondSessionId?: string
 }) {
   const { t } = useTranslation('session')
   const permission = entry.permission!
   const [draft, setDraft] = useState(() => startValues(request.fields))
   const [tried, setTried] = useState(false)
-  const { answering, error, away, send } = useAnswering(sessionId)
+  const targetSessionId = respondSessionId ?? sessionId
+  const { answering, error, away, send } = useAnswering(sessionId, targetSessionId)
   const body = useRef<HTMLDivElement>(null)
   const busy = away || answering !== null
   const decline = permission.options.find((o) => o.kind === 'reject_once')
@@ -353,85 +362,89 @@ function FormCard({
     if (busy) return
     setTried(true)
     if (!ready) return
-    const focused = !!body.current?.contains(document.activeElement)
+    const focused = containsActiveElement(body.current)
     const sent = await send('submit', () =>
-      respondWithValues(sessionId, permission.requestId, toValues(request.fields, draft)),
+      respondWithValues(targetSessionId, permission.requestId, toValues(request.fields, draft)),
     )
     if (sent && focused) emitAppEvent({ kind: 'focus-composer' })
   }
 
   const declineIt = () => {
     if (!decline || busy) return
-    void send(decline.id, () => respondToPermission(sessionId, permission.requestId, decline.id))
+    void send(decline.id, () =>
+      respondToPermission(targetSessionId, permission.requestId, decline.id),
+    )
   }
 
   return (
     <div ref={ref} data-entry-id={entry.id} className={cn('min-w-0', className)}>
-      <div ref={body} className="min-w-0" onKeyDownCapture={keepEscape}>
-        <ApprovalCard
-          className="ks-plan"
-          title={request.server}
-          description={t('elicitation.inAgent', { agent: agentName })}
-          icon={<Icon icon={Plug01Icon} size={15} />}
-          label={t('question.asksYou')}
-          approveLabel={t('elicitation.submit')}
-          denyLabel={t('elicitation.decline')}
-          allowAlways={false}
-          shortcuts
-          status="pending"
-          onApprove={async () => {
-            await submit()
-            // A form that is not ready, or an answer that did not go, keeps the card waiting.
-            if (!ready) throw new Error('not ready')
-          }}
-          onDeny={declineIt}
-          preview={
-            <div className="ks-plan__preview" data-search-body="">
-              {request.message && (
-                <p data-selectable="" className="ks-form__message">
-                  {request.message}
-                </p>
-              )}
-              <div className="ks-form">
-                {request.fields.map((field, i) => {
-                  const shown = tried ? errors[i] : null
-                  return (
-                    <div key={field.key} className="contents">
-                      <span className="ks-form__label">
-                        {field.title}
-                        {!field.required && field.type !== 'boolean' && (
-                          <span>{t('elicitation.optional')}</span>
-                        )}
-                      </span>
-                      <div className="ks-form__field">
-                        <FieldControl
-                          field={field}
-                          value={draft[field.key]}
-                          disabled={busy}
-                          invalid={!!shown}
-                          onChange={(value) => setDraft((d) => ({ ...d, [field.key]: value }))}
-                        />
-                        {field.description && (
-                          <span className="ks-form__hint">{field.description}</span>
-                        )}
-                        {shown && <span className="ks-form__error">{shown}</span>}
+      <ProtectedSurface surface="permission" scope="thread" elevated>
+        <div ref={body} className="min-w-0" onKeyDownCapture={keepEscape}>
+          <ApprovalCard
+            className="ks-plan"
+            title={request.server}
+            description={t('elicitation.inAgent', { agent: agentName })}
+            icon={<Icon icon={Plug01Icon} size={15} />}
+            label={t('question.asksYou')}
+            approveLabel={t('elicitation.submit')}
+            denyLabel={t('elicitation.decline')}
+            allowAlways={false}
+            shortcuts
+            status="pending"
+            onApprove={async () => {
+              await submit()
+              // A form that is not ready, or an answer that did not go, keeps the card waiting.
+              if (!ready) throw new Error('not ready')
+            }}
+            onDeny={declineIt}
+            preview={
+              <div className="ks-plan__preview" data-search-body="">
+                {request.message && (
+                  <p data-selectable="" className="ks-form__message">
+                    {request.message}
+                  </p>
+                )}
+                <div className="ks-form">
+                  {request.fields.map((field, i) => {
+                    const shown = tried ? errors[i] : null
+                    return (
+                      <div key={field.key} className="contents">
+                        <span className="ks-form__label">
+                          {field.title}
+                          {!field.required && field.type !== 'boolean' && (
+                            <span>{t('elicitation.optional')}</span>
+                          )}
+                        </span>
+                        <div className="ks-form__field">
+                          <FieldControl
+                            field={field}
+                            value={draft[field.key]}
+                            disabled={busy}
+                            invalid={!!shown}
+                            onChange={(value) => setDraft((d) => ({ ...d, [field.key]: value }))}
+                          />
+                          {field.description && (
+                            <span className="ks-form__hint">{field.description}</span>
+                          )}
+                          {shown && <span className="ks-form__error">{shown}</span>}
+                        </div>
                       </div>
-                    </div>
-                  )
-                })}
+                    )
+                  })}
+                </div>
+                <span className="ks-plan__label">
+                  {t('elicitation.sentTo', { server: request.server })}
+                </span>
               </div>
-              <span className="ks-plan__label">
-                {t('elicitation.sentTo', { server: request.server })}
-              </span>
-            </div>
-          }
-        />
-      </div>
-      {error && (
-        <p role="alert" className="ks-card-error">
-          {error}
-        </p>
-      )}
+            }
+          />
+        </div>
+        {error && (
+          <p role="alert" className="ks-card-error">
+            {error}
+          </p>
+        )}
+      </ProtectedSurface>
     </div>
   )
 }
@@ -443,6 +456,7 @@ function LinkCard({
   request,
   agentName,
   className,
+  respondSessionId,
 }: {
   ref: Ref<HTMLDivElement>
   sessionId: string
@@ -450,10 +464,12 @@ function LinkCard({
   request: Extract<PendingElicitation, { kind: 'url' }>
   agentName: string
   className?: string
+  respondSessionId?: string
 }) {
   const { t } = useTranslation('session')
   const permission = entry.permission!
-  const { answering, error, away, send } = useAnswering(sessionId)
+  const targetSessionId = respondSessionId ?? sessionId
+  const { answering, error, away, send } = useAnswering(sessionId, targetSessionId)
   const busy = away || answering !== null
   const accept = permission.options.find((o) => o.kind === 'allow_once')
   const decline = permission.options.find((o) => o.kind === 'reject_once')
@@ -463,57 +479,59 @@ function LinkCard({
   const open = async () => {
     if (busy || !accept || !usable) return
     const sent = await send(accept.id, () =>
-      respondToPermission(sessionId, permission.requestId, accept.id),
+      respondToPermission(targetSessionId, permission.requestId, accept.id),
     )
     if (sent) openLinkIn(request.url, 'browser', null)
   }
 
   return (
     <div ref={ref} data-entry-id={entry.id} className={cn('min-w-0', className)}>
-      <ApprovalCard
-        className="ks-plan"
-        title={request.server}
-        description={t('elicitation.inAgent', { agent: agentName })}
-        icon={<Icon icon={Plug01Icon} size={15} />}
-        label={t('question.asksYou')}
-        approveLabel={t('elicitation.open', { site })}
-        denyLabel={t('elicitation.decline')}
-        allowAlways={false}
-        shortcuts
-        status="pending"
-        onApprove={async () => {
-          await open()
-          if (!usable || !accept) throw new Error('not usable')
-        }}
-        onDeny={() => {
-          if (!decline || busy) return
-          void send(decline.id, () =>
-            respondToPermission(sessionId, permission.requestId, decline.id),
-          )
-        }}
-        preview={
-          <div className="ks-plan__preview" data-search-body="">
-            {request.message && (
-              <p data-selectable="" className="ks-form__message">
-                {request.message}
-              </p>
-            )}
-            <div className="ks-link">
-              <Icon icon={Globe02Icon} size={16} />
-              <span className="ks-link__text">
-                <b>{site}</b>
-                <span data-selectable="">{request.url}</span>
-              </span>
+      <ProtectedSurface surface="permission" scope="thread" elevated>
+        <ApprovalCard
+          className="ks-plan"
+          title={request.server}
+          description={t('elicitation.inAgent', { agent: agentName })}
+          icon={<Icon icon={Plug01Icon} size={15} />}
+          label={t('question.asksYou')}
+          approveLabel={t('elicitation.open', { site })}
+          denyLabel={t('elicitation.decline')}
+          allowAlways={false}
+          shortcuts
+          status="pending"
+          onApprove={async () => {
+            await open()
+            if (!usable || !accept) throw new Error('not usable')
+          }}
+          onDeny={() => {
+            if (!decline || busy) return
+            void send(decline.id, () =>
+              respondToPermission(targetSessionId, permission.requestId, decline.id),
+            )
+          }}
+          preview={
+            <div className="ks-plan__preview" data-search-body="">
+              {request.message && (
+                <p data-selectable="" className="ks-form__message">
+                  {request.message}
+                </p>
+              )}
+              <div className="ks-link">
+                <Icon icon={Globe02Icon} size={16} />
+                <span className="ks-link__text">
+                  <b>{site}</b>
+                  <span data-selectable="">{request.url}</span>
+                </span>
+              </div>
+              <span className="ks-plan__label">{t('elicitation.opensInBrowser')}</span>
             </div>
-            <span className="ks-plan__label">{t('elicitation.opensInBrowser')}</span>
-          </div>
-        }
-      />
-      {error && (
-        <p role="alert" className="ks-card-error">
-          {error}
-        </p>
-      )}
+          }
+        />
+        {error && (
+          <p role="alert" className="ks-card-error">
+            {error}
+          </p>
+        )}
+      </ProtectedSurface>
     </div>
   )
 }

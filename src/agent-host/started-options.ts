@@ -2,8 +2,11 @@
 // from the option cache, and the start values a pick becomes once checked against it.
 
 import type { AgentOptions } from '@shared/agent-host'
+import { harnessOf } from '@shared/agents'
 import { carriedLevel, modelHasNoLevels } from '@shared/effort'
+import { modelHasNoSpeeds } from '@shared/speed-option'
 import type { AgentId, ConfigOption } from '@shared/thread'
+import { fallbackClaudeEffortOption, isKnownUnsupportedClaudeModel } from './claude/config'
 import { modelOption } from './workflow/host-agents'
 
 /** A model an agent offers; `efforts` is null when Kettu has not yet seen the ones it offers. */
@@ -50,7 +53,7 @@ const SPEED_OPTION_IDS: ReadonlySet<string> = new Set([
   'fast-mode',
   'fast_mode',
 ])
-const NON_SPEED_MODEL_CONFIG_IDS: ReadonlySet<string> = new Set(['context_window'])
+const NON_SPEED_MODEL_CONFIG_IDS: ReadonlySet<string> = new Set(['context_window', 'context'])
 const STANDARD_ALIASES: ReadonlySet<string> = new Set([
   'standard',
   'default',
@@ -70,8 +73,16 @@ function genericLevel(options: AgentOptions | null): ConfigOption | undefined {
   return options?.config.find((o) => o.category === 'thought_level' && o.type === 'select')
 }
 
-function speedOptionOf(options: AgentOptions | null): ConfigOption | undefined {
+function speedOptionOf(
+  options: AgentOptions | null,
+  modelValue?: string | null,
+): ConfigOption | undefined {
   if (!options) return undefined
+  if (typeof modelValue === 'string' && modelValue !== '') {
+    if (modelHasNoSpeeds(options.noSpeeds, modelValue)) return undefined
+    const perModel = options.speeds?.[modelValue]
+    if (perModel) return perModel
+  }
   return (
     options.config.find((o) => o.category === 'model_config' && SPEED_OPTION_IDS.has(o.id)) ??
     options.config.find(
@@ -85,21 +96,27 @@ function speedOptionOf(options: AgentOptions | null): ConfigOption | undefined {
 }
 
 /** Extracts offered speed / service tiers and underlying option metadata from cached options. */
-export function offeredServiceTierMeta(options: AgentOptions | null): {
+export function offeredServiceTierMeta(
+  options: AgentOptions | null,
+  modelValue?: string | null,
+): {
   optionId: string
   type: 'select' | 'boolean'
   tiers: OfferedServiceTier[]
 } | null {
-  const option = speedOptionOf(options)
+  const option = speedOptionOf(options, modelValue)
   if (!option || (option.type !== 'select' && option.type !== 'boolean')) return null
-  const tiers = offeredServiceTiers(options)
+  const tiers = offeredServiceTiers(options, modelValue)
   if (!tiers || tiers.length === 0) return null
   return { optionId: option.id, type: option.type, tiers }
 }
 
 /** Extracts offered speed / service tiers from an agent's cached config options. */
-export function offeredServiceTiers(options: AgentOptions | null): OfferedServiceTier[] | null {
-  const option = speedOptionOf(options)
+export function offeredServiceTiers(
+  options: AgentOptions | null,
+  modelValue?: string | null,
+): OfferedServiceTier[] | null {
+  const option = speedOptionOf(options, modelValue)
   if (!option) return null
   if (option.type === 'boolean') {
     return [
@@ -177,7 +194,8 @@ export function matchServiceTier(
 
 /**
  * The effort option of the model `value`: its own as last seen, or the cached one when the model
- * is the agent's own, whose options the cache was read at. Undefined when it is not known.
+ * is the agent's own (or linked to it via `shownAs`), or for Claude Code a documented family
+ * fallback when the cache has not yet recorded that alias. Undefined when it is not known.
  */
 function levelOf(
   options: AgentOptions | null,
@@ -186,7 +204,37 @@ function levelOf(
 ): ConfigOption | undefined {
   if (!model) return genericLevel(options)
   if (value === null || modelHasNoLevels(options?.noLevels, value)) return undefined
-  return options?.levels[value] ?? (value === model.value ? genericLevel(options) : undefined)
+  const direct = options?.levels[value]
+  if (direct) return direct
+  if (value === model.value) {
+    const generic = genericLevel(options)
+    if (generic) return generic
+  }
+  const choice = model.choices?.find((c) => c.value === value)
+  const peer = choice?.shownAs ?? model.choices?.find((c) => c.shownAs === value)?.value
+  if (peer && !modelHasNoLevels(options?.noLevels, peer)) {
+    const peerLevel =
+      options?.levels[peer] ?? (peer === model.value ? genericLevel(options) : undefined)
+    if (peerLevel) return peerLevel
+  }
+  if (options && harnessOf(options.agentId) === 'claude-code') {
+    return fallbackClaudeEffortOption(choice ?? { value, name: value })
+  }
+  return undefined
+}
+
+function isKnownUnsupportedChoice(
+  options: AgentOptions | null,
+  choice: NonNullable<ConfigOption['choices']>[number],
+): boolean {
+  if (modelHasNoLevels(options?.noLevels, choice.value)) return true
+  if (!options || harnessOf(options.agentId) !== 'claude-code') return false
+  return isKnownUnsupportedClaudeModel({
+    value: choice.value,
+    ...(choice.modelId ? { resolvedModel: choice.modelId } : {}),
+    displayName: choice.name,
+    ...(choice.description ? { description: choice.description } : {}),
+  })
 }
 
 export function offered(options: AgentOptions | null): Offered {
@@ -200,14 +248,15 @@ export function offered(options: AgentOptions | null): Offered {
     }
   }
   return {
-    models: model.choices.map((choice) => ({
-      id: choice.value,
-      name: choice.name,
-      // 明确已知无思考等级的模型返回空数组 []，区分于未知（null）。
-      efforts: modelHasNoLevels(options?.noLevels, choice.value)
-        ? []
-        : choicesOf(levelOf(options, model, choice.value)),
-    })),
+    models: model.choices.map((choice) => {
+      const level = levelOf(options, model, choice.value)
+      return {
+        id: choice.value,
+        name: choice.name,
+        // 明确已知无思考等级的模型返回空数组 []，区分于未知（null）。
+        efforts: level ? choicesOf(level) : isKnownUnsupportedChoice(options, choice) ? [] : null,
+      }
+    }),
     efforts: null,
     serviceTiers,
   }
@@ -276,7 +325,19 @@ export function pickedValues(
       }
     }
     values[level.id] = pick.effort
-  } else if (modelHasNoLevels(options?.noLevels, modelValue)) {
+  } else if (
+    modelHasNoLevels(options?.noLevels, modelValue) ||
+    (options &&
+      modelValue !== null &&
+      harnessOf(options.agentId) === 'claude-code' &&
+      isKnownUnsupportedChoice(
+        options,
+        model?.choices?.find((c) => c.value === modelValue) ?? {
+          value: modelValue,
+          name: modelValue,
+        },
+      ))
+  ) {
     const whose = modelValue === null ? agent.name : `${agent.name}'s model ${modelValue}`
     return { error: `${whose} offers no choice of effort. Leave effort out.` }
   } else {
@@ -289,8 +350,8 @@ export function pickedValues(
   }
 
   if (pick.serviceTier !== undefined) {
-    const speedOpt = speedOptionOf(options)
-    const tiers = offeredServiceTiers(options)
+    const speedOpt = speedOptionOf(options, modelValue)
+    const tiers = offeredServiceTiers(options, modelValue)
     if (!speedOpt || !tiers || tiers.length === 0) {
       return {
         error: `${agent.name} offers no choice of service_tier here. Leave service_tier out.`,

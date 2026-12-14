@@ -104,6 +104,11 @@ ${rows([
   ...(pairedHosts !== null ? ([['Paired hosts', pairedHosts]] as [string, string][]) : []),
   ['Direct connections', directLine(status.direct)],
   ...relayRows(status.relay),
+  ...(status.webRemoteAdmin !== undefined
+    ? ([
+        ['Web remote admin', status.webRemoteAdmin ? 'on (relays, discovery, pairing)' : 'off'],
+      ] as [string, string][])
+    : []),
   ['Account', account],
 ])}
 ${status.debug ? debugReport(status.debug) : ''}`
@@ -161,7 +166,7 @@ export function devicesReport(devices: DeviceSummary[], now: number): string {
  * owner said add and only the device's confirmation is left.
  */
 export function requestReport(
-  pending: { event: DiscoveryRequestEvent; added: boolean } | null,
+  pending: { event: DiscoveryRequestEvent; added: boolean; addedName?: string } | null,
   now: number,
 ): string {
   const request = pending?.event.request
@@ -177,16 +182,17 @@ export function requestReport(
     .join(', ')
   const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1000))
   const left = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+  const addedAs = pending.addedName ?? device.name
   return [
     `${device.name}${about ? ` (${about})` : ''} asks to be added to this computer.`,
     `Code: ${code.slice(0, 3)} ${code.slice(3)}`,
     pending.added
-      ? `Added, waiting for ${device.name} to confirm the code.`
+      ? `Added as ${addedAs}, waiting for ${device.name} to confirm the code.`
       : deviceConfirmed
         ? 'Its user confirmed the code.'
         : 'Its user has not confirmed the code yet.',
     pending.added
-      ? ''
+      ? 'You can still rename it before confirmation: kettu requests add <name>.'
       : `Answer within ${left}: kettu requests add [<name>], or kettu requests reject.`,
     device.known ? 'This device was added before.' : '',
   ]
@@ -211,4 +217,13 @@ export function terminalReport(allowed: boolean): string {
     ? 'Devices may use the terminal: they can run any command on this computer, beyond what an\n' +
         'agent asks to run. kettu terminal off closes their terminals, which keep running here.\n'
     : 'Devices may not use the terminal. kettu terminal on lets them.\n'
+}
+
+/** Whether paired web clients may manage this daemon's relays, discovery, and device pairing. */
+export function webAdminReport(enabled: boolean): string {
+  return enabled
+    ? "Web remote admin is on: paired web clients can manage this host's relays, discovery,\n" +
+        'and device pairing in Settings > Remote access. Run `kettu web-admin off` to disable.\n'
+    : 'Web remote admin is off: paired web clients see remote access settings as read-only.\n' +
+        'Run `kettu web-admin on` to allow web management of relays, discovery, and pairing.\n'
 }

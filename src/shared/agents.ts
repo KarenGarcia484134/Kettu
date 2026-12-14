@@ -208,6 +208,8 @@ export const START_MODE_HARNESSES: readonly HarnessId[] = [
   'deepseek',
   'antigravity',
   'grok',
+  'pi',
+  'omp',
 ]
 
 /** Google Antigravity's full access, Kettu's mode for agy's `--dangerously-skip-permissions`. */
@@ -220,6 +222,7 @@ export const FULL_ACCESS_MODES: readonly string[] = [
   'danger-full-access',
   ANTIGRAVITY_FULL_ACCESS,
   'yolo',
+  'full-access',
 ]
 
 export function isFullAccessMode(value: string | undefined): boolean {
@@ -231,6 +234,14 @@ export const START_MODE_CHARS = 64
 
 export function takesStartMode(id: AgentId): boolean {
   return START_MODE_HARNESSES.includes(harnessOf(id))
+}
+
+/** Harnesses whose Kettu-managed permission modes are opt-in (off by default to keep them native). */
+export const OPTIONAL_PERMISSION_MODE_HARNESSES: readonly HarnessId[] = ['pi']
+
+/** Whether the agent keeps Kettu-managed permission modes off until the user turns them on. */
+export function takesOptionalPermissionModes(id: AgentId): boolean {
+  return OPTIONAL_PERMISSION_MODE_HARNESSES.includes(harnessOf(id))
 }
 
 /** Whether `value` can be the agent's start mode: any mode id, full access included. */

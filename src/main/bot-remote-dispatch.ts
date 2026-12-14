@@ -2,6 +2,7 @@
 // 统一路由全部 BotRemoteCall 变体，透传权限范围与归属元数据，对旧版远端主机安全降级，
 // 并借助 TypeScript 穷尽检查防止桌面端与 Daemon 再次出现分支漂移。
 
+import path from 'node:path'
 import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
 import {
   botProjectBasename,
@@ -18,7 +19,11 @@ import {
   type BotRemoteEvent,
   type BotWorkSessionState,
 } from '@shared/bots'
-import { botWorktreeForLevel, grantLevelOfScope } from '@shared/bot-grants'
+import {
+  botWorktreeForLevel,
+  grantLevelOfScope,
+  grantLevelOfWorkflowPermission,
+} from '@shared/bot-grants'
 import type { Platform } from '@shared/platform'
 import { isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
@@ -116,7 +121,7 @@ export async function dispatchRemoteBotSession(params: {
   const hostLabel = host ? hostDisplayName(host) : call.hostId
 
   const ownerTier = call.bot.sourceKind === 'main' ? (call.permissionMode ?? null) : null
-  const needsScopeGuard = ownerTier === null && isRestrictedBotScope(call.scope)
+  const needsScopeGuard = ownerTier !== 'full-access' && isRestrictedBotScope(call.scope)
   if (needsScopeGuard && !remoteHostSupportsSessionScope(host)) {
     return {
       ok: false,
@@ -130,8 +135,21 @@ export async function dispatchRemoteBotSession(params: {
   if (call.effort) options.thought_level = call.effort
   if (call.bot.sourceKind === 'main' && call.mode) options.mode = call.mode
   if (call.serviceTier) options.service_tier = call.serviceTier
-  const effectiveLevel = ownerTier !== null ? 'full' : grantLevelOfScope(call.scope.level)
+  const effectiveLevel =
+    ownerTier !== null
+      ? grantLevelOfWorkflowPermission(ownerTier)
+      : grantLevelOfScope(call.scope.level)
   const useWorktree = botWorktreeForLevel(effectiveLevel, { extraFolder: call.extraFolder })
+  const targetPlatform: Platform = host?.platform ?? 'linux'
+  const resolvedRepositories =
+    useWorktree && call.repositories && call.repositories.length > 0
+      ? (() => {
+          const targetPath = targetPlatform === 'win32' ? path.win32 : path.posix
+          return call.repositories.map((repo) =>
+            targetPath.isAbsolute(repo) ? repo : targetPath.resolve(call.projectPath, repo),
+          )
+        })()
+      : undefined
 
   try {
     const created = (await callHost(call.hostId, 'sessions.create', {
@@ -146,11 +164,23 @@ export async function dispatchRemoteBotSession(params: {
       ...(useWorktree && call.context ? { botContext: call.context } : {}),
       ...(call.extraFolder ? { registerProject: false } : {}),
       ...(Object.keys(options).length > 0 ? { options } : {}),
-      ...(useWorktree ? { worktree: { base: 'HEAD' } } : {}),
+      ...(useWorktree
+        ? {
+            worktree: {
+              base: 'HEAD',
+              ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
+            },
+          }
+        : {}),
     })) as SessionSummary
     return { ok: true, data: { sessionId: created.id, branch: created.branch } }
   } catch (error) {
-    if (isPortError(error) && error.code === 'invalid_params' && isRestrictedBotScope(call.scope)) {
+    if (
+      isPortError(error) &&
+      error.code === 'invalid_params' &&
+      isRestrictedBotScope(call.scope) &&
+      !/worktree|repositor|工作树|仓库/i.test(error.message)
+    ) {
       return {
         ok: false,
         code: 'failed',

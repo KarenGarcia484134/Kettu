@@ -15,6 +15,8 @@ import { WORKING_RUNS } from '@shared/routines'
 import type { RoutineAction, RoutineCardFields, RoutineChangeEntry as Entry } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { PermissionRequest } from '@renderer/components/affect/permission-request'
+import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
+import { containsActiveElement } from '@renderer/lib/protected-surface'
 import { Button } from '@renderer/components/ui/button'
 import { emitAppEvent } from '@renderer/app/events'
 import { minutesLabel, scheduleWords } from '@renderer/features/routines/model'
@@ -60,6 +62,7 @@ type Field =
   | 'project'
   | 'agent'
   | 'scope'
+  | 'readRoots'
   | 'permissionMode'
   | 'allowSubsessions'
   | 'timeLimit'
@@ -73,6 +76,7 @@ const FIELDS: Record<RoutineAction, readonly Field[]> = {
     'project',
     'agent',
     'scope',
+    'readRoots',
     'permissionMode',
     'allowSubsessions',
     'timeLimit',
@@ -84,12 +88,13 @@ const FIELDS: Record<RoutineAction, readonly Field[]> = {
     'project',
     'agent',
     'scope',
+    'readRoots',
     'permissionMode',
     'allowSubsessions',
     'timeLimit',
   ],
   delete: ['name', 'schedule', 'project', 'agent'],
-  run: ['name', 'scope', 'permissionMode', 'allowSubsessions'],
+  run: ['name', 'scope', 'readRoots', 'permissionMode', 'allowSubsessions'],
 }
 
 /** Words for a Routine's settings, in the window's language, for the session's host. */
@@ -116,6 +121,10 @@ function useWords(hostId: string | null) {
         return `${tr(`permission.level.${routine.scope.level}.name`)} · ${
           routine.scope.web ? t('routineChange.web') : t('routineChange.noWeb')
         }`
+      case 'readRoots':
+        return routine.readRoots && routine.readRoots.length > 0
+          ? routine.readRoots.join(', ')
+          : tr('permission.readRoots.none')
       case 'permissionMode':
         switch (routine.permissionMode) {
           case 'ask':
@@ -151,6 +160,7 @@ function useLabels(): Record<Field | 'prompt', string> {
     project: tr('routine.project'),
     agent: tr('routine.agent'),
     scope: tr('routine.permissions'),
+    readRoots: tr('permission.readRoots.cardLabel'),
     permissionMode: tr('permission.mode.name'),
     allowSubsessions: tr('permission.allowSubsessions.cardLabel'),
     timeLimit: tr('routine.timeLimit'),
@@ -200,6 +210,7 @@ function RoutineRows({ entry, hostId }: { entry: Entry; hostId: string | null })
   const rows: { field: Field; from: string | null; to: string; danger?: boolean }[] = []
   for (const field of FIELDS[entry.action]) {
     if (!before) {
+      if (field === 'readRoots' && (!routine.readRoots || routine.readRoots.length === 0)) continue
       if (field === 'permissionMode' && !routine.permissionMode) continue
       if (field === 'allowSubsessions' && !routine.allowSubsessions) continue
     }
@@ -290,7 +301,7 @@ function RoutineCard({
 
   const answer = async (decision: 'confirm' | 'decline'): Promise<void> => {
     if (away || answering !== null || doing) return
-    const focused = !!card.current?.contains(document.activeElement)
+    const focused = containsActiveElement(card.current)
     const sent = await send(decision, () =>
       host('routines.answerChange', { sessionId, entryId: entry.id, decision }),
     )
@@ -310,58 +321,60 @@ function RoutineCard({
 
   return (
     <div ref={card} data-entry-id={entry.id} className={cn('min-w-0', className)}>
-      <PermissionRequest
-        className={cn(
-          'ks-permission ks-settings-card ks-routine-card',
-          action === 'delete' && 'ks-routine-card--danger',
+      <ProtectedSurface surface="permission" scope="thread" elevated>
+        <PermissionRequest
+          className={cn(
+            'ks-permission ks-settings-card ks-routine-card',
+            action === 'delete' && 'ks-routine-card--danger',
+          )}
+          agent={{ name: asker, avatar: <Icon icon={TimeScheduleIcon} size={16} /> }}
+          action={title}
+          target={who}
+          risk="risky"
+          scopes={['once']}
+          decision={null}
+          onDecisionChange={(next) => {
+            if (next) void answer(next.allow ? 'confirm' : 'decline')
+          }}
+          revocable={false}
+          disabled={answering !== null || doing || away}
+          actions={
+            routineId !== null && (
+              <button
+                type="button"
+                className="ui-prc__btn ks-permission__other ks-settings-card__view"
+                onClick={() => openRoutine(routineId)}
+              >
+                {t('routineChange.view')}
+                <Icon icon={ArrowRight01Icon} size={12} />
+              </button>
+            )
+          }
+          labels={{
+            title: () => <b>{title}</b>,
+            risk: () => t('status.needsApproval'),
+            allow: () => (
+              <>
+                <Icon icon={button.icon} size={14} />
+                {doing ? t('routineChange.doing') : t(button.key)}
+              </>
+            ),
+            deny: (
+              <>
+                <Icon icon={Cancel01Icon} size={14} />
+                {t('routineChange.decline')}
+              </>
+            ),
+          }}
+        >
+          <RoutineRows entry={entry} hostId={hostId} />
+        </PermissionRequest>
+        {error && (
+          <p role="alert" className="ks-card-error">
+            {error}
+          </p>
         )}
-        agent={{ name: asker, avatar: <Icon icon={TimeScheduleIcon} size={16} /> }}
-        action={title}
-        target={who}
-        risk="risky"
-        scopes={['once']}
-        decision={null}
-        onDecisionChange={(next) => {
-          if (next) void answer(next.allow ? 'confirm' : 'decline')
-        }}
-        revocable={false}
-        disabled={answering !== null || doing || away}
-        actions={
-          routineId !== null && (
-            <button
-              type="button"
-              className="ui-prc__btn ks-permission__other ks-settings-card__view"
-              onClick={() => openRoutine(routineId)}
-            >
-              {t('routineChange.view')}
-              <Icon icon={ArrowRight01Icon} size={12} />
-            </button>
-          )
-        }
-        labels={{
-          title: () => <b>{title}</b>,
-          risk: () => t('status.needsApproval'),
-          allow: () => (
-            <>
-              <Icon icon={button.icon} size={14} />
-              {doing ? t('routineChange.doing') : t(button.key)}
-            </>
-          ),
-          deny: (
-            <>
-              <Icon icon={Cancel01Icon} size={14} />
-              {t('routineChange.decline')}
-            </>
-          ),
-        }}
-      >
-        <RoutineRows entry={entry} hostId={hostId} />
-      </PermissionRequest>
-      {error && (
-        <p role="alert" className="ks-card-error">
-          {error}
-        </p>
-      )}
+      </ProtectedSurface>
     </div>
   )
 }

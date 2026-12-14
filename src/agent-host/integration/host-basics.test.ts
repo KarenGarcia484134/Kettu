@@ -146,6 +146,13 @@ describe('drivers', () => {
         drivers: { 'cline-sdk': failing },
       })
       const window = host.connect()
+      const before = await window.request('agents.list', undefined)
+      expect(before.find((a) => a.id === 'cline')?.protocol).toBe('cline-sdk')
+      expect(before.find((a) => a.id === 'pi')?.protocol).toBe('pi-rpc')
+      expect(before.find((a) => a.id === 'deepseek')?.protocol).toBe('dsh-sdk')
+      expect(before.find((a) => a.id === 'zcode')?.protocol).toBe('zcode-cli')
+      expect(before.find((a) => a.id === 'opencode')?.protocol).toBeNull()
+
       const { id } = await window.request('sessions.create', {
         agentId: 'cline',
         projectPath: host.project,
@@ -154,6 +161,8 @@ describe('drivers', () => {
       await window.untilStatus(id, 'ready')
       // The launch named a version the SDK was checked on, so the start tried it first.
       expect(tries).toBe(1)
+      const after = await window.request('agents.list', undefined)
+      expect(after.find((a) => a.id === 'cline')?.protocol).toBe('acp')
     })
 
     it('falls back to the harness’s protocol when it fails, and the session opens all the same', async () => {
@@ -181,6 +190,10 @@ describe('drivers', () => {
         drivers: { 'opencode-server': failing },
       })
       const window = host.connect()
+      const before = await window.request('agents.list', undefined)
+      expect(before.find((a) => a.id === 'opencode')?.protocol).toBe('opencode-server')
+      expect(before.find((a) => a.id === 'cline')?.protocol).toBeNull()
+
       const { id } = await window.request('sessions.create', {
         agentId: 'opencode',
         projectPath: host.project,
@@ -188,6 +201,8 @@ describe('drivers', () => {
       await window.open(id)
       await window.untilStatus(id, 'ready')
       expect(tries).toBe(1)
+      const after = await window.request('agents.list', undefined)
+      expect(after.find((a) => a.id === 'opencode')?.protocol).toBe('acp')
 
       // The fake agent answers over ACP, as the harness's own protocol.
       await window.request('sessions.prompt', {
@@ -603,6 +618,192 @@ describe('tool-output-append', () => {
       })
       server.notify('turn/completed', { ...started, turn: turn(started.turnId!, 'completed') })
       await window.untilStatus(id, 'ready')
+    })
+
+    it('delivers structured diffs to desktop and structured-diff devices while expanding them for legacy devices', async () => {
+      const EDIT_PROMPT = 'apply edits'
+      const server = new FakeAppServer()
+      const started: { threadId?: string; turnId?: string } = {}
+      server.on('turn/start', (params, self) => {
+        const turnId = self.nextTurnId()
+        const input = params.input as { text?: string }[]
+        if (input[0]?.text === EDIT_PROMPT) {
+          Object.assign(started, { threadId: params.threadId, turnId })
+        }
+        return { turn: turn(turnId) }
+      })
+
+      const host = await startTestHost({
+        fakeAppServer: server,
+        sessionTimings: { flushMs: 0, checkpointMs: 10 },
+      })
+      hosts.push(host)
+
+      const window = host.connect()
+      const modern = host.connect({
+        id: `${'0'.repeat(31)}3`,
+        name: 'Modern Client',
+        structuredDiff: true,
+      })
+      const legacy = host.connect({
+        id: `${'0'.repeat(31)}4`,
+        name: 'Legacy Client',
+      })
+
+      const { id } = await window.request('sessions.create', {
+        agentId: 'codex',
+        projectPath: host.project,
+      })
+      await window.open(id)
+      await modern.open(id)
+      await legacy.open(id)
+      await window.untilStatus(id, 'ready')
+
+      void window.request('sessions.prompt', {
+        sessionId: id,
+        content: [{ type: 'text', text: EDIT_PROMPT }],
+      })
+      await vi.waitFor(() => expect(started.turnId).toBeDefined())
+
+      const filePath = `${host.project}/example.ts`
+      const patchItem = {
+        type: 'fileChange',
+        id: 'fc-1',
+        status: 'completed',
+        changes: [
+          {
+            path: filePath,
+            kind: { type: 'update', move_path: null },
+            diff: '@@ -12,3 +12,3 @@\n line12\n-line13\n+LINE13\n line14\n',
+          },
+        ],
+      }
+      server.notify('item/completed', { ...started, item: patchItem })
+
+      await Promise.all([
+        window.untilEntry(id, (e) => e.id === 't:fc-1'),
+        modern.untilEntry(id, (e) => e.id === 't:fc-1'),
+        legacy.untilEntry(id, (e) => e.id === 't:fc-1'),
+      ])
+      server.notify('turn/completed', { ...started, turn: turn(started.turnId!, 'completed') })
+      await window.untilStatus(id, 'ready')
+
+      // Desktop window and structured-diff client receive real 1-based line starts.
+      for (const port of [window, modern]) {
+        const tool = port.entries(id).find((e) => e.id === 't:fc-1') as ToolEntry | undefined
+        expect(tool?.content).toEqual([
+          {
+            type: 'diff',
+            path: filePath,
+            oldStart: 12,
+            newStart: 12,
+            oldText: 'line12\nline13\nline14',
+            newText: 'line12\nLINE13\nline14',
+          },
+        ])
+      }
+
+      // Legacy client receives plain diffs stripped of structured fields, both live and via sessions.entry/open.
+      const legacyTool = legacy.entries(id).find((e) => e.id === 't:fc-1') as ToolEntry | undefined
+      expect(legacyTool?.content).toEqual([
+        {
+          type: 'diff',
+          path: filePath,
+          oldText: 'line12\nline13\nline14',
+          newText: 'line12\nLINE13\nline14',
+        },
+      ])
+
+      const legacyEntry = (await legacy.request('sessions.entry', {
+        sessionId: id,
+        entryId: 't:fc-1',
+      })) as ToolEntry
+      expect(legacyEntry.content).toEqual([
+        {
+          type: 'diff',
+          path: filePath,
+          oldText: 'line12\nline13\nline14',
+          newText: 'line12\nLINE13\nline14',
+        },
+      ])
+
+      const modernEntry = (await modern.request('sessions.entry', {
+        sessionId: id,
+        entryId: 't:fc-1',
+      })) as ToolEntry
+      expect(modernEntry.content).toEqual([
+        {
+          type: 'diff',
+          path: filePath,
+          oldStart: 12,
+          newStart: 12,
+          oldText: 'line12\nline13\nline14',
+          newText: 'line12\nLINE13\nline14',
+        },
+      ])
+    })
+  })
+
+  describe('Bot first-turn failure returned draft routing and retry clearing (#5607)', () => {
+    it('returns a failed Bot first message only to the sending port and clears returned drafts on retry', async () => {
+      const host = await startTestHost()
+      hosts.push(host)
+      const mac = host.connect()
+      const win = host.connect({ id: 'win-paired-1', name: 'Windows PC' })
+
+      const bot = await mac.request('bots.create', {
+        name: 'Draft Bot',
+        handle: 'draft-bot',
+        agentId: 'fake-agent',
+      })
+
+      // 1. Send first Bot message from Mac that fails silently before producing agent output.
+      const { sessionId } = await mac.request('bots.sendMain', {
+        botId: bot.id,
+        text: '/error --silent --hold 200',
+      })
+      await mac.open(sessionId)
+      await mac.untilEntry(
+        sessionId,
+        (entry) => entry.kind === 'notice' && entry.cause === 'turn_failed',
+      )
+
+      // Mac (the sender) receives session.returned; Windows (other online device) does NOT.
+      await mac.until(() =>
+        mac.events.some(
+          (event) => event.type === 'session.returned' && event.sessionId === sessionId,
+        ),
+      )
+      expect(
+        win.events.some(
+          (event) => event.type === 'session.returned' && event.sessionId === sessionId,
+        ),
+      ).toBe(false)
+      expect(await win.request('sessions.takeReturned', { sessionId })).toEqual([])
+
+      // 2. Retrying from Mac drops the unclaimed returned record immediately and broadcasts session.returnedCleared.
+      win.events.length = 0
+      await mac.request('sessions.retry', { sessionId })
+      // While the retried turn is still running (--hold 200), the prior unclaimed returned record is already gone.
+      expect(await mac.request('sessions.takeReturned', { sessionId })).toEqual([])
+      await win.until(() =>
+        win.events.some(
+          (event) =>
+            event.type === 'session.returnedCleared' &&
+            event.sessionId === sessionId &&
+            event.text === '/error --silent --hold 200',
+        ),
+      )
+      expect(
+        win.events.find(
+          (event) => event.type === 'session.returnedCleared' && event.sessionId === sessionId,
+        ),
+      ).toMatchObject({
+        type: 'session.returnedCleared',
+        sessionId,
+        text: '/error --silent --hold 200',
+        attachmentIds: [],
+      })
     })
   })
 })

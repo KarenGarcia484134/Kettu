@@ -15,17 +15,19 @@ import {
   WifiDisconnected01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
 import { toast } from '@renderer/components/ui/toast'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { CopyWorkSessionDialog } from '@renderer/features/bots/copy-work-session-dialog'
 import { SourceKindBadge } from '@renderer/features/bots/source-kind-badge'
-import { errorMessage } from '@renderer/lib/host'
+import { botHost, errorMessage } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
+import { useResolvedHostLabel } from '@renderer/stores/hosts'
 import { useNamesHosts } from '@renderer/stores/window-host'
 import { openSession } from '@renderer/stores/view'
 import { useEntry, useEntryAnimation } from '../use-thread'
@@ -43,6 +45,10 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
   const retryPending = useBotsStore((s) => s.retryPending)
   const cancelRequest = useBotsStore((s) => s.cancelRequest)
   const bot = useBotsStore((s) => (entry ? s.byId[entry.botId] : undefined))
+  const botHome =
+    useBotsStore((s) => (entry ? (s.homes[entry.botId] ?? null) : null)) ??
+    (entry ? botHost(entry.botId) : null)
+  const targetHostName = useResolvedHostLabel(entry?.targetHostId, entry?.targetHostName, botHome)
   const namesHosts = useNamesHosts()
   const [busy, setBusy] = useState(false)
   const [copyOpen, setCopyOpen] = useState(false)
@@ -114,16 +120,19 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
                   ) : (
                     <HostIcon platform={entry.targetPlatform} className="size-3" />
                   )}
-                  {entry.targetHostName}
+                  {targetHostName}
                 </span>
                 <span>/</span>
               </>
             )}
             <span className="font-medium text-primary">{entry.projectName}</span>
             <span>·</span>
-            <span>
-              {agentName(entry.agentId, entry.targetHostId)}
-              {entry.model ? ` · ${entry.model}` : ''}
+            <span className="inline-flex items-center gap-1">
+              <AgentMark agent={entry.agentId} size={12} hostId={entry.targetHostId} />
+              <span>
+                {agentName(entry.agentId, entry.targetHostId)}
+                {entry.model ? ` · ${entry.model}` : ''}
+              </span>
             </span>
             {entry.branch && (
               <>

@@ -1,4 +1,12 @@
 import { describe, expect, it } from 'vitest'
+import enArtifacts from './locales/en/artifacts.json'
+import zhArtifacts from './locales/zh-CN/artifacts.json'
+import enBrowser from './locales/en/browser.json'
+import zhBrowser from './locales/zh-CN/browser.json'
+import enSettings from './locales/en/settings.json'
+import zhSettings from './locales/zh-CN/settings.json'
+import enShell from './locales/en/shell.json'
+import zhShell from './locales/zh-CN/shell.json'
 import {
   BROWSER_EXTENSION_DOCS_URL,
   BROWSER_EXTENSION_DOCS_URL_ZH,
@@ -8,12 +16,17 @@ import {
   browserExtensionDownloadUrl,
   canonicalBrowserUrl,
   canonicalExternalBrowserName,
+  classifyExternalChromeError,
   desktopViewportFor,
+  DRAFT_BROWSER_PREFIX,
+  EXTERNAL_CHROME_ERROR_CODES,
   extensionInstanceMatchesBrowser,
   filterRemainingInstalledBrowsers,
   fitPageViewport,
   fitViewport,
   inferExternalBrowserIdFromName,
+  isAgentOwnedBrowserTab,
+  isDraftBrowserSession,
   isFixedFrameViewport,
   isGenericChromeBrowserName,
   isUsableBrowserFrame,
@@ -23,6 +36,7 @@ import {
   PAGE_SIZES,
   pageSizeOf,
   parseSessionBrowserTabs,
+  reconcileDraftBrowserSessions,
   resolveExtensionBrowserIdentity,
   sameBrowserUrl,
   samePageSize,
@@ -576,5 +590,228 @@ describe('external browser extension identity resolution & dedupe (#4265)', () =
       'vivaldi',
       'chromium',
     ])
+  })
+})
+
+describe('isAgentOwnedBrowserTab 与页面尺寸禁用态文案 (#4708)', () => {
+  it('仅在控制权归属 agent 且当前选中非空标签即为 agentTab 时判定为被 Agent 占用', () => {
+    // Agent 正在控制当前选中的标签页（含 acting 为 true/false 的整个回合控制周期）：返回 true。
+    expect(
+      isAgentOwnedBrowserTab({
+        control: { kind: 'agent', acting: true },
+        selected: 'tab-agent',
+        agentTab: 'tab-agent',
+      }),
+    ).toBe(true)
+    expect(
+      isAgentOwnedBrowserTab({
+        control: { kind: 'agent', acting: false },
+        selected: 'tab-agent',
+        agentTab: 'tab-agent',
+      }),
+    ).toBe(true)
+
+    // Agent 在操作 agentTab，但用户切换到了其他标签页：不应禁用当前用户标签页。
+    expect(
+      isAgentOwnedBrowserTab({
+        control: { kind: 'agent', acting: true },
+        selected: 'tab-user',
+        agentTab: 'tab-agent',
+      }),
+    ).toBe(false)
+
+    // 选中标签页或 agentTab 为空时，不误判为占用（避免 null === null 误命中）。
+    expect(
+      isAgentOwnedBrowserTab({
+        control: { kind: 'agent', acting: false },
+        selected: null,
+        agentTab: null,
+      }),
+    ).toBe(false)
+
+    // 用户已接管、Agent 等待用户操作或回合已空闲时，即使选中 agentTab 也应允许调整页面尺寸。
+    expect(
+      isAgentOwnedBrowserTab({
+        control: { kind: 'you', since: 1 },
+        selected: 'tab-agent',
+        agentTab: 'tab-agent',
+      }),
+    ).toBe(false)
+    expect(
+      isAgentOwnedBrowserTab({
+        control: {
+          kind: 'asks',
+          ask: { id: 1, step: 'sign_in', target: 'example.com', reason: 'Sign in' },
+        },
+        selected: 'tab-agent',
+        agentTab: 'tab-agent',
+      }),
+    ).toBe(false)
+    expect(
+      isAgentOwnedBrowserTab({
+        control: { kind: 'idle' },
+        selected: 'tab-agent',
+        agentTab: 'tab-agent',
+      }),
+    ).toBe(false)
+    expect(isAgentOwnedBrowserTab(undefined)).toBe(false)
+  })
+
+  it('browser.json 的 viewport.disabledAgent 在 en 与 zh-CN 中非空且 {{agent}} 占位符对齐', () => {
+    const placeholdersOf = (text: string) =>
+      [...new Set([...text.matchAll(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g)].map((m) => m[1]!))].sort()
+
+    expect(enBrowser.viewport.disabledAgent.trim().length).toBeGreaterThan(0)
+    expect(zhBrowser.viewport.disabledAgent.trim().length).toBeGreaterThan(0)
+    expect(placeholdersOf(enBrowser.viewport.disabledAgent)).toEqual(['agent'])
+    expect(placeholdersOf(zhBrowser.viewport.disabledAgent)).toEqual(['agent'])
+    expect(Object.keys(zhBrowser.viewport).sort()).toEqual(Object.keys(enBrowser.viewport).sort())
+  })
+
+  it('settings.json 的浏览器独立代理与高级代理联动文案在 en 与 zh-CN 中完整对齐 (#4579)', () => {
+    expect(Object.keys(zhSettings.browser.proxy).sort()).toEqual(
+      Object.keys(enSettings.browser.proxy).sort(),
+    )
+    expect(Object.keys(zhSettings.advanced.proxy).sort()).toEqual(
+      Object.keys(enSettings.advanced.proxy).sort(),
+    )
+    expect(Object.keys(zhSettings.advanced.proxy.applyToBrowser).sort()).toEqual(
+      Object.keys(enSettings.advanced.proxy.applyToBrowser).sort(),
+    )
+    for (const locale of [enSettings, zhSettings]) {
+      expect(locale.browser.groups.network.trim().length).toBeGreaterThan(0)
+      expect(locale.browser.proxy.catalogDescription).toContain('follow')
+      expect(locale.browser.proxy.catalogDescription).toContain('direct')
+      expect(locale.browser.proxy.followGlobalCustomNote).toContain('{{url}}')
+      expect(locale.browser.proxy.followGlobalCustomNote).toContain('<link>')
+      expect(locale.browser.proxy.followSystemNote).toContain('<link>')
+      expect(locale.advanced.proxy.applyToBrowser.description).toContain('<link>')
+      expect(locale.advanced.proxy.applyToBrowser.overriddenDirect).toContain('<link>')
+      expect(locale.advanced.proxy.applyToBrowser.overriddenCustom).toContain('{{url}}')
+      expect(locale.advanced.proxy.applyToBrowser.overriddenCustom).toContain('<link>')
+      expect(locale.advanced.proxy.browserFollowNote).toContain('<link>')
+      expect(locale.advanced.proxy.browserOverriddenDirectNote).toContain('<link>')
+      expect(locale.advanced.proxy.browserOverriddenCustomNote).toContain('{{url}}')
+      expect(locale.advanced.proxy.browserOverriddenCustomNote).toContain('<link>')
+      expect(locale.agentSettings.warning.browserProxy.trim().length).toBeGreaterThan(0)
+    }
+  })
+
+  it('identifies draft browser context keys and reconciles active vs stale drafts (#4907)', () => {
+    const draftA = `${DRAFT_BROWSER_PREFIX}/Users/dev/project-a`
+    const draftB = `${DRAFT_BROWSER_PREFIX}/Users/dev/project-b`
+    const remoteDraft = `${DRAFT_BROWSER_PREFIX}kettu-host:0123456789abcdef0123456789abcdef:/srv/app`
+
+    expect(isDraftBrowserSession(draftA)).toBe(true)
+    expect(isDraftBrowserSession(remoteDraft)).toBe(true)
+    expect(isDraftBrowserSession(DRAFT_BROWSER_PREFIX)).toBe(false)
+    expect(isDraftBrowserSession('')).toBe(false)
+    expect(isDraftBrowserSession('s_01abc')).toBe(false)
+    expect(isDraftBrowserSession('task:t1')).toBe(false)
+    expect(isDraftBrowserSession('bot:b1')).toBe(false)
+
+    // Leaving project-a while project-b remains active marks only project-a as stale.
+    expect(
+      reconcileDraftBrowserSessions([draftA, draftB, 's_persisted'], [draftB, draftB, 'ignored']),
+    ).toEqual({
+      active: [draftB],
+      stale: [draftA],
+    })
+
+    // Leaving all draft screens marks every tracked draft as stale so resources are reclaimed.
+    expect(reconcileDraftBrowserSessions([draftB, draftA], [])).toEqual({
+      active: [],
+      stale: [draftA, draftB],
+    })
+
+    // Project-less New session draft panels on local and remote hosts are also valid draft keys.
+    const localNoProject = `${DRAFT_BROWSER_PREFIX}no-project:local`
+    const remoteNoProject = `${DRAFT_BROWSER_PREFIX}no-project:host-1`
+    expect(isDraftBrowserSession(localNoProject)).toBe(true)
+    expect(isDraftBrowserSession(remoteNoProject)).toBe(true)
+    expect(
+      reconcileDraftBrowserSessions([localNoProject, remoteNoProject], [localNoProject]),
+    ).toEqual({
+      active: [localNoProject],
+      stale: [remoteNoProject],
+    })
+  })
+
+  it('keeps New session side-panel empty and unavailable copy aligned in en and zh-CN (#5047)', () => {
+    expect(Object.keys(zhShell.surfaces.list.off).sort()).toEqual(
+      Object.keys(enShell.surfaces.list.off).sort(),
+    )
+    expect(Object.keys(zhShell.surfaces.unavailable).sort()).toEqual(
+      Object.keys(enShell.surfaces.unavailable).sort(),
+    )
+    expect(Object.keys(zhArtifacts.sideList.empty).sort()).toEqual(
+      Object.keys(enArtifacts.sideList.empty).sort(),
+    )
+    for (const locale of [enShell, zhShell]) {
+      expect(locale.surfaces.list.off.noProject.trim().length).toBeGreaterThan(0)
+      expect(locale.surfaces.unavailable.noProjectTitle.trim().length).toBeGreaterThan(0)
+      expect(locale.surfaces.unavailable.noProjectText.trim().length).toBeGreaterThan(0)
+      expect(locale.surfaces.unavailable.firstMessageTitle.trim().length).toBeGreaterThan(0)
+      expect(locale.surfaces.unavailable.firstMessageText.trim().length).toBeGreaterThan(0)
+    }
+    for (const locale of [enArtifacts, zhArtifacts]) {
+      expect(locale.sideList.empty.noSession.title.trim().length).toBeGreaterThan(0)
+      expect(locale.sideList.empty.noSession.body.trim().length).toBeGreaterThan(0)
+      expect(locale.sideList.empty.noProject.title.trim().length).toBeGreaterThan(0)
+      expect(locale.sideList.empty.noProject.body.trim().length).toBeGreaterThan(0)
+    }
+  })
+})
+
+describe('classifyExternalChromeError (#4212)', () => {
+  it('classifies common Chrome direct-connection errors into stable locale keys', () => {
+    expect(
+      classifyExternalChromeError(
+        'External Chrome is not connected. Open Chrome 144+, enable remote debugging at chrome://inspect/#remote-debugging, or switch this session back to Kettu built-in browser.',
+      ),
+    ).toBe('notConnected')
+    expect(classifyExternalChromeError('External Chrome is not connected.')).toBe('notConnected')
+    expect(
+      classifyExternalChromeError(
+        'Timed out waiting for Chrome remote debugging authorization. Click Allow in Chrome and try again.',
+      ),
+    ).toBe('authTimeout')
+    expect(
+      classifyExternalChromeError('Chrome closed the remote debugging connection (code 1006).'),
+    ).toBe('connectionClosed')
+    expect(classifyExternalChromeError('External Chrome connection closed: closed (1006)')).toBe(
+      'connectionClosed',
+    )
+    expect(
+      classifyExternalChromeError(
+        'Could not connect to Chrome remote debugging: Unexpected server response: 403',
+      ),
+    ).toBe('connectionClosed')
+    expect(
+      classifyExternalChromeError(
+        'Could not connect to Chrome remote debugging: connect ECONNREFUSED 127.0.0.1:9222',
+      ),
+    ).toBe('connectFailed')
+    expect(
+      classifyExternalChromeError('CDP command Browser.getVersion timed out after 20000 ms.'),
+    ).toBe('timeout')
+    expect(classifyExternalChromeError('CDP error -32601')).toBe('protocolError')
+    expect(classifyExternalChromeError('Unexpected custom failure')).toBeNull()
+    expect(classifyExternalChromeError('')).toBeNull()
+    expect(classifyExternalChromeError('   ')).toBeNull()
+    expect(classifyExternalChromeError(null)).toBeNull()
+    expect(classifyExternalChromeError(undefined)).toBeNull()
+  })
+
+  it('keeps browser.engine.errors aligned in en and zh-CN settings catalogs', () => {
+    const expectedKeys = [...EXTERNAL_CHROME_ERROR_CODES, 'unknown'].sort()
+    expect(Object.keys(enSettings.browser.engine.errors).sort()).toEqual(expectedKeys)
+    expect(Object.keys(zhSettings.browser.engine.errors).sort()).toEqual(expectedKeys)
+    for (const locale of [enSettings, zhSettings]) {
+      for (const code of EXTERNAL_CHROME_ERROR_CODES) {
+        expect(locale.browser.engine.errors[code].trim().length).toBeGreaterThan(0)
+      }
+      expect(locale.browser.engine.errors.unknown).toContain('{{detail}}')
+    }
   })
 })

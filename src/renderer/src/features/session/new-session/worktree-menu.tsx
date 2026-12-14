@@ -6,7 +6,6 @@ import {
   ArrowLeft01Icon,
   ArrowRight01Icon,
   CloudIcon,
-  Folder01Icon,
   FolderLinksIcon,
   GitBranchIcon,
   GitCommitIcon,
@@ -38,7 +37,6 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { ProjectFolderMark } from '@renderer/features/shell/project-icon'
 import { shortAgo } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { glide } from '@renderer/lib/motion'
@@ -50,7 +48,6 @@ import { useSessionsStore } from '@renderer/stores/sessions'
 import { prefersReducedMotion } from '@renderer/stores/settings'
 import {
   chooseBase,
-  chooseWhere,
   chooseWorktreeRepositories,
   keepDefaultRepositories,
   keepTemplate,
@@ -69,7 +66,7 @@ import {
   type LocalBranchGroup,
   type LocalBranchSwitchFailure,
 } from './local-branch'
-import { currentBase, useWorktreeStatus } from './worktree-base'
+import { currentBase, useGitStatus, useWorktreeStatus } from './worktree-base'
 import {
   buildWorktreeBaseGroups,
   resolveSelectedWorktreeRepos,
@@ -100,6 +97,8 @@ const SLIDE: Variants = {
 export function WorktreeMenu({
   projectPath,
   status,
+  where,
+  onChangeWhere,
   ownerProjectPath,
   multiRepo = false,
   plainRoot = false,
@@ -107,6 +106,8 @@ export function WorktreeMenu({
 }: {
   projectPath: string
   status: GitStatus | null
+  where: Where
+  onChangeWhere: (next: Where) => void
   /** Primary project path when `projectPath` is a secondary folder or sub-repo. */
   ownerProjectPath?: string
   /** True for multi-repo or plain-folder projects using task-folder worktrees. */
@@ -119,7 +120,6 @@ export function WorktreeMenu({
   const { t } = useTranslation('session')
   const { t: tg } = useTranslation('git')
   const settingsPath = ownerProjectPath ?? projectPath
-  const where = useWorktreeChoice((s) => s.where[projectPath] ?? 'local')
   const template = useWorktreeChoice((s) => s.template[projectPath])
   const userPickedRepos = useWorktreeChoice((s) => s.repositories[settingsPath])
   const defaultRepoSetting = useWorktreeChoice((s) => s.defaultRepositories[settingsPath])
@@ -186,6 +186,8 @@ export function WorktreeMenu({
     branchesRepoPath && read && sameRepoPath(read.repoPath, branchesRepoPath) ? read.loaded : null
   const baseLoaded = worktree ? loaded : null
 
+  const rawLocalStatus = useGitStatus(status ? '' : projectPath)
+  const localStatus = status ?? rawLocalStatus
   const localCurrent = status ? currentBase(status) : null
   const baseInfo = useMemo(
     () =>
@@ -246,9 +248,14 @@ export function WorktreeMenu({
     setPage(next)
   }
   const localLabel = (value: string | null): string =>
-    status && value && value === status.head.oid && !status.head.branch
+    localStatus && value && value === localStatus.head.oid && !localStatus.head.branch
       ? shortOid(value)
       : (value ?? '')
+  const localBranch = localStatus ? localLabel(currentBase(localStatus)) : ''
+  const localDetached = Boolean(
+    localStatus && !localStatus.head.branch && (localStatus.head.detached || localStatus.head.oid),
+  )
+  const localIcon = localDetached ? GitCommitIcon : GitBranchIcon
   const baseLabel = (value: string | null): string =>
     baseStatus && value && value === baseStatus.head.oid && !baseStatus.head.branch
       ? shortOid(value)
@@ -326,30 +333,21 @@ export function WorktreeMenu({
           />
         }
       >
-        <Glyph
-          icon={
-            worktree
-              ? WORKTREE_ICON
-              : !status
-                ? Folder01Icon
-                : status.head.branch
-                  ? GitBranchIcon
-                  : GitCommitIcon
-          }
-          size={13}
-        />
+        <Glyph icon={worktree ? WORKTREE_ICON : localIcon} size={13} />
         <span className="kettu-tray-link__text">
           {worktree && multiRepo ? (
             t('worktree.newMultiTrigger', { count: selectedRepos.length })
-          ) : !status ? (
-            t('worktree.local')
-          ) : (
+          ) : worktree && status ? (
             <Trans
               t={t}
-              i18nKey={worktree ? 'worktree.newTrigger' : 'worktree.localTrigger'}
-              values={{ branch: worktree ? baseLabel(base) : localLabel(localCurrent) }}
+              i18nKey="worktree.newTrigger"
+              values={{ branch: baseLabel(base) }}
               components={{ name: <span className="font-mono" /> }}
             />
+          ) : localBranch ? (
+            <span className="font-mono">{localBranch}</span>
+          ) : (
+            t('worktree.local')
           )}
         </span>
       </PopoverTrigger>
@@ -370,6 +368,8 @@ export function WorktreeMenu({
               baseCurrent={worktreeCurrent}
               baseDetached={baseInfo.detached}
               base={base}
+              localBranch={localBranch}
+              localIcon={localIcon}
               localLabel={localLabel}
               baseLabel={baseLabel}
               loaded={baseLoaded}
@@ -390,7 +390,7 @@ export function WorktreeMenu({
               onClearRepos={() => chooseWorktreeRepositories(settingsPath, [])}
               onChangeWhere={(next) => {
                 setFailureState(null)
-                chooseWhere(projectPath, next)
+                onChangeWhere(next)
               }}
               onPage={(next) => {
                 if (next === 'branch') setFailureState(null)
@@ -422,7 +422,7 @@ export function WorktreeMenu({
                   )
                 }
                 setFailureState(null)
-                chooseWhere(projectPath, 'worktree')
+                onChangeWhere('worktree')
                 go('home')
               }}
               onShowLog={() => {
@@ -506,6 +506,8 @@ function Home({
   baseCurrent,
   baseDetached,
   base,
+  localBranch,
+  localIcon,
   localLabel,
   baseLabel,
   loaded,
@@ -530,6 +532,8 @@ function Home({
   baseCurrent: string | null
   baseDetached: boolean
   base: string | null
+  localBranch: string
+  localIcon: IconSvgElement
   localLabel: (value: string | null) => string
   baseLabel: (value: string | null) => string
   loaded: Loaded
@@ -570,7 +574,11 @@ function Home({
         value={where}
         onChange={onChangeWhere}
         options={[
-          { value: 'local', label: t('worktree.local'), icon: <ProjectFolderMark size={16} /> },
+          {
+            value: 'local',
+            label: localBranch || t('worktree.local'),
+            icon: <Glyph icon={localIcon} size={15} />,
+          },
           {
             value: 'worktree',
             label: t('worktree.new'),
@@ -1380,16 +1388,17 @@ const NOTE = 'flex h-5 min-w-0 items-center gap-1.5 px-2.75 text-xs text-seconda
 export function WorktreeNote({
   projectPath,
   status,
+  where,
   multiRepo = false,
   selectedRepoCount = 0,
 }: {
   projectPath: string
   status: GitStatus | null
+  where: Where
   multiRepo?: boolean
   selectedRepoCount?: number
 }) {
   const { t } = useTranslation('session')
-  const where = useWorktreeChoice((s) => s.where[projectPath] ?? 'local')
   const picked = useWorktreeChoice((s) => s.base[projectPath] ?? null)
   const branch = useWorktreeChoice((s) => namedBranch(s, projectPath))
   // The line stays while Local is chosen, so switching never moves the centered composer.

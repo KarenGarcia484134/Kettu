@@ -8,6 +8,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
+import type { SessionMentionRef } from '@shared/bot-session-mentions'
 import type { BrowserElementAnnotation } from '@shared/browser'
 import type { PluginMentionRef } from '@shared/plugin-refs'
 import { mentionedSkills } from '@shared/slash'
@@ -15,9 +16,12 @@ import { putBackDraft } from '@renderer/app/actions'
 import { onAppEvent, type AppEvent } from '@renderer/app/events'
 import { usePane } from '@renderer/features/split/pane-context'
 import { errorMessage } from '@renderer/lib/host'
+import { isWeb } from '@renderer/lib/platform'
 import { startArtifactPick } from '@renderer/stores/artifact-pick'
 import { useBrowserStore } from '@renderer/stores/browser'
-import { hasSessionSidePanel, newSessionPanel, openSingleTab } from '@renderer/stores/view'
+import { isHostOnline, otherHosts, useHostsStore } from '@renderer/stores/hosts'
+import { hasSessionSidePanel, openSingleTab } from '@renderer/stores/view'
+import { useWebHostStore } from '@renderer/stores/web-host'
 import {
   selectDraft,
   setDraftAttachments,
@@ -79,6 +83,12 @@ import {
   restoreDraftMentions,
   setDraftMentions,
 } from './plugin-mentions'
+import {
+  draftSessionMentions,
+  hydrateDraftSessionMentions,
+  restoreDraftSessionMentions,
+  setDraftSessionMentions,
+} from './session-mentions'
 import { useInputHistory } from './use-input-history'
 
 // The state of the box both composers share, the session's and New session's; see PromptBox.
@@ -89,6 +99,7 @@ export interface Taken {
   held: DraftAttachment[]
   mentions: readonly PluginMentionRef[]
   quotes: readonly DraftQuote[]
+  sessionMentions: readonly SessionMentionRef[]
   artifacts: readonly AttachedArtifact[]
   browserAnnotations: readonly BrowserElementAnnotation[]
   delegateTarget: DelegateTarget | null
@@ -176,6 +187,7 @@ export function appendComposerText(current: string, added: string): string {
 export function usePromptBox({
   draft,
   sessionId,
+  sidePanel,
   projectPath,
   artifactProjectPath,
   noProject = false,
@@ -185,6 +197,8 @@ export function usePromptBox({
 }: {
   draft: string
   sessionId: string | null
+  /** Side panel key paired with this composer (defaults to `sessionId` when omitted). */
+  sidePanel?: string | null
   projectPath: string | null
   /** Canonical project path for scoping project artifacts (differs from projectPath in worktrees). */
   artifactProjectPath?: string | null
@@ -196,10 +210,11 @@ export function usePromptBox({
   /** Typing, attaching or focusing the box, as New session's prepared session watches for. */
   onActivity?: () => void
 }) {
-  const { t } = useTranslation('composer')
+  const { t } = useTranslation(['composer', 'common'])
   const [source] = useState(() => {
     hydrateDraftMentions(draft)
     hydrateDraftQuotes(draft)
+    hydrateDraftSessionMentions(draft)
     hydrateDraftArtifactAttachments(draft)
     hydrateDraftBrowserAnnotations(draft)
     hydrateDraftDelegateTarget(draft)
@@ -210,6 +225,10 @@ export function usePromptBox({
   const [addRequest, setAddRequest] = useState(0)
   const [artifactPickerOpen, setArtifactPickerOpen] = useState(false)
   const [delegatePickerOpen, setDelegatePickerOpen] = useState(false)
+  const [remoteFolderPickerOpen, setRemoteFolderPickerOpen] = useState(false)
+  const [remoteFolderPickerMounted, setRemoteFolderPickerMounted] = useState(false)
+  const [remoteFilePickerOpen, setRemoteFilePickerOpen] = useState(false)
+  const [remoteFilePickerMounted, setRemoteFilePickerMounted] = useState(false)
   const editor = useRef<ComposerEditorHandle>(null)
   const {
     position: historyPosition,
@@ -248,31 +267,99 @@ export function usePromptBox({
     activeDraft.current = draft
     hydrateDraftMentions(draft)
     hydrateDraftQuotes(draft)
+    hydrateDraftSessionMentions(draft)
     hydrateDraftArtifactAttachments(draft)
     hydrateDraftBrowserAnnotations(draft)
     hydrateDraftDelegateTarget(draft)
     closeHistory()
     const next = readDraft(draft)
-    source.set(next, null)
-    editor.current?.setText(next)
+    const current = editor.current?.text() ?? source.text
+    // 同输入框切换发送目标并原地迁移草稿时，文本已一致则保留编辑器选区与撤销栈，避免闪烁。
+    if (next !== current) {
+      source.set(next, null)
+      editor.current?.setText(next)
+    } else if (source.text !== next) {
+      source.set(next, source.caret)
+    }
+    setArtifactPickerOpen(false)
+    setDelegatePickerOpen(false)
+    setRemoteFolderPickerOpen(false)
+    setRemoteFilePickerOpen(false)
     setError(null)
   }, [draft, source, closeHistory])
+
+  const activeHostId = useRef(hostId)
+  useEffect(() => {
+    if (activeHostId.current === hostId) return
+    activeHostId.current = hostId
+    setRemoteFolderPickerOpen(false)
+    setRemoteFilePickerOpen(false)
+  }, [hostId])
 
   useEffect(() => () => flushDraft(draft), [draft])
 
   const limitError = (left: number) => setError(left > 0 ? t('attachments.limit') : null)
-  // Another host's session takes files and images from this computer as uploads, and no folder.
+  // Another host's session uploads files/images from this computer and browses folders on that host.
   const remote = hostId !== null
 
   // Native dialogs stay locked until granted; browser file pickers replace any prior unsettled
   // picker inside chooseFiles() so mobile browsers that omit `cancel` never lock out re-picking.
   const picking = useRef(false)
   const full = attachments.length >= ATTACHMENT_LIMIT
+  const isTargetHostOnline = () =>
+    hostId !== null
+      ? isHostOnline(otherHosts(useHostsStore.getState()).find((h) => h.id === hostId)?.connection)
+      : isWeb
+        ? isHostOnline(useWebHostStore.getState().host?.connection)
+        : true
+  const openRemoteFolderPicker = () => {
+    if (disabled) return
+    if (full) {
+      setError(t('attachments.limit'))
+      return
+    }
+    if (!isTargetHostOnline()) {
+      setError(t('common:errors.hostOffline'))
+      return
+    }
+    onActivity?.()
+    setError(null)
+    setRemoteFolderPickerMounted(true)
+    setRemoteFolderPickerOpen(true)
+  }
+  const openRemoteFilePicker = () => {
+    if (disabled) return
+    if (full) {
+      setError(t('attachments.limit'))
+      return
+    }
+    if (!isTargetHostOnline()) {
+      setError(t('common:errors.hostOffline'))
+      return
+    }
+    if (isWeb && useWebHostStore.getState().info?.fileAttachments === false) {
+      const label = useWebHostStore.getState().host?.name?.trim()
+      setError(
+        label
+          ? t('attachments.remoteFilesUnsupported', { host: label })
+          : t('attachments.remoteFilesUnsupportedUnnamed'),
+      )
+      return
+    }
+    onActivity?.()
+    setError(null)
+    setRemoteFilePickerMounted(true)
+    setRemoteFilePickerOpen(true)
+  }
   const pick = (kind: 'files' | 'folder') => {
-    const usesBrowserPicker = window.kettu.client === 'web' || remote
+    const usesBrowserPicker = isWeb || remote
     if (disabled || (!usesBrowserPicker && picking.current)) return
-    if (remote && kind === 'folder') {
-      setError(t('attachments.folderOtherHost'))
+    if (kind === 'folder' && (remote || isWeb)) {
+      openRemoteFolderPicker()
+      return
+    }
+    if ((remote || isWeb) && !isTargetHostOnline()) {
+      setError(t('common:errors.hostOffline'))
       return
     }
     if (full) {
@@ -289,16 +376,18 @@ export function usePromptBox({
   }
   // No tile shows until the capture returns, so a second click meanwhile is a no-op.
   const capturing = useRef(false)
+  const resolvedSidePanel = sidePanel !== undefined ? sidePanel : sessionId
+  const browserId = resolvedSidePanel
   const screenshot = () => {
-    if (disabled || !sessionId || capturing.current) return
+    if (disabled || !browserId || capturing.current) return
     if (full) {
       setError(t('attachments.limit'))
       return
     }
     capturing.current = true
     onActivity?.()
-    const url = useBrowserStore.getState().bySession[sessionId]?.url ?? null
-    attachBrowserPage(draft, sessionId, url, hostId)
+    const url = useBrowserStore.getState().bySession[browserId]?.url ?? null
+    attachBrowserPage(draft, browserId, url, hostId)
       .then(limitError, (e: unknown) => setError(errorMessage(e)))
       .finally(() => {
         capturing.current = false
@@ -428,8 +517,11 @@ export function usePromptBox({
         }
         if (
           event.kind === 'insert-into-composer' &&
-          (event.sessionId ? event.sessionId === sessionId : focused.current) &&
-          (event.paneId == null || event.paneId === paneId)
+          (event.paneId != null
+            ? event.paneId === paneId && (event.sessionId == null || event.sessionId === sessionId)
+            : event.sessionId
+              ? event.sessionId === sessionId
+              : focused.current)
         ) {
           closeHistory()
           addText(event.text)
@@ -496,6 +588,7 @@ export function usePromptBox({
     const held = attachments
     const mentions = draftMentions(draft)
     const quotes = draftQuotes(draft)
+    const sessionMentions = draftSessionMentions(draft)
     const attachedArtifacts = draftArtifactAttachments(draft)
     const annotations = draftBrowserAnnotations(draft)
     const delegate = draftDelegateTarget(draft)
@@ -507,6 +600,7 @@ export function usePromptBox({
     setDraftAttachments(draft, [])
     setDraftMentions(draft, [])
     setDraftQuotes(draft, [])
+    setDraftSessionMentions(draft, [])
     setDraftArtifactAttachments(draft, [])
     setDraftBrowserAnnotations(draft, [])
     setDraftDelegateTarget(draft, null)
@@ -517,6 +611,7 @@ export function usePromptBox({
       held,
       mentions,
       quotes,
+      sessionMentions,
       artifacts: attachedArtifacts,
       browserAnnotations: annotations,
       delegateTarget: delegate,
@@ -529,6 +624,7 @@ export function usePromptBox({
       held,
       mentions,
       quotes,
+      sessionMentions,
       artifacts: attachedArtifacts,
       browserAnnotations: annotations,
       delegateTarget: delegate,
@@ -536,6 +632,7 @@ export function usePromptBox({
     (e: unknown) => {
       setError(errorMessage(e))
       restoreDraftQuotes(draft, quotes)
+      restoreDraftSessionMentions(draft, sessionMentions)
       putBackDraft(draft, prompt, held)
       restoreDraftMentions(draft, mentions)
       restoreDraftArtifactAttachments(draft, attachedArtifacts)
@@ -600,7 +697,7 @@ export function usePromptBox({
   const openArtifactPicker = () => {
     if (disabled) return
     onActivity?.()
-    const panel = sessionId ?? (projectPath ? newSessionPanel(projectPath) : null)
+    const panel = resolvedSidePanel
     if (!panel || !hasSessionSidePanel(panel)) {
       setArtifactPickerOpen(true)
       return
@@ -618,6 +715,7 @@ export function usePromptBox({
   return {
     draft,
     sessionId,
+    sidePanel: resolvedSidePanel,
     projectPath,
     artifactProjectPath: artifactProjectPath !== undefined ? artifactProjectPath : projectPath,
     noProject,
@@ -633,6 +731,14 @@ export function usePromptBox({
     delegatePickerOpen,
     setDelegatePickerOpen,
     openDelegatePicker,
+    remoteFolderPickerOpen,
+    remoteFolderPickerMounted,
+    setRemoteFolderPickerOpen,
+    openRemoteFolderPicker,
+    remoteFilePickerOpen,
+    remoteFilePickerMounted,
+    setRemoteFilePickerOpen,
+    openRemoteFilePicker,
     error,
     setError,
     update,
@@ -648,6 +754,7 @@ export function usePromptBox({
     addRequest,
     setCaret: (caret: number | null) => source.set(source.text, caret),
     full,
+    hostId,
     remote,
     pick,
     screenshot,

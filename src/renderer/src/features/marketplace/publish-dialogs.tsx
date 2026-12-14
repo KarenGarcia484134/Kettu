@@ -57,6 +57,7 @@ import { useInstalledPlugins } from './plugin-hooks'
 import { pluginTitle } from './plugin-model'
 import { usePickFolder, type FolderChoice } from './published-hooks'
 import { publishedItem } from './published-keys'
+import { FindingsList } from './published-findings'
 import { askAgent } from './published-model'
 import { kettuPluginSubject, skillSubject, workflowSubject } from './tile-art'
 import { ItemTile } from './tiles'
@@ -125,7 +126,7 @@ export function PublishWizardDialog({
     onOpenChange(false)
   }
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && close()}>
+    <Dialog protected surface="publish" open={open} onOpenChange={(next) => !next && close()}>
       <SettingsDialogContent className="k-pub-dialog">
         {open &&
           (choice ? (
@@ -295,7 +296,12 @@ export function PublishFolderDialog({
   onClose: () => void
 }) {
   return (
-    <Dialog open={choice !== null} onOpenChange={(open) => !open && onClose()}>
+    <Dialog
+      protected
+      surface="publish"
+      open={choice !== null}
+      onOpenChange={(open) => !open && onClose()}
+    >
       <SettingsDialogContent className="k-pub-dialog">
         {choice && (
           <PublishFolderForm
@@ -456,6 +462,9 @@ function PublishFolderForm({
 
   if (publishedResult) {
     const held = publishedResult.held !== undefined
+    const heldFindings = held
+      ? (publishedResult.versions.find((v) => v.version === publishedResult.held)?.findings ?? [])
+      : []
     return (
       <>
         <SettingsDialogHeader title={title}>
@@ -484,6 +493,7 @@ function PublishFolderForm({
                     version: publishedResult.current ?? ask?.version ?? '',
                   })}
             </p>
+            {held && heldFindings.length > 0 && <FindingsList findings={heldFindings} />}
           </div>
         </SettingsDialogBody>
         <SettingsDialogFooter>
@@ -643,17 +653,17 @@ export function ListingDialogs({
   const listing = dialog && 'listing' in dialog ? dialog.listing : null
   return (
     <>
-      <Dialog open={dialog?.kind === 'profile'} onOpenChange={close}>
+      <Dialog protected surface="publish" open={dialog?.kind === 'profile'} onOpenChange={close}>
         <SettingsDialogContent>
           {dialog?.kind === 'profile' && <ProfileForm handle={dialog.handle} onDone={onClose} />}
         </SettingsDialogContent>
       </Dialog>
-      <Dialog open={dialog?.kind === 'details'} onOpenChange={close}>
+      <Dialog protected surface="publish" open={dialog?.kind === 'details'} onOpenChange={close}>
         <SettingsDialogContent>
           {dialog?.kind === 'details' && <DetailsForm listing={dialog.listing} onDone={onClose} />}
         </SettingsDialogContent>
       </Dialog>
-      <Dialog open={dialog?.kind === 'files'} onOpenChange={close}>
+      <Dialog protected surface="publish" open={dialog?.kind === 'files'} onOpenChange={close}>
         <SettingsDialogContent>
           {dialog?.kind === 'files' && (
             <FilesView listing={dialog.listing} version={dialog.version} />
@@ -823,7 +833,17 @@ function DetailsForm({ listing, onDone }: { listing: MineListing; onDone: () => 
     setError(null)
     try {
       const saved = await scope.request('market.updateListing', { id: listing.id, change })
-      toast(t('published.toast.saved', { name: saved.name }), undefined, { tone: 'success' })
+      const submittedForReview =
+        listing.visibility === 'private' &&
+        saved.visibility === 'public' &&
+        saved.versions.some((version) => version.status === 'held')
+      toast(
+        submittedForReview
+          ? t('published.toast.submittedForReview', { name: saved.name })
+          : t('published.toast.saved', { name: saved.name }),
+        undefined,
+        { tone: submittedForReview ? undefined : 'success' },
+      )
       void store.getState().load()
       onDone()
     } catch (e) {
@@ -906,7 +926,9 @@ function DetailsForm({ listing, onDone }: { listing: MineListing; onDone: () => 
             onChange={setVisibility}
           />
           <span className="kettu-sd__hint">
-            {t(`published.dialogs.details.hint.${visibility}`)}
+            {listing.visibility === 'private' && visibility === 'public'
+              ? t('published.dialogs.details.hint.privateToPublic')
+              : t(`published.dialogs.details.hint.${visibility}`)}
           </span>
         </div>
         {error && (

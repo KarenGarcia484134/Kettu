@@ -209,6 +209,98 @@ describe('AgentProviderManager 纯静态直连与 OpenCode 进程注入', () => 
     expect(cfg2.provider.kettu_deepseek.options.headers.Authorization).toBe('Bearer sk-opencode-v2')
   })
 
+  it('notifies and awaits onOpenCodeEnvChanged when ensureOpenCodeProviderCached or prepareSessionLaunch backfills openCodeCache (#5525)', async () => {
+    const root = await makeTempDir()
+    const deepseek = makeProvider({
+      id: 'deepseek',
+      name: 'DeepSeek',
+      endpoints: { anthropic: 'https://api.deepseek.com/anthropic' },
+      models: [
+        {
+          id: 'deepseek-chat',
+          name: 'DeepSeek Chat',
+          contextWindow: 128_000,
+          price: null,
+          enabled: true,
+          source: 'preset',
+        },
+      ],
+    })
+    const events: string[] = []
+    const onOpenCodeEnvChanged = vi.fn(async (agentId: AgentId) => {
+      events.push(`start:${agentId}`)
+      await Promise.resolve()
+      events.push(`done:${agentId}`)
+    })
+    const persisted: Partial<Record<AgentId, AgentProvidersConfig>> = {}
+    const key = randomBytes(32)
+    const manager = new AgentProviderManager({
+      agents: {
+        harnessOf: (id) => (id === 'opencode' ? 'opencode' : null),
+        nameOf: () => 'OpenCode',
+        envOf: () => ({}),
+        configDirOf: () => null,
+        listAgentIds: () => ['opencode'],
+      },
+      persistence: {
+        read: (id) => persisted[id] ?? { bindings: [] },
+        write: async (id, cfg) => {
+          persisted[id] = cfg
+        },
+        readAll: () => ({ ...persisted }),
+      },
+      platform: 'darwin',
+      home: root,
+      port: {
+        listProviders: async () => [deepseek],
+        getProvider: async (id) => (id === 'deepseek' ? deepseek : null),
+        listPresets: async () => [],
+        readProviderKey: async () => 'sk-opencode-backfill',
+        importProvider: async () => deepseek,
+      },
+      backups: new SealedConfigBackups({
+        folder: path.join(root, 'backups'),
+        ledger: configBackupsLedgerFile(path.join(root, 'backups.json'), () => {}),
+        log: () => {},
+        key: () => key,
+      }),
+      onOpenCodeEnvChanged,
+    })
+
+    // Cache starts empty (e.g. provider selected before binding cache refresh or newly added model).
+    await manager.refreshOpenCodeCache(false)
+    expect(manager.launchEnv('opencode', {})).toEqual({})
+
+    // 1) Pre-warming before ensureReady populates openCodeCache and awaits onOpenCodeEnvChanged.
+    await manager.ensureOpenCodeProviderCached('opencode', {
+      providerId: 'deepseek',
+      model: 'deepseek-chat',
+    })
+    expect(onOpenCodeEnvChanged).toHaveBeenCalledTimes(1)
+    expect(events).toEqual(['start:opencode', 'done:opencode'])
+    const cfg1 = JSON.parse(manager.launchEnv('opencode', {}).OPENCODE_CONFIG_CONTENT!)
+    expect(cfg1.provider.kettu_deepseek.models['deepseek-chat']).toBeDefined()
+
+    // 2) Subsequent prepareSessionLaunch for the same provider & model does not notify again.
+    await manager.prepareSessionLaunch({
+      agentId: 'opencode',
+      providerId: 'deepseek',
+      model: 'deepseek-chat',
+    })
+    expect(onOpenCodeEnvChanged).toHaveBeenCalledTimes(1)
+
+    // 3) Selecting a newly added model not yet in the cached entry updates the entry and notifies.
+    await manager.prepareSessionLaunch({
+      agentId: 'opencode',
+      providerId: 'deepseek',
+      model: 'deepseek-reasoner',
+    })
+    expect(onOpenCodeEnvChanged).toHaveBeenCalledTimes(2)
+    const cfg2 = JSON.parse(manager.launchEnv('opencode', {}).OPENCODE_CONFIG_CONTENT!)
+    expect(cfg2.provider.kettu_deepseek.models['deepseek-chat']).toBeDefined()
+    expect(cfg2.provider.kettu_deepseek.models['deepseek-reasoner']).toBeDefined()
+  })
+
   it('只读导入保留本机反代令牌与 authKind，且终端直写对本机反代完整落盘令牌并加密备份', async () => {
     const root = await makeTempDir()
     const claudeDir = path.join(root, '.claude')
@@ -298,5 +390,296 @@ describe('AgentProviderManager 纯静态直连与 OpenCode 进程注入', () => 
     expect(written.env.ANTHROPIC_AUTH_TOKEN).toBe('magpie-short-key')
     const backups = await manager.listTerminalBackups('claude-code')
     expect(backups.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('binds cross-protocol providers via conversion without requiring mainModel and blocks terminal writes on converted providers', async () => {
+    const root = await makeTempDir()
+    const chatOnlyProvider = makeProvider({
+      id: 'deepseek',
+      name: 'DeepSeek',
+      kind: 'preset',
+      isLocal: false,
+      endpoints: { chat: 'https://api.deepseek.com/v1' },
+      models: [
+        {
+          id: 'deepseek-chat',
+          name: 'DeepSeek Chat',
+          contextWindow: 128_000,
+          price: null,
+          enabled: true,
+          source: 'preset',
+        },
+      ],
+    })
+    const persisted: Partial<Record<AgentId, AgentProvidersConfig>> = {}
+    const key = randomBytes(32)
+    const manager = new AgentProviderManager({
+      agents: {
+        harnessOf: (id) => (id === 'codex' ? 'codex' : null),
+        nameOf: () => 'Codex',
+        envOf: () => ({}),
+        configDirOf: () => null,
+        listAgentIds: () => ['codex'],
+      },
+      persistence: {
+        read: (id) => persisted[id] ?? { bindings: [] },
+        write: async (id, cfg) => {
+          persisted[id] = cfg
+        },
+        readAll: () => ({ ...persisted }),
+      },
+      platform: 'darwin',
+      home: root,
+      port: {
+        listProviders: async () => [chatOnlyProvider],
+        getProvider: async (id) => (id === 'deepseek' ? chatOnlyProvider : null),
+        listPresets: async () => [],
+        readProviderKey: async () => 'sk-deepseek-key-1234',
+        importProvider: async () => chatOnlyProvider,
+      },
+      backups: new SealedConfigBackups({
+        folder: path.join(root, 'backups'),
+        ledger: configBackupsLedgerFile(path.join(root, 'backups.json'), () => {}),
+        log: () => {},
+        key: () => key,
+      }),
+    })
+
+    // Codex speaks Responses while DeepSeek here only exposes Chat; binding succeeds via conversion.
+    const selected = await manager.setSelectedProviders('codex', [{ providerId: 'deepseek' }])
+    expect(selected.bindings).toHaveLength(1)
+    expect(selected.bindings[0]?.providerId).toBe('deepseek')
+
+    // Writing a converted provider to terminal config is rejected.
+    await expect(
+      manager.updateBinding('codex', {
+        providerId: 'deepseek',
+        terminal: { enabled: true },
+      }),
+    ).rejects.toThrow(/Converted providers cannot be written to terminal/)
+
+    // Toggling convert off persists cleanly without dropping the binding.
+    const updated = await manager.updateBinding('codex', {
+      providerId: 'deepseek',
+      convert: false,
+    })
+    expect(updated.bindings[0]?.convert).toBe(false)
+  })
+
+  it('syncs legacy defaultSelection.model when updateBinding or setSelectedProviders changes mainModel', async () => {
+    const root = await makeTempDir()
+    const customProvider = makeProvider({
+      id: 'magpie',
+      name: 'Magpie',
+      kind: 'local',
+      isLocal: true,
+      endpoints: { responses: 'http://127.0.0.1:3425/v1' },
+      models: [
+        {
+          id: 'codex/model-a',
+          name: 'Model A',
+          contextWindow: 200_000,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'codex/model-b',
+          name: 'Model B',
+          contextWindow: 200_000,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+      ],
+    })
+    const persisted: Partial<Record<AgentId, AgentProvidersConfig>> = {
+      codex: {
+        bindings: [{ providerId: 'magpie', mainModel: 'codex/model-a' }],
+        defaultSelection: {
+          kind: 'provider',
+          providerId: 'magpie',
+          model: 'codex/model-a',
+        },
+      },
+    }
+    const key = randomBytes(32)
+    const manager = new AgentProviderManager({
+      agents: {
+        harnessOf: (id) => (id === 'codex' ? 'codex' : null),
+        nameOf: () => 'Codex',
+        envOf: () => ({}),
+        configDirOf: () => null,
+        listAgentIds: () => ['codex'],
+      },
+      persistence: {
+        read: (id) => persisted[id] ?? { bindings: [] },
+        write: async (id, cfg) => {
+          persisted[id] = cfg
+        },
+        readAll: () => ({ ...persisted }),
+      },
+      platform: 'darwin',
+      home: root,
+      port: {
+        listProviders: async () => [customProvider],
+        getProvider: async (id) => (id === 'magpie' ? customProvider : null),
+        listPresets: async () => [],
+        readProviderKey: async () => 'magpie-token',
+        importProvider: async () => customProvider,
+      },
+      backups: new SealedConfigBackups({
+        folder: path.join(root, 'backups'),
+        ledger: configBackupsLedgerFile(path.join(root, 'backups.json'), () => {}),
+        log: () => {},
+        key: () => key,
+      }),
+    })
+
+    // Updating mainModel via updateBinding keeps legacy defaultSelection.model in sync.
+    const afterUpdate = await manager.updateBinding('codex', {
+      providerId: 'magpie',
+      mainModel: 'codex/model-b',
+    })
+    expect(afterUpdate.bindings[0]?.mainModel).toBe('codex/model-b')
+    expect(afterUpdate.defaultSelection).toEqual({
+      kind: 'provider',
+      providerId: 'magpie',
+      model: 'codex/model-b',
+    })
+
+    // Clearing mainModel drops the stale model from defaultSelection so fallback logic applies.
+    const afterClear = await manager.updateBinding('codex', {
+      providerId: 'magpie',
+      mainModel: '',
+    })
+    expect(afterClear.bindings[0]?.mainModel).toBeUndefined()
+    expect(afterClear.defaultSelection).toEqual({
+      kind: 'provider',
+      providerId: 'magpie',
+    })
+
+    // Updating mainModel through setSelectedProviders also syncs defaultSelection.model.
+    const afterSelect = await manager.setSelectedProviders('codex', [
+      { providerId: 'magpie', mainModel: 'codex/model-a' },
+    ])
+    expect(afterSelect.defaultSelection).toEqual({
+      kind: 'provider',
+      providerId: 'magpie',
+      model: 'codex/model-a',
+    })
+  })
+
+  it('passes GEMINI_CLI_TRUSTED_FOLDERS_PATH pointing to the user home when launching Gemini CLI on a provider', async () => {
+    const root = await makeTempDir()
+    const userHome = path.join(root, 'user-home')
+    const harnessHomes = path.join(root, 'harness-homes')
+    await mkdir(path.join(userHome, '.gemini'), { recursive: true })
+    await writeFile(
+      path.join(userHome, '.gemini', 'trustedFolders.json'),
+      JSON.stringify({ '/repo/dmp': 'TRUST_FOLDER' }),
+    )
+
+    const geminiProvider = makeProvider({
+      id: 'tokgate',
+      name: 'tokgate',
+      kind: 'custom',
+      isLocal: false,
+      authKind: 'x-api-key',
+      endpoints: { gemini: 'https://tokgate.example/v1beta' },
+      models: [
+        {
+          id: 'gemini-4-hydrogen',
+          name: 'gemini-4-hydrogen',
+          contextWindow: 1_000_000,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+      ],
+    })
+    const persisted: Partial<Record<AgentId, AgentProvidersConfig>> = {
+      gemini: {
+        bindings: [{ providerId: 'tokgate', mainModel: 'gemini-4-hydrogen' }],
+      },
+    }
+    const key = randomBytes(32)
+    let agentEnv: Record<string, string | undefined> = {}
+    const manager = new AgentProviderManager({
+      agents: {
+        harnessOf: (id) => (id === 'gemini' ? 'gemini' : null),
+        nameOf: () => 'Gemini CLI',
+        envOf: () => agentEnv,
+        configDirOf: () => null,
+        listAgentIds: () => ['gemini'],
+      },
+      persistence: {
+        read: (id) => persisted[id] ?? { bindings: [] },
+        write: async (id, cfg) => {
+          persisted[id] = cfg
+        },
+        readAll: () => ({ ...persisted }),
+      },
+      platform: 'darwin',
+      home: userHome,
+      harnessHomes,
+      port: {
+        listProviders: async () => [geminiProvider],
+        getProvider: async (id) => (id === 'tokgate' ? geminiProvider : null),
+        listPresets: async () => [],
+        readProviderKey: async () => 'tokgate-key',
+        importProvider: async () => geminiProvider,
+      },
+      backups: new SealedConfigBackups({
+        folder: path.join(root, 'backups'),
+        ledger: configBackupsLedgerFile(path.join(root, 'backups.json'), () => {}),
+        log: () => {},
+        key: () => key,
+      }),
+    })
+
+    const resolved = await manager.prepareSessionLaunch({
+      agentId: 'gemini',
+      providerId: 'tokgate',
+      model: 'gemini-4-hydrogen',
+    })
+    expect(resolved.launch.env.GEMINI_CLI_HOME).toBe(path.join(harnessHomes, 'gemini', 'gemini'))
+    expect(resolved.launch.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH).toBe(
+      path.join(userHome, '.gemini', 'trustedFolders.json'),
+    )
+
+    // Explicit user GEMINI_CLI_TRUSTED_FOLDERS_PATH is preserved rather than overwritten.
+    agentEnv = { GEMINI_CLI_TRUSTED_FOLDERS_PATH: '/custom/trusted.json' }
+    const resolvedCustom = await manager.prepareSessionLaunch({
+      agentId: 'gemini',
+      providerId: 'tokgate',
+      model: 'gemini-4-hydrogen',
+    })
+    expect(resolvedCustom.launch.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH).toBeUndefined()
+
+    // Untrusted (held) folder uses a separate held provider home with ignoreLocalEnv + folderTrust
+    // enabled and omits GEMINI_CLI_TRUSTED_FOLDERS_PATH so folderConfigOff's empty trust list wins.
+    agentEnv = {}
+    const resolvedHeld = await manager.prepareSessionLaunch({
+      agentId: 'gemini',
+      providerId: 'tokgate',
+      model: 'gemini-4-hydrogen',
+      projectTrusted: false,
+    })
+    expect(resolvedHeld.launch.env.GEMINI_CLI_HOME).toBe(
+      path.join(harnessHomes, 'gemini', 'gemini-held'),
+    )
+    expect(resolvedHeld.launch.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH).toBeUndefined()
+    const heldSettings = JSON.parse(
+      await readFile(
+        path.join(resolvedHeld.launch.env.GEMINI_CLI_HOME!, '.gemini', 'settings.json'),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    expect(heldSettings).toEqual({
+      security: { auth: { selectedType: 'gateway' }, folderTrust: { enabled: true } },
+      model: { name: 'gemini-4-hydrogen' },
+      advanced: { ignoreLocalEnv: true },
+    })
   })
 })

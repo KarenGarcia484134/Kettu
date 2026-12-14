@@ -6,7 +6,12 @@ import {
 import type { McpConfigSource } from '@shared/mcp-discovery'
 // Pure validation and merging of settings.json and of the renderer's patches.
 
-import { isStartMode, START_MODE_CHARS, takesStartMode } from '@shared/agents'
+import {
+  isStartMode,
+  START_MODE_CHARS,
+  takesOptionalPermissionModes,
+  takesStartMode,
+} from '@shared/agents'
 import {
   DEFAULT_EXTERNAL_MCP_SETTINGS,
   EXTERNAL_MCP_PORT_MAX,
@@ -30,17 +35,23 @@ import {
   AUTO_EXPAND_DEPTHS,
   AUTO_EXPAND_TOOLS,
   applyListEdit,
+  checkCustomProxyUrl,
   CODE_SIZES,
   CONFIG_VARIABLES,
   CONVERSATION_WIDTHS,
   DEFAULT_SETTINGS,
-  EFFORT_CONTROLS,
+  EFFORT_STYLES,
+  ISLAND_STYLES,
   INBOX_MIN_FREE_BYTES_MAX,
   INBOX_MIN_FREE_BYTES_MIN,
   AGENT_COLORS,
   isAgentColor,
   nextAgentColor,
+  DEFAULT_TRAY_ICON_COLOR,
   normalizeAppIcon,
+  normalizeTrayIconColor,
+  normalizeTrayIconStyle,
+  TRAY_ICON_STYLES,
   isFontFamilyName,
   isLinkSite,
   isSessionTitleConstraints,
@@ -48,6 +59,7 @@ import {
   isToolbarHiddenList,
   isToolbarItemList,
   isToolbarPartition,
+  isUsageIndicator,
   normalizeToolbarSettings,
   TOOLBAR_HIDEABLE_ITEMS,
   TOOLBAR_ITEMS,
@@ -55,16 +67,22 @@ import {
   isValidInboxMinFreeBytes,
   readSidebarOrder,
   readSidebarPages,
+  readUsageIndicators,
   LIGHT_MODEL_CHARS,
   MAX_LINK_SITES,
   MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
   NEW_SESSION_LISTS,
+  NEW_SESSION_WORKSPACES,
   ONBOARDING_STEPS,
   RUNNING_SENDS,
   SIDEBAR_PAGES,
+  THIS_COMPUTER_NAMES,
   THOUGHT_EXPAND_MODES,
   TOKEN_UNITS,
+  USAGE_INDICATORS,
   type AddedAgent,
+  type AgentProxySettings,
+  type BrowserProxySettings,
   type HostSettings,
   type ListEdit,
   type ProxySettings,
@@ -81,6 +99,16 @@ import {
   ZOOM_LEVELS,
 } from '@shared/settings'
 import { isComputerApp, isStopShortcut } from '@shared/computer-use'
+import { REMOTE_DESKTOP_QUALITIES } from '@shared/remote-desktop'
+import {
+  CUSTOMIZABLE_SHORTCUT_MAP,
+  isCustomizableShortcutId,
+  sanitizeShortcutOverrides,
+  sanitizeToggleWindowShortcut,
+  validateCustomShortcut,
+  validateGlobalShortcut,
+  type CustomShortcutOverrides,
+} from '@shared/shortcuts'
 import {
   IDLE_LIMITS,
   IDLE_RELEASE_MODES,
@@ -118,8 +146,12 @@ import {
   parseRelayPreference,
   serializeRelayPreference,
 } from '@shared/remote/relay-regions'
-import { isStartedLimit, STARTED_LIMIT_MAX, STARTED_LIMIT_MIN } from '@shared/started-sessions'
-import { THEME_ID } from '@shared/themes'
+import {
+  isStartedLimitOrNull,
+  STARTED_LIMIT_MAX,
+  STARTED_LIMIT_MIN,
+} from '@shared/started-sessions'
+import { THEME_ID, THEME_MIX_PARTS } from '@shared/themes'
 import {
   canRunWorkflowSteps,
   CUSTOM_MODEL_TIERS,
@@ -127,6 +159,11 @@ import {
   WORKING_STEP_LIMITS,
 } from '@shared/workflow'
 import { isAbsolutePath } from '../agent-host/paths'
+import {
+  validateScratchRootOnDisk,
+  validateScratchRootPath,
+  type ScratchRootIssue,
+} from '../agent-host/scratch'
 import {
   AUTO_AGENT_HARNESSES,
   HARNESS_IDS,
@@ -162,9 +199,9 @@ const isBoolean: Check = (value, path) =>
   typeof value === 'boolean' ? null : `"${path}" must be a boolean`
 
 const isStartedLimitValue: Check = (value, path) =>
-  isStartedLimit(value)
+  isStartedLimitOrNull(value)
     ? null
-    : `"${path}" must be a whole number from ${STARTED_LIMIT_MIN} to ${STARTED_LIMIT_MAX}`
+    : `"${path}" must be null or a whole number from ${STARTED_LIMIT_MIN} to ${STARTED_LIMIT_MAX}`
 
 /** Detailed records may be turned on for a day at most; a time in the past means off. */
 export const VERBOSE_FOR_MS = 24 * 60 * 60 * 1000
@@ -303,15 +340,106 @@ const isHostName: Check = (value, path) =>
 const isThemeId: Check = (value, path) =>
   typeof value === 'string' && THEME_ID.test(value) ? null : `"${path}" must be a theme id`
 
+const THEME_MIX_FLAGS: ReadonlySet<string> = new Set(['appIcon', 'trayIcon'])
+
+const isThemeMix: Check = (value, path) => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return `"${path}" must be an object`
+  }
+  for (const [part, choice] of Object.entries(value)) {
+    if (THEME_MIX_FLAGS.has(part)) {
+      if (typeof choice !== 'boolean') return `"${path}.${part}" must be a boolean`
+      continue
+    }
+    if (!(THEME_MIX_PARTS as readonly string[]).includes(part)) {
+      return `"${path}" names an unknown mix part "${part}"`
+    }
+    if (choice === 'theme' || choice === 'builtin') continue
+    const problem = isThemeId(choice, `${path}.${part}`)
+    if (problem) return problem
+  }
+  return null
+}
+
 const isAppIconChoice: Check = (value, path) =>
   normalizeAppIcon(value) !== null
     ? null
     : `"${path}" must be one of ${APP_ICONS.map((v) => JSON.stringify(v)).join(', ')}`
 
+const isTrayIconStyleChoice: Check = (value, path) =>
+  value === null || normalizeTrayIconStyle(value) !== null
+    ? null
+    : `"${path}" must be null or one of ${TRAY_ICON_STYLES.map((v) => JSON.stringify(v)).join(', ')}`
+
+const isTrayIconColorChoice: Check = (value, path) =>
+  normalizeTrayIconColor(value) !== null
+    ? null
+    : `"${path}" must be a valid hex color (#RGB or #RRGGBB)`
+
 const isStopShortcutValue: Check = (value, path) =>
   isStopShortcut(value)
     ? null
     : `"${path}" must be empty or two or more modifiers and a key, such as Control+Alt+Command+.`
+
+/** Validates the optional desktop global toggle-window shortcut (empty = disabled). */
+const isToggleWindowShortcut: Check = (value, path) => {
+  if (value === '') return null
+  const checked = validateGlobalShortcut(value)
+  if (checked.ok) return null
+  if (checked.reason === 'missing-modifier') {
+    return `"${path}" must include at least one modifier key (Mod, Ctrl or Alt)`
+  }
+  if (checked.reason === 'reserved-system') {
+    return `"${path}" uses a reserved system shortcut`
+  }
+  return `"${path}" must be empty or a valid shortcut such as Alt+Space`
+}
+
+/** 校验用户自定义快捷键覆写表：仅接受已知动作 ID 及合法、非系统保留的快捷键字符串。 */
+const isShortcutOverrides: Check = (value, path) => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return `"${path}" must be an object`
+  }
+  for (const [id, shortcut] of Object.entries(value)) {
+    if (!isCustomizableShortcutId(id)) {
+      return `"${path}" names an unknown shortcut "${id}"`
+    }
+    const checked = validateCustomShortcut(shortcut)
+    if (!checked.ok) {
+      if (checked.reason === 'missing-modifier') {
+        return `"${path}.${id}" must include Mod, Ctrl or Alt (or use F1-F12)`
+      }
+      if (checked.reason === 'reserved-system') {
+        return `"${path}.${id}" uses a reserved system shortcut`
+      }
+      return `"${path}.${id}" must be a valid shortcut such as Mod+K`
+    }
+  }
+  return null
+}
+
+/** 宽容读取磁盘上的快捷键覆写表：跳过未知或无效条目，保留其余合法覆写。 */
+function readShortcutOverrides(raw: unknown, problems: string[]): CustomShortcutOverrides {
+  if (!isRecord(raw)) {
+    problems.push('"shortcuts.overrides" must be an object')
+    return {}
+  }
+  const result: CustomShortcutOverrides = {}
+  for (const [id, value] of Object.entries(raw)) {
+    if (!isCustomizableShortcutId(id)) {
+      problems.push(`"shortcuts.overrides" names an unknown shortcut "${id}"`)
+      continue
+    }
+    const checked = validateCustomShortcut(value)
+    if (!checked.ok) {
+      problems.push(`"shortcuts.overrides.${id}" is not a valid customizable shortcut`)
+      continue
+    }
+    if (checked.normalized === CUSTOMIZABLE_SHORTCUT_MAP[id].defaultKeys) continue
+    result[id] = checked.normalized
+  }
+  return result
+}
 
 /** The sites the "Always open" choice remembers, each a host mapped to where it opens. */
 /** Apps the user always allows, each once, with an identity the host would make. */
@@ -415,6 +543,14 @@ const isToolbarHidden: Check = (value, path) =>
 
 const TOOLBAR_APPEARANCE_KEYS = new Set(['toolbarLeft', 'toolbarRight', 'toolbarHidden'])
 
+const USAGE_INDICATORS_LIST = USAGE_INDICATORS.map((item) => JSON.stringify(item)).join(', ')
+
+/** Live composer usage indicators, each at most once. */
+const isUsageIndicators: Check = (value, path) =>
+  Array.isArray(value) && value.every(isUsageIndicator) && new Set(value).size === value.length
+    ? null
+    : `"${path}" must list indicators of ${USAGE_INDICATORS_LIST}, each at most once`
+
 // Stored values read leniently, so a file a later version wrote keeps what this one knows.
 const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknown) => unknown>>> = {
   appearance: {
@@ -422,6 +558,45 @@ const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknow
     sidebarHidden: readSidebarPages,
     trayWidgets: readTrayWidgets,
   },
+  usage: {
+    indicators: readUsageIndicators,
+  },
+}
+
+/** 将无项目会话根目录安全校验失败码转为当前语言的清晰报错文案。 */
+export function scratchRootErrorMessage(issue: ScratchRootIssue): string {
+  switch (issue) {
+    case 'system-root':
+      return t('settings.scratchRoot.systemRoot')
+    case 'drive-root':
+      return t('settings.scratchRoot.driveRoot')
+    case 'home-root':
+      return t('settings.scratchRoot.homeRoot')
+    case 'traversal':
+      return t('settings.scratchRoot.traversal')
+    case 'relative':
+      return t('settings.scratchRoot.relative')
+    case 'control':
+      return t('settings.scratchRoot.control')
+    case 'not-directory':
+      return t('settings.scratchRoot.notDirectory')
+    case 'empty':
+      return t('settings.scratchRoot.empty')
+  }
+}
+
+/** 校验无项目（Scratch）会话默认根目录：允许 null（默认目录）或通过严格安全校验的绝对路径。 */
+function isScratchRoot(value: unknown): string | null {
+  if (value === null) return null
+  const issue = validateScratchRootPath(value)
+  return issue ? scratchRootErrorMessage(issue) : null
+}
+
+/** 对磁盘上的无项目会话根目录执行符号链接与非目录复核，失败时抛出本地化 SettingsError。 */
+export async function assertSafeScratchRootOnDisk(dir: string | null): Promise<void> {
+  if (dir === null) return
+  const checked = await validateScratchRootOnDisk(dir)
+  if (!checked.ok) throw new SettingsError(scratchRootErrorMessage(checked.issue))
 }
 
 /** Null, or an absolute path on this computer that has no NUL. */
@@ -475,20 +650,31 @@ const SECTION_FIELDS = {
     confirmQuitWhileRunning: isBoolean,
     openAtLogin: isBoolean,
     background: isBoolean,
+    trayIcon: isBoolean,
     sessionTitles: isBoolean,
     promptSuggestions: isBoolean,
     continueAfterLimit: isBoolean,
+    autoResumeAfterUpdate: isBoolean,
+    autoSwitchAccountOnLimit: isBoolean,
+    autoArchiveFinishedSessions: isBoolean,
+    autoArchiveFinishedBotWork: isBoolean,
     agentPasswords: isBoolean,
+    strictPermissions: isBoolean,
     documentProjectFiles: isBoolean,
     lightModel: isLightModel,
     localizeUpstreamTitles: isBoolean,
     sessionTitleConstraints: isSessionTitleConstraintsValue,
     thinkingTranslationModel: isThinkingTranslationModel,
+    scratchRoot: isScratchRoot,
   },
   thread: {
     outlineSummaries: isBoolean,
+    promptCacheExpiryNotice: isBoolean,
     promptCacheDropNotice: isBoolean,
     guidedQuestions: isBoolean,
+    autoHideFloatingBoard: isBoolean,
+    restorePromptOnCancel: isBoolean,
+    restoreAttachmentsOnCancel: isBoolean,
     autoExpandTools: oneOf(...AUTO_EXPAND_TOOLS),
     autoExpandDepth: oneOf(...AUTO_EXPAND_DEPTHS),
     thoughtExpand: oneOf(...THOUGHT_EXPAND_MODES),
@@ -503,11 +689,17 @@ const SECTION_FIELDS = {
     isolateTabs: isBoolean,
     autoTakeOverOnInteract: isBoolean,
     idleDetach: oneOf(...BROWSER_IDLE_DETACH_MODES),
+    proxy: (value, path) => checkBrowserProxy(value, path),
   },
   appearance: {
     theme: oneOf('system', 'light', 'dark'),
     colorTheme: isThemeId,
+    themeMix: isThemeMix,
     appIcon: isAppIconChoice,
+    trayIconStyle: isTrayIconStyleChoice,
+    trayIconColor: isTrayIconColorChoice,
+    effortStyle: oneOf(...EFFORT_STYLES),
+    effortGlow: isBoolean,
     textSize: oneOf('small', 'default', 'large'),
     codeSize: oneOf(...CODE_SIZES),
     conversationWidth: oneOf(...CONVERSATION_WIDTHS),
@@ -517,7 +709,9 @@ const SECTION_FIELDS = {
     zoom: oneOf(...ZOOM_LEVELS),
     alwaysOnTop: isBoolean,
     sidebarHover: isBoolean,
+    sidebarAutoFollow: isBoolean,
     closeSidePanelWithLastTab: isBoolean,
+    thisComputerName: oneOf(...THIS_COMPUTER_NAMES),
     sidebarOrder: isSidebarOrder,
     sidebarHidden: isSidebarPages,
     toolbarLeft: isToolbarItems,
@@ -525,7 +719,6 @@ const SECTION_FIELDS = {
     toolbarHidden: isToolbarHidden,
     trayWidgets: isTrayWidgets,
     fonts: isUserFonts,
-    effortControl: oneOf(...EFFORT_CONTROLS),
   },
   notifications: {
     permission: isBoolean,
@@ -539,10 +732,12 @@ const SECTION_FIELDS = {
     sounds: isNotificationSoundMap,
     badge: isBoolean,
     island: isBoolean,
+    islandStyle: oneOf(...ISLAND_STYLES),
   },
   git: {
     backgroundFetch: isBoolean,
     worktreeRoot: isWorktreeRoot,
+    newSessionWorkspace: oneOf(...NEW_SESSION_WORKSPACES),
     autoFixMaxFailures: isAutoFixMaxFailures,
   },
   updates: {
@@ -556,6 +751,7 @@ const SECTION_FIELDS = {
     sidebar: oneOf('today', 'cost', 'limit', 'off'),
     limits: oneOf('used', 'left'),
     tokenUnit: oneOf(...TOKEN_UNITS),
+    indicators: isUsageIndicators,
   },
   idleSessions: {
     release: oneOf(...IDLE_RELEASE_MODES),
@@ -573,6 +769,7 @@ const SECTION_FIELDS = {
   startedSessions: {
     working: isStartedLimitValue,
     reports: isStartedLimitValue,
+    unarchived: isStartedLimitValue,
   },
   bots: {
     maxConcurrent: (value: unknown, path: string): string | null =>
@@ -591,6 +788,16 @@ const SECTION_FIELDS = {
     pauseOnUse: isBoolean,
     stopShortcut: isStopShortcutValue,
   },
+  remoteDesktop: {
+    enabled: isBoolean,
+    defaultQuality: oneOf(...REMOTE_DESKTOP_QUALITIES),
+    autoLockOnDisconnect: isBoolean,
+    smartModifierMap: isBoolean,
+  },
+  shortcuts: {
+    overrides: isShortcutOverrides,
+    toggleWindow: isToggleWindowShortcut,
+  },
   cloud: { enabled: isBoolean },
   onboarding: { done: isBoolean, step: oneOf(...ONBOARDING_STEPS) },
 } as const satisfies Record<string, Record<string, Check>>
@@ -599,7 +806,6 @@ type FieldSection = keyof typeof SECTION_FIELDS
 
 const FIELD_SECTIONS = Object.keys(SECTION_FIELDS) as FieldSection[]
 const FONT_SIZES = [12, 13, 14] as const
-const PROXY_PROTOCOLS = ['http:', 'https:', 'socks:', 'socks4:', 'socks5:']
 const MAX_PATH_LENGTH = 4096
 const MAX_URL_LENGTH = 2048
 const MAX_NO_PROXY_LENGTH = 4096
@@ -608,13 +814,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function checkProxy(value: unknown, path: string): string | null {
+function checkProxy(
+  value: unknown,
+  path: string,
+  options: { rejectSocksCredentials?: boolean } = {},
+): string | null {
+  const { rejectSocksCredentials = true } = options
   if (!isRecord(value)) return `"${path}" must be an object`
-  if (value.mode === 'environment') {
+  if (value.mode === 'environment' || value.mode === 'off') {
     const extra = Object.keys(value).find((key) => key !== 'mode')
     return extra ? `Unknown setting "${path}.${extra}"` : null
   }
-  if (value.mode !== 'custom') return `"${path}.mode" must be one of "environment", "custom"`
+  if (value.mode !== 'custom') {
+    return `"${path}.mode" must be one of "environment", "custom", "off"`
+  }
   const extra = Object.keys(value).find(
     (key) => !['mode', 'url', 'noProxy', 'applyToBrowser'].includes(key),
   )
@@ -622,8 +835,12 @@ function checkProxy(value: unknown, path: string): string | null {
   if (typeof value.url !== 'string' || value.url.length > MAX_URL_LENGTH) {
     return `"${path}.url" must be a string of at most ${MAX_URL_LENGTH} characters`
   }
-  const url = URL.parse(value.url.trim())
-  if (!url || !PROXY_PROTOCOLS.includes(url.protocol) || !url.hostname || /\s/.test(value.url)) {
+  const urlIssue = checkCustomProxyUrl(value.url)
+  if (urlIssue === 'socks-credentials') {
+    if (rejectSocksCredentials) {
+      return `"${path}.url" cannot include SOCKS credentials; Chromium/Electron does not support authenticated SOCKS proxies. Use an HTTP/HTTPS proxy, environment/system proxy, or a local unauthenticated SOCKS bridge.`
+    }
+  } else if (urlIssue === 'invalid') {
     return `"${path}.url" must be a proxy URL such as http://proxy.example.com:8080`
   }
   if (typeof value.noProxy !== 'string' || value.noProxy.length > MAX_NO_PROXY_LENGTH) {
@@ -635,6 +852,61 @@ function checkProxy(value: unknown, path: string): string | null {
   return null
 }
 
+/** 校验内置浏览器三态独立代理配置（follow / direct / custom）。 */
+function checkBrowserProxy(
+  value: unknown,
+  path: string,
+  options: { rejectSocksCredentials?: boolean } = {},
+): string | null {
+  const { rejectSocksCredentials = true } = options
+  if (!isRecord(value)) return `"${path}" must be an object`
+  if (value.mode === 'follow' || value.mode === 'direct') {
+    const extra = Object.keys(value).find((key) => key !== 'mode')
+    return extra ? `Unknown setting "${path}.${extra}"` : null
+  }
+  if (value.mode !== 'custom') {
+    return `"${path}.mode" must be one of "follow", "direct", "custom"`
+  }
+  const extra = Object.keys(value).find((key) => !['mode', 'url', 'noProxy'].includes(key))
+  if (extra) return `Unknown setting "${path}.${extra}"`
+  if (typeof value.url !== 'string' || value.url.length > MAX_URL_LENGTH) {
+    return `"${path}.url" must be a string of at most ${MAX_URL_LENGTH} characters`
+  }
+  const urlIssue = checkCustomProxyUrl(value.url)
+  if (urlIssue === 'socks-credentials') {
+    if (rejectSocksCredentials) {
+      return `"${path}.url" cannot include SOCKS credentials; Chromium/Electron does not support authenticated SOCKS proxies. Use an HTTP/HTTPS proxy, follow global / no proxy, or a local unauthenticated SOCKS bridge.`
+    }
+  } else if (urlIssue === 'invalid') {
+    return `"${path}.url" must be a proxy URL such as http://proxy.example.com:8080`
+  }
+  if (typeof value.noProxy !== 'string' || value.noProxy.length > MAX_NO_PROXY_LENGTH) {
+    return `"${path}.noProxy" must be a string of at most ${MAX_NO_PROXY_LENGTH} characters`
+  }
+  return null
+}
+
+/** Validates a three-state per-agent proxy override (follow / direct / custom). */
+function checkAgentProxy(
+  value: unknown,
+  path: string,
+  options: { rejectSocksCredentials?: boolean } = {},
+): string | null {
+  return checkBrowserProxy(value, path, options)
+}
+
+/** Validates a per-agent proxy patch map: each agent id maps to a proxy setting or null to clear. */
+function checkAgentProxies(value: unknown, path: string): string | null {
+  if (!isRecord(value)) return `"${path}" must be an object`
+  for (const [id, entry] of Object.entries(value)) {
+    if (!isAgentId(id)) return `"${path}.${id}" is not an agent id`
+    if (entry === null) continue
+    const problem = checkAgentProxy(entry, `${path}.${id}`)
+    if (problem) return problem
+  }
+  return null
+}
+
 const AGENT_KEYS: readonly string[] = [
   'binaryPath',
   'configDir',
@@ -642,6 +914,7 @@ const AGENT_KEYS: readonly string[] = [
   'enabled',
   'uninstalled',
   'autoUpdate',
+  'permissionModes',
 ]
 
 /** A list of agents, as the MCP switches and the turned-off agents are: each an id, once. */
@@ -1605,7 +1878,9 @@ function checkRemote(value: unknown, problems: string[]): void {
       key === 'autoUpdateSshDaemons' ||
       key === 'ownRelayEnabled' ||
       key === 'discoverable' ||
-      key === 'allowUserForwards'
+      key === 'webRemoteAdmin' ||
+      key === 'allowUserForwards' ||
+      key === 'allowLanForwards'
     ) {
       const problem = (key === 'name' ? isHostName : isBoolean)(fieldValue, `remote.${key}`)
       if (problem) problems.push(problem)
@@ -1651,12 +1926,29 @@ function checkRemote(value: unknown, problems: string[]): void {
 
 function normalizeProxy(proxy: ProxySettings): ProxySettings {
   if (proxy.mode === 'environment') return { mode: 'environment' }
+  if (proxy.mode === 'off') return { mode: 'off' }
   return {
     mode: 'custom',
     url: proxy.url.trim(),
     noProxy: proxy.noProxy.trim(),
     ...(proxy.applyToBrowser ? { applyToBrowser: true } : {}),
   }
+}
+
+/** 规范化内置浏览器独立代理配置，清理自定义 URL 与绕过列表的首尾空白。 */
+function normalizeBrowserProxy(proxy: BrowserProxySettings): BrowserProxySettings {
+  if (proxy.mode === 'follow') return { mode: 'follow' }
+  if (proxy.mode === 'direct') return { mode: 'direct' }
+  return {
+    mode: 'custom',
+    url: proxy.url.trim(),
+    noProxy: proxy.noProxy.trim(),
+  }
+}
+
+/** Normalizes a per-agent proxy override, trimming custom URL and bypass list whitespace. */
+function normalizeAgentProxy(proxy: AgentProxySettings): AgentProxySettings {
+  return normalizeBrowserProxy(proxy)
 }
 
 /**
@@ -1713,7 +2005,7 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
           Object.keys(entry).some((key) => !AGENT_KEYS.includes(key))
         ) {
           problems.push(
-            `"agents.${harnessId}" accepts only "binaryPath", "configDir", "hidden", "enabled", "uninstalled" and "autoUpdate"`,
+            `"agents.${harnessId}" accepts only "binaryPath", "configDir", "hidden", "enabled", "uninstalled", "autoUpdate" and "permissionModes"`,
           )
         } else {
           if ('binaryPath' in entry && entry.binaryPath !== null) {
@@ -1724,7 +2016,11 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
           if ('configDir' in entry && entry.configDir !== null) {
             problems.push(`"agents.${harnessId}.configDir" can only be cleared with null`)
           }
-          for (const key of ['hidden', 'enabled', 'uninstalled', 'autoUpdate']) {
+          if ('permissionModes' in entry && !takesOptionalPermissionModes(harnessId)) {
+            problems.push(`"agents.${harnessId}" has no optional permission modes`)
+          }
+          for (const key of ['hidden', 'enabled', 'uninstalled', 'autoUpdate', 'permissionModes']) {
+            if (key === 'permissionModes' && !takesOptionalPermissionModes(harnessId)) continue
             const problem =
               key in entry ? isBoolean(entry[key], `agents.${harnessId}.${key}`) : null
             if (problem) problems.push(problem)
@@ -1733,6 +2029,9 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
       }
     } else if (section === 'proxy') {
       const problem = checkProxy(value, 'proxy')
+      if (problem) problems.push(problem)
+    } else if (section === 'agentProxies') {
+      const problem = checkAgentProxies(value, 'agentProxies')
       if (problem) problems.push(problem)
     } else if (section === 'mcp') {
       const mcp = checkMcp(value, 'mcp')
@@ -1891,7 +2190,29 @@ export function mergeSettings(
   }
   const normalizedAppIcon = normalizeAppIcon(next.appearance.appIcon)
   if (normalizedAppIcon) next.appearance.appIcon = normalizedAppIcon
+  next.appearance.trayIconStyle =
+    next.appearance.trayIconStyle === null
+      ? null
+      : (normalizeTrayIconStyle(next.appearance.trayIconStyle) ?? null)
+  next.appearance.trayIconColor =
+    normalizeTrayIconColor(next.appearance.trayIconColor) ?? DEFAULT_TRAY_ICON_COLOR
+  if (patch.shortcuts?.overrides !== undefined) {
+    next.shortcuts.overrides = sanitizeShortcutOverrides(patch.shortcuts.overrides)
+  }
+  if (patch.shortcuts?.toggleWindow !== undefined) {
+    next.shortcuts.toggleWindow = sanitizeToggleWindowShortcut(patch.shortcuts.toggleWindow)
+  }
   if (patch.proxy) next.proxy = normalizeProxy(patch.proxy)
+  if (patch.agentProxies) {
+    for (const [id, entry] of Object.entries(patch.agentProxies) as [
+      AgentId,
+      AgentProxySettings | null,
+    ][]) {
+      if (entry === null || entry.mode === 'follow') delete next.agentProxies[id]
+      else next.agentProxies[id] = normalizeAgentProxy(entry)
+    }
+  }
+  if (patch.browser?.proxy) next.browser.proxy = normalizeBrowserProxy(patch.browser.proxy)
   if (patch.mcp?.kettu) {
     const baseExternal = resolveExternalMcpSettings(current.mcp.kettu.external)
     const kettu: SettingsFile['mcp']['kettu'] = {
@@ -1974,6 +2295,8 @@ export function mergeSettings(
       if (change?.hidden === false) delete entry.hidden
       if (change?.autoUpdate === false) entry.autoUpdate = false
       if (change?.autoUpdate === true) delete entry.autoUpdate
+      if (change?.permissionModes === true) entry.permissionModes = true
+      if (change?.permissionModes === false) delete entry.permissionModes
       if (Object.keys(entry).length > 0) next.agents[harnessId] = entry
       else delete next.agents[harnessId]
     }
@@ -2001,8 +2324,10 @@ export function mergeSettings(
       autoUpdateSshDaemons,
       ownRelayEnabled,
       discoverable,
+      webRemoteAdmin,
       preventSleep,
       allowUserForwards,
+      allowLanForwards,
       inbox,
     } = patch.remote
     if (enabled !== undefined) next.remote.enabled = enabled
@@ -2037,8 +2362,10 @@ export function mergeSettings(
       next.remote.ownRelayEnabled = ownRelayEnabled
     }
     if (discoverable !== undefined) next.remote.discoverable = discoverable
+    if (webRemoteAdmin !== undefined) next.remote.webRemoteAdmin = webRemoteAdmin
     if (preventSleep !== undefined) next.remote.preventSleep = preventSleep
     if (allowUserForwards !== undefined) next.remote.allowUserForwards = allowUserForwards
+    if (allowLanForwards !== undefined) next.remote.allowLanForwards = allowLanForwards
     if (inbox !== undefined) {
       if (inbox.dir !== undefined) next.remote.inbox.dir = inbox.dir
       if (inbox.requireConfirm !== undefined) {
@@ -2228,6 +2555,7 @@ export function withMovedAgent(
     if (item.agents !== 'all') item.agents = item.agents.filter((id) => id !== agentId)
   }
   next.disabledAgents = next.disabledAgents.filter((id) => id !== agentId)
+  delete next.agentProxies[agentId]
   delete next.startModes[agentId]
   if (next.general.defaultAgent === agentId) next.general.defaultAgent = null
   if (
@@ -2296,6 +2624,9 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   if (raw.remoteDirectVersion !== undefined && raw.remoteDirectVersion !== 1) {
     problems.push('"remoteDirectVersion" must be 1')
   }
+  if (raw.startedSessionsLimitsVersion !== undefined && raw.startedSessionsLimitsVersion !== 1) {
+    problems.push('"startedSessionsLimitsVersion" must be 1')
+  }
   for (const section of FIELD_SECTIONS) {
     const value = raw[section]
     if (value === undefined) continue
@@ -2308,6 +2639,25 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     for (const [key, check] of Object.entries(fields)) {
       if (!(key in value)) continue
       if (section === 'appearance' && TOOLBAR_APPEARANCE_KEYS.has(key)) continue
+      if (section === 'shortcuts' && key === 'overrides') {
+        target[key] = readShortcutOverrides(value[key], problems)
+        continue
+      }
+      if (section === 'shortcuts' && key === 'toggleWindow') {
+        const problem = isToggleWindowShortcut(value[key], 'shortcuts.toggleWindow')
+        if (problem) problems.push(problem)
+        else target[key] = sanitizeToggleWindowShortcut(value[key])
+        continue
+      }
+      if (section === 'browser' && key === 'proxy') {
+        // 与顶层代理一致，宽容读取磁盘上历史/手工写入的带账密 SOCKS 配置以便界面提示引导修复。
+        const problem = checkBrowserProxy(value[key], 'browser.proxy', {
+          rejectSocksCredentials: false,
+        })
+        if (problem) problems.push(problem)
+        else target[key] = normalizeBrowserProxy(value[key] as BrowserProxySettings)
+        continue
+      }
       const lenient = LENIENT_FIELDS[section]?.[key]
       if (lenient && Array.isArray(value[key])) {
         target[key] = lenient(value[key])
@@ -2339,6 +2689,12 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   }
   const normalizedAppIcon = normalizeAppIcon(settings.appearance.appIcon)
   if (normalizedAppIcon) settings.appearance.appIcon = normalizedAppIcon
+  settings.appearance.trayIconStyle =
+    settings.appearance.trayIconStyle === null
+      ? null
+      : (normalizeTrayIconStyle(settings.appearance.trayIconStyle) ?? null)
+  settings.appearance.trayIconColor =
+    normalizeTrayIconColor(settings.appearance.trayIconColor) ?? DEFAULT_TRAY_ICON_COLOR
   settings.notifications.sounds = normalizeNotificationSounds(settings.notifications.sounds)
   if (raw.agents !== undefined) {
     if (!isRecord(raw.agents)) problems.push('"agents" must be an object')
@@ -2391,6 +2747,13 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
           if (problem) problems.push(problem)
           else if (entry.autoUpdate === false) stored.autoUpdate = false
         }
+        if (entry.permissionModes !== undefined) {
+          const problem = !takesOptionalPermissionModes(harnessId)
+            ? `"agents.${harnessId}" has no optional permission modes`
+            : isBoolean(entry.permissionModes, `agents.${harnessId}.permissionModes`)
+          if (problem) problems.push(problem)
+          else if (entry.permissionModes === true) stored.permissionModes = true
+        }
         if (Object.keys(stored).length > 0) settings.agents[harnessId] = stored
       }
     }
@@ -2403,9 +2766,13 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     else settings.addedAgents = readAddedAgents(raw.addedAgents, problems)
   }
   if (raw.proxy !== undefined) {
-    const problem = checkProxy(raw.proxy, 'proxy')
+    // 兼容历史已写入磁盘的带账密 SOCKS 代理，避免静默清空掩盖问题，由界面与主进程清晰提示引导修复。
+    const problem = checkProxy(raw.proxy, 'proxy', { rejectSocksCredentials: false })
     if (problem) problems.push(problem)
     else settings.proxy = normalizeProxy(raw.proxy as ProxySettings)
+  }
+  if (raw.agentProxies !== undefined) {
+    settings.agentProxies = readAgentProxies(raw.agentProxies, problems)
   }
   if (raw.mcp !== undefined) {
     if (!isRecord(raw.mcp)) problems.push('"mcp" must be an object')
@@ -2573,6 +2940,12 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
     () => (remote.discoverable = raw.discoverable as boolean),
   )
   read(
+    raw.webRemoteAdmin,
+    'remote.webRemoteAdmin',
+    isBoolean,
+    () => (remote.webRemoteAdmin = raw.webRemoteAdmin as boolean),
+  )
+  read(
     raw.preventSleep,
     'remote.preventSleep',
     oneOf(...REMOTE_PREVENT_SLEEP_MODES),
@@ -2583,6 +2956,12 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
     'remote.allowUserForwards',
     isBoolean,
     () => (remote.allowUserForwards = raw.allowUserForwards as boolean),
+  )
+  read(
+    raw.allowLanForwards,
+    'remote.allowLanForwards',
+    isBoolean,
+    () => (remote.allowLanForwards = raw.allowLanForwards as boolean),
   )
   if (raw.inbox !== undefined) {
     if (!isRecord(raw.inbox)) {
@@ -2728,6 +3107,29 @@ function readMarketplace(raw: unknown, problems: string[]): SettingsFile['market
   }
 }
 
+/** Reads per-agent proxy overrides leniently, dropping invalid entries and keeping valid ones. */
+function readAgentProxies(raw: unknown, problems: string[]): SettingsFile['agentProxies'] {
+  if (!isRecord(raw)) {
+    problems.push('"agentProxies" must be an object')
+    return {}
+  }
+  const proxies: SettingsFile['agentProxies'] = {}
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!isAgentId(id)) {
+      problems.push(`"agentProxies.${id}" is not an agent id`)
+      continue
+    }
+    const problem = checkAgentProxy(entry, `agentProxies.${id}`, { rejectSocksCredentials: false })
+    if (problem) {
+      problems.push(problem)
+      continue
+    }
+    const normalized = normalizeAgentProxy(entry as AgentProxySettings)
+    if (normalized.mode !== 'follow') proxies[id] = normalized
+  }
+  return proxies
+}
+
 /** Reads the start modes leniently: an entry that is no start mode of an agent is dropped. */
 function readStartModes(raw: unknown, problems: string[]): SettingsFile['startModes'] {
   if (!isRecord(raw)) {
@@ -2751,6 +3153,11 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     addedAgents: structuredClone(settings.addedAgents),
     disabledAgents: [...settings.disabledAgents],
     proxy: structuredClone(settings.proxy),
+    ownRelayUrl:
+      settings.remote.ownRelayEnabled && settings.remote.ownRelay
+        ? settings.remote.ownRelay.url
+        : null,
+    agentProxies: structuredClone(settings.agentProxies),
     git: { ...settings.git },
     mcp: structuredClone(settings.mcp),
     marketplace: structuredClone(settings.marketplace),
@@ -2761,16 +3168,23 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     bots: { ...(settings.bots ?? DEFAULT_BOT_GLOBAL_SETTINGS) },
     usage: {
       fromComputer: settings.usage.fromComputer,
+      limits: settings.usage.limits,
     },
     sessionTitles: settings.general.sessionTitles,
     promptSuggestions: settings.general.promptSuggestions,
     continueAfterLimit: settings.general.continueAfterLimit,
+    autoResumeAfterUpdate: settings.general.autoResumeAfterUpdate,
+    autoSwitchAccountOnLimit: settings.general.autoSwitchAccountOnLimit,
+    autoArchiveFinishedSessions: settings.general.autoArchiveFinishedSessions,
+    autoArchiveFinishedBotWork: settings.general.autoArchiveFinishedBotWork,
     agentPasswords: settings.general.agentPasswords,
+    strictPermissions: settings.general.strictPermissions,
     documentProjectFiles: settings.general.documentProjectFiles,
     lightModel: structuredClone(settings.general.lightModel),
     localizeUpstreamTitles: settings.general.localizeUpstreamTitles,
     sessionTitleConstraints: settings.general.sessionTitleConstraints,
     thinkingTranslationModel: structuredClone(settings.general.thinkingTranslationModel),
+    scratchRoot: settings.general.scratchRoot,
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
     downloadService: settings.cloud.enabled && settings.updates.source === 'auto',
@@ -2796,6 +3210,7 @@ const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'addedAgents',
   'disabledAgents',
   'proxy',
+  'agentProxies',
   'git',
   'mcp',
   'marketplace',
@@ -2830,6 +3245,7 @@ const SETTINGS_MARKERS: ReadonlySet<string> = new Set([
   'version',
   'agentRegistrationVersion',
   'remoteDirectVersion',
+  'startedSessionsLimitsVersion',
 ])
 
 function isSection(key: keyof SettingsFile): key is SettingsSection {
@@ -2838,7 +3254,7 @@ function isSection(key: keyof SettingsFile): key is SettingsSection {
 
 export type SettingsSection = Exclude<
   keyof SettingsFile,
-  'version' | 'agentRegistrationVersion' | 'remoteDirectVersion'
+  'version' | 'agentRegistrationVersion' | 'remoteDirectVersion' | 'startedSessionsLimitsVersion'
 >
 
 /** The sections whose values differ, so each consumer is told only about what it uses. */

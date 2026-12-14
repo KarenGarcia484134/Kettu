@@ -25,9 +25,10 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useDefaultLayout } from 'react-resizable-panels'
 import { useTranslation } from 'react-i18next'
-import { isBotWorkSession } from '@shared/bots'
+import { useSessionBotWorkReadOnly } from '@renderer/stores/bots'
 import {
   fitPageViewport,
+  isAgentOwnedBrowserTab,
   isAnnotatableBrowserUrl,
   isUsableBrowserFrame,
   PANE_PAGE_SIZE_MODES,
@@ -59,6 +60,7 @@ import {
 } from '@renderer/components/ui/resizable'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { PaneBody, PaneEmpty, PaneIcon, PanelButton } from '@renderer/features/shell/panel-button'
+import { isShellResizing, observeShellResize } from '@renderer/features/shell/shell-resize'
 import { isInGlidingSidePanel } from '@renderer/features/shell/side-panel-glide'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac } from '@renderer/lib/platform'
@@ -68,7 +70,7 @@ import { useSessionsStore } from '@renderer/stores/sessions'
 import { useBrowserStore } from '@renderer/stores/browser'
 import { useOpenOverlays, useOverlayStore } from '@renderer/stores/overlays'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { panelSession } from '@renderer/stores/view'
+import { newSessionPanelHost, panelBrowserSession, panelSession } from '@renderer/stores/view'
 import { AddressField } from './address-field'
 import { BrowserDevToolsDock } from './browser-devtools-dock'
 import { BrowserFindBar } from './browser-find-bar'
@@ -82,25 +84,48 @@ import { BringSignInsOffer, SignInChip } from './sign-in-offer'
 const PAGE_PANEL = 'browser-page'
 const DEVTOOLS_PANEL = 'browser-devtools'
 
+interface ReportedBounds {
+  sessionId: string
+  x: number
+  y: number
+  width: number
+  height: number
+  radius: number
+}
+
+function sameReportedBounds(a: ReportedBounds | null, b: ReportedBounds): boolean {
+  return (
+    a !== null &&
+    a.sessionId === b.sessionId &&
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.radius === b.radius
+  )
+}
+
 /**
  * What a page's tab shows in the side panel: the context bar with its navigation and address,
  * and the selected tab's page, drawn by main over the page area.
  */
 export function BrowserPane({ panel, maximized }: { panel: string; maximized: boolean }) {
   const { t } = useTranslation(['browser', 'common'])
-  const sessionId = panelSession(panel)
+  const persistedSessionId = panelSession(panel)
+  const sessionId = panelBrowserSession(panel)
+  const draftHostId = persistedSessionId === null ? newSessionPanelHost(panel) : null
   const state = useBrowserStore((s) => (sessionId ? s.bySession[sessionId] : undefined))
   const externalState = useBrowserStore((s) =>
     sessionId ? s.externalBySession[sessionId] : undefined,
   )
   const still = useBrowserStore((s) => (sessionId ? s.stills[sessionId] : undefined))
   const hidden = useBrowserStore((s) => (sessionId ? !!s.unseen[sessionId] : false))
-  const agentId = useSessionsStore((s) => (sessionId ? s.byId[sessionId]?.agentId : null)) ?? null
-  const readOnly = useSessionsStore((s) =>
-    isBotWorkSession(sessionId ? s.byId[sessionId] : undefined),
-  )
+  const agentId =
+    useSessionsStore((s) => (persistedSessionId ? s.byId[persistedSessionId]?.agentId : null)) ??
+    null
+  const readOnly = useSessionBotWorkReadOnly(persistedSessionId)
   const hostId = useSessionsStore((s) =>
-    sessionId ? hostOfPath(s.byId[sessionId]?.projectPath ?? '') : null,
+    persistedSessionId ? hostOfPath(s.byId[persistedSessionId]?.projectPath ?? '') : draftHostId,
   )
   const agent = useControlAgent(agentId, hostId)
   const overlays = useOpenOverlays()
@@ -253,15 +278,10 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     if (sessionId && !readOnly) void window.kettu.browser.navigate(sessionId, url)
   }
 
-  // 缓存上次上报给主进程的整数边界，避免同一帧内重复发送相同 IPC。
-  const lastReportedBounds = useRef<{
-    sessionId: string
-    x: number
-    y: number
-    width: number
-    height: number
-    radius: number
-  } | null>(null)
+  // Cache the last integer bounds sent to main so identical rounded frames skip IPC.
+  const lastReportedBounds = useRef<ReportedBounds | null>(null)
+  const lastReportedDevToolsBounds = useRef<ReportedBounds | null>(null)
+  const hasViewport = Boolean(state?.viewport)
 
   // The page's frame, in the window's own pixels: the renderer's zoom scales CSS pixels. Main
   // rounds the page's corners as the frame's are, since nothing in the renderer can clip a view.
@@ -275,9 +295,13 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     const width = Math.round(rect.width * zoom)
     const height = Math.round(rect.height * zoom)
     if (!isUsableBrowserFrame({ width, height })) return
-    setFrameSize((last) =>
-      last && last.width === width && last.height === height ? last : { width, height },
-    )
+    // Defer frameSize state updates during divider drags in fit mode to avoid per-frame React
+    // re-renders, while still updating letterboxed viewports and settling on drag end.
+    if (!isShellResizing(element) || hasViewport) {
+      setFrameSize((last) =>
+        last && last.width === width && last.height === height ? last : { width, height },
+      )
+    }
     const bounds = {
       x: Math.round(rect.left * zoom),
       y: Math.round(rect.top * zoom),
@@ -285,21 +309,13 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
       height,
       radius: Math.round(radius * zoom),
     }
-    const prev = lastReportedBounds.current
-    if (
-      prev &&
-      prev.sessionId === sessionId &&
-      prev.x === bounds.x &&
-      prev.y === bounds.y &&
-      prev.width === bounds.width &&
-      prev.height === bounds.height &&
-      prev.radius === bounds.radius
-    ) {
+    const next: ReportedBounds = { sessionId, ...bounds }
+    if (sameReportedBounds(lastReportedBounds.current, next)) {
       return
     }
-    lastReportedBounds.current = { sessionId, ...bounds }
+    lastReportedBounds.current = next
     void window.kettu.browser.setBounds(sessionId, bounds)
-  }, [sessionId, zoom])
+  }, [sessionId, zoom, hasViewport])
 
   // An overlay that covers the page takes a still in its place: a web view is a native layer the
   // renderer cannot draw over. Whether one covers it depends on where the overlays and the page's
@@ -309,7 +325,8 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
   const coverCheck = useRef(0)
   const checkCover = useCallback(() => {
     cancelAnimationFrame(coverCheck.current)
-    if (!sessionId || isInGlidingSidePanel(body.current ?? page.current)) return
+    const target = body.current ?? page.current
+    if (!sessionId || isInGlidingSidePanel(target) || isShellResizing(target)) return
     const thaw = () => {
       const needsThaw =
         Boolean(useBrowserStore.getState().stills[sessionId]) ||
@@ -380,20 +397,32 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     const rect = element.getBoundingClientRect()
     if (rect.width === 0 || rect.height === 0) return
     const radius = parseFloat(getComputedStyle(element).borderBottomLeftRadius) || 0
-    void window.kettu.browser
-      .setDevToolsBounds(sessionId, {
-        x: Math.max(0, Math.round(rect.left * zoom)),
-        y: Math.max(0, Math.round(rect.top * zoom)),
-        width: Math.round(rect.width * zoom),
-        height: Math.round(rect.height * zoom),
-        radius: Math.max(0, Math.round(radius * zoom)),
-      })
-      .catch(() => {})
+    const bounds = {
+      x: Math.max(0, Math.round(rect.left * zoom)),
+      y: Math.max(0, Math.round(rect.top * zoom)),
+      width: Math.round(rect.width * zoom),
+      height: Math.round(rect.height * zoom),
+      radius: Math.max(0, Math.round(radius * zoom)),
+    }
+    const next: ReportedBounds = { sessionId, ...bounds }
+    if (sameReportedBounds(lastReportedDevToolsBounds.current, next)) {
+      return
+    }
+    lastReportedDevToolsBounds.current = next
+    void window.kettu.browser.setDevToolsBounds(sessionId, bounds).catch(() => {})
   }, [sessionId, zoom])
 
-  const onReportBounds = useEffectEvent(() => {
+  useEffect(() => {
+    if (!devtoolsDocked) lastReportedDevToolsBounds.current = null
+  }, [devtoolsDocked])
+
+  const syncBounds = useCallback(() => {
     report()
     if (devtoolsDocked) reportDevToolsBounds()
+  }, [report, reportDevToolsBounds, devtoolsDocked])
+
+  const onReportBounds = useEffectEvent(() => {
+    syncBounds()
   })
   const onCheckCover = useEffectEvent(() => checkCover())
 
@@ -410,6 +439,7 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
       reportBounds: onReportBounds,
       show: () => {
         lastReportedBounds.current = null
+        lastReportedDevToolsBounds.current = null
         freezeOp.current += 1
         frozenSession.current = null
         freezingSession.current = null
@@ -430,12 +460,67 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     }
   }, [sessionId, agent, readOnly, externalMode])
 
-  const frameChanged = useCallback(() => {
-    report()
-    checkCover()
-  }, [report, checkCover])
+  // Keep an active native WebContentsView pixel-aligned with its DOM slot on every animation frame
+  // while any shell divider is dragged, then perform a final settled sync and cover check on end.
+  useEffect(() => {
+    if (!sessionId || externalMode || !showsPage) return
+    let dragRaf = 0
+    let settleRaf = 0
+    const stopDragSync = () => {
+      if (dragRaf !== 0) {
+        cancelAnimationFrame(dragRaf)
+        dragRaf = 0
+      }
+    }
+    const stopSettleSync = () => {
+      if (settleRaf !== 0) {
+        cancelAnimationFrame(settleRaf)
+        settleRaf = 0
+      }
+    }
+    const startDragSync = () => {
+      stopSettleSync()
+      if (dragRaf !== 0) return
+      const tick = () => {
+        dragRaf = 0
+        if (!isShellResizing(body.current)) return
+        onReportBounds()
+        dragRaf = requestAnimationFrame(tick)
+      }
+      dragRaf = requestAnimationFrame(tick)
+    }
+    const handleShellResize = (resizing: boolean) => {
+      if (resizing) {
+        startDragSync()
+        return
+      }
+      stopDragSync()
+      onReportBounds()
+      onCheckCover()
+      stopSettleSync()
+      settleRaf = requestAnimationFrame(() => {
+        settleRaf = 0
+        onReportBounds()
+        onCheckCover()
+      })
+    }
+    if (isShellResizing(body.current)) {
+      startDragSync()
+    }
+    const stopShellResize = observeShellResize(body.current, handleShellResize)
+    return () => {
+      stopDragSync()
+      stopSettleSync()
+      stopShellResize()
+    }
+  }, [sessionId, externalMode, showsPage])
 
-  // 仅在可能改变页面槽位置或尺寸的布局状态变化时同步上报，避免 setFrameSize 引起无条件同步重入循环。
+  const frameChanged = useCallback(() => {
+    syncBounds()
+    checkCover()
+  }, [syncBounds, checkCover])
+
+  // Sync bounds when layout-affecting pane state changes without re-running on frameSize updates.
   useLayoutEffect(frameChanged, [
     frameChanged,
     showsPage,
@@ -451,12 +536,16 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     state?.viewport,
   ])
 
-  // The frame is another element once the pane has a page.
+  // The frame is another element once the pane has a page. Also observe the enclosing main column
+  // so left-sidebar resizes that shift the browser slot's x-coordinate without changing its width
+  // still report updated bounds on the same frame.
   useLayoutEffect(() => {
     const element = page.current
     if (!element) return
     const observer = new ResizeObserver(frameChanged)
     observer.observe(element)
+    const main = element.closest('.ui-as-main')
+    if (main && main !== element) observer.observe(main)
     window.addEventListener('resize', frameChanged)
     return () => {
       observer.disconnect()
@@ -513,8 +602,7 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
 
   const url = state?.url ?? null
   const annotating = state?.annotating === true
-  const agentOwnsSelected =
-    state?.control.kind === 'agent' && state.selected !== null && state.selected === state.agentTab
+  const agentOwnsSelected = isAgentOwnedBrowserTab(state)
   const noticeBlocksAnnotate =
     state?.notice?.kind === 'load-failed' ||
     state?.notice?.kind === 'crashed' ||
@@ -634,11 +722,7 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
                 onNavigate={navigate}
                 trailing={
                   readOnly ? undefined : (
-                    <SignInChip
-                      url={url}
-                      sessionId={sessionId}
-                      hidden={state.control.kind === 'agent' && state.selected === state.agentTab}
-                    />
+                    <SignInChip url={url} sessionId={sessionId} hidden={agentOwnsSelected} />
                   )
                 }
               />
@@ -656,6 +740,10 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
                       sessionId={sessionId}
                       viewport={state.viewport}
                       percent={fittedPercent}
+                      disabled={agentOwnsSelected}
+                      disabledTooltip={
+                        agentOwnsSelected ? t('viewport.disabledAgent', { agent: name }) : undefined
+                      }
                     />
                   )}
                 </>
@@ -947,23 +1035,31 @@ function AnnotateToggleButton({
 }
 
 /**
- * The size mode of the selected tab's page: native pane fill (100%), responsive desktop width
- * (1280px wide, full pane height), or fixed device presets (tablet, phone, or custom).
+ * 选中标签页的页面尺寸模式菜单：适应窗口（100%）、响应式桌面宽度（1280px 宽，撑满面板高度）
+ * 或固定设备预设（平板、手机、自定义）。当 Agent 正在控制该标签页时禁用触发按钮，并用外层
+ * span 承载 TooltipTrigger，避免 disabled button 吞掉 pointer 与键盘 focus 事件。
  */
 function PageSizeMenu({
   sessionId,
   viewport,
   percent,
+  disabled,
+  disabledTooltip,
 }: {
   sessionId: string
   viewport: PageSize | null
-  /** The rendered scale percentage of `viewport` inside the current pane frame. */
+  /** 当前视口在面板框内的渲染缩放百分比。 */
   percent: number | null
+  /** Agent 独占控制当前标签页时禁用尺寸切换。 */
+  disabled: boolean
+  /** 禁用态下的提示文案。 */
+  disabledTooltip?: string
 }) {
   const { t } = useTranslation('browser')
   const chosen = viewport?.name ?? 'fit'
   const label = t('viewport.menu')
   const choose = (value: unknown) => {
+    if (disabled) return
     if (!(PANE_PAGE_SIZE_MODES as readonly unknown[]).includes(value) || value === chosen) return
     void window.kettu.browser
       .setPageSize(sessionId, value as PanePageSizeMode)
@@ -977,12 +1073,48 @@ function PageSizeMenu({
       : sizeOf(size)
   const showDesktopScale = viewport?.name === 'desktop' && percent !== null && percent < 100
   const tooltipDetail = viewport ? scaledOf(viewport, percent) : t('viewport.fit')
+  const tooltipText = t('viewport.menuDetail', { label, detail: tooltipDetail })
+  const buttonClassName = showDesktopScale
+    ? 'kp-tool kp-size-btn app-region-no-drag'
+    : 'kp-tool app-region-no-drag'
+  const buttonContent = (
+    <>
+      <PaneIcon icon={chosen === 'custom' ? ComputerIcon : SIZE_ICONS[chosen]} />
+      {showDesktopScale && <span>{percent}%</span>}
+    </>
+  )
   const noteOf = (mode: PanePageSizeMode): string => {
     if (mode === 'fit') return t('viewport.fitScale')
     if (mode === 'desktop') {
       return viewport?.name === 'desktop' ? scaledOf(viewport, percent) : t('viewport.desktopNote')
     }
     return sizeOf(PAGE_SIZES[mode])
+  }
+  if (disabled) {
+    return (
+      <Tooltip>
+        {/* 禁用按钮不接收 pointer 与 focus 事件，外层 span 承接悬停与键盘聚焦以展示占用说明。 */}
+        <TooltipTrigger
+          render={
+            <span
+              tabIndex={0}
+              className="inline-flex shrink-0 rounded-[6px] outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus app-region-no-drag"
+            />
+          }
+        >
+          <button
+            type="button"
+            aria-label={label}
+            disabled
+            data-browser-page-size-toggle=""
+            className={buttonClassName}
+          >
+            {buttonContent}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent>{disabledTooltip ?? tooltipText}</TooltipContent>
+      </Tooltip>
+    )
   }
   return (
     <DropdownMenu>
@@ -994,22 +1126,16 @@ function PageSizeMenu({
                 <button
                   type="button"
                   aria-label={label}
-                  className={
-                    showDesktopScale
-                      ? 'kp-tool kp-size-btn app-region-no-drag'
-                      : 'kp-tool app-region-no-drag'
-                  }
+                  data-browser-page-size-toggle=""
+                  className={buttonClassName}
                 />
               }
             />
           }
         >
-          <PaneIcon icon={chosen === 'custom' ? ComputerIcon : SIZE_ICONS[chosen]} />
-          {showDesktopScale && <span>{percent}%</span>}
+          {buttonContent}
         </TooltipTrigger>
-        <TooltipContent>
-          {t('viewport.menuDetail', { label, detail: tooltipDetail })}
-        </TooltipContent>
+        <TooltipContent>{tooltipText}</TooltipContent>
       </Tooltip>
       <DropdownMenuContent align="end" className="min-w-60">
         <DropdownMenuGroup>

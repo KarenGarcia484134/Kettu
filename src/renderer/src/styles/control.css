@@ -23,49 +23,134 @@
   height: 36px;
   max-width: 100%;
   overflow: hidden;
-  border-radius: 11px;
+  border-radius: var(--radius-card);
   background: var(--card);
-  box-shadow:
-    0 0 0 var(--hairline) var(--border-strong),
-    var(--elevation-popover);
+  box-shadow: var(--control-pill-shadow);
   font-size: var(--text-hint);
   line-height: var(--text-hint--line-height);
+  letter-spacing: var(--text-ui--letter-spacing);
   color: var(--text-secondary);
   white-space: nowrap;
+  transition: box-shadow var(--duration-fast) var(--ease-standard);
+}
+.ctl-pill[data-control='asks'] {
+  box-shadow: var(--control-pill-shadow-asks);
+}
+.ctl-dock:not([data-still]) .ctl-pill:hover,
+.ctl-dock[data-dragging] .ctl-pill {
+  box-shadow: var(--control-pill-shadow-hover);
 }
 .ctl-pill__in {
   display: flex;
   flex: 1;
   min-width: 0;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 0 5px 0 11px;
-  animation: ks-rise 280ms var(--ease-out-quint) both;
+  animation: ks-rise var(--duration-present-step) var(--ease-out-quint) both;
+}
+.ctl-pill[data-control='you'] .ctl-pill__in,
+.ctl-pill[data-control='asks'] .ctl-pill__in {
+  padding-left: 7px;
+}
+.ctl-pill[data-readonly] .ctl-pill__in {
+  padding: 0 12px;
 }
 .ctl-pill__text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.ctl-pill[data-control='agent']:not([data-readonly]) .ctl-pill__text {
+  color: var(--text-primary);
+}
 .ctl-pill b {
   font-weight: var(--weight-medium);
   color: var(--text-primary);
+}
+.ctl-pill__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pane-agent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pane-agent) 20%, transparent);
 }
 .ctl-pill__mark {
   display: grid;
   flex: none;
   place-items: center;
-  color: var(--text-primary);
+  width: 22px;
+  height: 22px;
+  border-radius: calc(var(--radius) * 7 / 6);
+  background: color-mix(in srgb, var(--pane-you) 14%, transparent);
+  color: var(--pane-you);
 }
 .ctl-pill__asks {
   display: grid;
   flex: none;
   place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  background: var(--tone-amber-halo);
-  color: var(--tone-amber);
+  width: 22px;
+  height: 22px;
+  border-radius: calc(var(--radius) * 7 / 6);
+  background: color-mix(in srgb, var(--pane-asks) 14%, transparent);
+  box-shadow: inset 0 0 0 var(--hairline) color-mix(in srgb, var(--pane-asks) 30%, transparent);
+  color: var(--pane-asks);
+}
+/* Unified compact action button shared by the floating pill and held-input bubble. */
+.ctl-action {
+  height: 26px;
+  gap: calc(5px * var(--spacing-scale));
+  padding: 0 10px;
+  border-radius: calc(var(--radius) * 7 / 6);
+  font-size: var(--text-hint);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard),
+    transform var(--duration-instant) var(--ease-standard);
+}
+.ctl-action:focus-visible {
+  outline: var(--border-width-focus) solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+.ctl-action:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.ctl-action:disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+.ctl-action--agent {
+  background: var(--card);
+  box-shadow:
+    0 0 0 var(--hairline) color-mix(in srgb, var(--pane-agent) 34%, transparent),
+    0 1px 2px color-mix(in srgb, var(--pane-agent) 14%, transparent);
+  color: var(--pane-agent-ink);
+}
+.ctl-action--agent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--pane-agent) 6%, var(--card));
+}
+.ctl-action--ink {
+  background: var(--fill-ink);
+  box-shadow: none;
+  color: var(--bg-surface);
+}
+.ctl-action--ink:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fill-ink) 86%, var(--bg-surface));
+  color: var(--bg-surface);
+}
+.ctl-action--asks {
+  background: var(--pane-asks);
+  box-shadow: none;
+  color: var(--pane-asks-on);
+}
+.ctl-action--asks:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--pane-asks) 80%, var(--pane-asks-ink));
+  color: var(--pane-asks-on);
 }
 /* A held-back click or key: the pill bobs and its button lights up for a moment. */
 .ctl-pill-nudge {
@@ -73,31 +158,38 @@
   max-width: 100%;
 }
 .ctl-pill-nudge[data-nudged] {
-  animation: ctl-nudge 520ms var(--ease-out-quint);
+  animation: ctl-nudge calc(460ms * var(--motion-scale)) var(--ease-out-quint);
 }
 .ctl-pill-nudge[data-nudged] [data-control-action] {
-  animation: ctl-flash 900ms ease-out;
+  animation: ctl-flash calc(850ms * var(--motion-scale)) var(--ease-out-quint);
 }
 @keyframes ctl-nudge {
   30% {
-    transform: translateY(-3px) scale(1.035);
+    transform: translateY(-3px) scale(1.03);
   }
 }
 @keyframes ctl-flash {
   0%,
-  40% {
-    background: var(--primary-from);
-    color: var(--primary-foreground);
+  35% {
+    background: color-mix(in srgb, var(--pane-agent) 14%, var(--card));
+    box-shadow:
+      inset 0 0 0 var(--hairline) color-mix(in srgb, var(--pane-agent) 55%, transparent),
+      0 0 0 2px color-mix(in srgb, var(--pane-agent) 22%, transparent);
+    color: var(--pane-agent-ink);
   }
 }
 
-/* The room the pill moves in: its pane inset by 12px, which is also what the browser's pill view
-   keeps around the pill for its shadow. The pill rests centred at the bottom, `--ctl-dock-rest`
-   above the room's edge, until it is dragged by anything but its buttons. */
+/* The room the pill moves in: inset by 12px in panes, and by OVERLAY_PILL_ROOM (16px) in the
+   browser's overlay view so its floating shadow is never clipped. The pill rests centred at the
+   bottom, `--ctl-dock-rest` above the room's edge, until it is dragged by anything but its
+   buttons. */
 .ctl-dock-field {
   position: absolute;
   inset: 12px;
   pointer-events: none;
+}
+.ctl-overlay-field {
+  inset: 16px;
 }
 .ctl-dock {
   position: absolute;
@@ -113,7 +205,7 @@
   pointer-events: auto;
 }
 .ctl-dock [data-slot='button'] {
-  cursor: default;
+  cursor: pointer;
 }
 .ctl-dock[data-dragging],
 .ctl-dock[data-dragging] * {
@@ -130,7 +222,7 @@
 /* On a surface Kettu draws in an overlay: as wide as its content needs and never wider than the
    surface, so the overlay sized to the pill never squeezes it. */
 .ctl-overlay-field .ctl-dock {
-  max-width: calc(var(--surface-width) - 24px);
+  max-width: calc(var(--surface-width) - 32px);
 }
 
 /* ---------- The bubble at a held-back click ---------- */
@@ -139,17 +231,18 @@
   z-index: 6;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-3);
   width: max-content;
-  max-width: 300px;
-  padding: 9px 7px 9px 12px;
-  border-radius: 12px;
+  max-width: min(320px, calc(100% - 16px));
+  padding: 8px 8px 8px 12px;
+  border-radius: var(--radius-card);
   background: var(--card);
-  box-shadow:
-    0 0 0 var(--hairline) var(--border-strong),
-    var(--elevation-popover);
+  box-shadow: var(--control-bubble-shadow);
   translate: -50% calc(-100% - 14px);
-  animation: ctl-bubble-in 260ms var(--ease-out-quint) both;
+  animation: ctl-bubble-in var(--duration-card-in) var(--ease-out-quint) both;
+}
+.ctl-bubble[data-readonly] {
+  padding: 8px 12px;
 }
 .ctl-bubble[data-below] {
   translate: -50% 14px;
@@ -158,34 +251,46 @@
   content: '';
   position: absolute;
   left: calc(50% + var(--ctl-bubble-tip, 0px));
-  bottom: -5px;
+  bottom: calc(-5px - var(--hairline));
   width: 10px;
   height: 10px;
+  box-sizing: border-box;
   translate: -50% 0;
   rotate: 45deg;
+  border-right: var(--hairline) solid var(--border-strong);
+  border-bottom: var(--hairline) solid var(--border-strong);
+  border-bottom-right-radius: var(--radius-xs);
   background: var(--card);
-  box-shadow: var(--hairline) var(--hairline) 0 0 var(--border-strong);
+  pointer-events: none;
 }
 .ctl-bubble[data-below]::after {
-  top: -5px;
+  top: calc(-5px - var(--hairline));
   bottom: auto;
-  box-shadow: calc(var(--hairline) * -1) calc(var(--hairline) * -1) 0 0 var(--border-strong);
+  border-top: var(--hairline) solid var(--border-strong);
+  border-right: 0;
+  border-bottom: 0;
+  border-left: var(--hairline) solid var(--border-strong);
+  border-top-left-radius: var(--radius-xs);
+  border-bottom-right-radius: 0;
 }
 .ctl-bubble__text {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: calc(2px * var(--spacing-scale));
   min-width: 0;
-  font-size: var(--text-hint);
+  font-size: calc(11.5px * var(--type-scale-caption));
   line-height: 16px;
+  letter-spacing: var(--text-ui--letter-spacing);
   color: var(--text-secondary);
 }
 .ctl-bubble__text b {
+  font-size: var(--text-hint);
+  line-height: 17px;
   font-weight: var(--weight-medium);
   color: var(--text-primary);
 }
 .ctl-bubble[data-leaving] {
-  animation: ctl-bubble-out 200ms ease-in both;
+  animation: ctl-bubble-out var(--duration-frame-rise) ease-in both;
 }
 @keyframes ctl-bubble-in {
   from {
@@ -208,9 +313,10 @@
   height: 26px;
   margin: -13px 0 0 -13px;
   border-radius: 50%;
-  box-shadow: inset 0 0 0 1.5px var(--text-tertiary);
+  background: color-mix(in srgb, var(--pane-agent) 10%, transparent);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--pane-agent) 75%, transparent);
   pointer-events: none;
-  animation: ctl-click 420ms ease-out forwards;
+  animation: ctl-click calc(420ms * var(--motion-scale)) var(--ease-out-quint) forwards;
 }
 @keyframes ctl-click {
   from {
@@ -239,13 +345,16 @@
 /* A small name tag rather than affectUI's card, so it hides little of the page. */
 .ctl-pointer.ui-agc .ui-agc__flag {
   top: 17px;
-  padding: 0 6px;
+  padding: 1px 7px;
   border: 0;
-  border-radius: 5px;
-  box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--pane-fox) 50%, transparent);
-  font-size: 11px;
-  font-weight: 500;
+  border-radius: var(--radius);
+  box-shadow:
+    inset 0 0 0 var(--hairline) color-mix(in srgb, var(--on-fill) 18%, transparent),
+    0 3px 8px -2px color-mix(in srgb, var(--pane-fox) 48%, transparent);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
   line-height: 16px;
+  letter-spacing: var(--text-ui--letter-spacing);
 }
 .ctl-pointer__ring {
   position: absolute;
@@ -258,7 +367,7 @@
   box-shadow: 0 0 0 2px var(--pane-fox);
   pointer-events: none;
   /* It rings as the pointer gets there. */
-  animation: ctl-ring 520ms ease-out 300ms both;
+  animation: ctl-ring calc(520ms * var(--motion-scale)) ease-out var(--duration-morph) both;
 }
 @keyframes ctl-ring {
   from {
@@ -332,7 +441,7 @@
     var(--control-light-4) 75%,
     var(--control-light-1)
   );
-  animation: ctl-light-turn 14s linear infinite;
+  animation: ctl-light-turn calc(14s * var(--motion-scale)) linear infinite;
 }
 .ctl-light__glow {
   opacity: var(--control-light-glow);
@@ -371,7 +480,7 @@
 .ctl-light__flare {
   filter: blur(10px);
   mix-blend-mode: var(--control-light-blend);
-  animation: ctl-light-flare 1100ms var(--ease-out-quint) both;
+  animation: ctl-light-flare calc(1100ms * var(--motion-scale)) var(--ease-out-quint) both;
   --ctl-light-ring: 22px;
 }
 .ctl-light__flare .ctl-light__ring {
@@ -440,6 +549,13 @@
   .ctl-pointer__ring {
     animation: none !important;
   }
+  .ctl-pill,
+  .ctl-action {
+    transition: none !important;
+  }
+  .ctl-action:active:not(:disabled) {
+    transform: none !important;
+  }
   .ctl-light__flare,
   .ctl-pointer__ring,
   .ctl-click {
@@ -453,6 +569,12 @@
   & :is(.ctl-light, .ctl-light *, .ctl-pill__in, .ctl-pill-nudge),
   & :is(.ctl-pill-nudge *, .ctl-bubble, .ctl-click, .ctl-pointer__ring) {
     animation: none !important;
+  }
+  & :is(.ctl-pill, .ctl-action) {
+    transition: none !important;
+  }
+  & .ctl-action:active:not(:disabled) {
+    transform: none !important;
   }
   & :is(.ctl-light__flare, .ctl-pointer__ring, .ctl-click) {
     display: none;

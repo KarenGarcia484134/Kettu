@@ -6,6 +6,7 @@
 // media from them on its media scheme.
 
 import { MessageChannelMain, type MessagePortMain, type WebContents } from 'electron'
+import type { BotWorkspaceFileContent, DeviceBotWorkspaceFileContent } from '@shared/bots'
 import type { DeviceFileContent, FileContent } from '@shared/files'
 import { isOtherHostMethod, type FromHosts, type HostSessionMessage } from '@shared/host-sessions'
 import type { MediaFile, MediaGrant, MediaOpenResult } from '@shared/media'
@@ -302,6 +303,9 @@ export class HostSessions {
     if (media && method === 'files.read') {
       return this.ask(fileMedia(media, asker, hostId, params), hostId, method, params)
     }
+    if (media && method === 'bots.workspaceRead') {
+      return this.ask(botWorkspaceMedia(media, asker, hostId), hostId, method, params)
+    }
     this.ask(asker, hostId, method, params)
   }
 
@@ -514,6 +518,38 @@ export class HostSessions {
       }
       return
     }
+    if (method === 'sessions.listArchived') {
+      const items = (result as { items?: unknown } | null)?.items
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          const id = (item as { summary?: { id?: unknown } } | null)?.summary?.id
+          if (typeof id === 'string' && id.length > 0) this.remoteSessions.set(id, hostId)
+        }
+      }
+      return
+    }
+    if (method === 'sessions.summary') {
+      const record = result as { summary?: { id?: unknown } | null; related?: unknown } | null
+      const id = record?.summary?.id
+      if (typeof id === 'string' && id.length > 0) this.remoteSessions.set(id, hostId)
+      if (Array.isArray(record?.related)) {
+        for (const item of record.related) {
+          const relId = (item as { id?: unknown } | null)?.id
+          if (typeof relId === 'string' && relId.length > 0) this.remoteSessions.set(relId, hostId)
+        }
+      }
+      return
+    }
+    if (method === 'sessions.search') {
+      const hits = (result as { hits?: unknown } | null)?.hits
+      if (Array.isArray(hits)) {
+        for (const hit of hits) {
+          const id = (hit as { sessionId?: unknown } | null)?.sessionId
+          if (typeof id === 'string' && id.length > 0) this.remoteSessions.set(id, hostId)
+        }
+      }
+      return
+    }
     if (
       method === 'sessions.create' ||
       method === 'sessions.fork' ||
@@ -565,6 +601,42 @@ function fileMedia(media: HostMediaGrants, asker: Asker, hostId: string, params:
         kind: 'media',
         path: content.path,
         grant: media.grant(file, content.media),
+      }
+      asker.answer({ type: 'response', result })
+    },
+  }
+}
+
+/** A window's `bots.workspaceRead`, whose media the host describes and main grants a URL for. */
+function botWorkspaceMedia(media: HostMediaGrants, asker: Asker, hostId: string): Asker {
+  return {
+    window: asker.window,
+    answer: (answer) => {
+      if (
+        answer.type !== 'response' ||
+        typeof answer.result !== 'object' ||
+        answer.result === null
+      ) {
+        return asker.answer(answer)
+      }
+      const content = answer.result as DeviceBotWorkspaceFileContent
+      if (
+        !content.mediaFile ||
+        typeof content.workspacePath !== 'string' ||
+        content.workspacePath === ''
+      ) {
+        return asker.answer(answer)
+      }
+      const { mediaFile, ...rest } = content
+      const file: HostMediaFile = {
+        hostId,
+        projectPath: content.workspacePath,
+        path: content.path,
+        sessionId: null,
+      }
+      const result: BotWorkspaceFileContent = {
+        ...rest,
+        media: media.grant(file, mediaFile),
       }
       asker.answer({ type: 'response', result })
     },

@@ -5,10 +5,11 @@
 
 import path from 'node:path'
 import { MAX_PINNED_MODELS, MAX_RECENT_MODELS, type AgentOptions } from '@shared/agent-host'
-import { isStartMode } from '@shared/agents'
+import { harnessOf, isStartMode } from '@shared/agents'
 import { carriedLevel } from '@shared/effort'
 import { modeOptionIdFor } from '@shared/permission-modes'
-import type { HostSettings } from '@shared/settings'
+import { piPermissionModesEnabled, type HostSettings } from '@shared/settings'
+import { findSpeedOption } from '@shared/speed-option'
 import { isAgentId, isConfigValue, type AgentId, type ConfigOption } from '@shared/thread'
 import { peerSpeedOptionId, resolveCrossSpeedOption } from './codex/config'
 import { HostError, notFound } from './errors'
@@ -47,9 +48,10 @@ const MAX_FOLDERS = 50
 
 /** The start mode the settings name for the agent, when it takes one. */
 export function startModeIn(
-  settings: Pick<HostSettings, 'startModes'>,
+  settings: Pick<HostSettings, 'startModes'> & Partial<Pick<HostSettings, 'agents'>>,
   agentId: AgentId,
 ): string | undefined {
+  if (harnessOf(agentId) === 'pi' && !piPermissionModesEnabled(settings)) return undefined
   const mode = settings.startModes[agentId]
   return isStartMode(agentId, mode) ? mode : undefined
 }
@@ -174,32 +176,46 @@ export function resolveStartOption(
   return null
 }
 
-/** 根据最新会话配置同步更新每个模型的思考等级缓存与无思考等级列表。 */
+/** 根据最新会话配置（及可选按模型预上报的思考等级映射）同步更新每个模型的思考等级缓存与无思考等级列表。 */
 function updateModelLevels(
   levels: Record<string, ConfigOption>,
   noLevels: readonly string[] | undefined,
   config: readonly ConfigOption[],
+  modelLevels?: Readonly<Record<string, ConfigOption | null>>,
 ): { levels: Record<string, ConfigOption>; noLevels: string[] } {
-  const model = config.find((o) => o.category === 'model' && o.type === 'select')
-  if (!model || typeof model.value !== 'string') {
-    return { levels, noLevels: noLevels ? [...noLevels] : [] }
-  }
-  const level = config.find((o) => o.category === 'thought_level' && o.type === 'select')
   const nextLevels = { ...levels }
-  if (level) {
-    // 最近观测到的模型放至末尾，便于按最久未见顺序淘汰；同时从无思考等级列表中移除。
-    delete nextLevels[model.value]
-    nextLevels[model.value] = level
-    const keys = Object.keys(nextLevels)
-    for (const key of keys.slice(0, Math.max(0, keys.length - MAX_LEVELS))) delete nextLevels[key]
-    return {
-      levels: nextLevels,
-      noLevels: (noLevels ?? []).filter((m) => m !== model.value),
+  let nextNoLevels = noLevels ? [...noLevels] : []
+
+  if (modelLevels) {
+    for (const [modelValue, option] of Object.entries(modelLevels)) {
+      if (option) {
+        delete nextLevels[modelValue]
+        nextLevels[modelValue] = option
+        nextNoLevels = nextNoLevels.filter((m) => m !== modelValue)
+      } else {
+        delete nextLevels[modelValue]
+        nextNoLevels = [...nextNoLevels.filter((m) => m !== modelValue), modelValue]
+      }
     }
   }
-  // 当前模型明确不含思考等级：清理旧缓存并记录到 noLevels，防止回退展示默认模型的思考等级。
-  delete nextLevels[model.value]
-  const nextNoLevels = [...(noLevels ?? []).filter((m) => m !== model.value), model.value]
+
+  const model = config.find((o) => o.category === 'model' && o.type === 'select')
+  if (model && typeof model.value === 'string') {
+    const level = config.find((o) => o.category === 'thought_level' && o.type === 'select')
+    if (level) {
+      // 最近观测到的模型放至末尾，便于按最久未见顺序淘汰；同时从无思考等级列表中移除。
+      delete nextLevels[model.value]
+      nextLevels[model.value] = level
+      nextNoLevels = nextNoLevels.filter((m) => m !== model.value)
+    } else {
+      // 当前模型明确不含思考等级：清理旧缓存并记录到 noLevels，防止回退展示默认模型的思考等级。
+      delete nextLevels[model.value]
+      nextNoLevels = [...nextNoLevels.filter((m) => m !== model.value), model.value]
+    }
+  }
+
+  const keys = Object.keys(nextLevels)
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_LEVELS))) delete nextLevels[key]
   return {
     levels: nextLevels,
     noLevels: nextNoLevels.slice(Math.max(0, nextNoLevels.length - MAX_LEVELS)),
@@ -210,11 +226,79 @@ function updateModelLevels(
 function withModelLevels<T extends Pick<AgentOptions, 'levels' | 'noLevels'>>(
   entry: T,
   config: readonly ConfigOption[],
+  modelLevels?: Readonly<Record<string, ConfigOption | null>>,
 ): T {
-  const { levels, noLevels } = updateModelLevels(entry.levels, entry.noLevels, config)
+  const { levels, noLevels } = updateModelLevels(entry.levels, entry.noLevels, config, modelLevels)
   const next = { ...entry, levels }
   if (noLevels.length > 0) next.noLevels = noLevels
   else delete next.noLevels
+  return next
+}
+
+/** 根据最新会话配置（及可选按模型预上报的速度选项映射）同步更新每个模型的速度选项缓存与无速度选项列表。 */
+function updateModelSpeeds(
+  speeds: Readonly<Record<string, ConfigOption>> | undefined,
+  noSpeeds: readonly string[] | undefined,
+  config: readonly ConfigOption[],
+  modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+  trackAbsence = false,
+): { speeds: Record<string, ConfigOption>; noSpeeds: string[] } {
+  const nextSpeeds: Record<string, ConfigOption> = speeds ? { ...speeds } : {}
+  let nextNoSpeeds = noSpeeds ? [...noSpeeds] : []
+
+  if (modelSpeeds) {
+    for (const [modelValue, option] of Object.entries(modelSpeeds)) {
+      if (option) {
+        delete nextSpeeds[modelValue]
+        nextSpeeds[modelValue] = option
+        nextNoSpeeds = nextNoSpeeds.filter((m) => m !== modelValue)
+      } else {
+        delete nextSpeeds[modelValue]
+        nextNoSpeeds = [...nextNoSpeeds.filter((m) => m !== modelValue), modelValue]
+      }
+    }
+  }
+
+  const model = config.find((o) => o.category === 'model' && o.type === 'select')
+  if (model && typeof model.value === 'string') {
+    const speed = findSpeedOption(config)
+    if (speed) {
+      delete nextSpeeds[model.value]
+      nextSpeeds[model.value] = speed
+      nextNoSpeeds = nextNoSpeeds.filter((m) => m !== model.value)
+    } else if (Object.keys(nextSpeeds).length > 0 || trackAbsence) {
+      delete nextSpeeds[model.value]
+      nextNoSpeeds = [...nextNoSpeeds.filter((m) => m !== model.value), model.value]
+    }
+  }
+
+  const keys = Object.keys(nextSpeeds)
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_LEVELS))) delete nextSpeeds[key]
+  return {
+    speeds: nextSpeeds,
+    noSpeeds: nextNoSpeeds.slice(Math.max(0, nextNoSpeeds.length - MAX_LEVELS)),
+  }
+}
+
+/** 将 `config` 的模型速度档位观测结果写入选项条目（无记录时删除 `speeds` / `noSpeeds` 字段）。 */
+function withModelSpeeds<T extends Pick<AgentOptions, 'speeds' | 'noSpeeds'>>(
+  entry: T,
+  config: readonly ConfigOption[],
+  modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+  trackAbsence = false,
+): T {
+  const { speeds, noSpeeds } = updateModelSpeeds(
+    entry.speeds,
+    entry.noSpeeds,
+    config,
+    modelSpeeds,
+    trackAbsence,
+  )
+  const next = { ...entry }
+  if (Object.keys(speeds).length > 0) next.speeds = speeds
+  else delete next.speeds
+  if (noSpeeds.length > 0) next.noSpeeds = noSpeeds
+  else delete next.noSpeeds
   return next
 }
 
@@ -277,7 +361,13 @@ export class AgentOptionsStore {
    * it was last seen there is dropped and returned: the change outside Kettu came after the
    * user's choice, so it wins.
    */
-  started(agentId: AgentId, config: readonly ConfigOption[], folderKey?: string): ReplacedValue[] {
+  started(
+    agentId: AgentId,
+    config: readonly ConfigOption[],
+    folderKey?: string,
+    modelLevels?: Readonly<Record<string, ConfigOption | null>>,
+    modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+  ): ReplacedValue[] {
     if (config.length === 0) return []
     const current = this.byAgent.get(agentId)
     const remembered = { ...current?.remembered }
@@ -295,20 +385,29 @@ export class AgentOptionsStore {
       folderKey === undefined
         ? current?.defaults
         : withDefaults(current?.defaults ?? {}, folderKey, config)
+    const hadSpeed = Boolean(findSpeedOption(current?.config))
     this.put(
-      withModelLevels(
-        {
-          agentId,
-          config: [...config],
-          levels: current?.levels ?? {},
-          ...(current?.noLevels ? { noLevels: current.noLevels } : {}),
-          remembered,
-          ...(defaults ? { defaults } : {}),
-          ...(current?.pinned ? { pinned: current.pinned } : {}),
-          ...(current?.recent ? { recent: current.recent } : {}),
-          observedAt: this.now(),
-        },
+      withModelSpeeds(
+        withModelLevels(
+          {
+            agentId,
+            config: [...config],
+            levels: current?.levels ?? {},
+            ...(current?.noLevels ? { noLevels: current.noLevels } : {}),
+            ...(current?.speeds ? { speeds: current.speeds } : {}),
+            ...(current?.noSpeeds ? { noSpeeds: current.noSpeeds } : {}),
+            remembered,
+            ...(defaults ? { defaults } : {}),
+            ...(current?.pinned ? { pinned: current.pinned } : {}),
+            ...(current?.recent ? { recent: current.recent } : {}),
+            observedAt: this.now(),
+          },
+          config,
+          modelLevels,
+        ),
         config,
+        modelSpeeds,
+        hadSpeed,
       ),
     )
     return replaced
@@ -325,36 +424,46 @@ export class AgentOptionsStore {
    * reports the agent's defaults; a mode and the other options are left out until a real new
    * session reports the agent's own mode list. They also add the model's levels.
    */
-  opened(agentId: AgentId, config: readonly ConfigOption[]): void {
+  opened(
+    agentId: AgentId,
+    config: readonly ConfigOption[],
+    modelLevels?: Readonly<Record<string, ConfigOption | null>>,
+    modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+  ): void {
     const current = this.byAgent.get(agentId)
     if (current) {
       // The models it lists are what the agent offers now; the values stay its own.
+      const hadSpeed = Boolean(findSpeedOption(current.config))
       this.put(
-        withModelLevels(
-          {
-            ...current,
-            config: withModels(current.config, config),
-            observedAt: this.now(),
-          },
+        withModelSpeeds(
+          withModelLevels(
+            {
+              ...current,
+              config: withModels(current.config, config),
+              observedAt: this.now(),
+            },
+            config,
+            modelLevels,
+          ),
           config,
+          modelSpeeds,
+          hadSpeed,
         ),
       )
       return
     }
     const kept = config.filter((o) => FOLDER_DEFAULT_CATEGORIES.has(o.category))
     if (kept.length === 0) return
+    const provisional: AgentOptions = {
+      agentId,
+      config: kept,
+      levels: {},
+      remembered: {},
+      observedAt: this.now(),
+      provisional: true,
+    }
     this.put(
-      withModelLevels(
-        {
-          agentId,
-          config: kept,
-          levels: {},
-          remembered: {},
-          observedAt: this.now(),
-          provisional: true,
-        },
-        config,
-      ),
+      withModelSpeeds(withModelLevels(provisional, config, modelLevels), config, modelSpeeds),
     )
   }
 
@@ -383,7 +492,13 @@ export class AgentOptionsStore {
       const peer = peerSpeedOptionId(option.id)
       if (peer !== null) delete remembered[peer]
     }
-    const next = withModelLevels({ ...current, remembered }, config)
+    const hadSpeed = Boolean(findSpeedOption(current.config))
+    const next = withModelSpeeds(
+      withModelLevels({ ...current, remembered }, config),
+      config,
+      undefined,
+      hadSpeed,
+    )
     const model = option.category === 'model' ? modelInUse(config) : null
     this.put(model ? withRecent(next, model) : next)
   }
@@ -415,12 +530,45 @@ export class AgentOptionsStore {
   }
 
   /**
+   * Removes any cached mode option and remembered mode value for `agentId`, e.g. when optional
+   * Kettu-managed permission modes are turned off for Pi. Returns true when the entry changed.
+   */
+  dropModeOption(agentId: AgentId): boolean {
+    const current = this.byAgent.get(agentId)
+    if (!current) return false
+    const modeIds = new Set<string>([SYNTHETIC_MODE_ID])
+    const canonical = modeOptionIdFor(agentId)
+    if (canonical !== null) modeIds.add(canonical)
+    const config = current.config.filter((option) => {
+      if (option.category === 'mode') {
+        modeIds.add(option.id)
+        return false
+      }
+      return true
+    })
+    let changed = config.length !== current.config.length
+    const remembered = { ...current.remembered }
+    for (const id of modeIds) {
+      if (id in remembered) {
+        delete remembered[id]
+        changed = true
+      }
+    }
+    if (!changed) return false
+    this.put({ ...current, config, remembered })
+    return true
+  }
+
+  /**
    * A value was set that is not the user's choice, as one an agent picked for a session it
    * started: only the levels `config` shows for its model are kept.
    */
   seen(agentId: AgentId, config: readonly ConfigOption[]): void {
     const current = this.byAgent.get(agentId)
-    if (current) this.put(withModelLevels(current, config))
+    if (current) {
+      const hadSpeed = Boolean(findSpeedOption(current.config))
+      this.put(withModelSpeeds(withModelLevels(current, config), config, undefined, hadSpeed))
+    }
   }
 
   /**
@@ -444,12 +592,24 @@ export class AgentOptionsStore {
    * agent has no options kept, or when they are more than `MAX_PINNED_MODELS`.
    */
   setPinned(agentId: AgentId, models: readonly string[]): void {
-    const current = this.byAgent.get(agentId)
-    if (!current) throw notFound(t('agent.noModelsKept', { agent: agentId }))
     if (models.length > MAX_PINNED_MODELS) {
       throw new HostError('conflict', t('agent.pinsFull', { count: MAX_PINNED_MODELS }))
     }
-    this.put(withList(current, 'pinned', [...new Set(models)]))
+    const unique = [...new Set(models)]
+    const current = this.byAgent.get(agentId)
+    if (!current) {
+      if (unique.length === 0) return
+      this.put({
+        agentId,
+        config: [],
+        remembered: {},
+        levels: {},
+        pinned: unique,
+        observedAt: this.now(),
+      })
+      return
+    }
+    this.put(withList(current, 'pinned', unique))
   }
 
   /** A session of the agent with these options is used, so its model leads the recent ones. */
@@ -488,6 +648,8 @@ const contentOf = (o: AgentOptions): string =>
     o.config,
     o.levels,
     o.noLevels ?? [],
+    o.speeds ?? {},
+    o.noSpeeds ?? [],
     o.remembered,
     o.defaults ?? {},
     o.provisional === true,
@@ -650,6 +812,13 @@ export function parseAgentOptionsFile(data: Record<string, unknown>): AgentOptio
         if (level) levels[model] = level
       }
     }
+    const speeds: Record<string, ConfigOption> = {}
+    if (isRecord(entry.speeds)) {
+      for (const [model, option] of Object.entries(entry.speeds)) {
+        const speed = optionOf(option)
+        if (speed) speeds[model] = speed
+      }
+    }
     const remembered: Record<string, string | boolean> = {}
     if (isRecord(entry.remembered)) {
       for (const [id, v] of Object.entries(entry.remembered)) {
@@ -670,13 +839,16 @@ export function parseAgentOptionsFile(data: Record<string, unknown>): AgentOptio
     }
     const pinned = modelList(entry.pinned, MAX_PINNED_MODELS)
     const recent = modelList(entry.recent, MAX_RECENT_MODELS)
-    // 剔除已出现在 levels 中的模型，保持持久化数据一致。
+    // 剔除已出现在 levels / speeds 中的模型，保持持久化数据一致。
     const noLevels = modelList(entry.noLevels, MAX_LEVELS).filter((m) => !(m in levels))
+    const noSpeeds = modelList(entry.noSpeeds, MAX_LEVELS).filter((m) => !(m in speeds))
     agents[agentId] = {
       agentId,
       config,
       levels,
       ...(noLevels.length > 0 ? { noLevels } : {}),
+      ...(Object.keys(speeds).length > 0 ? { speeds } : {}),
+      ...(noSpeeds.length > 0 ? { noSpeeds } : {}),
       remembered,
       ...(Object.keys(defaults).length > 0 ? { defaults } : {}),
       observedAt,

@@ -5,16 +5,28 @@ import {
   FileEditIcon,
   GitMergeIcon,
   HelpCircleIcon,
+  Shield01Icon,
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { TaskNeed, TaskView } from '@shared/workflow'
+import {
+  DEFAULT_EXTEND_DURATION_MINUTES,
+  DEFAULT_EXTEND_ROUNDS,
+  MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_ROUNDS,
+  type AutoModelCandidate,
+  type TaskNeed,
+  type TaskView,
+} from '@shared/workflow'
 import { ApprovalCard } from '@renderer/components/affect/approval-card'
+import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
 import { Button } from '@renderer/components/ui/button'
 import { useComments } from '@renderer/features/artifacts/use-comments'
 import { Clamp } from '@renderer/features/session/clamp'
 import { Markdown } from '@renderer/features/session/markdown'
+import { AutoModelPoolPicker } from '@renderer/features/session/new-session/workflow-auto-pool-picker'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { runningFor } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
@@ -82,6 +94,8 @@ function NeedCard({ view, need }: { view: TaskView; need: TaskNeed }) {
       return <StuckCard view={view} need={need} />
     case 'end_merge':
       return <MergeCard view={view} need={need} />
+    case 'circuit_breaker':
+      return <CircuitBreakerCard view={view} need={need} />
   }
 }
 
@@ -121,68 +135,70 @@ function ReviewCard({ view, roundId }: { view: TaskView; roundId: string }) {
       <p className="mb-1.5 px-1 text-hint text-(--thread-muted)">
         {[t('timeline.round', { step, n: round.n }), agent].join(t('separator'))}
       </p>
-      <ApprovalCard
-        title={t('review.title', { step })}
-        description={t('review.reported', { agent, outcome })}
-        icon={<Glyph icon={FileEditIcon} size={15} />}
-        approveLabel={next ? t('review.approveNext', { next }) : t('review.approve')}
-        denyLabel={t('review.sendBack')}
-        allowAlways={false}
-        shortcuts
-        status="pending"
-        onApprove={async () => {
-          if (busy || !(await answer(true))) throw new Error('not sent')
-        }}
-        onDeny={() => {
-          if (busy) return
-          // A send back must give the next round something to fix.
-          if (!note.trim() && comments === 0) {
-            setEmpty(true)
-            return
-          }
-          void answer(false)
-        }}
-        preview={
-          <div className="flex flex-col gap-2.5">
-            {reportedNote && (
-              <div className="flex min-w-0 flex-col" data-selectable="">
-                <MarkdownNote text={reportedNote} maxHeight={200} />
-              </div>
-            )}
-            {round.document && (
-              <DocumentChip
-                taskId={view.id}
-                artifactId={round.document.artifactId}
-                label={round.document.title}
-                className="w-full rounded-[10px] px-3 py-2"
-              >
-                <span className="flex min-w-0 flex-col text-left">
-                  <span className="truncate text-small font-medium">{round.document.title}</span>
-                  <span className="truncate text-hint text-(--thread-muted)">
-                    {t('review.version', { version: round.document.version })}
+      <ProtectedSurface surface="permission" elevated>
+        <ApprovalCard
+          title={t('review.title', { step })}
+          description={t('review.reported', { agent, outcome })}
+          icon={<Glyph icon={FileEditIcon} size={15} />}
+          approveLabel={next ? t('review.approveNext', { next }) : t('review.approve')}
+          denyLabel={t('review.sendBack')}
+          allowAlways={false}
+          shortcuts
+          status="pending"
+          onApprove={async () => {
+            if (busy || !(await answer(true))) throw new Error('not sent')
+          }}
+          onDeny={() => {
+            if (busy) return
+            // A send back must give the next round something to fix.
+            if (!note.trim() && comments === 0) {
+              setEmpty(true)
+              return
+            }
+            void answer(false)
+          }}
+          preview={
+            <div className="flex flex-col gap-2.5">
+              {reportedNote && (
+                <div className="flex min-w-0 flex-col" data-selectable="">
+                  <MarkdownNote text={reportedNote} maxHeight={200} />
+                </div>
+              )}
+              {round.document && (
+                <DocumentChip
+                  taskId={view.id}
+                  artifactId={round.document.artifactId}
+                  label={round.document.title}
+                  className="w-full rounded-[10px] px-3 py-2"
+                >
+                  <span className="flex min-w-0 flex-col text-left">
+                    <span className="truncate text-small font-medium">{round.document.title}</span>
+                    <span className="truncate text-hint text-(--thread-muted)">
+                      {t('review.version', { version: round.document.version })}
+                    </span>
                   </span>
+                </DocumentChip>
+              )}
+              {comments > 0 && (
+                <span className="flex items-center gap-1.5 text-hint text-(--thread-muted)">
+                  <Glyph icon={Comment01Icon} size={13} />
+                  {t('review.comments', { count: comments, agent })}
                 </span>
-              </DocumentChip>
-            )}
-            {comments > 0 && (
-              <span className="flex items-center gap-1.5 text-hint text-(--thread-muted)">
-                <Glyph icon={Comment01Icon} size={13} />
-                {t('review.comments', { count: comments, agent })}
-              </span>
-            )}
-            <NoteField
-              value={note}
-              onChange={(value) => {
-                setNote(value)
-                setEmpty(false)
-              }}
-              placeholder={t('review.notePlaceholder', { agent })}
-            />
-          </div>
-        }
-      />
-      {empty && <CardError text={t('review.sendBackEmpty')} />}
-      {error && <CardError text={error} />}
+              )}
+              <NoteField
+                value={note}
+                onChange={(value) => {
+                  setNote(value)
+                  setEmpty(false)
+                }}
+                placeholder={t('review.notePlaceholder', { agent })}
+              />
+            </div>
+          }
+        />
+        {empty && <CardError text={t('review.sendBackEmpty')} />}
+        {error && <CardError text={error} />}
+      </ProtectedSurface>
     </div>
   )
 }
@@ -294,14 +310,28 @@ function BlockedCard({
   view: TaskView
   need: Extract<TaskNeed, { kind: 'blocked' }>
 }) {
-  const { t } = useTranslation('tasks')
+  const { t } = useTranslation(['tasks', 'common'])
   const now = useNow()
   const [pinning, setPinning] = useState(false)
+  const [editingPool, setEditingPool] = useState(false)
+  const currentTaskPool =
+    view.stepModel?.mode === 'auto' && view.stepModel.pool !== undefined
+      ? view.stepModel.pool
+      : (view.autoPool ?? null)
+  const [draftPool, setDraftPool] = useState<AutoModelCandidate[] | null>(currentTaskPool)
   const { busy, error, run } = useTaskRequest(view.id)
   const hostId = hostOfPath(view.projectPath)
   const step = stepTitle(view.workflow, need.stepId)
   const held = heldRound(view, need.stepId)
   const isRemoteBlocked = need.reason.kind === 'host_offline' || need.reason.kind === 'host_unknown'
+  const isPoolBlocked =
+    need.reason.kind === 'pool_unavailable' || need.reason.kind === 'pool_conflict'
+  const isPinConflict = need.reason.kind === 'pool_conflict' && need.reason.conflict === 'pin'
+  const isReviewConflict = need.reason.kind === 'pool_conflict' && need.reason.conflict === 'review'
+  const isLimitBlocked =
+    need.reason.kind === 'limit' ||
+    (need.reason.kind === 'pool_unavailable' &&
+      need.reason.issues.some((issue) => issue.why === 'limit'))
   // A step that reported and only picks who goes next is not taken over.
   const canPin =
     view.workflow.steps.find((s) => s.id === need.stepId)?.by === 'agent' &&
@@ -316,31 +346,132 @@ function BlockedCard({
     >
       {pinning ? (
         <PinEditor view={view} stepId={need.stepId} onDone={() => setPinning(false)} />
+      ) : editingPool ? (
+        <div className="flex flex-col gap-2.5">
+          <AutoModelPoolPicker
+            hostId={hostId}
+            value={draftPool}
+            onChange={setDraftPool}
+            workflow={view.workflow}
+            workflowPins={view.pins}
+            disabled={busy}
+            compact
+          />
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditingPool(false)}>
+              {t('common:actions.cancel')}
+            </Button>
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() =>
+                void run(() =>
+                  host('tasks.setAutoPool', { taskId: view.id, pool: draftPool }),
+                ).then((ok) => {
+                  if (ok) setEditingPool(false)
+                })
+              }
+            >
+              {t('blocked.applyPool')}
+            </Button>
+          </div>
+        </div>
       ) : (
         <RetryRow
           view={view}
           stepId={need.stepId}
-          extra={
-            <>
-              {isRemoteBlocked && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(() => host('tasks.runLocal', { taskId: view.id, stepId: need.stepId }))
-                  }
-                >
-                  {t('blocked.runLocal')}
-                </Button>
-              )}
-              {canPin && (
-                <Button size="sm" variant="outline" onClick={() => setPinning(true)}>
-                  {t('blocked.pin')}
-                </Button>
-              )}
-            </>
-          }
+          busy={busy}
+          extra={(note, rowBusy) => {
+            const disabled = busy || rowBusy
+            return (
+              <>
+                {isPoolBlocked && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() => {
+                      setDraftPool(currentTaskPool ? currentTaskPool.map((c) => ({ ...c })) : null)
+                      setEditingPool(true)
+                    }}
+                  >
+                    {t('blocked.adjustPool')}
+                  </Button>
+                )}
+                {isPinConflict && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() =>
+                      void run(() =>
+                        host('tasks.pin', { taskId: view.id, stepId: need.stepId, pick: null }),
+                      )
+                    }
+                  >
+                    {t('blocked.useAutoPool')}
+                  </Button>
+                )}
+                {isReviewConflict && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() =>
+                      void run(() =>
+                        host('tasks.allowSharedReview', { taskId: view.id, stepId: need.stepId }),
+                      )
+                    }
+                  >
+                    {t('blocked.allowSharedReview')}
+                  </Button>
+                )}
+                {isRemoteBlocked && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() =>
+                      void run(() =>
+                        host('tasks.runLocal', { taskId: view.id, stepId: need.stepId }),
+                      )
+                    }
+                  >
+                    {t('blocked.runLocal')}
+                  </Button>
+                )}
+                {canPin && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() => setPinning(true)}
+                  >
+                    {t('blocked.pin')}
+                  </Button>
+                )}
+                {isLimitBlocked && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    title={t('blocked.ignoreLimitHint')}
+                    onClick={() =>
+                      void run(() =>
+                        host('tasks.ignorePlanLimits', {
+                          taskId: view.id,
+                          stepId: need.stepId,
+                          ...(note.trim() ? { note: note.trim() } : {}),
+                        }),
+                      )
+                    }
+                  >
+                    {t('blocked.ignoreLimit')}
+                  </Button>
+                )}
+              </>
+            )
+          }}
         />
       )}
     </Card>
@@ -473,19 +604,156 @@ function MergeCard({
   )
 }
 
+/**
+ * Task paused by its global circuit breaker (max total rounds or max active duration):
+ * offers 1-click extension (customizable rounds/minutes), lifting the cap, or cancelling the task.
+ */
+function CircuitBreakerCard({
+  view,
+  need,
+}: {
+  view: TaskView
+  need: Extract<TaskNeed, { kind: 'circuit_breaker' }>
+}) {
+  const { t } = useTranslation('tasks')
+  const isRounds = need.reason === 'max_rounds'
+  const defaultAmount = isRounds ? DEFAULT_EXTEND_ROUNDS : DEFAULT_EXTEND_DURATION_MINUTES
+  const maxAmount = isRounds ? MAX_WORKFLOW_ROUNDS : MAX_WORKFLOW_DURATION_MINUTES
+  const [amountInput, setAmountInput] = useState(String(defaultAmount))
+  const [note, setNote] = useState('')
+  const { busy, error, run } = useTaskRequest(view.id)
+
+  const parsedAmount = Number.parseInt(amountInput, 10)
+  const validAmount =
+    Number.isInteger(parsedAmount) && parsedAmount >= 1 && parsedAmount <= maxAmount
+      ? parsedAmount
+      : defaultAmount
+
+  const capSummary = [
+    need.maxRounds !== null ? t('circuitBreaker.roundsShort', { count: need.maxRounds }) : null,
+    need.maxDurationMinutes !== null
+      ? t('circuitBreaker.durationShort', { count: need.maxDurationMinutes })
+      : null,
+  ]
+    .filter(Boolean)
+    .join(t('separator'))
+
+  return (
+    <Card
+      icon={Shield01Icon}
+      tone="warning"
+      title={t(isRounds ? 'circuitBreaker.roundsTitle' : 'circuitBreaker.durationTitle')}
+      error={error}
+      body={
+        <div className="flex flex-col gap-1">
+          <span>
+            {isRounds
+              ? t('circuitBreaker.roundsBody', { rounds: need.rounds, limit: need.limit })
+              : t('circuitBreaker.durationBody', {
+                  elapsed: runningFor(need.elapsedMs),
+                  limit: need.limit,
+                })}
+          </span>
+          {capSummary && (
+            <span className="text-hint text-(--thread-muted)">
+              {t('circuitBreaker.limitsMeta', { summary: capSummary })}
+            </span>
+          )}
+        </div>
+      }
+    >
+      <div className="flex items-center gap-2">
+        <label className="inline-flex items-center gap-1.5 text-small text-(--thread-muted)">
+          <span>
+            {t(isRounds ? 'circuitBreaker.addRoundsLabel' : 'circuitBreaker.addMinutesLabel')}
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={maxAmount}
+            value={amountInput}
+            disabled={busy}
+            onChange={(event) => setAmountInput(event.target.value)}
+            className="h-7 w-20 rounded-[8px] bg-(--bg-surface) px-2 text-small font-medium text-(--thread-ink) tabular-nums shadow-[inset_0_0_0_0.5px_var(--border-strong)] outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--focus)]"
+          />
+        </label>
+      </div>
+      <NoteField
+        value={note}
+        onChange={setNote}
+        placeholder={t('circuitBreaker.notePlaceholder')}
+      />
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void run(() => host('tasks.cancel', { taskId: view.id }))}
+        >
+          {t('circuitBreaker.cancelTask')}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            void run(() =>
+              host('tasks.extendCircuitBreaker', {
+                taskId: view.id,
+                unlimited: true,
+                ...(note.trim() ? { note: note.trim() } : {}),
+              }),
+            )
+          }
+        >
+          {t('circuitBreaker.removeLimit')}
+        </Button>
+        <Button
+          size="sm"
+          disabled={busy}
+          onClick={() =>
+            void run(() =>
+              host('tasks.extendCircuitBreaker', {
+                taskId: view.id,
+                ...(isRounds ? { addRounds: validAmount } : { addDurationMinutes: validAmount }),
+                ...(note.trim() ? { note: note.trim() } : {}),
+              }),
+            )
+          }
+        >
+          {t(isRounds ? 'circuitBreaker.extendRounds' : 'circuitBreaker.extendDuration', {
+            count: validAmount,
+          })}
+        </Button>
+      </div>
+    </Card>
+  )
+}
+
 /** Retry with an optional note for the step's agent, beside the card's other actions. */
-function RetryRow({ view, stepId, extra }: { view: TaskView; stepId: string; extra?: ReactNode }) {
+function RetryRow({
+  view,
+  stepId,
+  busy: externalBusy = false,
+  extra,
+}: {
+  view: TaskView
+  stepId: string
+  busy?: boolean
+  extra?: ReactNode | ((note: string, busy: boolean) => ReactNode)
+}) {
   const { t } = useTranslation('tasks')
   const [note, setNote] = useState('')
   const { busy, error, run } = useTaskRequest(view.id)
+  const disabled = busy || externalBusy
   return (
     <>
       <NoteField value={note} onChange={setNote} placeholder={t('retry.notePlaceholder')} />
       <div className="flex flex-wrap items-center justify-end gap-2">
-        {extra}
+        {typeof extra === 'function' ? extra(note, disabled) : extra}
         <Button
           size="sm"
-          disabled={busy}
+          disabled={disabled}
           onClick={() =>
             void run(() =>
               host('tasks.retry', {

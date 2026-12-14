@@ -1185,4 +1185,470 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       expect(stillAlive._meta.pid).toBe(live._meta.pid)
     },
   )
+
+  it.skipIf(process.platform === 'win32')(
+    'exits cleanly on host stdout EPIPE without crashing and tears down active child processes (#4960)',
+    async () => {
+      const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-epipe-')))
+      dirs.push(dir)
+      const chattyChild = path.join(dir, 'chatty-adapter.mjs')
+      await writeFile(
+        chattyChild,
+        `
+import { createInterface } from 'node:readline'
+const keepAlive = setInterval(() => {}, 60_000)
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { protocolVersion: 1, agentCapabilities: {}, _meta: { pid: process.pid } },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { sessionId: 'epipe-session', _meta: { pid: process.pid } },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/prompt') {
+    // 持续向 router stdout 刷出多条通知，确保在宿主关闭 stdout 后触发真实异步 EPIPE。
+    let count = 0
+    const burst = setInterval(() => {
+      count += 1
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: 'epipe-session', chunk: 'x'.repeat(16_384), seq: count },
+      }) + '\\n')
+      if (count >= 20) clearInterval(burst)
+    }, 10)
+  }
+})
+process.stdin.on('end', () => {
+  clearInterval(keepAlive)
+  process.exit(0)
+})
+`,
+      )
+      const router = spawn(process.execPath, [ROUTER, process.execPath, chattyChild], {
+        cwd: dir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      routers.push(router)
+      let stderr = ''
+      router.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk
+      })
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolve) => router.once('exit', (code, signal) => resolve({ code, signal })),
+      )
+      const waiters = new Map<number, (msg: Record<string, unknown>) => void>()
+      const reader = createInterface({ input: router.stdout! })
+      reader.on('line', (line) => {
+        const msg = JSON.parse(line) as Record<string, unknown>
+        if (typeof msg.id === 'number') {
+          const fn = waiters.get(msg.id)
+          if (fn) {
+            waiters.delete(msg.id)
+            fn(msg)
+          }
+        }
+      })
+      const send = (id: number, method: string, params: unknown) =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          waiters.set(id, resolve)
+          router.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+        })
+
+      await send(1, 'initialize', { protocolVersion: 1 })
+      const opened = await send(2, 'session/new', { cwd: dir, mcpServers: [] })
+      const childPid = (opened.result as { _meta: { pid: number } })._meta.pid
+      expect(childPid).toBeGreaterThan(0)
+
+      // 保持 router.stdin 打开，主动销毁 router.stdout 读端，然后触发高频写入以产生异步 EPIPE。
+      reader.close()
+      router.stdout!.destroy()
+      router.stdin!.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'epipe-session', prompt: [] } })}\n`,
+      )
+
+      const outcome = await exited
+      expect(outcome.code).toBe(0)
+      expect(outcome.signal).toBeNull()
+      expect(stderr).not.toContain('Unhandled')
+      expect(stderr).not.toContain('EPIPE')
+
+      const isAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
+      const deadline = Date.now() + 3_000
+      while (Date.now() < deadline && isAlive(childPid)) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(isAlive(childPid)).toBe(false)
+    },
+    10_000,
+  )
+
+  it('routes session/list with per-session --app-data-dir through an isolated idle-retired control child (#4986)', async () => {
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    const waitForExit = async (pid: number, timeoutMs = 4_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (!isAlive(pid)) return
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      throw new Error(`Process ${pid} did not exit within ${timeoutMs} ms`)
+    }
+
+    const help = [
+      'Usage: agy acp [flags]',
+      '  --app-data-dir   Path where application data is stored',
+      '  --gemini-dir     Path where Gemini files are stored',
+    ].join('\n')
+    const { request } = await startRouter({
+      sessionArgs: ['--app-data-dir'],
+      childArgs: ['--gemini-dir', '/work/.gemini'],
+      help,
+      controlIdleMs: 120,
+    })
+    const init = await request('initialize', { protocolVersion: 1 })
+    const defaultPid = init._meta.pid
+
+    // Default session/list stays on the default control child without --app-data-dir.
+    const cliList = await request('session/list', {})
+    expect(cliList._meta.pid).toBe(defaultPid)
+    expect(cliList._meta.args).not.toContain('--app-data-dir')
+
+    // Scoped session/list spawns a dedicated control child with --app-data-dir and strips internal _meta.
+    const [deskA, deskB] = await Promise.all([
+      request('session/list', {
+        _meta: { 'sh.kettu/session-args': { '--app-data-dir': 'antigravity' }, keep: 1 },
+      }),
+      request('session/list', {
+        _meta: { 'sh.kettu/session-args': { '--app-data-dir': 'antigravity' } },
+      }),
+    ])
+    expect(deskA._meta.pid).not.toBe(defaultPid)
+    expect(deskB._meta.pid).toBe(deskA._meta.pid)
+    expect(deskA._meta.args).toEqual(
+      expect.arrayContaining(['--gemini-dir', '/work/.gemini', '--app-data-dir', 'antigravity']),
+    )
+    expect(deskA._meta.params).toEqual({ _meta: { keep: 1 } })
+    expect(deskB._meta.params).toEqual({})
+
+    // Unsafe session-args on session/list are rejected without spawning a child.
+    const bad = await request('session/list', {
+      _meta: { 'sh.kettu/session-args': { '--app-data-dir': '../escape' } },
+    })
+    expect((bad._meta as unknown as { error?: unknown }).error).toBeDefined()
+
+    // Scoped control child retires cleanly once idle.
+    await waitForExit(deskA._meta.pid)
+  })
+
+  it('isolates unexpected exit of a scoped control child so live sessions stay intact (#4986)', async () => {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-scoped-crash-')))
+    dirs.push(dir)
+    const childScript = path.join(dir, 'scoped-crash.mjs')
+    await writeFile(
+      childScript,
+      `
+import { createInterface } from 'node:readline'
+if (process.argv.includes('--help')) {
+  process.stdout.write('  --app-data-dir  App data dir\\n')
+  process.exit(0)
+}
+const crashOnList = process.argv.includes('antigravity-idea')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { protocolVersion: 1, agentCapabilities: {}, _meta: { pid: process.pid } },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { sessionId: 'live-' + process.pid, _meta: { pid: process.pid } },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/list' && crashOnList) {
+    process.exit(1)
+  }
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: message.id,
+    result: { ok: true, _meta: { pid: process.pid } },
+  }) + '\\n')
+})
+`,
+    )
+    const router = spawn(
+      process.execPath,
+      [ROUTER, '--session-arg=--app-data-dir', process.execPath, childScript],
+      { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] },
+    )
+    routers.push(router)
+    const waiters = new Map<number, (msg: Record<string, unknown>) => void>()
+    createInterface({ input: router.stdout! }).on('line', (line) => {
+      const msg = JSON.parse(line) as Record<string, unknown>
+      if (typeof msg.id === 'number') {
+        const fn = waiters.get(msg.id)
+        if (fn) {
+          waiters.delete(msg.id)
+          fn(msg)
+        }
+      }
+    })
+    const send = (id: number, method: string, params: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        waiters.set(id, resolve)
+        router.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      })
+
+    await send(1, 'initialize', { protocolVersion: 1 })
+    const live = await send(2, 'session/new', { cwd: dir, mcpServers: [] })
+    const liveId = (live.result as { sessionId: string }).sessionId
+
+    // Scoped control child crashes during session/list: only that call errors.
+    const failedList = await send(3, 'session/list', {
+      _meta: { 'sh.kettu/session-args': { '--app-data-dir': 'antigravity-idea' } },
+    })
+    expect(failedList.error).toBeDefined()
+
+    // Existing live session and default session/list remain completely healthy.
+    const promptRes = await send(4, 'session/prompt', { sessionId: liveId, prompt: [] })
+    expect(promptRes.error).toBeUndefined()
+    const okList = await send(5, 'session/list', {})
+    expect(okList.error).toBeUndefined()
+  })
+
+  it('preserves raw U+2028 and U+2029 payloads across host stdin, child stdout, CRLF, and split UTF-8 chunks (#5194)', async () => {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-u2028-')))
+    dirs.push(dir)
+    const childScript = path.join(dir, 'u2028-child.mjs')
+    await writeFile(
+      childScript,
+      `
+import { StringDecoder } from 'node:string_decoder'
+const decoder = new StringDecoder('utf8')
+let buf = ''
+process.stdin.on('data', (chunk) => {
+  buf += decoder.write(chunk)
+  for (;;) {
+    const nl = buf.indexOf('\\n')
+    if (nl === -1) break
+    const line = buf.slice(0, nl).replace(/\\r$/, '')
+    buf = buf.slice(nl + 1)
+    if (!line.trim()) continue
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + '\\n')
+      continue
+    }
+    if (msg.method === 'session/new') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'u2028-session' } }) + '\\n')
+      continue
+    }
+    if (msg.method === 'session/prompt') {
+      // Emit a child notification containing raw unescaped UTF-8 U+2028 and U+2029 with CRLF.
+      const notif = JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: msg.params.sessionId, text: 'child\\u2028line\\u2029para' },
+      }) + '\\r\\n'
+      const rawBytes = Buffer.from(notif, 'utf8')
+      // Split right inside the 3-byte UTF-8 sequence for U+2028 (0xE2 0x80 0xA8).
+      const seqIdx = rawBytes.indexOf(Buffer.from([0xe2, 0x80, 0xa8]))
+      process.stdout.write(rawBytes.subarray(0, seqIdx + 2))
+      process.stdout.write(rawBytes.subarray(seqIdx + 2))
+      // Echo the prompt payload back with raw unescaped U+2028/U+2029.
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { echoed: msg.params.prompt },
+      }) + '\\n')
+    }
+  }
+})
+`,
+    )
+    const router = spawn(process.execPath, [ROUTER, process.execPath, childScript], {
+      cwd: dir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    routers.push(router)
+
+    const waiters = new Map<number, (msg: Record<string, unknown>) => void>()
+    const notifications: Record<string, unknown>[] = []
+    let outBuf = ''
+    router.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+      outBuf += chunk
+      for (;;) {
+        const nl = outBuf.indexOf('\n')
+        if (nl === -1) break
+        const line = outBuf.slice(0, nl).replace(/\r$/, '')
+        outBuf = outBuf.slice(nl + 1)
+        if (!line.trim()) continue
+        const msg = JSON.parse(line) as Record<string, unknown>
+        if (typeof msg.id === 'number') {
+          const fn = waiters.get(msg.id)
+          if (fn) {
+            waiters.delete(msg.id)
+            fn(msg)
+          }
+        } else {
+          notifications.push(msg)
+        }
+      }
+    })
+
+    const sendRaw = (id: number, payload: Buffer) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        waiters.set(id, resolve)
+        // Split right inside U+2028 (0xE2 0x80 0xA8) if present to verify streaming UTF-8 decoding.
+        const seqIdx = payload.indexOf(Buffer.from([0xe2, 0x80, 0xa8]))
+        if (seqIdx >= 0) {
+          router.stdin!.write(payload.subarray(0, seqIdx + 1))
+          router.stdin!.write(payload.subarray(seqIdx + 1))
+        } else {
+          router.stdin!.write(payload)
+        }
+      })
+
+    await sendRaw(
+      1,
+      Buffer.from(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } })}\n`,
+        'utf8',
+      ),
+    )
+    const opened = await sendRaw(
+      2,
+      Buffer.from(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: dir, mcpServers: [] } })}\r\n`,
+        'utf8',
+      ),
+    )
+    const sessionId = (opened.result as { sessionId: string }).sessionId
+
+    const textWithSeparators = 'hello\u2028line-sep\u2029para-sep'
+    const rawWire = Buffer.from(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId, prompt: [{ type: 'text', text: textWithSeparators }] },
+      })}\r\n`,
+      'utf8',
+    )
+    // Confirm the wire bytes actually contain raw unescaped UTF-8 U+2028 and U+2029.
+    expect(rawWire.includes(Buffer.from([0xe2, 0x80, 0xa8]))).toBe(true)
+    expect(rawWire.includes(Buffer.from([0xe2, 0x80, 0xa9]))).toBe(true)
+
+    const promptRes = await sendRaw(3, rawWire)
+    expect(promptRes.error).toBeUndefined()
+    expect(promptRes.result).toEqual({
+      echoed: [{ type: 'text', text: textWithSeparators }],
+    })
+    expect(notifications).toContainEqual({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId, text: 'child\u2028line\u2029para' },
+    })
+  })
+
+  it('logs malformed JSON-RPC lines from host and child to stderr without hanging subsequent calls (#5194)', async () => {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-badjson-')))
+    dirs.push(dir)
+    const childScript = path.join(dir, 'badjson-child.mjs')
+    await writeFile(
+      childScript,
+      `
+let buf = ''
+process.stdin.setEncoding('utf8').on('data', (chunk) => {
+  buf += chunk
+  for (;;) {
+    const nl = buf.indexOf('\\n')
+    if (nl === -1) break
+    const line = buf.slice(0, nl).replace(/\\r$/, '')
+    buf = buf.slice(nl + 1)
+    if (!line.trim()) continue
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      process.stdout.write('not-valid-child-json\\n')
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + '\\n')
+      continue
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n')
+  }
+})
+`,
+    )
+    const router = spawn(process.execPath, [ROUTER, process.execPath, childScript], {
+      cwd: dir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    routers.push(router)
+
+    let stderr = ''
+    router.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk
+    })
+
+    const waiters = new Map<number, (msg: Record<string, unknown>) => void>()
+    let outBuf = ''
+    router.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+      outBuf += chunk
+      for (;;) {
+        const nl = outBuf.indexOf('\n')
+        if (nl === -1) break
+        const line = outBuf.slice(0, nl).replace(/\r$/, '')
+        outBuf = outBuf.slice(nl + 1)
+        if (!line.trim()) continue
+        const msg = JSON.parse(line) as Record<string, unknown>
+        if (typeof msg.id === 'number') {
+          waiters.get(msg.id)?.(msg)
+          waiters.delete(msg.id)
+        }
+      }
+    })
+
+    const send = (id: number, method: string, params: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        waiters.set(id, resolve)
+        router.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      })
+
+    // Send a malformed line from host first, then a valid initialize request.
+    router.stdin!.write('{broken-host-json\n')
+    const initRes = await send(1, 'initialize', { protocolVersion: 1 })
+    expect(initRes.error).toBeUndefined()
+    await expect.poll(() => stderr).toContain('failed to parse host JSON-RPC line')
+    await expect.poll(() => stderr).toContain('failed to parse child JSON-RPC line')
+  })
 })

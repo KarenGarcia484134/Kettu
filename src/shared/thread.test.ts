@@ -3,20 +3,35 @@ import {
   applyPatchInPlace,
   applyPatches,
   coalescePatches,
+  EMPTY_RETRY_CONTENT,
   entryMessageId,
   failedAfterTurnEnd,
+  failedTurnRetryContent,
   hasTrailingRetryableNotice,
   isDiffHunk,
+  isKettuDividerEvent,
+  isLatestLimitContinueNotice,
+  isMemoryProposal,
+  isMemoryStep,
   isThreadEntry,
+  isToolAutoReview,
   isToolContent,
+  lastVisibleEntry,
+  latestErrorNotice,
   outOfCreditTurn,
   parseAgyInlineWarning,
+  parseFromKettuEvent,
   parseFromSession,
   parseLegacyBotWorkReport,
+  PENDING_INTER_SESSION_SUMMARY_CHARS,
   prependEntries,
   retryableTurn,
+  samePendingInterSessionTasks,
   sessionReportFrom,
+  summarizePendingInterSessionContent,
+  toPendingInterSessionTasks,
   trailingRetryableNotice,
+  trailingSameErrorNotice,
   stripLegacyBotContext,
   stripLegacyBotContextFromContent,
   stripLegacyBotContextFromEntry,
@@ -28,11 +43,18 @@ import {
   type DiffContent,
   type DiffHunk,
   type Patch,
+  type SessionUsage,
   type SessionView,
   type ThreadEntry,
   type ThreadState,
   type ToolEntry,
 } from './thread'
+import {
+  estimateSessionCostFromTurns,
+  hasValidSessionCost,
+  resolveSessionUsageCost,
+  rollupSessionCosts,
+} from './turn-usage'
 
 const session: SessionView = {
   id: 's1',
@@ -782,6 +804,7 @@ describe('isThreadEntry', () => {
         prompt: 'Check the dependencies',
         schedule: { kind: 'weekly', days: [1], time: '09:00' },
         projectPath: '/tmp/project',
+        readRoots: ['/tmp/extra-docs'],
         agentId: 'claude-code',
         model: 'Opus',
         effort: null,
@@ -862,6 +885,52 @@ describe('isThreadEntry', () => {
       ],
       expiresAt: 1_700_000_000_000,
       outcome: { kind: 'done', undone: true },
+      after: 'm:1',
+    },
+    {
+      kind: 'extension_change',
+      id: 'e:22b',
+      action: 'install',
+      install: {
+        kind: 'plugin',
+        installedId: 'p111111111111',
+        listingId: 'abcdefgh23',
+        name: 'demo-plugin',
+        title: 'Demo Plugin',
+        publisher: '@kettu-labs',
+        trust: 'official',
+        sourceKind: 'kettu',
+        sourceLabel: '@kettu-labs/demo-plugin',
+        risk: 'low',
+        runtimeTier: 2,
+        counts: { skills: 1 },
+        hasScript: true,
+        permissions: [{ permission: 'sessions.summary', risk: 'normal' }],
+      },
+      items: [],
+      restore: [{ kind: 'uninstall_plugin', pluginId: 'p111111111111', installedAt: 1_000 }],
+      expiresAt: 1_700_000_000_000,
+      outcome: { kind: 'done', needsSetup: ['apiToken'] },
+      after: null,
+    },
+    {
+      kind: 'extension_change',
+      id: 'e:22c',
+      action: 'switch',
+      install: null,
+      items: [
+        {
+          kind: 'theme',
+          id: 'nord',
+          title: 'Nord',
+          field: 'theme',
+          from: 'Kettu',
+          to: 'Nord',
+        },
+      ],
+      restore: [{ kind: 'theme_active', from: 'kettu', to: 'nord' }],
+      expiresAt: 0,
+      outcome: { kind: 'done' },
       after: 'm:1',
     },
     {
@@ -1296,13 +1365,125 @@ describe('retryableTurn', () => {
     const wakeupFailed = retryableTurn(wakeupTurn)!
     expect(failedAfterTurnEnd(wakeupTurn, wakeupFailed)).toBe(true)
   })
+
+  it('精准定位末尾可见条目并匹配同报错限额失败 notice（跳过隐藏条目，隔离非同报错与专用卡）', () => {
+    const limitError = "You've hit your 5-hour limit · resets 7pm (Asia/Shanghai)"
+    const limitFailed: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:32',
+      severity: 'error',
+      title: 'The turn failed',
+      description: limitError,
+      cause: 'turn_failed',
+    }
+    const hiddenPlan: ThreadEntry = {
+      kind: 'plan',
+      id: 'e:33',
+      items: [{ content: 'Step 1', priority: 'medium', status: 'in_progress' }],
+    }
+    const hiddenApproval: ThreadEntry = {
+      kind: 'user',
+      id: 'e:34',
+      content: [{ type: 'text', text: 'Approved' }],
+      approval: true,
+    }
+
+    // 紧邻末尾或仅隔着隐藏的 plan / approval 条目时，均命中原失败卡。
+    expect(lastVisibleEntry(state([user, limitFailed, hiddenPlan, hiddenApproval]))?.id).toBe(
+      'e:32',
+    )
+    expect(
+      trailingSameErrorNotice(
+        state([user, limitFailed, hiddenPlan, hiddenApproval]),
+        `  ${limitError}\r\n`,
+      )?.id,
+    ).toBe('e:32')
+    expect(latestErrorNotice(state([user, limitFailed, hiddenPlan]))?.id).toBe('e:32')
+
+    // 若原失败卡无 cause（例如早期 byAgent 失败卡）同样支持就地复用。
+    const plainLimitFailed: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:35',
+      severity: 'error',
+      title: 'The turn failed',
+      description: limitError,
+    }
+    expect(trailingSameErrorNotice(state([user, plainLimitFailed]), limitError)?.id).toBe('e:35')
+
+    // 若中间新增了可见回复、报错文案不同、或卡片为专用 cause，则不复用。
+    expect(trailingSameErrorNotice(state([user, limitFailed, done]), limitError)).toBeNull()
+    expect(
+      trailingSameErrorNotice(
+        state([user, limitFailed]),
+        "You've hit your weekly limit · resets Mon",
+      ),
+    ).toBeNull()
+    const stoppedCard: ThreadEntry = { ...limitFailed, cause: 'agent_stopped' }
+    expect(trailingSameErrorNotice(state([user, stoppedCard]), limitError)).toBeNull()
+    expect(trailingSameErrorNotice(state([user, unpaid]), 'Out of credit')).toBeNull()
+  })
+
+  it('复用原限额失败卡后，重试操作按钮与限额续跑状态行完整挂载在同一张卡片上', () => {
+    const limitError = "You've hit your 5-hour limit · resets 7pm (Asia/Shanghai)"
+    const primaryCard: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:32',
+      severity: 'error',
+      title: '本轮对话失败',
+      description: limitError,
+      cause: 'turn_failed',
+    }
+    const singleCardState = state([user, primaryCard])
+    expect(failedTurnRetryContent({ state: singleCardState, older: null }, 'e:32')).toEqual(
+      user.content,
+    )
+    expect(isLatestLimitContinueNotice(singleCardState, 'e:32')).toBe(true)
+
+    // 对比：若叠出第二张无 cause 的失败卡，重试按钮停在第 1 张而状态行被吸到第 2 张（割裂形态）。
+    const duplicateCard: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:33',
+      severity: 'error',
+      title: '本轮对话失败',
+      description: limitError,
+    }
+    const splitState = state([user, primaryCard, duplicateCard])
+    expect(failedTurnRetryContent({ state: splitState, older: null }, 'e:32')).toEqual(user.content)
+    expect(failedTurnRetryContent({ state: splitState, older: null }, 'e:33')).toBeNull()
+    expect(isLatestLimitContinueNotice(splitState, 'e:32')).toBe(false)
+    expect(isLatestLimitContinueNotice(splitState, 'e:33')).toBe(true)
+
+    // 分页截断导致起始用户消息在页外时，单卡同时挂载空内容重试引用与限额状态行。
+    const pagedState = state([primaryCard])
+    expect(failedTurnRetryContent({ state: pagedState, older: 500 }, 'e:32')).toBe(
+      EMPTY_RETRY_CONTENT,
+    )
+    expect(isLatestLimitContinueNotice(pagedState, 'e:32')).toBe(true)
+
+    // 运行中与子代理会话不展示重试按钮或状态行。
+    const runningState: ThreadState = {
+      ...singleCardState,
+      session: { ...singleCardState.session, status: 'running' },
+    }
+    expect(failedTurnRetryContent({ state: runningState, older: null }, 'e:32')).toBeNull()
+    expect(isLatestLimitContinueNotice(runningState, 'e:32')).toBe(false)
+
+    const subagentState: ThreadState = {
+      ...singleCardState,
+      session: { ...singleCardState.session, origin: 'subagent' },
+    }
+    expect(failedTurnRetryContent({ state: subagentState, older: null }, 'e:32')).toBeNull()
+  })
 })
 
 describe('entryMessageId', () => {
   it("gives the agent's message id of a message entry", () => {
     expect(entryMessageId('m:msg_1')).toBe('msg_1')
     expect(entryMessageId('m:msg_1#agent')).toBe('msg_1')
+    expect(entryMessageId('m:msg_1#agent#2')).toBe('msg_1')
     expect(entryMessageId('m:item-3#thought')).toBe('item-3')
+    expect(entryMessageId('m:item-3#thought#3')).toBe('item-3')
+    expect(entryMessageId('m:step-1#user#2')).toBe('step-1')
   })
 
   it('gives null for an entry without one', () => {
@@ -1502,16 +1683,57 @@ describe("Kettu's event on a message origin", () => {
       report: false,
       event: { kind: 'work_asks', ask: 'question', label: 'x'.repeat(200) },
     })
-    expect(
-      parseFromSession({
+    for (const reason of ['cut', 'background', 'released'] as const) {
+      const event = parseFromSession({
         sessionId: '',
         title: 'Dev',
-        event: { kind: 'resumed', reason: 'cut' },
-      })?.event,
-    ).toEqual({ kind: 'resumed', reason: 'cut' })
+        event: { kind: 'resumed', reason },
+      })?.event
+      expect(event).toEqual({ kind: 'resumed', reason })
+      expect(event && isKettuDividerEvent(event)).toBe(false)
+    }
   })
 
-  it('drops an event it does not know, keeping the origin', () => {
+  it('parses interrupted-resume and retry divider events with optional waiting and version', () => {
+    const update = parseFromKettuEvent({
+      kind: 'resumed',
+      reason: 'update',
+      version: ' 0.1.58 ',
+      extra: 'ignored',
+    })
+    expect(update).toEqual({ kind: 'resumed', reason: 'update', version: '0.1.58' })
+    expect(update && isKettuDividerEvent(update)).toBe(true)
+
+    const updateNoVersion = parseFromKettuEvent({ kind: 'resumed', reason: 'update' })
+    expect(updateNoVersion).toEqual({ kind: 'resumed', reason: 'update' })
+    expect(updateNoVersion && isKettuDividerEvent(updateNoVersion)).toBe(true)
+
+    const restartBg = parseFromKettuEvent({
+      kind: 'resumed',
+      reason: 'restart',
+      waiting: 'background',
+      version: 'v'.repeat(100),
+    })
+    expect(restartBg).toEqual({
+      kind: 'resumed',
+      reason: 'restart',
+      waiting: 'background',
+      version: 'v'.repeat(64),
+    })
+
+    const crashUser = parseFromKettuEvent({
+      kind: 'resumed',
+      reason: 'crash',
+      waiting: 'user',
+    })
+    expect(crashUser).toEqual({ kind: 'resumed', reason: 'crash', waiting: 'user' })
+
+    const retried = parseFromKettuEvent({ kind: 'retried', extra: 1 })
+    expect(retried).toEqual({ kind: 'retried' })
+    expect(retried && isKettuDividerEvent(retried)).toBe(true)
+  })
+
+  it('rejects unknown reasons, waiting values, and malformed versions strictly', () => {
     expect(
       parseFromSession({ sessionId: 's', title: 't', event: { kind: 'resumed', reason: 'nap' } }),
     ).toEqual({ sessionId: 's', title: 't' })
@@ -1519,6 +1741,20 @@ describe("Kettu's event on a message origin", () => {
       sessionId: 's',
       title: 't',
     })
+    expect(
+      parseFromKettuEvent({ kind: 'resumed', reason: 'update', waiting: 'agent' }),
+    ).toBeUndefined()
+    expect(
+      parseFromKettuEvent({ kind: 'resumed', reason: 'restart', waiting: true }),
+    ).toBeUndefined()
+    expect(parseFromKettuEvent({ kind: 'resumed', reason: 'update', version: 123 })).toBeUndefined()
+    expect(parseFromKettuEvent({ kind: 'resumed', reason: 'update', version: '' })).toBeUndefined()
+    expect(
+      parseFromKettuEvent({ kind: 'resumed', reason: 'update', version: '   ' }),
+    ).toBeUndefined()
+    expect(
+      parseFromKettuEvent({ kind: 'resumed', reason: 'update', version: '0.1\n58' }),
+    ).toBeUndefined()
   })
 })
 
@@ -1882,6 +2118,349 @@ describe('structured diff protocol guards', () => {
       expect(isThreadEntry({ ...baseTool, content: [invalid] }), JSON.stringify(invalid)).toBe(
         false,
       )
+    }
+  })
+})
+
+describe('会话估算费用兜底与同组费用聚合（turn-usage）', () => {
+  it('校验有效与无效的会话费用结构', () => {
+    expect(hasValidSessionCost({ amount: 0, currency: 'USD' })).toBe(true)
+    expect(hasValidSessionCost({ amount: 1.42, currency: 'USD', source: 'estimated' })).toBe(true)
+    expect(hasValidSessionCost({ amount: 0.5, currency: '  credits  ' })).toBe(true)
+    expect(hasValidSessionCost(null)).toBe(false)
+    expect(hasValidSessionCost(undefined)).toBe(false)
+    expect(hasValidSessionCost({ amount: Number.NaN, currency: 'USD' })).toBe(false)
+    expect(hasValidSessionCost({ amount: -0.01, currency: 'USD' })).toBe(false)
+    expect(hasValidSessionCost({ amount: 0.5, currency: '   ' })).toBe(false)
+  })
+
+  it('累加各轮有效 costUsd，妥善标记部分无定价并在全无定价时返回 null', () => {
+    expect(
+      estimateSessionCostFromTurns([{ costUsd: 0.8 }, { costUsd: 0.62 }, { costUsd: 0 }]),
+    ).toEqual({
+      amount: 0.8 + 0.62,
+      currency: 'USD',
+      source: 'estimated',
+    })
+
+    expect(
+      estimateSessionCostFromTurns([{ costUsd: 0.4 }, { costUsd: null }, { costUsd: 0.35 }]),
+    ).toEqual({
+      amount: 0.75,
+      currency: 'USD',
+      source: 'estimated',
+      partial: true,
+    })
+
+    expect(estimateSessionCostFromTurns([{ costUsd: 0.25, partialCost: true }])).toEqual({
+      amount: 0.25,
+      currency: 'USD',
+      source: 'estimated',
+      partial: true,
+    })
+
+    expect(estimateSessionCostFromTurns([])).toBeNull()
+    expect(estimateSessionCostFromTurns([{ costUsd: null }, { costUsd: null }])).toBeNull()
+    expect(estimateSessionCostFromTurns([{ costUsd: Number.NaN }, { costUsd: -1 }])).toBeNull()
+  })
+
+  it('协议实报费用优先（含 $0.00 实报），缺省时以估算值兜底', () => {
+    const estimated = { amount: 1.42, currency: 'USD', source: 'estimated' as const }
+    const baseUsage: SessionUsage = {
+      used: 12_000,
+      size: 200_000,
+      cost: null,
+      tokens: {
+        total: 50_000,
+        input: 30_000,
+        output: 20_000,
+        thought: null,
+        cacheRead: null,
+        cacheWrite: null,
+      },
+    }
+
+    expect(
+      resolveSessionUsageCost({ ...baseUsage, cost: { amount: 0.42, currency: 'USD' } }, estimated)
+        ?.cost,
+    ).toEqual({ amount: 0.42, currency: 'USD', source: 'reported' })
+
+    expect(
+      resolveSessionUsageCost({ ...baseUsage, cost: { amount: 0, currency: 'USD' } }, estimated)
+        ?.cost,
+    ).toEqual({ amount: 0, currency: 'USD', source: 'reported' })
+
+    expect(resolveSessionUsageCost(baseUsage, estimated)).toEqual({
+      ...baseUsage,
+      cost: estimated,
+    })
+
+    expect(resolveSessionUsageCost(null, estimated)).toEqual({
+      used: 0,
+      size: 0,
+      cost: estimated,
+      tokens: null,
+    })
+
+    expect(resolveSessionUsageCost(baseUsage, null)).toBe(baseUsage)
+    expect(resolveSessionUsageCost(null, null)).toBeNull()
+  })
+
+  it('同组汇总区分纯实报、纯估算、混合实报+估算、跨币种、部分无定价及全无定价边界', () => {
+    // 纯实报（兼容省略 source 的旧数据与非货币计费单位）
+    const reportedOnly = rollupSessionCosts([
+      { amount: 0.4, currency: 'usd', source: 'reported' },
+      { amount: 0.6, currency: 'USD' },
+      { amount: 0.25, currency: 'credits' },
+      { amount: 0.75, currency: 'Credits' },
+      { amount: 0.5, currency: '' },
+    ])
+    expect(reportedOnly).toEqual({
+      totals: [
+        { currency: 'USD', amount: 1 },
+        { currency: 'credits', amount: 1 },
+      ],
+      knownCount: 4,
+      reportedCount: 4,
+      estimatedCount: 0,
+      partialEstimatedCount: 0,
+      missingCount: 1,
+      partial: true,
+    })
+
+    // 混合实报 + 估算（同币种 USD 合并后带 estimated: true；纯实报 CNY 不带 estimated）
+    const mixed = rollupSessionCosts([
+      { amount: 0.5, currency: 'USD', source: 'reported' },
+      { amount: 1.42, currency: 'USD', source: 'estimated' },
+      { amount: 10, currency: 'CNY', source: 'reported' },
+    ])
+    expect(mixed).toEqual({
+      totals: [
+        { currency: 'USD', amount: 0.5 + 1.42, estimated: true },
+        { currency: 'CNY', amount: 10 },
+      ],
+      knownCount: 3,
+      reportedCount: 2,
+      estimatedCount: 1,
+      partialEstimatedCount: 0,
+      missingCount: 0,
+      partial: false,
+    })
+
+    // 部分轮次/模型无定价估算：即便全组成员均有费用，整组也标记 partial: true
+    const partialEstimated = rollupSessionCosts([
+      { amount: 0.5, currency: 'USD', source: 'reported' },
+      { amount: 0.9, currency: 'USD', source: 'estimated', partial: true },
+    ])
+    expect(partialEstimated).toEqual({
+      totals: [{ currency: 'USD', amount: 1.4, estimated: true }],
+      knownCount: 2,
+      reportedCount: 1,
+      estimatedCount: 1,
+      partialEstimatedCount: 1,
+      missingCount: 0,
+      partial: true,
+    })
+
+    // 全无定价边界：totals 为空，不伪造 0
+    expect(rollupSessionCosts([null, undefined])).toEqual({
+      totals: [],
+      knownCount: 0,
+      reportedCount: 0,
+      estimatedCount: 0,
+      partialEstimatedCount: 0,
+      missingCount: 2,
+      partial: false,
+    })
+  })
+})
+
+describe('isToolAutoReview & tool entry validation', () => {
+  const baseTool: ToolEntry = {
+    kind: 'tool',
+    id: 't:review',
+    title: 'Edit file',
+    toolKind: 'edit',
+    status: 'pending',
+    content: [],
+    locations: [],
+    permission: null,
+    permissionResult: null,
+  }
+
+  it('validates autoReview metadata on ToolEntry and PendingPermission', () => {
+    expect(
+      isToolAutoReview({
+        decision: 'escalated',
+        mode: 'auto',
+        trigger: { type: 'force_ask_hook', detail: 'deploy guard' },
+      }),
+    ).toBe(true)
+    expect(isToolAutoReview({ decision: 'approved' })).toBe(true)
+    expect(isToolAutoReview({ decision: 'denied' })).toBe(false)
+    expect(isToolAutoReview({ decision: 'escalated', trigger: { type: 123 } })).toBe(false)
+    expect(
+      isToolAutoReview({ decision: 'escalated', trigger: { type: 'secure_mode', detail: 42 } }),
+    ).toBe(false)
+
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        autoReview: {
+          decision: 'escalated',
+          mode: 'auto',
+          trigger: { type: 'secure_mode' },
+        },
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          autoReview: {
+            decision: 'escalated',
+            mode: 'auto',
+            trigger: { type: 'force_ask_hook', detail: 'pre-tool hook' },
+          },
+        },
+      }),
+    ).toBe(true)
+
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        autoReview: { decision: 'bogus' },
+      }),
+    ).toBe(false)
+
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-2',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          autoReview: { decision: 'escalated', trigger: {} },
+        },
+      }),
+    ).toBe(false)
+  })
+})
+
+describe('pendingInterSession read-only task projection (#5015)', () => {
+  it('projects incoming inter-session tasks in FIFO order and filters out reports and events', () => {
+    const longText = `${'a'.repeat(PENDING_INTER_SESSION_SUMMARY_CHARS + 20)}`
+    const tasks = toPendingInterSessionTasks(
+      [
+        {
+          id: 'r-ended',
+          content: [{ type: 'text', text: 'Child finished report' }],
+          at: 100,
+          from: {
+            sessionId: 'child-1',
+            title: 'Child 1',
+            ended: { agent: 'Codex', stopReason: 'end_turn' },
+          },
+        },
+        {
+          id: 't-1',
+          content: [
+            {
+              type: 'text',
+              text: '<kettu-bot-context>secret</kettu-bot-context>\n  Run   auth   tests \n now ',
+            },
+          ],
+          at: 200,
+          from: { sessionId: 'main-1', title: 'Main Session', hostName: 'Mac Studio' },
+        },
+        {
+          id: 'r-event',
+          content: [{ type: 'text', text: 'Internal resume marker' }],
+          at: 250,
+          from: { sessionId: '', title: '', event: { kind: 'retried' } },
+        },
+        {
+          id: 't-2',
+          content: [{ type: 'text', text: longText }],
+          at: 300,
+          from: { sessionId: 'main-2', title: '' },
+        },
+        {
+          id: 't-3',
+          content: [
+            { type: 'ref', ref: { kind: 'link', uri: 'https://example.com/spec', name: 'Spec' } },
+          ],
+          at: 400,
+          from: {
+            sessionId: 'bot-main',
+            title: 'Bot Main',
+            bot: { id: 'b1', name: 'OpsBot', level: 'write' },
+          },
+        },
+      ],
+      (id) => (id === 'main-2' ? 'Resolved Parent Title' : null),
+    )
+
+    expect(tasks).toHaveLength(3)
+    expect(tasks[0]).toEqual({
+      id: 't-1',
+      order: 1,
+      summary: 'Run auth tests now',
+      enqueuedAt: 200,
+      sourceLabel: 'Main Session',
+      sourceSessionId: 'main-1',
+      sourceHostName: 'Mac Studio',
+    })
+    expect(tasks[1]!.id).toBe('t-2')
+    expect(tasks[1]!.order).toBe(2)
+    expect(tasks[1]!.sourceLabel).toBe('Resolved Parent Title')
+    expect(tasks[1]!.sourceSessionId).toBe('main-2')
+    expect(Array.from(tasks[1]!.summary)).toHaveLength(PENDING_INTER_SESSION_SUMMARY_CHARS)
+    expect(tasks[1]!.summary.endsWith('\u2026')).toBe(true)
+    expect(tasks[2]).toEqual({
+      id: 't-3',
+      order: 3,
+      summary: 'Spec',
+      enqueuedAt: 400,
+      sourceLabel: 'OpsBot',
+      sourceSessionId: 'bot-main',
+    })
+  })
+
+  it('truncates multi-byte emoji without splitting surrogate pairs and compares lists accurately', () => {
+    const emojis = '\u{1F98A}'.repeat(PENDING_INTER_SESSION_SUMMARY_CHARS + 5)
+    const summary = summarizePendingInterSessionContent([{ type: 'text', text: emojis }])
+    expect(Array.from(summary)).toHaveLength(PENDING_INTER_SESSION_SUMMARY_CHARS)
+    expect(summary.endsWith('\u2026')).toBe(true)
+
+    expect(samePendingInterSessionTasks(undefined, [])).toBe(true)
+    const a = [{ id: '1', order: 1, summary: 'Task A', enqueuedAt: 10, sourceLabel: 'Main' }]
+    const b = [{ id: '1', order: 1, summary: 'Task A', enqueuedAt: 10, sourceLabel: 'Main' }]
+    const c = [{ id: '1', order: 2, summary: 'Task A', enqueuedAt: 10, sourceLabel: 'Main' }]
+    expect(samePendingInterSessionTasks(a, b)).toBe(true)
+    expect(samePendingInterSessionTasks(a, c)).toBe(false)
+
+    const initial = threadFromSnapshot({ session, entries: [], seq: 0 })
+    const withTasks = applyPatches(initial, [
+      { op: 'session.update', changes: { pendingInterSession: a } },
+    ])
+    expect(withTasks.session.pendingInterSession).toEqual(a)
+    const cleared = applyPatches(withTasks, [
+      { op: 'session.update', changes: { pendingInterSession: [] } },
+    ])
+    expect(cleared.session.pendingInterSession).toEqual([])
+  })
+})
+
+describe('isMemoryProposal and isMemoryStep', () => {
+  it('classifies global, project, and bot memory entries by status rather than layer', () => {
+    for (const layer of ['global', 'project', 'bot'] as const) {
+      expect(isMemoryProposal({ layer, status: 'written' })).toBe(false)
+      expect(isMemoryStep({ layer, status: 'written' })).toBe(true)
+      expect(isMemoryProposal({ layer, status: 'undone' })).toBe(false)
+      expect(isMemoryStep({ layer, status: 'undone' })).toBe(true)
+      expect(isMemoryProposal({ layer, status: 'proposed' })).toBe(true)
+      expect(isMemoryStep({ layer, status: 'proposed' })).toBe(false)
+      expect(isMemoryProposal({ layer, status: 'accepted' })).toBe(true)
+      expect(isMemoryStep({ layer, status: 'accepted' })).toBe(false)
+      expect(isMemoryProposal({ layer, status: 'declined' })).toBe(true)
+      expect(isMemoryStep({ layer, status: 'declined' })).toBe(false)
     }
   })
 })

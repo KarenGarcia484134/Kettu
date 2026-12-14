@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -11,33 +12,64 @@ import {
 import { Popover } from '@base-ui/react/popover'
 import { SparklesIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import type { DelegateTargetAgent } from '@shared/agent-host'
+import { ATTACHMENT_LIMIT } from '@shared/attachments'
+import { SESSION_MENTION_LIMIT, type GrantedBotSessionRow } from '@shared/bot-session-mentions'
+import { resolveEmptyBackspaceAttachment } from '@shared/composer-attachments'
+import {
+  clearMentionQuery,
+  mentionBrowseRestoreKey,
+  parentMentionBrowseFolder,
+  removeMentionTrigger,
+  resolveMentionArrowNavigation,
+  resolveMentionMenuLayout,
+  type MentionBrowseFolder,
+} from '@shared/mention-menu'
 import { isSkillCommand, type AgentId, type SlashCommand } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { menuCollisionPadding } from '@renderer/lib/platform'
+import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
+import { isMultiAgentSlashCommand } from '@renderer/features/swarm/swarm-model'
+import '@renderer/features/swarm/swarm.css'
+import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
+import { isWeb, menuCollisionPadding } from '@renderer/lib/platform'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { cn } from '@renderer/lib/utils'
 import { PLUGIN_REF_LIMITS } from '@shared/plugin-refs'
 import type { BotView } from '@shared/bots'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
+import { HostFolderDialog } from '@renderer/features/session/new-session/host-folder-dialog'
+import { parentOf } from '@renderer/features/session/new-session/host-folders'
+import { draftAttachments } from '@renderer/stores/attachments'
 import { sortedBots, useBotsStore } from '@renderer/stores/bots'
 import { rememberReferenceSummary, useGitStore } from '@renderer/stores/git'
+import { useOtherHost } from '@renderer/stores/hosts'
 import {
   collectProjectGitHubRepos,
   findProjectForRepoPath,
   resolveActiveRepository,
 } from '@renderer/stores/project-repos'
 import { useProjectsStore } from '@renderer/stores/projects'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { loadKettuCommands } from '@renderer/stores/kettu-commands'
 import { useOverlayPresence } from '@renderer/stores/overlays'
+import { useWebHostStore } from '@renderer/stores/web-host'
 import { TextDialog, type TextDialogTarget } from '../attachments/text-dialog'
 import { ArtifactPickerPopover, AttachedArtifactChips } from './artifact-picker'
 import { useArtifactDrop } from './artifact-drop'
 import { AttachmentTray } from './attachment-tray'
-import { attachMention } from './attachments'
+import { attachHostFiles, attachHostFolder, attachMention, removeAttachment } from './attachments'
 import { BrowserAnnotationChips } from './browser-annotation-chips'
+import { HostFilePickerDialog } from './host-file-picker-dialog'
 import { DelegateAgentPickerPopover, DelegateRecipientChip } from './delegate-picker'
-import type { DelegateTarget } from './delegation'
+import {
+  isSelectableDelegateAgent,
+  setDraftDelegateTarget,
+  useDraftDelegateTarget,
+  type DelegateTarget,
+} from './delegation'
+import { BOT_DRAFT_PREFIX } from './drafts'
 import { ComposerEditor } from './editor'
 import {
   formatGitHubRefInsertion,
@@ -48,13 +80,17 @@ import {
 } from './github-picker'
 import { GitHubRefFooter, GitHubRefHeading, GitHubRefItem } from './github-ref-popover'
 import {
+  BrowseFilesMentionItem,
   BrowserTabMentionItem,
+  DelegateAgentMentionItem,
+  MentionDivider,
   MentionFooter,
   MentionHeading,
   MentionItem,
   PluginGroupHeading,
   PluginGroupNote,
   PluginItem,
+  ProjectSessionMentionItem,
 } from './mention-popover'
 import { useMentionBrowserTabs, type BrowserTabMentionRow } from './mention-surfaces'
 import {
@@ -88,6 +124,11 @@ import {
 } from './slash'
 import { slashKeys } from './slash-list'
 import { addDraftMention } from './plugin-mentions'
+import {
+  addDraftSessionMention,
+  useBotGrantedSessions,
+  useMentionDelegateAgents,
+} from './session-mentions'
 import { useGitHubRefPicker, type GitHubRefPickerState } from './use-github-ref-picker'
 import { useMentionList, type MentionList } from './use-mention-list'
 import {
@@ -103,14 +144,42 @@ import { useBoxText, type PromptBoxState } from './use-prompt-box'
 // What sends, and how, is each one's own.
 
 type BotMentionRow = { kind: 'bot'; bot: BotView }
-type PopoverItem =
-  SlashCommand | BotMentionRow | MentionRow | BrowserTabMentionRow | PluginRow | GitHubRefRow
+type DelegateAgentMentionRow = { kind: 'delegate_agent'; agent: DelegateTargetAgent }
+type ProjectSessionMentionRow = { kind: 'project_session'; session: GrantedBotSessionRow }
+type BrowseFilesMentionRow = { kind: 'browse_files' }
+const BROWSE_FILES_ROW: BrowseFilesMentionRow = { kind: 'browse_files' }
 
-/** What the mention list shows: matching Bots, the project's files, session browser tabs, and plugin offers. */
+type PopoverItem =
+  | SlashCommand
+  | BotMentionRow
+  | DelegateAgentMentionRow
+  | ProjectSessionMentionRow
+  | BrowseFilesMentionRow
+  | MentionRow
+  | BrowserTabMentionRow
+  | PluginRow
+  | GitHubRefRow
+
+/** What the `@` mention popover shows across delegation/Bot/session targets and workspace resources. */
 interface MentionView extends MentionList {
+  inBotChat: boolean
+  fileBrowseMode: boolean
+  browseFolder: MentionBrowseFolder | null
+  query: string
+  projectSessions: ProjectSessionMentionRow[]
+  showEmptySessionsNote: boolean
+  hasBotGrants: boolean
   bots: BotMentionRow[]
+  delegateAgents: DelegateAgentMentionRow[]
+  browseFiles: boolean
   browserTabs: BrowserTabMentionRow[]
   plugins: PluginMentions
+}
+
+interface MentionBrowseScope {
+  start: number
+  projectPath: string
+  folder: MentionBrowseFolder | null
 }
 
 type PopoverView =
@@ -120,10 +189,41 @@ type PopoverView =
 export type SlashNote = 'loading' | 'chooseProject'
 
 const isBotRow = (item: PopoverItem): item is BotMentionRow => 'kind' in item && item.kind === 'bot'
+const isDelegateAgentRow = (item: PopoverItem): item is DelegateAgentMentionRow =>
+  'kind' in item && item.kind === 'delegate_agent'
+const isProjectSessionRow = (item: PopoverItem): item is ProjectSessionMentionRow =>
+  'kind' in item && item.kind === 'project_session'
+const isBrowseFilesRow = (item: PopoverItem): item is BrowseFilesMentionRow =>
+  'kind' in item && item.kind === 'browse_files'
 const isMentionRow = (item: PopoverItem): item is MentionRow => 'positions' in item
 const isBrowserTabRow = (item: PopoverItem): item is BrowserTabMentionRow => 'browserTab' in item
 const isPluginRow = (item: PopoverItem): item is PluginRow => 'plugin' in item
 const isGitHubRefRow = (item: PopoverItem): item is GitHubRefRow => 'githubRef' in item
+
+const isPopoverItemSelectable = (item: PopoverItem): boolean =>
+  !isDelegateAgentRow(item) || isSelectableDelegateAgent(item.agent)
+
+function firstSelectablePopoverIndex(items: readonly PopoverItem[]): number {
+  return items.findIndex(isPopoverItemSelectable)
+}
+
+function moveSelectablePopoverHighlight(
+  items: readonly PopoverItem[],
+  current: number,
+  key: 'ArrowDown' | 'ArrowUp',
+): number {
+  const count = items.length
+  if (count === 0) return -1
+  if (items.every(isPopoverItemSelectable)) return moveHighlight(current, count, key)
+  const delta = key === 'ArrowDown' ? 1 : -1
+  const start = current < 0 || current >= count ? (delta > 0 ? -1 : 0) : current
+  for (let step = 1; step <= count; step++) {
+    const next = (start + delta * step + count * 2) % count
+    if (isPopoverItemSelectable(items[next]!)) return next
+  }
+  return -1
+}
+
 /** A source with no items still shows a line when it is searching or failed. */
 const shownNote = (group: PluginMentionGroup) => group.error !== null || group.searching
 
@@ -151,6 +251,7 @@ export function PromptBox({
   label,
   size,
   top,
+  botId = null,
   canDelegate = false,
   showBotDirectHint = false,
   onDelegateSelect,
@@ -172,6 +273,8 @@ export function PromptBox({
   size: { minHeight: string; padding: string; lineHeight?: string }
   /** What the box shows before the attachments, such as a notice. */
   top?: ReactNode
+  /** Owning Bot id when this composer belongs to a Bot chat; inferred automatically if omitted. */
+  botId?: string | null
   /** Whether this composer can delegate tasks to another agent. */
   canDelegate?: boolean
   /** 普通会话中是否在 `@` 面板 Bots 分组标题旁展示「句首 `@` 直达 Bot」轻提示。 */
@@ -196,6 +299,26 @@ export function PromptBox({
   const [composition, setComposition] = useState<{ open: boolean } | null>(null)
   const [popover, setPopover] = useState<PopoverView | null>(null)
   const [viewing, setViewing] = useState<TextDialogTarget | null>(null)
+  const otherHost = useOtherHost(hostId)
+  const webHost = useWebHostStore((s) => s.host)
+  const remoteFolderTarget = hostId !== null ? otherHost : isWeb ? webHost : null
+  const remoteHostName = remoteFolderTarget?.name?.trim() || undefined
+  const remoteHostPlatform = remoteFolderTarget?.platform ?? null
+  const initialRemoteFolder = useMemo(() => {
+    if (box.noProject || !remoteHostPlatform) return undefined
+    const candidate = box.artifactProjectPath ?? box.projectPath
+    if (!candidate) return undefined
+    if (hostOfPath(candidate) !== hostId) return undefined
+    const raw = hostPath(candidate)
+    return parentOf(raw, remoteHostPlatform, false) ?? raw
+  }, [box.artifactProjectPath, box.noProject, box.projectPath, hostId, remoteHostPlatform])
+  const initialRemoteFileFolder = useMemo(() => {
+    if (box.noProject) return undefined
+    const candidate = box.projectPath ?? box.artifactProjectPath
+    if (!candidate) return undefined
+    if (hostOfPath(candidate) !== hostId) return undefined
+    return hostPath(candidate)
+  }, [box.artifactProjectPath, box.noProject, box.projectPath, hostId])
   // The highlighted row, for the list `list` names.
   const [highlight, setHighlight] = useState({ list: '', index: 0 })
   const group = useRef<HTMLDivElement>(null)
@@ -277,7 +400,14 @@ export function PromptBox({
     if (slashTyped) void loadKettuCommands(hostId)
   }, [slashTyped, hostId])
   if (slashDismissed !== null && slash?.start !== slashDismissed) setSlashDismissed(null)
-  const slashMatches = slash === null ? [] : orderSlashMatches(commands, slash.query)
+  const slashMatches = useMemo(
+    () => (slash === null ? [] : orderSlashMatches(commands, slash.query)),
+    [slash, commands],
+  )
+  const multiAgentCount = useMemo(
+    () => slashMatches.filter(isMultiAgentSlashCommand).length,
+    [slashMatches],
+  )
   const commandKeys = useMemo(() => slashKeys(commands), [commands])
   const slashOpen = slash !== null && slashMatches.length > 0 && slash.start !== slashDismissed
   // Only a `/` that starts the text, so a path typed later in a sentence opens nothing.
@@ -299,37 +429,158 @@ export function PromptBox({
   }, [mentionKey])
   if (mentionDismissed !== null && mention?.start !== mentionDismissed) setMentionDismissed(null)
   const shown = mentionShown(mention, mentionDismissed, composition)
+
+  // Detect whether this composer is in a Bot chat (either an existing `bot_main` session or an
+  // empty Bot composer keyed with `bot:<botId>`).
+  const sessionBotId = useSessionsStore((s) => {
+    if (!box.sessionId) return null
+    const summary = s.byId[box.sessionId]
+    return summary?.origin === 'bot_main' ? (summary.bot?.botId ?? null) : null
+  })
+  const draftBotId = useMemo(() => {
+    if (!draft.startsWith(BOT_DRAFT_PREFIX)) return null
+    const rest = draft.slice(BOT_DRAFT_PREFIX.length)
+    const colon = rest.indexOf(':')
+    return (colon >= 0 ? rest.slice(0, colon) : rest) || null
+  }, [draft])
+  const activeBotId = botId ?? sessionBotId ?? draftBotId
+  const inBotChat = activeBotId !== null
+
+  // Tracks active "Reference files" browse mode and current drilled-in folder for this `@` trigger.
+  const [browseScope, setBrowseScope] = useState<MentionBrowseScope | null>(null)
+  const [highlightTarget, setHighlightTarget] = useState<string | null>(null)
+  const canBrowseFiles = !box.noProject && projectPath !== null
+  if (
+    browseScope !== null &&
+    (!shown ||
+      !canBrowseFiles ||
+      mention?.start !== browseScope.start ||
+      projectPath !== browseScope.projectPath)
+  ) {
+    setBrowseScope(null)
+    if (highlightTarget !== null) setHighlightTarget(null)
+  } else if (!shown && highlightTarget !== null) {
+    setHighlightTarget(null)
+  }
+  const fileBrowseMode =
+    shown &&
+    canBrowseFiles &&
+    mention !== null &&
+    browseScope !== null &&
+    browseScope.start === mention.start &&
+    browseScope.projectPath === projectPath
+  const browseFolder = fileBrowseMode ? browseScope.folder : null
+
+  const currentDelegateTarget = useDraftDelegateTarget(draft)
+  const delegateAgents = useMentionDelegateAgents({
+    sessionId: box.sessionId,
+    hostId,
+    currentAgentId: agentId,
+    enabled: canDelegate && !inBotChat,
+    query: shown && !fileBrowseMode ? mention!.query : null,
+  })
+  const delegateAgentRows = useMemo<DelegateAgentMentionRow[]>(
+    () => delegateAgents.rows.map((agent) => ({ kind: 'delegate_agent', agent })),
+    [delegateAgents.rows],
+  )
+  const grantedSessions = useBotGrantedSessions(
+    activeBotId,
+    shown && !fileBrowseMode ? mention!.query : null,
+    box.sessionId,
+  )
+  const projectSessionRows = useMemo<ProjectSessionMentionRow[]>(
+    () => grantedSessions.rows.map((session) => ({ kind: 'project_session', session })),
+    [grantedSessions.rows],
+  )
   const botsById = useBotsStore((s) => s.byId)
   const botRows = useMemo<BotMentionRow[]>(() => {
-    if (!shown || !mention) return []
+    if (!shown || !mention || fileBrowseMode) return []
     const q = mention.query.trim().toLowerCase()
+    const limit =
+      q === '' && (delegateAgentRows.length > 0 || projectSessionRows.length > 0) ? 4 : 6
     return sortedBots(botsById)
-      .filter((b) => !q || b.handle.includes(q) || b.name.toLowerCase().includes(q))
-      .slice(0, 6)
+      .filter((b) => {
+        if (activeBotId && b.id === activeBotId) return false
+        return !q || b.handle.includes(q) || b.name.toLowerCase().includes(q)
+      })
+      .slice(0, limit)
       .map((bot) => ({ kind: 'bot', bot }))
-  }, [shown, mention, botsById])
-  const files = useMentionList(draft, projectPath, shown ? mention!.query : null)
-  const browserTabs = useMentionBrowserTabs(box.sessionId, shown ? mention!.query : null)
-  const plugins = usePluginMentions(hostId, shown ? mention!.query : null)
+  }, [
+    shown,
+    mention,
+    fileBrowseMode,
+    botsById,
+    activeBotId,
+    delegateAgentRows.length,
+    projectSessionRows.length,
+  ])
+  const files = useMentionList(
+    draft,
+    projectPath,
+    shown ? mention!.query : null,
+    fileBrowseMode,
+    browseFolder,
+  )
+  const browseFiles = !fileBrowseMode && canBrowseFiles && mention?.query === ''
+  const showEmptySessionsNote =
+    inBotChat && !fileBrowseMode && mention?.query === '' && projectSessionRows.length === 0
+  const browserTabs = useMentionBrowserTabs(
+    box.sidePanel,
+    shown && !fileBrowseMode ? mention!.query : null,
+  )
+  const plugins = usePluginMentions(hostId, shown && !fileBrowseMode ? mention!.query : null)
   const mentions = useMemo<MentionView>(
-    () => ({ ...files, bots: botRows, browserTabs, plugins }),
-    [files, botRows, browserTabs, plugins],
+    () => ({
+      ...files,
+      inBotChat,
+      fileBrowseMode,
+      browseFolder,
+      query: shown && mention ? mention.query : '',
+      projectSessions: projectSessionRows,
+      showEmptySessionsNote,
+      hasBotGrants: grantedSessions.hasGrants,
+      bots: botRows,
+      delegateAgents: delegateAgentRows,
+      browseFiles,
+      browserTabs,
+      plugins,
+    }),
+    [
+      files,
+      inBotChat,
+      fileBrowseMode,
+      browseFolder,
+      shown,
+      mention,
+      projectSessionRows,
+      showEmptySessionsNote,
+      grantedSessions.hasGrants,
+      botRows,
+      delegateAgentRows,
+      browseFiles,
+      browserTabs,
+      plugins,
+    ],
   )
   const filesReady =
     !!files.files &&
     !(files.files.error && !files.files.paths.length && !files.files.folders.length)
-  // With nothing typed it shows the files the session used and how many there are to search;
-  // typed, only while something matches. With no project it says to choose one. Browser tabs and
-  // what a plugin offers open it too, but a plugin still searching never does.
+  // With nothing typed it shows the unified delegation/Bot/session top zone and "Reference files"
+  // entry below a divider; typed, only while something matches.
   const mentionOpen =
     shown &&
-    (botRows.length > 0 ||
-      files.noProject ||
+    (fileBrowseMode ||
+      botRows.length > 0 ||
+      delegateAgentRows.length > 0 ||
+      projectSessionRows.length > 0 ||
+      showEmptySessionsNote ||
+      browseFiles ||
+      (!inBotChat && files.noProject) ||
       files.used ||
       files.rows.length > 0 ||
       browserTabs.length > 0 ||
       plugins.visible ||
-      (mention!.query !== '' && !filesReady))
+      (mention!.query !== '' && canBrowseFiles && !filesReady))
 
   const hashKey = useBoxText(box, (text, caret) => {
     if (!hasGitHubRepos) return null
@@ -378,11 +629,35 @@ export function PromptBox({
   const listing = showing !== 'slash' && showing?.kind === 'mention' ? showing.view : null
   const hashListing = showing !== 'slash' && showing?.kind === 'hash' ? showing.view : null
   const open = slashOpen || slashNote !== null || mentionOpen || hashOpen
+  const mentionLayout = listing
+    ? resolveMentionMenuLayout({
+        inBotChat: listing.inBotChat,
+        fileBrowseMode: listing.fileBrowseMode,
+        botCount: listing.bots.length,
+        agentCount: listing.delegateAgents.length,
+        sessionCount: listing.projectSessions.length,
+        showEmptySessionsNote: listing.showEmptySessionsNote,
+        hasBrowseFilesEntry: listing.browseFiles,
+        fileCount: listing.rows.length,
+        browserTabCount: listing.browserTabs.length,
+        pluginVisible: listing.plugins.rows.length > 0 || listing.plugins.groups.some(shownNote),
+      })
+    : null
   const rows: PopoverItem[] =
     showing === 'slash'
       ? slashMatches
       : listing
-        ? [...listing.bots, ...listing.rows, ...listing.browserTabs, ...listing.plugins.rows]
+        ? listing.fileBrowseMode
+          ? [...listing.rows]
+          : [
+              ...(listing.inBotChat ? listing.projectSessions : []),
+              ...listing.bots,
+              ...(!listing.inBotChat ? listing.delegateAgents : []),
+              ...(listing.browseFiles ? [BROWSE_FILES_ROW] : []),
+              ...listing.rows,
+              ...listing.browserTabs,
+              ...listing.plugins.rows,
+            ]
         : hashListing
           ? hashListing.rows
           : []
@@ -449,16 +724,41 @@ export function PromptBox({
       },
     }
   }, [measurePlacement, scrollTick])
-  // A list opens, and a new query starts, on its first row.
+  // A list opens, and a new query or folder starts, on its first selectable row (or restored parent folder).
+  const browseFolderKey = browseFolder ? `${browseFolder.rootPath ?? ''}\0${browseFolder.path}` : ''
   const listKey = slashOpen
     ? `/${slash.start}:${slash.query}`
     : mentionOpen
-      ? `@${mention!.start}:${mention!.query}`
+      ? `@${mention!.start}:${mention!.query}${fileBrowseMode ? `:browse:${browseFolderKey}` : ''}`
       : hashOpen
         ? `#${hash!.start}:${hash!.query}`
         : ''
-  if (highlight.list !== listKey) setHighlight({ list: listKey, index: 0 })
-  const active = rows.length === 0 ? -1 : Math.min(highlight.index, rows.length - 1)
+  const defaultIndex = firstSelectablePopoverIndex(rows)
+  const restoredIndex = highlightTarget
+    ? rows.findIndex((item) =>
+        highlightTarget === 'browse_files'
+          ? isBrowseFilesRow(item)
+          : isMentionRow(item) && item.folder && mentionBrowseRestoreKey(item) === highlightTarget,
+      )
+    : -1
+  if (highlight.list !== listKey) {
+    const nextIndex = restoredIndex >= 0 ? restoredIndex : Math.max(0, defaultIndex)
+    setHighlight({ list: listKey, index: nextIndex })
+    if (highlightTarget !== null && (restoredIndex >= 0 || mention?.query !== '')) {
+      setHighlightTarget(null)
+    }
+  } else if (highlightTarget !== null && restoredIndex >= 0) {
+    setHighlight({ list: listKey, index: restoredIndex })
+    setHighlightTarget(null)
+  }
+  const active =
+    rows.length === 0
+      ? -1
+      : highlight.index >= 0 &&
+          highlight.index < rows.length &&
+          isPopoverItemSelectable(rows[highlight.index]!)
+        ? highlight.index
+        : defaultIndex
   const mentionRows = listing?.rows
   const mentionDisambiguations = useMemo(
     () => (mentionRows && mentionRows.length > 1 ? disambiguateMentionDirs(mentionRows) : null),
@@ -524,13 +824,55 @@ export function PromptBox({
   }
   const chooseBot = (row: BotMentionRow) => {
     if (!mention) return
+    if (mention.start === 0) setDraftDelegateTarget(draft, null)
     const next = replaceMention(source.text, mention, row.bot.handle)
     update(next.text, next.caret)
+  }
+  const chooseDelegateAgent = (row: DelegateAgentMentionRow) => {
+    if (!mention || !isSelectableDelegateAgent(row.agent)) return
+    const target: DelegateTarget = {
+      agentId: row.agent.id,
+      name: row.agent.name,
+      ...(hostId ? { hostId } : {}),
+    }
+    setDraftDelegateTarget(draft, target)
+    onDelegateSelect?.(target)
+    const next = removeMentionTrigger(source.text, mention)
+    update(next.text, next.caret)
+    requestAnimationFrame(() => box.focus())
+  }
+  const chooseProjectSession = (row: ProjectSessionMentionRow) => {
+    if (!mention) return
+    const token = addDraftSessionMention(draft, source.text, {
+      sessionId: row.session.sessionId,
+      hostId: row.session.hostId,
+      clientHostId: row.session.clientHostId,
+      ...(row.session.hostName ? { hostName: row.session.hostName } : {}),
+      projectPath: row.session.projectPath,
+      projectName: row.session.projectName,
+      title: row.session.title,
+    })
+    if (token === null) {
+      box.setError(t('mentions.sessionLimit', { count: SESSION_MENTION_LIMIT }))
+      return
+    }
+    const before = `${source.text.slice(0, mention.start)}${token}`
+    const after = source.text.slice(mention.start + 1 + mention.query.length)
+    const nextText = after.startsWith(' ') ? `${before}${after}` : `${before} ${after}`
+    update(nextText, before.length + 1)
+  }
+  const chooseBrowseFiles = () => {
+    if (!mention || !canBrowseFiles || !projectPath) return
+    setHighlightTarget(null)
+    setBrowseScope({ start: mention.start, projectPath, folder: null })
   }
   const chooseItem = (item: PopoverItem | undefined) => {
     if (!item) return
     if (isGitHubRefRow(item)) chooseGitHubRef(item)
     else if (isBotRow(item)) chooseBot(item)
+    else if (isDelegateAgentRow(item)) chooseDelegateAgent(item)
+    else if (isProjectSessionRow(item)) chooseProjectSession(item)
+    else if (isBrowseFilesRow(item)) chooseBrowseFiles()
     else if (isBrowserTabRow(item)) chooseBrowserTab(item)
     else if (isPluginRow(item)) choosePlugin(item)
     else if (isMentionRow(item)) choose(item)
@@ -544,17 +886,23 @@ export function PromptBox({
     }
   }
   const highlightRow = (index: number) => {
+    if (highlightTarget !== null) setHighlightTarget(null)
     if (index !== active) setHighlight({ list: listKey, index })
   }
   const dismiss = () => {
     if (slash && (slashOpen || slashNote)) setSlashDismissed(slash.start)
-    if (mentionOpen && mention) setMentionDismissed(mention.start)
+    if (mentionOpen && mention) {
+      setMentionDismissed(mention.start)
+      setBrowseScope(null)
+      setHighlightTarget(null)
+    }
     if (hashOpen && hash) setHashDismissed(hash.start)
   }
   const [focused, setFocused] = useState(false)
   const chips = usePromptChips({
     draft,
     sessionId: box.sessionId,
+    sidePanel: box.sidePanel,
     hostId,
     source,
     attachments,
@@ -567,30 +915,60 @@ export function PromptBox({
     popoverOpen: open,
   })
 
-  // Tab on a folder lists what is in it, as the query `folder/` (or `<root>/folder/` for external roots).
+  const clearActiveMentionQuery = () => {
+    if (!mention || mention.query === '') return
+    const liveText = editor.current?.text() ?? source.text
+    const cleared = clearMentionQuery(liveText, mention)
+    if (cleared.text !== liveText) update(cleared.text, cleared.caret)
+  }
+
+  // Right arrow, Tab, or the folder action button enters a folder to browse its direct children.
   const openFolder = (row: MentionRow) => {
-    if (!mention) return
-    const text = source.text
-    const target =
-      row.rootPath && row.rootLabel && row.rootPath !== projectPath
-        ? `${row.rootLabel}/${row.path}/`
-        : `${row.path}/`
-    const before = `${text.slice(0, mention.start)}@${target}`
-    update(`${before}${text.slice(mention.start + 1 + mention.query.length)}`, before.length)
+    if (!mention || !canBrowseFiles || !projectPath) return
+    clearActiveMentionQuery()
+    setHighlightTarget(null)
+    setBrowseScope({
+      start: mention.start,
+      projectPath,
+      folder: {
+        path: row.path,
+        ...(row.rootPath ? { rootPath: row.rootPath } : {}),
+        ...(row.rootLabel ? { rootLabel: row.rootLabel } : {}),
+      },
+    })
+  }
+
+  // Left arrow or breadcrumb back button steps up one directory level, or exits browse mode at root.
+  const navigateUp = () => {
+    if (!browseScope) return
+    clearActiveMentionQuery()
+    if (browseScope.folder !== null) {
+      const current = browseScope.folder
+      const parent = parentMentionBrowseFolder(current)
+      setHighlightTarget(current.path ? mentionBrowseRestoreKey(current) : null)
+      setBrowseScope({ ...browseScope, folder: parent })
+      return
+    }
+    setHighlightTarget('browse_files')
+    setBrowseScope(null)
+  }
+
+  const navigateToFolder = (target: MentionBrowseFolder | null) => {
+    if (!browseScope) return
+    clearActiveMentionQuery()
+    setHighlightTarget(null)
+    setBrowseScope({ ...browseScope, folder: target })
   }
 
   const keyDown = (event: KeyboardEvent): boolean => {
     const modified = event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
+    const composing = event.isComposing || event.keyCode === 229
     const handling = popoverKey(event.key, {
-      composing: event.isComposing || event.keyCode === 229,
+      composing,
       modified,
       slashOpen,
       mentionOpen,
-      mentionRows:
-        botRows.length > 0 ||
-        files.rows.length > 0 ||
-        browserTabs.length > 0 ||
-        plugins.rows.length > 0,
+      mentionRows: mentionOpen && rows.some(isPopoverItemSelectable),
       hashOpen,
       hashRows: githubRefs.rows.length > 0,
     })
@@ -603,14 +981,60 @@ export function PromptBox({
       rows.length > 0 &&
       (event.key === 'ArrowDown' || event.key === 'ArrowUp')
     ) {
-      setHighlight({ list: listKey, index: moveHighlight(active, rows.length, event.key) })
-      return true
-    }
-    if (event.key === 'Escape' && (handling === 'popover' || (slashNote && !modified))) {
-      dismiss()
+      if (highlightTarget !== null) setHighlightTarget(null)
+      setHighlight({
+        list: listKey,
+        index: moveSelectablePopoverHighlight(rows, active, event.key),
+      })
       return true
     }
     const row = rows[active]
+    if (mentionOpen && mention && (event.key === 'ArrowRight' || event.key === 'ArrowLeft')) {
+      const liveText = editor.current?.text() ?? source.text
+      const sel = editor.current?.selection()
+      const liveCaret = sel ? (sel.from === sel.to ? sel.to : null) : source.caret
+      const arrowAction = resolveMentionArrowNavigation({
+        key: event.key,
+        mentionOpen,
+        composing,
+        modified,
+        text: liveText,
+        caret: liveCaret,
+        query: mention.query,
+        fileBrowseMode,
+        hasBrowseFolder: browseFolder !== null,
+        activeIsBrowseFiles: Boolean(row && isBrowseFilesRow(row)),
+        activeIsFolder: Boolean(row && isMentionRow(row) && row.folder),
+      })
+      if (arrowAction === 'enter_folder' && row && isMentionRow(row) && row.folder) {
+        event.preventDefault()
+        openFolder(row)
+        return true
+      }
+      if (arrowAction === 'enter_browse_files') {
+        event.preventDefault()
+        chooseBrowseFiles()
+        return true
+      }
+      if (arrowAction === 'navigate_up') {
+        event.preventDefault()
+        navigateUp()
+        return true
+      }
+    }
+    if (event.key === 'Escape' && (handling === 'popover' || (slashNote && !modified))) {
+      if (fileBrowseMode && browseFolder === null && mention && mention.query === '') {
+        setHighlightTarget('browse_files')
+        setBrowseScope(null)
+        return true
+      }
+      dismiss()
+      return true
+    }
+    if (event.key === 'Enter' && !modified && mentionOpen && fileBrowseMode && rows.length === 0) {
+      event.preventDefault()
+      return true
+    }
     if (handling === 'choose' && row && isMentionRow(row) && row.folder) {
       openFolder(row)
       return true
@@ -630,6 +1054,28 @@ export function PromptBox({
       box.moveHistory(event.key === 'ArrowDown')
     )
       return true
+    const backspaceAttachment = resolveEmptyBackspaceAttachment({
+      event,
+      text: source.text.length > 0 ? source.text : (editor.current?.text() ?? source.text),
+      selection: editor.current?.selection() ?? null,
+      disabled,
+      popoverOpen:
+        open ||
+        box.artifactPickerOpen ||
+        box.delegatePickerOpen ||
+        box.remoteFolderPickerOpen ||
+        box.remoteFilePickerOpen ||
+        viewing !== null,
+      composing: composition !== null,
+      attachments: draftAttachments(draft),
+      hidden: chips.hidden,
+    })
+    if (backspaceAttachment) {
+      event.preventDefault()
+      removeAttachment(draft, backspaceAttachment.key)
+      box.focus()
+      return true
+    }
     onKeyDown(event, { popoverOpen: open })
     return event.defaultPrevented
   }
@@ -652,6 +1098,20 @@ export function PromptBox({
     if (event.relatedTarget instanceof Node && popup.current?.contains(event.relatedTarget)) return
     dismiss()
   }
+
+  const mentionSessionsStart = 0
+  const mentionBotsStart = listing && listing.inBotChat ? listing.projectSessions.length : 0
+  const mentionAgentsStart = mentionBotsStart + (listing ? listing.bots.length : 0)
+  const mentionTopCount =
+    !listing || listing.fileBrowseMode
+      ? 0
+      : (listing.inBotChat ? listing.projectSessions.length : 0) +
+        listing.bots.length +
+        (!listing.inBotChat ? listing.delegateAgents.length : 0)
+  const mentionBrowseIndex = mentionTopCount
+  const mentionFilesStart = mentionTopCount + (listing?.browseFiles ? 1 : 0)
+  const mentionBrowserTabsStart = mentionFilesStart + (listing?.rows.length ?? 0)
+  const mentionPluginsBaseStart = mentionBrowserTabsStart + (listing?.browserTabs.length ?? 0)
 
   return (
     <>
@@ -680,7 +1140,7 @@ export function PromptBox({
           onLeave={box.focus}
           hidden={chips.hidden}
         />
-        <div className="min-w-0">
+        <div className="kettu-prompt__editor flex min-h-0 min-w-0 shrink flex-col">
           <ComposerEditor
             ref={editor}
             initialText={source.text}
@@ -719,11 +1179,15 @@ export function PromptBox({
           >
             <Popover.Popup
               ref={popup}
+              data-kettu-slot="popover"
               data-overlay-layer=""
               initialFocus={false}
               finalFocus={false}
               className={cn(
-                'flex max-h-[min(var(--available-height),320px)] origin-(--transform-origin) flex-col overflow-hidden bg-popover text-popover-foreground shadow-menu animation-duration-100 outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',
+                'flex origin-(--transform-origin) flex-col overflow-hidden bg-popover text-popover-foreground shadow-menu [animation-duration:calc(100ms*var(--motion-scale))] outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',
+                listing
+                  ? 'max-h-[min(var(--available-height),380px)]'
+                  : 'max-h-[min(var(--available-height),320px)]',
                 'rounded-xl p-1.25',
                 showing === 'slash'
                   ? 'w-[min(var(--anchor-width),540px)]'
@@ -736,11 +1200,15 @@ export function PromptBox({
             >
               {hashListing ? (
                 <GitHubRefHeading id={`${listId}-label`} picker={hashListing} />
-              ) : listing && listing.rows.length > 0 ? (
+              ) : listing && listing.fileBrowseMode ? (
                 <MentionHeading
                   id={`${listId}-label`}
                   list={listing}
                   hasDuplicates={hasDuplicateMentions}
+                  browseMode
+                  browseFolder={listing.browseFolder}
+                  onBack={navigateUp}
+                  onNavigateFolder={navigateToFolder}
                 />
               ) : (
                 showing === 'slash' &&
@@ -749,7 +1217,7 @@ export function PromptBox({
                     id={`${listId}-label`}
                     className="flex h-6.5 shrink-0 items-center px-2 text-small font-medium text-tertiary"
                   >
-                    {t('slash.heading')}
+                    {multiAgentCount > 0 ? t('slash.multiAgentGroup') : t('slash.heading')}
                   </div>
                 )
               )}
@@ -757,12 +1225,12 @@ export function PromptBox({
                 role="listbox"
                 id={listId}
                 aria-labelledby={
-                  showing === 'slash' || hashListing || (listing && listing.rows.length > 0)
+                  showing === 'slash' || hashListing || Boolean(listing?.fileBrowseMode)
                     ? `${listId}-label`
                     : undefined
                 }
                 aria-label={
-                  showing !== 'slash' && !hashListing && listing && listing.rows.length === 0
+                  showing !== 'slash' && !hashListing && !listing?.fileBrowseMode
                     ? label
                     : undefined
                 }
@@ -771,167 +1239,302 @@ export function PromptBox({
                   // The names share a column, so every description starts on one line.
                   showing === 'slash' &&
                     'grid auto-rows-max grid-cols-[fit-content(42%)_minmax(0,1fr)_auto] content-start',
-                  rows.length === 0 && !listing?.plugins.groups.some(shownNote) && 'hidden',
+                  rows.length === 0 &&
+                    !listing?.showEmptySessionsNote &&
+                    !listing?.plugins.groups.some(shownNote) &&
+                    'hidden',
                 )}
               >
-                {listing && listing.bots.length > 0 && (
-                  <div
-                    role="group"
-                    aria-labelledby={`${listId}-bots`}
-                    className={cn(
-                      (listing.rows.length > 0 ||
-                        listing.browserTabs.length > 0 ||
-                        listing.plugins.rows.length > 0) &&
-                        'mb-1 border-b border-subtle pb-1',
-                    )}
-                  >
-                    <div
-                      id={`${listId}-bots`}
-                      className="flex h-6.5 shrink-0 items-center justify-between gap-2 px-2 text-small font-medium text-tertiary"
-                    >
-                      <span className="shrink-0">{t('mentions.bots')}</span>
-                      {showBotDirectHint && (
-                        <span className="min-w-0 truncate text-caption font-normal text-tertiary">
-                          {t('mentions.botsDirectHint')}
-                        </span>
-                      )}
-                    </div>
-                    {listing.bots.map((row, index) => (
+                {listing && mentionLayout && (
+                  <>
+                    {mentionLayout.showSessionsGroup && (
                       <div
-                        key={row.bot.id}
-                        role="option"
-                        id={optionId(index)}
-                        aria-selected={index === active}
-                        data-highlighted={index === active ? '' : undefined}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onMouseMove={() => highlightRow(index)}
-                        onClick={() => chooseBot(row)}
-                        className="flex min-h-7.5 cursor-default items-center gap-2 rounded-md px-2 text-menu outline-none select-none data-highlighted:bg-selected"
+                        role="group"
+                        aria-labelledby={`${listId}-sessions`}
+                        className={cn(mentionLayout.showBotsGroup && 'mb-1')}
                       >
-                        <BotAvatar
-                          avatar={row.bot.avatar}
-                          name={row.bot.name}
-                          botId={row.bot.id}
-                          size={20}
-                          status={row.bot.status}
-                        />
-                        <span className="truncate font-medium text-primary">{row.bot.name}</span>
-                        <span className="shrink-0 font-mono text-hint text-tertiary">
-                          @{row.bot.handle}
-                        </span>
+                        <div
+                          id={`${listId}-sessions`}
+                          className="flex h-6.5 shrink-0 items-center justify-between gap-2 px-2 text-small font-medium text-tertiary"
+                        >
+                          <span className="shrink-0">{t('mentions.projectSessions')}</span>
+                          <span className="min-w-0 truncate text-caption font-normal text-tertiary">
+                            {t('mentions.projectSessionsHint')}
+                          </span>
+                        </div>
+                        {listing.projectSessions.length > 0 ? (
+                          listing.projectSessions.map((row, i) => {
+                            const index = mentionSessionsStart + i
+                            return (
+                              <ProjectSessionMentionItem
+                                key={row.session.sessionId}
+                                id={optionId(index)}
+                                row={row.session}
+                                highlighted={index === active}
+                                onHighlight={() => highlightRow(index)}
+                                onChoose={() => chooseProjectSession(row)}
+                              />
+                            )
+                          })
+                        ) : (
+                          <p className="px-2 py-1 text-small text-tertiary">
+                            {listing.hasBotGrants
+                              ? t('mentions.projectSessionsEmpty')
+                              : t('mentions.projectSessionsNoGrants')}
+                          </p>
+                        )}
                       </div>
-                    ))}
-                  </div>
+                    )}
+                    {mentionLayout.showBotsGroup && (
+                      <div
+                        role="group"
+                        aria-labelledby={`${listId}-bots`}
+                        className={cn(mentionLayout.showAgentsGroup && 'mb-1')}
+                      >
+                        <div
+                          id={`${listId}-bots`}
+                          className="flex h-6.5 shrink-0 items-center justify-between gap-2 px-2 text-small font-medium text-tertiary"
+                        >
+                          <span className="shrink-0">{t('mentions.bots')}</span>
+                          {showBotDirectHint && (
+                            <span className="min-w-0 truncate text-caption font-normal text-tertiary">
+                              {t('mentions.botsDirectHint')}
+                            </span>
+                          )}
+                        </div>
+                        {listing.bots.map((row, i) => {
+                          const index = mentionBotsStart + i
+                          return (
+                            <div
+                              key={row.bot.id}
+                              role="option"
+                              id={optionId(index)}
+                              aria-selected={index === active}
+                              data-highlighted={index === active ? '' : undefined}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onMouseMove={() => highlightRow(index)}
+                              onClick={() => chooseBot(row)}
+                              className="flex min-h-7.5 cursor-default items-center gap-2 rounded-md px-2 text-menu outline-none select-none data-highlighted:bg-selected"
+                            >
+                              <BotAvatar
+                                avatar={row.bot.avatar}
+                                name={row.bot.name}
+                                botId={row.bot.id}
+                                size={20}
+                                status={row.bot.status}
+                              />
+                              <span className="truncate font-medium text-primary">
+                                {row.bot.name}
+                              </span>
+                              <span className="shrink-0 font-mono text-hint text-tertiary">
+                                @{row.bot.handle}
+                              </span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {mentionLayout.showAgentsGroup && (
+                      <div role="group" aria-labelledby={`${listId}-agents`}>
+                        <div
+                          id={`${listId}-agents`}
+                          className="flex h-6.5 shrink-0 items-center justify-between gap-2 px-2 text-small font-medium text-tertiary"
+                        >
+                          <span className="shrink-0">{t('mentions.delegateAgents')}</span>
+                          <span className="min-w-0 truncate text-caption font-normal text-tertiary">
+                            {t('mentions.delegateAgentsHint')}
+                          </span>
+                        </div>
+                        {listing.delegateAgents.map((row, i) => {
+                          const index = mentionAgentsStart + i
+                          return (
+                            <DelegateAgentMentionItem
+                              key={row.agent.id}
+                              id={optionId(index)}
+                              agent={row.agent}
+                              hostId={hostId}
+                              selected={currentDelegateTarget?.agentId === row.agent.id}
+                              highlighted={index === active}
+                              onHighlight={() => highlightRow(index)}
+                              onChoose={() => chooseDelegateAgent(row)}
+                            />
+                          )
+                        })}
+                      </div>
+                    )}
+                    {mentionLayout.showDivider && <MentionDivider />}
+                    {mentionLayout.showReferenceFilesHeading && (
+                      <div
+                        role="group"
+                        aria-labelledby={
+                          listing.fileBrowseMode ? `${listId}-label` : `${listId}-files`
+                        }
+                      >
+                        {!listing.fileBrowseMode && (
+                          <MentionHeading
+                            id={`${listId}-files`}
+                            list={listing}
+                            hasDuplicates={hasDuplicateMentions}
+                          />
+                        )}
+                        {listing.browseFiles && (
+                          <BrowseFilesMentionItem
+                            id={optionId(mentionBrowseIndex)}
+                            list={listing}
+                            highlighted={mentionBrowseIndex === active}
+                            onHighlight={() => highlightRow(mentionBrowseIndex)}
+                            onChoose={chooseBrowseFiles}
+                          />
+                        )}
+                        {listing.rows.map((row, i) => {
+                          const index = mentionFilesStart + i
+                          return (
+                            <MentionItem
+                              key={`${row.folder ? 'd' : 'f'}:${row.rootPath ?? ''}\0${row.path}`}
+                              id={optionId(index)}
+                              row={row}
+                              highlighted={index === active}
+                              disambiguation={mentionDisambiguations?.get(row)}
+                              browseBasePath={listing.browseFolder?.path ?? null}
+                              hideRootLabel={Boolean(listing.browseFolder?.rootPath)}
+                              onHighlight={() => highlightRow(index)}
+                              onChoose={choose}
+                              onOpenFolder={openFolder}
+                            />
+                          )
+                        })}
+                      </div>
+                    )}
+                    {!listing.fileBrowseMode && listing.browserTabs.length > 0 && (
+                      <div
+                        role="group"
+                        aria-labelledby={`${listId}-browser-tabs`}
+                        className={cn(
+                          (listing.browseFiles || listing.rows.length > 0) &&
+                            'mt-1 border-t border-subtle pt-1',
+                        )}
+                      >
+                        <div
+                          id={`${listId}-browser-tabs`}
+                          className="flex h-6.5 shrink-0 items-center px-2 text-small font-medium text-tertiary"
+                        >
+                          {t('mentions.browserTabs')}
+                        </div>
+                        {listing.browserTabs.map((row, i) => {
+                          const index = mentionBrowserTabsStart + i
+                          return (
+                            <BrowserTabMentionItem
+                              key={row.id}
+                              id={optionId(index)}
+                              row={row}
+                              highlighted={index === active}
+                              onHighlight={() => highlightRow(index)}
+                              onChoose={chooseBrowserTab}
+                            />
+                          )
+                        })}
+                      </div>
+                    )}
+                    {!listing.fileBrowseMode &&
+                      listing.plugins.groups.map((group, g) => {
+                        const start = mentionPluginsBaseStart + listing.plugins.starts[g]!
+                        if (group.items.length === 0 && !shownNote(group)) return null
+                        return (
+                          <div
+                            key={`${group.source.pluginId}:${group.decl.id}`}
+                            role="group"
+                            aria-labelledby={`${listId}-group-${g}`}
+                            className={cn(
+                              (listing.browseFiles ||
+                                listing.rows.length > 0 ||
+                                listing.browserTabs.length > 0 ||
+                                g > 0) &&
+                                'mt-1 border-t border-subtle pt-1',
+                            )}
+                          >
+                            <PluginGroupHeading id={`${listId}-group-${g}`} group={group} />
+                            {group.items.length === 0 && <PluginGroupNote group={group} />}
+                            {listing.plugins.rows
+                              .slice(
+                                listing.plugins.starts[g],
+                                listing.plugins.starts[g]! + group.items.length,
+                              )
+                              .map((row, i) => (
+                                <PluginItem
+                                  key={row.item.id}
+                                  id={optionId(start + i)}
+                                  row={row}
+                                  group={group}
+                                  highlighted={start + i === active}
+                                  onHighlight={() => highlightRow(start + i)}
+                                  onChoose={choosePlugin}
+                                />
+                              ))}
+                          </div>
+                        )
+                      })}
+                  </>
                 )}
-                {rows.map((item, index) =>
-                  isBotRow(item) ||
-                  isPluginRow(item) ||
-                  isBrowserTabRow(item) ? null : isGitHubRefRow(item) ? (
-                    <GitHubRefItem
-                      key={`${item.item.owner}/${item.item.repo}:${item.item.kind}:${item.item.number}`}
-                      id={optionId(index)}
-                      row={item}
-                      highlighted={index === active}
-                      repos={hashListing?.repos}
-                      currentRepo={hashListing?.currentRepo}
-                      onHighlight={() => highlightRow(index)}
-                      onChoose={chooseGitHubRef}
-                    />
-                  ) : isMentionRow(item) ? (
-                    <MentionItem
-                      key={`${item.folder ? 'd' : 'f'}:${item.rootPath ?? ''}\0${item.path}`}
-                      id={optionId(index)}
-                      row={item}
-                      highlighted={index === active}
-                      disambiguation={mentionDisambiguations?.get(item)}
-                      onHighlight={() => highlightRow(index)}
-                      onChoose={choose}
-                    />
-                  ) : (
-                    <SlashItem
-                      key={commandKeys.get(item)!}
-                      id={optionId(index)}
-                      command={item}
-                      agentId={agentId}
-                      highlighted={index === active}
-                      onHighlight={() => highlightRow(index)}
-                      onChoose={() => chooseItem(item)}
-                    />
-                  ),
-                )}
-                {listing && listing.browserTabs.length > 0 && (
-                  <div
-                    role="group"
-                    aria-labelledby={`${listId}-browser-tabs`}
-                    className={cn(listing.rows.length > 0 && 'mt-1 border-t border-subtle pt-1')}
-                  >
-                    <div
-                      id={`${listId}-browser-tabs`}
-                      className="flex h-6.5 shrink-0 items-center px-2 text-small font-medium text-tertiary"
-                    >
-                      {t('mentions.browserTabs')}
-                    </div>
-                    {listing.browserTabs.map((row, i) => {
-                      const index = listing.bots.length + listing.rows.length + i
-                      return (
-                        <BrowserTabMentionItem
-                          key={row.id}
+                {!listing &&
+                  rows.map((item, index) =>
+                    isGitHubRefRow(item) ? (
+                      <GitHubRefItem
+                        key={`${item.item.owner}/${item.item.repo}:${item.item.kind}:${item.item.number}`}
+                        id={optionId(index)}
+                        row={item}
+                        highlighted={index === active}
+                        repos={hashListing?.repos}
+                        currentRepo={hashListing?.currentRepo}
+                        onHighlight={() => highlightRow(index)}
+                        onChoose={chooseGitHubRef}
+                      />
+                    ) : !isBotRow(item) &&
+                      !isDelegateAgentRow(item) &&
+                      !isProjectSessionRow(item) &&
+                      !isBrowseFilesRow(item) &&
+                      !isMentionRow(item) &&
+                      !isBrowserTabRow(item) &&
+                      !isPluginRow(item) ? (
+                      <Fragment key={commandKeys.get(item)!}>
+                        {multiAgentCount > 0 && index === multiAgentCount && (
+                          <div
+                            role="presentation"
+                            className="col-span-3 mt-1 flex h-6.5 items-center border-t border-subtle px-2 pt-1 text-small font-medium text-tertiary"
+                          >
+                            {t('slash.heading')}
+                          </div>
+                        )}
+                        <SlashItem
                           id={optionId(index)}
-                          row={row}
+                          command={item}
+                          agentId={agentId}
+                          hostId={hostId}
                           highlighted={index === active}
                           onHighlight={() => highlightRow(index)}
-                          onChoose={chooseBrowserTab}
+                          onChoose={() => chooseItem(item)}
                         />
-                      )
-                    })}
-                  </div>
-                )}
-                {listing?.plugins.groups.map((group, g) => {
-                  const start =
-                    listing.bots.length +
-                    listing.rows.length +
-                    listing.browserTabs.length +
-                    listing.plugins.starts[g]!
-                  if (group.items.length === 0 && !shownNote(group)) return null
-                  return (
-                    <div
-                      key={`${group.source.pluginId}:${group.decl.id}`}
-                      role="group"
-                      aria-labelledby={`${listId}-group-${g}`}
-                      className={cn(
-                        (listing.rows.length > 0 || listing.browserTabs.length > 0 || g > 0) &&
-                          'mt-1 border-t border-subtle pt-1',
-                      )}
-                    >
-                      <PluginGroupHeading id={`${listId}-group-${g}`} group={group} />
-                      {group.items.length === 0 && <PluginGroupNote group={group} />}
-                      {listing.plugins.rows
-                        .slice(
-                          listing.plugins.starts[g],
-                          listing.plugins.starts[g]! + group.items.length,
-                        )
-                        .map((row, i) => (
-                          <PluginItem
-                            key={row.item.id}
-                            id={optionId(start + i)}
-                            row={row}
-                            group={group}
-                            highlighted={start + i === active}
-                            onHighlight={() => highlightRow(start + i)}
-                            onChoose={choosePlugin}
-                          />
-                        ))}
-                    </div>
-                  )
-                })}
+                      </Fragment>
+                    ) : null,
+                  )}
               </div>
               {listing && (
                 <MentionFooter
                   list={listing}
+                  browseMode={listing.fileBrowseMode}
+                  browseFolder={listing.browseFolder}
+                  query={listing.query}
                   more={
-                    listing.bots.length + listing.browserTabs.length + listing.plugins.rows.length
+                    listing.fileBrowseMode
+                      ? 0
+                      : listing.projectSessions.length +
+                        listing.bots.length +
+                        listing.delegateAgents.length +
+                        (listing.browseFiles ? 1 : 0) +
+                        listing.browserTabs.length +
+                        listing.plugins.rows.length
                   }
                   activeRow={activeMentionRow}
+                  suppressNoProject={listing.inBotChat}
                 />
               )}
               {hashListing && <GitHubRefFooter picker={hashListing} />}
@@ -973,6 +1576,36 @@ export function PromptBox({
           onPicked={() => requestAnimationFrame(() => box.focus())}
         />
       )}
+      {(hostId !== null || isWeb) && box.remoteFolderPickerMounted && (
+        <HostFolderDialog
+          hostId={hostId}
+          open={box.remoteFolderPickerOpen}
+          onOpenChange={box.setRemoteFolderPickerOpen}
+          pickOnly
+          purpose="attach"
+          initialFolder={initialRemoteFolder}
+          onOpened={async (pickedPath) => {
+            await attachHostFolder(draft, pickedPath, hostId, remoteHostName)
+            box.setRemoteFolderPickerOpen(false)
+            requestAnimationFrame(() => box.focus())
+          }}
+        />
+      )}
+      {(hostId !== null || isWeb) && box.remoteFilePickerMounted && (
+        <HostFilePickerDialog
+          hostId={hostId}
+          open={box.remoteFilePickerOpen}
+          onOpenChange={box.setRemoteFilePickerOpen}
+          initialFolder={initialRemoteFileFolder}
+          maxSelect={Math.max(0, ATTACHMENT_LIMIT - attachments.length)}
+          onAttach={(pickedFiles) => {
+            const left = attachHostFiles(draft, pickedFiles, hostId, remoteHostName)
+            box.limitError(left)
+            box.setRemoteFilePickerOpen(false)
+            requestAnimationFrame(() => box.focus())
+          }}
+        />
+      )}
       {chips.overlays}
       <TextDialog target={viewing} onClose={() => setViewing(null)} />
     </>
@@ -987,6 +1620,7 @@ function SlashItem({
   id,
   command,
   agentId,
+  hostId,
   highlighted,
   onHighlight,
   onChoose,
@@ -994,18 +1628,21 @@ function SlashItem({
   id: string
   command: SlashCommand
   agentId: AgentId | null
+  hostId: string | null
   highlighted: boolean
   onHighlight: () => void
   onChoose: () => void
 }) {
   const skill = isSkillCommand(command)
+  const lower = command.name.trim().toLowerCase()
+  const isSwarmEntry = lower === 'swarm' || lower === 'swarm board'
   return (
     <div
       role="option"
       id={id}
       aria-selected={highlighted}
       data-highlighted={highlighted ? '' : undefined}
-      data-slash-kind={skill ? 'skill' : 'command'}
+      data-slash-kind={isSwarmEntry ? 'swarm' : skill ? 'skill' : 'command'}
       // Pressing a row keeps the focus, and with it the caret, in the box.
       onMouseDown={(event) => event.preventDefault()}
       onMouseMove={onHighlight}
@@ -1013,30 +1650,63 @@ function SlashItem({
       className="col-span-3 grid h-8 cursor-default grid-cols-subgrid items-center gap-x-5 rounded-md px-2 text-menu outline-none select-none data-highlighted:bg-selected"
     >
       <span className="flex min-w-0 items-center gap-1.5 font-medium text-primary">
-        {skill && <Glyph icon={SparklesIcon} className="size-3.25 shrink-0 text-control-on" />}
+        {isSwarmEntry ? (
+          <Glyph icon={SWARM_ICON} className="size-3.25 shrink-0 text-control-on" />
+        ) : (
+          skill && <Glyph icon={SparklesIcon} className="size-3.25 shrink-0 text-control-on" />
+        )}
         <span className="truncate">
           <span className="text-tertiary">/</span>
           {command.name}
         </span>
       </span>
       <span className="truncate text-hint text-tertiary">{command.description}</span>
-      <SlashSource command={command} agentId={agentId} />
+      <SlashSource command={command} agentId={agentId} hostId={hostId} />
     </div>
   )
 }
 
-function SlashSource({ command, agentId }: { command: SlashCommand; agentId: AgentId | null }) {
+function SlashSource({
+  command,
+  agentId,
+  hostId,
+}: {
+  command: SlashCommand
+  agentId: AgentId | null
+  hostId: string | null
+}) {
   const { t } = useTranslation('composer')
+  const swarmShortcut = useFormattedShortcut('toggleSwarm')
   const name = commandSourceName(command.source, t)
   const skill = isSkillCommand(command)
+  const lower = command.name.trim().toLowerCase()
   const origin =
     name === null ? (
       agentId ? (
-        <AgentMark agent={agentId} size={14} />
+        <AgentMark agent={agentId} size={14} hostId={hostId} />
       ) : null
     ) : (
       <span className="max-w-32 truncate text-small text-tertiary">{name}</span>
     )
+  if (lower === 'swarm board') {
+    return (
+      <span className="flex items-center gap-1.5">
+        <span className="ksw-badge ksw-badge--sm ksw-badge--accent">
+          {t('slash.swarmBoardBadge', { shortcut: swarmShortcut })}
+        </span>
+      </span>
+    )
+  }
+  if (lower === 'swarm') {
+    return (
+      <span className="flex items-center gap-1.5">
+        <span className="ksw-badge ksw-badge--sm ksw-badge--fox">
+          {t('slash.swarmPreviewBadge')}
+        </span>
+        {origin}
+      </span>
+    )
+  }
   if (!skill) return origin ?? <span />
   return (
     <span className="flex items-center gap-1.5">

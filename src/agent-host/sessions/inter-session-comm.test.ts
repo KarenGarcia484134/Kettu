@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { StopReason, ThreadEntry } from '@shared/thread'
+import type { PatchBatch, PendingInterSessionTask, StopReason, ThreadEntry } from '@shared/thread'
 import type { AgentManager } from '../agents'
 import type { AgentConnection, PromptBlock, PromptOptions, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
@@ -144,7 +144,15 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-function setup(steering: boolean) {
+function setup(
+  steering: boolean,
+  limits: { working: number | null; reports: number | null; unarchived: number | null } = {
+    working: null,
+    reports: null,
+    unarchived: null,
+  },
+) {
+  const startedSessions = { ...limits }
   const fake = createFakeConnection(steering)
   const runtime = {
     agentId: 'codex' as const,
@@ -170,6 +178,22 @@ function setup(steering: boolean) {
     refreshLimits: async () => {},
   } as unknown as AgentManager
 
+  const patchBatches: PatchBatch[] = []
+  const events = new Proxy(
+    {
+      patches(batch: PatchBatch) {
+        patchBatches.push(batch)
+      },
+    },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop as keyof typeof target]
+        return () => {}
+      },
+    },
+  ) as unknown as SessionEvents
+
+  const file = sessionsFile(dir, () => {})
   const sessions = new SessionManager({
     platform: 'darwin',
     agents,
@@ -179,22 +203,22 @@ function setup(steering: boolean) {
       add: async () => {},
     } as unknown as Projects,
     scratch: { contains: () => false } as unknown as ScratchFolders,
-    file: sessionsFile(dir, () => {}),
+    file,
     returned: returnedFile(dir, () => {}),
     portOpen: () => false,
     threads: null,
     reportsDir: path.join(dir, 'reports'),
     diagnostics: new Diagnostics(),
     git: () => null,
-    events: new Proxy({}, { get: () => () => {} }) as SessionEvents,
+    events,
     settings: () =>
       ({
         startModes: {},
-        startedSessions: { working: 10, reports: 20 },
+        startedSessions,
       }) as never,
   })
   managers.push(sessions)
-  return { sessions, fake }
+  return { sessions, fake, startedSessions, patchBatches, file }
 }
 
 const isReport = (entry: ThreadEntry) => entry.kind === 'user' && entry.from?.ended !== undefined
@@ -556,5 +580,497 @@ describe('independent inter-session communication channel', () => {
     expect(fake.steers[1]!.interSession).toBeUndefined()
 
     fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('delivers unlimited completion reports by default, pauses when a finite cap is configured, and resumes when cleared', async () => {
+    const { sessions, fake, startedSessions } = setup(false)
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    await sessions.prompt(caller.id, [{ type: 'text', text: 'Coordinate many reports' }])
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+
+    // Default reports: null delivers > 10 consecutive reports without pausing.
+    for (let i = 1; i <= 12; i++) {
+      const ok = await sessions.deliverBotReport(caller.id, `Report ${i}`, {
+        sessionId: `child-${i}`,
+        title: `Child ${i}`,
+        ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: i },
+      })
+      expect(ok).toBe(true)
+      await vi.waitFor(() => expect(fake.prompts).toHaveLength(1 + i))
+      fake.prompts[i]!.done.resolve({ stopReason: 'end_turn' })
+    }
+    const openDefault = await sessions.open(caller.id)
+    expect(
+      openDefault.entries.filter((e) => e.kind === 'notice' && e.cause === 'reports_paused'),
+    ).toHaveLength(0)
+
+    // Configuring an explicit finite cap pauses the next report with one notice and drops later ones.
+    startedSessions.reports = 12
+    const pausedFirst = await sessions.deliverBotReport(caller.id, 'Report 13', {
+      sessionId: 'child-13',
+      title: 'Child 13',
+      ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: 13 },
+    })
+    expect(pausedFirst).toBe(false)
+    const pausedSecond = await sessions.deliverBotReport(caller.id, 'Report 14', {
+      sessionId: 'child-14',
+      title: 'Child 14',
+      ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: 14 },
+    })
+    expect(pausedSecond).toBe(false)
+    const openPaused = await sessions.open(caller.id)
+    expect(
+      openPaused.entries.filter((e) => e.kind === 'notice' && e.cause === 'reports_paused'),
+    ).toHaveLength(1)
+
+    // Clearing the cap back to null lifts the pause immediately so subsequent reports flow again.
+    startedSessions.reports = null
+    const resumed = await sessions.deliverBotReport(caller.id, 'Report 15', {
+      sessionId: 'child-15',
+      title: 'Child 15',
+      ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: 15 },
+    })
+    expect(resumed).toBe(true)
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(14))
+    fake.prompts[13]!.done.resolve({ stopReason: 'end_turn' })
+  })
+})
+
+function pendingPatchesFor(
+  batches: readonly PatchBatch[],
+  sessionId: string,
+): PendingInterSessionTask[][] {
+  const out: PendingInterSessionTask[][] = []
+  for (const batch of batches) {
+    if (batch.sessionId !== sessionId) continue
+    for (const patch of batch.patches) {
+      if (patch.op === 'session.update' && patch.changes.pendingInterSession !== undefined) {
+        out.push(patch.changes.pendingInterSession)
+      }
+    }
+  }
+  return out
+}
+
+describe('read-only pendingInterSession exposure & live sync (#5015)', () => {
+  it('exposes FIFO pendingInterSession tasks in snapshots and live patches separately from user queue, and drains them in order', async () => {
+    const { sessions, fake, patchBatches } = setup(false)
+    await sessions.load()
+
+    const caller = await sessions.create({
+      agentId: 'codex',
+      projectPath: '/repo',
+      title: 'Main Session',
+    })
+    const childId = await sessions.startFromTool(caller.id, {
+      prompt: 'Task 0: running now',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    sessions.watch(childId, 'port-1')
+
+    // User queues a separate editable message in the child session.
+    await sessions.queue(childId, [{ type: 'text', text: 'User editable draft' }])
+
+    // Main session dispatches two follow-up tasks while child is still executing Task 0.
+    const d1 = await sessions.sendFromTool(
+      childId,
+      'Task 1: add protocol tests',
+      { sessionId: caller.id, title: 'Main Session', report: false },
+      false,
+    )
+    const d2 = await sessions.sendFromTool(
+      childId,
+      'Task 2: verify locales\nwith multiline text',
+      { sessionId: caller.id, title: 'Main Session', report: false },
+      false,
+    )
+    expect(d1).toEqual({ delivered: 'queued' })
+    expect(d2).toEqual({ delivered: 'queued' })
+
+    // Snapshot exposes both waiting tasks in FIFO order without mixing them into session.queue.
+    const snapQueued = await sessions.open(childId)
+    expect(snapQueued.session.queue).toHaveLength(1)
+    expect(snapQueued.session.queue[0]!.content[0]).toEqual({
+      type: 'text',
+      text: 'User editable draft',
+    })
+    expect(snapQueued.session.pendingInterSession).toHaveLength(2)
+    expect(snapQueued.session.pendingInterSession![0]).toMatchObject({
+      order: 1,
+      summary: 'Task 1: add protocol tests',
+      sourceLabel: 'Main Session',
+      sourceSessionId: caller.id,
+    })
+    expect(snapQueued.session.pendingInterSession![1]).toMatchObject({
+      order: 2,
+      summary: 'Task 2: verify locales with multiline text',
+      sourceLabel: 'Main Session',
+      sourceSessionId: caller.id,
+    })
+    expect(typeof snapQueued.session.pendingInterSession![0]!.enqueuedAt).toBe('number')
+
+    // Live patches emitted the pending queue updates.
+    await vi.waitFor(() => {
+      const updates = pendingPatchesFor(patchBatches, childId)
+      expect(updates.length).toBeGreaterThanOrEqual(1)
+      expect(updates.at(-1)).toHaveLength(2)
+    })
+
+    // Finishing Task 0 dequeues Task 1 (FIFO), renumbers Task 2 to order 1, and leaves user queue intact.
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    expect(fake.prompts[1]!.text).toBe('Task 1: add protocol tests')
+
+    const snapAfterFirst = await sessions.open(childId)
+    expect(snapAfterFirst.session.pendingInterSession).toHaveLength(1)
+    expect(snapAfterFirst.session.pendingInterSession![0]).toMatchObject({
+      order: 1,
+      summary: 'Task 2: verify locales with multiline text',
+    })
+    expect(snapAfterFirst.session.queue).toHaveLength(1)
+
+    // Finishing Task 1 dequeues Task 2 and clears pendingInterSession to empty.
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(3))
+    expect(fake.prompts[2]!.text).toBe('Task 2: verify locales\nwith multiline text')
+
+    const snapAfterSecond = await sessions.open(childId)
+    expect(snapAfterSecond.session.pendingInterSession).toEqual([])
+    await vi.waitFor(() => {
+      const updates = pendingPatchesFor(patchBatches, childId)
+      expect(updates.at(-1)).toEqual([])
+    })
+
+    // Finishing Task 2 finally drains the user's own queued draft.
+    fake.prompts[2]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(4))
+    expect(fake.prompts[3]!.text).toBe('User editable draft')
+    fake.prompts[3]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('clears pendingInterSession and emits a live patch when stopFromTool stops the child session', async () => {
+    const { sessions, fake, patchBatches } = setup(false)
+    await sessions.load()
+
+    const caller = await sessions.create({
+      agentId: 'codex',
+      projectPath: '/repo',
+      title: 'Coordinator',
+    })
+    const childId = await sessions.startFromTool(caller.id, {
+      prompt: 'Long running task',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    sessions.watch(childId, 'port-1')
+
+    await sessions.sendFromTool(
+      childId,
+      'Queued follow-up 1',
+      { sessionId: caller.id, title: 'Coordinator', report: false },
+      false,
+    )
+    await sessions.sendFromTool(
+      childId,
+      'Queued follow-up 2',
+      { sessionId: caller.id, title: 'Coordinator', report: false },
+      false,
+    )
+    expect((await sessions.open(childId)).session.pendingInterSession).toHaveLength(2)
+
+    await sessions.stopFromTool(childId)
+    expect(sessions.pendingInterSessionOf(childId)).toEqual([])
+    expect((await sessions.open(childId)).session.pendingInterSession).toEqual([])
+    await vi.waitFor(() => {
+      const updates = pendingPatchesFor(patchBatches, childId)
+      expect(updates.at(-1)).toEqual([])
+    })
+  })
+
+  it('does not expose child completion reports in SessionView.pendingInterSession', async () => {
+    const { sessions, fake, patchBatches } = setup(true)
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    await sessions.prompt(caller.id, [{ type: 'text', text: 'Main turn' }])
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    sessions.watch(caller.id, 'port-1')
+
+    fake.setSteerOutcome('promptRequired')
+    await sessions.startFromTool(caller.id, {
+      prompt: 'Child work',
+      options: {},
+      report: true,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+
+    await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
+    expect(sessions.pendingInterSessionOf(caller.id)).toHaveLength(1)
+
+    const callerSnap = await sessions.open(caller.id)
+    expect(callerSnap.session.pendingInterSession ?? []).toEqual([])
+    expect(pendingPatchesFor(patchBatches, caller.id)).toEqual([])
+
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(3))
+    fake.prompts[2]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('restores persisted pendingInterSession tasks in stored snapshots after reload', async () => {
+    const first = setup(false)
+    await first.sessions.load()
+
+    const caller = await first.sessions.create({
+      agentId: 'codex',
+      projectPath: '/repo',
+      title: 'Parent Session',
+    })
+    const childId = await first.sessions.startFromTool(caller.id, {
+      prompt: 'Active task',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(first.fake.prompts).toHaveLength(1))
+
+    await first.sessions.sendFromTool(
+      childId,
+      'Persisted queued task',
+      { sessionId: caller.id, title: 'Parent Session', report: false },
+      false,
+    )
+    expect((await first.sessions.open(childId)).session.pendingInterSession).toHaveLength(1)
+
+    await first.sessions.close(childId)
+    await first.file.flush()
+    first.sessions.shutdown()
+
+    const second = setup(false)
+    await second.sessions.load()
+    const reloaded = await second.sessions.snapshot(childId)
+    expect(reloaded.session.pendingInterSession).toHaveLength(1)
+    expect(reloaded.session.pendingInterSession![0]).toMatchObject({
+      order: 1,
+      summary: 'Persisted queued task',
+      sourceLabel: 'Parent Session',
+      sourceSessionId: caller.id,
+    })
+  })
+
+  it('clears pendingInterSession via live patch when a deferred follow-up steers after compaction finishes', async () => {
+    const { sessions, fake, patchBatches } = setup(true)
+    await sessions.load()
+
+    const caller = await sessions.create({
+      agentId: 'codex',
+      projectPath: '/repo',
+      title: 'Main Session',
+    })
+    const childId = await sessions.startFromTool(caller.id, {
+      prompt: 'Compacting task',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+    sessions.watch(childId, 'port-1')
+
+    const childTarget = fake.targets.get(fake.prompts[0]!.acpSessionId)!
+    childTarget.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: { kind: 'compaction', id: 'cmp-child', status: 'in_progress', summary: '' },
+        },
+      ],
+      effects: [],
+    })
+
+    const delivery = await sessions.sendFromTool(
+      childId,
+      'Follow-up deferred by compaction',
+      { sessionId: caller.id, title: 'Main Session', report: false },
+      false,
+    )
+    expect(delivery).toEqual({ delivered: 'queued' })
+    expect((await sessions.open(childId)).session.pendingInterSession).toHaveLength(1)
+
+    childTarget.apply({
+      patches: [
+        {
+          op: 'entry.update',
+          id: 'cmp-child',
+          changes: { status: 'completed', summary: 'Compacted' },
+        },
+      ],
+      effects: [],
+    })
+
+    await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
+    expect((await sessions.open(childId)).session.pendingInterSession).toEqual([])
+    await vi.waitFor(() => {
+      const updates = pendingPatchesFor(patchBatches, childId)
+      expect(updates.at(-1)).toEqual([])
+    })
+
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+  })
+})
+
+describe('user prompt priority over queued Bot subtask completion reports (#5475)', () => {
+  it('routes busy Bot work reports off session.queue, runs user prompts first, then coalesces pending reports', async () => {
+    const { sessions, fake } = setup(false)
+    await sessions.load()
+
+    const { sessionId: botMainId } = await sessions.createBotMainSession({
+      bot: {
+        id: 'bot-1',
+        name: 'Coordinator',
+        handle: 'coord',
+        description: '',
+        avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        grants: [],
+        limits: {
+          maxConcurrent: null,
+          maxDaily: null,
+          timeLimitMinutes: null,
+          maxUnattendedRounds: null,
+        },
+        paused: false,
+        mainSessionId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceDir: path.join(dir, 'bot-ws'),
+      workspaceScoped: false,
+      title: 'Main chat',
+      mode: 'default',
+    })
+
+    // Start an initial active turn in the Bot chat.
+    await sessions.queue(botMainId, [{ type: 'text', text: 'Dispatch subtasks' }])
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+
+    // Three consecutive Bot subtask completion reports arrive while the Bot is busy.
+    for (const idx of [1, 2, 3]) {
+      const res = await sessions.queue(
+        botMainId,
+        [{ type: 'text', text: `[Bot work report — 1 item finished]\n- [req-${idx}] Task ${idx}` }],
+        undefined,
+        undefined,
+        undefined,
+        {
+          kettu: true,
+          from: {
+            sessionId: `work-${idx}`,
+            title: `Task ${idx}`,
+            ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: idx },
+          },
+        },
+      )
+      expect(res.itemId).toBeNull()
+    }
+
+    // Reports sit in pendingInterSession without cluttering the user's composer queue.
+    expect(sessions.pendingInterSessionOf(botMainId)).toHaveLength(3)
+    expect((await sessions.open(botMainId)).session.queue).toEqual([])
+
+    // User sends a course-correction message while reports are backed up.
+    const queuedUser = await sessions.queue(botMainId, [
+      { type: 'text', text: 'Hold on, switch direction first' },
+    ])
+    expect(queuedUser.itemId).toBeTruthy()
+    expect((await sessions.open(botMainId)).session.queue).toHaveLength(1)
+
+    // Turn 1 ends -> the user's message MUST run before the backed-up completion reports.
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    expect(fake.prompts[1]!.text).toBe('Hold on, switch direction first')
+    expect(fake.prompts[1]!.interSession).toBeUndefined()
+    // All 3 subtask reports remain preserved and waiting for the follow-up turn.
+    expect(sessions.pendingInterSessionOf(botMainId)).toHaveLength(3)
+
+    // User's turn ends -> all 3 preserved reports coalesce into a single subsequent turn.
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(3))
+    expect(fake.prompts[2]!.interSession).toBe(true)
+    expect(fake.prompts[2]!.text).toContain('3 sessions you started have finished')
+    expect(fake.prompts[2]!.text).toContain('req-1')
+    expect(fake.prompts[2]!.text).toContain('req-2')
+    expect(fake.prompts[2]!.text).toContain('req-3')
+    expect(sessions.pendingInterSessionOf(botMainId)).toEqual([])
+    fake.prompts[2]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  it('holds completion report steering while a user prompt is queued on a steering agent, then delivers coalesced reports after the user turn', async () => {
+    const { sessions, fake } = setup(true)
+    await sessions.load()
+
+    const caller = await sessions.create({ agentId: 'codex', projectPath: '/repo' })
+    await sessions.prompt(caller.id, [{ type: 'text', text: 'Start turn 1' }])
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+
+    // User queues an explicit message while turn 1 is still running.
+    await sessions.queue(caller.id, [{ type: 'text', text: 'User priority instruction' }])
+    expect((await sessions.open(caller.id)).session.queue).toHaveLength(1)
+
+    // Two completion reports arrive while turn 1 runs and the user prompt is queued.
+    await sessions.queue(
+      caller.id,
+      [{ type: 'text', text: 'Subtask A done' }],
+      undefined,
+      undefined,
+      undefined,
+      {
+        kettu: true,
+        from: {
+          sessionId: 'child-a',
+          title: 'Subtask A',
+          ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: 10 },
+        },
+      },
+    )
+    await sessions.queue(
+      caller.id,
+      [{ type: 'text', text: 'Subtask B done' }],
+      undefined,
+      undefined,
+      undefined,
+      {
+        kettu: true,
+        from: {
+          sessionId: 'child-b',
+          title: 'Subtask B',
+          ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: 20 },
+        },
+      },
+    )
+
+    // Coalescing timer must NOT steer reports ahead of the waiting user prompt.
+    await new Promise((resolve) => setTimeout(resolve, 140))
+    expect(fake.steers).toHaveLength(0)
+    expect(sessions.pendingInterSessionOf(caller.id)).toHaveLength(2)
+
+    // Turn 1 ends -> user prompt runs next, keeping both reports buffered.
+    fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+    expect(fake.prompts[1]!.text).toBe('User priority instruction')
+    expect(sessions.pendingInterSessionOf(caller.id)).toHaveLength(2)
+
+    // User turn ends -> both reports coalesce into one follow-up turn.
+    fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+    await vi.waitFor(() => expect(fake.prompts).toHaveLength(3))
+    expect(fake.prompts[2]!.text).toContain('Subtask A done')
+    expect(fake.prompts[2]!.text).toContain('Subtask B done')
+    expect(sessions.pendingInterSessionOf(caller.id)).toEqual([])
+    fake.prompts[2]!.done.resolve({ stopReason: 'end_turn' })
   })
 })

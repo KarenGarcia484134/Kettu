@@ -2,11 +2,14 @@
 
 import { useCallback, useMemo } from 'react'
 import { create } from 'zustand'
+import type { ProviderImportLink } from '@shared/provider-links'
 import type {
   ModelProvider,
   ProviderBalance,
   ProviderCreateInput,
   ProviderPresetsState,
+  ProviderRefreshModelsInput,
+  ProviderRefreshModelsResult,
   ProviderSyncApplyInput,
   ProviderSyncModelsResult,
   ProviderTestInput,
@@ -32,13 +35,40 @@ export const EMPTY_HOST_PROVIDERS: HostProvidersState = {
   presets: null,
 }
 
+export interface PendingProviderImport {
+  nonce: number
+  draft: ProviderImportLink
+}
+
 interface ProvidersStore {
   byHost: Record<string, HostProvidersState>
+  /** Pending deep-link import targeting this computer's provider library. */
+  pendingImport: PendingProviderImport | null
 }
+
+let nextImportNonce = 1
 
 export const useProvidersStore = create<ProvidersStore>()(() => ({
   byHost: {},
+  pendingImport: null,
 }))
+
+export function queuePendingProviderImport(draft: ProviderImportLink): void {
+  const nonce = nextImportNonce++
+  useProvidersStore.setState({ pendingImport: { nonce, draft } })
+}
+
+export function clearPendingProviderImport(nonce?: number): void {
+  useProvidersStore.setState((s) => {
+    if (!s.pendingImport) return s
+    if (nonce !== undefined && s.pendingImport.nonce !== nonce) return s
+    return { pendingImport: null }
+  })
+}
+
+export function usePendingProviderImport(): PendingProviderImport | null {
+  return useProvidersStore((s) => s.pendingImport)
+}
 
 function hostKey(hostId: string | null): string {
   return hostId ?? ''
@@ -70,6 +100,26 @@ export function providerName(providerId: string, hostId: string | null = null): 
   return entry?.providers.find((p) => p.id === providerId)?.name ?? null
 }
 
+const PRESETS_REFRESH_THROTTLE_MS = 5 * 60_000
+const lastRemotePresetRefreshByHost = new Map<string, number>()
+
+function maybeRefreshRemotePresetsInBackground(scope: Pick<HostScope, 'hostId' | 'request'>): void {
+  const { hostId, request } = scope
+  const key = hostKey(hostId)
+  const now = Date.now()
+  const last = lastRemotePresetRefreshByHost.get(key) ?? 0
+  if (now - last < PRESETS_REFRESH_THROTTLE_MS) return
+  lastRemotePresetRefreshByHost.set(key, now)
+  void request('providers.presets', { refresh: true })
+    .then((presets) => {
+      patchHost(hostId, (prev) => {
+        if (prev.presets && prev.presets.sequence >= presets.sequence) return prev
+        return { ...prev, presets }
+      })
+    })
+    .catch(() => {})
+}
+
 /** 加载指定主机作用域下的模型服务商列表与内置预设清单。 */
 export async function loadHostProviders(
   scope: Pick<HostScope, 'hostId' | 'request'>,
@@ -93,18 +143,28 @@ export async function loadHostProviders(
     providers: providersRes.status === 'fulfilled' ? providersRes.value : prev.providers,
     presets: presetsRes.status === 'fulfilled' ? presetsRes.value : prev.presets,
   }))
+
+  maybeRefreshRemotePresetsInBackground(scope)
 }
 
 export function receiveProvidersChanged(hostId: string | null): void {
   const current = useProvidersStore.getState().byHost[hostKey(hostId)]
   if (!current?.loaded) return
-  const call =
+  const listCall =
     hostId === null
       ? host('providers.list', undefined)
       : hostAt(hostId, 'providers.list', undefined)
-  void call
-    .then((providers) => patchHost(hostId, (prev) => ({ ...prev, providers })))
-    .catch(() => {})
+  const presetsCall =
+    hostId === null
+      ? host('providers.presets', undefined)
+      : hostAt(hostId, 'providers.presets', undefined)
+  void Promise.allSettled([listCall, presetsCall]).then(([listRes, presetsRes]) => {
+    patchHost(hostId, (prev) => ({
+      ...prev,
+      providers: listRes.status === 'fulfilled' ? listRes.value : prev.providers,
+      presets: presetsRes.status === 'fulfilled' ? presetsRes.value : prev.presets,
+    }))
+  })
 }
 
 export function useHostProviders(hostId: string | null): HostProvidersState {
@@ -123,6 +183,7 @@ export interface ProvidersScopeActions {
   refreshBalance(providerId: string): Promise<ProviderBalance | null>
   syncModels(providerId: string): Promise<ProviderSyncModelsResult>
   applyModelSync(input: ProviderSyncApplyInput): Promise<ModelProvider>
+  refreshModels(input?: ProviderRefreshModelsInput): Promise<ProviderRefreshModelsResult>
 }
 
 export function useProvidersActions(): ProvidersScopeActions {
@@ -191,6 +252,16 @@ export function useProvidersActions(): ProvidersScopeActions {
           providers: upsertProvider(prev.providers, updated),
         }))
         return updated
+      },
+      refreshModels: async (input) => {
+        const result = await request('providers.refreshModels', input)
+        if (result.updatedIds.length > 0) {
+          const providers = await request('providers.list', undefined).catch(() => null)
+          if (providers) {
+            patchHost(hostId, (prev) => ({ ...prev, providers, loaded: true }))
+          }
+        }
+        return result
       },
     }),
     [hostId, request, refresh],

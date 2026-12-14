@@ -519,9 +519,22 @@ function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
 // SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
 const SQLITE_CORRUPT = 11
 const SQLITE_NOTADB = 26
+// SQLite PRAGMA auto_vacuum value for INCREMENTAL mode.
+const AUTO_VACUUM_INCREMENTAL = 2
+// Bounded pages moved per incremental_vacuum step so worker queries stay responsive.
+const INCREMENTAL_VACUUM_PAGES = 500
+// Steady-state write cadence before checking whether accumulated freelist pages should be reclaimed.
+const WRITE_RECLAIM_ROW_INTERVAL = 500
+const WRITE_RECLAIM_MIN_FREELIST = 64
 
 export type UsageDbStatus = 'ok' | 'created' | 'recovered' | 'newer' | 'unavailable'
 export type UsageDbLog = (level: 'info' | 'warn' | 'error', message: string) => void
+
+export interface UsageReclaimResult {
+  autoVacuum: number
+  before: number
+  after: number
+}
 
 /** Which source counts for each agent; an agent left out counts nothing. */
 export type SourceMap = Partial<Record<AgentId, UsageSource>>
@@ -731,6 +744,7 @@ export class UsageDb {
   private sql: Statements | null = null
   private appliedPrices = BUNDLED_PRICES
   private readonly priceFiles: PriceFiles
+  private writesSinceReclaim = 0
   status: UsageDbStatus = 'ok'
 
   private constructor(
@@ -779,6 +793,7 @@ export class UsageDb {
         if (this.status === 'ok') this.status = 'created'
       } else if (version < SCHEMA_VERSION) {
         this.upgrade(db, version)
+        this.reclaimDb(db)
       }
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;')
       db.exec('CREATE INDEX IF NOT EXISTS usage_by_time ON usage (at)')
@@ -889,6 +904,8 @@ export class UsageDb {
     const project = row.project ?? ''
     const cost = rowCost(row.cost)
     const reported = cost === null ? 0 : 1
+    // Avoid -0, which node:sqlite binds as REAL and STRICT INTEGER columns reject.
+    const delta = (value: number): number => (value === 0 ? 0 : sign * value)
     sql.addBucket.run(
       quarter,
       row.source,
@@ -897,14 +914,14 @@ export class UsageDb {
       project,
       reported,
       sign,
-      sign * row.input,
-      sign * row.output,
-      sign * (row.reasoning ?? 0),
-      sign * row.cacheRead,
-      sign * row.cacheWrite,
-      sign * row.cacheWrite1h,
-      sign * row.turn,
-      sign * (cost ?? 0),
+      delta(row.input),
+      delta(row.output),
+      delta(row.reasoning ?? 0),
+      delta(row.cacheRead),
+      delta(row.cacheWrite),
+      delta(row.cacheWrite1h),
+      delta(row.turn),
+      delta(cost ?? 0),
     )
     if (sign < 0) {
       sql.dropEmptyBucket.run(quarter, row.source, row.agentId, row.model, project, reported)
@@ -986,6 +1003,16 @@ export class UsageDb {
           )
         }
       })
+      if (changed > 0) {
+        this.writesSinceReclaim += changed
+        if (this.writesSinceReclaim >= WRITE_RECLAIM_ROW_INTERVAL) {
+          this.writesSinceReclaim = 0
+          const freelist = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0)
+          if (freelist >= WRITE_RECLAIM_MIN_FREELIST) {
+            this.reclaimDb(db)
+          }
+        }
+      }
       return changed
     }, 0)
   }
@@ -1232,31 +1259,75 @@ export class UsageDb {
   }
 
   /** Forgets an agent's imported rows and cursors, so the next scan reads its logs afresh. */
-  removeLogs(agentId: AgentId): void {
+  removeLogs(agentId: AgentId, includeAdded = !agentId.includes('~')): void {
     this.guard((sql, db) => {
+      let deleted = 0
       this.transaction(db, () => {
-        sql.deleteRows.run('log', agentId)
-        sql.deleteBuckets.run('log', agentId)
-        sql.deleteCursors.run(agentId)
-        // 主 reader（如 antigravity）一并清理其附加账号（antigravity~*）的日志与游标。
-        if (!agentId.includes('~')) {
+        deleted += Number(sql.deleteRows.run('log', agentId).changes ?? 0)
+        deleted += Number(sql.deleteBuckets.run('log', agentId).changes ?? 0)
+        deleted += Number(sql.deleteCursors.run(agentId).changes ?? 0)
+        // Shared base readers (e.g. antigravity) also clear their added instances' rows and cursors.
+        if (includeAdded && !agentId.includes('~')) {
           const prefix = `${agentId}~%`
-          sql.deleteRowsLike.run('log', prefix)
-          sql.deleteBucketsLike.run('log', prefix)
-          sql.deleteCursorsLike.run(prefix)
+          deleted += Number(sql.deleteRowsLike.run('log', prefix).changes ?? 0)
+          deleted += Number(sql.deleteBucketsLike.run('log', prefix).changes ?? 0)
+          deleted += Number(sql.deleteCursorsLike.run(prefix).changes ?? 0)
         }
       })
+      if (deleted > 0) this.reclaimDb(db)
     }, undefined)
   }
 
   /** Deletes Kettu's own record; the imported logs stay. */
   clearRecord(): void {
     this.guard((sql, db) => {
+      let deleted = 0
       this.transaction(db, () => {
-        sql.deleteSourceRows.run('kettu')
-        sql.deleteSourceBuckets.run('kettu')
+        deleted += Number(sql.deleteSourceRows.run('kettu').changes ?? 0)
+        deleted += Number(sql.deleteSourceBuckets.run('kettu').changes ?? 0)
       })
+      if (deleted > 0) this.reclaimDb(db)
     }, undefined)
+  }
+
+  /**
+   * Reclaims up to `pages` freelist pages incrementally when `auto_vacuum = INCREMENTAL` (2),
+   * returning the auto_vacuum mode and freelist page counts before and after.
+   */
+  reclaim(pages = INCREMENTAL_VACUUM_PAGES): UsageReclaimResult {
+    const noop: UsageReclaimResult = { autoVacuum: 0, before: 0, after: 0 }
+    return this.guard((_sql, db) => this.reclaimDb(db, pages), noop)
+  }
+
+  /** Runs a non-blocking passive WAL checkpoint so reclaimed pages can truncate on disk. */
+  checkpointPassive(): void {
+    this.guard((_sql, db) => {
+      db.exec('PRAGMA wal_checkpoint(PASSIVE)')
+    }, undefined)
+  }
+
+  /** Reads SQLite page and auto_vacuum metrics for diagnostics and tests. */
+  pragmas(): { autoVacuum: number; pageCount: number; freelistCount: number } {
+    return this.guard(
+      (_sql, db) => ({
+        autoVacuum: Number(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0),
+        pageCount: Number(db.prepare('PRAGMA page_count').get()?.page_count ?? 0),
+        freelistCount: Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0),
+      }),
+      { autoVacuum: 0, pageCount: 0, freelistCount: 0 },
+    )
+  }
+
+  private reclaimDb(db: DatabaseSync, pages = INCREMENTAL_VACUUM_PAGES): UsageReclaimResult {
+    const autoVacuum = Number(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0)
+    const before = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0)
+    if (autoVacuum !== AUTO_VACUUM_INCREMENTAL || before <= 0) {
+      return { autoVacuum, before, after: before }
+    }
+    const count = Math.max(1, Math.trunc(pages))
+    db.exec(`PRAGMA incremental_vacuum(${count})`)
+    const after = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0)
+    return { autoVacuum, before, after }
   }
 
   close(checkpoint = true): void {
@@ -1265,7 +1336,10 @@ export class UsageDb {
     this.sql = null
     if (!db) return
     try {
-      if (checkpoint) db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      if (checkpoint) {
+        this.reclaimDb(db)
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      }
     } finally {
       db.close()
     }

@@ -2,7 +2,14 @@
 // or project files and of the session's terminals, and links. Chips are only how the text looks;
 // the text is what is sent, with a ref for each terminal it mentions.
 
+import { findSessionMentionTokens, type SessionMentionRef } from '@shared/bot-session-mentions'
 import type { BotAvatar } from '@shared/bots'
+import {
+  matchAttachmentForMention,
+  minimalDisambiguatedPaths,
+  normalizeMentionPath,
+  type MentionAttachmentLike,
+} from '@shared/composer-mentions'
 import {
   githubIssueUrl,
   githubShortReferenceLinks,
@@ -71,6 +78,13 @@ export type Chip =
       quote: DraftQuote
       label: string
     }
+  | {
+      kind: 'session'
+      from: number
+      to: number
+      session: SessionMentionRef
+      label: string
+    }
 
 export interface ChipContext {
   /** Exclusive leading slash command names (matched only at position 0). */
@@ -81,6 +95,8 @@ export interface ChipContext {
   resolve: (token: string) => MentionTarget | null
   /** Resolves an inline quote token id (`[[quote:<id>]]`) in the composer draft, or null to leave text. */
   resolveQuote?: (id: string) => DraftQuote | null
+  /** Resolves an inline project session token id (`[[session:<id>]]`) in a Bot composer draft. */
+  resolveSession?: (id: string) => SessionMentionRef | null
   /** Current session `cwd` GitHub repository for resolving bare `#123` references; null keeps plain text. */
   githubRepo?: GitHubRepository | null
   /** All GitHub repositories in a multi-repo project so qualified `owner/repo#123` refs resolve even when `cwd` is a plain root folder. */
@@ -229,6 +245,20 @@ export function findChips(text: string, context: ChipContext): Chip[] {
       }
     }
   }
+  if (context.resolveSession) {
+    for (const session of findSessionMentionTokens(text, context.resolveSession)) {
+      if (!taken(session.from, session.to)) {
+        chips.push({ kind: 'session', ...session })
+      }
+    }
+  }
+  type MentionChip = {
+    from: number
+    to: number
+    label: string
+    lines: string | null
+  } & MentionTarget
+  const fileChips: { chip: MentionChip; fullPath: string }[] = []
   for (const match of text.matchAll(MENTION)) {
     const from = match.index + match[1]!.length
     const found = resolveMention(match[2]!, context.resolve)
@@ -247,7 +277,18 @@ export function findChips(text: string, context: ChipContext): Chip[] {
               ? name
               : `${name}/`
             : basename(name)
-    chips.push({ ...target, from, to, label, lines })
+    const chip: MentionChip = { ...target, from, to, label, lines }
+    if (chip.kind === 'file' || chip.kind === 'image') {
+      fileChips.push({ chip, fullPath: chip.path ?? name })
+    }
+    chips.push(chip)
+  }
+  if (fileChips.length >= 2) {
+    const labels = minimalDisambiguatedPaths(fileChips.map((entry) => entry.fullPath))
+    for (const { chip, fullPath } of fileChips) {
+      const disambiguated = labels.get(normalizeMentionPath(fullPath))
+      if (disambiguated) chip.label = disambiguated
+    }
   }
   for (const link of findLinks(text, context.githubRepo ?? null, context.githubRepos)) {
     if (!taken(link.from, link.to)) chips.push(link)
@@ -390,13 +431,7 @@ export type SurfaceRef =
  * written as, then against the project's files and folders by path.
  */
 export function mentionResolver(
-  attachments: readonly {
-    key: string
-    name: string
-    kind: string
-    status?: string
-    thumb?: string | null
-  }[],
+  attachments: readonly MentionAttachmentLike[],
   project: { files: ReadonlySet<string>; folders: ReadonlySet<string> } | null,
   surfaces: MentionSurfaces = NO_SURFACES,
   plugins: readonly PluginMentionRef[] = [],
@@ -405,14 +440,23 @@ export function mentionResolver(
   return (token) => {
     const surface = surfaceOf(token, surfaces)
     if (surface) return surface
-    const item = attachments.find(
-      (a) => a.kind !== 'text' && (mentionedAs(a) === token || a.name === token),
-    )
+    const item = matchAttachmentForMention(token, attachments)
     if (item) {
       const kind = item.kind === 'folder' ? 'folder' : item.kind === 'image' ? 'image' : 'file'
+      const normalized = normalizeMentionPath(token)
+      const path =
+        item.path !== undefined
+          ? normalizeMentionPath(item.path)
+          : project &&
+              (kind === 'folder'
+                ? project.folders.has(`${normalized}/`)
+                : project.files.has(normalized))
+            ? normalized
+            : undefined
       return {
         kind,
         attachmentKey: item.key,
+        ...(path !== undefined ? { path } : {}),
         thumb: item.thumb ?? null,
         missing: item.status === 'failed',
       }

@@ -1,12 +1,35 @@
-// A Pi session's options: its model, among the models of every provider pi is signed in to, and
-// its thinking level, among the levels its model takes. The ids and names are the ones Kettu's
-// stored sessions and remembered choices already hold.
+// A Pi session's options: its Kettu-managed permission mode, its model among the models of every
+// provider pi is signed in to, and its thinking level among the levels its model takes. The ids
+// and names are the ones Kettu's stored sessions and remembered choices already hold.
 
 import type { ModelProvider } from '@shared/agent-host'
 import type { ConfigOption } from '@shared/thread'
+import { t } from '../i18n'
 import type { PiModel } from './protocol'
 
-export const CONFIG = { model: 'model', level: 'thought_level' } as const
+export const CONFIG = { mode: 'mode', model: 'model', level: 'thought_level' } as const
+
+/** Kettu-managed permission modes for Pi, ordered to match Kettu's mode menu. */
+export const PI_MODES = ['default', 'accept-edits', 'auto', 'plan', 'full-access'] as const
+export type PiMode = (typeof PI_MODES)[number]
+
+/** Default permission mode for new interactive Pi sessions (matches Codex's auto-review tier). */
+export const DEFAULT_PI_MODE: PiMode = 'auto'
+
+export const PI_MODE_KEYS: Record<
+  PiMode,
+  'default' | 'acceptEdits' | 'auto' | 'plan' | 'fullAccess'
+> = {
+  default: 'default',
+  'accept-edits': 'acceptEdits',
+  auto: 'auto',
+  plan: 'plan',
+  'full-access': 'fullAccess',
+}
+
+export function isPiMode(value: string): value is PiMode {
+  return (PI_MODES as readonly string[]).includes(value)
+}
 
 // The models an extension reports are bounded, since the extension runs in the agent.
 const MAX_SCOPE = 10_000
@@ -58,13 +81,15 @@ export function parseScope(text: string | undefined): ReadonlySet<string> | null
 export function modelProviders(models: readonly PiModel[]): ModelProvider[] {
   const counts = new Map<string, number>()
   for (const model of models) {
-    if (!model.provider || !model.id) continue
+    if (!model.provider || !model.id || model.provider.startsWith('kettu_')) continue
     counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1)
   }
   return [...counts].map(([id, count]) => ({ id, models: count }))
 }
 
 export interface Choices {
+  /** Active permission mode, or null when the Pi CLI is too old for Kettu's extension gate. */
+  mode?: PiMode | null
   model: PiModel | null
   level: string
   models: readonly PiModel[]
@@ -86,32 +111,54 @@ function groupByProvider(models: readonly PiModel[]): PiModel[] {
 
 export function configOptions(choices: Choices): ConfigOption[] {
   const options: ConfigOption[] = []
+  if (choices.mode !== undefined && choices.mode !== null) {
+    options.push({
+      id: CONFIG.mode,
+      name: t('pi.mode.name'),
+      description: t('pi.mode.description'),
+      category: 'mode',
+      type: 'select',
+      value: choices.mode,
+      choices: PI_MODES.map((mode) => ({
+        value: mode,
+        name: t(`pi.mode.${PI_MODE_KEYS[mode]}.name`),
+        description: t(`pi.mode.${PI_MODE_KEYS[mode]}.description`),
+      })),
+    })
+  }
   const current = choices.model ? modelValue(choices.model) : null
-  const listed = choices.models.filter((model) => model.provider && model.id)
+  const currentIsManaged = choices.model?.provider.startsWith('kettu_') === true
+  const listed = choices.models.filter(
+    (model) => model.provider && model.id && !model.provider.startsWith('kettu_'),
+  )
   if (listed.length > 0 || current) {
     const shown = listed.filter((model) => {
       const value = modelValue(model)
       return !choices.scope || choices.scope.has(value) || value === current
     })
-    // A model pi runs but no longer lists stays the session's, so the menu still names it.
-    const known = current === null || shown.some((model) => modelValue(model) === current)
+    // A native model pi runs but no longer lists stays in the menu; a Kettu-managed `kettu_*`
+    // model keeps its active `value` without adding a duplicate entry to the native choice list.
+    const known =
+      current === null || currentIsManaged || shown.some((model) => modelValue(model) === current)
     const ordered = known || !choices.model ? shown : [choices.model, ...shown]
     const models = groupByProvider(ordered)
-    const grouped = new Set(models.map((model) => model.provider).filter(Boolean)).size > 1
-    options.push({
-      id: CONFIG.model,
-      name: 'Model',
-      description: 'Select the model for this session',
-      category: 'model',
-      type: 'select',
-      value: current ?? modelValue(models[0]!),
-      choices: models.map((model) => ({
-        value: modelValue(model),
-        name: `${model.provider}/${model.name?.trim() || model.id}`,
-        modelId: model.id,
-        ...(grouped && model.provider ? { group: model.provider } : {}),
-      })),
-    })
+    if (models.length > 0 || current) {
+      const grouped = new Set(models.map((model) => model.provider).filter(Boolean)).size > 1
+      options.push({
+        id: CONFIG.model,
+        name: 'Model',
+        description: 'Select the model for this session',
+        category: 'model',
+        type: 'select',
+        value: current ?? modelValue(models[0]!),
+        choices: models.map((model) => ({
+          value: modelValue(model),
+          name: `${model.provider}/${model.name?.trim() || model.id}`,
+          modelId: model.id,
+          ...(grouped && model.provider ? { group: model.provider } : {}),
+        })),
+      })
+    }
   }
   const levels = choices.levels.includes(choices.level)
     ? choices.levels

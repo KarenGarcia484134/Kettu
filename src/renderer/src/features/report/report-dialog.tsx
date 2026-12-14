@@ -27,14 +27,20 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { toast } from '@renderer/components/ui/toast'
 import { recordAction } from '@renderer/lib/action-log'
-import { errorMessage, hostAt } from '@renderer/lib/host'
+import { errorLogSummary, errorMessage, hostAt } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { signIn, useAccountStore } from '@renderer/stores/account'
 import { agentName } from '@renderer/stores/agents'
 import { useHostCloudOff } from '@renderer/stores/host-scope'
 import { useOtherHost } from '@renderer/stores/hosts'
-import { closeReport, useReportStore, type ReportDialog as Opened } from '@renderer/stores/report'
+import {
+  closeReport,
+  isReportSaveOnly,
+  useReportStore,
+  type ReportDialog as Opened,
+} from '@renderer/stores/report'
+import { useWebHostStore } from '@renderer/stores/web-host'
 import { answerReportEntry, NOT_SUBMITTED, prepare, submit, type Bundle } from './report-flow'
 import { reportPrefill, type PrefillText } from './report-prefill'
 
@@ -44,7 +50,9 @@ type Prepared = Bundle & { key: string }
 
 /** The agent's draft of the description: on its way, in the box, or not to be had. */
 type Draft =
-  { state: 'writing' } | { state: 'written'; agent: string | null } | { state: 'unavailable' }
+  | { state: 'writing' }
+  | { state: 'written'; agent: string | null; fallbackFrom?: string | null }
+  | { state: 'unavailable' }
 
 /** Report a problem: what happened, the range, the extras, a look at the files, then save. */
 export function ReportDialog() {
@@ -100,10 +108,14 @@ function ReportForm({ dialog }: { dialog: Opened }) {
         if (!live || settled.current) return
         if (written.draft === null) return setDraft(null)
         setDescription(written.draft)
-        setDraft({ state: 'written', agent: written.agent })
+        setDraft({
+          state: 'written',
+          agent: written.agent,
+          fallbackFrom: written.fallbackFrom ?? null,
+        })
       },
       (e: unknown) => {
-        console.warn('No draft of the report', e)
+        console.warn(`No draft of the report: ${errorLogSummary(e)}`)
         if (!live || settled.current) return
         // With nothing filled in there is nothing to explain: the box is as it always was.
         setDraft(prefill === '' ? null : { state: 'unavailable' })
@@ -126,9 +138,19 @@ function ReportForm({ dialog }: { dialog: Opened }) {
   const local = dialog.hostId === null && !isWeb
   const signedIn = useAccountStore((s) => s.status?.state === 'signed-in')
   const signingIn = useAccountStore((s) => s.status?.state === 'signing-in')
+  const webHostAccount = useWebHostStore((s) => s.host?.account)
   // When the target host turned Kettu cloud off, reports are only saved: nothing goes to Kettu.
   const cloudOff = useHostCloudOff(dialog.hostId)
   const mustSignIn = local && !signedIn && !cloudOff
+  const webSaveOnly =
+    isWeb &&
+    isReportSaveOnly({
+      hostId: dialog.hostId,
+      isWeb,
+      cloudOff,
+      localSignedIn: signedIn,
+      webHostAccount,
+    })
   const latest = useRef<PreparedReport | null>(null)
   useEffect(() => {
     latest.current = prepared?.report ?? null
@@ -265,7 +287,12 @@ function ReportForm({ dialog }: { dialog: Opened }) {
                     : draft.state === 'unavailable'
                       ? t('draft.unavailable')
                       : draft.agent
-                        ? t('draft.written', { agent: draft.agent })
+                        ? draft.fallbackFrom
+                          ? t('draft.writtenFallback', {
+                              agent: draft.agent,
+                              from: draft.fallbackFrom,
+                            })
+                          : t('draft.written', { agent: draft.agent })
                         : t('draft.writtenPlain')}{' '}
                 </span>
               )}
@@ -345,7 +372,7 @@ function ReportForm({ dialog }: { dialog: Opened }) {
           {t('viewContents')}
         </Button>
         <span className="flex-1" />
-        {!cloudOff && (
+        {!cloudOff && !webSaveOnly && (
           <Button
             type="button"
             variant="outline"

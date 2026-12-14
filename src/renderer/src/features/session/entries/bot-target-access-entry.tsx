@@ -9,6 +9,7 @@ import {
   CancelCircleIcon,
   ComputerIcon,
   Folder01Icon,
+  FolderAddIcon,
   Tick02Icon,
   TickDouble02Icon,
 } from '@hugeicons/core-free-icons'
@@ -24,12 +25,15 @@ import {
 import type { BotTargetAccessEntry as Entry } from '@shared/thread'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { PermissionRequest } from '@renderer/components/affect/permission-request'
+import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
+import { containsActiveElement } from '@renderer/lib/protected-surface'
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { emitAppEvent } from '@renderer/app/events'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
-import { host } from '@renderer/lib/host'
+import { botHost, host } from '@renderer/lib/host'
 import { cn } from '@renderer/lib/utils'
 import { useBotsStore } from '@renderer/stores/bots'
+import { useResolvedHostLabel } from '@renderer/stores/hosts'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { revealWaiting } from './helpers'
 import { useAnswering } from './use-answering'
@@ -64,6 +68,8 @@ function BotTargetAccessCard({
   const { t } = useTranslation(['bots', 'session'])
   const { answering, error, away, send } = useAnswering(sessionId)
   const bot = useBotsStore((s) => s.byId[entry.botId])
+  const botHome = useBotsStore((s) => s.homes[entry.botId] ?? null) ?? botHost(entry.botId)
+  const hostName = useResolvedHostLabel(entry.hostId, entry.hostName, botHome)
   const card = useRef<HTMLDivElement>(null)
   const [hint, setHint] = useState(false)
 
@@ -122,8 +128,11 @@ function BotTargetAccessCard({
   }
 
   const busy = answering !== null || away
+  const registerOnly = entry.registerProjectOnly === true
+  const canPromoteProject =
+    entry.requestedFolder === true && entry.hostId === null && requested !== null
 
-  const submit = async (decision: BotTargetAccessDecision) => {
+  const submit = async (decision: BotTargetAccessDecision, registerProject = false) => {
     if (busy) return
     const projectMode: BotHostProjectMode =
       !requested && whole ? 'all_projects' : 'selected_projects'
@@ -132,171 +141,221 @@ function BotTargetAccessCard({
       setHint(true)
       return
     }
-    const focused = !!card.current?.contains(document.activeElement)
+    const focused = containsActiveElement(card.current)
     const sent = await send(decision, () =>
       host('sessions.answerBotTargetAccess', {
         sessionId,
         entryId: entry.id,
         decision,
-        ...(decision === 'decline' ? {} : { projectMode, projectPaths, level }),
+        ...(decision === 'decline'
+          ? {}
+          : {
+              projectMode,
+              projectPaths,
+              level,
+              ...(registerProject ? { registerProject: true } : {}),
+            }),
       }),
     )
     if (sent && focused) emitAppEvent({ kind: 'focus-composer' })
   }
 
-  const place = requested ? `${requested.name} · ${entry.hostName}` : entry.hostName
+  const place = requested ? `${requested.name} · ${hostName}` : hostName
   const levelWord = t(`bots:grants.levels.${level}`)
-  const action = !requested
-    ? t('bots:targetAccess.wantsHost')
-    : entry.requestedFolder
-      ? askedLevel === 'read'
-        ? t('bots:targetAccess.wantsReadFolder')
-        : t('bots:targetAccess.wantsWriteFolder')
-      : askedLevel === 'read'
-        ? t('bots:targetAccess.wantsRead')
-        : t('bots:targetAccess.wantsWrite')
+  const action = registerOnly
+    ? t('bots:targetAccess.wantsRegisterProject')
+    : !requested
+      ? t('bots:targetAccess.wantsHost')
+      : entry.requestedFolder
+        ? askedLevel === 'read'
+          ? t('bots:targetAccess.wantsReadFolder')
+          : t('bots:targetAccess.wantsWriteFolder')
+        : askedLevel === 'read'
+          ? t('bots:targetAccess.wantsRead')
+          : t('bots:targetAccess.wantsWrite')
 
   return (
     <div ref={card} data-entry-id={entry.id} className={cn('min-w-0', className)}>
-      <PermissionRequest
-        className="ks-permission ks-bot-access"
-        agent={{
-          name: entry.botName,
-          avatar: bot ? (
-            <BotAvatar avatar={bot.avatar} name={bot.name} botId={bot.id} size={20} />
-          ) : undefined,
-        }}
-        action={action}
-        target={levels.length > 1 ? place : `${place} · ${levelWord}`}
-        toolIcon={<Icon icon={requested ? Folder01Icon : ComputerIcon} size={12} />}
-        risk="risky"
-        reason={entry.reason || undefined}
-        scopes={['once']}
-        decision={null}
-        onDecisionChange={(next) => {
-          if (next) void submit(next.allow ? 'allow_once' : 'decline')
-        }}
-        revocable={false}
-        disabled={busy}
-        trailingActions={
-          <button
-            type="button"
-            className="ui-prc__btn ks-permission__always"
-            disabled={busy}
-            onClick={() => void submit('allow_permanent')}
-          >
-            <Icon icon={TickDouble02Icon} size={14} />
-            {t('bots:targetAccess.allowPermanent')}
-          </button>
-        }
-        labels={{
-          title: (name, what) => (
-            <Trans
-              t={t}
-              i18nKey="session:permission.card.title"
-              values={{ agent: name, action: what }}
-              components={{ b: <b dir="auto" /> }}
+      <ProtectedSurface surface="permission" scope="thread" elevated>
+        <PermissionRequest
+          className="ks-permission ks-bot-access"
+          agent={{
+            name: entry.botName,
+            avatar: bot ? (
+              <BotAvatar avatar={bot.avatar} name={bot.name} botId={bot.id} size={20} />
+            ) : undefined,
+          }}
+          action={action}
+          target={levels.length > 1 ? place : `${place} · ${levelWord}`}
+          toolIcon={
+            <Icon
+              icon={registerOnly ? FolderAddIcon : requested ? Folder01Icon : ComputerIcon}
+              size={12}
             />
-          ),
-          risk: () => t('bots:targetAccess.needsGrant'),
-          allow: () => (
-            <>
-              <Icon icon={Tick02Icon} size={14} />
-              {t('bots:targetAccess.allowOnce')}
-            </>
-          ),
-          deny: (
-            <>
-              <Icon icon={Cancel01Icon} size={14} />
-              {t('bots:targetAccess.decline')}
-            </>
-          ),
-        }}
-      >
-        {(levels.length > 1 || !requested) && (
-          <div className="ks-bot-access__body">
-            {!requested && (
-              <div className="ks-bot-access__picks">
-                <label className="ks-bot-access__pick">
-                  <Checkbox
-                    checked={whole}
+          }
+          risk="risky"
+          reason={entry.reason || undefined}
+          scopes={['once']}
+          decision={null}
+          onDecisionChange={(next) => {
+            if (!next) return
+            if (!next.allow) {
+              void submit('decline')
+              return
+            }
+            if (registerOnly) {
+              void submit('allow_permanent', true)
+              return
+            }
+            void submit('allow_once')
+          }}
+          revocable={false}
+          disabled={busy}
+          trailingActions={
+            registerOnly ? undefined : (
+              <>
+                <button
+                  type="button"
+                  className="ui-prc__btn ks-permission__always"
+                  disabled={busy}
+                  onClick={() => void submit('allow_permanent')}
+                >
+                  <Icon icon={TickDouble02Icon} size={14} />
+                  {canPromoteProject
+                    ? t('bots:targetAccess.allowFolderPermanent')
+                    : t('bots:targetAccess.allowPermanent')}
+                </button>
+                {canPromoteProject && (
+                  <button
+                    type="button"
+                    className="ui-prc__btn ks-permission__always"
                     disabled={busy}
-                    onCheckedChange={(checked) => {
-                      setHint(false)
-                      setWhole(checked === true)
-                    }}
-                  />
-                  <Icon icon={ComputerIcon} size={14} />
-                  <span>{t('bots:grants.wholeComputer')}</span>
-                  <small>{t('bots:grants.wholeComputerHint')}</small>
-                </label>
-                {!whole &&
-                  entry.availableProjects.map((proj) => {
-                    const key = normalizeBotProjectPath(proj.path, entry.platform)
-                    const granted = existingKeys.has(key)
-                    return (
-                      <label key={proj.path} className="ks-bot-access__pick" title={proj.path}>
-                        <Checkbox
-                          checked={granted || selectedKeys.has(key)}
-                          disabled={busy || granted}
-                          onCheckedChange={() => toggleProject(proj.path)}
-                        />
-                        <Icon icon={Folder01Icon} size={14} />
-                        <span>{proj.name}</span>
-                        {granted && <small>{t('bots:grants.added')}</small>}
-                      </label>
-                    )
-                  })}
-              </div>
-            )}
-            {levels.length > 1 && (
-              <div className="ks-bot-access__level">
-                <span>{t('bots:targetAccess.levelOf')}</span>
-                <Dropdown
-                  align="start"
-                  items={levels.map((option) => ({
-                    label: t(`bots:grants.levels.${option}`),
-                    checked: option === level,
-                    onSelect: () => setLevel(option),
-                  }))}
-                  trigger={({ open, toggle }) => (
-                    <button
-                      type="button"
-                      className="ks-bot-access__levelbtn"
-                      aria-haspopup="menu"
-                      aria-expanded={open}
-                      aria-label={t('bots:targetAccess.levelOf')}
+                    onClick={() => void submit('allow_permanent', true)}
+                  >
+                    <Icon icon={FolderAddIcon} size={14} />
+                    {t('bots:targetAccess.addAsProjectAndAllow')}
+                  </button>
+                )}
+              </>
+            )
+          }
+          labels={{
+            title: (name, what) => (
+              <Trans
+                t={t}
+                i18nKey="session:permission.card.title"
+                values={{ agent: name, action: what }}
+                components={{ b: <b dir="auto" /> }}
+              />
+            ),
+            risk: () => t('bots:targetAccess.needsGrant'),
+            allow: () =>
+              registerOnly ? (
+                <>
+                  <Icon icon={FolderAddIcon} size={14} />
+                  {t('bots:targetAccess.addAsProjectAndAllow')}
+                </>
+              ) : (
+                <>
+                  <Icon icon={Tick02Icon} size={14} />
+                  {t('bots:targetAccess.allowOnce')}
+                </>
+              ),
+            deny: (
+              <>
+                <Icon icon={Cancel01Icon} size={14} />
+                {t('bots:targetAccess.decline')}
+              </>
+            ),
+          }}
+        >
+          {(levels.length > 1 || !requested) && (
+            <div className="ks-bot-access__body">
+              {!requested && (
+                <div className="ks-bot-access__picks">
+                  <label className="ks-bot-access__pick">
+                    <Checkbox
+                      checked={whole}
                       disabled={busy}
-                      onClick={toggle}
-                    >
-                      {levelWord}
-                      <Icon icon={ArrowDown01Icon} size={12} />
-                    </button>
-                  )}
-                />
-              </div>
-            )}
-            {hint && <p className="ks-bot-access__hint">{t('bots:targetAccess.pickHint')}</p>}
-          </div>
+                      onCheckedChange={(checked) => {
+                        setHint(false)
+                        setWhole(checked === true)
+                      }}
+                    />
+                    <Icon icon={ComputerIcon} size={14} />
+                    <span>{t('bots:grants.wholeComputer')}</span>
+                    <small>{t('bots:grants.wholeComputerHint')}</small>
+                  </label>
+                  {!whole &&
+                    entry.availableProjects.map((proj) => {
+                      const key = normalizeBotProjectPath(proj.path, entry.platform)
+                      const granted = existingKeys.has(key)
+                      return (
+                        <label key={proj.path} className="ks-bot-access__pick" title={proj.path}>
+                          <Checkbox
+                            checked={granted || selectedKeys.has(key)}
+                            disabled={busy || granted}
+                            onCheckedChange={() => toggleProject(proj.path)}
+                          />
+                          <Icon icon={Folder01Icon} size={14} />
+                          <span>{proj.name}</span>
+                          {granted && <small>{t('bots:grants.added')}</small>}
+                        </label>
+                      )
+                    })}
+                </div>
+              )}
+              {levels.length > 1 && (
+                <div className="ks-bot-access__level">
+                  <span>{t('bots:targetAccess.levelOf')}</span>
+                  <Dropdown
+                    align="start"
+                    items={levels.map((option) => ({
+                      label: t(`bots:grants.levels.${option}`),
+                      checked: option === level,
+                      onSelect: () => setLevel(option),
+                    }))}
+                    trigger={({ open, toggle }) => (
+                      <button
+                        type="button"
+                        className="ks-bot-access__levelbtn"
+                        aria-haspopup="menu"
+                        aria-expanded={open}
+                        aria-label={t('bots:targetAccess.levelOf')}
+                        disabled={busy}
+                        onClick={toggle}
+                      >
+                        {levelWord}
+                        <Icon icon={ArrowDown01Icon} size={12} />
+                      </button>
+                    )}
+                  />
+                </div>
+              )}
+              {hint && <p className="ks-bot-access__hint">{t('bots:targetAccess.pickHint')}</p>}
+            </div>
+          )}
+        </PermissionRequest>
+        {error && (
+          <p role="alert" className="ks-card-error">
+            {error}
+          </p>
         )}
-      </PermissionRequest>
-      {error && (
-        <p role="alert" className="ks-card-error">
-          {error}
-        </p>
-      )}
+      </ProtectedSurface>
     </div>
   )
 }
 
 function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: string }) {
   const { t } = useTranslation('bots')
+  const botHome = useBotsStore((s) => s.homes[entry.botId] ?? null) ?? botHost(entry.botId)
+  const hostName = useResolvedHostLabel(entry.hostId, entry.hostName, botHome)
   const outcome = entry.outcome!
 
   if (outcome.decision === 'allow_once' || outcome.decision === 'allow_permanent') {
     const names =
       outcome.projectMode === 'all_projects'
-        ? `${entry.hostName} · ${t('targetAccess.wholeComputer')}`
+        ? `${hostName} · ${t('targetAccess.wholeComputer')}`
         : outcome.projectPaths
             .map((path) => {
               const key = normalizeBotProjectPath(path, entry.platform)
@@ -323,7 +382,9 @@ function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: s
             t={t}
             i18nKey={
               outcome.decision === 'allow_permanent'
-                ? 'targetAccess.addedLine'
+                ? outcome.promotedProject
+                  ? 'targetAccess.promotedLine'
+                  : 'targetAccess.addedLine'
                 : 'targetAccess.onceLine'
             }
             values={{ name: names, level }}
@@ -336,10 +397,10 @@ function BotTargetAccessLine({ entry, className }: { entry: Entry; className?: s
 
   const text =
     outcome.decision === 'decline'
-      ? t('targetAccess.notDoneDeclined', { host: entry.hostName })
+      ? t('targetAccess.notDoneDeclined', { host: hostName })
       : outcome.decision === 'expired'
-        ? t('targetAccess.notDoneExpired', { host: entry.hostName })
-        : t('targetAccess.notDoneEnded', { host: entry.hostName })
+        ? t('targetAccess.notDoneExpired', { host: hostName })
+        : t('targetAccess.notDoneEnded', { host: hostName })
   return (
     <div data-entry-id={entry.id} className={cn('ks-botevent', className)}>
       <Icon icon={CancelCircleIcon} size={14} />

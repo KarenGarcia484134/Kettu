@@ -1,12 +1,17 @@
 import { Wifi01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
-import { isWeb } from '@renderer/lib/platform'
+import { isMac, isWeb, isWindows } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
-import { useRemoteDataServicesStore } from '@renderer/stores/remote-data-services'
+import {
+  isRemoteDataReadOnly,
+  remoteDataScopeKey,
+  useRemoteDataServicesStore,
+} from '@renderer/stores/remote-data-services'
 import { openSettingsItem } from '@renderer/stores/view'
 import type { GroupDef, RowDef, SectionDef } from './model'
 import { DevicePage } from './remote-device'
+import { RemoteDesktopManageRow } from './remote-desktop-row'
 import { DirectPortField, FoundAddresses, OwnAddresses } from './remote-direct'
 import {
   ActiveUserForwardsRow,
@@ -14,11 +19,14 @@ import {
   InboxDirRow,
   InboxMinFreeRow,
   InboxRecentRow,
+  LanForwardsToggleRow,
   PortDiscoveryRow,
   RemoteDataReadOnlyNote,
   UserForwardsToggleRow,
 } from './remote-data-section'
 import { DirectSwitch, DirectWebSwitch, DiscoverableSwitch } from './remote-relay'
+import { DevicesCliGuide } from './remote-cli-guide'
+import { useWebRemoteAdmin } from './remote-web-admin'
 import { RelayCard, RelayNote } from './remote-relay-choice'
 import { relayInUse } from './relay-text'
 import {
@@ -48,15 +56,27 @@ export function useRemoteSection(): SectionDef {
   const onHost = useHostContext()
   const { hostId, useSettingsStore, useRemoteStore } = useHostScope()
   const readOnly = isWeb || hostId !== null
+  const remoteDataControl = useHostHas('remoteDataControl') === true
+  const dataReadOnly = isRemoteDataReadOnly(isWeb, hostId, remoteDataControl)
+  const dataScopeKey = remoteDataScopeKey(isWeb, hostId)
   const enabled = useSettingsStore((s) => s.settings.remote.enabled)
   const allowUserForwards = useSettingsStore((s) => s.settings.remote.allowUserForwards)
   const officialRelay = useSettingsStore((s) => s.settings.remote.relay)
   const ownRelayEnabled = useSettingsStore((s) => s.settings.remote.ownRelayEnabled)
-  const hasRecentInbox = useRemoteDataServicesStore((s) => (s.inbox?.recent.length ?? 0) > 0)
+  const hasRecentInbox = useRemoteDataServicesStore((s) => {
+    const scoped = s.byScope[dataScopeKey]?.inbox ?? (dataScopeKey === 'local' ? s.inbox : null)
+    return (scoped?.recent.length ?? 0) > 0
+  })
   const status = useRemoteStore((s) => s.status)
-  const isDaemon = useHostHas('remoteSwitch') === false
+  const remoteSwitch = useHostHas('remoteSwitch')
+  const isDaemon = remoteSwitch === false
+  const hostKindKnown = remoteSwitch !== null
   const remotePair = useHostHas('remotePair') === true
-  const canPair = !isWeb && (hostId === null || remotePair)
+  const webRemoteAdmin = useWebRemoteAdmin()
+  const canPair = (!isWeb && (hostId === null || remotePair)) || (webRemoteAdmin && remotePair)
+  const showPairCliGuide = !canPair && isDaemon
+  const discoverableReadOnly = hostId !== null || (isWeb && !webRemoteAdmin)
+  const hostName = onHost.host ?? ''
   const resettable = useHostHas('remoteReset')
   // Finding this computer and the relay are the account's, so self-hosted it shows neither.
   const cloudOff = useCloudOffHere()
@@ -77,6 +97,16 @@ export function useRemoteSection(): SectionDef {
     layout: 'custom',
     render: () => <RemoteSwitchRow />,
   }
+  const remoteDesktopRow: RowDef | null =
+    !readOnly && !isDaemon && (isMac || isWindows)
+      ? {
+          id: 'remote-desktop',
+          setting: 'remote.remote-desktop',
+          group: state,
+          layout: 'custom',
+          render: () => <RemoteDesktopManageRow />,
+        }
+      : null
   const base = {
     id: 'remote' as const,
     title: t('sections.remote'),
@@ -113,22 +143,25 @@ export function useRemoteSection(): SectionDef {
       render: () => <DeviceRow device={device} online={online.includes(device.id)} />,
       open: () => openSettingsItem('remote', device.id),
     })),
-    ...(canPair || devices.length === 0
+    ...(canPair || devices.length === 0 || showPairCliGuide
       ? [
           {
             id: 'add-device',
             setting: 'remote.add-device',
             group: list,
-            layout: devices.length === 0 ? ('custom' as const) : undefined,
-            searchOnly: devices.length > 0,
-            render: () => (devices.length === 0 ? <NoDevices /> : null),
+            layout: devices.length === 0 || showPairCliGuide ? ('custom' as const) : undefined,
+            searchOnly: devices.length > 0 && !showPairCliGuide,
+            render: () =>
+              devices.length === 0 ? <NoDevices /> : showPairCliGuide ? <DevicesCliGuide /> : null,
           } satisfies RowDef,
         ]
       : []),
   ]
   // Off, the devices are still listed to rename and remove; only adding one waits.
-  if (!enabled)
-    return { ...base, rows: devices.length > 0 ? [switchRow, ...deviceRows] : [switchRow] }
+  if (!enabled) {
+    const topRows = remoteDesktopRow ? [switchRow, remoteDesktopRow] : [switchRow]
+    return { ...base, rows: devices.length > 0 ? [...topRows, ...deviceRows] : topRows }
+  }
   const direct = group('direct', t('remote.direct.group'))
   // The card draws its rows itself, since the choice decides which rows follow it.
   const relayGroup = group('relay', t('remote.relay.group'), {
@@ -137,12 +170,29 @@ export function useRemoteSection(): SectionDef {
   })
   const tunnelsGroup = group('tunnels', t('remote.tunnels.group'), {
     description: t('remote.tunnels.description'),
+    note: dataReadOnly ? <RemoteDataReadOnlyNote /> : undefined,
   })
   const inboxGroup = group('inbox', t('remote.inbox.group'), {
     description: t('remote.inbox.description'),
-    note: readOnly ? <RemoteDataReadOnlyNote /> : undefined,
+    note: dataReadOnly ? <RemoteDataReadOnlyNote /> : undefined,
   })
-  const permissions = group('permissions', t('remote.groups.permissions'))
+  const permissions = group('permissions', t('remote.groups.permissions'), {
+    note:
+      discoverableReadOnly && hostKindKnown ? (
+        <GroupNote>
+          {t(
+            isWeb && isDaemon
+              ? hostName
+                ? 'remote.cliGuide.discoverableWeb'
+                : 'remote.cliGuide.discoverableWebGeneric'
+              : hostName
+                ? 'remote.cliGuide.discoverableHost'
+                : 'remote.cliGuide.discoverableHostGeneric',
+            { host: hostName },
+          )}
+        </GroupNote>
+      ) : undefined,
+  })
   const rows: RowDef[] = [
     switchRow,
     {
@@ -163,6 +213,7 @@ export function useRemoteSection(): SectionDef {
           } satisfies RowDef,
         ]
       : []),
+    ...(remoteDesktopRow ? [remoteDesktopRow] : []),
     ...deviceRows,
     {
       id: 'relay',
@@ -236,7 +287,18 @@ export function useRemoteSection(): SectionDef {
       layout: 'custom',
       render: () => <UserForwardsToggleRow />,
     },
-    ...(!readOnly && allowUserForwards
+    ...(allowUserForwards
+      ? [
+          {
+            id: 'allow-lan-forwards',
+            setting: 'remote.allow-lan-forwards',
+            group: tunnelsGroup,
+            layout: 'custom' as const,
+            render: () => <LanForwardsToggleRow />,
+          } satisfies RowDef,
+        ]
+      : []),
+    ...(!dataReadOnly && allowUserForwards
       ? [
           {
             id: 'user-forwards-active',
@@ -279,7 +341,7 @@ export function useRemoteSection(): SectionDef {
       layout: 'custom',
       render: () => <InboxMinFreeRow />,
     },
-    ...(!readOnly && hasRecentInbox
+    ...(!dataReadOnly && hasRecentInbox
       ? [
           {
             id: 'inbox-recent',

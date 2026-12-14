@@ -62,9 +62,17 @@ import {
 import { FilterMenu, type FilterGroup, type FilterValue } from "./filter-menu";
 import { SetupGuide, type SetupGroup } from "./setup-guide";
 import { CommandMenu, defaultGroups, type CommandGroup } from "./command-menu";
-import { applyPopoverLayout, applySubmenuLayout } from "../../lib/affect-popover";
+import {
+  activeElementInRoot,
+  applyPopoverLayout,
+  applySubmenuLayout,
+  deepActiveElement,
+  eventTargetsContainer,
+} from "../../lib/affect-popover";
 import { useBackLayer } from "@renderer/stores/back-layers";
+import { ThemeRegionBackground } from "@renderer/components/theme-region-background";
 import { armStopGuard } from "@renderer/features/session/composer/stop-guard";
+import { attachGlideFill, supportsFineHover } from "@renderer/lib/glide-fill";
 
 /*
  * App Shell – the frame every affectUI screen sits in, in a single file.
@@ -129,7 +137,7 @@ export const Flag = ({ code }: { code: "gb" | "de" | "fr" | "es" }) => (
   </svg>
 );
 
-export type ShellNavItem = { label: string; icon: IconSvgElement; /** Small number at the end, e.g. unread items */ count?: number; /** Your own mark at the row's end, in place of the count */ end?: ReactNode; /** The row's name for screen readers, when its end says more than the label */ ariaLabel?: string; /** Your own element around the row's button, e.g. a context menu whose trigger renders it */ wrap?: (row: ReactElement) => ReactNode };
+export type ShellNavItem = { label: string; icon: IconSvgElement; /** Small number at the end, e.g. unread items */ count?: number; /** Your own mark at the row's end, in place of the count */ end?: ReactNode; /** The row's name for screen readers, when its end says more than the label */ ariaLabel?: string; /** Skip shell navigation click when `wrap` handles clicks (e.g. a dropdown menu trigger) */ noNavigate?: boolean; /** Your own element around the row's button, e.g. a context menu whose trigger renders it */ wrap?: (row: ReactElement) => ReactNode };
 /** A labelled list under the menu – replaces Projects when given */
 export type ShellGroup = { label: string; items: ShellNavItem[]; /** Text shown while the list is empty */ empty?: string };
 
@@ -362,17 +370,37 @@ export function AppShell({
   const side = { default: 272, min: 220, max: 380, ...sidebarWidth };
   const pane = { default: 360, min: 280, max: 560, ...panelWidth };
   const [sideW, setSideWOwn] = useState(side.initial ?? side.default);
+  const liveSideW = useRef(sideW);
+  const [paneW, setPaneWOwn] = useState(pane.default);
+  const livePaneW = useRef(paneW);
+  const [paneOpen, setPaneOpen] = useState(defaultPanelOpen);
+  // Narrow (tablet, phone): the sidebar waits off screen and slides in as a drawer over the main area
+  const root = useRef<HTMLDivElement>(null);
+  const previewSideW = (width: number) => {
+    liveSideW.current = width;
+    root.current?.style.setProperty("--side-w", `${width}px`);
+  };
   const setSideW = (width: number) => {
+    previewSideW(width);
     setSideWOwn(width);
     onSidebarWidthChange?.(width);
   };
-  const [paneW, setPaneW] = useState(pane.default);
-  const [paneOpen, setPaneOpen] = useState(defaultPanelOpen);
-  // While an edge is dragged the columns follow the pointer directly, without their glide
-  const [resizing, setResizing] = useState(false);
-  // Narrow (tablet, phone): the sidebar waits off screen and slides in as a drawer over the main area
-  const root = useRef<HTMLDivElement>(null);
+  const previewPaneW = (width: number) => {
+    livePaneW.current = width;
+    root.current?.style.setProperty("--panel-w", `${width}px`);
+  };
+  const setPaneW = (width: number) => {
+    previewPaneW(width);
+    setPaneWOwn(width);
+  };
+  // While an edge is dragged, mark data-resizing directly on the shell root so toggling drag state
+  // does not re-render AppShell and downstream observers see the state transition synchronously.
+  const setResizing = (dragging: boolean) => {
+    root.current?.toggleAttribute("data-resizing", dragging);
+  };
   const sideRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
   const [narrow, setNarrow] = useState(false);
   const narrowNow = useRef(false);
   const [drawerOwn, setDrawerOwn] = useState(false);
@@ -662,7 +690,7 @@ export function AppShell({
     <div
       ref={root}
       className={["ui-as", "ui-as-app", className].filter(Boolean).join(" ")}
-      style={{ "--side-w": `${sideW}px`, "--panel-w": `${paneW}px` } as CSSProperties}
+      style={{ "--side-w": `${liveSideW.current}px`, "--panel-w": `${livePaneW.current}px` } as CSSProperties}
       data-collapsed={(collapsed && !narrow && !peek) || undefined}
       data-peek={(collapsed && !narrow && peek) || undefined}
       data-chrome={chrome}
@@ -670,7 +698,6 @@ export function AppShell({
       data-overlay={overlay ?? undefined}
       data-overlay-closing={overlayClosing || undefined}
       data-panel={panel ? (paneOpen ? "open" : "closed") : undefined}
-      data-resizing={resizing || undefined}
       data-header={header ? "" : undefined}
       data-layout={layout}
       onKeyDown={(e) => {
@@ -783,7 +810,8 @@ export function AppShell({
           </span>}
         </div>
       )}
-      <aside ref={sideRef} className="ui-as-side" data-rail={(collapsed && !narrow && !peek) || undefined} inert={sideHidden || overlay === "panel"}>
+      <aside ref={sideRef} data-kettu-region="sidebar" className="ui-as-side" data-rail={(collapsed && !narrow && !peek) || undefined} inert={sideHidden || overlay === "panel"}>
+        <ThemeRegionBackground region="sidebar" />
         {chrome === "mac" ? (
           <>
             <header className="ui-as-side__head" data-chrome="mac" data-has-actions={sidebarActions ? "" : undefined}>
@@ -819,11 +847,12 @@ export function AppShell({
                 <button
                   key={`${i}-${item.label}`}
                   type="button"
+                  data-kettu-slot="sidebar-item"
                   className="ui-as-side__item"
                   aria-current={active === item.label ? "page" : undefined}
                   aria-label={item.ariaLabel}
                   title={rail ? item.label : undefined}
-                  onClick={() => go(item.label)}
+                  onClick={item.noNavigate ? undefined : () => go(item.label)}
                 >
                   <Icon icon={item.icon} size={16} />
                   <span className="ui-as-side__text" title={item.label}>
@@ -838,12 +867,13 @@ export function AppShell({
           {list ? list : groups ? (
             groups.map((group, gi) => (
               <div key={`${gi}-${group.label}`} className="ui-as-side__group">
-                <span className="ui-as-side__label">{group.label}</span>
+                <span data-kettu-slot="sidebar-group" className="ui-as-side__label">{group.label}</span>
                 {group.items.length === 0 && group.empty && <span className="ui-as-side__empty">{group.empty}</span>}
                 {group.items.map((item, i) => (
                   <button
                     key={`${i}-${item.label}`}
                     type="button"
+                    data-kettu-slot="sidebar-item"
                     className="ui-as-side__item"
                     aria-current={active === item.label ? "page" : undefined}
                     title={rail ? item.label : undefined}
@@ -1042,16 +1072,41 @@ export function AppShell({
       </aside>
       {/* Drag handles on the edges of the main area – wide screens only; in the tab order after the sidebar and before the work area */}
       {!sideHidden && !narrow && !rail && (
-        <Resizer edge="left" label={labels?.resize ?? "Resize sidebar"} value={sideW} {...side} onChange={setSideW} onDrag={setResizing} root={root} onCollapse={onCollapsedChange && (() => setCollapsed(true))} />
+        <Resizer
+          edge="left"
+          label={labels?.resize ?? "Resize sidebar"}
+          value={sideW}
+          {...side}
+          otherCol={panel && paneOpen && !narrow ? paneW : 0}
+          onChange={setSideW}
+          onDrag={setResizing}
+          root={root}
+          sideRef={sideRef}
+          mainRef={mainRef}
+          panelRef={panelRef}
+          onCollapse={onCollapsedChange && (() => setCollapsed(true))}
+        />
       )}
-      <main className="ui-as-main" inert={!!overlay || overlayClosing}>
+      <main ref={mainRef} className="ui-as-main" inert={!!overlay || overlayClosing}>
         {children}
       </main>
       {panel && paneOpen && !narrow && (
-        <Resizer edge="right" label={`Resize ${panelTitle.toLowerCase()}`} value={paneW} {...pane} onChange={setPaneW} onDrag={setResizing} root={root} />
+        <Resizer
+          edge="right"
+          label={`Resize ${panelTitle.toLowerCase()}`}
+          value={paneW}
+          {...pane}
+          otherCol={sideW}
+          onChange={setPaneW}
+          onDrag={setResizing}
+          root={root}
+          sideRef={sideRef}
+          mainRef={mainRef}
+          panelRef={panelRef}
+        />
       )}
       {panel && (
-        <aside className="ui-as-panel" aria-label={panelTitle} inert={!paneOpen || overlay === "side"}>
+        <aside ref={panelRef} className="ui-as-panel" aria-label={panelTitle} inert={!paneOpen || overlay === "side"}>
           <header className="ui-as-panel__head">
             <span className="ui-as-panel__title" title={typeof (panelHeading ?? panelTitle) === "string" ? String(panelHeading ?? panelTitle) : undefined}>
                 {panelHeading ?? panelTitle}
@@ -1069,8 +1124,9 @@ export function AppShell({
 
 /**
  * The edge between the main area and a sidebar: drag it, use the arrow keys, or double-click it for the default width.
- * On hover the whole edge of the page darkens. The pointer's travel is divided by the app's scale, so a scaled-down
- * preview still follows the pointer exactly.
+ * On hover the whole edge of the page darkens. During pointer dragging it writes `grid-template-columns`, the adjacent
+ * column width, and the handle offset synchronously in `pointermove` without mutating custom properties on `.ui-as-app`
+ * or spamming `aria-valuenow`, eliminating extra-frame pipeline lag and per-frame accessibility / root invalidations.
  */
 function Resizer({
   edge,
@@ -1079,9 +1135,13 @@ function Resizer({
   default: initial,
   min,
   max,
+  otherCol,
   onChange,
   onDrag,
   root,
+  sideRef,
+  mainRef,
+  panelRef,
   onCollapse,
 }: {
   edge: "left" | "right";
@@ -1090,42 +1150,191 @@ function Resizer({
   default: number;
   min: number;
   max: number;
+  otherCol: number;
   onChange: (width: number) => void;
   onDrag: (dragging: boolean) => void;
   root: RefObject<HTMLDivElement | null>;
+  sideRef: RefObject<HTMLElement | null>;
+  mainRef: RefObject<HTMLElement | null>;
+  panelRef: RefObject<HTMLElement | null>;
   /** Dragged well past the minimum, the sidebar folds away */
   onCollapse?: () => void;
 }) {
-  const start = useRef<{ x: number; width: number; scale: number } | null>(null);
-  const [dragging, setDragging] = useState(false);
+  const elRef = useRef<HTMLDivElement>(null);
+  const start = useRef<{
+    x: number;
+    startWidth: number;
+    initialValue: number;
+    currentWidth: number;
+    moved: boolean;
+    scale: number;
+    appWidth: number;
+    otherCol: number;
+    isKettuFrame: boolean;
+    isFlat: boolean;
+  } | null>(null);
+  const restoreRaf = useRef(0);
+  const onDragRef = useRef(onDrag);
+  onDragRef.current = onDrag;
   const sign = edge === "left" ? 1 : -1;
+
+  const cancelRestore = () => {
+    if (restoreRaf.current !== 0) {
+      cancelAnimationFrame(restoreRaf.current);
+      restoreRaf.current = 0;
+    }
+  };
+
+  const clearDirectOverrides = (resizerEl: HTMLDivElement | null, deferTransitionRestore: boolean) => {
+    const app = root.current;
+    const sideEl = sideRef.current;
+    const mainEl = mainRef.current;
+    const panelEl = panelRef.current;
+
+    if (app) app.style.gridTemplateColumns = "";
+    if (edge === "left") {
+      if (sideEl) sideEl.style.width = "";
+      if (resizerEl) resizerEl.style.left = "";
+    } else {
+      if (panelEl) panelEl.style.width = "";
+      if (resizerEl) resizerEl.style.right = "";
+    }
+
+    const restoreTransitions = () => {
+      restoreRaf.current = 0;
+      if (app) app.style.transition = "";
+      if (sideEl) sideEl.style.transition = "";
+      if (mainEl) mainEl.style.transition = "";
+      if (panelEl) panelEl.style.transition = "";
+    };
+
+    cancelRestore();
+    if (deferTransitionRestore && typeof requestAnimationFrame === "function") {
+      restoreRaf.current = requestAnimationFrame(restoreTransitions);
+    } else {
+      restoreTransitions();
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      cancelRestore();
+      if (start.current) {
+        start.current = null;
+        elRef.current?.removeAttribute("data-dragging");
+        clearDirectOverrides(elRef.current, false);
+        onDragRef.current(false);
+      }
+    };
+  }, []);
+
   const down = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const el = root.current;
-    const scale = el && el.offsetWidth ? el.getBoundingClientRect().width / el.offsetWidth : 1;
-    start.current = { x: e.clientX, width: value, scale: scale || 1 };
+    const appWidth = el ? el.offsetWidth : 0;
+    const scale = appWidth > 0 && el ? el.getBoundingClientRect().width / appWidth : 1;
+    const isKettuFrame = Boolean(el && el.classList.contains("kettu-frame"));
+    const isFlat = Boolean(
+      el &&
+        (el.dataset.layout === "flat" ||
+          (el.dataset.layout !== "inset" && el.closest('[data-shell="flat"]'))),
+    );
+    const measuredOther = edge === "left" ? otherCol : (sideRef.current?.offsetWidth ?? otherCol);
+    // Match the medium-window cap in affect.css (`min(--side-w, max(220px, 100cqi - 440px))`) so
+    // dragging starts from the visible edge without a dead zone on medium-width windows.
+    const cap =
+      edge === "left" && isKettuFrame && appWidth > NARROW
+        ? Math.max(220, appWidth - 440)
+        : max;
+    const startWidth = edge === "left" ? Math.min(value, cap) : value;
+
+    cancelRestore();
+    start.current = {
+      x: e.clientX,
+      startWidth,
+      initialValue: value,
+      currentWidth: startWidth,
+      moved: false,
+      scale: scale || 1,
+      appWidth,
+      otherCol: measuredOther,
+      isKettuFrame,
+      isFlat,
+    };
+
+    if (el) el.style.transition = "none";
+    if (sideRef.current) sideRef.current.style.transition = "none";
+    if (mainRef.current) mainRef.current.style.transition = "none";
+    if (panelRef.current) panelRef.current.style.transition = "none";
+
+    e.currentTarget.setAttribute("data-dragging", "");
     e.currentTarget.setPointerCapture(e.pointerId);
     e.preventDefault();
-    setDragging(true);
     onDrag(true);
   };
   const move = (e: ReactPointerEvent<HTMLDivElement>) => {
     const s = start.current;
     if (!s) return;
-    const width = Math.round(s.width + ((e.clientX - s.x) / s.scale) * sign);
+    if (e.buttons === 0) {
+      up(e);
+      return;
+    }
+    const width = Math.round(s.startWidth + ((e.clientX - s.x) / s.scale) * sign);
     if (onCollapse && width < min / 2) {
+      const committed = s.currentWidth;
+      const moved = s.moved;
       start.current = null;
-      setDragging(false);
+      e.currentTarget.removeAttribute("data-dragging");
+      clearDirectOverrides(e.currentTarget, false);
       onDrag(false);
+      if (moved && committed !== s.initialValue) {
+        e.currentTarget.setAttribute("aria-valuenow", String(committed));
+        onChange(committed);
+      }
       onCollapse();
       return;
     }
-    onChange(clamp(width, min, max));
+    const clamped = clamp(width, min, max);
+    if (clamped === s.currentWidth) return;
+    s.moved = true;
+    s.currentWidth = clamped;
+
+    const app = root.current;
+    if (app) {
+      if (edge === "left") {
+        const effective =
+          s.isKettuFrame && s.appWidth > NARROW
+            ? Math.min(clamped, Math.max(220, s.appWidth - 440))
+            : clamped;
+        app.style.gridTemplateColumns = `${effective}px minmax(0, 1fr) ${s.otherCol}px`;
+        if (sideRef.current) sideRef.current.style.width = `${effective}px`;
+        e.currentTarget.style.left = `${effective - 6}px`;
+      } else {
+        app.style.gridTemplateColumns = `${s.otherCol}px minmax(0, 1fr) ${clamped}px`;
+        if (panelRef.current) {
+          panelRef.current.style.width = s.isFlat
+            ? `${clamped}px`
+            : `calc(${clamped}px - 1.5 * var(--frame-gap))`;
+        }
+        e.currentTarget.style.right = s.isFlat
+          ? `${clamped - 6}px`
+          : `calc(${clamped}px - var(--frame-gap) / 2 - 6px)`;
+      }
+    }
   };
-  const up = () => {
-    if (!start.current) return;
+  const up = (e?: ReactPointerEvent<HTMLDivElement>) => {
+    const s = start.current;
+    if (!s) return;
+    const finalWidth = s.currentWidth;
+    const moved = s.moved;
     start.current = null;
-    setDragging(false);
+    const handleEl = e?.currentTarget ?? elRef.current;
+    handleEl?.removeAttribute("data-dragging");
+    if (moved && finalWidth !== s.initialValue) {
+      handleEl?.setAttribute("aria-valuenow", String(finalWidth));
+      onChange(finalWidth);
+    }
+    clearDirectOverrides(handleEl, true);
     onDrag(false);
   };
   const key = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -1139,6 +1348,7 @@ function Resizer({
   };
   return (
     <div
+      ref={elRef}
       className="ui-as-resizer"
       data-edge={edge}
       role="separator"
@@ -1148,7 +1358,10 @@ function Resizer({
       aria-valuemin={min}
       aria-valuemax={max}
       tabIndex={0}
-      data-dragging={dragging || undefined}
+      onMouseDown={(e) => {
+        // Prevent pointer grabs from stealing focus out of the editor (which forces a full reflow).
+        if (e.button === 0) e.preventDefault();
+      }}
       onPointerDown={down}
       onPointerMove={move}
       onPointerUp={up}
@@ -1381,11 +1594,17 @@ export function Popover({
         update();
       });
     };
+    const rootNode = el.getRootNode();
+    const shadowRoot = typeof ShadowRoot !== "undefined" && rootNode instanceof ShadowRoot ? rootNode : null;
     const onScroll = (event: Event) => {
       const target = event.target;
       // Ignore scroll events from inside the popover (e.g. scrolling `.ui-as-menu__list`)
       if (target instanceof Node && el.contains(target)) return;
-      if (target === window || target === document || (target instanceof Node && target.contains(el))) {
+      if (
+        target === window ||
+        target === document ||
+        (target instanceof Node && (target.contains(el) || (shadowRoot !== null && target.contains(shadowRoot.host))))
+      ) {
         schedule();
       }
     };
@@ -1396,6 +1615,7 @@ export function Popover({
     };
     window.addEventListener("resize", schedule);
     window.addEventListener("scroll", onScroll, true);
+    shadowRoot?.addEventListener("scroll", onScroll, true);
     el.addEventListener("animationend", onAnimationEnd);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(schedule) : null;
     mo?.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-open", "hidden"] });
@@ -1404,6 +1624,7 @@ export function Popover({
       if (frame) window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", schedule);
       window.removeEventListener("scroll", onScroll, true);
+      shadowRoot?.removeEventListener("scroll", onScroll, true);
       el.removeEventListener("animationend", onAnimationEnd);
       mo?.disconnect();
     };
@@ -1416,7 +1637,7 @@ export function Popover({
     focusMenu(el.querySelector<HTMLElement>('[role="menu"]'));
     // However it closes (Escape, a pick, a form sent, the screen's own close): if the focus was inside, the trigger gets it back
     const anchor = el.parentElement;
-    let inside = el.contains(document.activeElement);
+    let inside = el.contains(activeElementInRoot(el));
     const into = () => (inside = true);
     const away = (e: FocusEvent) => (inside = !!e.relatedTarget && el.contains(e.relatedTarget as Node));
     el.addEventListener("focusin", into);
@@ -1434,14 +1655,14 @@ export function Popover({
     // The trigger: the anchor's first focusable element outside the popover
     const trigger = () => anchorTrigger(anchor ?? null);
     const down = (e: PointerEvent) => {
-      if (anchor && !anchor.contains(e.target as Node)) onClose();
+      if (anchor && !eventTargetsContainer(e, anchor)) onClose();
     };
     // Caught first (window, capture), so a screen's own Escape – e.g. closing a detail view – doesn't fire as well
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      const inside = anchor?.contains(document.activeElement);
+      const inside = anchor ? anchor.contains(activeElementInRoot(anchor)) : false;
       onClose();
       if (inside) trigger()?.focus({ preventScroll: true });
     };
@@ -1522,8 +1743,9 @@ function focusMenu(menu: HTMLElement | null) {
 function onMenuKey(e: ReactKeyboardEvent<HTMLDivElement>) {
   const menu = e.currentTarget;
   const items = menuItems(menu);
-  const at = items.indexOf(document.activeElement as HTMLElement);
-  const sub = (document.activeElement as HTMLElement | null)?.closest(".ui-as-menu__sub");
+  const active = activeElementInRoot(menu) as HTMLElement | null;
+  const at = active ? items.indexOf(active) : -1;
+  const sub = active?.closest(".ui-as-menu__sub");
   const parentSubpanel = menu.parentElement?.classList.contains("ui-as-menu__subpanel")
     ? menu.parentElement
     : null;
@@ -1564,10 +1786,60 @@ function onMenuKey(e: ReactKeyboardEvent<HTMLDivElement>) {
   }
 }
 
+/** Finds the direct `.ui-as-menu__sub` child of `list` containing `target`, if any. */
+function directSubmenuOf(list: HTMLElement, target: Element): Element | null {
+  let sub = target.closest(".ui-as-menu__sub");
+  while (sub && sub.parentElement !== list) {
+    sub = sub.parentElement?.closest(".ui-as-menu__sub") ?? null;
+  }
+  return sub;
+}
+
 /** List of actions or choices inside a popover */
-export function MenuList({ items, onPick }: { items: MenuItem[]; onPick: () => void }) {
+export function MenuList({
+  items,
+  onPick,
+  restOnChecked = false,
+}: {
+  items: MenuItem[];
+  onPick: () => void;
+  /** Keep the gliding fill resting on the checked item while nothing is pointed at. */
+  restOnChecked?: boolean;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || !supportsFineHover()) return;
+    return attachGlideFill(list, {
+      resolve: (target) => {
+        const sub = directSubmenuOf(list, target);
+        if (sub) {
+          // Keep the parent fill anchored on the submenu trigger while crossing the bridge or
+          // browsing a nested MenuList, which manages its own independent glide fill.
+          const trigger = sub.querySelector(":scope > .ui-as-menu__item");
+          return trigger && !trigger.matches(":disabled") ? trigger : null;
+        }
+        const row = target.closest(".ui-as-menu__item");
+        if (row && row.closest(".ui-as-menu__list") === list) {
+          return row.matches(":disabled") ? null : row;
+        }
+        if (target.closest(".ui-as-menu__heading, .ui-as-menu__empty")) return null;
+        return undefined;
+      },
+      ownsFill: restOnChecked
+        ? undefined
+        : (row) =>
+            row.matches('[aria-checked="true"]') && Boolean(list.closest(".k-select-anchor--full")),
+      rest: restOnChecked
+        ? () => list.querySelector(':scope > .ui-as-menu__item[aria-checked="true"]')
+        : undefined,
+      followFocus: true,
+    });
+  }, [restOnChecked]);
+
   return (
-    <div role="menu" className="ui-as-menu__list" onKeyDown={onMenuKey}>
+    <div ref={listRef} role="menu" className="ui-as-menu__list" onKeyDown={onMenuKey}>
       {items.length === 0 && <span className="ui-as-menu__empty">Nothing here yet</span>}
       {items.map((item, i) => {
         const face = (
@@ -1657,7 +1929,7 @@ const firstFocusable = (root: Element) =>
 /** After a pick the menu is gone – its trigger takes the focus back, unless the pick moved it somewhere (e.g. a rename field) */
 const refocus = (trigger: HTMLElement | null | undefined) =>
   window.setTimeout(() => {
-    const at = document.activeElement;
+    const at = deepActiveElement();
     if (trigger?.isConnected && (!at || at === document.body)) trigger.focus({ preventScroll: true });
   });
 
@@ -2083,15 +2355,15 @@ function ChatList({
   useEffect(() => {
     if (!menu) return;
     const away = (e: PointerEvent) => {
-      const t = e.target as Element;
-      if (!panel.current?.contains(t) && !t.closest?.(`[data-chat-menu="${CSS.escape(menu.id)}"]`)) setMenu(null);
+      const origin = (typeof e.composedPath === "function" ? e.composedPath()[0] : e.target) as Element | null;
+      if (!eventTargetsContainer(e, panel.current) && !origin?.closest?.(`[data-chat-menu="${CSS.escape(menu.id)}"]`)) setMenu(null);
     };
     // First in line, so the drawer around it stays open
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      if (panel.current?.contains(document.activeElement)) menuButton(menu.id)?.focus({ preventScroll: true });
+      if (panel.current?.contains(activeElementInRoot(panel.current))) menuButton(menu.id)?.focus({ preventScroll: true });
       setMenu(null);
     };
     const scroll = () => setMenu(null);
@@ -2819,9 +3091,9 @@ export const css = /* css */ `
   transition: grid-template-columns 420ms var(--ease);
 }
 .ui-as-app[data-panel="open"] { --panel-col: var(--panel-w, 360px); }
-/* Dragging an edge: the columns follow the pointer at once */
-.ui-as-app[data-resizing] { transition: none; cursor: col-resize; user-select: none; }
-.ui-as-app[data-resizing] :is(.ui-as-main, .ui-as-side, .ui-as-panel) { transition: none; }
+/* Dragging an edge: the columns follow the pointer at once without inherited properties that restyle the whole window */
+.ui-as-app[data-resizing] { transition: none; }
+.ui-as-app[data-resizing] > :is(.ui-as-main, .ui-as-side, .ui-as-panel) { transition: none; }
 
 /* ---------- Sidebar ---------- */
 
@@ -3470,6 +3742,8 @@ a.ui-as-side__item { text-decoration: none; cursor: pointer; }
 .ui-as-menu__title { display: block; padding: 6px 10px 4px; font-size: 12px; font-weight: 500; color: var(--faint); }
 .ui-as-menu__list {
   position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--hover);
   display: grid;
   align-content: start;
   flex: 1 1 auto;
@@ -3806,6 +4080,8 @@ a.ui-as-side__item { text-decoration: none; cursor: pointer; }
 .ui-as-app:is([data-layout="flat"], [data-shell="flat"] :not([data-layout="inset"])) > .ui-as-resizer[data-edge="right"]::after { left: 5px; }
 .ui-as-resizer:hover::after { opacity: 1; transition-delay: 100ms; }
 .ui-as-resizer:focus-visible::after, .ui-as-resizer[data-dragging]::after { opacity: 1; transition-delay: 0ms; }
+.ui-as-resizer[data-dragging] { z-index: 9999; }
+.ui-as-resizer[data-dragging]::before { content: ""; position: fixed; inset: 0; cursor: col-resize; user-select: none; }
 
 /* ---------- Work area on the right ---------- */
 

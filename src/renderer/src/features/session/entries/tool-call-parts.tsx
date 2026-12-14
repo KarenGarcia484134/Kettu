@@ -1,6 +1,8 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { hasToolDigest, type ToolEntry } from '@shared/thread'
+import { singleLineCommandPreview } from '@shared/command-preview'
+import { isBinaryMediaPlaceholder } from '@shared/media'
+import { entryTextLineage, hasToolDigest, type ToolEntry } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
 import { ToolCallSection } from '@renderer/components/affect/tool-call-card'
 import { Button } from '@renderer/components/ui/button'
@@ -56,7 +58,7 @@ export const ToolBody = memo(function ToolBody({
     }
   }, [needsFull, sessionId, entryId, attempt])
   const activeError = loadError?.attempt === attempt ? loadError.message : null
-  const media = useMemo(() => (entry ? toolMedia(entry) : []), [entry])
+  const media = useMemo(() => (entry ? toolMedia(entry, projectPath) : []), [entry, projectPath])
   const prefs = useThreadExpandPrefs()
   const revealNonce = useFindRevealNonce(sessionId, entryId)
   const full = entry ? shouldAutoExpandFull(toolCallStatus(entry.status), prefs) : false
@@ -84,6 +86,15 @@ export const ToolBody = memo(function ToolBody({
   const extracted = command ? extractCommandContent(entry.content, command) : null
   const output = extracted?.output ?? null
   const content = extracted ? extracted.rest : entry.content.map((item, index) => ({ item, index }))
+  const visibleContent =
+    entry.toolKind === 'read' &&
+    entry.status !== 'failed' &&
+    media.length > 0 &&
+    content.length === 1 &&
+    content[0]!.item.type === 'markdown' &&
+    isBinaryMediaPlaceholder(content[0]!.item.markdown)
+      ? []
+      : content
   const path = entry.locations[0]?.path
   return (
     <>
@@ -113,7 +124,7 @@ export const ToolBody = memo(function ToolBody({
           </ContextMenuContent>
         </ContextMenu>
       )}
-      {content.map(({ item: c, index }) => {
+      {visibleContent.map(({ item: c, index }) => {
         const block = (shown: typeof c) => (
           <ContentBlock
             key={index}
@@ -168,7 +179,7 @@ export function ToolSummary({
   note?: string
 }) {
   const stats = useDiffStats(entry.content)
-  const line = target.split('\n')[0]!
+  const line = singleLineCommandPreview(target)
   return (
     <span title={target}>
       <span className="ks-tool-target" data-search-body="">
@@ -205,6 +216,7 @@ export const ThoughtBody = memo(function ThoughtBody({
       entryId={entryId}
       markdown={entry.markdown}
       streaming={entry.streaming}
+      textLineage={entryTextLineage(entry)}
       maxHeight={180}
       defaultOpen={fullThought}
       resetKey={expandPrefsKey(prefs)}

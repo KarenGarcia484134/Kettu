@@ -253,6 +253,8 @@ export interface ModelLists {
   several: boolean
   /** The model the agent's Default stands for, whose row carries the Default tag. */
   defaultValue: string | null
+  /** Whether the main list comes from the user's explicit favorite models. */
+  hasFavorites: boolean
 }
 
 /**
@@ -265,14 +267,16 @@ export function modelLists(
   choices: Choices,
   current: string | undefined,
   kept: KeptModels = {},
+  limit: number = MAIN_MODELS,
 ): ModelLists {
+  const cap = Math.max(1, limit)
   const all = choices.filter((c) => !c.shownAs).map((c, i) => readModel(c, i))
   markOlder(all)
   const byValue = new Map(all.map((r) => [r.value, r]))
   const several = new Set(all.filter((r) => !r.isDefault).map((r) => r.provider)).size > 1
   const picked: ModelRead[] = []
   const take = (read: ModelRead | undefined) => {
-    if (read && picked.length < MAIN_MODELS && !picked.includes(read)) picked.push(read)
+    if (read && picked.length < cap && !picked.includes(read)) picked.push(read)
   }
   const favorites = (kept.pinned ?? []).flatMap((v) => byValue.get(v) ?? [])
   favorites.forEach(take)
@@ -301,7 +305,25 @@ export function modelLists(
     more: all.filter((r) => !main.includes(r)),
     several,
     defaultValue: shownAs && byValue.has(shownAs) ? shownAs : null,
+    hasFavorites: favorites.length > 0,
   }
+}
+
+/**
+ * Primary rows shown in a model menu before More models. When the user has pinned favorites,
+ * keeps all of them in their configured order and appends an unpinned active model as a temporary
+ * trailing row; in auto mode caps the primary list at `limit`.
+ */
+export function visibleMainModels(
+  lists: Pick<ModelLists, 'main' | 'extra' | 'hasFavorites'>,
+  limit: number = MAIN_MODELS,
+): { models: ModelRead[]; extra: ModelRead | null } {
+  const cap = Math.max(1, limit)
+  if (!lists.extra) return { models: lists.main, extra: null }
+  if (lists.hasFavorites) {
+    return { models: [...lists.main, lists.extra], extra: lists.extra }
+  }
+  return { models: [...lists.main.slice(0, cap - 1), lists.extra], extra: null }
 }
 
 /** The model a number key chooses among the main list's first four, for 1 to 4. */
@@ -385,4 +407,29 @@ export function defaultUses(read: ModelRead, all: readonly ModelRead[]): string 
   const id = read.choice.modelId
   if (!id) return null
   return all.find((r) => !r.isDefault && (r.choice.modelId ?? r.value) === id)?.name ?? id
+}
+
+/**
+ * Display name for a Model API provider model: prefers a provider/user-supplied display name
+ * distinct from its id, then the harness's official catalog name for the same model id when
+ * available, and otherwise keeps the raw model id as-is without inventing one.
+ */
+export function resolveProviderModelName(
+  modelId: string,
+  modelName: string | undefined,
+  officialModels: readonly ModelRead[] | undefined,
+): string {
+  const trimmedName = modelName?.trim()
+  if (trimmedName && trimmedName !== modelId) return trimmedName
+  if (officialModels && officialModels.length > 0) {
+    const key = modelId.trim().toLowerCase()
+    const match = officialModels.find(
+      (read) =>
+        !read.isDefault &&
+        (read.value.toLowerCase() === key ||
+          (read.choice.modelId && read.choice.modelId.toLowerCase() === key)),
+    )
+    if (match) return match.name
+  }
+  return modelId
 }

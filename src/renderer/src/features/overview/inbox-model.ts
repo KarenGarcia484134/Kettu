@@ -1,6 +1,11 @@
 // Request-to-row model, batch eligibility, and badge counting for the Overview Inbox.
 
 import type { SessionSummary } from '@shared/agent-host'
+import {
+  countBlockingHomeBadge,
+  formatHomeBadgeCount,
+  hasOwnBlockingTaskNeed,
+} from '@shared/home-inbox'
 import type {
   AgentId,
   PendingPermission,
@@ -12,8 +17,7 @@ import type {
 import type { TaskSummary, WorkflowSuggestion } from '@shared/workflow'
 import { relativePath } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import type { SessionNode } from '@renderer/stores/sessions'
-import { countByState, overviewRows, replyLine, type OverviewRow } from './model'
+import { replyLine, type OverviewRow, type OverviewRowsOptions } from './model'
 
 export type InboxRequestKind =
   'permission' | 'decision' | 'question' | 'plan' | 'form' | 'workflow' | 'access' | 'step' | 'task'
@@ -86,7 +90,6 @@ export type InboxRequestItem =
 
 export interface OverviewBadgeCounts {
   waiting: number
-  ready: number
 }
 
 export interface SettledOutcome {
@@ -124,6 +127,7 @@ export function isEntryWaiting(entry: ThreadEntry): boolean {
     case 'settings_change':
     case 'routine_change':
     case 'mcp_change':
+    case 'extension_change':
     case 'bot_change':
     case 'bot_target_access':
     case 'bot_ssh_access':
@@ -138,6 +142,8 @@ export function isEntryWaiting(entry: ThreadEntry): boolean {
       return entry.status === 'waiting'
     case 'decision':
       return entry.status === 'waiting'
+    case 'file_access':
+      return entry.source === 'tool' && entry.outcome === null
     default:
       return false
   }
@@ -532,6 +538,11 @@ function accessEntryMeta(
       return { requestKind: 'access', title: entry.appName, mono: false }
     case 'computer_setup':
       return { requestKind: 'access', title: fallback, mono: false }
+    case 'file_access': {
+      const first = entry.paths[0]
+      const name = first ? first.replace(/\/+$/, '').split('/').pop() || first : fallback
+      return { requestKind: 'access', title: name, mono: false }
+    }
     case 'control_ask':
       return {
         requestKind: 'step',
@@ -568,6 +579,13 @@ function accessEntryMeta(
       return {
         requestKind: 'access',
         title: entry.server?.name ?? fallback,
+        mono: false,
+      }
+    case 'extension_change':
+      return {
+        requestKind: 'access',
+        title:
+          entry.install?.title ?? (entry.items.map((item) => item.title).join(', ') || fallback),
         mono: false,
       }
     case 'bot_change':
@@ -649,51 +667,24 @@ export function hasOwnTaskNeed(
   task: TaskSummary,
   sessionsById?: Record<string, SessionSummary>,
 ): boolean {
-  if (task.archivedAt !== null || task.status !== 'running' || task.error || !task.needsYou) {
-    return false
-  }
-  if (task.needKinds && task.needKinds.length > 0) {
-    return task.needKinds.some((kind) => kind !== 'asking')
-  }
-  // Older hosts omit `needKinds`; avoid double-counting when a step session already reports waits.
-  if (sessionsById) {
-    const coveredByStep = task.steps.some(
-      (step) => step.sessionId !== null && (sessionsById[step.sessionId]?.permissionCount ?? 0) > 0,
-    )
-    if (coveredByStep) return false
-  }
-  return true
+  return hasOwnBlockingTaskNeed(task, sessionsById)
 }
 
 /**
- * Sidebar Overview badge counts across every connected host:
- * - `waiting`: individual pending requests on non-bot_work active sessions plus tasks waiting on
- *   human/review/blocked steps not already represented by a step session's `permissionCount`.
- * - `ready`: ready-to-deliver sessions and tasks (fallback when `waiting === 0`).
+ * Home sidebar badge count across all connected hosts: counts ONLY blocking items (`Needs you`).
+ * Non-blocking `agentInbox` messages and ready sessions never increment this count.
  */
 export function overviewBadgeCounts(
   tasks: Record<string, TaskSummary>,
   sessionsById: Record<string, SessionSummary>,
-  overviewTree: readonly SessionNode[],
-  escalatedWorkIds?: ReadonlySet<string>,
+  options?: OverviewRowsOptions,
 ): OverviewBadgeCounts {
-  let waiting = 0
-  for (const summary of Object.values(sessionsById)) {
-    if (summary.archivedAt !== null) continue
-    // Bot work sessions are read-only; escalated requests are counted on their Bot main chat.
-    if (summary.origin === 'bot_work') continue
-    if (summary.permissionCount > 0) waiting += summary.permissionCount
-  }
-  for (const task of Object.values(tasks)) {
-    if (hasOwnTaskNeed(task, sessionsById)) waiting += 1
-  }
-  const ready = countByState(overviewRows(tasks, overviewTree, escalatedWorkIds)).ready
-  return { waiting, ready }
+  return { waiting: countBlockingHomeBadge(tasks, sessionsById, options?.bots) }
 }
 
 /** Formats a sidebar badge count with a 99+ cap. */
 export function formatBadgeCount(count: number): string {
-  return count > 99 ? '99+' : String(count)
+  return formatHomeBadgeCount(count)
 }
 
 /** Counts Inbox waiting items by filter bucket. */
@@ -801,6 +792,12 @@ export function settledOutcomeOf(entry: ThreadEntry): SettledOutcome | null {
       return entry.status === 'accepted' || entry.status === 'written'
         ? { kind: 'allowed', deviceName: null }
         : { kind: 'denied', deviceName: null }
+    case 'file_access':
+      if (!entry.outcome) return null
+      return {
+        kind: entry.outcome === 'granted' || entry.outcome === 'copied' ? 'allowed' : 'denied',
+        deviceName: null,
+      }
     default:
       return { kind: 'answered', deviceName: null }
   }

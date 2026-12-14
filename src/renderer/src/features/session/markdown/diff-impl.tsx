@@ -1,5 +1,7 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import { FileDiff, MultiFileDiff, WorkerPoolContext } from '@pierre/diffs/react'
+import { customCodeLanguageFromFilePath } from '@shared/code-language'
+import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { useDark } from '@renderer/hooks/use-dark'
 import { cn } from '@renderer/lib/utils'
 import { useDiffStyle, type DiffStyle } from '@renderer/stores/diff-style'
@@ -17,9 +19,17 @@ function useWideEnough(box: HTMLElement | null, watch: boolean): boolean {
   const [wide, setWide] = useState(false)
   useEffect(() => {
     if (!box || !watch) return
-    const observer = new ResizeObserver(() => setWide(box.clientWidth >= SPLIT_MIN_WIDTH))
+    const sync = () => setWide(box.clientWidth >= SPLIT_MIN_WIDTH)
+    const resizeDefer = createShellResizeDeferrer(box, sync)
+    const observer = new ResizeObserver(() => {
+      if (resizeDefer.defer()) return
+      sync()
+    })
     observer.observe(box)
-    return () => observer.disconnect()
+    return () => {
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
   }, [box, watch])
   return watch && wide
 }
@@ -62,13 +72,14 @@ function DiffImpl({
       }),
     [path, oldText, newText, oldStart, newStart, atStart, atEnd, hunks, oldLineCount, newLineCount],
   )
-  const files = useMemo(
-    () => ({
-      oldFile: oldText === null ? null : { name: path, contents: oldText },
-      newFile: { name: path, contents: newText },
-    }),
-    [path, oldText, newText],
-  )
+  const files = useMemo(() => {
+    const lang = customCodeLanguageFromFilePath(path)
+    return {
+      oldFile:
+        oldText === null ? null : { name: path, contents: oldText, ...(lang ? { lang } : {}) },
+      newFile: { name: path, contents: newText, ...(lang ? { lang } : {}) },
+    }
+  }, [path, oldText, newText])
   const options = useMemo(
     () => ({
       theme,

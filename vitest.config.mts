@@ -48,6 +48,16 @@ export default defineConfig({
     // exhausting memory or starving interactive apps on developer laptops.
     maxWorkers: process.env.CI ? undefined : '50%',
     projects: [
+      // Keep downstream desktop regressions isolated from the upstream core suite.
+      {
+        extends: true,
+        test: {
+          name: 'quosparr',
+          include: ['tests/quosparr/**/*.test.ts'],
+          pool: 'threads',
+          isolate: true,
+        },
+      },
       {
         extends: true,
         test: {

@@ -29,6 +29,30 @@ export interface PermissionScope {
   web: boolean
 }
 
+const SCOPE_ASKING_MODES: Partial<Record<HarnessId, Record<PermissionScope['level'], string>>> = {
+  'claude-code': { read: 'default', edit: 'default', commands: 'default' },
+  codex: { read: 'read-only', edit: 'workspace-write', commands: 'workspace-write' },
+  antigravity: { read: 'default', edit: 'default', commands: 'default' },
+  grok: { read: 'default', edit: 'default', commands: 'default' },
+  pi: { read: 'default', edit: 'default', commands: 'default' },
+  omp: { read: 'plan', edit: 'default', commands: 'default' },
+  deepseek: { read: 'read-only', edit: 'workspace-write', commands: 'workspace-write' },
+  opencode: { read: 'plan', edit: 'build', commands: 'build' },
+  zcode: { read: 'plan', edit: 'edit', commands: 'build' },
+  'fake-agent': { read: 'ask', edit: 'ask', commands: 'ask' },
+}
+
+/**
+ * Maps an agent and permission scope level to the non-full-access asking mode that enforces
+ * that ceiling. Returns null for harnesses without a known mode mapping.
+ */
+export function askingModeForScope(
+  agentId: AgentId,
+  level: PermissionScope['level'],
+): string | null {
+  return SCOPE_ASKING_MODES[harnessOf(agentId)]?.[level] ?? null
+}
+
 /** An agent option value a routine starts with, as sessions.create takes it. */
 export interface RoutineOption {
   id: string
@@ -49,6 +73,8 @@ export interface Routine {
   prompt: string // sent as written
   agentId: AgentId
   projectPath: string | null // null: the routine's own scratch folder
+  /** 允许定时任务在项目目录外只读和搜索的额外本地文件夹路径列表。 */
+  readRoots?: string[]
   /** Optional Bot ID that owns scheduled runs of this routine (uses Bot role, memory and alerts). */
   botId?: string | null
   options: RoutineOption[] // model, model_config and thought_level values
@@ -84,6 +110,8 @@ export const ROUTINE_NAME_CHARS = 120
 export const ROUTINE_NAME_FROM_PROMPT = 60
 export const ROUTINE_OPTION_LIMIT = 20
 export const ROUTINE_OPTION_CHARS = 200
+export const ROUTINE_READ_ROOTS_LIMIT = 20
+export const ROUTINE_PATH_CHARS = 4096
 export const ROUTINE_ID = /^r-[0-9a-f]{12}$/
 
 /** A new routine, as the renderer asks for one; the host adds the rest. */

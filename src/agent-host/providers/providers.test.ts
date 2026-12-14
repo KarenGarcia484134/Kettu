@@ -1,13 +1,24 @@
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { redactLogText } from '@shared/log/process-log'
 import type { ProviderPresetManifest } from '@shared/providers'
-import { readProviderBalance } from './balance'
-import { ProviderLibrary } from './library'
-import { mergePresetIntoProvider, parseProviderManifest, verifyProviderManifest } from './manifest'
+import { detectProviderBalance, readProviderBalance } from './balance'
+import { LOCAL_MODELS_FRESH_MS, ProviderLibrary, REMOTE_MODELS_FRESH_MS } from './library'
+import {
+  loadBundledProviderManifest,
+  mergePresetIntoProvider,
+  parseProviderManifest,
+  verifyProviderManifest,
+} from './manifest'
+import { deriveProtocolEndpointsFromBaseUrl } from './probe'
+import {
+  validateProviderCreate,
+  validateProviderRefreshModels,
+  validateProviderUpdate,
+} from './validate'
 
 const tempDirs: string[] = []
 
@@ -425,7 +436,9 @@ describe('ProviderLibrary security, persistence, local gateways, and sync', () =
   it('refreshes and caches signed remote preset manifests and reloads them on restart', async () => {
     const dir = await makeTempDir()
     const signer = makeSigningPair()
-    const signed = signer.signDocument(SAMPLE_MANIFEST)
+    // Newer than the bundled catalog, so the remote one takes over.
+    const sequence = loadBundledProviderManifest().sequence + 1
+    const signed = signer.signDocument({ ...SAMPLE_MANIFEST, sequence })
 
     const library = new ProviderLibrary({
       userDataPath: dir,
@@ -438,7 +451,7 @@ describe('ProviderLibrary security, persistence, local gateways, and sync', () =
 
     const refreshed = await library.presets({ refresh: true })
     expect(refreshed.source).toBe('cached')
-    expect(refreshed.sequence).toBe(2)
+    expect(refreshed.sequence).toBe(sequence)
     expect(refreshed.presets[0]?.models.some((m) => m.id === 'deepseek-v4')).toBe(true)
 
     const reloaded = new ProviderLibrary({
@@ -449,6 +462,1298 @@ describe('ProviderLibrary security, persistence, local gateways, and sync', () =
     await reloaded.load()
     const offline = await reloaded.presets()
     expect(offline.source).toBe('cached')
-    expect(offline.sequence).toBe(2)
+    expect(offline.sequence).toBe(sequence)
+  })
+})
+
+describe('bundled 44-provider catalog, single-address detection, and protocol error kinds', () => {
+  it('loads the bundled 44-entry catalog across all five groups including partner and local loopback presets', () => {
+    const manifest = loadBundledProviderManifest()
+    expect(manifest.presets.length).toBe(44)
+    const yuyu = manifest.presets.find((p) => p.id === 'yuyu')
+    expect(yuyu?.category).toBe('partner')
+    expect(yuyu?.balance).toEqual({ reader: 'new-api' })
+    expect(yuyu?.keyUrl).toBe('https://www.kettu.sh/go/yuyu-api/app-provider')
+    expect(yuyu?.dashboardUrl).toBe('https://www.kettu.sh/go/yuyu-api/app-provider')
+    expect(yuyu?.endpoints).toEqual({
+      anthropic: 'https://www.anzhiyu.com',
+      chat: 'https://www.anzhiyu.com/v1',
+      responses: 'https://www.anzhiyu.com/v1',
+      gemini: 'https://www.anzhiyu.com/v1beta',
+    })
+    expect(yuyu?.routes?.map((r) => ({ id: r.id, chat: r.endpoints.chat }))).toEqual([
+      { id: 'cn', chat: 'https://www.anzhiyu.com/v1' },
+      { id: 'cf', chat: 'https://cf.anzhiyu.com/v1' },
+    ])
+    const locals = manifest.presets.filter((p) => p.category === 'local')
+    expect(locals.map((p) => p.id)).toEqual(['magpie', 'cliproxy', 'ollama', 'lmstudio', 'vllm'])
+    for (const preset of manifest.presets) {
+      expect(Object.keys(preset.endpoints).length).toBeGreaterThan(0)
+    }
+  })
+
+  it('derives protocol endpoints cleanly from one address and probes all three protocols while keeping loopback auth', async () => {
+    expect(deriveProtocolEndpointsFromBaseUrl('http://127.0.0.1:8317/v1/chat/completions')).toEqual(
+      {
+        anthropic: 'http://127.0.0.1:8317',
+        chat: 'http://127.0.0.1:8317/v1',
+        responses: 'http://127.0.0.1:8317/v1',
+        modelsUrl: 'http://127.0.0.1:8317/v1/models',
+      },
+    )
+
+    const dir = await makeTempDir()
+    const requests: Array<{ url: string; method: string; auth?: string }> = []
+    const library = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async (input, init) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        const headers = (init?.headers ?? {}) as Record<string, string>
+        requests.push({ url, method, auth: headers.Authorization })
+        if (url === 'http://127.0.0.1:8317/v1/models') {
+          return new Response(
+            JSON.stringify({ data: [{ id: 'claude-sonnet-4-6' }, { id: 'deepseek-chat' }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url === 'http://127.0.0.1:8317/v1/messages') {
+          // Validation 400 proves the endpoint is served without consuming tokens.
+          return new Response(JSON.stringify({ error: { message: 'missing model' } }), {
+            status: 400,
+          })
+        }
+        if (url === 'http://127.0.0.1:8317/v1/chat/completions') {
+          return new Response(JSON.stringify({ error: { message: 'missing messages' } }), {
+            status: 422,
+          })
+        }
+        if (url === 'http://127.0.0.1:8317/v1/responses') {
+          return new Response('not found', { status: 404 })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    await library.load()
+
+    const result = await library.test({
+      baseUrl: 'http://127.0.0.1:8317',
+      apiKey: 'local-proxy-secret',
+      authKind: 'bearer',
+    })
+    expect(result.outcome).toBe('ok')
+    expect(result.isLocal).toBe(true)
+    expect(result.errorKind).toBeNull()
+    expect(result.models.map((m) => m.id)).toEqual(['claude-sonnet-4-6', 'deepseek-chat'])
+    expect(result.detectedEndpoints).toEqual({
+      anthropic: 'http://127.0.0.1:8317',
+      chat: 'http://127.0.0.1:8317/v1',
+    })
+    expect(result.protocols?.anthropic?.status).toBe('ok')
+    expect(result.protocols?.chat?.status).toBe('ok')
+    expect(result.protocols?.responses?.status).toBe('unsupported')
+    // Loopback bearer token must be forwarded on every request (never stripped).
+    expect(requests.length).toBeGreaterThanOrEqual(4)
+    expect(requests.every((r) => r.auth === 'Bearer local-proxy-secret')).toBe(true)
+  })
+
+  it('short-circuits remaining protocols as skipped on 401/402, keeps probing on 403, and classifies 429, 404, not_running, and partial ok', async () => {
+    const dir = await makeTempDir()
+    const runWithStatus = async (
+      responder: (url: string) => Promise<Response>,
+      endpoints: Record<string, string> = {
+        anthropic: 'https://api.example.com/anthropic',
+        chat: 'https://api.example.com/v1',
+        responses: 'https://api.example.com/v1',
+      },
+    ) => {
+      const seenUrls: string[] = []
+      const library = new ProviderLibrary({
+        userDataPath: dir,
+        saveSecretKey: async () => {},
+        fetch: async (input) => {
+          const url = String(input)
+          seenUrls.push(url)
+          return responder(url)
+        },
+      })
+      await library.load()
+      const res = await library.test({
+        endpoints,
+        apiKey: 'sk-test-probe-key-1234',
+        authKind: 'bearer',
+      })
+      return { res, seenUrls }
+    }
+
+    // 401 -> auth_invalid and remaining protocols skipped.
+    const r401 = await runWithStatus(async () => new Response('Unauthorized', { status: 401 }))
+    expect(r401.res.outcome).toBe('auth_error')
+    expect(r401.res.errorKind).toBe('auth_invalid')
+    expect(
+      Object.values(r401.res.protocols ?? {}).filter((p) => p.status === 'skipped').length,
+    ).toBe(2)
+    expect(r401.seenUrls.length).toBe(1)
+
+    // 403 -> auth_forbidden when every protocol denies access, without skipping remaining protocols.
+    const r403 = await runWithStatus(async () => new Response('Forbidden', { status: 403 }))
+    expect(r403.res.outcome).toBe('auth_error')
+    expect(r403.res.errorKind).toBe('auth_forbidden')
+    expect(
+      Object.values(r403.res.protocols ?? {}).filter((p) => p.status === 'skipped').length,
+    ).toBe(0)
+
+    // Partial 403: Anthropic 403, OpenAI Chat 200 -> continues probing and succeeds overall.
+    const rPartial403 = await runWithStatus(
+      async (url) => {
+        if (url.includes('/anthropic/')) {
+          return new Response(
+            JSON.stringify({ error: { message: 'group does not allow claude' } }),
+            {
+              status: 403,
+            },
+          )
+        }
+        return new Response(JSON.stringify({ data: [{ id: 'gpt-5' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+      {
+        anthropic: 'https://api.example.com/anthropic',
+        chat: 'https://api.example.com/v1',
+      },
+    )
+    expect(rPartial403.res.outcome).toBe('ok')
+    expect(rPartial403.res.errorKind).toBeNull()
+    expect(rPartial403.res.protocols?.anthropic?.httpStatus).toBe(403)
+    expect(rPartial403.res.protocols?.chat?.status).toBe('ok')
+
+    // 402 -> insufficient_balance and remaining skipped.
+    const r402 = await runWithStatus(async () => new Response('Payment Required', { status: 402 }))
+    expect(r402.res.errorKind).toBe('insufficient_balance')
+    expect(
+      Object.values(r402.res.protocols ?? {}).filter((p) => p.status === 'skipped').length,
+    ).toBe(2)
+
+    // 429 -> rate_limited.
+    const r429 = await runWithStatus(async () => new Response('Too Many Requests', { status: 429 }))
+    expect(r429.res.errorKind).toBe('rate_limited')
+
+    // All 404 -> invalid_address.
+    const r404 = await runWithStatus(async () => new Response('Not Found', { status: 404 }))
+    expect(r404.res.errorKind).toBe('invalid_address')
+
+    // Loopback ECONNREFUSED -> not_running.
+    const rLocal = await runWithStatus(
+      async () => {
+        throw new Error('connect ECONNREFUSED 127.0.0.1:8317')
+      },
+      { chat: 'http://127.0.0.1:8317/v1' },
+    )
+    expect(rLocal.res.outcome).toBe('unreachable')
+    expect(rLocal.res.errorKind).toBe('not_running')
+
+    // Partial success: Anthropic 404, OpenAI Chat 200 -> overall ok without red error alert.
+    const rPartial = await runWithStatus(
+      async (url) => {
+        if (url.includes('/anthropic/')) return new Response('Not Found', { status: 404 })
+        return new Response(JSON.stringify({ data: [{ id: 'gpt-5' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+      {
+        anthropic: 'https://api.example.com/anthropic',
+        chat: 'https://api.example.com/v1',
+      },
+    )
+    expect(rPartial.res.outcome).toBe('ok')
+    expect(rPartial.res.errorKind).toBeNull()
+    expect(rPartial.res.protocols?.chat?.status).toBe('ok')
+    expect(rPartial.res.protocols?.anthropic?.status).not.toBe('ok')
+  })
+  it('tests a Gemini endpoint with x-goog-api-key and reads its models/<id> listing', async () => {
+    const dir = await makeTempDir()
+    const requests: Array<{ url: string; headers: Record<string, string> }> = []
+    const library = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async (input, init) => {
+        const url = String(input)
+        requests.push({ url, headers: (init?.headers ?? {}) as Record<string, string> })
+        if (url === 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000') {
+          return new Response(
+            JSON.stringify({
+              models: [
+                {
+                  name: 'models/gemini-3-pro-preview',
+                  displayName: 'Gemini 3 Pro Preview',
+                  inputTokenLimit: 1_048_576,
+                  outputTokenLimit: 65_536,
+                  supportedGenerationMethods: ['generateContent', 'countTokens'],
+                  thinking: true,
+                },
+                {
+                  name: 'models/gemini-embedding-001',
+                  supportedGenerationMethods: ['embedContent'],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    await library.load()
+
+    const result = await library.test({
+      endpoints: { gemini: 'https://generativelanguage.googleapis.com/v1beta' },
+      apiKey: 'google-api-key-secret',
+      authKind: 'bearer',
+    })
+    expect(result.outcome).toBe('ok')
+    expect(result.protocols?.gemini?.status).toBe('ok')
+    expect(result.models).toEqual([
+      {
+        id: 'gemini-3-pro-preview',
+        name: 'Gemini 3 Pro Preview',
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+        reasoning: true,
+      },
+    ])
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.headers['x-goog-api-key']).toBe('google-api-key-secret')
+    expect(requests[0]!.headers.Authorization).toBeUndefined()
+  })
+
+  it('ships current Google Gemini preset models usable by new API keys', () => {
+    const manifest = loadBundledProviderManifest()
+    const gemini = manifest.presets.find((p) => p.id === 'gemini')
+    expect(gemini).toBeDefined()
+    const modelIds = gemini!.models.map((m) => m.id)
+    expect(modelIds).not.toContain('gemini-2.5-pro')
+    expect(modelIds).not.toContain('gemini-2.5-flash')
+    expect(modelIds[0]).toBe('gemini-3-flash-preview')
+    expect(modelIds).toEqual(
+      expect.arrayContaining([
+        'gemini-3-flash-preview',
+        'gemini-3.1-pro-preview',
+        'gemini-3.1-flash-lite',
+        'gemini-flash-latest',
+      ]),
+    )
+    expect(gemini!.models.filter((m) => m.recommended).length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('continues single-address detection after 403 on Anthropic or /v1/models and sends discovered models in zero-token probes', async () => {
+    const dir = await makeTempDir()
+
+    // Case 1: Relay rejects `/v1/messages` with 403 (group restriction) while Chat & Responses work,
+    // and enforces a token model whitelist (rejecting empty `{}` with 403 unless a permitted model is sent).
+    const seenBodies: Record<string, unknown> = {}
+    const relayLib = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async (input, init) => {
+        const url = String(input)
+        if (url === 'https://relay.example.com/v1/models') {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: 'text-embedding-3-small' },
+                { id: 'claude-sonnet-4-6' },
+                { id: 'gpt-5.4' },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        const parsedBody = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {}
+        seenBodies[url] = parsedBody
+        if (url === 'https://relay.example.com/v1/messages') {
+          return new Response(
+            JSON.stringify({ error: { message: '当前分组不支持 /v1/messages' } }),
+            { status: 403 },
+          )
+        }
+        if (typeof parsedBody.model !== 'string' || parsedBody.model.length === 0) {
+          return new Response(JSON.stringify({ error: { message: '该令牌无权使用模型 ' } }), {
+            status: 403,
+          })
+        }
+        if (url === 'https://relay.example.com/v1/chat/completions') {
+          return new Response(JSON.stringify({ error: { message: 'missing messages' } }), {
+            status: 400,
+          })
+        }
+        if (url === 'https://relay.example.com/v1/responses') {
+          return new Response(JSON.stringify({ error: { message: 'missing input' } }), {
+            status: 400,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    await relayLib.load()
+
+    const partialRes = await relayLib.test({
+      baseUrl: 'https://relay.example.com',
+      apiKey: 'sk-relay-group-key',
+      authKind: 'bearer',
+    })
+    expect(partialRes.outcome).toBe('ok')
+    expect(partialRes.errorKind).toBeNull()
+    expect(partialRes.models.map((m) => m.id)).toEqual([
+      'text-embedding-3-small',
+      'claude-sonnet-4-6',
+      'gpt-5.4',
+    ])
+    expect(seenBodies['https://relay.example.com/v1/messages']).toEqual({
+      model: 'claude-sonnet-4-6',
+    })
+    expect(seenBodies['https://relay.example.com/v1/chat/completions']).toEqual({
+      model: 'gpt-5.4',
+    })
+    expect(seenBodies['https://relay.example.com/v1/responses']).toEqual({
+      model: 'gpt-5.4',
+    })
+    expect(partialRes.protocols?.anthropic?.status).toBe('error')
+    expect(partialRes.protocols?.anthropic?.httpStatus).toBe(403)
+    expect(partialRes.protocols?.chat?.status).toBe('ok')
+    expect(partialRes.protocols?.responses?.status).toBe('ok')
+    expect(partialRes.detectedEndpoints).toEqual({
+      chat: 'https://relay.example.com/v1',
+      responses: 'https://relay.example.com/v1',
+    })
+
+    // Case 2: `GET /v1/models` returns 403, yet `POST /v1/chat/completions` succeeds — must not
+    // short-circuit or misattribute `/v1/models` 403 to Anthropic.
+    const models403Lib = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async (input) => {
+        const url = String(input)
+        if (url === 'https://relay2.example.com/v1/models') {
+          return new Response('models listing disabled', { status: 403 })
+        }
+        if (url === 'https://relay2.example.com/v1/messages') {
+          return new Response('not allowed', { status: 403 })
+        }
+        if (url === 'https://relay2.example.com/v1/chat/completions') {
+          return new Response(JSON.stringify({ error: { message: 'missing messages' } }), {
+            status: 400,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    await models403Lib.load()
+
+    const models403Res = await models403Lib.test({
+      baseUrl: 'https://relay2.example.com',
+      apiKey: 'sk-relay2-key',
+      authKind: 'bearer',
+    })
+    expect(models403Res.outcome).toBe('ok')
+    expect(models403Res.detectedEndpoints).toEqual({
+      chat: 'https://relay2.example.com/v1',
+    })
+    expect(models403Res.protocols?.anthropic?.httpStatus).toBe(403)
+    expect(models403Res.protocols?.chat?.status).toBe('ok')
+    expect(models403Res.protocols?.responses?.status).toBe('unsupported')
+
+    // Case 3: `/v1/models` returns 200 but ALL 3 inference endpoints genuinely return 403 —
+    // must report auth_forbidden without falsely falling back to Chat ok or skipping any protocol.
+    const all403Lib = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async (input) => {
+        const url = String(input)
+        if (url === 'https://relay3.example.com/v1/models') {
+          return new Response(JSON.stringify({ data: [{ id: 'gpt-5.4' }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({ error: { message: 'account suspended' } }), {
+          status: 403,
+        })
+      },
+    })
+    await all403Lib.load()
+
+    const all403Res = await all403Lib.test({
+      baseUrl: 'https://relay3.example.com',
+      apiKey: 'sk-suspended-key',
+      authKind: 'bearer',
+    })
+    expect(all403Res.outcome).toBe('auth_error')
+    expect(all403Res.errorKind).toBe('auth_forbidden')
+    expect(all403Res.httpStatus).toBe(403)
+    expect(all403Res.message).toContain('account suspended')
+    expect(
+      Object.values(all403Res.protocols ?? {}).filter((p) => p.status === 'skipped').length,
+    ).toBe(0)
+    expect(all403Res.detectedEndpoints).toEqual({})
+  })
+
+  it('classifies HTTP 403 INSUFFICIENT_BALANCE as insufficient_balance instead of auth_forbidden', async () => {
+    const dir = await makeTempDir()
+    const library = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            code: 'INSUFFICIENT_BALANCE',
+            message: 'Insufficient account balance',
+          }),
+          { status: 403, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    await library.load()
+
+    const res = await library.test({
+      presetId: 'yuyu',
+      endpoints: {
+        anthropic: 'https://www.anzhiyu.com',
+        chat: 'https://www.anzhiyu.com/v1',
+        responses: 'https://www.anzhiyu.com/v1',
+        gemini: 'https://www.anzhiyu.com/v1beta',
+      },
+      apiKey: 'sk-zero-balance',
+      authKind: 'bearer',
+    })
+    expect(res.outcome).toBe('error')
+    expect(res.errorKind).toBe('insufficient_balance')
+    expect(res.httpStatus).toBe(403)
+  })
+
+  it('heals legacy yuyuapi.com endpoints on load, preserves chosen preset routes on manifest refresh, and respects downloadService opt-out', async () => {
+    const dir = await makeTempDir()
+    const stateDir = path.join(dir, 'state')
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(
+      path.join(stateDir, 'providers.json'),
+      JSON.stringify({
+        version: 1,
+        providers: [
+          {
+            id: 'yuyu',
+            name: '鱼鱼API',
+            icon: 'yuyu',
+            kind: 'preset',
+            presetId: 'yuyu',
+            followPresetUpdates: false,
+            endpoints: {
+              anthropic: 'https://api.yuyuapi.com',
+              chat: 'https://api.yuyuapi.com/v1',
+              responses: 'https://api.yuyuapi.com/v1',
+            },
+            authKind: 'bearer',
+            headers: {},
+            currency: 'USD',
+            balanceSpec: null,
+            balance: null,
+            budget: null,
+            status: { state: 'unknown', checkedAt: null, latencyMs: null, error: null },
+            models: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+      'utf8',
+    )
+
+    const signer = makeSigningPair()
+    let remoteCalls = 0
+    let allowDownloadService = false
+    const nextSequence = loadBundledProviderManifest().sequence + 1
+    const remoteManifest = {
+      ...loadBundledProviderManifest(),
+      sequence: nextSequence,
+      updatedAt: '2026-12-14T00:00:00Z',
+    }
+    const signedRemote = signer.signDocument(remoteManifest)
+
+    const library = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      manifestKeys: [signer.publicKeyBase64],
+      manifestUrl: 'https://example.test/providers.json',
+      canUseDownloadService: () => allowDownloadService,
+      fetch: async () => {
+        remoteCalls++
+        return new Response(JSON.stringify(signedRemote), { status: 200 })
+      },
+    })
+    await library.load()
+
+    // Legacy `api.yuyuapi.com` is healed on startup even when followPresetUpdates was false.
+    const healed = library.get('yuyu')!
+    expect(healed.endpoints.chat).toBe('https://www.anzhiyu.com/v1')
+    expect(healed.routeId).toBe('cn')
+
+    // User switches to CF route and turns on followPresetUpdates.
+    const switched = await library.update('yuyu', {
+      routeId: 'cf',
+      followPresetUpdates: true,
+      endpoints: {
+        anthropic: 'https://cf.anzhiyu.com',
+        chat: 'https://cf.anzhiyu.com/v1',
+        responses: 'https://cf.anzhiyu.com/v1',
+        gemini: 'https://cf.anzhiyu.com/v1beta',
+      },
+    })
+    expect(switched.routeId).toBe('cf')
+    expect(switched.endpoints.chat).toBe('https://cf.anzhiyu.com/v1')
+
+    // When downloadService is disabled (GitHub-only / local mode), refresh makes zero requests.
+    expect(await library.refreshManifest()).toBe(false)
+    expect(remoteCalls).toBe(0)
+
+    // Enable downloadService: refresh succeeds, notifies listeners, and keeps user's `cf` route.
+    allowDownloadService = true
+    let changeNotifications = 0
+    library.onChange(() => {
+      changeNotifications++
+    })
+    expect(await library.refreshManifest()).toBe(true)
+    expect(remoteCalls).toBe(1)
+    expect(changeNotifications).toBe(1)
+    const afterRefresh = library.get('yuyu')!
+    expect(afterRefresh.routeId).toBe('cf')
+    expect(afterRefresh.endpoints.chat).toBe('https://cf.anzhiyu.com/v1')
+  })
+
+  it('classifies missing multi-endpoint routes as unsupported and tolerates 401 on /v1/models during single-address detection', async () => {
+    const dir = await makeTempDir()
+
+    // Case 1: Multi-endpoint preset where Anthropic works, Chat & Responses return 404 everywhere.
+    const multiLib = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async (input) => {
+        const url = String(input)
+        if (url === 'https://claude-only.example.com/v1/messages') {
+          return new Response(JSON.stringify({ error: { message: 'missing max_tokens' } }), {
+            status: 400,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    await multiLib.load()
+
+    const multiRes = await multiLib.test({
+      endpoints: {
+        anthropic: 'https://claude-only.example.com',
+        chat: 'https://claude-only.example.com/v1',
+        responses: 'https://claude-only.example.com/v1',
+      },
+      apiKey: 'sk-ant-only',
+      authKind: 'bearer',
+    })
+    expect(multiRes.outcome).toBe('ok')
+    expect(multiRes.protocols?.anthropic?.status).toBe('ok')
+    expect(multiRes.protocols?.chat?.status).toBe('unsupported')
+    expect(multiRes.protocols?.chat?.httpStatus).toBe(404)
+    expect(multiRes.protocols?.responses?.status).toBe('unsupported')
+    expect(multiRes.protocols?.responses?.httpStatus).toBe(404)
+
+    // Case 2: Single-address auto-detect on an Anthropic-only server that rejects `/v1/models` with 401
+    // yet accepts `/v1/messages` -> must not abort before probing Anthropic.
+    const singleLib = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: async (input) => {
+        const url = String(input)
+        if (url === 'https://ant-401-models.example.com/v1/models') {
+          return new Response('unauthorized for openai models', { status: 401 })
+        }
+        if (url === 'https://ant-401-models.example.com/v1/messages') {
+          return new Response(JSON.stringify({ error: { message: 'missing messages' } }), {
+            status: 400,
+          })
+        }
+        if (url === 'https://ant-401-models.example.com/v1/chat/completions') {
+          return new Response('unauthorized for openai', { status: 401 })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    await singleLib.load()
+
+    const singleRes = await singleLib.test({
+      baseUrl: 'https://ant-401-models.example.com',
+      apiKey: 'sk-ant-key',
+      authKind: 'x-api-key',
+    })
+    expect(singleRes.outcome).toBe('ok')
+    expect(singleRes.detectedEndpoints).toEqual({
+      anthropic: 'https://ant-401-models.example.com',
+    })
+    expect(singleRes.protocols?.anthropic?.status).toBe('ok')
+    expect(singleRes.protocols?.chat?.status).toBe('error')
+    expect(singleRes.protocols?.chat?.httpStatus).toBe(401)
+    expect(singleRes.protocols?.responses?.status).toBe('unsupported')
+
+    // Case 3: Updating an endpoint URL clears its stale per-protocol probe result.
+    const created = await multiLib.create({
+      name: 'Claude Only',
+      endpoints: {
+        anthropic: 'https://claude-only.example.com',
+        chat: 'https://claude-only.example.com/v1',
+      },
+      apiKey: 'sk-ant-only',
+    })
+    await multiLib.test({ providerId: created.id })
+    expect(multiLib.get(created.id)?.status.protocols?.chat?.status).toBe('unsupported')
+
+    const updated = await multiLib.update(created.id, {
+      endpoints: {
+        anthropic: 'https://claude-only.example.com',
+        chat: 'https://openai-fixed.example.com/v1',
+      },
+    })
+    expect(updated.status.protocols?.anthropic?.status).toBe('ok')
+    expect(updated.status.protocols?.chat).toBeUndefined()
+  })
+
+  it('refreshes local proxy models live on /v1/models changes, preserves userModified toggles, and throttles within cooldown', async () => {
+    const dir = await makeTempDir()
+    let nowMs = 1_000_000
+    let upstreamModels: Array<{ id: string; context_window?: number }> = [
+      { id: 'claude-sonnet-4-6', context_window: 200_000 },
+      { id: 'gpt-5.4', context_window: 400_000 },
+    ]
+    let fetchCount = 0
+    const seenMethods: string[] = []
+
+    const library = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      now: () => nowMs,
+      fetch: async (_input, init) => {
+        fetchCount++
+        seenMethods.push(init?.method ?? 'GET')
+        return new Response(JSON.stringify({ data: upstreamModels }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    await library.load()
+
+    let changeEvents = 0
+    library.onChange(() => {
+      changeEvents++
+    })
+
+    const magpie = await library.create({
+      name: 'Magpie',
+      presetId: 'magpie',
+      endpoints: {
+        anthropic: 'http://127.0.0.1:3425',
+        chat: 'http://127.0.0.1:3425/v1',
+        responses: 'http://127.0.0.1:3425/v1',
+      },
+      apiKey: 'local-magpie-token',
+      authKind: 'bearer',
+      models: [
+        {
+          id: 'claude-sonnet-4-6',
+          contextWindow: 200_000,
+          price: null,
+          enabled: true,
+          source: 'synced',
+        },
+        {
+          id: 'manual-model',
+          contextWindow: 128_000,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+      ],
+    })
+    changeEvents = 0
+
+    // First refresh fetches /v1/models only once (deduped across anthropic/chat/responses) with GET only.
+    const first = await library.refreshModels({ providerIds: [magpie.id] })
+    expect(first.updatedIds).toEqual([magpie.id])
+    expect(fetchCount).toBe(1)
+    expect(seenMethods).toEqual(['GET'])
+    expect(changeEvents).toBe(1)
+
+    const afterFirst = library.get(magpie.id)!
+    expect(afterFirst.status.state).toBe('connected')
+    expect(afterFirst.models.find((m) => m.id === 'gpt-5.4')).toMatchObject({
+      enabled: true,
+      contextWindow: 400_000,
+      source: 'synced',
+    })
+    // Manually added custom model missing upstream is flagged rather than deleted.
+    expect(afterFirst.models.find((m) => m.id === 'manual-model')?.missingUpstream).toBe(true)
+
+    // User manually disables gpt-5.4 -> must remain disabled across future refreshes.
+    await library.update(magpie.id, {
+      models: afterFirst.models.map((m) =>
+        m.id === 'gpt-5.4' ? { ...m, enabled: false, userModified: true } : m,
+      ),
+    })
+    changeEvents = 0
+
+    // Within LOCAL_MODELS_FRESH_MS cooldown, non-forced refresh is skipped.
+    nowMs += LOCAL_MODELS_FRESH_MS - 1
+    upstreamModels = [
+      { id: 'gpt-5.4', context_window: 400_000 },
+      { id: 'gemini-3-pro', context_window: 1_048_576 },
+    ]
+    const skipped = await library.refreshModels({ providerIds: [magpie.id] })
+    expect(skipped.updatedIds).toEqual([])
+    expect(fetchCount).toBe(1)
+
+    // After cooldown, refresh removes disappeared synced model (`claude-sonnet-4-6`), adds & enables
+    // `gemini-3-pro`, and preserves user-disabled `gpt-5.4`.
+    nowMs += 2
+    const second = await library.refreshModels({ providerIds: [magpie.id] })
+    expect(second.updatedIds).toEqual([magpie.id])
+    expect(fetchCount).toBe(2)
+    expect(changeEvents).toBe(1)
+
+    const afterSecond = library.get(magpie.id)!
+    expect(afterSecond.models.some((m) => m.id === 'claude-sonnet-4-6')).toBe(false)
+    expect(afterSecond.models.find((m) => m.id === 'gpt-5.4')).toMatchObject({
+      enabled: false,
+      userModified: true,
+    })
+    expect(afterSecond.models.find((m) => m.id === 'gemini-3-pro')).toMatchObject({
+      enabled: true,
+      contextWindow: 1_048_576,
+      source: 'synced',
+    })
+
+    // Unchanged upstream response after cooldown does not emit spurious change notifications.
+    nowMs += LOCAL_MODELS_FRESH_MS + 100
+    changeEvents = 0
+    const unchanged = await library.refreshModels({ providerIds: [magpie.id] })
+    expect(unchanged.updatedIds).toEqual([])
+    expect(fetchCount).toBe(3)
+    expect(changeEvents).toBe(0)
+
+    // Forced refresh bypasses cooldown immediately.
+    upstreamModels = [
+      { id: 'gpt-5.4', context_window: 400_000 },
+      { id: 'gemini-3-pro', context_window: 1_048_576 },
+      { id: 'manual-model', context_window: 128_000 },
+    ]
+    const forced = await library.refreshModels({ providerIds: [magpie.id], force: true })
+    expect(forced.updatedIds).toEqual([magpie.id])
+    expect(fetchCount).toBe(4)
+    expect(
+      library.get(magpie.id)?.models.find((m) => m.id === 'manual-model')?.missingUpstream,
+    ).toBe(undefined)
+  })
+
+  it('respects remote cooldown, keeps curated remote presets clean, and reconciles models on library.test()', async () => {
+    const dir = await makeTempDir()
+    let nowMs = 2_000_000
+    let upstream = ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4']
+    let fetches = 0
+
+    const library = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      now: () => nowMs,
+      fetch: async () => {
+        fetches++
+        return new Response(JSON.stringify({ data: upstream.map((id) => ({ id })) }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    await library.load()
+
+    const presetProvider = await library.create({
+      name: 'DeepSeek',
+      presetId: 'deepseek',
+      endpoints: { chat: 'https://api.deepseek.com/v1' },
+      apiKey: 'sk-ds-secret-1234',
+      models: [
+        {
+          id: 'deepseek-chat',
+          contextWindow: 131_072,
+          price: null,
+          enabled: true,
+          source: 'preset',
+        },
+        {
+          id: 'deepseek-reasoner',
+          contextWindow: 131_072,
+          price: null,
+          enabled: false,
+          source: 'preset',
+        },
+      ],
+    })
+
+    // Curated preset (only 1 of 2 enabled): newly discovered model is added as `isNew` without flooding enabled list.
+    const first = await library.refreshModels({ providerIds: [presetProvider.id] })
+    expect(first.updatedIds).toEqual([presetProvider.id])
+    expect(fetches).toBe(1)
+    expect(
+      library.get(presetProvider.id)?.models.find((m) => m.id === 'deepseek-v4'),
+    ).toMatchObject({
+      enabled: false,
+      isNew: true,
+      source: 'synced',
+    })
+
+    // Within REMOTE_MODELS_FRESH_MS (60s), refresh is throttled.
+    nowMs += REMOTE_MODELS_FRESH_MS - 1
+    upstream = ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4', 'deepseek-v5']
+    expect((await library.refreshModels({ providerIds: [presetProvider.id] })).updatedIds).toEqual(
+      [],
+    )
+    expect(fetches).toBe(1)
+
+    // Calling library.test({ providerId }) reconciles discovered models immediately.
+    const tested = await library.test({ providerId: presetProvider.id })
+    expect(tested.outcome).toBe('ok')
+    expect(library.get(presetProvider.id)?.models.some((m) => m.id === 'deepseek-v5')).toBe(true)
+  })
+
+  it('validates providers.refreshModels RPC parameters strictly', () => {
+    expect(validateProviderRefreshModels(undefined)).toBeUndefined()
+    expect(validateProviderRefreshModels({})).toEqual({})
+    expect(
+      validateProviderRefreshModels({ providerIds: ['magpie', 'magpie', 'deepseek'], force: true }),
+    ).toEqual({
+      providerIds: ['magpie', 'deepseek'],
+      force: true,
+    })
+    expect(() => validateProviderRefreshModels({ providerIds: ['../bad'] })).toThrow()
+    expect(() => validateProviderRefreshModels({ providerIds: 'magpie' })).toThrow()
+    expect(() => validateProviderRefreshModels({ force: 'yes' })).toThrow()
+  })
+
+  it('reads Sub2API, New-API / One-API, and custom JSON balances with authKind and redaction', async () => {
+    // 1. Sub2API with x-api-key authKind and auto-derived /v1/usage endpoint.
+    const seenHeaders: Record<string, string>[] = []
+    const sub2apiBalance = await readProviderBalance(
+      {
+        isLocal: false,
+        endpoints: { anthropic: 'https://sub2.example.com', chat: 'https://sub2.example.com/v1' },
+        authKind: 'x-api-key',
+        headers: { 'X-Custom': '1' },
+        currency: null,
+        balanceSpec: { reader: 'sub2api' },
+      },
+      'sk-sub2-secret-key',
+      async (input, init) => {
+        expect(String(input)).toBe('https://sub2.example.com/v1/usage')
+        seenHeaders.push((init?.headers ?? {}) as Record<string, string>)
+        return new Response(JSON.stringify({ remaining: 18.5, unit: 'USD', today_cost: 0.25 }), {
+          status: 200,
+        })
+      },
+      1000,
+    )
+    expect(sub2apiBalance).toEqual({
+      total: 18.5,
+      currency: 'USD',
+      parts: [{ kind: 'remaining', amount: 18.5, currency: 'USD' }],
+      fetchedAt: 1000,
+      error: null,
+    })
+    expect(seenHeaders[0]?.['x-api-key']).toBe('sk-sub2-secret-key')
+    expect(seenHeaders[0]?.['Authorization']).toBeUndefined()
+    expect(seenHeaders[0]?.['X-Custom']).toBe('1')
+
+    // 2. Sub2API window fallback when top-level remaining/balance are absent.
+    const sub2Window = await readProviderBalance(
+      {
+        isLocal: false,
+        endpoints: { chat: 'https://sub2.example.com/v1' },
+        authKind: 'bearer',
+        headers: {},
+        currency: 'USD',
+        balanceSpec: { reader: 'sub2api' },
+      },
+      'sk-sub2-window',
+      async () =>
+        new Response(JSON.stringify({ windows: { daily: { used: 20, limit: 100 } } }), {
+          status: 200,
+        }),
+      1001,
+    )
+    expect(sub2Window?.total).toBe(80)
+    expect(sub2Window?.currency).toBe('USD')
+
+    // 3. New-API / One-API OpenAI billing pair (subscription hard_limit_usd - usage cents / 100).
+    const newApiBilling = await readProviderBalance(
+      {
+        isLocal: false,
+        endpoints: { chat: 'https://oneapi.example.com/v1' },
+        authKind: 'bearer',
+        headers: {},
+        currency: null,
+        balanceSpec: { reader: 'new-api' },
+      },
+      'sk-newapi-key',
+      async (input) => {
+        const url = String(input)
+        if (url === 'https://oneapi.example.com/v1/dashboard/billing/subscription') {
+          return new Response(JSON.stringify({ hard_limit_usd: 50 }), { status: 200 })
+        }
+        if (url.startsWith('https://oneapi.example.com/v1/dashboard/billing/usage?')) {
+          return new Response(JSON.stringify({ total_usage: 1234 }), { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      },
+      1002,
+    )
+    expect(newApiBilling).toEqual({
+      total: 37.66,
+      currency: 'USD',
+      parts: [{ kind: 'remaining', amount: 37.66, currency: 'USD' }],
+      fetchedAt: 1002,
+      error: null,
+    })
+
+    // 4. New-API fallback to /api/usage/token when billing route returns 404 (including unlimited_quota).
+    const newApiTokenFallback = await readProviderBalance(
+      {
+        isLocal: false,
+        endpoints: { chat: 'https://newapi.example.com/v1' },
+        authKind: 'bearer',
+        headers: {},
+        currency: null,
+        balanceSpec: { reader: 'new-api' },
+      },
+      'sk-newapi-fallback',
+      async (input) => {
+        const url = String(input)
+        if (url.includes('/dashboard/billing/')) {
+          return new Response('not found', { status: 404 })
+        }
+        if (url === 'https://newapi.example.com/api/usage/token') {
+          return new Response(
+            JSON.stringify({
+              code: true,
+              data: { total_granted: 5_000_000, total_used: 1_250_000, total_available: 3_750_000 },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('not found', { status: 404 })
+      },
+      1003,
+    )
+    expect(newApiTokenFallback?.total).toBe(7.5)
+    expect(newApiTokenFallback?.currency).toBe('USD')
+
+    const newApiUnlimited = await readProviderBalance(
+      {
+        isLocal: false,
+        endpoints: { chat: 'https://newapi.example.com/v1' },
+        authKind: 'bearer',
+        headers: {},
+        currency: null,
+        balanceSpec: { reader: 'new-api', url: 'https://newapi.example.com/api/usage/token' },
+      },
+      'sk-newapi-unlimited',
+      async () =>
+        new Response(JSON.stringify({ code: true, data: { unlimited_quota: true } }), {
+          status: 200,
+        }),
+      1004,
+    )
+    expect(newApiUnlimited).toEqual({
+      total: null,
+      currency: 'USD',
+      unlimited: true,
+      fetchedAt: 1004,
+      error: null,
+    })
+
+    // 5. Custom JSON path with array index, scale divisor, and currency override.
+    const customJson = await readProviderBalance(
+      {
+        isLocal: false,
+        endpoints: { chat: 'https://custom.example.com/v1' },
+        authKind: 'bearer',
+        headers: {},
+        currency: null,
+        balanceSpec: {
+          reader: 'custom',
+          url: 'https://custom.example.com/api/wallet',
+          jsonPath: 'data.wallets.0.balance_cents',
+          currency: 'CNY',
+          scale: 100,
+        },
+      },
+      'sk-custom-key',
+      async () =>
+        new Response(JSON.stringify({ data: { wallets: [{ balance_cents: '4280' }] } }), {
+          status: 200,
+        }),
+      1005,
+    )
+    expect(customJson).toEqual({
+      total: 42.8,
+      currency: 'CNY',
+      parts: [{ kind: 'remaining', amount: 42.8, currency: 'CNY' }],
+      fetchedAt: 1005,
+      error: null,
+    })
+
+    // 6. Error messages redact the API key.
+    const errored = await readProviderBalance(
+      {
+        isLocal: false,
+        endpoints: { chat: 'https://custom.example.com/v1' },
+        authKind: 'bearer',
+        headers: {},
+        currency: 'USD',
+        balanceSpec: { reader: 'sub2api' },
+      },
+      'sk-secret-must-not-leak',
+      async () => {
+        throw new Error('request failed for sk-secret-must-not-leak')
+      },
+      1006,
+    )
+    expect(errored?.error).not.toContain('sk-secret-must-not-leak')
+  })
+
+  it('validates custom balanceSpec security boundaries and persists updates across reloads', async () => {
+    expect(() =>
+      validateProviderCreate({
+        name: 'Bad Custom',
+        endpoints: { chat: 'https://relay.example.com/v1' },
+        balanceSpec: { reader: 'custom', url: 'https://relay.example.com/bal' },
+      }),
+    ).toThrow(/jsonPath/)
+
+    expect(() =>
+      validateProviderCreate({
+        name: 'Bad Proto Path',
+        endpoints: { chat: 'https://relay.example.com/v1' },
+        balanceSpec: {
+          reader: 'custom',
+          url: 'https://relay.example.com/bal',
+          jsonPath: 'data.__proto__.polluted',
+        },
+      }),
+    ).toThrow(/jsonPath/)
+
+    expect(() =>
+      validateProviderUpdate({
+        providerId: 'relay',
+        patch: {
+          balanceSpec: {
+            reader: 'custom',
+            url: 'https://user:pass@relay.example.com/bal',
+            jsonPath: 'data.balance',
+          },
+        },
+      }),
+    ).toThrow(/credentials/)
+
+    expect(() =>
+      validateProviderUpdate({
+        providerId: 'relay',
+        patch: {
+          balanceSpec: {
+            reader: 'custom',
+            url: 'https://relay.example.com/bal',
+            jsonPath: 'data.balance',
+            scale: 0,
+          },
+        },
+      }),
+    ).toThrow(/scale/)
+
+    const validPatch = validateProviderUpdate({
+      providerId: 'relay',
+      patch: {
+        balanceSpec: {
+          reader: 'custom',
+          url: 'https://relay.example.com/api/bal',
+          jsonPath: 'data.remaining',
+          currency: 'cny',
+          scale: 100,
+        },
+      },
+    })
+    expect(validPatch.patch.balanceSpec).toEqual({
+      reader: 'custom',
+      url: 'https://relay.example.com/api/bal',
+      jsonPath: 'data.remaining',
+      currency: 'CNY',
+      scale: 100,
+    })
+
+    // Persists custom balanceSpec across reload, resets stale balance when changed, and reads on test().
+    const dir = await makeTempDir()
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'gpt-5.2' }] }), { status: 200 })
+      }
+      if (url === 'https://relay.example.com/v1/usage') {
+        return new Response(JSON.stringify({ remaining: 12.5, unit: 'USD' }), { status: 200 })
+      }
+      if (url === 'https://relay.example.com/api/bal') {
+        return new Response(JSON.stringify({ data: { remaining: 9900 } }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const keys = new Map<string, string>()
+    const lib1 = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async (id, key) => {
+        if (key) keys.set(id, key)
+        else keys.delete(id)
+      },
+      fetch: fakeFetch,
+    })
+    await lib1.load()
+
+    const preTest = await lib1.test({
+      baseUrl: 'https://relay.example.com/v1',
+      apiKey: 'sk-relay-1234',
+      balanceSpec: { reader: 'sub2api' },
+    })
+    expect(preTest.outcome).toBe('ok')
+    expect(preTest.balance?.total).toBe(12.5)
+
+    const created = await lib1.create({
+      name: 'MyRelay',
+      endpoints: { chat: 'https://relay.example.com/v1' },
+      apiKey: 'sk-relay-1234',
+      balanceSpec: { reader: 'sub2api' },
+    })
+    const initialBal = await lib1.refreshBalance(created.id)
+    expect(initialBal?.total).toBe(12.5)
+
+    // Updating balanceSpec clears stale cached balance.
+    const updated = await lib1.update(created.id, validPatch.patch)
+    expect(updated.balanceSpec).toEqual(validPatch.patch.balanceSpec)
+    expect(updated.balance).toBeNull()
+
+    const refreshed = await lib1.refreshBalance(created.id)
+    expect(refreshed?.total).toBe(99)
+    expect(refreshed?.currency).toBe('CNY')
+
+    // Reload from disk preserves extended balanceSpec fields.
+    const lib2 = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: fakeFetch,
+    })
+    await lib2.load()
+    expect(lib2.get(created.id)?.balanceSpec).toEqual(validPatch.patch.balanceSpec)
+  })
+
+  it('auto-detects Sub2API and New-API balance endpoints on test and respects explicit opt-out', async () => {
+    // 1. Auto-detects New-API even when provider authKind is x-api-key.
+    const seenAuth: string[] = []
+    const detectedNewApi = await detectProviderBalance(
+      {
+        isLocal: false,
+        endpoints: {
+          anthropic: 'https://newapi-auto.example.com',
+          chat: 'https://newapi-auto.example.com/v1',
+        },
+        authKind: 'x-api-key',
+        headers: {},
+        currency: null,
+      },
+      'sk-auto-newapi',
+      async (input, init) => {
+        const url = String(input)
+        const hdrs = (init?.headers ?? {}) as Record<string, string>
+        if (url === 'https://newapi-auto.example.com/v1/usage') {
+          return new Response('not found', { status: 404 })
+        }
+        if (url === 'https://newapi-auto.example.com/v1/dashboard/billing/subscription') {
+          seenAuth.push(hdrs['Authorization'] ?? '')
+          return new Response(JSON.stringify({ hard_limit_usd: 25 }), { status: 200 })
+        }
+        if (url.startsWith('https://newapi-auto.example.com/v1/dashboard/billing/usage?')) {
+          return new Response(JSON.stringify({ total_usage: 500 }), { status: 200 })
+        }
+        return new Response('not found', { status: 404 })
+      },
+      2000,
+    )
+    expect(detectedNewApi?.spec).toEqual({ reader: 'new-api' })
+    expect(detectedNewApi?.balance.total).toBe(20)
+    expect(seenAuth[0]).toBe('Bearer sk-auto-newapi')
+
+    // 2. Auto-detects Sub2API during library.test() and persists detectedBalanceSpec onto existing providers.
+    const dir = await makeTempDir()
+    const sub2Fetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-4-5' }] }), {
+          status: 200,
+        })
+      }
+      if (url === 'https://auto-sub2.example.com/v1/usage') {
+        return new Response(JSON.stringify({ remaining: 31.25, unit: 'USD' }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }
+    const lib = new ProviderLibrary({
+      userDataPath: dir,
+      saveSecretKey: async () => {},
+      fetch: sub2Fetch,
+    })
+    await lib.load()
+
+    const pre = await lib.test({
+      baseUrl: 'https://auto-sub2.example.com/v1',
+      apiKey: 'sk-auto-sub2',
+      balanceSpec: { reader: 'auto' },
+    })
+    expect(pre.outcome).toBe('ok')
+    expect(pre.detectedBalanceSpec).toEqual({ reader: 'sub2api' })
+    expect(pre.balance?.total).toBe(31.25)
+
+    // Explicit balanceSpec: null opts out of auto-detection.
+    const optedOut = await lib.test({
+      baseUrl: 'https://auto-sub2.example.com/v1',
+      apiKey: 'sk-auto-sub2',
+      balanceSpec: null,
+    })
+    expect(optedOut.outcome).toBe('ok')
+    expect(optedOut.detectedBalanceSpec).toBeUndefined()
+    expect(optedOut.balance).toBeUndefined()
+
+    // Existing unconfigured custom provider upgrades to sub2api on test().
+    const legacy = await lib.create({
+      name: 'Legacy Relay',
+      endpoints: { chat: 'https://auto-sub2.example.com/v1' },
+      apiKey: 'sk-auto-sub2',
+      balanceSpec: null,
+    })
+    expect(legacy.balanceSpec).toBeNull()
+    const retested = await lib.test({ providerId: legacy.id })
+    expect(retested.detectedBalanceSpec).toEqual({ reader: 'sub2api' })
+    expect(lib.get(legacy.id)?.balanceSpec).toEqual({ reader: 'sub2api' })
+    expect(lib.get(legacy.id)?.balance?.total).toBe(31.25)
   })
 })

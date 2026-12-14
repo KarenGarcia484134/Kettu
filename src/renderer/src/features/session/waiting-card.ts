@@ -1,3 +1,4 @@
+import { queryProtectedEntryControl } from '@renderer/lib/protected-surface'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { openSuggestion } from './entries/workflow-tools'
 
@@ -15,11 +16,13 @@ export function firstWaiting(sessionId: string): string | null {
       (entry?.kind === 'surface_access' && entry.decision === null) ||
       (entry?.kind === 'computer_app' && entry.decision === null) ||
       (entry?.kind === 'computer_setup' && entry.outcome === null) ||
+      (entry?.kind === 'file_access' && entry.source === 'tool' && entry.outcome === null) ||
       (entry?.kind === 'control_ask' && entry.outcome === null) ||
       (entry?.kind === 'market_publish' && entry.outcome === null) ||
       (entry?.kind === 'settings_change' && entry.outcome === null) ||
       (entry?.kind === 'routine_change' && entry.outcome === null) ||
       (entry?.kind === 'mcp_change' && entry.outcome === null) ||
+      (entry?.kind === 'extension_change' && entry.outcome === null) ||
       (entry?.kind === 'bot_change' && entry.outcome === null) ||
       (entry?.kind === 'bot_target_access' && entry.outcome === null) ||
       (entry?.kind === 'bot_ssh_access' && entry.outcome === null) ||
@@ -47,17 +50,18 @@ export function pressWaitingCard(sessionId: string, key: CardKey): boolean {
   const id = firstWaiting(sessionId)
   if (!id) return false
   const scope = `[data-entry-id="${CSS.escape(id)}"]`
-  const selector =
+  const controlSelector =
     key === 'escape'
-      ? `${scope} :is(.ui-apc__deny, .ui-prc__btn--deny)`
+      ? ':is(.ui-apc__deny, .ui-prc__btn--deny)'
       : key === 'confirm'
-        ? `${scope} :is(.ui-prc__btn--primary, .ui-xcc__action, .ui-apc__approve, [data-answer-enter])`
+        ? ':is(.ui-prc__btn--primary, .ui-xcc__action, .ui-apc__approve, [data-answer-enter])'
         : key === 'enter'
-          ? `${scope} :is(.ui-prc__btn--primary, .ui-xcc__action, [data-answer-enter], [data-answer-option][data-highlighted])`
-          : `${scope} :is([data-answer-option="${key}"], [data-review-row="${key - 1}"], .ui-xcc__rows > .ui-xcc__row:nth-child(${key}))`
-  const target = [...document.querySelectorAll<HTMLElement>(selector)].find(
-    (el) => !el.closest('[inert]'),
-  )
+          ? ':is(.ui-prc__btn--primary, .ui-xcc__action, [data-answer-enter], [data-answer-option][data-highlighted])'
+          : `:is([data-answer-option="${key}"], [data-review-row="${key - 1}"], .ui-xcc__rows > .ui-xcc__row:nth-child(${key}))`
+  const selector = `${scope} ${controlSelector}`
+  const target =
+    [...document.querySelectorAll<HTMLElement>(selector)].find((el) => !el.closest('[inert]')) ??
+    queryProtectedEntryControl(id, controlSelector)
   if (!target) return false
   // A card busy with an answer takes the key and does nothing more.
   if (

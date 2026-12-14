@@ -1,6 +1,15 @@
 import { create } from 'zustand'
+import type { FleetHarnessBatchEntry } from '@shared/fleet-harness-updates'
 import type { AgentId } from '@shared/thread'
-import { normalizeReleaseVersion, type ReleaseNotes, type UpdateStatus } from '@shared/updates'
+import {
+  compareReleaseVersions,
+  normalizeReleaseVersion,
+  type ReleaseHighlightLang,
+  type ReleaseHighlightTheme,
+  type ReleaseNotes,
+  type ReleaseNotesRange,
+  type UpdateStatus,
+} from '@shared/updates'
 import { readJson, writeJson } from '@renderer/lib/storage'
 
 /** A harness update asked for in the batch the update card follows, with how it ended so far. */
@@ -42,6 +51,14 @@ interface UpdatesStore {
   harnessInstalling: AgentId | null
   /** The harness updates asked for since the card last settled, in the order asked. */
   harnessBatch: HarnessBatchEntry[]
+  /** Composite `(hostId, agentId)` keys waiting for running sessions on their host to end. */
+  fleetHarnessWaiting: string[]
+  /** Composite `(hostId, agentId)` keys queued behind another update on their host. */
+  fleetHarnessQueued: string[]
+  /** Composite `(hostId, agentId)` keys currently installing across all hosts. */
+  fleetHarnessInstalling: string[]
+  /** Cross-host harness updates asked for in the active or most recent fleet batch. */
+  fleetHarnessBatch: FleetHarnessBatchEntry[]
   /** The update card was closed on updates still to do, so Settings shows a dot until opened. */
   settingsDot: boolean
   /** Counts the asks from outside the window, such as the notch island, to show the update list. */
@@ -61,6 +78,10 @@ export const useUpdatesStore = create<UpdatesStore>()(() => ({
   harnessQueued: [],
   harnessInstalling: null,
   harnessBatch: [],
+  fleetHarnessWaiting: [],
+  fleetHarnessQueued: [],
+  fleetHarnessInstalling: [],
+  fleetHarnessBatch: [],
   settingsDot: readJson<unknown>(SETTINGS_DOT_KEY, false) === true,
   listAsked: 0,
 }))
@@ -87,11 +108,54 @@ export function closeReleaseNotes(): void {
 
 // Renderer-side memory cache so revisiting a release renders synchronously without flicker.
 const releaseNotesCache = new Map<string, ReleaseNotes>()
+const releaseNotesRangeCache = new Map<string, ReleaseNotesRange>()
+const releaseHighlightCache = new Map<string, string | null>()
 let releaseNotesRevalidatePending = false
 const revalidatedReleaseNotes = new Set<string>()
+const revalidatedReleaseNotesRanges = new Set<string>()
+
+export function releaseHighlightCacheKey(
+  version: string,
+  lang: ReleaseHighlightLang,
+  theme: ReleaseHighlightTheme,
+): string {
+  return `${releaseNotesCacheKey(version)}:${lang}:${theme}`
+}
+
+export function getCachedReleaseHighlight(
+  version: string,
+  lang: ReleaseHighlightLang,
+  theme: ReleaseHighlightTheme,
+): string | null | undefined {
+  return releaseHighlightCache.get(releaseHighlightCacheKey(version, lang, theme))
+}
+
+export function setCachedReleaseHighlight(
+  version: string,
+  lang: ReleaseHighlightLang,
+  theme: ReleaseHighlightTheme,
+  url: string | null,
+): void {
+  releaseHighlightCache.set(releaseHighlightCacheKey(version, lang, theme), url)
+}
+
+export function deleteCachedReleaseHighlights(version: string): void {
+  const prefix = `${releaseNotesCacheKey(version)}:`
+  for (const key of [...releaseHighlightCache.keys()]) {
+    if (key.startsWith(prefix)) releaseHighlightCache.delete(key)
+  }
+}
 
 export function releaseNotesCacheKey(version: string): string {
   return normalizeReleaseVersion(version) ?? version.replace(/^v/i, '')
+}
+
+/** 归一化跨版本区间缓存键；当 `fromVersion` 缺失或不早于目标版本时按单版本键处理。 */
+export function releaseNotesRangeCacheKey(toVersion: string, fromVersion?: string | null): string {
+  const to = releaseNotesCacheKey(toVersion)
+  const rawFrom = fromVersion ? releaseNotesCacheKey(fromVersion) : null
+  const validFrom = rawFrom && compareReleaseVersions(rawFrom, to) < 0 ? rawFrom : null
+  return validFrom ? `${validFrom}->${to}` : to
 }
 
 export function getCachedReleaseNotes(version: string): ReleaseNotes | undefined {
@@ -106,10 +170,45 @@ export function deleteCachedReleaseNotes(version: string): void {
   releaseNotesCache.delete(releaseNotesCacheKey(version))
 }
 
+export function getCachedReleaseNotesRange(
+  toVersion: string,
+  fromVersion?: string | null,
+): ReleaseNotesRange | undefined {
+  return releaseNotesRangeCache.get(releaseNotesRangeCacheKey(toVersion, fromVersion))
+}
+
+export function setCachedReleaseNotesRange(
+  range: ReleaseNotesRange,
+  requestedFromVersion?: string | null,
+): void {
+  const key = releaseNotesRangeCacheKey(
+    range.toVersion,
+    requestedFromVersion !== undefined ? requestedFromVersion : range.fromVersion,
+  )
+  releaseNotesRangeCache.set(key, range)
+  const canonicalKey = releaseNotesRangeCacheKey(range.toVersion, range.fromVersion)
+  if (canonicalKey !== key) releaseNotesRangeCache.set(canonicalKey, range)
+  // 同步填充单版本缓存，使后续单版查看与区间查看互相复用。
+  for (const item of range.releases) {
+    setCachedReleaseNotes(item)
+  }
+}
+
+export function deleteCachedReleaseNotesRange(
+  toVersion: string,
+  fromVersion?: string | null,
+): void {
+  releaseNotesRangeCache.delete(releaseNotesRangeCacheKey(toVersion, fromVersion))
+  deleteCachedReleaseNotes(toVersion)
+}
+
 export function clearReleaseNotesCache(): void {
   releaseNotesCache.clear()
+  releaseNotesRangeCache.clear()
+  releaseHighlightCache.clear()
   releaseNotesRevalidatePending = false
   revalidatedReleaseNotes.clear()
+  revalidatedReleaseNotesRanges.clear()
 }
 
 /**
@@ -121,6 +220,18 @@ export function consumeReleaseNotesRevalidate(version: string): boolean {
   const key = releaseNotesCacheKey(version)
   if (revalidatedReleaseNotes.has(key)) return false
   revalidatedReleaseNotes.add(key)
+  return true
+}
+
+/** 显式检查更新后，每个版本区间仅触发一次强制上游重验。 */
+export function consumeReleaseNotesRangeRevalidate(
+  toVersion: string,
+  fromVersion?: string | null,
+): boolean {
+  if (!releaseNotesRevalidatePending) return false
+  const key = releaseNotesRangeCacheKey(toVersion, fromVersion)
+  if (revalidatedReleaseNotesRanges.has(key)) return false
+  revalidatedReleaseNotesRanges.add(key)
   return true
 }
 

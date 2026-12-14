@@ -2,6 +2,8 @@
 // only other end. Main sends the view it built and every word the helper shows; the helper sends
 // back only what the user did, which main checks against what it sent before acting on it.
 
+import type { LimitLevel } from '@shared/plan-limits'
+import type { IslandStyle } from '@shared/settings'
 import type { ToolKind } from '@shared/thread'
 
 /** Raised whenever either side's messages change in a way the other must know. */
@@ -105,10 +107,12 @@ export interface IslandNotice {
   title: string
   /** Grey words after the title. */
   detail: string | null
-  /** A plan limit window's ring: how full, whether used up, and the words beside it. */
-  meter: { percent: number; reached: boolean; text: string } | null
-  /** Grey words at the end, such as when the window resets. */
+  /** A plan limit window's ring: how full, whether used up, its tone level, and the words beside it. */
+  meter: { percent: number; reached: boolean; text: string; level?: LimitLevel } | null
+  /** Grey words at the end, such as when the window resets, or a subtle secondary pool hint. */
   trailing: string | null
+  /** Optional tone for `trailing`; defaults to muted time text when omitted. */
+  trailingTone?: 'muted' | 'warn'
   /** A button that acts in place, by its words; null when a click opens Kettu instead. */
   button: string | null
   /** The words that say a click opens Kettu. */
@@ -156,6 +160,8 @@ export type MainToIsland =
       locale: string
       strings: Record<string, string>
       colorMode: ColorMode
+      /** Cutout style preference; omitted on older main processes (helper defaults to `'auto'`). */
+      style?: IslandStyle
       stuckAfterMs: number
     }
   | ({ type: 'view'; seq: number } & IslandView)
@@ -181,7 +187,7 @@ export type MainToIsland =
       body: string
       /** Whose mark leads a pop with no row; null or absent for Kettu's fox. */
       mark?: IslandMark | null
-      /** A plan limit window's use, for its ring. */
+      /** A plan limit window's displayed percentage (used or left), for its ring. */
       percent?: number | null
       /** What a click on a pop with no row does, sent back as a notice. */
       action?: string | null
@@ -189,6 +195,7 @@ export type MainToIsland =
   | ({ type: 'answered'; id: string } & AnswerResult)
   | { type: 'strings'; locale: string; strings: Record<string, string> }
   | { type: 'appearance'; colorMode: ColorMode }
+  | { type: 'style'; style: IslandStyle }
   | { type: 'quit' }
 
 export type IslandToMain =

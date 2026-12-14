@@ -17,8 +17,9 @@ import type {
   ToolbarItem,
   ToolbarSide,
 } from '@shared/settings'
+import { resolveShortcut, type CustomShortcutOverrides } from '@shared/shortcuts'
 import { newSession } from '@renderer/app/actions'
-import { ALWAYS_ON_TOP_SHORTCUT, toggleAlwaysOnTop } from '@renderer/app/always-on-top'
+import { toggleAlwaysOnTop } from '@renderer/app/always-on-top'
 import { HISTORY_SHORTCUTS, showHistory } from '@renderer/app/history'
 import { toast } from '@renderer/components/ui/toast'
 import { focusedPane } from '@renderer/features/split/layout'
@@ -30,6 +31,7 @@ import { SIDEBAR_WIDTH_DEFAULT, clampSidebarWidth } from '@renderer/lib/toolbar-
 import { useProjectsStore } from '@renderer/stores/projects'
 import { useSettingsStore } from '@renderer/stores/settings'
 import {
+  hasPanelProject,
   openOverview,
   openSettings,
   openSettingsRow,
@@ -64,24 +66,27 @@ export const TOOLBAR_ITEM_ICON: Record<ToolbarItem, IconSvgElement> = {
 }
 
 /** Platform shortcut token shown in tooltips and the More menu, or null when unbound. */
-export function toolbarItemShortcut(item: ToolbarItem): string | null {
+export function toolbarItemShortcut(
+  item: ToolbarItem,
+  overrides?: CustomShortcutOverrides | null,
+): string | null {
   switch (item) {
     case 'pin':
-      return ALWAYS_ON_TOP_SHORTCUT
+      return resolveShortcut('toggleAlwaysOnTop', overrides)
     case 'search':
-      return 'Mod+K'
+      return resolveShortcut('searchSessions', overrides)
     case 'activity':
       return null
     case 'new-session':
-      return 'Mod+N'
+      return resolveShortcut('newSession', overrides)
     case 'overview':
       return null
     case 'all-history':
       return HISTORY_SHORTCUTS.all
     case 'terminal':
-      return 'Ctrl+`'
+      return resolveShortcut('toggleTerminal', overrides)
     case 'settings':
-      return 'Mod+,'
+      return resolveShortcut('settings', overrides)
   }
 }
 
@@ -95,11 +100,12 @@ export function resolveFocusedTerminalPanel(): string | null {
   const view = useViewStore.getState()
   if (view.settings.open) return null
   if (sessionsShown(view.main)) {
-    return panelOf(
+    const panel = panelOf(
       focusedPane(view.layout).view,
       view.projectPath,
       useProjectsStore.getState().projects,
     )
+    return hasPanelProject(panel) ? panel : null
   }
   if (view.main.kind === 'bot') return shownPanel(view)
   return null
@@ -116,7 +122,8 @@ export function useFocusedTerminalPanel(): string | null {
   const projects = useProjectsStore((s) => s.projects)
   if (settingsOpen) return null
   if (sessionsShown(main)) {
-    return panelOf(focusedPane(layout).view, projectPath, projects)
+    const panel = panelOf(focusedPane(layout).view, projectPath, projects)
+    return hasPanelProject(panel) ? panel : null
   }
   if (main.kind === 'bot') {
     return shownPanel({ main, layout, projectPath, sidePane, botPagePanel }, projects)
@@ -221,7 +228,7 @@ export function activityDotToneClass(tone: ActivityBucket): string {
     case 'interrupted':
       return 'bg-warning'
     case 'running':
-      return 'bg-(--thread-fox) motion-safe:animate-pulse'
+      return 'bg-(--thread-fox)'
     case 'completed':
       return 'bg-(--shell-accent)'
     case 'background':

@@ -6,7 +6,8 @@ import {
   InformationCircleIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { PlanLimit, ProviderBalance } from '@shared/agent-host'
+import type { ProviderBalance } from '@shared/agent-host'
+import { associatedProfilesSummary } from '@shared/plan-accounts'
 import type { AgentId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
@@ -16,19 +17,19 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/compone
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
-import { countdown, planReset } from '@renderer/features/sidebar/plan-usage'
+import { countdown, planReset, planResetShort } from '@renderer/features/sidebar/plan-usage'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import {
   balanceLabel,
+  fullTime,
   limitLabel,
   limitLength,
   limitShort,
+  limitShortScope,
   longAgo,
   monthDayTime,
   planAmount,
   planBalance,
-  resetDay,
-  resetTime,
   shortAgo,
 } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
@@ -37,23 +38,26 @@ import { shownPercent } from '@renderer/lib/plan-limit'
 import type { LimitWay } from '@renderer/lib/plan-readings'
 import { useNow } from '@renderer/lib/use-now'
 import { agentsOn, isInstalled, useAgentsStore, usePlanReadings } from '@renderer/stores/agents'
-import { planLimitWays, readLimitsThrough } from '@renderer/stores/usage'
 import {
-  useHostName,
-  useShownHostAgents,
-  useWindowHost,
-  useWindowHostAway,
-} from '@renderer/stores/window-host'
+  planLimitWays,
+  readLimitsThrough,
+  useUsageHost,
+  useUsageHostAgents,
+  useUsageHostAway,
+} from '@renderer/stores/usage'
+import { useHostName } from '@renderer/stores/window-host'
 import {
+  PLAN_CARD_DETAIL_WINDOW_LIMIT,
+  planCardResetPlan,
   planColumns,
   resetsAhead,
   ringStroke,
   usageCards,
   windowPace,
-  type CardRing,
   type LimitRead,
   type UsageCard,
   type WindowPace,
+  type WindowResetSlot,
 } from './plan-cards'
 import { SpendResetDialog } from './spend-reset'
 import { wholePercent } from './text'
@@ -62,9 +66,6 @@ const RINGS = 80
 /** A reading this old says on its card how long ago it was taken. */
 const STALE = 60 * 60_000
 const HOUR = 60 * 60_000
-const DAY = 24 * HOUR
-/** Up to this many windows, each gets a second line with its reset. */
-const TWO_LINES = 2
 
 /** A time ahead in one unit or two at most, rounded to the hour past one: "42m", "2h", "1d 5h". */
 function roughly(ms: number): string {
@@ -79,17 +80,17 @@ function roughly(ms: number): string {
  * reading from any of them.
  */
 export function PlanLimits({ used }: { used: Readonly<Record<string, readonly AgentId[]>> }) {
-  const host = useWindowHost()
-  // Each choice of hosts reads its limits afresh.
+  const host = useUsageHost()
+  // 用量页切换设备筛选后重新读取目标范围的计划限额。
   return <HostPlanLimits key={host.kind === 'all' ? '*' : (host.hostId ?? '')} used={used} />
 }
 
 function HostPlanLimits({ used }: { used: Readonly<Record<string, readonly AgentId[]>> }) {
   const { t } = useTranslation('usage')
   const now = useNow()
-  const shownHosts = useShownHostAgents()
+  const shownHosts = useUsageHostAgents()
   const readings = usePlanReadings()
-  const away = useWindowHostAway() !== null
+  const away = useUsageHostAway() !== null
   // Read afresh when the page opens, unless the host is away: an account once, through one of its
   // computers; the host asks each agent at most once a minute.
   const [toRead] = useState(() => {
@@ -281,7 +282,7 @@ function ResetsAhead({ resets, now }: { resets: ReturnType<typeof resetsAhead>; 
       ) : (
         <ol className="k-u-resets__list">
           {resets.map(({ key, card, ring, at }) => {
-            const when = at - now < DAY ? countdown(at - now) : resetTime(at, now)
+            const when = planResetShort(at, now)
             const window = limitShort(ring.limit, ' · ')
             const percent = shownPercent(ring.percent, view)
             const host = card.showHostLabel ? hostName(card.hostId) : null
@@ -359,7 +360,20 @@ function PlanCard({ card, named, now }: { card: UsageCard; named: boolean; now: 
   const resets = card.resets
   const view = useLimitView()
   const where = [...new Set(card.places.map((place) => hostName(place.hostId)))]
-  const cardLabel = [card.name, card.showHostLabel ? host : null, card.plan]
+  const profiles = associatedProfilesSummary(card.places, hostName)
+  const profilesText = profiles
+    ? t('limits.profiles', {
+        count: profiles.count,
+        names: profiles.entries
+          .map((entry) =>
+            entry.hostName
+              ? t('limits.profileOnHost', { name: entry.name, host: entry.hostName })
+              : entry.name,
+          )
+          .join(' · '),
+      })
+    : null
+  const cardLabel = [card.name, card.showHostLabel ? host : null, card.plan, profilesText]
     .filter(Boolean)
     .join(', ')
   const hoverTitle = [card.name, card.showHostLabel ? host : null, card.plan]
@@ -393,20 +407,21 @@ function PlanCard({ card, named, now }: { card: UsageCard; named: boolean; now: 
           ? t('resets.never')
           : t('resets.until', { time: monthDayTime(credits.each[0]!.until) })
     }`
-  const next: PlanLimit | undefined = card.rings
-    .map((ring) => ring.limit)
-    .filter((limit) => limit.resetsAt !== null && limit.resetsAt > now)
-    .sort((a, b) => a.resetsAt! - b.resetsAt!)[0]
+  // 统一规划单卡内各窗口与底栏的重置时间归宿，确保同一窗口倒计时整卡只展示一次。
+  const resetPlan = planCardResetPlan(card.rings, now)
+  const hasInlineReset = resetPlan.windows.some((slot) => slot.resetPlacement === 'inline-wide')
+  const footerReset = resetPlan.footerReset
+  const next = footerReset.kind === 'compact-next' ? footerReset.ring.limit : null
   const nextText =
     next &&
     t('limits.nextReset', {
       window: limitLabel(next),
-      // Past six days resetTime gives the day alone, and the tooltip names the time too.
-      time:
-        next.resetsAt! - now < 6 * DAY
-          ? resetTime(next.resetsAt!, now)
-          : monthDayTime(next.resetsAt!),
+      time: fullTime(next.resetsAt!),
     })
+  const hasExtras = holds.length > 0 || credits !== null
+  const showEnd = footerReset.kind !== 'none' || hasExtras
+  const compactOnlyEnd = footerReset.kind === 'compact-next' && !hasExtras
+  const extrasOnlyEnd = footerReset.kind === 'none' && hasExtras
   const age = !failed && card.readAt !== null && now - card.readAt > STALE && (
     <span className="k-u-plan__age" title={t('limits.read', { ago: longAgo(card.readAt, now) })}>
       <Icon icon={Clock01Icon} size={12} />
@@ -431,6 +446,11 @@ function PlanCard({ card, named, now }: { card: UsageCard; named: boolean; now: 
           <span className="k-u-plan__host">
             <HostIcon platform={hostInfo.platform} className="k-u-plan__host-icon" />
             <span>{host}</span>
+          </span>
+        )}
+        {profilesText && (
+          <span className="k-u-plan__profiles" title={profilesText}>
+            {profilesText}
           </span>
         )}
       </div>
@@ -467,14 +487,13 @@ function PlanCard({ card, named, now }: { card: UsageCard; named: boolean; now: 
             {...ringStroke(card.rings.length, RINGS)}
             className="k-u-rings"
           />
-          <div className="k-u-plan__lines" data-two={card.rings.length <= TWO_LINES || undefined}>
-            {card.rings.map((ring) => (
-              <WindowLine
-                key={ring.limit.window}
-                ring={ring}
-                now={now}
-                second={card.rings.length <= TWO_LINES}
-              />
+          <div
+            className="k-u-plan__lines"
+            data-two={card.rings.length <= PLAN_CARD_DETAIL_WINDOW_LIMIT || undefined}
+            data-inline-reset={hasInlineReset || undefined}
+          >
+            {resetPlan.windows.map((slot) => (
+              <WindowLine key={slot.ring.limit.window} slot={slot} now={now} />
             ))}
             {failed && card.readAt !== null && (
               <span className="k-u-plan__last">
@@ -485,60 +504,64 @@ function PlanCard({ card, named, now }: { card: UsageCard; named: boolean; now: 
         </div>
       )}
       {resets?.error && <span className="k-u-plan__last">{t(`resets.error.${resets.error}`)}</span>}
-      {(card.rings.length > 0 || credits) && (
-        <div className="k-u-plan__end">
+      {showEnd && (
+        <div
+          className="k-u-plan__end"
+          data-compact-only={compactOnlyEnd || undefined}
+          data-extras-only={extrasOnlyEnd || undefined}
+        >
           {next ? (
-            <span className="k-u-plan__next" title={nextText}>
+            <span className="k-u-plan__next" data-compact-only title={nextText ?? undefined}>
               <Icon icon={Clock01Icon} size={13} />
               <b aria-hidden className="k-num">
-                {next.resetsAt! - now < DAY
-                  ? countdown(next.resetsAt! - now)
-                  : resetTime(next.resetsAt!, now)}
+                {planResetShort(next.resetsAt!, now)}
               </b>
-              <span aria-hidden>· {limitLength(next)}</span>
+              <span aria-hidden>· {limitShort(next, ' · ')}</span>
               <span className="sr-only">{nextText}</span>
             </span>
           ) : (
-            card.rings.length > 0 && (
+            footerReset.kind === 'not-started' && (
               <span className="k-u-plan__next">
                 <Icon icon={Clock01Icon} size={13} />
                 <span>{t('limits.notStarted')}</span>
               </span>
             )
           )}
-          <span className="k-u-plan__extras">
-            {holds.map((balance) => (
-              <span
-                key={`${balance.label}/${balance.currency}`}
-                className="k-u-plan__extra"
-                title={`${balanceLabel(balance.label)} ${amountOf(balance)}`}
-              >
-                <span>{balanceLabel(balance.label)}</span>
-                <b className="k-num">{amountOf(balance)}</b>
-              </span>
-            ))}
-            {credits && (
-              <span className="k-u-plan__extra" title={creditsText!}>
-                <Icon icon={ArrowReloadHorizontalIcon} size={13} />
-                <b aria-hidden className="k-num">
-                  {credits.count}
-                </b>
-                <span className="sr-only">{creditsText}</span>
-              </span>
-            )}
-            {credits?.each && (
-              <button
-                type="button"
-                className="k-u-plan__use"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  setSpending(true)
-                }}
-              >
-                {t('resets.use')}
-              </button>
-            )}
-          </span>
+          {hasExtras && (
+            <span className="k-u-plan__extras">
+              {holds.map((balance) => (
+                <span
+                  key={`${balance.label}/${balance.currency}`}
+                  className="k-u-plan__extra"
+                  title={`${balanceLabel(balance.label)} ${amountOf(balance)}`}
+                >
+                  <span>{balanceLabel(balance.label)}</span>
+                  <b className="k-num">{amountOf(balance)}</b>
+                </span>
+              ))}
+              {credits && (
+                <span className="k-u-plan__extra" title={creditsText!}>
+                  <Icon icon={ArrowReloadHorizontalIcon} size={13} />
+                  <b aria-hidden className="k-num">
+                    {credits.count}
+                  </b>
+                  <span className="sr-only">{creditsText}</span>
+                </span>
+              )}
+              {credits?.each && (
+                <button
+                  type="button"
+                  className="k-u-plan__use"
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    setSpending(true)
+                  }}
+                >
+                  {t('resets.use')}
+                </button>
+              )}
+            </span>
+          )}
         </div>
       )}
       {named && (
@@ -592,30 +615,32 @@ function PlanCard({ card, named, now }: { card: UsageCard; named: boolean; now: 
         <HoverCardContent side="bottom" align="start" sideOffset={6} className="w-80">
           <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-baseline gap-x-3 gap-y-1.5 text-hint">
             <span className="col-span-3 truncate font-medium text-primary">{hoverTitle}</span>
-            {card.rings.map((ring) => {
-              const pace = windowPace(ring.limit, now)
-              return (
-                <span key={ring.limit.window} className="contents">
-                  <span className="text-tertiary">{limitLabel(ring.limit)}</span>
-                  <span className="text-right font-medium text-primary tabular-nums">
-                    {shownPercent(ring.percent, view)}%
-                  </span>
-                  <span className="text-right whitespace-nowrap text-secondary">
-                    {ring.limit.resetsAt === null
-                      ? ''
-                      : (planReset(ring.limit.resetsAt, now) ?? '')}
-                  </span>
-                  {pace && !ring.reached && (
-                    <span
-                      className="col-span-3 -mt-1 truncate text-tertiary data-out:text-(--plan-bad-text)"
-                      data-out={pace.outAt !== null || undefined}
-                    >
-                      <PaceText pace={pace} ring={ring} now={now} />
-                    </span>
-                  )}
+            {resetPlan.windows.map(({ ring, pace }) => (
+              <span key={ring.limit.window} className="contents">
+                <span className="text-tertiary">{limitLabel(ring.limit)}</span>
+                <span className="text-right font-medium text-primary tabular-nums">
+                  {shownPercent(ring.percent, view)}%
                 </span>
-              )
-            })}
+                <span
+                  className="text-right whitespace-nowrap text-secondary"
+                  title={
+                    ring.limit.resetsAt !== null && ring.limit.resetsAt > now
+                      ? fullTime(ring.limit.resetsAt)
+                      : undefined
+                  }
+                >
+                  {ring.limit.resetsAt === null ? '' : (planReset(ring.limit.resetsAt, now) ?? '')}
+                </span>
+                {pace && !ring.reached && (
+                  <span
+                    className="col-span-3 -mt-1 truncate text-tertiary data-out:text-(--warning)"
+                    data-out={pace.outAt !== null || undefined}
+                  >
+                    <PaceText pace={pace} now={now} />
+                  </span>
+                )}
+              </span>
+            ))}
             {resets?.each?.map((credit, index) => (
               <span key={credit.id} className="contents">
                 <span className="col-span-2 truncate text-tertiary">
@@ -645,52 +670,82 @@ function PlanCard({ card, named, now }: { card: UsageCard; named: boolean; now: 
 }
 
 /**
- * A window's line: its short name and percentage, or when it comes back once used up. With room,
- * a second line says when it resets; one that runs out before its reset at its pace says when,
- * in the error color, in place of that line or as a second line of its own.
+ * 单个配额窗口行：主行展示窗口名与用量百分比（已用完时显示“已用完”而非重复倒计时）；
+ * 若触发预计提前用完，先以警示色独立展示“预计用完”预测行，再以中性色展示唯一的实际重置时间。
  */
-function WindowLine({ ring, now, second }: { ring: CardRing; now: number; second: boolean }) {
+function WindowLine({ slot, now }: { slot: WindowResetSlot; now: number }) {
   const { t } = useTranslation('usage')
   const view = useLimitView()
+  const { ring } = slot
   const name = limitLabel(ring.limit)
+  const length = limitLength(ring.limit)
+  const scope = limitShortScope(ring.limit)
   const resetsAt = ring.limit.resetsAt
   const reset = resetsAt === null ? null : planReset(resetsAt, now)
-  const pace = ring.reached ? null : windowPace(ring.limit, now)
-  const out =
-    pace?.outAt != null && resetsAt !== null
-      ? t('limits.outIn', { time: roughly(pace.outAt - now), day: resetDay(resetsAt, now) })
-      : null
+  const exactReset = resetsAt === null ? null : fullTime(resetsAt)
+  const outTime = slot.projectedOutAt !== null ? roughly(slot.projectedOutAt - now) : ''
+  const paceText = outTime ? t('limits.outIn', { time: outTime }) : null
   const unit =
     ring.limit.amount?.unit === 'credits'
       ? t('limits.units.credits')
       : ring.limit.amount?.unit === 'requests'
         ? t('limits.units.premiumRequests')
         : ring.limit.amount?.unit
-  const below = out ?? (second ? reset : null)
+  const srText = [
+    t(view === 'left' ? 'limits.windowLeft' : 'limits.windowUsed', {
+      window: name,
+      percent: shownPercent(ring.percent, view),
+    }),
+    paceText,
+    reset,
+  ]
+    .filter(Boolean)
+    .join(' ')
   return (
     <div className="k-u-plan__window">
       <span className="k-u-plan__line">
-        <span aria-hidden className="k-u-plan__win">
-          {limitShort(ring.limit, ' · ')}
-        </span>
+        {scope ? (
+          <>
+            <span aria-hidden className="k-u-plan__period">
+              {length}
+            </span>
+            <span aria-hidden className="k-u-plan__sep">
+              ·
+            </span>
+            <span aria-hidden className="k-u-plan__scope">
+              {scope}
+            </span>
+          </>
+        ) : (
+          <span aria-hidden className="k-u-plan__win">
+            {length}
+          </span>
+        )}
         <b aria-hidden className="k-num" data-level={ring.level}>
-          {ring.reached && resetsAt! > now
-            ? t('limits.backIn', { time: countdown(resetsAt! - now)! })
+          {slot.primaryKind === 'reached'
+            ? t('limits.reached')
             : `${shownPercent(ring.percent, view)}%`}
         </b>
-        {reset && !below && <small aria-hidden>{reset}</small>}
-        <span className="sr-only">
-          {t(view === 'left' ? 'limits.windowLeft' : 'limits.windowUsed', {
-            window: name,
-            percent: shownPercent(ring.percent, view),
-          })}
-          {` ${out ?? reset ?? ''}`}
-        </span>
+        {slot.resetPlacement === 'inline-wide' && reset && exactReset && (
+          <Tooltip>
+            <TooltipTrigger render={<small aria-hidden />}>{reset}</TooltipTrigger>
+            <TooltipContent>{exactReset}</TooltipContent>
+          </Tooltip>
+        )}
+        <span className="sr-only">{srText}</span>
       </span>
-      {below && (
-        <span aria-hidden className="k-u-plan__below" data-out={out !== null || undefined}>
-          {below}
+      {paceText && (
+        <span aria-hidden className="k-u-plan__pace" title={paceText}>
+          {paceText}
         </span>
+      )}
+      {slot.resetPlacement === 'below' && reset && exactReset && (
+        <Tooltip>
+          <TooltipTrigger render={<span aria-hidden className="k-u-plan__below" />}>
+            {reset}
+          </TooltipTrigger>
+          <TooltipContent>{exactReset}</TooltipContent>
+        </Tooltip>
       )}
       {ring.limit.amount && (
         <span className="k-u-plan__amount">
@@ -706,20 +761,19 @@ function WindowLine({ ring, now, second }: { ring: CardRing; now: number; second
   )
 }
 
-/** Where a window's use heads at its pace so far: how much of it has passed, then by when. */
-function PaceText({ pace, ring, now }: { pace: WindowPace; ring: CardRing; now: number }) {
+/** 悬浮卡内的消耗速率说明：展示窗口已过进度与预测结论，不重复右侧已展示的重置时间。 */
+function PaceText({ pace, now }: { pace: WindowPace; now: number }) {
   const { t } = useTranslation('usage')
   const passed = t('limits.pace.passed', { share: wholePercent(pace.passed) })
-  if (pace.outAt !== null && ring.limit.resetsAt !== null) {
-    return (
-      <>
-        {passed} ·{' '}
-        {t('limits.pace.out', {
-          time: roughly(pace.outAt - now),
-          back: resetTime(ring.limit.resetsAt, now),
-        })}
-      </>
-    )
+  if (pace.outAt !== null) {
+    const outTime = roughly(pace.outAt - now)
+    if (outTime) {
+      return (
+        <>
+          {passed} · {t('limits.pace.out', { time: outTime })}
+        </>
+      )
+    }
   }
   if (pace.projected === null) return <>{passed}</>
   return (

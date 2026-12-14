@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { cacheHitOf } from '@shared/prompt-cache'
 import {
   applyPatches,
+  isStepInfoNotice,
   threadEntries,
   threadFromSnapshot,
   type Patch,
@@ -217,6 +218,8 @@ describe('tool calls', () => {
         {
           type: 'diff',
           path: '/work/app/notes.txt',
+          oldStart: 1,
+          newStart: 1,
           oldText: 'hello from notes\nline two\nline three',
           newText: 'hello from notes\nline 2\nline three',
         },
@@ -427,6 +430,45 @@ describe('other events', () => {
     ])
     expect(thread.session.title).toBe('Refactor auth')
     expect(effects).toEqual([{ kind: 'title', title: 'Refactor auth' }])
+  })
+
+  it('maps info extension notifications as collapsible step info notices while keeping warning and error top-level (#4559)', () => {
+    const { entries } = run([
+      {
+        type: 'extension_ui_request',
+        id: 'n-info',
+        method: 'notify',
+        message: 'RTK: git status -> rtk git status',
+        notifyType: 'info',
+      },
+      {
+        type: 'extension_ui_request',
+        id: 'n-default',
+        method: 'notify',
+        message: 'RTK: saved 82% tokens',
+      },
+      {
+        type: 'extension_ui_request',
+        id: 'n-warn',
+        method: 'notify',
+        message: 'RTK binary missing',
+        notifyType: 'warning',
+      },
+      {
+        type: 'extension_ui_request',
+        id: 'n-err',
+        method: 'notify',
+        message: 'RTK rewrite failed',
+        notifyType: 'error',
+      },
+    ])
+    expect(entries).toMatchObject([
+      { kind: 'notice', severity: 'info', title: 'RTK: git status -> rtk git status' },
+      { kind: 'notice', severity: 'info', title: 'RTK: saved 82% tokens' },
+      { kind: 'notice', severity: 'warning', title: 'RTK binary missing' },
+      { kind: 'notice', severity: 'error', title: 'RTK rewrite failed' },
+    ])
+    expect(entries.map((entry) => isStepInfoNotice(entry))).toEqual([true, true, false, false])
   })
 
   it("leave what belongs to the run or to pi's terminal UI to the connection", () => {
@@ -1019,5 +1061,126 @@ describe('where an edit from a message cuts', () => {
       entry: tree[2],
       hasPriorHistory: true,
     })
+  })
+})
+
+describe('pi-subagents tool semantics and subagent-notify custom messages (#5556)', () => {
+  it('formats semantic titles for subagent, bg_wait, subagent_supervisor, and subagents_enable', () => {
+    expect(
+      toolFacts(
+        'subagent',
+        { agent: 'scout', label: 'Map auth flow', task: 'Find token refresh' },
+        '/repo',
+      ),
+    ).toMatchObject({
+      title: 'Subagent (scout): Map auth flow',
+      description: 'Find token refresh',
+      toolKind: 'other',
+    })
+    expect(
+      toolFacts(
+        'subagent',
+        {
+          tasks: [
+            { agent: 'scout', label: 'Auth' },
+            { agent: 'worker', label: 'Cache' },
+          ],
+        },
+        '/repo',
+      ),
+    ).toMatchObject({ title: 'Subagents (2): Auth, Cache' })
+    expect(
+      toolFacts('subagent', { chain: [{ agent: 'worker' }, { agent: 'reviewer' }] }, '/repo'),
+    ).toMatchObject({ title: 'Subagent chain (2): worker -> reviewer' })
+    expect(toolFacts('subagent', { workflow: 'release-check' }, '/repo')).toMatchObject({
+      title: 'Subagent workflow: release-check',
+    })
+    expect(toolFacts('bg_wait', { ids: ['run-01a2b3c4'] }, '/repo')).toMatchObject({
+      title: 'Wait for subagent: run-01a2b3c4',
+    })
+    expect(toolFacts('bg_wait', { ids: ['r1', 'r2'] }, '/repo')).toMatchObject({
+      title: 'Wait for 2 subagents',
+    })
+    expect(
+      toolFacts('subagent_supervisor', { action: 'inspect', asyncId: 'wf-09e8d7c6' }, '/repo'),
+    ).toMatchObject({
+      title: 'Subagent supervisor: inspect (wf-09e8d7c6)',
+    })
+    expect(toolFacts('subagents_enable', { enabled: true }, '/repo')).toMatchObject({
+      title: 'Enable subagents',
+    })
+    expect(toolFacts('subagents_enable', { enabled: false }, '/repo')).toMatchObject({
+      title: 'Disable subagents',
+    })
+  })
+
+  it('forwards subagent-notify details even when display is false without dumping raw text into agent entries', () => {
+    const notified: Array<{ content: string; details: unknown; replaying: boolean }> = []
+    const mapper = new SessionMapper('/repo', {
+      onSubagentNotify: (payload) => notified.push(payload),
+    })
+    const thread = fresh()
+    const scope = newTurnScope()
+    let seq = 0
+    const context = (replaying: boolean): MapperContext => ({
+      thread,
+      replaying,
+      cancelling: false,
+      scope,
+      now: 1000,
+      nextId: () => `e:${++seq}`,
+      sessionIdFor: () => null,
+    })
+
+    const hiddenOut = mapper.entry(
+      {
+        type: 'custom_message',
+        id: 'entry_notify_01',
+        parentId: null,
+        customType: 'subagent-notify',
+        content: 'Background task completed: **scout**\n\nFound 3 handlers.',
+        display: false,
+        details: {
+          runs: [{ runId: 'run-01a2b3c4', agent: 'scout', status: 'completed' }],
+        },
+      },
+      context(true),
+    )
+    expect(notified).toHaveLength(1)
+    expect(notified[0]).toMatchObject({
+      replaying: true,
+      details: { runs: [{ runId: 'run-01a2b3c4', agent: 'scout', status: 'completed' }] },
+    })
+    expect(hiddenOut?.patches).toEqual([])
+
+    // Visible notifications render as a structured notice rather than a plain agent message.
+    const visibleOut = mapper.event(
+      {
+        type: 'message_end',
+        message: {
+          role: 'custom',
+          customType: 'subagent-notify',
+          content: 'Background task failed: **worker**\n\nBuild exited with code 1.',
+          display: true,
+          details: {
+            runs: [{ runId: 'run-fail-1', agent: 'worker', status: 'failed' }],
+          },
+        },
+      },
+      context(false),
+    )
+    expect(notified).toHaveLength(2)
+    expect(visibleOut?.patches).toHaveLength(1)
+    const added = visibleOut?.patches[0]
+    expect(added).toMatchObject({
+      op: 'entry.add',
+      entry: {
+        kind: 'notice',
+        severity: 'error',
+        title: 'Background task failed: worker',
+        description: 'Build exited with code 1.',
+      },
+    })
+    expect(thread.order).toEqual([])
   })
 })

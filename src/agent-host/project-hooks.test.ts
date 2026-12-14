@@ -1,15 +1,9 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { folderHooks } from './claude/project-hooks'
 import { ProjectHooksAnswers } from './project-hooks'
-import {
-  migrate,
-  parseProjectHooksFile,
-  PROJECT_HOOKS_MIGRATIONS,
-  projectHooksFile,
-} from './storage'
+import { projectHooksFile } from './storage'
 
 let dir: string
 const stores: ProjectHooksAnswers[] = []
@@ -19,7 +13,6 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  // An answer's write may still be on its way to the folder.
   await Promise.all(stores.splice(0).map((store) => store.flush()))
   await rm(dir, { recursive: true, force: true })
 })
@@ -31,126 +24,81 @@ async function answers(): Promise<ProjectHooksAnswers> {
   return store
 }
 
-describe("a folder's own hooks", () => {
-  it('are held until the user answers for them, in that folder only', async () => {
+describe("a folder's project settings & hooks authorization store", () => {
+  it('tracks allow, skip, all, and digest changes per folder and harness', async () => {
     const store = await answers()
-    expect(store.allowed('/repo', 'a')).toBeNull()
-    store.answer('/repo', 'a', 'use')
-    expect(store.allowed('/repo', 'a')).toBe(true)
-    expect(store.allowed('/other', 'a')).toBeNull()
+    expect(store.hasAnySkipped()).toBe(false)
+    expect(store.allowed('/repo', 'd1', 'opencode')).toBeNull()
+
+    store.answer('/repo', 'd1', 'skip', 'opencode')
+    expect(store.allowed('/repo', 'd1', 'opencode')).toBe(false)
+    expect(store.allowed('/repo', 'd2', 'opencode')).toBeNull()
+    expect(store.allowed('/repo', 'd1', 'codex')).toBeNull()
+    expect(store.hasAnySkipped()).toBe(true)
+    expect(store.hasSkipped('/repo')).toBe(true)
+    expect(store.hasSkipped('/repo', 'opencode')).toBe(true)
+    expect(store.hasSkipped('/repo', 'codex')).toBe(false)
+
+    store.answer('/repo', 'd1', 'all', 'codex')
+    expect(store.allowed('/repo', 'anything', 'codex')).toBe(true)
   })
 
-  it('ask again once they change after a Run or a Don’t run, but not after Always run', async () => {
+  it('flips digest-bound skips to use on allowSkipped without changing unrelated entries', async () => {
     const store = await answers()
-    store.answer('/repo', 'a', 'use')
-    expect(store.allowed('/repo', 'b')).toBeNull()
-    store.answer('/repo', 'b', 'skip')
-    expect(store.allowed('/repo', 'b')).toBe(false)
-    expect(store.allowed('/repo', 'c')).toBeNull()
-    store.answer('/repo', 'c', 'all')
-    expect(store.allowed('/repo', 'd')).toBe(true)
+    store.answer('/repo', 'd1', 'skip', 'opencode')
+    store.answer('/repo', 'd2', 'use', 'codex')
+    store.answer('/other', 'd3', 'skip', 'opencode')
+
+    expect(store.allowSkipped('/repo')).toBe(true)
+    expect(store.allowSkipped('/repo')).toBe(false)
+    expect(store.allowed('/repo', 'd1', 'opencode')).toBe(true)
+    // Digest verification stays intact after switching to allowed (never silently promoted to all).
+    expect(store.allowed('/repo', 'd1-changed', 'opencode')).toBeNull()
+    expect(store.allowed('/repo', 'd2', 'codex')).toBe(true)
+    expect(store.hasSkipped('/repo')).toBe(false)
+    expect(store.hasSkipped('/other')).toBe(true)
+
+    await store.flush()
+    const reloaded = await answers()
+    expect(reloaded.allowed('/repo', 'd1', 'opencode')).toBe(true)
+    expect(reloaded.allowed('/other', 'd3', 'opencode')).toBe(false)
   })
 
-  it('keep each harness’s answer apart, Claude Code’s by default', async () => {
-    const store = await answers()
-    store.answer('/repo', 'a', 'all')
-    expect(store.allowed('/repo', 'a', 'codex')).toBeNull()
-    store.answer('/repo', 'x', 'use', 'codex')
-    expect(store.allowed('/repo', 'x', 'codex')).toBe(true)
-    expect(store.allowed('/repo', 'x', 'opencode')).toBeNull()
-    expect(store.allowed('/repo', 'anything')).toBe(true)
-  })
-
-  it('keep the answers in a file of their own across launches', async () => {
-    const first = await answers()
-    first.answer('/repo', 'a', 'use')
-    first.answer('/skipped', 'b', 'skip', 'opencode')
-    await first.flush()
-    const second = await answers()
-    expect(second.allowed('/repo', 'a')).toBe(true)
-    expect(second.allowed('/skipped', 'b', 'opencode')).toBe(false)
-  })
-
-  it('carry over Claude Code’s answers an older version kept, a refusal still refusing all', () => {
-    const migrated = migrate(
-      {
-        version: 1,
-        folders: { '/a': { decision: 'use', digest: 'x' }, '/b': { decision: 'skip' } },
-      },
-      2,
-      PROJECT_HOOKS_MIGRATIONS,
-    )
-    expect(migrated.kind === 'ok' && migrated.data).toEqual({
-      version: 2,
-      folders: {
-        '/a': { 'claude-code': { decision: 'use', digest: 'x' } },
-        '/b': { 'claude-code': { decision: 'skip' } },
-      },
-    })
-    const parsed = parseProjectHooksFile(migrated.kind === 'ok' ? migrated.data : {})
-    expect(typeof parsed !== 'string' && parsed.folders['/b']).toEqual({
-      'claude-code': { decision: 'skip' },
-    })
-  })
-
-  it('drop an answer the file holds in a shape it does not know', () => {
-    expect(
-      parseProjectHooksFile({
+  it('removes legacy digest-less skip entries on allowSkipped instead of blindly promoting to all', async () => {
+    await mkdir(path.join(dir, 'state'), { recursive: true })
+    await writeFile(
+      path.join(dir, 'state', 'project-hooks.json'),
+      JSON.stringify({
+        version: 2,
         folders: {
-          '/a': { 'claude-code': { decision: 'use', digest: 'x' }, codex: { decision: 'use' } },
-          '/c': { opencode: { decision: 'all' }, other: { decision: 'maybe' } },
-          '/e': 'skip',
-        },
-      }),
-    ).toEqual({
-      version: 2,
-      folders: {
-        '/a': { 'claude-code': { decision: 'use', digest: 'x' } },
-        '/c': { opencode: { decision: 'all' } },
-      },
-    })
-    expect(parseProjectHooksFile({})).toBe('folders is not an object')
-  })
-})
-
-describe('reading the hooks a folder declares', () => {
-  const project = (hooks: unknown) => ({ source: 'project', settings: { hooks } })
-
-  it('reads only the project and local settings, and none when they declare none', () => {
-    const user = { source: 'user', settings: { hooks: { Stop: [{ hooks: [{ command: 'x' }] }] } } }
-    expect(folderHooks([user])).toBeNull()
-    expect(folderHooks([user, project({})])).toBeNull()
-    expect(
-      folderHooks([
-        user,
-        project({ SessionStart: [{ matcher: '*', hooks: [{ type: 'command', command: 'a' }] }] }),
-        {
-          source: 'local',
-          settings: {
-            hooks: { PostToolUse: [{ matcher: 'Edit|Write', hooks: [{ prompt: 'p' }] }] },
+          '/legacy': {
+            'claude-code': { decision: 'skip' },
           },
         },
-      ])?.hooks,
-    ).toEqual([
-      { event: 'SessionStart', target: 'a' },
-      { event: 'PostToolUse (Edit|Write)', target: 'p' },
-    ])
+      }),
+    )
+    const store = await answers()
+    expect(store.allowed('/legacy', 'any-digest', 'claude-code')).toBe(false)
+    expect(store.hasSkipped('/legacy', 'claude-code')).toBe(true)
+
+    expect(store.allowSkipped('/legacy')).toBe(true)
+    // Legacy digest-less skip is cleared so the next attach asks with actual hooks content.
+    expect(store.allowed('/legacy', 'any-digest', 'claude-code')).toBeNull()
+    expect(store.snapshot()['/legacy']).toBeUndefined()
   })
 
-  it('lists an event whose hooks it cannot read, as Claude Code may still run them', () => {
-    expect(folderHooks([project({ SessionStart: 'run.sh' })])?.hooks).toEqual([
-      { event: 'SessionStart', target: '' },
-    ])
-  })
+  it('resets a folder cleanly and persists the removal', async () => {
+    const store = await answers()
+    store.answer('/repo', 'd1', 'use', 'opencode')
+    store.answer('/repo', 'd2', 'skip', 'codex')
+    expect(store.reset('/missing')).toBe(false)
+    expect(store.reset('/repo')).toBe(true)
+    expect(store.allowed('/repo', 'd1', 'opencode')).toBeNull()
+    expect(store.allowed('/repo', 'd2', 'codex')).toBeNull()
+    expect(store.hasAnySkipped()).toBe(false)
 
-  it('changes the digest with any change to a hook, past what the card shows', () => {
-    const long = 'x'.repeat(400)
-    const digest = (command: string) =>
-      folderHooks([project({ SessionStart: [{ hooks: [{ command }] }] })])!.digest
-    expect(digest(long)).toBe(digest(long))
-    expect(digest(long)).not.toBe(digest(`${long}y`))
-    expect(
-      folderHooks([project({ SessionStart: [{ hooks: [{ command: long }] }] })])!.hooks[0]!.target,
-    ).toHaveLength(300)
+    await store.flush()
+    const saved = JSON.parse(await readFile(path.join(dir, 'state', 'project-hooks.json'), 'utf8'))
+    expect(saved).toEqual({ version: 2, folders: {} })
   })
 })

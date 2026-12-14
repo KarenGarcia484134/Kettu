@@ -1,13 +1,26 @@
 import type { KeyboardEvent } from 'react'
 import type { BaseUIEvent } from '@base-ui/react/types'
 import { isDefaultAgent } from '@shared/agents'
-import type { SessionSummary } from '@shared/agent-host'
+import type { SessionPinScope, SessionSummary } from '@shared/agent-host'
+import type { BotWorkVisibility } from '@shared/bots'
+import {
+  archiveWavesForAlone,
+  canArchiveSession,
+  isBotWorkSessionActive,
+  rootSessionIds,
+} from '@shared/session-archive'
+import { sessionPinScope, supportsProjectPin } from '@shared/session-pin'
+
+export { archiveWavesForAlone, canArchiveSession, isBotWorkSessionActive, rootSessionIds }
 
 export type SessionMenuItem =
   | 'stop'
   | 'retry'
   | 'open'
   | 'pin'
+  | 'pinProject'
+  | 'pinGlobal'
+  | 'unpin'
   | 'unread'
   | 'rename'
   | 'regenerateTitle'
@@ -20,11 +33,14 @@ export type SessionMenuItem =
   | 'openInEditor'
   | 'showInFolder'
   | 'openTerminal'
+  | 'projectScripts'
   | 'closeTerminals'
   | 'copyResume'
   | 'copySessionId'
   | 'exportConversation'
   | 'showInParent'
+  | 'showInProject'
+  | 'moveToBotPrivate'
   | 'removeWorktree'
   | 'leave'
   | 'archive'
@@ -44,6 +60,9 @@ export const ACCELERATORS: Partial<Record<SessionMenuItem, string>> = {
   stop: 'Mod+.',
   retry: 'T',
   pin: 'P',
+  pinProject: 'P',
+  pinGlobal: 'Shift+P',
+  unpin: 'P',
   unread: 'U',
   rename: 'R',
   fork: 'F',
@@ -56,6 +75,9 @@ export const ACCELERATORS: Partial<Record<SessionMenuItem, string>> = {
 
 /** Archive's second item, beside it for a session with sub-sessions: archive it alone. */
 export const ARCHIVE_ALONE = 'Shift+A'
+
+/** Secondary pin accelerator used when a second pin option appears beside the primary pin/unpin item. */
+export const PIN_SECONDARY = 'Shift+P'
 
 /** Open in split view's sides, which take their keys while its submenu is open. */
 export const SPLIT_ACCELERATORS = { right: 'Mod+\\', below: 'Shift+Mod+\\' } as const
@@ -107,6 +129,14 @@ export interface SessionMenuContext {
   subagents?: boolean
   /** 单窗格会话顶栏菜单支持离开当前会话回到新建会话。 */
   leave?: boolean
+  /** True when a Bot work session's linked BotRequest is still active (running/waiting_user). */
+  botWorkActive?: boolean
+  /** Effective visibility of a Bot work session (`bot_private` or `project`). */
+  botWorkVisibility?: BotWorkVisibility | null
+  /** True when this Bot work session belongs to a registered project and can toggle visibility. */
+  canToggleBotWorkVisibility?: boolean
+  /** The More menu lists the project's scripts. */
+  scripts?: boolean
 }
 
 /**
@@ -115,7 +145,14 @@ export interface SessionMenuContext {
  * not hold.
  */
 export function sessionMenuGroups(
-  summary: Pick<SessionSummary, 'status' | 'parentId' | 'origin' | 'pr' | 'prs'>,
+  summary: Pick<SessionSummary, 'status' | 'parentId' | 'origin' | 'pr' | 'prs'> & {
+    archivedAt?: number | null
+    pinnedAt?: number | null
+    pinScope?: SessionPinScope
+    scratch?: boolean
+    workPending?: boolean
+    stillRunning?: SessionSummary['stillRunning']
+  },
   {
     canFork,
     shown = false,
@@ -129,6 +166,10 @@ export function sessionMenuGroups(
     removeWorktree = false,
     subagents = false,
     leave = false,
+    botWorkActive = false,
+    botWorkVisibility = null,
+    canToggleBotWorkVisibility = false,
+    scripts = false,
   }: SessionMenuContext,
 ): SessionMenuItem[][] {
   const running = isRunning(summary)
@@ -143,16 +184,38 @@ export function sessionMenuGroups(
       running ? ['stop'] : [],
     ].filter((group) => group.length > 0) as SessionMenuItem[][]
   }
-  // A Bot work session is owned by its Bot and read-only to the user: only inspection items and Stop.
+  // Bot work sessions: `bot_private` stays watch-only; `project` allows collaborative editing
+  // (rename/title regeneration) and moving back to Bot-private.
   if (summary.origin === 'bot_work') {
+    const canStop = running || summary.status === 'starting'
+    const topLevelUnarchived = summary.parentId === null && summary.archivedAt == null
+    const archiveCandidate = botWorkActive ? { ...summary, activeBotRequest: true } : summary
+    const canArchive = canArchiveSession(archiveCandidate)
+    const showArchive =
+      topLevelUnarchived && (canArchive || isBotWorkSessionActive(archiveCandidate))
+    const projectVisible = botWorkVisibility === 'project'
+    const visibilityItem: SessionMenuItem[] = !canToggleBotWorkVisibility
+      ? []
+      : projectVisible
+        ? ['moveToBotPrivate']
+        : ['showInProject']
+    const editItems: SessionMenuItem[] =
+      projectVisible && rename ? ['rename', 'regenerateTitle'] : []
+    const ending: SessionMenuItem[] = [
+      ...(place === 'more' && leave ? (['leave'] as const) : []),
+      ...(canStop ? (['stop'] as const) : []),
+      ...(showArchive ? (['archive'] as const) : []),
+    ]
     const groups: SessionMenuItem[][] =
       place === 'more'
         ? [
+            [...editItems, ...visibilityItem],
             ['openInEditor', 'showInFolder'],
             ['copySessionId', 'exportConversation'],
-            [...(leave ? (['leave'] as const) : []), ...(running ? (['stop'] as const) : [])],
+            ending,
           ]
         : [
+            [...editItems, ...visibilityItem],
             [
               ...(shown ? [] : (['openInSplit'] as const)),
               ...((summary.prs?.length ?? (summary.pr ? 1 : 0)) > 0
@@ -162,7 +225,7 @@ export function sessionMenuGroups(
               'showInFolder',
               'exportConversation',
             ],
-            running ? ['stop'] : [],
+            ending,
           ]
     const missing = new Set<SessionMenuItem>(local ? [] : ['openInEditor', 'showInFolder'])
     return groups
@@ -184,6 +247,25 @@ export function sessionMenuGroups(
     return groups.filter((group) => group.length > 0)
   }
   const topLevel = summary.parentId === null && summary.origin !== 'task'
+  const pinScope = sessionPinScope({
+    pinnedAt: summary.pinnedAt ?? null,
+    pinScope: summary.pinScope,
+    scratch: summary.scratch ?? false,
+  })
+  const pinItems: SessionMenuItem[] = !topLevel
+    ? []
+    : supportsProjectPin({
+          parentId: summary.parentId,
+          origin: summary.origin,
+          scratch: summary.scratch ?? false,
+        })
+      ? pinScope === 'project'
+        ? ['unpin', 'pinGlobal']
+        : pinScope === 'global'
+          ? ['unpin', 'pinProject']
+          : ['pinProject', 'pinGlobal']
+      : ['pin']
+  const canArchive = canArchiveSession(summary)
   const { status } = summary
   const forks: SessionMenuItem[] =
     topLevel && canFork ? (worktree ? ['fork', 'forkSame'] : ['fork']) : []
@@ -192,7 +274,7 @@ export function sessionMenuGroups(
     ...(place === 'more' && leave ? (['leave'] as const) : []),
     ...(removeWorktree ? (['removeWorktree'] as const) : []),
     ...(running ? (['stop'] as const) : []),
-    ...(topLevel ? (['archive'] as const) : []),
+    ...(canArchive ? (['archive'] as const) : []),
     'delete',
   ]
   const recovery: SessionMenuItem[] =
@@ -201,16 +283,20 @@ export function sessionMenuGroups(
     place === 'more'
       ? [
           recovery,
-          ['rename', 'regenerateTitle', ...(topLevel ? (['pin'] as const) : []), ...forks],
-          ['openInEditor', 'showInFolder', 'openTerminal', 'closeTerminals'],
+          ['rename', 'regenerateTitle', ...pinItems, ...forks],
+          [
+            'openInEditor',
+            'showInFolder',
+            'openTerminal',
+            ...(scripts ? (['projectScripts'] as const) : []),
+            'closeTerminals',
+          ],
           ['copyResume', 'copySessionId', 'exportConversation'],
           ending,
         ]
       : [
           recovery,
-          topLevel
-            ? ['pin', 'unread', 'rename', 'regenerateTitle']
-            : ['unread', 'rename', 'regenerateTitle'],
+          [...pinItems, 'unread', 'rename', 'regenerateTitle'],
           [...forks, 'newSubSession', ...(subagents ? (['subagents'] as const) : [])],
           [
             ...(shown ? [] : (['openInSplit'] as const)),
@@ -237,7 +323,7 @@ export function sessionMenuGroups(
 }
 
 export type MultiSessionMenuItem =
-  'stop' | 'read' | 'unread' | 'pin' | 'unpin' | 'archive' | 'delete'
+  'stop' | 'read' | 'unread' | 'pin' | 'pinProject' | 'pinGlobal' | 'unpin' | 'archive' | 'delete'
 
 export const MULTI_ACCELERATORS: Partial<Record<MultiSessionMenuItem, string>> = {
   stop: 'Mod+.',
@@ -249,36 +335,69 @@ export const MULTI_ACCELERATORS: Partial<Record<MultiSessionMenuItem, string>> =
  * does something to a part of the selection and skips the rest.
  */
 export function multiSessionMenuGroups(
-  summaries: readonly Pick<
+  summaries: readonly (Pick<
     SessionSummary,
     'status' | 'parentId' | 'origin' | 'attention' | 'pinnedAt'
-  >[],
+  > & {
+    archivedAt?: number | null
+    pinScope?: SessionPinScope
+    scratch?: boolean
+    workPending?: boolean
+    stillRunning?: SessionSummary['stillRunning']
+  })[],
   inFront: (index: number) => boolean = () => false,
+  isActiveBotWork?: (index: number) => boolean,
 ): MultiSessionMenuItem[][] {
   const every = (test: (s: (typeof summaries)[number], index: number) => boolean) =>
     summaries.length > 0 && summaries.every(test)
   const own = every(
     (s) => s.origin !== 'subagent' && s.origin !== 'bot_work' && s.origin !== 'bot_main',
   )
-  const topLevel = own && every((s) => s.parentId === null)
+  const topLevel = own && every((s) => s.parentId === null && s.origin !== 'task')
+  // Allow ordinary sessions, ordinary sub-sessions, and finished top-level bot_work in bulk archive
+  // while keeping subagent, bot_main, task, and running/active/nested bot_work boundaries intact.
+  const canArchive = every((s, index) =>
+    canArchiveSession(isActiveBotWork?.(index) === true ? { ...s, activeBotRequest: true } : s),
+  )
   const running = every(isRunning)
   const reading: MultiSessionMenuItem[] = every((s) => s.attention === 'unread')
     ? ['read']
     : every((s, index) => s.attention !== 'unread' && !inFront(index))
       ? ['unread']
       : []
+  const allProject =
+    topLevel &&
+    every((s) =>
+      supportsProjectPin({
+        parentId: s.parentId,
+        origin: s.origin,
+        scratch: s.scratch ?? false,
+      }),
+    )
+  const scopeOf = (s: (typeof summaries)[number]) =>
+    sessionPinScope({
+      pinnedAt: s.pinnedAt,
+      pinScope: s.pinScope,
+      scratch: s.scratch ?? false,
+    })
   const pinning: MultiSessionMenuItem[] = !topLevel
     ? []
-    : every((s) => s.pinnedAt !== null)
-      ? ['unpin']
-      : every((s) => s.pinnedAt === null)
-        ? ['pin']
+    : every((s) => scopeOf(s) !== null)
+      ? allProject && every((s) => scopeOf(s) === 'project')
+        ? ['unpin', 'pinGlobal']
+        : allProject && every((s) => scopeOf(s) === 'global')
+          ? ['unpin', 'pinProject']
+          : ['unpin']
+      : every((s) => scopeOf(s) === null)
+        ? allProject
+          ? ['pinProject', 'pinGlobal']
+          : ['pin']
         : []
   const groups: MultiSessionMenuItem[][] = [
     own ? [...reading, ...pinning] : [],
     [
       ...(running ? (['stop'] as const) : []),
-      ...(topLevel ? (['archive'] as const) : []),
+      ...(canArchive ? (['archive'] as const) : []),
       ...(own && every((s) => !isRunning(s)) ? (['delete'] as const) : []),
     ],
   ]

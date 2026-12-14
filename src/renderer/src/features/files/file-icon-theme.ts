@@ -11,7 +11,7 @@ import {
   iconDefinitions,
   light,
 } from 'material-icon-theme/dist/material-icons.json'
-import { indexManifest } from './file-icons'
+import { CUSTOM_FILE_ICON_EXTENSIONS, indexManifest } from './file-icons'
 
 const files = import.meta.glob<string>(
   '../../../../../node_modules/material-icon-theme/icons/*.svg',
@@ -19,12 +19,32 @@ const files = import.meta.glob<string>(
 )
 const byFile = new Map(Object.entries(files).map(([path, url]) => [path.split('/').at(-1)!, url]))
 
+const customFiles = import.meta.glob<string>('./icons/*.svg', {
+  query: '?url&no-inline',
+  import: 'default',
+  eager: true,
+})
+const customById = new Map(
+  Object.entries(customFiles).map(([path, url]) => [
+    path
+      .split('/')
+      .at(-1)!
+      .replace(/\.svg$/i, ''),
+    url,
+  ]),
+)
+
+export { CUSTOM_FILE_ICON_EXTENSIONS }
+
 export const manifest = indexManifest({
   file,
   folder,
   folderExpanded,
   fileNames,
-  fileExtensions,
+  fileExtensions: {
+    ...fileExtensions,
+    ...CUSTOM_FILE_ICON_EXTENSIONS,
+  },
   folderNames,
   folderNamesExpanded,
   light,
@@ -32,6 +52,8 @@ export const manifest = indexManifest({
 
 /** The URL of an icon of the theme, by its id. */
 export function iconUrl(id: string): string | undefined {
+  const custom = customById.get(id)
+  if (custom) return custom
   const path = iconDefinitions[id]?.iconPath
   return path ? byFile.get(path.split('/').at(-1)!) : undefined
 }

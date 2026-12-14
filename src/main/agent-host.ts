@@ -49,6 +49,7 @@ import type {
   HostToMain,
   MainToHost,
   SettingsCallAnswer,
+  ThemeCallAnswer,
 } from '@shared/host-control'
 import {
   isComputerApp,
@@ -75,7 +76,12 @@ import type {
 import type { PortDevice } from '@shared/remote/device'
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
 import type { HostSettings } from '@shared/settings'
-import type { SshAuditRecord, SshSecretsPush, SshVaultSnapshot } from '@shared/ssh-vault'
+import type {
+  SshAuditRecord,
+  SshSecretsPush,
+  SshTestResult,
+  SshVaultSnapshot,
+} from '@shared/ssh-vault'
 import { isUpdateResumeSession, type UpdateResumeSession } from '@shared/update-resume'
 import agentHostPath from '../agent-host/index?modulePath'
 // The host's own bundle is built without electron-vite's worker plugin, so main builds this one.
@@ -87,11 +93,14 @@ import usageWorkerPath from '../agent-host/usage/worker?modulePath'
 import { processControl, stopTrees, type ProcessId } from '../agent-host/process-tree'
 import { ContentCache } from './artifacts/content-cache'
 import { computerHostOptions } from './computer-use'
+import { copyProtectedAttachmentInMain, fullDiskAccessStatus, pickAndCopyFile } from './file-access'
+import { saveFileAccessReopen } from '../agent-host/file-access/reopen'
 import { GrantRequests } from './grant-requests'
 import type { MarketKeysPush } from './market-keys'
 import { marketCallOf } from './market-api'
 import { t } from './i18n'
 import { createLogger } from './log'
+import { protocolBridgeFailure } from './native-plugins/protocol-bridge'
 import { updaterUserAgent } from './update-sources'
 import { UtilityHost, type UtilityHostEvent, type UtilityHostState } from './utility-host'
 
@@ -161,6 +170,8 @@ export interface AgentHostDeps {
   sshSecrets?(): SshSecretsPush
   /** Appends an SSH audit record emitted by agent-host to the host-local audit log. */
   onSshAudit?(record: SshAuditRecord): void
+  /** Persists Managed SSH probe results emitted by agent-host into ssh-servers.json. */
+  onSshProbeResults?(results: SshTestResult[]): void
   /** The host asks to keep or clear a server's OAuth sign-in; main checks it against the settings. */
   onMarketOAuth?(serverId: unknown, state: unknown): void
   /** The Kettu account the Marketplace tools publish with, which follows init at each start. */
@@ -177,6 +188,8 @@ export interface AgentHostDeps {
   market?: (call: MarketCall) => Promise<MarketCallAnswer>
   /** Resolves the OS system proxy PAC string for an http(s) URL via Electron's proxy stack. */
   resolveSystemProxy?: (url: string) => Promise<string | null>
+  /** The installed protocol converter's binary, downloaded first when missing. */
+  ensureProtocolBridge?: (onProgress: (percent: number) => void) => Promise<string>
   /** 在宿主机系统默认浏览器中打开经 http/https 校验的 OAuth 登录页（默认 `shell.openExternal`）。 */
   openBrowser?: (url: string) => Promise<void>
   /** Renders a decision card's HTML or artifact frame preview to a PNG in main. */
@@ -185,8 +198,12 @@ export interface AgentHostDeps {
       | { kind: 'html'; html: string; width: number; height: number }
       | { kind: 'artifact'; artifactId: string; version: number; frame: string },
   ) => Promise<{ png: Buffer; width: number; height: number } | null>
+  /** Relaunches Kettu to apply a newly granted macOS Full Disk Access permission. */
+  reopenForFileAccess?: () => boolean
   /** An agent's settings tool reads or changes the settings. */
   settingsCall?: (call: unknown) => SettingsCallAnswer
+  /** An agent's extension tools list, install, or undo themes via ThemeStore. */
+  themeCall?: (call: unknown) => Promise<ThemeCallAnswer>
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
   installMcp?(entries: McpInstallEntry[]): Promise<string | null>
   /** Makes the key store's backup key if it has none: null once it is there, else why not. */
@@ -506,6 +523,12 @@ export class AgentHost {
     (answer: PluginSyncBackendAnswer) => void
   >()
   private nextSyncBackendId = 1
+  /** Pending search index rebuild requests answered by host:storage-rebuild-search. */
+  private readonly rebuildSearchRequests = new Map<
+    number,
+    (result: { ok: boolean; error?: string }) => void
+  >()
+  private nextRebuildSearchId = 1
   /** 最近一次由 agent-host 同步上来的插件同步后端列表与权限快照。 */
   private pluginSyncBackends: PluginSyncBackendInfo[] = []
   private pluginPermissions: Record<string, string[]> = {}
@@ -565,6 +588,7 @@ export class AgentHost {
         accountId: deps.accountId?.() ?? null,
         canResolveSystemProxy: deps.resolveSystemProxy !== undefined,
         hasMainBrowser: true,
+        isDesktopApp: true,
       }),
       startMessages: () => {
         const onBattery = deps.onBattery?.() ?? null
@@ -828,6 +852,32 @@ export class AgentHost {
   /** 返回当前已启用插件声明的同步后端列表副本。 */
   listPluginSyncBackends(): PluginSyncBackendInfo[] {
     return this.pluginSyncBackends.map((item) => ({ ...item }))
+  }
+
+  /** Asks agent-host to rebuild and compact search.db online without modifying threads.db. */
+  rebuildSearchIndex(timeoutMs = 120_000): Promise<void> {
+    if (this.host.state !== 'ready') {
+      return Promise.reject(new Error('Agent host is not ready'))
+    }
+    const requestId = this.nextRebuildSearchId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.rebuildSearchRequests.delete(requestId)
+        reject(new Error(`Search index rebuild timed out after ${timeoutMs} ms`))
+      }, timeoutMs)
+      this.rebuildSearchRequests.set(requestId, (result) => {
+        clearTimeout(timer)
+        if (result.ok) resolve()
+        else reject(new Error(result.error ?? 'Failed to rebuild search index'))
+      })
+      if (!this.host.post({ type: 'host:storage-rebuild-search-request', requestId })) {
+        this.rebuildSearchRequests.get(requestId)?.({
+          ok: false,
+          error: 'Agent host is not ready',
+        })
+        this.rebuildSearchRequests.delete(requestId)
+      }
+    })
   }
 
   /** 返回当前已启用插件的权限与标题快照，供 remote-host 同步鉴权使用。 */
@@ -1368,6 +1418,71 @@ export class AgentHost {
         )
         break
       }
+      case 'host:file-access-probe': {
+        const { callId } = message
+        if (!Number.isSafeInteger(callId)) break
+        void fullDiskAccessStatus()
+          .catch(() => 'unknown' as const)
+          .then((status) => this.host.post({ type: 'file-access-probe-result', callId, status }))
+        break
+      }
+      case 'host:file-access-pick-copy': {
+        const { callId, sessionId, defaultPath } = message
+        if (!Number.isSafeInteger(callId)) break
+        void pickAndCopyFile({
+          sessionId,
+          defaultPath,
+          userDataPath: app.getPath('userData'),
+        })
+          .catch((error: unknown) => ({
+            error: error instanceof Error ? error.message : String(error),
+          }))
+          .then((res) =>
+            this.host.post({
+              type: 'file-access-pick-copy-result',
+              callId,
+              ...res,
+            }),
+          )
+        break
+      }
+      case 'host:file-access-copy-protected': {
+        const { callId, sourcePath, destDir } = message
+        if (!Number.isSafeInteger(callId)) break
+        void copyProtectedAttachmentInMain(sourcePath, destDir)
+          .catch((error: unknown) => ({
+            copiedPath: null,
+            error: error instanceof Error ? error.message : String(error),
+          }))
+          .then((res) =>
+            this.host.post({
+              type: 'file-access-copy-protected-result',
+              callId,
+              ...res,
+            }),
+          )
+        break
+      }
+      case 'host:file-access-reopen': {
+        const { callId, sessionId, entryId, paths, access, source } = message
+        if (!Number.isSafeInteger(callId)) break
+        void saveFileAccessReopen(app.getPath('userData'), [
+          { sessionId, entryId, paths, access, source },
+        ])
+          .then(() => {
+            const ok = this.deps.reopenForFileAccess?.() ?? false
+            this.host.post({ type: 'file-access-reopen-result', callId, ok })
+          })
+          .catch((error: unknown) => {
+            this.host.post({
+              type: 'file-access-reopen-result',
+              callId,
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            })
+          })
+        break
+      }
       case 'host:resolve-proxy': {
         const { callId, url } = message
         if (!Number.isSafeInteger(callId)) break
@@ -1380,6 +1495,30 @@ export class AgentHost {
         void (
           run && validUrl ? run(validUrl).catch(() => null) : Promise.resolve<string | null>(null)
         ).then((proxy) => this.host.post({ type: 'proxy-result', callId, proxy }))
+        break
+      }
+      case 'host:protocol-bridge': {
+        const { callId } = message
+        if (!Number.isSafeInteger(callId)) break
+        const run = this.deps.ensureProtocolBridge
+        if (!run) {
+          this.host.post({
+            type: 'protocol-bridge-result',
+            callId,
+            path: null,
+            error: {
+              code: 'not_found',
+              message: 'This build cannot install the protocol converter',
+            },
+          })
+          break
+        }
+        void run((percent) => this.host.post({ type: 'protocol-bridge-progress', callId, percent }))
+          .then(
+            (binary) => ({ path: binary, error: null }),
+            (error: unknown) => ({ path: null, error: protocolBridgeFailure(error) }),
+          )
+          .then((answer) => this.host.post({ type: 'protocol-bridge-result', callId, ...answer }))
         break
       }
       case 'host:mcp-install': {
@@ -1455,6 +1594,19 @@ export class AgentHost {
         })
         break
       }
+      case 'host:theme-call': {
+        const { callId } = message
+        if (!Number.isSafeInteger(callId)) break
+        const run = this.deps.themeCall
+        void (
+          run
+            ? run(message.call)
+            : Promise.resolve<ThemeCallAnswer>({
+                error: 'This build keeps no themes for agents.',
+              })
+        ).then((answer) => this.host.post({ type: 'theme-result', callId, answer }))
+        break
+      }
       case 'host:market-call': {
         const { callId } = message
         const call = marketCallOf(message.call)
@@ -1507,6 +1659,11 @@ export class AgentHost {
       case 'host:ssh-audit':
         if (typeof message.record === 'object' && message.record !== null) {
           this.deps.onSshAudit?.(message.record)
+        }
+        break
+      case 'host:ssh-probe-results':
+        if (Array.isArray(message.results)) {
+          this.deps.onSshProbeResults?.(message.results)
         }
         break
       case 'host:first-start':
@@ -1602,6 +1759,13 @@ export class AgentHost {
           log.warn(`Agent host failed to apply config sync changes: ${message.error}`)
         }
         resolve(message.result ?? null)
+        break
+      }
+      case 'host:storage-rebuild-search': {
+        const resolve = this.rebuildSearchRequests.get(message.requestId)
+        if (!resolve) break
+        this.rebuildSearchRequests.delete(message.requestId)
+        resolve({ ok: message.ok, ...(message.error ? { error: message.error } : {}) })
         break
       }
       case 'host:granted':
@@ -1707,7 +1871,18 @@ export class AgentHost {
 
   /** Runs a call on the session's page and posts its answer; a page that fails says why. */
   private browserCall(message: Extract<HostToMain, { type: 'host:browser-call' }>): void {
-    const { callId, sessionId, tool, args, projectPath, allowTab } = message
+    const {
+      callId,
+      sessionId,
+      tool,
+      args,
+      projectPath,
+      allowTab,
+      allowTarget,
+      allowUpload,
+      isolated,
+      strictOrigins,
+    } = message
     if (
       !Number.isSafeInteger(callId) ||
       typeof sessionId !== 'string' ||
@@ -1726,6 +1901,10 @@ export class AgentHost {
           args,
           projectPath: typeof projectPath === 'string' ? projectPath : '',
           ...(typeof allowTab === 'string' ? { allowTab } : {}),
+          ...(typeof allowTarget === 'string' ? { allowTarget } : {}),
+          ...(typeof allowUpload === 'string' ? { allowUpload } : {}),
+          ...(isolated === true ? { isolated: true } : {}),
+          ...(typeof strictOrigins === 'boolean' ? { strictOrigins } : {}),
         })
       : Promise.resolve({
           error: { code: 'no_page', message: 'This build drives no browser.' },
@@ -1760,9 +1939,11 @@ export class AgentHost {
     return this.hostBridgeEventsNeeded
   }
 
-  /** Pushes remote host online/offline and session state updates into local agent-host. */
+  /** Pushes remote host online/offline, rename, and session state updates into local agent-host. */
   pushBotRemoteEvent(event: BotRemoteEvent): void {
-    if (!this.botRemoteEventsNeeded) return
+    // Always deliver host_renamed so BotManager invalidates remoteTargetsCache and emits
+    // bot.targetsChanged even when no cross-host Bot requests are currently active.
+    if (!this.botRemoteEventsNeeded && event.kind !== 'host_renamed') return
     this.host.post({ type: 'host:bot-remote-event', event })
   }
 
@@ -1793,6 +1974,10 @@ export class AgentHost {
       })
     }
     this.syncBackendRequests.clear()
+    for (const resolve of this.rebuildSearchRequests.values()) {
+      resolve({ ok: false, error: 'The agent host stopped before answering' })
+    }
+    this.rebuildSearchRequests.clear()
     const hadPluginState =
       this.pluginSyncBackends.length > 0 || Object.keys(this.pluginPermissions).length > 0
     this.pluginSyncBackends = []

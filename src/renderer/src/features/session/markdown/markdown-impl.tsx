@@ -8,6 +8,7 @@ import {
   Suspense,
   useContext,
   useDeferredValue,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -28,6 +29,8 @@ import {
   type ExtraProps,
 } from 'streamdown'
 import { githubIssueUrl } from '@shared/git'
+import { parseInlineCodeWebUrl } from '@shared/inline-code-url'
+import type { IconGapProps } from '@shared/markdown-icon-link-gap'
 import { Kbd } from '@renderer/components/ui/kbd'
 import { AgentFileLink, FileLink } from '@renderer/features/files/file-link'
 import {
@@ -65,7 +68,7 @@ import { rehypePlugins } from './rehype'
 import { cjkPlugin, remarkDocumentPlugins, remarkPlugins } from './remark'
 import { BlockCode } from './code-frame'
 import { MarkdownTable } from './markdown-table'
-import { LiveContext } from './live'
+import { createStreamGate, InsideLink, LiveContext, StreamGateContext } from './live'
 import type { MarkdownProps } from './index'
 
 // KaTeX, its styles and fonts load with the first formula, not with every reply.
@@ -111,36 +114,105 @@ function isWebLink(href: string): boolean {
   return protocol === 'http:' || protocol === 'https:'
 }
 
+function hasCodeElement(node: ExtraProps['node']): boolean {
+  if (!node?.children) return false
+  for (const child of node.children) {
+    if (child.type === 'element' && (child.tagName === 'code' || hasCodeElement(child))) {
+      return true
+    }
+  }
+  return false
+}
+
+function iconGapProps(props: IconGapProps): IconGapProps {
+  return {
+    'data-icon-gap-start': props['data-icon-gap-start'] === '' ? '' : undefined,
+    'data-icon-gap-end': props['data-icon-gap-end'] === '' ? '' : undefined,
+  }
+}
+
 /** A `#12` in a reply: an issue or pull request of the project's own GitHub repository. */
-function BareReference({ number, children }: { number: number; children: ReactNode }) {
+function BareReference({
+  number,
+  children,
+  'data-icon-gap-start': iconGapStart,
+  'data-icon-gap-end': iconGapEnd,
+}: { number: number; children: ReactNode } & IconGapProps) {
   const repo = useProjectRepository()
   if (!repo) return children
   return (
-    <ConfirmedLink url={githubIssueUrl(repo.owner, repo.repo, number)}>{children}</ConfirmedLink>
+    <ConfirmedLink
+      url={githubIssueUrl(repo.owner, repo.repo, number)}
+      data-icon-gap-start={iconGapStart}
+      data-icon-gap-end={iconGapEnd}
+    >
+      {children}
+    </ConfirmedLink>
   )
 }
 
 /** A link: a project file, or a web link with its site's icon. */
-export function Link(props: ComponentProps<'a'> & ExtraProps) {
+export function Link(props: ComponentProps<'a'> & ExtraProps & IconGapProps) {
   const raw = typeof props.href === 'string' ? props.href : ''
+  const gap = iconGapProps(props)
   const local = localTarget(raw)
   const href = local ?? raw
   const file = useFileRef(href, true)
   const own = useAgentFileRef(local)
-  if (file) return <FileLink file={file} />
-  if (own) return <AgentFileLink file={own} />
+  if (file) return <FileLink file={file} {...gap} />
+  if (own) return <AgentFileLink file={own} {...gap} />
   // Any other local path has nowhere to go, and main opens nothing but web links.
-  if (local !== null) return <span title={local}>{props.children}</span>
+  if (local !== null) {
+    return (
+      <span title={local}>
+        <InsideLink value>{props.children}</InsideLink>
+      </span>
+    )
+  }
   const unopened = unopenedTarget(raw)
   const artifact = unopened !== null ? parseArtifactLink(unopened) : null
-  if (artifact) return <ArtifactLink location={artifact}>{props.children}</ArtifactLink>
-  if (unopened !== null) return <span title={unopened}>{props.children}</span>
+  if (artifact) {
+    return (
+      <ArtifactLink location={artifact} {...gap}>
+        {props.children}
+      </ArtifactLink>
+    )
+  }
+  if (unopened !== null) {
+    return (
+      <span title={unopened}>
+        <InsideLink value>{props.children}</InsideLink>
+      </span>
+    )
+  }
   // A link still streaming in, drawn as a link that opens nothing.
-  if (raw === INCOMPLETE_LINK) return <span className="thread-link">{props.children}</span>
+  if (raw === INCOMPLETE_LINK) {
+    return (
+      <span className="thread-link">
+        <InsideLink value>{props.children}</InsideLink>
+      </span>
+    )
+  }
   const bare = bareReferenceNumber(raw)
-  if (bare !== null) return <BareReference number={bare}>{props.children}</BareReference>
-  if (!isWebLink(raw)) return <span title={raw}>{props.children}</span>
-  return <ConfirmedLink url={raw}>{props.children}</ConfirmedLink>
+  if (bare !== null) {
+    return (
+      <BareReference number={bare} {...gap}>
+        {props.children}
+      </BareReference>
+    )
+  }
+  if (!isWebLink(raw)) {
+    return (
+      <span title={raw}>
+        <InsideLink value>{props.children}</InsideLink>
+      </span>
+    )
+  }
+  return (
+    <ConfirmedLink url={raw} preserveText={hasCodeElement(props.node)} {...gap}>
+      {props.children}
+    </ConfirmedLink>
+  )
 }
 
 /**
@@ -188,10 +260,12 @@ function MarkdownImage(props: ComponentProps<'img'> & ExtraProps) {
   return <span title={src}>{props.alt}</span>
 }
 
-/** Inline code, which is a file chip when it is a path in the project, or a formula. */
+/** Inline code: a formula, a project file chip, a full-span web URL, or plain code (plain inside links). */
 function InlineCode({ className, children }: ComponentProps<'code'> & ExtraProps) {
   const math = !!className?.includes('language-math')
-  const file = useFileRef(typeof children === 'string' && !math ? children : null)
+  const insideLink = useContext(InsideLink)
+  const raw = typeof children === 'string' && !math && !insideLink ? children : null
+  const file = useFileRef(raw)
   if (math) {
     const tex = textOf(children)
     return (
@@ -201,6 +275,14 @@ function InlineCode({ className, children }: ComponentProps<'code'> & ExtraProps
     )
   }
   if (file) return <FileLink file={file} />
+  const webUrl = raw !== null ? parseInlineCodeWebUrl(raw) : null
+  if (webUrl !== null) {
+    return (
+      <ConfirmedLink url={webUrl} preserveText>
+        {raw!.trim()}
+      </ConfirmedLink>
+    )
+  }
   return (
     <code className={className} data-streamdown="inline-code">
       {children}
@@ -217,7 +299,7 @@ function MediaUnder({ node }: ExtraProps) {
   const projectPath = useContext(ProjectPathContext)
   const sessionId = useContext(SessionIdContext)
   const enabled = !!projectPath && !!sessionId && !!named
-  const paths = namedMedia(node)
+  const paths = namedMedia(node, projectPath)
   const key = paths.join('\0')
   const ref = useRef<HTMLDivElement>(null)
   const [claim, setClaim] = useState<MediaClaim<Element> | null>(null)
@@ -247,7 +329,7 @@ function Paragraph(props: ComponentProps<'p'> & ExtraProps) {
   const projectPath = useContext(ProjectPathContext)
   const sessionId = useContext(SessionIdContext)
   // Outside a session the pictures cannot be read, so they stay their alt text.
-  const pictures = projectPath && sessionId ? pictureRun(props.node) : null
+  const pictures = projectPath && sessionId ? pictureRun(props.node, projectPath) : null
   if (pictures) {
     return (
       <div data-media-block="">
@@ -336,22 +418,72 @@ const linkSafety = { enabled: false }
 const controls = false
 
 /** Preprocessed markdown (`fenceInlineSvg` + `fenceBracketMath`), reusing settled prefixes while streaming. */
-function usePreprocessedMarkdown(markdown: string, live: boolean): string {
-  const [state, setState] = useState(() => preprocessMarkdown(markdown, live))
-  if (state.markdown === markdown && state.live === live) return state.output
-  const next = preprocessMarkdown(markdown, live, state)
-  setState(next)
-  return next.output
+function usePreprocessedMarkdown(
+  markdown: string,
+  live: boolean,
+  appendEpoch: number,
+): { output: string; appendEpoch: number } {
+  const [state, setState] = useState(() => ({
+    inputEpoch: appendEpoch,
+    outputEpoch: 0,
+    result: preprocessMarkdown(markdown, live),
+  }))
+  if (
+    state.result.markdown === markdown &&
+    state.result.live === live &&
+    state.inputEpoch === appendEpoch
+  ) {
+    return { output: state.result.output, appendEpoch: state.outputEpoch }
+  }
+  const trustedAppend =
+    state.inputEpoch === appendEpoch && markdown.length >= state.result.markdown.length
+  const result = preprocessMarkdown(
+    markdown,
+    live,
+    trustedAppend ? state.result : undefined,
+    trustedAppend,
+  )
+  const outputEpoch =
+    trustedAppend &&
+    !result.svg.active &&
+    !result.math.active &&
+    !state.result.svg.active &&
+    !state.result.math.active
+      ? state.outputEpoch
+      : state.outputEpoch + 1
+  setState({ inputEpoch: appendEpoch, outputEpoch, result })
+  return { output: result.output, appendEpoch: outputEpoch }
 }
 
 /** The text's chunks, kept from the previous render while the text only grows. */
-function useChunks(markdown: string): string[] {
-  const [split, setSplit] = useState(() => ({ markdown, ...splitIntoChunks(markdown) }))
-  if (split.markdown === markdown) return split.chunks
-  const next = { markdown, ...splitIntoChunks(markdown, split) }
+function useChunks(markdown: string, appendEpoch: number): string[] {
+  const [split, setSplit] = useState(() => ({
+    markdown,
+    appendEpoch,
+    ...splitIntoChunks(markdown),
+  }))
+  if (split.markdown === markdown && split.appendEpoch === appendEpoch) return split.chunks
+  const trustedAppend =
+    split.appendEpoch === appendEpoch && markdown.length >= split.markdown.length
+  const next = {
+    markdown,
+    appendEpoch,
+    ...splitIntoChunks(markdown, split, trustedAppend),
+  }
   setSplit(next)
   return next.chunks
 }
+
+/** Minimum chunks before settled upper chunks opt into `content-visibility: auto`. */
+const MIN_CONTAINED_CHUNKS = 4
+
+/** Trailing chunks kept `content-visibility: visible` so the active tail never toggles containment. */
+const UNCONTAINED_TAIL_CHUNKS = 2
+
+// Display math blocks increment a message-wide CSS `equation` counter; `content-visibility: auto`
+// implies `contain: style`, which scopes counters to the chunk, so chunks with display math stay
+// uncontained to preserve sequential equation numbering.
+const DISPLAY_MATH_RE = /\$\$|(?:`{3,}|~{3,})\s*math\b/
 
 /**
  * Agent prose. Raw HTML goes through the sanitizer, and an inline `<svg>` is first written as an
@@ -365,38 +497,79 @@ function useChunks(markdown: string): string[] {
 function MarkdownImpl({
   markdown,
   streaming = false,
+  textLineage,
   className,
   components: customComponents,
   remarkPlugins: customRemarkPlugins,
   hardBreaks = true,
 }: MarkdownProps) {
-  // 高低 TPS 自适应平滑器：将突发大块熨平为 ~31Hz 均匀水流，消除整段跳行与高速特效脱节。
-  const { text: smoothText, draining, pace } = useSmoothStream(markdown, streaming)
-  const activeStreaming = streaming || draining
   const reducedMotion = usePrefersReducedMotion()
+  // 高低 TPS 自适应平滑器：将突发大块熨平为 ~31Hz 均匀水流，消除整段跳行与高速特效脱节。
+  const {
+    text: smoothText,
+    draining,
+    pace,
+    appendEpoch,
+  } = useSmoothStream(markdown, streaming, { textLineage, reducedMotion })
+  const activeStreaming = streaming || draining
   const multiStreaming = useConcurrentStreaming(activeStreaming)
   // Finishing re-renders every code block and table to enable their controls; deferring it lets
   // React split that work across frames instead of blocking one.
   const live = useDeferredValue(activeStreaming)
-  const chunks = useChunks(usePreprocessedMarkdown(smoothText, live))
-  const [named] = useState(() => new NamedMedia())
+  const projectPath = useContext(ProjectPathContext)
+  const preprocessed = usePreprocessedMarkdown(smoothText, live, appendEpoch)
+  const chunks = useChunks(preprocessed.output, preprocessed.appendEpoch)
+  const themes = useCodeThemes()
+  const plugins = useMemo(() => pluginsFor(themes), [themes])
+  const [named] = useState(() => new NamedMedia(undefined, projectPath))
+  useLayoutEffect(() => {
+    named.setWorkspaceRoot(projectPath)
+  }, [named, projectPath])
+  const [streamGate] = useState(() => createStreamGate(activeStreaming))
+  useEffect(() => {
+    streamGate.setLive(activeStreaming)
+  }, [streamGate, activeStreaming])
   const allowReveal = live && !reducedMotion && !multiStreaming && pace === 'normal'
+  const rootRef = useRef<HTMLDivElement>(null)
+  const containCutoff =
+    chunks.length >= MIN_CONTAINED_CHUNKS ? chunks.length - UNCONTAINED_TAIL_CHUNKS : 0
+  // Toggle containment on the DOM directly so settled chunks do not re-render as the tail grows.
+  useLayoutEffect(() => {
+    const root = rootRef.current
+    if (!root) return
+    const children = root.children
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i] as HTMLElement
+      const shouldContain = i < containCutoff && !el.hasAttribute('data-has-display-math')
+      if (shouldContain) {
+        if (!el.hasAttribute('data-chunk-contain')) el.setAttribute('data-chunk-contain', '')
+      } else if (el.hasAttribute('data-chunk-contain')) {
+        el.removeAttribute('data-chunk-contain')
+      }
+    }
+  }, [containCutoff, chunks.length])
   return (
-    <div className={cn('markdown', className)}>
+    <div ref={rootRef} className={cn('markdown', className)}>
       <NamedMediaContext value={named}>
-        {chunks.map((chunk, i) => (
-          // By position: when the tail settles, the chunk in its place keeps its rendered blocks.
-          // 高 TPS、启用减少动态效果、或 2 个及以上分屏同时流式时关闭逐词 span 包装以净降 DOM 与 CPU 开销。
-          <Chunk
-            key={i}
-            markdown={chunk}
-            live={live}
-            reveal={allowReveal && i === chunks.length - 1}
-            components={customComponents}
-            remarkPlugins={customRemarkPlugins}
-            hardBreaks={hardBreaks}
-          />
-        ))}
+        <StreamGateContext value={streamGate}>
+          {chunks.map((chunk, i) => {
+            const isTail = i === chunks.length - 1
+            return (
+              // By position: when the tail settles, the chunk in its place keeps its rendered blocks.
+              // Disable per-word span wrapping at high TPS, with reduced motion, or during concurrent splits.
+              <Chunk
+                key={i}
+                markdown={chunk}
+                live={live && isTail}
+                reveal={allowReveal && isTail}
+                plugins={plugins}
+                components={customComponents}
+                remarkPlugins={customRemarkPlugins}
+                hardBreaks={hardBreaks}
+              />
+            )
+          })}
+        </StreamGateContext>
       </NamedMediaContext>
     </div>
   )
@@ -422,7 +595,7 @@ const MountedTextContext = createContext(false)
  * on; here text that was already there, a chunk's when it mounts or a block's when the reveal
  * starts on it, counts as shown, so entering a session mid-reply reveals only what comes after.
  */
-function RevealBlock(props: BlockProps) {
+const RevealBlock = memo(function RevealBlock(props: BlockProps) {
   const mountedText = useContext(MountedTextContext)
   const plugin = props.animatePlugin ?? null
   const [born] = useState(plugin)
@@ -432,13 +605,14 @@ function RevealBlock(props: BlockProps) {
     setSeeded(plugin)
   }
   return <Block {...props} />
-}
+})
 
 /** `reveal`: the chunk the stream is writing, whose new words rise in; settled ones stay plain. */
 const Chunk = memo(function Chunk({
   markdown,
   live,
   reveal,
+  plugins,
   components: customComponents,
   remarkPlugins: customRemarkPlugins,
   hardBreaks = true,
@@ -446,6 +620,7 @@ const Chunk = memo(function Chunk({
   markdown: string
   live: boolean
   reveal: boolean
+  plugins: Plugins
 }) {
   const mergedComponents = useMemo(
     () => (customComponents ? { ...components, ...customComponents } : components),
@@ -458,15 +633,18 @@ const Chunk = memo(function Chunk({
     [baseRemarkPlugins, customRemarkPlugins],
   )
   const source = useMemo(() => spacedImages(markdown), [markdown])
-  const themes = useCodeThemes()
-  const plugins = useMemo(() => pluginsFor(themes), [themes])
-  const [mountedWith] = useState(markdown)
+  const hasDisplayMath = useMemo(() => DISPLAY_MATH_RE.test(markdown), [markdown])
+  const [mountedWith, setMountedWith] = useState<string | null>(() => (reveal ? markdown : null))
+  if (mountedWith !== null && (!reveal || mountedWith !== markdown)) {
+    setMountedWith(null)
+  }
   return (
     <LiveContext value={live}>
       {/* The last-block rules in globals.css name the chunks by this class. */}
-      <MountedTextContext value={markdown === mountedWith}>
+      <MountedTextContext value={mountedWith !== null && markdown === mountedWith}>
         <Streamdown
           className="markdown-chunk"
+          data-has-display-math={hasDisplayMath ? '' : undefined}
           mode="streaming"
           parseIncompleteMarkdown={live}
           parseMarkdownIntoBlocksFn={parseMarkdownBlocks}

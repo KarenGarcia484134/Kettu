@@ -19,12 +19,13 @@ import {
   sameRepoPath,
 } from '@renderer/stores/project-repos'
 import { activeProjects, useProjectsStore } from '@renderer/stores/projects'
+import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import {
-  openBot,
   openNewSession,
   paneProjectPath,
   panelOf,
   resolveSplitSidePanel,
+  sessionsShown,
   shownLayoutSessions,
   shownProjects,
   taskPanel,
@@ -47,6 +48,9 @@ const ArtifactViewer = lazy(() => import('@renderer/features/artifacts/artifact-
 const MarketplacePage = lazy(() => import('@renderer/features/marketplace/marketplace-page'))
 const TaskPage = lazy(() => import('@renderer/features/tasks/task-page'))
 const WorkflowEditorPage = lazy(() => import('@renderer/features/workflows/workflow-editor'))
+const RemoteDesktopViewer = lazy(
+  () => import('@renderer/features/remote-desktop/remote-desktop-viewer'),
+)
 
 function mainResetKey(main: MainView): string {
   switch (main.kind) {
@@ -70,6 +74,8 @@ function mainResetKey(main: MainView): string {
       return `task:${main.taskId}:${main.flow ? '1' : '0'}`
     case 'workflow-editor':
       return `workflow:${main.hostId ?? ''}:${main.workflowId ?? 'new'}`
+    case 'remote-desktop':
+      return `remote-desktop:${main.hostId ?? 'self'}`
     default:
       return main.kind
   }
@@ -132,7 +138,8 @@ function MainAreaContent() {
   const hostsStatus = useHostsStore((s) => s.status)
   const sidePane = useViewStore((s) => s.sidePane)
   const sideTabs = useViewStore((s) => s.sideTabs)
-  const botPagePanel = useViewStore((s) => s.botPagePanel)
+  // 仅在普通会话分屏视图下订阅 botPagePanel，避免 Bot 页挂载/切换话题写入 botPagePanel 时级联重渲 MainAreaContent。
+  const botPagePanel = useViewStore((s) => (sessionsShown(s.main) ? s.botPagePanel : null))
   const terminalPlacement = useViewStore((s) => s.terminalPlacement)
   const boardPlacement = useViewStore((s) => s.boardPlacement)
   const retainedSidePanel = useViewStore((s) => s.retainedSidePanel)
@@ -174,17 +181,20 @@ function MainAreaContent() {
   const panelView = resolvedPanel.pane.view
   const panelFolder = useSessionFolder(panelView.kind === 'session' ? panelView.sessionId : null)
   const repositories = useGitStore((s) => s.repositories)
-  // A Bot's current main chat lives on its page: opened from anywhere, it goes there.
+  // Bot 的未归档主对话常驻于 Bot 独立页面：无论从何处打开都同步切换到对应对话。
+  const shownSessionId = main.kind === 'session' ? main.sessionId : null
   const botOfShown = useSessionsStore((s) => {
-    if (main.kind !== 'session') return null
-    const summary = s.byId[main.sessionId]
+    if (!shownSessionId) return null
+    const summary = s.byId[shownSessionId]
     return summary?.origin === 'bot_main' && !summary.archivedAt
       ? (summary.bot?.botId ?? null)
       : null
   })
   useEffect(() => {
-    if (botOfShown) openBot(botOfShown, { replace: true })
-  }, [botOfShown])
+    if (botOfShown && shownSessionId) {
+      openBotChat(botOfShown, shownSessionId, null, { replace: true })
+    }
+  }, [botOfShown, shownSessionId])
   const taskFolder = useTasksStore((s) => {
     if (main.kind !== 'task') return null
     const task = s.summaries[main.taskId]
@@ -365,6 +375,19 @@ function MainAreaContent() {
       </Suspense>
     )
   }
+  if (main.kind === 'remote-desktop') {
+    return (
+      <PageSheet>
+        <Suspense fallback={null}>
+          <RemoteDesktopViewer
+            key={main.hostId ?? 'self'}
+            hostId={main.hostId}
+            hostName={main.hostName}
+          />
+        </Suspense>
+      </PageSheet>
+    )
+  }
   if (main.kind === 'task') {
     const page = (
       <Suspense fallback={<PageSheet>{null}</PageSheet>}>
@@ -391,21 +414,13 @@ function MainAreaContent() {
 
   // The side panel follows the focused pane, except in split view where an already-open side panel
   // stays open when focus moves to a pane without one. The area stays around the split even when
-  // New session has No project, so the panes do not mount again as focus moves.
+  // New session has No project or no added projects, so the side panel remains available and panes
+  // do not remount as focus moves.
   const panel = resolvedPanel.panel
   const focusedPanel = panelOf(focused, selected, projects)
-  const fallbackPath = selected || activeProjects(projects)[0]?.path || null
-  // A session's panel is its working folder's: its worktree's when it has one.
-  const panelPath = panelFolder || paneProjectPath(panelView, selected, projects) || fallbackPath
-  const focusedPanelPath =
-    focusedFolder || paneProjectPath(focused, selected, projects) || fallbackPath
-  if (!panelPath) {
-    return (
-      <PageSheet>
-        <SplitView />
-      </PageSheet>
-    )
-  }
+  // A session's panel is its working folder's: its worktree's when it has one; null when New session has no project.
+  const panelPath = panelFolder || paneProjectPath(panelView, selected, projects)
+  const focusedPanelPath = focusedFolder || paneProjectPath(focused, selected, projects)
   return (
     <SidePanelArea
       projectPath={panelPath}
@@ -420,5 +435,9 @@ function MainAreaContent() {
 
 /** A page alone on the main area's sheet; SidePanelArea lays out the sheets beside its pane. */
 function PageSheet({ children }: { children: ReactNode }) {
-  return <div className={cn('h-full', SHEET)}>{children}</div>
+  return (
+    <div data-kettu-region="sheet" className={cn('h-full', SHEET)}>
+      {children}
+    </div>
+  )
 }

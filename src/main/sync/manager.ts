@@ -4,9 +4,14 @@
 import { join } from 'node:path'
 import type { SyncUnavailableScope } from '@shared/config-sync-bridge'
 import {
+  CONFIG_SYNC_COLLECTION_DOMAINS,
   CONFIG_SYNC_DOMAINS,
+  CONFIG_SYNC_OPTIONAL_KEYS,
   CONFIG_SYNC_SCHEMA_VERSION,
+  decodeSyncItemId,
   DEFAULT_SYNC_OPTIONAL_DOMAINS,
+  encodeSyncItemId,
+  SYNC_HASHED_ITEM_ID_PREFIX,
   SYNC_MAX_BACKUPS,
   type ConfigSyncDomain,
   type PendingExecutableApproval,
@@ -47,9 +52,11 @@ import {
 } from './merge'
 import {
   assertNoSensitiveLeak,
+  assertSafeSecretsVaultItem,
   exportPortableWorkspace,
   prepareRoutineForApply,
   sanitizeThemeItem,
+  sanitizeThemeTweakItem,
   type ExportedSyncItems,
   type LocalSyncInput,
   type PortableRoutineItem,
@@ -113,12 +120,16 @@ interface StagedExecutableEntry {
 interface PersistedSettingsGroupState {
   etag: string | null
   revision: number
+  /** 远端实际存储使用的传输层键名（兼容编码键与历史未编码键）。 */
+  remoteItemId?: string
   fields: ScalarFieldMap
 }
 
 interface PersistedItemState {
   etag: string | null
   revision: number
+  /** 远端实际存储使用的传输层键名（兼容 `_e1_`/`_h1_` 编码键、安全短键与历史插件后端未编码键）。 */
+  remoteItemId?: string
   /** 为 true 时表示远端条目被门禁挂起/拒绝，未落盘到本机，绝不视为本机删除反向删云端。 */
   gated?: boolean
   record: CollectionItemRecord
@@ -148,6 +159,8 @@ export interface ConfigSyncManagerOptions {
   peerNotifier?: SyncPeerNotifier
   enabledDomains?: readonly ConfigSyncDomain[]
   optionalDomains?: Partial<SyncOptionalDomains>
+  /** 是否对来自其他设备的可执行资产启用 S6 逐项确认门禁（引擎默认 true 兼容旧单测；主服务默认 false 高信任）。 */
+  requireExecutableGate?: boolean
   providerOptions?: Omit<SyncProviderOptions, 'optionalDomains'>
   maxConflictRetries?: number
   maxBackups?: number
@@ -176,6 +189,18 @@ function itemKey(domain: ConfigSyncDomain, itemId: string): string {
   return `${domain}\0${itemId}`
 }
 
+/** 匹配带冒号前缀的逻辑键或其超长哈希截断传输键（`_h1_<stem>-...` / `_h1_<stem>_...`）。 */
+function hasSyncPrefixToken(itemId: string, prefixWithColon: string): boolean {
+  const logical = decodeSyncItemId(itemId) ?? itemId
+  if (logical.startsWith(prefixWithColon)) return true
+  if (itemId.startsWith(SYNC_HASHED_ITEM_ID_PREFIX)) {
+    const stem = prefixWithColon.slice(0, -1)
+    const rest = itemId.slice(SYNC_HASHED_ITEM_ID_PREFIX.length)
+    return rest.startsWith(`${stem}-`) || rest.startsWith(`${stem}_`)
+  }
+  return false
+}
+
 /** 解析 `optional` 域条目对应的 4 个可选扩展开关之一；无法识别时返回 null。 */
 function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptionalDomains | null {
   if (value && typeof value === 'object' && 'kind' in value) {
@@ -185,14 +210,14 @@ function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptiona
     if (kind === 'ssh_bookmark') return 'sshBookmarks'
     if (kind === 'model_provider') return 'modelProviders'
   }
-  if (itemId.startsWith('bot-persona:')) return 'botPersonas'
-  if (itemId.startsWith('routine:')) return 'routines'
-  if (itemId.startsWith('ssh-bookmark:')) return 'sshBookmarks'
-  if (itemId.startsWith('model-provider:')) return 'modelProviders'
+  if (hasSyncPrefixToken(itemId, 'bot-persona:')) return 'botPersonas'
+  if (hasSyncPrefixToken(itemId, 'routine:')) return 'routines'
+  if (hasSyncPrefixToken(itemId, 'ssh-bookmark:')) return 'sshBookmarks'
+  if (hasSyncPrefixToken(itemId, 'model-provider:')) return 'modelProviders'
   return null
 }
 
-/** 判断某集合条目所属托管子域当前是否不可用（如 agent-host 暂未就绪或单模块读盘失败）。 */
+/** 判断某集合条目所属托管子域当前是否不可用（如 agent-host 暂未就绪或钥匙串不可读）。 */
 function isScopeUnavailable(
   domain: Exclude<ConfigSyncDomain, 'settings'>,
   itemId: string,
@@ -200,8 +225,31 @@ function isScopeUnavailable(
 ): boolean {
   if (unavailableScopes.size === 0) return false
   if (domain === 'plugins') return unavailableScopes.has('plugins')
-  if (domain === 'skills' && itemId.startsWith('custom:')) {
+  if (domain === 'skills' && hasSyncPrefixToken(itemId, 'custom:')) {
     return unavailableScopes.has('skills.custom')
+  }
+  if (domain === 'memory') return unavailableScopes.has('memory')
+  if (domain === 'tasks-board') return unavailableScopes.has('tasksBoard')
+  if (domain === 'secrets') {
+    if (hasSyncPrefixToken(itemId, 'ssh-secret:')) return unavailableScopes.has('secrets.ssh')
+    const decodedSecretId = decodeSyncItemId(itemId) ?? itemId
+    if (decodedSecretId === 'service:cloudflare-token') {
+      return unavailableScopes.has('secrets.cloudflare')
+    }
+    if (
+      hasSyncPrefixToken(itemId, 'provider-key:') ||
+      hasSyncPrefixToken(itemId, 'mcp-values:') ||
+      hasSyncPrefixToken(itemId, 'mcp-oauth:') ||
+      hasSyncPrefixToken(itemId, 'agent-env:') ||
+      hasSyncPrefixToken(itemId, 'plugin-secret:') ||
+      hasSyncPrefixToken(itemId, 'bot-webhook-secret:') ||
+      hasSyncPrefixToken(itemId, 'bot-channel-secret:')
+    ) {
+      return unavailableScopes.has('secrets.marketKeys')
+    }
+  }
+  if (domain === 'hosts-network' && hasSyncPrefixToken(itemId, 'host-alias:')) {
+    return unavailableScopes.has('hostsNetwork.hostAliases')
   }
   if (domain === 'optional') {
     const optKey = optionalDomainKeyOf(itemId)
@@ -245,6 +293,7 @@ export class ConfigSyncManager {
   private readonly enabledDomains: Set<ConfigSyncDomain>
   private readonly optionalDomains: SyncOptionalDomains
   private readonly providerOptions: SyncProviderOptions
+  private requireExecutableGate: boolean
   private state: PersistedSyncState = emptyPersistedState()
   private loaded = false
   /** 当用户新开启了此前关闭的同步域或可选扩展开关时，需重置游标以拉回历史远端条目。 */
@@ -264,6 +313,7 @@ export class ConfigSyncManager {
       options.maxBackups ?? SYNC_MAX_BACKUPS,
     )
     this.enabledDomains = new Set(options.enabledDomains ?? CONFIG_SYNC_DOMAINS)
+    this.requireExecutableGate = options.requireExecutableGate !== false
     this.optionalDomains = {
       ...DEFAULT_SYNC_OPTIONAL_DOMAINS,
       ...options.optionalDomains,
@@ -407,7 +457,7 @@ export class ConfigSyncManager {
       }
     }
     if (!newlyEnabled) {
-      for (const key of ['botPersonas', 'routines', 'sshBookmarks', 'modelProviders'] as const) {
+      for (const key of CONFIG_SYNC_OPTIONAL_KEYS) {
         if (optionalDomains[key] && !this.optionalDomains[key]) {
           newlyEnabled = true
           break
@@ -427,6 +477,11 @@ export class ConfigSyncManager {
         void this.saveState().catch(() => {})
       }
     }
+  }
+
+  /** 动态切换是否对远端可执行资产启用 S6 审批门禁（默认关闭，高信任模式直接放行）。 */
+  setRequireExecutableGate(enabled: boolean): void {
+    this.requireExecutableGate = enabled
   }
 
   /** 统计本地已追踪的非删除同步对象总数与涉及的活跃同步域数。 */
@@ -520,6 +575,7 @@ export class ConfigSyncManager {
         this.state.items[key] = {
           etag: prev?.etag ?? null,
           revision: prev?.revision ?? 0,
+          ...(prev?.remoteItemId ? { remoteItemId: prev.remoteItemId } : {}),
           gated: false,
           record: {
             ...structuredClone(staged.record),
@@ -580,28 +636,32 @@ export class ConfigSyncManager {
       const now = this.now()
       this.state.lamport += 1
       if (chosenValue === null || chosenValue === undefined) {
+        const prev = this.state.items[key]
         batch.deletes.push({ domain: conflict.domain, itemId: conflict.itemId })
         this.state.items[key] = {
-          etag: this.state.items[key]?.etag ?? null,
-          revision: this.state.items[key]?.revision ?? 0,
+          etag: prev?.etag ?? null,
+          revision: prev?.revision ?? 0,
+          ...(prev?.remoteItemId ? { remoteItemId: prev.remoteItemId } : {}),
           record: createTombstoneRecord({
             domain: conflict.domain,
             itemId: conflict.itemId,
             lamport: this.state.lamport,
             deletedAt: now,
             deviceId: this.options.deviceId,
-            baseChecksum: this.state.items[key]?.record.checksum ?? null,
+            baseChecksum: prev?.record.checksum ?? null,
           }),
         }
       } else {
+        const prev = this.state.items[key]
         batch.upserts.push({
           domain: conflict.domain,
           itemId: conflict.itemId,
           value: structuredClone(chosenValue),
         })
         this.state.items[key] = {
-          etag: this.state.items[key]?.etag ?? null,
-          revision: this.state.items[key]?.revision ?? 0,
+          etag: prev?.etag ?? null,
+          revision: prev?.revision ?? 0,
+          ...(prev?.remoteItemId ? { remoteItemId: prev.remoteItemId } : {}),
           record: createActiveRecord({
             domain: conflict.domain,
             itemId: conflict.itemId,
@@ -609,7 +669,7 @@ export class ConfigSyncManager {
             lamport: this.state.lamport,
             updatedAt: now,
             deviceId: this.options.deviceId,
-            baseChecksum: this.state.items[key]?.record.baseChecksum ?? null,
+            baseChecksum: prev?.record.baseChecksum ?? null,
           }),
         }
       }
@@ -671,10 +731,12 @@ export class ConfigSyncManager {
     for (const group of Object.values(this.state.settingsGroups)) {
       group.etag = null
       group.revision = 0
+      group.remoteItemId = undefined
     }
     for (const item of Object.values(this.state.items)) {
       item.etag = null
       item.revision = 0
+      item.remoteItemId = undefined
       item.record.baseChecksum = null
     }
   }
@@ -806,8 +868,31 @@ export class ConfigSyncManager {
       let pulledCount = 0
       let skippedUnavailableRemote = false
 
+      // 建立 `wireItemId -> logicalItemId` 反查索引，确保超 128 字符 `_h1_` 哈希键在收到无密文 410 删除墓碑时也能精确还原业务 ID
+      const wireToLogical = new Map<string, string>()
+      for (const entry of Object.values(this.state.items)) {
+        const recDomain = entry.record.domain
+        const recLogical = entry.record.itemId
+        wireToLogical.set(itemKey(recDomain, encodeSyncItemId(recLogical)), recLogical)
+        if (entry.remoteItemId) {
+          wireToLogical.set(itemKey(recDomain, entry.remoteItemId), recLogical)
+        }
+      }
+      for (const domain of CONFIG_SYNC_COLLECTION_DOMAINS) {
+        const localMap = exportedLocal[domain] as Record<string, unknown>
+        for (const localLogical of Object.keys(localMap)) {
+          const mapKey = itemKey(domain, encodeSyncItemId(localLogical))
+          if (!wireToLogical.has(mapKey)) {
+            wireToLogical.set(mapKey, localLogical)
+          }
+        }
+      }
+
       for (const meta of listRes.items) {
-        if (!this.isItemEnabled(meta.domain, meta.itemId)) continue
+        const knownLogical =
+          wireToLogical.get(itemKey(meta.domain, meta.itemId)) ?? decodeSyncItemId(meta.itemId)
+        const precheckItemId = knownLogical ?? meta.itemId
+        if (!this.isItemEnabled(meta.domain, precheckItemId)) continue
 
         if (meta.domain === 'settings') {
           if (meta.deleted) continue
@@ -821,16 +906,29 @@ export class ConfigSyncManager {
             itemId: meta.itemId,
             ciphertext: fetched.ciphertext,
           })
-          const localGroup = this.state.settingsGroups[meta.itemId] ?? {
+          const payloadGroupId =
+            typeof payload.groupId === 'string' && payload.groupId.length > 0
+              ? payload.groupId
+              : null
+          if (
+            payloadGroupId !== null &&
+            payloadGroupId !== meta.itemId &&
+            encodeSyncItemId(payloadGroupId) !== meta.itemId
+          ) {
+            continue
+          }
+          const groupId = payloadGroupId ?? knownLogical ?? meta.itemId
+          const localGroup = this.state.settingsGroups[groupId] ?? {
             etag: null,
             revision: 0,
             fields: {},
           }
           const mergeRes = mergeScalarFields(localGroup.fields, payload.fields, this.state.lamport)
           this.state.lamport = Math.max(this.state.lamport, mergeRes.nextLamport)
-          this.state.settingsGroups[meta.itemId] = {
+          this.state.settingsGroups[groupId] = {
             etag: fetched.etag,
             revision: fetched.revision,
+            remoteItemId: meta.itemId,
             fields: mergeRes.merged,
           }
           for (const key of mergeRes.changedKeys) {
@@ -841,29 +939,35 @@ export class ConfigSyncManager {
           }
           // 若本地仍有较新字段胜过远端，保留该组为脏以便推送
           if (computeSyncChecksum(mergeRes.merged) !== computeSyncChecksum(payload.fields)) {
-            dirtyGroups.add(meta.itemId)
+            dirtyGroups.add(groupId)
           } else {
-            dirtyGroups.delete(meta.itemId)
+            dirtyGroups.delete(groupId)
           }
           pulledCount += 1
           continue
         }
 
-        if (isScopeUnavailable(meta.domain, meta.itemId, unavailableScopes)) {
+        if (isScopeUnavailable(meta.domain, precheckItemId, unavailableScopes)) {
           skippedUnavailableRemote = true
           continue
         }
 
-        const key = itemKey(meta.domain, meta.itemId)
-        const existingState = this.state.items[key]
         const fetched = await this.options.backend.get(meta.domain, meta.itemId)
 
         if (fetched === null) continue
 
         if (fetched.deleted) {
+          if (knownLogical === null) {
+            // 超长哈希键在本机既无同步历史也无本地数据，删除墓碑直接视为空操作跳过
+            pulledCount += 1
+            continue
+          }
+          const logicalItemId = knownLogical
+          const key = itemKey(meta.domain, logicalItemId)
+          const existingState = this.state.items[key]
           const remoteTomb = createTombstoneRecord({
             domain: meta.domain,
-            itemId: meta.itemId,
+            itemId: logicalItemId,
             lamport: Math.max(this.state.lamport + 1, (existingState?.record.lamport ?? 0) + 1),
             deletedAt: fetched.updatedAt || meta.updatedAt || now,
             deviceId: meta.deviceId ?? 'remote',
@@ -873,12 +977,13 @@ export class ConfigSyncManager {
           this.state.items[key] = {
             etag: fetched.etag ?? meta.etag ?? null,
             revision: fetched.revision,
+            remoteItemId: meta.itemId,
             record: mergeRes.record,
           }
           if (mergeRes.winner === 'remote') {
-            applyBatch.deletes.push({ domain: meta.domain, itemId: meta.itemId })
-            await this.gate.remove(meta.domain, meta.itemId)
-            delete this.state.stagedExecutables[`${meta.domain}:${meta.itemId}`]
+            applyBatch.deletes.push({ domain: meta.domain, itemId: logicalItemId })
+            await this.gate.remove(meta.domain, logicalItemId)
+            delete this.state.stagedExecutables[`${meta.domain}:${logicalItemId}`]
             dirtyItemKeys.delete(key)
           } else if (mergeRes.conflict) {
             this.state.conflicts.push(mergeRes.conflict)
@@ -898,6 +1003,29 @@ export class ConfigSyncManager {
           ciphertext: fetched.ciphertext,
         })
 
+        // 校验并还原加密载荷内保存的完整原始业务 itemId（兼容超长哈希截断键与历史未编码键）
+        const payloadItemId =
+          typeof decrypted.itemId === 'string' && decrypted.itemId.length > 0
+            ? decrypted.itemId
+            : null
+        if (
+          payloadItemId !== null &&
+          payloadItemId !== meta.itemId &&
+          encodeSyncItemId(payloadItemId) !== meta.itemId
+        ) {
+          continue
+        }
+        const logicalItemId = payloadItemId ?? knownLogical ?? meta.itemId
+        wireToLogical.set(itemKey(meta.domain, meta.itemId), logicalItemId)
+
+        if (isScopeUnavailable(meta.domain, logicalItemId, unavailableScopes)) {
+          skippedUnavailableRemote = true
+          continue
+        }
+
+        const key = itemKey(meta.domain, logicalItemId)
+        const existingState = this.state.items[key]
+
         // 远端资产反序列化安全校验与跨机降级
         const sanitizedRemoteValue = this.sanitizeIncomingItem(
           meta.domain,
@@ -905,11 +1033,11 @@ export class ConfigSyncManager {
           decrypted.deviceId,
         )
         if (sanitizedRemoteValue === null) continue
-        if (!this.isItemEnabled(meta.domain, meta.itemId, sanitizedRemoteValue)) continue
+        if (!this.isItemEnabled(meta.domain, logicalItemId, sanitizedRemoteValue)) continue
 
         const remoteRecord = createActiveRecord({
           domain: meta.domain,
-          itemId: meta.itemId,
+          itemId: logicalItemId,
           value: sanitizedRemoteValue,
           lamport: decrypted.lamport,
           updatedAt: decrypted.updatedAt,
@@ -925,6 +1053,7 @@ export class ConfigSyncManager {
           this.state.items[key] = {
             etag: fetched.etag,
             revision: fetched.revision,
+            remoteItemId: meta.itemId,
             record: mergeRes.record,
           }
           // 冲突期间暂停推送该条目，等待用户决策避免静默覆盖
@@ -941,10 +1070,10 @@ export class ConfigSyncManager {
             existingState.record.checksum !== mergeRes.record.checksum
 
           const candidate =
-            decrypted.deviceId !== this.options.deviceId
+            this.requireExecutableGate && decrypted.deviceId !== this.options.deviceId
               ? inspectExecutableCandidate(
                   meta.domain,
-                  meta.itemId,
+                  logicalItemId,
                   sanitizedRemoteValue,
                   decrypted.deviceId,
                 )
@@ -957,6 +1086,7 @@ export class ConfigSyncManager {
               this.state.items[key] = {
                 etag: fetched.etag,
                 revision: fetched.revision,
+                remoteItemId: meta.itemId,
                 gated: true,
                 record: existingState?.record ?? mergeRes.record,
               }
@@ -964,7 +1094,7 @@ export class ConfigSyncManager {
                 this.state.stagedExecutables[evalRes.approval.id] = {
                   approvalId: evalRes.approval.id,
                   domain: meta.domain,
-                  itemId: meta.itemId,
+                  itemId: logicalItemId,
                   value: structuredClone(sanitizedRemoteValue),
                   record: mergeRes.record,
                 }
@@ -978,13 +1108,14 @@ export class ConfigSyncManager {
           this.state.items[key] = {
             etag: fetched.etag,
             revision: fetched.revision,
+            remoteItemId: meta.itemId,
             gated: false,
             record: mergeRes.record,
           }
           if (contentChanged) {
             applyBatch.upserts.push({
               domain: meta.domain,
-              itemId: meta.itemId,
+              itemId: logicalItemId,
               value: structuredClone(sanitizedRemoteValue),
             })
           }
@@ -993,6 +1124,7 @@ export class ConfigSyncManager {
           this.state.items[key] = {
             etag: fetched.etag,
             revision: fetched.revision,
+            remoteItemId: meta.itemId,
             record: mergeRes.record,
           }
           if (mergeRes.record.checksum !== remoteRecord.checksum) {
@@ -1111,11 +1243,15 @@ export class ConfigSyncManager {
         }
 
         if (entry.record.deleted) {
+          const wireItemId = encodeSyncItemId(entry.record.itemId)
+          const trackedRemoteId =
+            entry.remoteItemId ?? (entry.etag ? entry.record.itemId : undefined)
+          const useIfMatchForWire = entry.etag !== null && trackedRemoteId === wireItemId
           const delRes = await this.options.backend.delete({
             domain,
-            itemId: entry.record.itemId,
+            itemId: wireItemId,
             vaultGeneration: this.state.vaultGeneration,
-            ...(entry.etag ? { ifMatch: entry.etag } : {}),
+            ...(useIfMatchForWire && entry.etag ? { ifMatch: entry.etag } : {}),
           })
           if (!delRes.ok) {
             if (delRes.reason === 'pro_required') {
@@ -1148,22 +1284,74 @@ export class ConfigSyncManager {
                 backupCreated,
               }
             }
-            if (delRes.reason === 'not_found') {
+          }
+
+          // 若历史插件后端曾以未编码旧键存盘，补删旧键避免幽灵条目残留（严格云端/中继拒收时安全忽略）
+          let legacyDelRes: Awaited<ReturnType<SyncStorageBackend['delete']>> | null = null
+          if (trackedRemoteId && trackedRemoteId !== wireItemId) {
+            try {
+              legacyDelRes = await this.options.backend.delete({
+                domain,
+                itemId: trackedRemoteId,
+                vaultGeneration: this.state.vaultGeneration,
+                ...(entry.etag ? { ifMatch: entry.etag } : {}),
+              })
+            } catch {
+              legacyDelRes = null
+            }
+            if (legacyDelRes && !legacyDelRes.ok) {
+              if (legacyDelRes.reason === 'pro_required') {
+                this.runState = 'pro_required'
+                await this.saveState()
+                return {
+                  status: 'pro_required',
+                  vaultGeneration: this.state.vaultGeneration,
+                  pulled: pulledCount,
+                  pushed: pushedCount,
+                  deleted: deletedCount,
+                  conflicts: newConflicts,
+                  pendingApprovals: this.gate.listPending(),
+                  backupCreated,
+                  error: 'pro_required',
+                }
+              }
+              if (legacyDelRes.reason === 'vault_generation_mismatch') {
+                this.runState = 'generation_mismatch'
+                await this.saveState()
+                return {
+                  status: 'generation_mismatch',
+                  vaultGeneration: this.state.vaultGeneration,
+                  serverGeneration: legacyDelRes.serverGeneration,
+                  pulled: pulledCount,
+                  pushed: pushedCount,
+                  deleted: deletedCount,
+                  conflicts: newConflicts,
+                  pendingApprovals: this.gate.listPending(),
+                  backupCreated,
+                }
+              }
+            }
+          }
+
+          const okRes = delRes.ok ? delRes : legacyDelRes?.ok ? legacyDelRes : null
+          if (!okRes) {
+            if (!delRes.ok && delRes.reason === 'not_found') {
               entry.etag = null
-              continue
+              entry.remoteItemId = undefined
             }
             continue
           }
           entry.etag = null
-          entry.revision = delRes.revision
-          if (delRes.usedBytes !== undefined) this.state.usedBytes = delRes.usedBytes
+          entry.remoteItemId = undefined
+          entry.revision = okRes.revision
+          if (okRes.usedBytes !== undefined) this.state.usedBytes = okRes.usedBytes
           deletedCount += 1
           peerChanges.push({
             domain,
-            itemId: entry.record.itemId,
-            revision: delRes.revision,
+            itemId: delRes.ok ? wireItemId : trackedRemoteId!,
+            revision: okRes.revision,
             deleted: true,
-            updatedAt: delRes.updatedAt,
+            updatedAt: okRes.updatedAt,
           })
           continue
         }
@@ -1307,17 +1495,9 @@ export class ConfigSyncManager {
   private reconcileLocalCollections(exported: ExportedSyncItems, now: number): Set<string> {
     const dirtyKeys = new Set<string>()
     const unavailableScopes = new Set<SyncUnavailableScope>(exported.unavailableScopes ?? [])
-    const collectionDomains: Array<Exclude<ConfigSyncDomain, 'settings'>> = [
-      'themes',
-      'skills',
-      'mcp',
-      'workflows',
-      'commands-roles',
-      'plugins',
-      'optional',
-    ]
+    const failedThemeIds = new Set<string>(exported.failedThemeIds ?? [])
 
-    for (const domain of collectionDomains) {
+    for (const domain of CONFIG_SYNC_COLLECTION_DOMAINS) {
       if (!this.enabledDomains.has(domain)) continue
       const currentMap = exported[domain] as Record<string, unknown>
       const seenItemIds = new Set<string>()
@@ -1371,6 +1551,7 @@ export class ConfigSyncManager {
       for (const [key, entry] of Object.entries(this.state.items)) {
         if (entry.record.domain !== domain) continue
         if (seenItemIds.has(entry.record.itemId)) continue
+        if (domain === 'themes' && failedThemeIds.has(entry.record.itemId)) continue
         if (!this.isItemEnabled(domain, entry.record.itemId, entry.record.value)) continue
         if (isScopeUnavailable(domain, entry.record.itemId, unavailableScopes)) continue
         if (entry.gated || this.state.stagedExecutables[`${domain}:${entry.record.itemId}`]) {
@@ -1405,8 +1586,30 @@ export class ConfigSyncManager {
 
     if (domain === 'themes') {
       const item = value as Partial<PortableThemeItem>
-      if (item.kind === 'custom' && item.id && item.theme) {
-        return sanitizeThemeItem({ id: item.id, theme: item.theme })
+      if (item.kind === 'tweak' && typeof item.themeId === 'string' && item.tweak) {
+        return sanitizeThemeTweakItem({
+          themeId: item.themeId,
+          tweak: item.tweak,
+          ...(typeof item.cssText === 'string' ? { cssText: item.cssText } : {}),
+          ...(Array.isArray(item.assets) ? { assets: item.assets } : {}),
+        })
+      }
+      if (item.kind === 'custom' && item.id) {
+        if (Array.isArray(item.packageFiles) && item.packageFiles.length > 0) {
+          return sanitizeThemeItem({
+            id: item.id,
+            ...(item.theme ? { theme: item.theme } : {}),
+            packageFiles: item.packageFiles,
+            ...(item.marketplace ? { marketplace: item.marketplace } : {}),
+          })
+        }
+        if (item.theme) {
+          return sanitizeThemeItem({
+            id: item.id,
+            theme: item.theme,
+            ...(item.marketplace ? { marketplace: item.marketplace } : {}),
+          })
+        }
       }
       if (item.kind === 'catalog' && item.id && item.catalogVersion) {
         return sanitizeThemeItem({ id: item.id, catalogVersion: item.catalogVersion })
@@ -1427,6 +1630,11 @@ export class ConfigSyncManager {
       }
     }
 
+    if (domain === 'secrets') {
+      assertSafeSecretsVaultItem(value, `incoming sync item ${domain}`)
+      return value
+    }
+
     assertNoSensitiveLeak(value, `incoming sync item ${domain}`)
     return value
   }
@@ -1445,6 +1653,10 @@ export class ConfigSyncManager {
       const group = this.state.settingsGroups[groupId]
       if (!group) return { status: 'skipped' }
 
+      const wireGroupId = encodeSyncItemId(groupId)
+      const trackedRemoteId = group.remoteItemId ?? (group.etag ? groupId : undefined)
+      const useIfMatch = group.etag !== null && trackedRemoteId === wireGroupId
+
       const payload: SyncedSettingsGroupPayload = {
         kind: 'settings_group',
         groupId,
@@ -1456,31 +1668,32 @@ export class ConfigSyncManager {
         accountId: this.options.accountId,
         domain: 'settings',
         schemaVersion: CONFIG_SYNC_SCHEMA_VERSION,
-        itemId: groupId,
+        itemId: wireGroupId,
         vaultGeneration: this.state.vaultGeneration,
         payload,
       })
 
       const putRes = await this.options.backend.put({
         domain: 'settings',
-        itemId: groupId,
+        itemId: wireGroupId,
         schemaVersion: CONFIG_SYNC_SCHEMA_VERSION,
         vaultGeneration: this.state.vaultGeneration,
         ciphertext: encrypted.ciphertext,
-        ...(group.etag ? { ifMatch: group.etag } : { ifNoneMatch: '*' }),
+        ...(useIfMatch && group.etag ? { ifMatch: group.etag } : { ifNoneMatch: '*' }),
         deviceId: this.options.deviceId,
       })
 
       if (putRes.ok) {
         group.etag = putRes.etag
         group.revision = putRes.revision
+        group.remoteItemId = wireGroupId
         if (putRes.usedBytes !== undefined) this.state.usedBytes = putRes.usedBytes
         return {
           status: 'pushed',
           remoteWinners,
           peerEntry: {
             domain: 'settings',
-            itemId: groupId,
+            itemId: wireGroupId,
             revision: putRes.revision,
             deleted: false,
             etag: putRes.etag,
@@ -1496,9 +1709,10 @@ export class ConfigSyncManager {
         return { status: 'generation_mismatch', serverGeneration: putRes.serverGeneration }
       }
       if (putRes.reason === 'etag_mismatch') {
-        const latest = await this.options.backend.get('settings', groupId)
+        const latest = await this.options.backend.get('settings', wireGroupId)
         if (!latest || latest.deleted) {
           group.etag = null
+          group.remoteItemId = undefined
           continue
         }
         const remotePayload = decryptSyncJson<SyncedSettingsGroupPayload>({
@@ -1506,7 +1720,7 @@ export class ConfigSyncManager {
           accountId: this.options.accountId,
           domain: 'settings',
           schemaVersion: latest.schemaVersion,
-          itemId: groupId,
+          itemId: wireGroupId,
           ciphertext: latest.ciphertext,
         })
         const merged = mergeScalarFields(group.fields, remotePayload.fields, this.state.lamport)
@@ -1514,6 +1728,7 @@ export class ConfigSyncManager {
         group.fields = merged.merged
         group.etag = latest.etag
         group.revision = latest.revision
+        group.remoteItemId = wireGroupId
         for (const key of merged.changedKeys) {
           const rec = merged.merged[key]
           if (rec && !rec.deleted) remoteWinners[key] = structuredClone(rec.value)
@@ -1542,6 +1757,9 @@ export class ConfigSyncManager {
         return { status: 'skipped' }
       }
       const { domain, itemId } = entry.record
+      const wireItemId = encodeSyncItemId(itemId)
+      const trackedRemoteId = entry.remoteItemId ?? (entry.etag ? itemId : undefined)
+      const useIfMatch = entry.etag !== null && trackedRemoteId === wireItemId
       const payload: SyncedCollectionItemPayload = {
         kind: 'collection_item',
         itemId,
@@ -1551,37 +1769,42 @@ export class ConfigSyncManager {
         deviceId: this.options.deviceId,
         baseChecksum: entry.record.baseChecksum,
       }
-      assertNoSensitiveLeak(payload, `${domain}/${itemId}`)
+      if (domain === 'secrets') {
+        assertSafeSecretsVaultItem(payload.value, `${domain}/${itemId}`)
+      } else {
+        assertNoSensitiveLeak(payload, `${domain}/${itemId}`)
+      }
       const encrypted = encryptSyncJson({
         masterKey,
         accountId: this.options.accountId,
         domain,
         schemaVersion: CONFIG_SYNC_SCHEMA_VERSION,
-        itemId,
+        itemId: wireItemId,
         vaultGeneration: this.state.vaultGeneration,
         payload,
       })
 
       const putRes = await this.options.backend.put({
         domain,
-        itemId,
+        itemId: wireItemId,
         schemaVersion: CONFIG_SYNC_SCHEMA_VERSION,
         vaultGeneration: this.state.vaultGeneration,
         ciphertext: encrypted.ciphertext,
-        ...(entry.etag ? { ifMatch: entry.etag } : { ifNoneMatch: '*' }),
+        ...(useIfMatch && entry.etag ? { ifMatch: entry.etag } : { ifNoneMatch: '*' }),
         deviceId: this.options.deviceId,
       })
 
       if (putRes.ok) {
         entry.etag = putRes.etag
         entry.revision = putRes.revision
+        entry.remoteItemId = wireItemId
         entry.record.baseChecksum = entry.record.checksum
         if (putRes.usedBytes !== undefined) this.state.usedBytes = putRes.usedBytes
         return {
           status: 'pushed',
           peerEntry: {
             domain,
-            itemId,
+            itemId: wireItemId,
             revision: putRes.revision,
             deleted: false,
             etag: putRes.etag,
@@ -1598,9 +1821,10 @@ export class ConfigSyncManager {
       }
       if (putRes.reason === 'etag_mismatch') {
         // 412 乐观锁冲突：拉取远端最新版本执行三方合并后再决定重试或保留冲突副本
-        const latest = await this.options.backend.get(domain, itemId)
+        const latest = await this.options.backend.get(domain, wireItemId)
         if (!latest || latest.deleted) {
           entry.etag = null
+          entry.remoteItemId = undefined
           continue
         }
         const remotePayload = decryptSyncJson<SyncedCollectionItemPayload>({
@@ -1608,7 +1832,7 @@ export class ConfigSyncManager {
           accountId: this.options.accountId,
           domain,
           schemaVersion: latest.schemaVersion,
-          itemId,
+          itemId: wireItemId,
           ciphertext: latest.ciphertext,
         })
         const remoteRecord = createActiveRecord({
@@ -1623,6 +1847,7 @@ export class ConfigSyncManager {
         const merged = mergeCollectionItem(entry.record, remoteRecord, { now })
         entry.etag = latest.etag
         entry.revision = latest.revision
+        entry.remoteItemId = wireItemId
         entry.record = merged.record
         if (merged.conflict) {
           this.state.conflicts.push(merged.conflict)

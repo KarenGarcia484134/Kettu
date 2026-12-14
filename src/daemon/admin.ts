@@ -11,6 +11,7 @@ import { AGENTS_FOLDER, KETTU_HOME_FOLDER } from '@shared/storage'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import { AgentFolders } from '../main/agent-folders'
+import { Avatars } from '../main/avatars'
 import {
   AdminError,
   HostAdmin,
@@ -21,11 +22,16 @@ import {
 import { t } from '../main/i18n'
 import type { SettingsStore } from '../main/settings'
 import { nodeSystemNameForRun } from '../main/system-name'
-import { ThemeCatalog } from '../main/theme-catalog'
-import { readPluginThemes, readThemeFolder, readThemeSources, ThemeStore } from '../main/themes'
+import {
+  readPluginThemes,
+  readThemeFolder,
+  readThemeSources,
+  readThemeTweaksFolder,
+  ThemeStore,
+} from '../main/themes'
 import { ControlError } from './control'
 import type { Hosts } from './hosts'
-import { proxiedFetch } from './proxy'
+import { ownRelayBypassUrl, proxiedFetch } from './proxy'
 
 /** What of the hosts the owner's calls and the settings reach. */
 export type DaemonHosts = Pick<
@@ -49,6 +55,12 @@ export type DaemonHosts = Pick<
   | 'adminEvent'
   | 'settingsChanged'
   | 'onAttention'
+  | 'userForwardsStatus'
+  | 'disconnectAllUserForwards'
+  | 'listListeningPorts'
+  | 'inboxStatus'
+  | 'onForwardsChanged'
+  | 'onInboxChanged'
 >
 
 export interface DaemonAdminOptions {
@@ -68,11 +80,19 @@ export interface DaemonAdminOptions {
   attachAccount?: HostAdminDeps['attachAccount']
   /** Daemon diagnostics state and verbose record cleanup (no desktop recording or restart). */
   diagnostics?: HostAdminDeps['diagnostics']
+  /** Lossless local storage scanning and safe cleanup on this daemon host. */
+  storage?: HostAdminDeps['storage']
   /** Remote self-updater when this daemon runs as an install-script service. */
   updates?: (AdminUpdates & { supported?: boolean }) | null
+  /** 查询当前守护进程上受重启影响的活跃会话、内置终端与 cgroup 后台进程。 */
+  runningWork?: HostAdminDeps['runningWork']
   marketKeys: HostAdminDeps['marketKeys']
   sshVault?: HostAdminDeps['sshVault']
   sshAudit?: HostAdminDeps['sshAudit']
+  /** 可选：与本 daemon 共享的主题存储实例（供云同步复用并实时通知主题变更）。 */
+  themes?: ThemeStore
+  /** 可选：本 daemon 托管的 E2EE 配置云同步服务，供已配对客户端远程管理。 */
+  sync?: HostAdminDeps['sync']
   /** Checks the owner's own relay and switches to it once it passed. */
   useOwnRelay: AdminRemote['useOwnRelay']
 }
@@ -105,32 +125,54 @@ export async function startDaemonAdmin({
   submitReport,
   attachAccount,
   diagnostics,
+  storage = null,
   updates = null,
+  runningWork,
   marketKeys,
   sshVault = null,
   sshAudit = null,
+  themes: sharedThemes,
+  sync = null,
   useOwnRelay,
 }: DaemonAdminOptions): Promise<HostAdmin> {
   const canUpdate = Boolean(updates && updates.supported !== false)
   const themesDir = path.join(dataPath, 'themes')
+  const themeTweaksDir = path.join(dataPath, 'theme-tweaks')
   const sourcesFile = path.join(dataPath, 'theme-sources.json')
   const pluginFile = path.join(dataPath, PLUGIN_THEMES_FILE)
   let admin: HostAdmin | null = null
-  const themes = new ThemeStore(
-    await readThemeFolder(themesDir),
-    await readThemeSources(sourcesFile),
-    await readPluginThemes(pluginFile),
-    BUILTIN_THEME_ID,
-    {
-      dir: themesDir,
-      sourcesFile,
-      pluginFile,
-      catalog: new ThemeCatalog(proxiedFetch(() => settings.get().proxy, env)),
-      // The daemon has no window to show a theme in; each device shows the one it chose.
-      select: () => {},
-      changed: () => admin?.themesChanged(themes.hostThemes()),
-    },
+  const avatarFetch = proxiedFetch(
+    () => settings.get().proxy,
+    env,
+    () => ownRelayBypassUrl(settings.get()),
   )
+  const avatars = new Avatars(avatarFetch)
+  const themes =
+    sharedThemes ??
+    (await (async () => {
+      const [themeFolder, themeSources, pluginThemes] = await Promise.all([
+        readThemeFolder(themesDir),
+        readThemeSources(sourcesFile),
+        readPluginThemes(pluginFile),
+      ])
+      const initialTweaks = await readThemeTweaksFolder(
+        themeTweaksDir,
+        (id) =>
+          themeFolder.installed.find((item) => item.id === id) ??
+          pluginThemes.installed.find((item) => item.id === id) ??
+          null,
+      )
+      return new ThemeStore(themeFolder, themeSources, pluginThemes, BUILTIN_THEME_ID, {
+        dir: themesDir,
+        tweaksDir: themeTweaksDir,
+        initialTweaks,
+        sourcesFile,
+        pluginFile,
+        // The daemon has no window to show a theme in; each device shows the one it chose.
+        select: () => {},
+        changed: () => admin?.themesChanged(themes.hostThemes()),
+      })
+    })())
   const removed = path.join(dataPath, 'removed-agent-config')
   const agentFolders = new AgentFolders(
     settings,
@@ -192,6 +234,7 @@ export async function startDaemonAdmin({
         remoteUpdateFlow: canUpdate,
         remoteSwitch: false,
         remotePair: true,
+        webRemoteAdmin: settings.get().remote.webRemoteAdmin,
         remoteReset: true,
         ownRelay: true,
         dualRelay: true,
@@ -201,25 +244,46 @@ export async function startDaemonAdmin({
         pinnedModels: true,
         drives: true,
         mkdir: true,
+        folderAttachments: true,
+        fileAttachments: true,
         computerUse: false,
+        remoteDesktop: false,
         diagnostics: Boolean(diagnostics),
         artifactRecords: [...ARTIFACT_RECORDS],
         sshVault: Boolean(sshVault),
+        avatars: true,
+        remoteDataControl: true,
+        configSync: Boolean(sync),
+        storage: Boolean(storage),
       }
     },
     restart: (which) => void hosts.restart(which),
     sharing: null,
     updates: canUpdate ? updates : null,
+    runningWork,
     computerStatus: null,
+    remoteDesktopSupported: false,
     diagnostics: diagnostics ?? null,
+    storage,
     themes,
     marketKeys,
     sshVault,
     sshAudit,
+    avatars,
+    forwards: {
+      status: () => hosts.userForwardsStatus(),
+      disconnectAll: () => hosts.disconnectAllUserForwards(),
+      listPorts: () => hosts.listListeningPorts(),
+    },
+    inbox: {
+      status: () => hosts.inboxStatus(),
+    },
+    sync,
     thumbnail: null,
     png: null,
     remoteAlwaysOn: true,
     remotePair: true,
+    allowWebRemoteAdmin: true,
     cloudAlwaysOn: true,
     report,
     submitReport,
@@ -229,10 +293,13 @@ export async function startDaemonAdmin({
   settings.onChange((next, changed) => {
     hosts.settingsChanged(changed)
     admin.settingsChanged(next)
+    if (changed.has('proxy')) avatars.resetRetryState()
     // The remote host reports no change of the host's name, which the settings hold.
     if (changed.has('remote')) admin.remoteChanged(hosts.remoteAccess())
   })
   hosts.onRemoteChanged(() => admin.remoteChanged(hosts.remoteAccess()))
   hosts.onAttention((message) => admin.attention(message))
+  hosts.onForwardsChanged((status) => admin.forwardsChanged(status))
+  hosts.onInboxChanged((status) => admin.inboxChanged(status))
   return admin
 }

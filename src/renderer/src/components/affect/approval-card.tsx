@@ -10,6 +10,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { activeElementInRoot } from "../../lib/affect-popover";
 
 /*
  * Approval Card – an AI agent asks before it does something consequential, in a single self-contained file.
@@ -33,6 +34,8 @@ export type ApprovalCardProps = {
   description?: ReactNode;
   /** Tinted badge in the header; leave out to hide it */
   risk?: ApprovalRisk;
+  /** Custom element placed at the trailing edge of the header (replaces risk when set) */
+  badge?: ReactNode;
   /** Icon in the header tile – defaults to a small shield */
   icon?: ReactNode;
   /** Key-value rows in the preview, e.g. To, Subject, Scheduled */
@@ -80,6 +83,7 @@ export function ApprovalCard({
   title,
   description,
   risk,
+  badge,
   icon,
   details,
   preview,
@@ -252,7 +256,7 @@ export function ApprovalCard({
     }
 
     // Keep focus in the card: on the resolved row, or back on Approve for a new request
-    const active = document.activeElement;
+    const active = activeElementInRoot(el);
     if (resolved && active && el.contains(active)) row.current?.focus({ preventScroll: true });
     if (!resolved && rowFocused.current) approveBtn.current?.focus({ preventScroll: true });
     rowFocused.current = false;
@@ -438,13 +442,13 @@ export function ApprovalCard({
                   </p>
                 )}
               </div>
-              {risk && (
+              {badge ?? (risk && (
                 <span className="ui-apc__risk" data-risk={risk}>
                   <span className="ui-apc__risk-dot" aria-hidden="true" />
                   {RISK_LABEL[risk]}
                   <span className="ui-apc__risk-word"> risk</span>
                 </span>
-              )}
+              ))}
             </div>
 
             {(body || details?.length) && (

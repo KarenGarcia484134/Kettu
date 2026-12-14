@@ -1,6 +1,8 @@
 // End-to-end and unit tests for ACP v2 mapper, terminal tracker, v2 connection,
 // and dual-stack v1/v2 negotiation.
 
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { agent as v1Agent, methods as v1Methods } from '@agentclientprotocol/sdk/unstable'
@@ -8,6 +10,7 @@ import {
   agent as v2Agent,
   agentProtocolRouter,
   methods as v2Methods,
+  RequestError as V2RequestError,
   type AgentApp as V2AgentApp,
 } from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import {
@@ -120,21 +123,23 @@ function makeHooks(extra: Partial<AcpHooks> = {}): {
   ignored: { sessionId: string | null; what: string }[]
   accounts: unknown[]
   authStates: string[]
+  logs: { level: string; message: string; data?: Record<string, unknown> }[]
 } {
   const traffic: { direction: 'in' | 'out'; message: unknown }[] = []
   const ignored: { sessionId: string | null; what: string }[] = []
   const accounts: unknown[] = []
   const authStates: string[] = []
+  const logs: { level: string; message: string; data?: Record<string, unknown> }[] = []
   const hooks: AcpHooks = {
     traffic: (direction, message) => traffic.push({ direction, message }),
     account: (acc) => accounts.push(acc),
     authState: (state) => authStates.push(state),
     ignored: (sessionId, what) => ignored.push({ sessionId, what }),
-    log: () => {},
+    log: (level, message, data) => logs.push({ level, message, ...(data ? { data } : {}) }),
     name: 'Fake Agent',
     ...extra,
   }
-  return { hooks, traffic, ignored, accounts, authStates }
+  return { hooks, traffic, ignored, accounts, authStates, logs }
 }
 
 async function loadFakeV2Agent(): Promise<(opts?: Record<string, unknown>) => V2AgentApp> {
@@ -460,7 +465,7 @@ describe('ACP v2 mapper', () => {
 describe('ACP v2 connection end-to-end', () => {
   it('completes prompt lifecycle, streaming terminals, diffs, permissions, background cancel, and replay', async () => {
     const createFakeV2Agent = await loadFakeV2Agent()
-    const { hooks, accounts, authStates } = makeHooks()
+    const { hooks, accounts, authStates, logs } = makeHooks()
     const conn = AcpV2Connection.connect(inProcessTransport(createFakeV2Agent()), hooks)
 
     const init = await conn.initialize('1.0.0')
@@ -571,6 +576,15 @@ describe('ACP v2 connection end-to-end', () => {
     await new Promise((r) => setTimeout(r, 20))
     await conn.cancel(opened.sessionId)
     expect((await slowTurn).stopReason).toBe('cancelled')
+    const cancelLog = logs.find((entry) => entry.message === 'acp v2 cancel timing')
+    expect(cancelLog?.data).toMatchObject({
+      sessionId: opened.sessionId,
+      stopReason: 'cancelled',
+      failed: false,
+    })
+    expect(typeof cancelLog?.data?.acpResponseMs).toBe('number')
+    expect(typeof cancelLog?.data?.promptExitMs).toBe('number')
+    expect(typeof cancelLog?.data?.postResponseMs).toBe('number')
 
     // 10. Hidden fork suggestion prompt returns a clean suggestion instead of echoing instructions.
     const forked = await conn.forkSession(opened.sessionId, '/repo', { hidden: 'side' })
@@ -633,6 +647,593 @@ describe('ACP v2 connection end-to-end', () => {
       expect(phases).toEqual(['started', 'ended'])
     })
     conn.close()
+  })
+
+  it('支持 Antigravity ACP v2 主会话原生分叉、多账号识别、全访问降级、app-data-dir 透传与 -32601 提示 (#4296)', async () => {
+    const forkCalls: Record<string, unknown>[] = []
+    let failFullAccessOnce = true
+    let omitModeOnFork = false
+    let throwMethodNotFound = false
+    let nextFork = 0
+
+    const modeOption = {
+      configId: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      currentValue: 'default',
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    }
+
+    const app = v2Agent({ name: 'agy-v2' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '1.5.26' },
+        capabilities: {
+          session: {
+            fork: {},
+            systemPrompt: {},
+          },
+        },
+        _meta: {
+          'sh.kettu/session-flag': '--dangerously-skip-permissions',
+          'sh.kettu/session-args': ['--app-data-dir'],
+        },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({
+        sessionId: 'agy-v2-main',
+        configOptions: [modeOption],
+      }))
+      .onRequest(v2Methods.agent.session.list, () => ({ sessions: [] }))
+      .onRequest(v2Methods.agent.session.resume, () => ({ configOptions: [modeOption] }))
+      .onRequest(v2Methods.agent.session.close, () => ({}))
+      .onRequest(v2Methods.agent.session.fork, (ctx) => {
+        const params = ctx.params as Record<string, unknown>
+        forkCalls.push(params)
+        if (throwMethodNotFound) {
+          throw new V2RequestError(-32601, 'Method not found')
+        }
+        const meta = params._meta as Record<string, unknown> | undefined
+        if (failFullAccessOnce && meta?.['sh.kettu/session-flag'] === true) {
+          failFullAccessOnce = false
+          throw new V2RequestError(-32602, 'flag rejected')
+        }
+        return {
+          sessionId: `agy-v2-fork-${++nextFork}`,
+          configOptions: omitModeOnFork ? [] : [modeOption],
+        }
+      })
+
+    const { hooks } = makeHooks({
+      agentId: 'antigravity~work',
+      name: 'Google Antigravity',
+      agyCleaner: async () => {},
+      agyAppDataDir: async (id) => (id === 'ide-session' ? 'antigravity' : 'antigravity-cli'),
+    })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    const init = await conn.initialize('1.0.0')
+    expect(init.capabilities.forkSession).toBe(true)
+    expect(init.capabilities.forkAtMessage).toBe(false)
+    expect(conn.offersFullAccess?.()).toBe(true)
+
+    const main = await conn.newSession('/repo')
+
+    // 1. 带 fullAccess 分叉被拒绝时自动降级重试普通 session/fork，并透传 systemPromptAppend。
+    const degraded = await conn.forkSession(main.sessionId, '/repo', {
+      fullAccess: true,
+      systemPromptAppend: 'keep context',
+    })
+    expect(degraded.sessionId).toBe('agy-v2-fork-1')
+    expect(forkCalls).toHaveLength(2)
+    expect((forkCalls[0]!._meta as Record<string, unknown>)['sh.kettu/session-flag']).toBe(true)
+    expect(forkCalls[1]!._meta).toBeUndefined()
+    expect(forkCalls[1]!.systemPrompt).toEqual({
+      mode: 'append',
+      content: [{ type: 'text', text: 'keep context' }],
+    })
+
+    // 2. 上游 session/fork 省略 mode 时自动沿用源会话 mode 结构。
+    omitModeOnFork = true
+    const omittedMode = await conn.forkSession(main.sessionId, '/repo')
+    expect(omittedMode.config.find((opt) => opt.category === 'mode')?.value).toBe('default')
+
+    // 3. 非默认 IDE app_data_dir：隐藏 fork 被拒绝防污染 IDE，用户主会话 fork 透传 --app-data-dir。
+    await expect(conn.forkSession('ide-session', '/repo', { hidden: 'side' })).rejects.toThrow(
+      /default antigravity-cli store/,
+    )
+    const ideFork = await conn.forkSession('ide-session', '/repo')
+    expect(ideFork.sessionId).toBe('agy-v2-fork-3')
+    expect(forkCalls.at(-1)!._meta).toEqual({
+      'sh.kettu/session-args': { '--app-data-dir': 'antigravity' },
+    })
+
+    // 4. 上游返回 -32601 时给出清晰的 1.5.23 版本升级提示。
+    throwMethodNotFound = true
+    await expect(conn.forkSession(main.sessionId, '/repo')).rejects.toThrow(/1\.5\.23/)
+    conn.close()
+  })
+
+  it('在 ACP v2 initialize 显式声明 fork.atMessage 时自动启用原生 forkAtMessage (#4296)', async () => {
+    let seenMeta: unknown = null
+    const app = v2Agent({ name: 'agy-v2-at-msg' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '1.6.0' },
+        capabilities: {
+          session: {
+            fork: { _meta: { atMessage: true } },
+          },
+        },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's1' }))
+      .onRequest(v2Methods.agent.session.fork, (ctx) => {
+        seenMeta = ctx.params._meta
+        return { sessionId: 's2' }
+      })
+      .onRequest(v2Methods.agent.session.list, () => ({ sessions: [] }))
+      .onRequest(v2Methods.agent.session.resume, () => ({}))
+      .onRequest(v2Methods.agent.session.close, () => ({}))
+
+    const { hooks } = makeHooks({ agentId: 'antigravity', name: 'Google Antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    const init = await conn.initialize('1.0.0')
+    expect(init.capabilities.forkSession).toBe(true)
+    expect(init.capabilities.forkAtMessage).toBe(true)
+
+    await conn.forkSession(
+      's1',
+      '/repo',
+      {},
+      { messageId: 'm-1', text: 'first reply', occurrence: 1 },
+    )
+    expect(seenMeta).toMatchObject({
+      jetbrains: { air: { fork: { version: 1, messageId: 'm-1', messageOccurrence: 1 } } },
+    })
+    conn.close()
+  })
+
+  it('在 ACP v2 隐藏侧聊（collectors）中自动放行只读工具、对写/命令/无 subject 返回 reject_once，未知会话仍返回 cancelled (#4725)', async () => {
+    const logs: { level: string; message: string }[] = []
+    const outcomes: Record<string, unknown> = {}
+    const options = [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+    ]
+    let clientRef: {
+      request: (method: unknown, params: unknown) => Promise<unknown>
+      notify: (method: unknown, params: unknown) => Promise<void>
+    } | null = null
+
+    const app = v2Agent({ name: 'agy-v2-side-perm' })
+      .onConnect((conn) => {
+        clientRef = conn.client as unknown as typeof clientRef
+      })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '1.6.0' },
+        capabilities: { session: { fork: {} } },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 'v2-main' }))
+      .onRequest(v2Methods.agent.session.fork, () => ({ sessionId: 'v2-fork' }))
+      .onRequest(v2Methods.agent.session.list, () => ({ sessions: [] }))
+      .onRequest(v2Methods.agent.session.resume, () => ({}))
+      .onRequest(v2Methods.agent.session.close, () => ({}))
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        const sid = ctx.params.sessionId
+        void (async () => {
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: { sessionUpdate: 'state_update', state: 'running' },
+          })
+          outcomes.read = await ctx.client.request(v2Methods.client.session.requestPermission, {
+            sessionId: sid,
+            title: 'Read README.md',
+            subject: {
+              type: 'tool_call',
+              toolCall: {
+                toolCallId: 'v2-tc-read',
+                kind: 'read',
+                title: 'Read README.md',
+                locations: [{ path: '/repo/README.md' }],
+              },
+            },
+            options,
+          })
+          outcomes.fetch = await ctx.client.request(v2Methods.client.session.requestPermission, {
+            sessionId: sid,
+            title: 'Fetch docs',
+            subject: {
+              type: 'tool_call',
+              toolCall: {
+                toolCallId: 'v2-tc-fetch',
+                kind: 'fetch',
+                title: 'Fetch docs',
+                rawInput: { url: 'https://docs.example.com/api' },
+              },
+            },
+            options,
+          })
+          outcomes.edit = await ctx.client.request(v2Methods.client.session.requestPermission, {
+            sessionId: sid,
+            title: 'Edit file',
+            subject: {
+              type: 'tool_call',
+              toolCall: {
+                toolCallId: 'v2-tc-edit',
+                kind: 'edit',
+                title: 'Edit README.md',
+                locations: [{ path: '/repo/README.md' }],
+              },
+            },
+            options,
+          })
+          outcomes.sensitiveRead = await ctx.client.request(
+            v2Methods.client.session.requestPermission,
+            {
+              sessionId: sid,
+              title: 'Read private key',
+              subject: {
+                type: 'tool_call',
+                toolCall: {
+                  toolCallId: 'v2-tc-ssh',
+                  kind: 'read',
+                  title: 'Read id_rsa',
+                  locations: [{ path: '/Users/dev/.ssh/id_rsa' }],
+                },
+              },
+              options,
+            },
+          )
+          outcomes.command = await ctx.client.request(v2Methods.client.session.requestPermission, {
+            sessionId: sid,
+            title: 'Run command',
+            subject: {
+              type: 'command',
+              command: 'rm -rf tmp',
+              cwd: '/repo',
+            },
+            options,
+          })
+          outcomes.noSubject = await ctx.client.request(
+            v2Methods.client.session.requestPermission,
+            {
+              sessionId: sid,
+              title: 'Approve opaque action',
+              options,
+            },
+          )
+          outcomes.unknown = await ctx.client.request(v2Methods.client.session.requestPermission, {
+            sessionId: 'v2-unknown-session',
+            title: 'Read file on unknown session',
+            subject: {
+              type: 'tool_call',
+              toolCall: {
+                toolCallId: 'v2-tc-unknown',
+                kind: 'read',
+                title: 'Read README.md',
+                locations: [{ path: '/repo/README.md' }],
+              },
+            },
+            options,
+          })
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'agent_message',
+              messageId: 'm-side-1',
+              content: [{ type: 'text', text: 'v2 侧聊自然作答成功。' }],
+            },
+          })
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+          })
+        })()
+        return { messageId: 'u-side-1' }
+      })
+
+    const { hooks } = makeHooks({
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      home: '/Users/dev',
+      platform: 'darwin',
+      agyCleaner: async () => {},
+      log: (level, message) => logs.push({ level, message }),
+    })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    await conn.initialize('1.0.0')
+    const main = await conn.newSession('/repo')
+    const forked = await conn.forkSession(main.sessionId, '/repo', { hidden: 'side' })
+
+    const answer = await conn.collect(forked.sessionId, 'v2 侧聊问题')
+    expect(answer).toEqual(['v2 侧聊自然作答成功。'])
+    expect(outcomes.read).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+    expect(outcomes.fetch).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+    expect(outcomes.edit).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
+    expect(outcomes.sensitiveRead).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
+    expect(outcomes.command).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
+    expect(outcomes.noSubject).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
+    expect(outcomes.unknown).toEqual({ outcome: { outcome: 'cancelled' } })
+    expect(
+      logs.filter((entry) => entry.level === 'warn' && entry.message.includes('unknown session')),
+    ).toEqual([
+      { level: 'warn', message: 'Permission request for unknown session v2-unknown-session' },
+    ])
+
+    // collect() 结束后晚到请求回退为 unknown session -> cancelled。
+    const lateOutcome = await clientRef!.request(v2Methods.client.session.requestPermission, {
+      sessionId: forked.sessionId,
+      title: 'Late read',
+      subject: {
+        type: 'tool_call',
+        toolCall: {
+          toolCallId: 'v2-tc-late',
+          kind: 'read',
+          title: 'Read README.md',
+          locations: [{ path: '/repo/README.md' }],
+        },
+      },
+      options,
+    })
+    expect(lateOutcome).toEqual({ outcome: { outcome: 'cancelled' } })
+
+    await conn.removeHidden(forked.sessionId, () => {})
+    conn.close()
+  })
+
+  it('guards Antigravity v2 newSession, setConfigOption, and prompt against empty or placeholder models (#4960)', async () => {
+    const setCalls: Array<{ sessionId: string; configId: string; value: unknown }> = []
+    const promptCalls: string[] = []
+    let nextId = 0
+    let sessionConfigOptions: Array<{
+      configId: string
+      name: string
+      category: 'model'
+      type: 'select'
+      currentValue: string
+      options: Array<{ value: string; name: string }>
+    }> = []
+
+    const app = v2Agent({ name: 'agy-v2-model-guard' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '1.6.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => {
+        nextId += 1
+        return { sessionId: `v2-agy-${nextId}`, configOptions: [...sessionConfigOptions] }
+      })
+      .onRequest(v2Methods.agent.session.setConfigOption, (ctx) => {
+        const { sessionId, configId, value } = ctx.params
+        setCalls.push({ sessionId, configId, value })
+        sessionConfigOptions = sessionConfigOptions.map((option) =>
+          option.configId === configId ? { ...option, currentValue: String(value) } : option,
+        )
+        return { configOptions: [...sessionConfigOptions] }
+      })
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        promptCalls.push(ctx.params.sessionId)
+        void ctx.client.notify(v2Methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+        })
+        return { messageId: 'u-1' }
+      })
+
+    const { hooks } = makeHooks({ agentId: 'antigravity', name: 'Google Antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    await conn.initialize('1.0.0')
+
+    // 1. newSession 返回空模型值时自动回落到首个有效可选模型。
+    sessionConfigOptions = [
+      {
+        configId: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: '',
+        options: [
+          { value: 'MODEL_PLACEHOLDER_M999', name: 'Placeholder' },
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        ],
+      },
+    ]
+    const opened = await conn.newSession('/repo')
+    expect(setCalls).toEqual([
+      { sessionId: opened.sessionId, configId: 'model', value: 'gemini-4-neon' },
+    ])
+    expect(opened.config.find((option) => option.id === 'model')?.value).toBe('gemini-4-neon')
+
+    // 2. setConfigOption 拒绝空串与占位模型 ID。
+    await expect(conn.setConfigOption(opened.sessionId, 'model', '')).rejects.toThrow()
+    await expect(
+      conn.setConfigOption(opened.sessionId, 'model', 'MODEL_PLACEHOLDER_M999'),
+    ).rejects.toThrow()
+    expect(setCalls).toHaveLength(1)
+
+    // 3. 无有效模型可选时 prompt 前置报错且不发往底层 agy。
+    sessionConfigOptions = [
+      {
+        configId: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'MODEL_UNSPECIFIED',
+        options: [{ value: '', name: 'None' }],
+      },
+    ]
+    const empty = await conn.newSession('/repo')
+    await expect(conn.prompt(empty.sessionId, [{ type: 'text', text: 'hi' }])).rejects.toThrow(
+      /plan model not specified/i,
+    )
+    expect(promptCalls).toEqual([])
+
+    conn.close()
+  })
+
+  it('normalizes Windows URL-pathname and file URI cwd values in ACP v2 session/list (#4987)', async () => {
+    const app = v2Agent({ name: 'agy-v2-win-list' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'antigravity', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.list, () => ({
+        sessions: [
+          {
+            sessionId: 'v2-win',
+            title: 'Win URL pathname',
+            cwd: '/d%3A/projects/my%20app/%E4%B8%AD%E6%96%87',
+          },
+          {
+            sessionId: 'v2-uri',
+            title: 'Win file URI',
+            cwd: 'file:///D:/projects/app',
+          },
+          {
+            sessionId: 'v2-posix',
+            title: 'POSIX path',
+            cwd: '/Users/dev/repo',
+          },
+        ],
+      }))
+
+    const { hooks: winHooks } = makeHooks({ platform: 'win32' })
+    const winConn = AcpV2Connection.connect(inProcessTransport(app), winHooks)
+    const { hooks: macHooks } = makeHooks({ platform: 'darwin' })
+    const macConn = AcpV2Connection.connect(inProcessTransport(app), macHooks)
+    try {
+      await winConn.initialize('1.0.0')
+      const winPage = await winConn.listSessions(null, null)
+      expect(winPage.sessions.map((s) => ({ id: s.sessionId, cwd: s.cwd }))).toEqual([
+        { id: 'v2-win', cwd: 'D:\\projects\\my app\\中文' },
+        { id: 'v2-uri', cwd: 'D:\\projects\\app' },
+        { id: 'v2-posix', cwd: '/Users/dev/repo' },
+      ])
+
+      await macConn.initialize('1.0.0')
+      const macPage = await macConn.listSessions(null, null)
+      expect(macPage.sessions.map((s) => ({ id: s.sessionId, cwd: s.cwd }))).toEqual([
+        { id: 'v2-win', cwd: '/d%3A/projects/my%20app/%E4%B8%AD%E6%96%87' },
+        { id: 'v2-uri', cwd: '/D:/projects/app' },
+        { id: 'v2-posix', cwd: '/Users/dev/repo' },
+      ])
+    } finally {
+      winConn.close()
+      macConn.close()
+    }
+  })
+
+  it('probes present AGY_APP_DATA_DIRS stores in ACP v2 session/list and routes --app-data-dir on load (#4986)', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'kettu-acp-v2-agy-'))
+    const listRequests: Array<Record<string, unknown>> = []
+    const resumeRequests: Array<{ sessionId: string; meta: unknown }> = []
+    try {
+      const deskDir = path.join(home, '.gemini', 'antigravity', 'conversations')
+      await mkdir(deskDir, { recursive: true })
+      await writeFile(path.join(deskDir, 'v2-desk-1.db'), 'trajectory')
+
+      const app = v2Agent({ name: 'agy-v2-multi-store' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'Antigravity ACP Server', version: '1.5.27' },
+          capabilities: { session: {} },
+          _meta: { 'sh.kettu/session-args': ['--app-data-dir'] },
+        }))
+        .onRequest(v2Methods.agent.session.list, ({ params }) => {
+          listRequests.push({ ...(params as Record<string, unknown>) })
+          const store =
+            (
+              (params._meta as Record<string, unknown> | undefined)?.['sh.kettu/session-args'] as
+                Record<string, string> | undefined
+            )?.['--app-data-dir'] ?? 'antigravity-cli'
+          if (store === 'antigravity') {
+            return {
+              sessions: [
+                {
+                  sessionId: 'v2-desk-1',
+                  title: 'Desktop v2',
+                  updatedAt: '2026-12-10T10:00:00.000Z',
+                  cwd: '/repo',
+                },
+                {
+                  sessionId: 'v2-desk-mem',
+                  title: 'Desktop memory v2',
+                  updatedAt: '2026-12-10T09:00:00.000Z',
+                  cwd: '/repo',
+                },
+              ],
+            }
+          }
+          return {
+            sessions: [
+              {
+                sessionId: 'v2-cli-1',
+                title: 'CLI v2',
+                updatedAt: '2026-12-10T08:00:00.000Z',
+                cwd: '/repo',
+              },
+            ],
+          }
+        })
+        .onRequest(v2Methods.agent.session.resume, ({ params }) => {
+          resumeRequests.push({ sessionId: params.sessionId, meta: params._meta })
+          const store =
+            (
+              (params._meta as Record<string, unknown> | undefined)?.['sh.kettu/session-args'] as
+                Record<string, string> | undefined
+            )?.['--app-data-dir'] ?? 'antigravity-cli'
+          if (params.sessionId !== 'v2-cli-1' && store !== 'antigravity') {
+            throw new V2RequestError(-32002, 'Resource not found')
+          }
+          return {}
+        })
+
+      const { hooks } = makeHooks({
+        agentId: 'antigravity',
+        name: 'Google Antigravity',
+        home,
+      })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+      try {
+        await conn.initialize('1.0.0')
+        const page = await conn.listSessions(null, null)
+
+        expect(listRequests).toEqual([
+          {},
+          { _meta: { 'sh.kettu/session-args': { '--app-data-dir': 'antigravity' } } },
+        ])
+        expect(page.sessions.map((s) => s.sessionId)).toEqual([
+          'v2-desk-1',
+          'v2-desk-mem',
+          'v2-cli-1',
+        ])
+
+        await conn.loadSession('v2-desk-1', '/repo')
+        await conn.loadSession('v2-desk-mem', '/repo')
+        await conn.loadSession('v2-cli-1', '/repo')
+
+        expect(resumeRequests).toEqual([
+          {
+            sessionId: 'v2-desk-1',
+            meta: { 'sh.kettu/session-args': { '--app-data-dir': 'antigravity' } },
+          },
+          {
+            sessionId: 'v2-desk-mem',
+            meta: { 'sh.kettu/session-args': { '--app-data-dir': 'antigravity' } },
+          },
+          { sessionId: 'v2-cli-1', meta: undefined },
+        ])
+      } finally {
+        conn.close()
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
   })
 })
 

@@ -7,6 +7,7 @@
 // only with a relay token, which is all such a region ever gets.
 
 import path from 'node:path'
+import { effectiveRtt, failurePenalty } from '@shared/remote/paths'
 import {
   RELAY_PROTOCOL,
   RELAY_TOKENS_FEATURE,
@@ -34,6 +35,7 @@ import {
   parseRelayPreference,
   parseRelayRegions,
   parseSignedRegionList,
+  sortOfficialRelayNodes,
   verifyRegionList,
   type ListedRegion,
   type RankedRegion,
@@ -116,6 +118,8 @@ export interface RemoteRegionsOptions {
   relayPreference?: string
   /** Live host-to-region RTT from an active control socket, when available. */
   hostLegRtt?(url: string): number | null
+  /** Stable host relay id used to spread peer hosts deterministically across low-penalty nodes. */
+  hostId?(): string | null
   /** Forces a fresh RTT probe on active host control sockets during manual speed tests. */
   measureHostLegs?(): Promise<void>
   /** Measured RTTs or available regions changed, so the host's status report should refresh. */
@@ -218,8 +222,7 @@ export class RemoteRegions {
       },
       measured: (region, rtt) => {
         if (!options.device || !this.isOfficialRegion(region)) return
-        if (rtt === null) this.stats.connected(region.id, false)
-        else this.stats.sample(region.id, rtt)
+        if (rtt !== null) this.stats.sample(region.id, rtt)
       },
       changed: () => this.timesChanged(),
       now: this.now,
@@ -438,17 +441,22 @@ export class RemoteRegions {
     await this.times.measure(targets, all)
   }
 
+  /** 手动测速前强制刷新已签名区域清单，确保代理或网络切换后使用最新清单。 */
+  private async refreshRegionList(): Promise<void> {
+    if (this.features === null) await this.readFeatures()
+    if (this.features?.includes(REGIONS_FEATURE) || this.source.list !== null) {
+      this.source.start()
+      await this.source.refresh()
+    }
+  }
+
   /** Forces a fresh RTT probe across all official regions (when signed in) and known own relays. */
   async measureClientRelays(ownRelays: readonly RelayRegion[] = []): Promise<void> {
     if (this.stopped) return
     const targets: RelayRegion[] = []
     const seen = new Set<string>()
     if (this.running) {
-      if (this.features === null) await this.readFeatures()
-      if (this.features?.includes(REGIONS_FEATURE) && this.source.list === null) {
-        this.source.start()
-        await this.source.refresh()
-      }
+      await this.refreshRegionList()
       const listed = this.measurableRegions()
       const official = listed.length > 0 ? listed : [{ id: 'main', url: this.options.main }]
       for (const region of official) {
@@ -480,8 +488,8 @@ export class RemoteRegions {
     }
   }
 
-  /** All selectable official relay regions with unified RTTs matching host region status. */
-  officialNodes(): {
+  /** 返回所有可选官方中继区域，统一按「使用中优先 → 实测 RTT 升序（已测优先于未测）→ 原序」排序。 */
+  officialNodes(inUseUrls?: ReadonlySet<string>): {
     id: string
     url: string
     name?: string
@@ -519,7 +527,10 @@ export class RemoteRegions {
         rtt: this.hostRtt(region),
       })
     }
-    return result
+    if (!inUseUrls || inUseUrls.size === 0) return sortOfficialRelayNodes(result)
+    return sortOfficialRelayNodes(
+      result.map((node) => ({ node, rtt: node.rtt, inUse: inUseUrls.has(node.url) })),
+    ).map(({ node }) => node)
   }
 
   /** Whether `region` belongs to Kettu's official relays (excluded from stats when self-hosted). */
@@ -538,14 +549,10 @@ export class RemoteRegions {
     )
   }
 
-  /** Refreshes the signed region list when needed and forces a fresh RTT probe of all regions. */
+  /** 手动测速：先强制刷新区域清单，再对全部区域与主机控制连接重新测速。 */
   async measureNow(): Promise<void> {
     if (this.stopped || !this.running) return
-    if (this.features === null) await this.readFeatures()
-    if (this.features?.includes(REGIONS_FEATURE) && this.source.list === null) {
-      this.source.start()
-      await this.source.refresh()
-    }
+    await this.refreshRegionList()
     const targets = this.measurableRegions()
     const toProbe = targets.length > 0 ? targets : [{ id: 'main', url: this.options.main }]
     await Promise.all([
@@ -671,11 +678,13 @@ export class RemoteRegions {
           return forwarded ? [forwarded] : []
         }),
       )
+    const hostId = this.options.hostId?.() ?? undefined
     return hostRegions({
       main: this.options.main,
       own,
       preferred,
       hostRtt: (region) => this.hostRtt(region),
+      ...(hostId ? { hostId } : {}),
     })
   }
 
@@ -792,8 +801,8 @@ export class RemoteRegions {
 
   /**
    * Active official regions from the verified signed list (including bare-IP pinned nodes with
-   * their verified pins), sorted non-drained first, then measured device RTT ascending, then list
-   * order. Empty while no relay token is held so access tokens never go to pinned IP nodes.
+   * their verified pins), sorted non-drained & non-cooling-down first, then cooling-down, then
+   * draining, and by composite stability score within each tier. Empty while no relay token is held.
    */
   activeRegions(): RankedRegion[] {
     if (!this.listUsable) return []
@@ -801,42 +810,78 @@ export class RemoteRegions {
     if (!list) return []
     const entries = list.regions
       .filter((region) => region.state === 'active')
-      .map((region, order) => ({
-        region: {
-          id: region.id,
-          url: region.url,
-          ...(region.name !== undefined ? { name: region.name } : {}),
-          ...(region.names ? { names: region.names } : {}),
-          ...(region.pin ? { pin: region.pin } : {}),
-          ...(region.bulk ? { bulk: true } : {}),
-          rtt: this.times.rtt(region),
-        } satisfies RankedRegion,
-        drained: this.devices.isDrained(region.url),
-        order,
-      }))
+      .map((region, order) => {
+        const rtt = this.times.rtt(region)
+        const failPenalty = failurePenalty(this.devices.recentFailureCount(region.url))
+        const score = rtt === null ? null : effectiveRtt(rtt) + region.penaltyMs + failPenalty
+        return {
+          region: {
+            id: region.id,
+            url: region.url,
+            ...(region.name !== undefined ? { name: region.name } : {}),
+            ...(region.names ? { names: region.names } : {}),
+            ...(region.pin ? { pin: region.pin } : {}),
+            ...(region.bulk ? { bulk: true } : {}),
+            rtt,
+            penaltyMs: region.penaltyMs,
+          } satisfies RankedRegion,
+          tier: this.devices.isDrained(region.url)
+            ? 2
+            : this.devices.isCoolingDown(region.url)
+              ? 1
+              : 0,
+          score,
+          unknownPenalty: region.penaltyMs + failPenalty,
+          order,
+        }
+      })
     entries.sort((a, b) => {
-      if (a.drained !== b.drained) return a.drained ? 1 : -1
-      const x = a.region.rtt
-      const y = b.region.rtt
-      if (x !== null && y !== null && x !== y) return x - y
-      if (x === null && y !== null) return 1
-      if (x !== null && y === null) return -1
+      if (a.tier !== b.tier) return a.tier - b.tier
+      if (a.score !== null && b.score !== null && a.score !== b.score) return a.score - b.score
+      if (a.score === null && b.score !== null) return 1
+      if (a.score !== null && b.score === null) return -1
+      if (a.unknownPenalty !== b.unknownPenalty) return a.unknownPenalty - b.unknownPenalty
       return a.order - b.order
     })
     return entries.map(({ region }) => region)
   }
 
-  /** What this device tells a host: its fastest regions, once timed; only with a relay token. */
+  /** What this device tells a host: its fastest healthy regions, once timed; only with a relay token. */
   preferMessage(): RelayPreferMessage | null {
     if (!this.listUsable) return null
     return this.devices.prefer()
+  }
+
+  /** Records an unexpected drop or dial failure on an official relay and updates preferences if needed. */
+  failed(url: string): void {
+    if (!this.isOfficialUrl(url)) return
+    this.devices.recordFailure(url)
+    const prefer = this.preferMessage()
+    const key = prefer ? `${prefer.regions.join(',')} ${prefer.list.payload}` : ''
+    if (key !== this.sentPrefer && prefer !== null) {
+      this.sentPrefer = key
+      this.options.timesChanged(true)
+    }
+  }
+
+  /** Whether an official region is currently marked as draining. */
+  isDrained(url: string): boolean {
+    return this.devices.isDrained(url)
+  }
+
+  /** Server-reported load penalty in ms for an official region from the verified list, or 0. */
+  regionPenalty(url: string): number {
+    return this.devices.regionPenalty(url)
   }
 
   /** A relay's try ended, for the day's report; one not reached is reason to read the list. */
   dialed(url: string, outcome: 'joined' | 'unreachable' | 'answered'): void {
     if (outcome === 'answered') return
     this.stats.connected(this.idOf({ id: '', url }), outcome === 'joined')
-    if (outcome === 'unreachable') this.regionFailed()
+    if (outcome === 'unreachable') {
+      this.failed(url)
+      this.regionFailed()
+    }
   }
 
   /**

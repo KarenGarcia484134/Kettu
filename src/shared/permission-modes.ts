@@ -20,6 +20,9 @@ import {
 /** Kettu-synthesized option id for session-scoped "Always allow in this session". */
 export const KETTU_ALLOW_SESSION_OPTION_ID = '__kettu_allow_session__'
 
+/** Kettu-synthesized option id for Bot-scoped persistent MCP tool authorization ("Always allow for this Bot"). */
+export const KETTU_ALLOW_BOT_MCP_OPTION_ID = '__kettu_allow_bot_mcp__'
+
 /** Cross-harness workflow permission tiers ordered narrow to wide (matching ModeRank 1..4). */
 export const WORKFLOW_PERMISSION_MODES = ['ask', 'accept-edits', 'auto', 'full-access'] as const
 export type WorkflowPermissionMode = (typeof WORKFLOW_PERMISSION_MODES)[number]
@@ -50,7 +53,8 @@ export type ModeRank = 1 | 2 | 3 | 4
 export const FULL_ACCESS_RANK: ModeRank = 4
 
 /** Harnesses whose permission modes Kettu ranks on a shared 1..4 scale. */
-export type RankedHarness = 'claude-code' | 'codex' | 'deepseek' | 'antigravity' | 'grok'
+export type RankedHarness =
+  'claude-code' | 'codex' | 'deepseek' | 'antigravity' | 'grok' | 'pi' | 'omp'
 
 /** Collaboration option id used by Codex for plan mode alongside its permission mode. */
 export const CODEX_COLLABORATION_OPTION_ID = 'collaboration_mode'
@@ -91,6 +95,19 @@ const MODE_RANKS: Record<RankedHarness, Readonly<Record<string, ModeRank>>> = {
     auto: 3,
     bypassPermissions: 4,
   },
+  pi: {
+    default: 1,
+    'accept-edits': 2,
+    auto: 3,
+    plan: 1,
+    'full-access': 4,
+  },
+  omp: {
+    default: 1,
+    auto: 3,
+    plan: 1,
+    'full-access': 4,
+  },
 }
 
 /** Modes offered by each ranked harness, ordered narrow to wide (matching agent menus). */
@@ -100,10 +117,71 @@ const RANKED_MODES: Record<RankedHarness, readonly string[]> = {
   deepseek: ['plan', 'read-only', 'workspace-write', 'danger-full-access'],
   antigravity: ['default', 'accept-edits', 'auto', 'plan', ANTIGRAVITY_FULL_ACCESS],
   grok: ['default', 'auto', 'plan', 'bypassPermissions'],
+  pi: ['default', 'accept-edits', 'auto', 'plan', 'full-access'],
+  omp: ['default', 'auto', 'plan', 'full-access'],
 }
 
 export function isRankedHarness(harness: HarnessId): harness is RankedHarness {
   return Object.hasOwn(MODE_RANKS, harness)
+}
+
+/** 返回该 Harness 对应的真实 Full access 权限模式 ID。 */
+export function fullAccessModeId(harness: RankedHarness): string {
+  switch (harness) {
+    case 'claude-code':
+      return 'bypassPermissions'
+    case 'codex':
+      return 'agent-full-access'
+    case 'deepseek':
+      return 'danger-full-access'
+    case 'antigravity':
+      return ANTIGRAVITY_FULL_ACCESS
+    case 'grok':
+      return 'bypassPermissions'
+    case 'pi':
+      return 'full-access'
+    case 'omp':
+      return 'full-access'
+  }
+}
+
+const MODE_TIER_ALIASES: Readonly<Record<string, WorkflowPermissionMode>> = {
+  ask: 'ask',
+  default: 'ask',
+  'read-only': 'ask',
+  read_only: 'ask',
+  readonly: 'ask',
+  'accept-edits': 'accept-edits',
+  accept_edits: 'accept-edits',
+  'accept edits': 'accept-edits',
+  acceptedits: 'accept-edits',
+  'workspace-write': 'accept-edits',
+  workspace_write: 'accept-edits',
+  auto: 'auto',
+  agent: 'auto',
+  'full-access': 'full-access',
+  full_access: 'full-access',
+  'full access': 'full-access',
+  fullaccess: 'full-access',
+  bypasspermissions: 'full-access',
+  'always-approve': 'full-access',
+  always_approve: 'full-access',
+  'agent-full-access': 'full-access',
+  'danger-full-access': 'full-access',
+}
+
+/**
+ * Normalizes cross-harness permission mode aliases (ask, accept-edits, auto, full-access, and
+ * common native synonyms) to the target ranked harness's equivalent non-plan mode id. Exact native
+ * mode ids on `harness` are preserved unchanged.
+ */
+export function normalizeModeAlias(harness: RankedHarness, value: string): string {
+  const trimmed = value.trim()
+  if (permissionModeRank(harness, trimmed) !== null) return trimmed
+  const tier = MODE_TIER_ALIASES[trimmed.toLowerCase()]
+  if (!tier) return trimmed
+  if (tier === 'full-access') return fullAccessModeId(harness)
+  return widestAllowedRankedMode(harness, WORKFLOW_MODE_RANKS[tier], false, null) ?? trimmed
 }
 
 /** A mode's rank on `harness`, or null when Kettu does not rank that mode id. */
@@ -310,6 +388,41 @@ export function workflowPermissionForRank(rank: ModeRank): WorkflowPermissionMod
   return RANK_TO_WORKFLOW_MODE[rank]
 }
 
+/**
+ * Resolves the effective permission policy for an individual workflow step:
+ * an explicit per-step `permissionMode` override takes precedence (including narrowing from a
+ * wider task policy such as full-access -> auto); otherwise the task's policy is inherited.
+ */
+export function resolveStepPermissionPolicy(
+  taskPolicy: TaskPermissionPolicy | null,
+  stepOverride?: WorkflowPermissionMode | null,
+): TaskPermissionPolicy | null {
+  if (stepOverride !== undefined && stepOverride !== null) {
+    return { source: 'explicit', level: stepOverride }
+  }
+  return taskPolicy
+}
+
+/**
+ * Computes the effective cross-harness permission level governing a workflow step session from its
+ * live config and persisted task policy. Plan mode always clamps to `'ask'`.
+ */
+export function effectiveTaskPermissionLevel(input: {
+  agentId: AgentId
+  config?: readonly ConfigOption[]
+  policy?: TaskPermissionPolicy | null
+}): WorkflowPermissionMode | null {
+  const harness = harnessOf(input.agentId)
+  const effective = input.config ? effectiveModeOf(input.agentId, input.config) : null
+  if (effective?.planning) return 'ask'
+  if (input.policy?.level) return input.policy.level
+  if (effective && isRankedHarness(harness)) {
+    const rank = permissionModeRank(harness, effective.value)
+    if (rank !== null) return workflowPermissionForRank(rank)
+  }
+  return null
+}
+
 /** Validates a persisted `TaskPermissionPolicy` record. */
 export function isTaskPermissionPolicy(value: unknown): value is TaskPermissionPolicy {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
@@ -448,15 +561,6 @@ export function resolveWorkflowStepPermission(input: {
     }
   }
 
-  // Pi has no native permission mode option; Kettu enforces workflow step tool permissions via its
-  // extension gate and honors task-level Full access when permitted.
-  if (targetHarness === 'pi') {
-    return {
-      mode: null,
-      fullAccess: policy.level === 'full-access' && allowFullAccess,
-    }
-  }
-
   // Other unranked target harnesses: only carry over an exact mode on the same harness.
   if (sourceHarness !== targetHarness || policy.mode === undefined) {
     return { mode: null, fullAccess: false }
@@ -520,17 +624,16 @@ export function resolveSessionAlwaysAllowAction(input: {
 
   const harness = harnessOf(agentId)
 
-  // Kettu's Pi extension gate enforces tool permissions for workflow steps in-process, so a
-  // session-scoped in-memory allow is genuinely enforced and never leaks past this session.
-  if (harness === 'pi' && origin === 'task') {
-    return { kind: 'gate' }
-  }
-
   if (!isRankedHarness(harness)) return null
 
   const modeId = modeOptionIdFor(agentId)
   const option = config.find((o) => o.id === modeId && o.type === 'select')
-  if (!option || option.idleOnly || typeof option.value !== 'string') return null
+  if (!option) {
+    // Legacy or minimal Pi workflow step sessions without a live mode config option still enforce
+    // tool permissions in-process through Kettu's gate, so fall back to the session gate allow.
+    return harness === 'pi' && origin === 'task' ? { kind: 'gate' } : null
+  }
+  if (option.idleOnly || typeof option.value !== 'string') return null
 
   const effective = effectiveModeOf(agentId, config)
 
@@ -544,6 +647,12 @@ export function resolveSessionAlwaysAllowAction(input: {
     ) {
       return { kind: 'mode', optionId: option.id, value: 'auto' }
     }
+    return null
+  }
+
+  // While Pi or OMP is in read-only Plan mode, never offer to jump directly into Full access from
+  // a permission prompt; the user exits Plan mode via the Plan approval card or mode picker.
+  if ((harness === 'pi' || harness === 'omp') && effective?.planning) {
     return null
   }
 

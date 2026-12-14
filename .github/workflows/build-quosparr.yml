@@ -86,7 +86,8 @@ jobs:
         run: pnpm build
         env:
           MAIN_VITE_DISABLE_UPDATES: '1'
-          NODE_OPTIONS: --max-old-space-size=4096
+          # Match the upstream heap limit for the expanded renderer type check.
+          NODE_OPTIONS: --max-old-space-size=8192
 
       - name: Run targeted unit tests
         if: ${{ !inputs.skip_tests && matrix.label == 'macOS-arm64' }}
@@ -99,7 +100,8 @@ jobs:
           src/agent-host/validate.test.ts
           src/main/settings.test.ts
           src/agent-host/usage/db.test.ts
-          src/agent-host/usage/record.test.ts
+          src/agent-host/usage/multi-instance.test.ts
+          tests/quosparr
 
       - name: Select Xcode 26 or later (macOS)
         if: runner.os == 'macOS'

@@ -7,9 +7,11 @@ import { GIT_TIMEOUT_MS, type Exec, type ExecResult } from './exec'
 import {
   parseConfigEntries,
   parseGithubRemote,
+  parseGitlabRemote,
   parsePorcelainEntries,
   parsePorcelainStatus,
   pickRemote,
+  type ParseGitlabRemoteOptions,
 } from './parse'
 
 export interface RepositoryTarget {
@@ -31,6 +33,7 @@ const FAILED: GitPart = {
   behind: 0,
   changed: 0,
   github: null,
+  gitlab: null,
   failed: true,
 }
 
@@ -42,8 +45,12 @@ async function run(exec: Exec, root: string, args: string[]): Promise<ExecResult
   }
 }
 
-/** Reads one repository's branch, upstream counts, number of changes and GitHub repository. */
-export async function readRepositorySummary(exec: Exec, root: string): Promise<GitPart> {
+/** Reads one repository's branch, upstream counts, number of changes and remote host. */
+export async function readRepositorySummary(
+  exec: Exec,
+  root: string,
+  gitlabOptions?: ParseGitlabRemoteOptions,
+): Promise<GitPart> {
   const [status, config] = await Promise.all([
     run(exec, root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal']),
     run(exec, root, ['config', '-z', '--get-regexp', '^(remote\\..+\\.url|branch\\..+\\.remote)$']),
@@ -67,8 +74,15 @@ export async function readRepositorySummary(exec: Exec, root: string): Promise<G
     behind: published ? parsed.behind : 0,
     changed: entries.paths.length + entries.untrackedPaths.length + entries.folders.length,
     github: remote ? parseGithubRemote(remote.url) : null,
+    gitlab: remote ? parseGitlabRemote(remote.url, gitlabOptions) : null,
     ...(unborn ? { unborn: true as const } : {}),
   }
+}
+
+export interface RepositorySummaryReader {
+  (targets: readonly RepositoryTarget[]): Promise<RepositorySummary[]>
+  /** 清除指定仓库根路径的摘要缓存，确保显式刷新或写操作后立即可读到最新状态。 */
+  invalidate: (root: string) => void
 }
 
 /** Summaries of the targets, in their order, each read again once it is a few seconds old. */
@@ -76,7 +90,8 @@ export function createRepositorySummaries(
   exec: Exec,
   now: () => number,
   keyOf: (root: string) => string,
-): (targets: readonly RepositoryTarget[]) => Promise<RepositorySummary[]> {
+  getGitlabOptions?: () => Promise<ParseGitlabRemoteOptions | undefined>,
+): RepositorySummaryReader {
   const cache = new Map<string, { at: number; value: GitPart }>()
   const loads = new Map<string, Promise<GitPart>>()
 
@@ -86,7 +101,8 @@ export function createRepositorySummaries(
     if (cached && now() - cached.at < SUMMARY_CACHE_MS) return Promise.resolve(cached.value)
     let load = loads.get(key)
     if (!load) {
-      load = readRepositorySummary(exec, root)
+      load = Promise.resolve(getGitlabOptions?.())
+        .then((gitlabOptions) => readRepositorySummary(exec, root, gitlabOptions))
         .then((value) => {
           cache.delete(key)
           cache.set(key, { at: now(), value })
@@ -103,11 +119,17 @@ export function createRepositorySummaries(
     return load
   }
 
-  return (targets) =>
+  const summarize = ((targets: readonly RepositoryTarget[]) =>
     mapLimit(targets, SUMMARY_CONCURRENCY, async (target) => ({
       root: target.root,
       name: target.name,
       source: target.source,
       ...(await read(target.root)),
-    }))
+    }))) as RepositorySummaryReader
+
+  summarize.invalidate = (root: string) => {
+    cache.delete(keyOf(root))
+  }
+
+  return summarize
 }

@@ -5,7 +5,7 @@
 // Its agents and their cached options are read and followed the same way, but kept in memory only,
 // and its terminals' events go to the terminals, which attach again on each new connection.
 
-import type { HostEvent, Project, SessionSummary } from '@shared/agent-host'
+import type { HostEvent, Project, ProjectGroup, SessionSummary } from '@shared/agent-host'
 import type { HostStatus } from '@shared/remote/hosts'
 import type { TerminalEvent } from '@shared/terminal-host'
 import {
@@ -21,6 +21,7 @@ import { forgetHostAgentOptions, readHostAgentOptions } from '@renderer/stores/a
 import { forgetHostAgents, readHostAgents, useAgentsStore } from '@renderer/stores/agents'
 import { clearHostFileClipboard } from '@renderer/stores/files'
 import { forgetHostGit } from '@renderer/stores/git'
+import { forgetArchivedHost, refreshHostSessions } from '@renderer/stores/archived-sessions'
 import { useHostsStore } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { clearHostSessionBrowserTabs } from '@renderer/stores/session-browser-tabs'
@@ -33,7 +34,10 @@ const CACHE_KEY = 'hosts.sessions'
 const SAVE_MS = 2000
 
 /** What this computer keeps of each other host's lists, by its id. */
-export type HostLists = Record<string, { sessions: SessionSummary[]; projects: Project[] }>
+export type HostLists = Record<
+  string,
+  { sessions: SessionSummary[]; projects: Project[]; projectGroups?: ProjectGroup[] }
+>
 
 export interface HostSessionHandlers {
   /** One of a host's events, its folders named as the window names them. */
@@ -85,9 +89,11 @@ export function hostListed(hostId: string): boolean {
 
 function forget(hostId: string): void {
   listed.delete(hostId)
-  useSessionsStore.getState().setAll([], hostId)
+  forgetArchivedHost(hostId)
+  useSessionsStore.getState().setAll([], hostId, { clearHydrated: true })
   useProjectsStore.getState().setAll([], hostId)
   useProjectsStore.getState().setNoProject(hostId, undefined)
+  useProjectsStore.getState().setProjectGroups(hostId, undefined)
   forgetHostSessions(hostId)
   forgetHostAgents(hostId)
   forgetHostAgentOptions(hostId)
@@ -98,15 +104,17 @@ function forget(hostId: string): void {
 
 async function readLists(hostId: string): Promise<void> {
   try {
-    const [sessions, projects, noProject] = await Promise.all([
-      hostAt(hostId, 'sessions.list', {}),
+    const [, projects, noProject, projectGroups] = await Promise.all([
+      refreshHostSessions(hostId),
       hostAt(hostId, 'projects.list', undefined),
       // A host from before No project pins has no such call, and offers no Pin for it.
       hostAt(hostId, 'projects.noProject', undefined).catch(() => undefined),
+      // A host from before project groups has no such call, and hides group management.
+      hostAt(hostId, 'projects.groups', undefined).catch(() => undefined),
     ])
-    useSessionsStore.getState().setAll(sessions, hostId)
     useProjectsStore.getState().setAll(projects, hostId)
     useProjectsStore.getState().setNoProject(hostId, noProject)
+    useProjectsStore.getState().setProjectGroups(hostId, projectGroups)
     listed.add(hostId)
   } catch (error) {
     console.warn(`Could not read the sessions of host ${hostId}`, error)
@@ -150,6 +158,7 @@ export function persistedSummary(summary: SessionSummary): SessionSummary {
 export function persistedHostLists(
   byId: Record<string, SessionSummary>,
   projects: readonly Project[],
+  projectGroups: Readonly<Record<string, ProjectGroup[]>> = {},
 ): HostLists {
   const lists: HostLists = {}
   const of = (hostId: string) => (lists[hostId] ??= { sessions: [], projects: [] })
@@ -160,6 +169,11 @@ export function persistedHostLists(
   for (const project of projects) {
     const hostId = hostOfPath(project.path)
     if (hostId !== null) of(hostId).projects.push(project)
+  }
+  for (const [hostId, groups] of Object.entries(projectGroups)) {
+    if (hostId !== '' && Array.isArray(groups) && groups.length > 0 && lists[hostId]) {
+      lists[hostId].projectGroups = groups
+    }
   }
   return lists
 }
@@ -212,9 +226,11 @@ let saved = ''
 
 function save(): void {
   saveTimer = null
+  const projectsState = useProjectsStore.getState()
   const lists = persistedHostLists(
     useSessionsStore.getState().byId,
-    useProjectsStore.getState().projects,
+    projectsState.projects,
+    projectsState.projectGroups,
   )
   const text = JSON.stringify(lists)
   if (text === saved) return
@@ -236,9 +252,17 @@ export function initHostSessions(handlers: HostSessionHandlers): void {
     )
     useSessionsStore.getState().setAll(lists.sessions, hostId)
     useProjectsStore.getState().setAll(lists.projects, hostId)
+    if (Array.isArray(lists.projectGroups)) {
+      useProjectsStore.getState().setProjectGroups(hostId, lists.projectGroups)
+    }
   }
+  const initialProjects = useProjectsStore.getState()
   saved = JSON.stringify(
-    persistedHostLists(useSessionsStore.getState().byId, useProjectsStore.getState().projects),
+    persistedHostLists(
+      useSessionsStore.getState().byId,
+      initialProjects.projects,
+      initialProjects.projectGroups,
+    ),
   )
 
   window.kettu.hosts.onSession((hostId, change) => {
@@ -291,8 +315,9 @@ export function initHostSessions(handlers: HostSessionHandlers): void {
   })
   useProjectsStore.subscribe((state, previous) => {
     if (
-      state.projects !== previous.projects &&
-      hasRemoteProjectChange(previous.projects, state.projects)
+      (state.projects !== previous.projects &&
+        hasRemoteProjectChange(previous.projects, state.projects)) ||
+      state.projectGroups !== previous.projectGroups
     ) {
       scheduleSave()
     }

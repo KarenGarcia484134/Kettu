@@ -3,14 +3,17 @@
 // back into answers and opens after checking each against what it sent. Nothing the helper sends
 // reaches a host unchecked, and no method beyond the island's list is ever called.
 
+import { hostname } from 'node:os'
 import { ALREADY_ANSWERED, type HostEvent } from '@shared/agent-host'
 import { attentionTarget, attentionText } from '@shared/attention'
 import type { HostAttention } from '@shared/remote/host-admin'
 import type { IslandState } from '@shared/island'
+import { shownPercent, type LimitView } from '@shared/plan-limits'
 import { limitReaders } from '@shared/session-groups'
+import type { IslandStyle } from '@shared/settings'
 import { harnessOf, type AgentId } from '@shared/thread'
 import type { UpdateStatus } from '@shared/updates'
-import { t } from '../i18n'
+import { islandT, t } from '../i18n'
 import {
   errorLog,
   errorText,
@@ -34,7 +37,15 @@ import {
   type PopKind,
 } from './protocol'
 import type { NoticeAction } from './notices'
+import {
+  buildIslandSnapshot,
+  buildOfflineSnapshot,
+  type IslandSnapshot,
+  type IslandSnapshotWriter,
+  type SnapshotHostInput,
+} from './snapshot'
 import { buildView, diffView, type BuiltView, type HostState } from './view'
+import { limitPhrase } from './windows'
 
 /** Changes this close together go as one message. */
 export const COALESCE_MS = 50
@@ -88,6 +99,8 @@ export interface IslandBridgeDeps {
   allowed(kind: HostAttention['kind'] | 'update'): boolean
   windowFocused(): boolean
   colorMode(): ColorMode
+  /** Cutout presentation preference (`auto` / `notch` / `pill`); defaults to `'auto'` when omitted. */
+  style?: () => IslandStyle
   version: string
   locale(): string
   strings(): Record<string, string>
@@ -106,15 +119,23 @@ export interface IslandBridgeDeps {
   open(target: IslandTarget | null): void
   /** Kettu's update now, for its notice. */
   updateStatus(): UpdateStatus | null
+  /** Plan limit percentage display mode; defaults to `'used'` when omitted. */
+  limitView?: () => LimitView
   /** A notice was clicked: restart into the update, or open the page it is about. */
   noticeAction(action: NoticeAction): void
   status(state: IslandState): void
   log: IslandLog
   now?: () => number
+  /** Display name of this computer for snapshot export; defaults to OS hostname. */
+  localHostName?: () => string
+  /** Platform identifier of this computer (e.g. `process.platform`). */
+  localPlatform?: string
+  /** Optional throttled atomic writer for the sanitized read-only multi-host JSON snapshot. */
+  snapshot?: IslandSnapshotWriter | null
 }
 
 export type IslandTarget =
-  | { kind: 'session'; hostKey: string; sessionId: string }
+  | { kind: 'session'; hostKey: string; sessionId: string; entryId?: string }
   | { kind: 'overview-request'; hostKey: string; sessionId: string; entryId: string }
   | { kind: 'task'; hostKey: string; taskId: string }
   | { kind: 'new-session' }
@@ -180,12 +201,21 @@ export class IslandBridge {
   private local: IslandConnection | null = null
   private locale: string
   private colorMode: ColorMode
-  /** The other hosts this computer knows, by id, with their names. */
-  private known = new Map<string, string>()
+  private style: IslandStyle
+  private limitView: LimitView
+  private quitting = false
+  private readonly snapshot: IslandSnapshotWriter | null
+  private readonly localPlatform: string
+  /** The other hosts this computer knows, by id, with their names and platforms. */
+  private known = new Map<string, { name: string; platform: string }>()
 
   constructor(private readonly deps: IslandBridgeDeps) {
     this.locale = deps.locale()
     this.colorMode = deps.colorMode()
+    this.style = deps.style?.() ?? 'auto'
+    this.limitView = deps.limitView?.() ?? 'used'
+    this.snapshot = deps.snapshot ?? null
+    this.localPlatform = deps.localPlatform ?? process.platform
   }
 
   private now(): number {
@@ -223,20 +253,35 @@ export class IslandBridge {
   firstWindowShown(): void {
     this.windowShown = true
     this.apply()
+    if (this.snapshot && !this.quitting) {
+      this.ensureHostsConnected()
+      this.publishSnapshot()
+    }
   }
 
-  /** The settings changed: the switch, the language or the color mode. */
+  /** The settings changed: the switch, the language, the limit view, the style, or the color mode. */
   settingsChanged(): void {
     this.apply()
     const locale = this.deps.locale()
+    const limitView = this.deps.limitView?.() ?? 'used'
+    const limitViewChanged = limitView !== this.limitView
+    this.limitView = limitView
+    const style = this.deps.style?.() ?? 'auto'
+    if (style !== this.style) {
+      this.style = style
+      if (this.phase === 'running') this.send({ type: 'style', style })
+    }
     if (locale !== this.locale) {
       this.locale = locale
       if (this.phase === 'running') {
         this.send({ type: 'strings', locale, strings: this.deps.strings() })
         this.sendView()
       }
+    } else if (limitViewChanged) {
+      this.changed()
     }
     this.appearanceChanged()
+    this.publishSnapshot()
   }
 
   appearanceChanged(): void {
@@ -257,25 +302,18 @@ export class IslandBridge {
 
   /** This computer's agent host is ready, at launch or after a restart. */
   localHostReady(): void {
-    if (this.phase === 'off' || this.phase === 'failed' || this.local) return
+    if (this.quitting || this.local) return
+    if (!this.snapshot && (this.phase === 'off' || this.phase === 'failed')) return
     this.connectLocal()
   }
 
   /** The other hosts this computer knows; one no longer listed leaves the island. */
-  remoteHosts(hosts: readonly { id: string; name: string }[]): void {
-    this.known = new Map(hosts.map((host) => [host.id, host.name]))
-    if (this.phase !== 'running') return
-    for (const [key, host] of [...this.hosts]) {
-      if (key === LOCAL || this.known.has(key)) continue
-      host.feed.clear()
-      this.hosts.delete(key)
-    }
-    const open = new Set(this.deps.openRemotes())
-    for (const [id, name] of this.known) {
-      const host = this.hosts.get(id)
-      if (!host) this.addRemote(id, name, open.has(id))
-      else if (host.host && host.host.name !== name) host.host = { ...host.host, name }
-    }
+  remoteHosts(hosts: readonly { id: string; name: string; platform?: string }[]): void {
+    this.known = new Map(
+      hosts.map((host) => [host.id, { name: host.name, platform: host.platform ?? 'unknown' }]),
+    )
+    if (!this.trackingHosts()) return
+    this.syncRemoteHosts()
     this.changed()
   }
 
@@ -337,21 +375,50 @@ export class IslandBridge {
         : sessionId
           ? { kind: 'open', target: { kind: 'session', hostKey, sessionId } }
           : { kind: 'notice', action: 'usage' }
+      const percent =
+        typeof message.usedPercent === 'number' && Number.isFinite(message.usedPercent)
+          ? shownPercent(
+              Math.min(100, Math.max(0, Math.round(message.usedPercent))),
+              this.limitView,
+            )
+          : null
+      const popTitle = this.limitPopTitle(message, hostKey, title, percent)
       this.send({
         type: 'pop',
         row,
         kind: LIMIT_POP[message.level],
-        title,
+        title: popTitle,
         body,
         mark: row ? null : this.markOf(hostKey, message.agentId),
-        percent: message.usedPercent,
+        percent,
         action: action ? this.popAction(action) : null,
       })
       return
     }
     if ('taskId' in message) return
-    const row = message.kind === 'routine-paused' ? null : this.rowKeyOf(hostKey, message.sessionId)
-    this.send({ type: 'pop', row, kind: message.kind, title, body })
+    let row = message.kind === 'routine-paused' ? null : this.rowKeyOf(hostKey, message.sessionId)
+    // session.summary 往往先于 attention 几毫秒进入 50ms 合批队列：若此时尚未刷出该行，立即同步 flush 再查一次，避免弹窗丢失 row。
+    if (row === null && message.kind !== 'routine-paused' && this.flushTimer !== null) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = null
+      this.flush()
+      row = this.rowKeyOf(hostKey, message.sessionId)
+    }
+    const fallbackAction =
+      row === null && message.kind !== 'routine-paused'
+        ? this.popAction({
+            kind: 'open',
+            target: { kind: 'session', hostKey, sessionId: message.sessionId },
+          })
+        : null
+    this.send({
+      type: 'pop',
+      row,
+      kind: message.kind,
+      title,
+      body,
+      ...(fallbackAction ? { action: fallbackAction } : {}),
+    })
   }
 
   /** Kettu's update changed: its notice follows. */
@@ -376,9 +443,13 @@ export class IslandBridge {
     return true
   }
 
-  /** Kettu quits: the helper is told to leave and ended if it stays. */
+  /** Kettu quits: the helper is told to leave and ended if it stays, and the snapshot goes offline. */
   quit(): void {
     this.windowShown = false
+    this.quitting = true
+    if (this.snapshot) {
+      this.snapshot.dispose(this.buildOfflineSnapshot())
+    }
     this.stop()
   }
 
@@ -403,6 +474,29 @@ export class IslandBridge {
     const waiters = this.stopWaiters
     this.stopWaiters = []
     for (const resolve of waiters) resolve()
+  }
+
+  /** Formats a near-limit pop title using this device's limit view when the window is known. */
+  private limitPopTitle(
+    message: Extract<HostAttention, { kind: 'plan-limit' }>,
+    hostKey: string,
+    fallbackTitle: string,
+    percent: number | null,
+  ): string {
+    if (message.level !== 'near' || percent === null) return fallbackTitle
+    const limits = this.hosts.get(hostKey)?.feed.agents.get(message.agentId)?.limits
+    if (!limits?.length) return fallbackTitle
+    let matched: (typeof limits)[number] | null = null
+    for (const limit of limits) {
+      if (!message.key.endsWith(`:${limit.window}`)) continue
+      if (!matched || limit.window.length > matched.window.length) matched = limit
+    }
+    if (!matched) return fallbackTitle
+    const formatted = islandT(
+      this.limitView === 'left' ? 'pop.limitNearLeft' : 'pop.limitNearUsed',
+      { limit: limitPhrase(matched), percent },
+    )
+    return attentionText({ ...message, title: formatted }).title
   }
 
   /** An agent's mark on a host, with its color when it is an added agent. */
@@ -494,13 +588,15 @@ export class IslandBridge {
       locale: this.locale,
       strings: this.deps.strings(),
       colorMode: this.colorMode,
+      style: this.style,
       stuckAfterMs: STUCK_AFTER_MS,
     })
   }
 
   private stop(): void {
     this.clearTimers()
-    this.disconnect()
+    if (!this.trackingHosts()) this.disconnect()
+    else this.resetHelperState()
     const helper = this.helper
     this.helper = null
     if (this.phase !== 'failed') this.setPhase('off')
@@ -524,7 +620,8 @@ export class IslandBridge {
 
   private fail(reason: 'crashed' | 'protocol' | 'missing'): void {
     this.clearTimers()
-    this.disconnect()
+    if (!this.trackingHosts()) this.disconnect()
+    else this.resetHelperState()
     const helper = this.helper
     this.helper = null
     this.failure = reason
@@ -557,7 +654,8 @@ export class IslandBridge {
   /** The helper died or broke: it starts again, unless that keeps happening. */
   private crashed(): void {
     this.clearTimers()
-    this.disconnect()
+    if (!this.trackingHosts()) this.disconnect()
+    else this.resetHelperState()
     const now = this.now()
     this.crashes = [...this.crashes.filter((at) => now - at < CRASH_WINDOW_MS), now]
     if (this.crashes.length >= MAX_CRASHES) {
@@ -617,9 +715,9 @@ export class IslandBridge {
       }
       this.deps.log.info(`The island ${message.version} is ready`)
       this.setPhase('running')
-      this.connectLocal()
-      this.remoteHosts([...this.known].map(([id, name]) => ({ id, name })))
+      this.ensureHostsConnected()
       this.sendView()
+      this.publishSnapshot()
       return
     }
     if (this.phase !== 'running') return
@@ -695,7 +793,12 @@ export class IslandBridge {
               sessionId: owner.sessionId,
               entryId: owner.decisionEntryId,
             }
-          : { kind: 'session', hostKey: owner.hostKey, sessionId: owner.sessionId },
+          : {
+              kind: 'session',
+              hostKey: owner.hostKey,
+              sessionId: owner.sessionId,
+              ...(owner.entryId !== undefined ? { entryId: owner.entryId } : {}),
+            },
     )
   }
 
@@ -822,15 +925,124 @@ export class IslandBridge {
     })
   }
 
+  private trackingHosts(): boolean {
+    if (this.quitting) return false
+    return this.phase === 'running' || this.snapshot !== null
+  }
+
+  private syncRemoteHosts(): void {
+    for (const [key, host] of [...this.hosts]) {
+      if (key === LOCAL || this.known.has(key)) continue
+      host.feed.clear()
+      this.hosts.delete(key)
+    }
+    const open = new Set(this.deps.openRemotes())
+    for (const [id, meta] of this.known) {
+      const host = this.hosts.get(id)
+      if (!host) this.addRemote(id, meta.name, open.has(id))
+      else if (host.host && host.host.name !== meta.name) {
+        host.host = { ...host.host, name: meta.name }
+      }
+    }
+  }
+
+  private ensureHostsConnected(): void {
+    if (!this.trackingHosts()) return
+    if (!this.local) this.connectLocal()
+    this.syncRemoteHosts()
+  }
+
+  private resetHelperState(): void {
+    this.answering.clear()
+    this.popActions.clear()
+    this.sent = EMPTY_BUILT
+  }
+
   private disconnect(): void {
     const local = this.local
     this.local = null
     local?.close()
     for (const host of this.hosts.values()) host.feed.clear()
     this.hosts.clear()
-    this.answering.clear()
-    this.popActions.clear()
-    this.sent = EMPTY_BUILT
+    this.resetHelperState()
+  }
+
+  private localHostDisplayName(): string {
+    const name = this.deps.localHostName?.().trim()
+    return name || hostname()
+  }
+
+  private snapshotHostInputs(): SnapshotHostInput[] {
+    const localFeed = this.hosts.get(LOCAL)?.feed
+    const emptySessions = new Map()
+    const emptyRequests = new Map()
+    const emptyTasks = new Map()
+    const inputs: SnapshotHostInput[] = [
+      {
+        id: LOCAL,
+        name: this.localHostDisplayName(),
+        platform: this.localPlatform,
+        online: !this.quitting && this.local !== null && this.hosts.has(LOCAL),
+        sessions: localFeed?.sessions ?? emptySessions,
+        requests: localFeed?.requests ?? emptyRequests,
+        tasks: localFeed?.tasks ?? emptyTasks,
+      },
+    ]
+    const remoteIds = [...this.known.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    for (const id of remoteIds) {
+      const meta = this.known.get(id)!
+      const tracked = this.hosts.get(id)
+      inputs.push({
+        id,
+        name: tracked?.host?.name ?? meta.name,
+        platform: meta.platform,
+        online: !this.quitting && Boolean(tracked?.host && !tracked.host.offline),
+        sessions: tracked?.feed.sessions ?? emptySessions,
+        requests: tracked?.feed.requests ?? emptyRequests,
+        tasks: tracked?.feed.tasks ?? emptyTasks,
+      })
+    }
+    return inputs
+  }
+
+  private publishSnapshot(): void {
+    if (!this.snapshot || this.quitting) return
+    try {
+      const snapshot = buildIslandSnapshot({
+        appVersion: this.deps.version,
+        now: this.now(),
+        quotaDisplayMode: this.limitView,
+        hosts: this.snapshotHostInputs(),
+      })
+      this.snapshot.publish(snapshot)
+    } catch (error) {
+      this.deps.log.warn(`Could not build island snapshot: ${errorText(error)}`)
+    }
+  }
+
+  private buildOfflineSnapshot(): IslandSnapshot {
+    const remoteIds = [...this.known.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    return buildOfflineSnapshot({
+      appVersion: this.deps.version,
+      now: this.now(),
+      quotaDisplayMode: this.limitView,
+      hosts: [
+        {
+          id: LOCAL,
+          name: this.localHostDisplayName(),
+          platform: this.localPlatform,
+        },
+        ...remoteIds.map((id) => {
+          const meta = this.known.get(id)!
+          const tracked = this.hosts.get(id)
+          return {
+            id,
+            name: tracked?.host?.name ?? meta.name,
+            platform: meta.platform,
+          }
+        }),
+      ],
+    })
   }
 
   private hostStates(): HostState[] {
@@ -847,6 +1059,7 @@ export class IslandBridge {
   }
 
   private changed(): void {
+    this.publishSnapshot()
     if (this.phase !== 'running' || this.flushTimer) return
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null
@@ -857,7 +1070,7 @@ export class IslandBridge {
   /** The view now; null when what a host sent could not be read into one. */
   private build(): BuiltView | null {
     try {
-      return buildView(this.hostStates(), this.now(), this.deps.updateStatus())
+      return buildView(this.hostStates(), this.now(), this.deps.updateStatus(), this.limitView)
     } catch (error) {
       this.deps.log.error(`Could not build the island's view: ${errorText(error)}`)
       return null

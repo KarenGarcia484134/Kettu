@@ -6,8 +6,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { McpServer } from '../connection'
-import { GUIDE_TOOL } from '../guide/guide'
-import { MEMORY_TOOL_NAMES } from '../memory/tools'
+import { ENTRY_MEMORY_TOOLS, REMEMBER_TOOL } from '../memory/tools'
 import { PLAN_TOOL } from '../plan-tool'
 import { SERVICE_NAME } from '../service-name'
 
@@ -31,12 +30,30 @@ export const NAVIGATE_READY_STATUS = 'kettu.navigate-tree-ready'
 export const NAVIGATE_STATUS = 'kettu.navigate-tree'
 /** Set for a session where Kettu's extension gates every tool call via Kettu's permission rules. */
 export const PERMISSION_GATE_VARIABLE = 'KETTU_PERMISSION_GATE'
+/** Set alongside `KETTU_PERMISSION_GATE` when Kettu's 5-tier permission modes and Plan mode are enabled. */
+export const PERMISSION_MODES_VARIABLE = 'KETTU_PERMISSION_MODES'
+/** Set alongside `KETTU_PERMISSION_GATE` when Kettu enforces an outer managed-session scope. */
+export const PERMISSION_ENFORCED_VARIABLE = 'KETTU_PERMISSION_ENFORCED'
 /** Per-process nonce authenticating permission gate requests from Kettu's extension. */
 export const PERMISSION_NONCE_VARIABLE = 'KETTU_PERMISSION_NONCE'
 /** JSON list of exact tool names auto-allowed by the gate when invoked at top level. */
 export const PERMISSION_AUTO_ALLOW_VARIABLE = 'KETTU_PERMISSION_AUTO_ALLOW'
+/**
+ * Public, read-only global symbol key exposing Kettu's active permission gate state inside Pi's
+ * extension runtime (`Object.freeze({ active: true, enforced: boolean, modes: boolean })`).
+ * User guardrail extensions can inspect `globalThis[Symbol.for('kettu.permissionGate')]` and defer.
+ */
+export const PERMISSION_GATE_SYMBOL_KEY = 'kettu.permissionGate'
+/** Optional Kettu-authoritative project trust decision (`yes` | `no`) for Pi 1.8+. */
+export const PROJECT_TRUST_VARIABLE = 'KETTU_PROJECT_TRUST'
 /** Internal confirm dialog title reserved for Kettu's tool permission gate. */
 export const PERMISSION_TITLE = '__kettu_permission__'
+/** Internal confirm dialog title used in `before_agent_start` to check whether Plan mode is active. */
+export const PLAN_CHECK_TITLE = '__kettu_plan_mode__'
+/** Internal input dialog title used by `exit_plan_mode` to present Kettu's Plan approval card. */
+export const EXIT_PLAN_TITLE = '__kettu_exit_plan__'
+/** Extension-registered tool that submits a Markdown plan for user approval in Plan mode. */
+export const EXIT_PLAN_TOOL = 'exit_plan_mode'
 
 /** Provider tool names in Pi are limited to 64 characters of `[A-Za-z0-9_-]`. */
 const MAX_PI_MCP_TOOL_NAME_LENGTH = 64
@@ -73,19 +90,20 @@ export function piAutoAllowTools(servers: readonly McpServer[]): string[] {
 }
 
 /**
- * Kettu's tools that pi declares to the model from the start, as it does its built-in ones: the
- * plan, memory, the guide and making and reading artifacts. The rest of Kettu's service is found
- * through pi's tool search, so a session's requests do not carry every tool's schema.
+ * Fallback direct tools for Kettu's MCP server when the caller does not pass a per-session
+ * `directTools` list: only the upfront entry tools (plan, memory entries, and `create_artifact`).
+ * Non-entry artifact tools, `read_kettu_guide`, and `list_memories` stay deferred behind Pi's
+ * `tool_search` so first-turn context stays lean.
  */
 export const DIRECT_TOOLS: readonly string[] = [
   PLAN_TOOL,
-  ...MEMORY_TOOL_NAMES,
-  GUIDE_TOOL,
+  REMEMBER_TOOL,
+  ...ENTRY_MEMORY_TOOLS,
   'create_artifact',
-  'update_artifact',
-  'read_artifact',
-  'list_artifacts',
 ]
+
+/** Tools marked alwaysLoad for other harnesses that Pi intentionally keeps deferred. */
+const PI_DEFERRED_ALWAYS_LOAD: ReadonlySet<string> = new Set(['browser_navigate'])
 
 /** An MCP server as the extension registers it: pi's name for it and its `mcpServers` entry. */
 export interface PiServer {
@@ -127,15 +145,21 @@ export function piServers(servers: readonly McpServer[]): PiServer[] {
       continue
     }
     const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]))
+    const directTools =
+      server.name === SERVICE_NAME
+        ? (server.directTools ?? DIRECT_TOOLS).filter(
+            (tool) => tool !== '' && !PI_DEFERRED_ALWAYS_LOAD.has(tool),
+          )
+        : null
     list.push({
       name,
       config: {
         url: server.url,
         ...(server.headers.length > 0 ? { headers } : {}),
-        ...(server.name === SERVICE_NAME
+        ...(directTools !== null
           ? {
               exposure: 'deferred',
-              toolExposure: Object.fromEntries(DIRECT_TOOLS.map((tool) => [tool, 'direct'])),
+              toolExposure: Object.fromEntries(directTools.map((tool) => [tool, 'direct'])),
             }
           : {}),
       },
@@ -154,6 +178,7 @@ export function piServers(servers: readonly McpServer[]): PiServer[] {
  */
 export const PI_EXTENSION_SOURCE = `// Written by Kettu: gives Pi's Kettu sessions Kettu's MCP servers and reports their model scope.
 const HELD = Symbol.for('kettu.session')
+const GATE_STATE = Symbol.for(${JSON.stringify(PERMISSION_GATE_SYMBOL_KEY)})
 
 function parse(text) {
   try {
@@ -161,6 +186,76 @@ function parse(text) {
     return Array.isArray(list) ? list : []
   } catch {
     return []
+  }
+}
+
+function isReasoningTextPart(part) {
+  return Boolean(part && typeof part === 'object' && part.type === 'reasoning_text')
+}
+
+function sanitizeContentArray(content) {
+  let changed = false
+  const filtered = []
+  for (const part of content) {
+    if (isReasoningTextPart(part)) {
+      changed = true
+      continue
+    }
+    filtered.push(part)
+  }
+  return { changed, filtered }
+}
+
+function sanitizeMessageList(items, isResponsesInput) {
+  let changed = false
+  const next = []
+  for (const item of items) {
+    if (isReasoningTextPart(item)) {
+      changed = true
+      continue
+    }
+    if (!item || typeof item !== 'object' || !Array.isArray(item.content)) {
+      next.push(item)
+      continue
+    }
+    const { changed: contentChanged, filtered } = sanitizeContentArray(item.content)
+    if (!contentChanged) {
+      next.push(item)
+      continue
+    }
+    changed = true
+    if (isResponsesInput && item.type === 'reasoning') {
+      if (filtered.length > 0) {
+        next.push({ ...item, content: filtered })
+      } else {
+        const { content: _removed, ...rest } = item
+        next.push(rest)
+      }
+      continue
+    }
+    if (filtered.length > 0) {
+      next.push({ ...item, content: filtered })
+    } else if (Array.isArray(item.tool_calls) && item.tool_calls.length > 0) {
+      next.push({ ...item, content: null })
+    }
+  }
+  return changed ? next : null
+}
+
+// Strip \`type: 'reasoning_text'\` content blocks before sending requests to OpenAI-compatible
+// endpoints/gateways (e.g. Responses-to-Chat routers) that reject replayed reasoning_text parts
+// with HTTP 400 validation errors.
+function sanitizeProviderPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined
+  const nextInput = Array.isArray(payload.input) ? sanitizeMessageList(payload.input, true) : null
+  const nextMessages = Array.isArray(payload.messages)
+    ? sanitizeMessageList(payload.messages, false)
+    : null
+  if (!nextInput && !nextMessages) return undefined
+  return {
+    ...payload,
+    ...(nextInput ? { input: nextInput } : {}),
+    ...(nextMessages ? { messages: nextMessages } : {}),
   }
 }
 
@@ -174,10 +269,17 @@ export default function kettu(pi) {
     treeNav: env.${NAVIGATE_VARIABLE} === '1',
     treeNavSent: false,
     permissionGate: env.${PERMISSION_GATE_VARIABLE} === '1',
+    permissionModes: env.${PERMISSION_MODES_VARIABLE} === '1',
+    permissionEnforced: env.${PERMISSION_ENFORCED_VARIABLE} === '1',
     permissionNonce: typeof env.${PERMISSION_NONCE_VARIABLE} === 'string' ? env.${PERMISSION_NONCE_VARIABLE} : '',
     autoAllow: new Set(
       parse(env.${PERMISSION_AUTO_ALLOW_VARIABLE}).filter((name) => typeof name === 'string'),
     ),
+    projectTrust:
+      env.${PROJECT_TRUST_VARIABLE} === 'yes' || env.${PROJECT_TRUST_VARIABLE} === 'no'
+        ? env.${PROJECT_TRUST_VARIABLE}
+        : null,
+    planActive: false,
   }
   globalThis[HELD] = held
   delete env.${SERVERS_VARIABLE}
@@ -185,8 +287,24 @@ export default function kettu(pi) {
   delete env.${SCOPE_VARIABLE}
   delete env.${NAVIGATE_VARIABLE}
   delete env.${PERMISSION_GATE_VARIABLE}
+  delete env.${PERMISSION_MODES_VARIABLE}
+  delete env.${PERMISSION_ENFORCED_VARIABLE}
   delete env.${PERMISSION_NONCE_VARIABLE}
   delete env.${PERMISSION_AUTO_ALLOW_VARIABLE}
+  delete env.${PROJECT_TRUST_VARIABLE}
+  if (held.permissionGate) {
+    globalThis[GATE_STATE] = Object.freeze({
+      active: true,
+      enforced: held.permissionEnforced,
+      modes: held.permissionModes,
+    })
+  }
+  if (typeof pi.on === 'function') {
+    pi.on('before_provider_request', (event) => sanitizeProviderPayload(event?.payload))
+  }
+  if (held.projectTrust !== null && typeof pi.on === 'function') {
+    pi.on('project_trust', () => ({ trusted: held.projectTrust, remember: false }))
+  }
   if (Array.isArray(held.providers) && typeof pi.registerProvider === 'function') {
     for (const provider of held.providers) {
       if (!provider || typeof provider.providerKey !== 'string') continue
@@ -206,6 +324,150 @@ export default function kettu(pi) {
       }
     }
   }
+  if (held.permissionGate && held.permissionModes && typeof pi.registerTool === 'function') {
+    try {
+      pi.registerTool({
+        name: ${JSON.stringify(EXIT_PLAN_TOOL)},
+        label: 'Exit plan mode',
+        description:
+          'Submit your completed Markdown implementation plan for user review and approval to exit read-only Plan mode.',
+        parameters: {
+          type: 'object',
+          properties: {
+            plan: {
+              type: 'string',
+              description: 'Complete implementation plan in Markdown.',
+            },
+          },
+          required: ['plan'],
+          additionalProperties: false,
+        },
+        defaultActive: false,
+        executionMode: 'sequential',
+        execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
+          const plan = typeof params?.plan === 'string' ? params.plan.trim() : ''
+          if (!plan) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: 'Plan markdown must not be empty. Pass your complete plan in the \`plan\` parameter and call exit_plan_mode again.',
+                },
+              ],
+              isError: true,
+            }
+          }
+          if (!held.permissionNonce || !ctx?.hasUI || typeof ctx?.ui?.input !== 'function') {
+            return {
+              content: [{ type: 'text', text: 'Plan approval is unavailable in this session.' }],
+              isError: true,
+            }
+          }
+          try {
+            const payload = JSON.stringify({
+              nonce: held.permissionNonce,
+              toolCallId: typeof toolCallId === 'string' ? toolCallId : '',
+              plan,
+            })
+            const raw = await ctx.ui.input(
+              ${JSON.stringify(EXIT_PLAN_TITLE)},
+              payload,
+              signal ? { signal } : undefined,
+            )
+            if (typeof raw !== 'string' || raw === '') {
+              return {
+                content: [{ type: 'text', text: 'Plan approval was cancelled by the user.' }],
+                isError: true,
+              }
+            }
+            let outcome = null
+            try {
+              outcome = JSON.parse(raw)
+            } catch {
+              outcome = null
+            }
+            if (outcome?.approved === true) {
+              held.planActive = false
+              if (
+                typeof pi.getActiveTools === 'function' &&
+                typeof pi.setActiveTools === 'function'
+              ) {
+                try {
+                  pi.setActiveTools(
+                    pi.getActiveTools().filter((name) => name !== ${JSON.stringify(EXIT_PLAN_TOOL)}),
+                  )
+                } catch {}
+              }
+              const nextMode =
+                typeof outcome.mode === 'string' && outcome.mode ? outcome.mode : 'auto'
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text:
+                      'Plan approved by the user. Switched to ' +
+                      nextMode +
+                      ' mode. Proceed to implement the approved plan.',
+                  },
+                ],
+              }
+            }
+            const note = typeof outcome?.note === 'string' ? outcome.note.trim() : ''
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: note
+                    ? 'The user wants you to keep planning and revise the plan. Their note: ' +
+                      note +
+                      '\\nStay in Plan mode, revise the plan, and call exit_plan_mode again when ready.'
+                    : 'The user wants to keep planning and will say what to change in the plan. Stay in Plan mode; stop and wait for their next message.',
+                },
+              ],
+            }
+          } catch {
+            return {
+              content: [{ type: 'text', text: 'Plan approval was cancelled by the user.' }],
+              isError: true,
+            }
+          }
+        },
+      })
+    } catch (error) {
+      console.error('Kettu could not register exit_plan_mode: ' + error)
+    }
+  }
+  if (held.permissionGate && held.permissionModes && typeof pi.on === 'function') {
+    pi.on('before_agent_start', async (event, ctx) => {
+      let isPlan = false
+      if (held.permissionNonce && ctx?.hasUI && typeof ctx?.ui?.confirm === 'function') {
+        try {
+          isPlan =
+            (await ctx.ui.confirm(${JSON.stringify(PLAN_CHECK_TITLE)}, held.permissionNonce)) ===
+            true
+        } catch {
+          isPlan = false
+        }
+      }
+      held.planActive = isPlan
+      if (typeof pi.getActiveTools === 'function' && typeof pi.setActiveTools === 'function') {
+        try {
+          const active = pi.getActiveTools()
+          const hasTool = active.includes(${JSON.stringify(EXIT_PLAN_TOOL)})
+          if (isPlan && !hasTool) {
+            pi.setActiveTools([...active, ${JSON.stringify(EXIT_PLAN_TOOL)}])
+          } else if (!isPlan && hasTool) {
+            pi.setActiveTools(active.filter((name) => name !== ${JSON.stringify(EXIT_PLAN_TOOL)}))
+          }
+        } catch {}
+      }
+      if (!isPlan) return undefined
+      const guidance =
+        'You are currently in read-only Plan mode. Explore the codebase using read-only tools (read, grep, find, ls) and do not modify files or run shell commands. When your implementation plan is ready, call the \`exit_plan_mode\` tool with the full Markdown plan so the user can review and approve it before you make changes.'
+      const base = typeof event?.systemPrompt === 'string' ? event.systemPrompt : ''
+      return { systemPrompt: base ? base + '\\n\\n' + guidance : guidance }
+    })
+  }
   if (held.permissionGate && typeof pi.on === 'function') {
     pi.on('tool_call', async (event, ctx) => {
       const toolName = typeof event?.toolName === 'string' ? event.toolName : ''
@@ -213,7 +475,12 @@ export default function kettu(pi) {
         typeof event?.parentToolCallId === 'string' && event.parentToolCallId !== ''
           ? event.parentToolCallId
           : null
-      if (!parentToolCallId && toolName !== '' && held.autoAllow.has(toolName)) {
+      if (
+        !parentToolCallId &&
+        toolName !== '' &&
+        ((held.permissionModes && toolName === ${JSON.stringify(EXIT_PLAN_TOOL)}) ||
+          held.autoAllow.has(toolName))
+      ) {
         return undefined
       }
       if (!held.permissionNonce || !ctx?.hasUI || typeof ctx?.ui?.confirm !== 'function') {
@@ -229,7 +496,12 @@ export default function kettu(pi) {
         })
         const allowed = await ctx.ui.confirm(${JSON.stringify(PERMISSION_TITLE)}, payload)
         if (allowed === true) return undefined
-        return { block: true, reason: 'Tool call denied by Kettu permission policy' }
+        return {
+          block: true,
+          reason: held.planActive
+            ? 'Blocked in Plan mode (read-only): do not modify files or run commands. Use read-only tools and call exit_plan_mode with your Markdown plan when ready for approval.'
+            : 'Tool call denied by Kettu permission policy',
+        }
       } catch {
         return { block: true, reason: 'Tool call denied by Kettu permission policy' }
       }

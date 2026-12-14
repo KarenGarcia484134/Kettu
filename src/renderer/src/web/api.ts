@@ -12,6 +12,7 @@ import {
 } from '@shared/attention'
 import { resolveNotificationSound } from '@shared/notification-sounds'
 import type { DeviceEvent } from '@shared/device-host'
+import { isRemoteDesktopLocalMethod, type RemoteDesktopEvent } from '@shared/remote-desktop'
 import type { HostEvent } from '@shared/agent-host'
 import type { HostToMain } from '@shared/host-control'
 import type { ArtifactContent } from '@shared/artifacts'
@@ -22,6 +23,8 @@ import { safeName } from '@shared/file-name'
 import { matchLocale } from '@shared/locale'
 import type { PortConnectionState } from '@shared/port-rpc'
 import type { Platform } from '@shared/platform'
+import { normalizeDeviceName } from '@shared/remote/device'
+import type { RemoteStatus } from '@shared/remote/status'
 import { parseHostRenamed, type DirectAddress } from '@shared/remote/protocol'
 import {
   parseJoined,
@@ -34,8 +37,9 @@ import {
 } from '@shared/remote/host-admin'
 import { parseDiscoveryEvent } from '@shared/remote/discovery'
 import type { TerminalEvent } from '@shared/terminal-host'
+import { compareReleaseVersions, normalizeReleaseVersion } from '@shared/updates'
 import { copyPath } from '@renderer/lib/copy-path'
-import { useWebHostStore, type WebHost } from '@renderer/stores/web-host'
+import { reduceWebHost, useWebHostStore, type WebHost } from '@renderer/stores/web-host'
 import { devicePlatform, pageAddress } from './browser-env'
 import { exportAs } from './exports'
 import { closeFrame, exportFiles, openFrame } from './frames'
@@ -48,9 +52,22 @@ import {
   redeemShortPairingCode,
   revokeShortPairingCode,
 } from '@shared/remote/short-pairing'
-import { downloadFile, mediaRequest, saveMedia, type SaveProgress } from './media'
+import type { RemoteTransferItem } from '@shared/remote/transfers'
+import {
+  cancelWebTransfer,
+  downloadFile,
+  downloadRemoteArchiveWeb,
+  downloadRemoteFileWeb,
+  mediaRequest,
+  saveMedia,
+  type SaveProgress,
+} from './media'
 import { browserNotifications, notifyAttention, notifyTest } from './notifications'
-import { playWebNotificationSound } from '@renderer/lib/notification-sound'
+import { playWebAudioBytes, playWebNotificationSound } from '@renderer/lib/notification-sound'
+import type { NotificationSoundScenario } from '@shared/notification-sounds'
+import type { SettingsFile } from '@shared/settings'
+import { readThemeMix, resolveMixOwner } from '@shared/theme-mix'
+import { resolveEffectiveTheme } from '@shared/theme-tweaks'
 import { pushProblem, type WebPush } from './push'
 import type { WebSettings } from './settings'
 import { followTabFront, noteTabAttention } from './tab-attention'
@@ -166,32 +183,7 @@ export interface WebHostContext {
 
 /** The host as Settings shows it, once the link's state changed to `state` at `now`. */
 export function webHost(previous: WebHost, state: LinkState, now: number): WebHost {
-  switch (state.kind) {
-    case 'connecting':
-      return previous
-    case 'connected': {
-      const { host, device } = state.welcome
-      return {
-        ...previous,
-        name: host.name,
-        platform: host.platform,
-        version: host.version,
-        connection: previous.address
-          ? { state: 'online', address: previous.address }
-          : { state: 'online', relay: relayUrl },
-        lastOnlineAt: now,
-        device: { id: device.id, name: device.name },
-      }
-    }
-    case 'reconnecting':
-      return {
-        ...previous,
-        connection: { state: 'offline' },
-        lastOnlineAt: previous.connection.state === 'online' ? now : previous.lastOnlineAt,
-      }
-    case 'stopped':
-      return { ...previous, connection: { state: 'stopped', reason: state.reason } }
-  }
+  return reduceWebHost(previous, state, now, relayUrl)
 }
 
 function askPath(
@@ -210,6 +202,17 @@ function askPath(
 export function webApi(link: HostLink, settings: WebSettings, context: WebHostContext): KettuApi {
   // The last welcome's, kept while the link reconnects.
   let hostSystem: Platform | null = null
+  const webTransferListeners = new Set<(item: RemoteTransferItem) => void>()
+  const emitWebTransfer = (item: RemoteTransferItem): void => {
+    for (const listener of webTransferListeners) listener(item)
+  }
+  const remoteChangedListeners = new Set<(status: RemoteStatus) => void>()
+  let lastRemoteStatus: RemoteStatus | null = null
+  let remoteRev = 0
+  const emitRemoteStatus = (status: RemoteStatus): void => {
+    lastRemoteStatus = status
+    for (const listener of remoteChangedListeners) listener(status)
+  }
   const admin: AdminCall = <M extends HostAdminMethod>(
     method: M,
     ...params: HostAdminParams<M> extends undefined ? [] : [HostAdminParams<M>]
@@ -287,9 +290,10 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     }
   })
   link.onMessage((message) => {
-    // The host dropped patches for this browser, which fell behind: the sessions shown read again.
+    // The host dropped patches for this browser, which fell behind: the sessions and git views read again.
     if (message.type === 'resync') {
       void import('@renderer/stores/threads').then(({ rewatchAll }) => rewatchAll())
+      void import('@renderer/stores/git').then(({ rewatchGit }) => rewatchGit(null))
       return
     }
     const { host } = useWebHostStore.getState()
@@ -309,9 +313,52 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     window.focus()
     for (const listener of commands) listener(command)
   }
+  adminEvent('remote.changed', ({ status }) => {
+    remoteRev += 1
+    emitRemoteStatus(status)
+  })
   adminEvent('diagnostics.changed', ({ status }) => {
     void syncWebDiagnostics(status)
   })
+  const themesApi = webThemes({
+    admin,
+    onHostChanged: (listener) => adminEvent('themes.changed', ({ themes }) => listener(themes)),
+    onConnected: (listener) =>
+      link.onState((state) => {
+        if (state.kind === 'connected') listener()
+      }),
+    settings,
+    storage: context.storage,
+    pickFile: pickThemeFile,
+    download: downloadFile,
+    copyPath,
+  })
+  const tryPlayWebThemeSound = async (
+    scenario: NotificationSoundScenario,
+    currentSettings: SettingsFile,
+  ): Promise<boolean> => {
+    try {
+      const state = await themesApi.get()
+      if (state.safeMode?.active) return false
+      const mix = readThemeMix(currentSettings.appearance)
+      const owner = resolveMixOwner(
+        state.chosen,
+        mix.sounds,
+        state.installed.map((entry) => entry.id),
+      )
+      const soundTheme = resolveEffectiveTheme(state, owner.id, { includeTweaks: owner.useTweaks })
+      const asset = soundTheme?.sounds?.[scenario]
+      if (!asset) return false
+      const payload = await themesApi.readAsset?.(owner.id, asset)
+      if (!payload) return false
+      const binary = atob(payload.dataBase64)
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+      return await playWebAudioBytes(bytes)
+    } catch {
+      return false
+    }
+  }
   adminEvent('attention', ({ attention }) => {
     const currentSettings = settings.current()
     const isPushed =
@@ -328,12 +375,16 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       pushed: () => isPushed,
     })
     if (!isPushed && currentSettings.notifications[ATTENTION_SETTING[attention.kind]]) {
-      const preset = resolveNotificationSound(
-        currentSettings.notifications,
-        attentionSoundScenario(attention),
-        { focused: inFront() },
-      )
-      if (preset) void playWebNotificationSound(preset)
+      const scenario = attentionSoundScenario(attention)
+      const preset = resolveNotificationSound(currentSettings.notifications, scenario, {
+        focused: inFront(),
+      })
+      if (preset) {
+        void (async () => {
+          const playedCustom = await tryPlayWebThemeSound(scenario, currentSettings)
+          if (!playedCustom) await playWebNotificationSound(preset)
+        })()
+      }
     }
     // In front, a session's turn shows in the page in place of the browser's notification.
     const notice = inFront() ? attentionNotice(attention) : null
@@ -371,6 +422,8 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       setUnsaved: () => {},
       setPageVisibility: () => {},
       closeWindow: () => {},
+      reloadWindow: () => window.location.reload(),
+      quitByShortcut: () => {},
       onCommand: (listener) => {
         commands.add(listener)
         return () => commands.delete(listener)
@@ -474,10 +527,16 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         admin('sshVault.importServers', { candidates, options }),
       queryAudit: (query) => admin('sshVault.queryAudit', { query }),
       exportAudit: () => admin('sshVault.exportAudit'),
+      openConfig: () => Promise.resolve(),
       onChanged: (listener) => adminEvent('sshVault.changed', (event) => listener(event.snapshot)),
     },
     remote: {
-      status: () => admin('remote.status'),
+      status: async () => {
+        const at = remoteRev
+        const status = await admin('remote.status')
+        if (remoteRev === at) lastRemoteStatus = status
+        return status
+      },
       pair: () => admin('remote.pair'),
       closePairing: (codeId) => done(admin('remote.closePairing', { codeId })),
       answerPairing: (codeId, add, name) =>
@@ -509,7 +568,40 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       offer: () => Promise.resolve(null),
       answerOffer: () => unsupported('turn remote access on for the account'),
       onOffer: never,
-      renameDevice: (id, name) => admin('remote.renameDevice', { id, name }),
+      renameDevice: async (id, name) => {
+        const failed = await admin('remote.renameDevice', { id, name })
+        if (failed === null) {
+          const renamed = normalizeDeviceName(name)
+          const at = ++remoteRev
+          if (renamed && lastRemoteStatus) {
+            emitRemoteStatus({
+              ...lastRemoteStatus,
+              devices: lastRemoteStatus.devices.map((device) =>
+                device.id === id ? { ...device, name: renamed } : device,
+              ),
+            })
+          }
+          void admin('remote.status')
+            .then((status) => {
+              if (remoteRev !== at) return
+              if (
+                renamed &&
+                !status.devices.some((device) => device.id === id && device.name === renamed)
+              ) {
+                emitRemoteStatus({
+                  ...status,
+                  devices: status.devices.map((device) =>
+                    device.id === id ? { ...device, name: renamed } : device,
+                  ),
+                })
+                return
+              }
+              emitRemoteStatus(status)
+            })
+            .catch(() => {})
+        }
+        return failed
+      },
       removeDevice: (id) => admin('remote.removeDevice', { id }),
       activity: (id) => admin('remote.activity', { id }),
       reset: () => done(admin('remote.reset')),
@@ -517,53 +609,78 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       retryRelay: () => done(admin('remote.retryRelay')),
       measureRelays: () => done(admin('remote.measureRelays')),
       useOwnRelay: (input) => admin('remote.useOwnRelay', input),
-      // Web 客户端连接远端主机时，端口隧道与文件收件箱受只读安全边界保护，仅可读设置快照。
       userForwardsStatus: () =>
-        Promise.resolve({
+        admin('forwards.status').catch(() => ({
           enabled: settings.current().remote.allowUserForwards,
           activeTunnels: [],
+        })),
+      disconnectAllUserForwards: () => admin('forwards.disconnectAll'),
+      inboxStatus: () =>
+        admin('inbox.status').catch(() => {
+          const inbox = settings.current().remote.inbox
+          const resolvedDir = inbox.dir?.trim() || '~/Downloads/Kettu Drop'
+          return {
+            resolvedDir,
+            defaultDir: '~/Downloads/Kettu Drop',
+            isCustomDir: inbox.dir !== null && inbox.dir.trim().length > 0,
+            freeBytes: null,
+            requireConfirm: inbox.requireConfirm,
+            minFreeBytes: inbox.minFreeBytes,
+            activeTransfers: 0,
+            recent: [],
+          }
         }),
-      disconnectAllUserForwards: () => unsupported('manage port forwarding tunnels on the host'),
-      inboxStatus: () => {
-        const inbox = settings.current().remote.inbox
-        const resolvedDir = inbox.dir?.trim() || '~/Downloads/Kettu Drop'
-        return Promise.resolve({
-          resolvedDir,
-          defaultDir: '~/Downloads/Kettu Drop',
-          isCustomDir: inbox.dir !== null && inbox.dir.trim().length > 0,
-          freeBytes: null,
-          requireConfirm: inbox.requireConfirm,
-          minFreeBytes: inbox.minFreeBytes,
-          activeTransfers: 0,
-          recent: [],
-        })
+      chooseInboxDir: () => unsupported('open a native folder dialog on the host'),
+      openInboxDir: () => unsupported('open the host file manager'),
+      listHostPorts: () => admin('forwards.listPorts').catch(() => []),
+      downloadFile: (input) => downloadRemoteFileWeb(link, input, emitWebTransfer),
+      downloadArchive: (input) => downloadRemoteArchiveWeb(link, input, emitWebTransfer),
+      uploadFile: () => unsupported('stream binary files to host inbox from the browser'),
+      cancelTransfer: async (transferId) => cancelWebTransfer(transferId),
+      openTunnel: () => unsupported('open local TCP port tunnels from the browser'),
+      closeTunnel: () => unsupported('close local TCP port tunnels from the browser'),
+      listTunnels: () => Promise.resolve([]),
+      discoverPorts: () => admin('forwards.listPorts').catch(() => []),
+      onChanged: (listener) => {
+        remoteChangedListeners.add(listener)
+        return () => {
+          remoteChangedListeners.delete(listener)
+        }
       },
-      chooseInboxDir: () => unsupported('change the file inbox directory on the host'),
-      openInboxDir: () => unsupported('open the file inbox directory on the host'),
-      onChanged: (listener) => adminEvent('remote.changed', (event) => listener(event.status)),
-      onUserForwardsChanged: never,
-      onInboxChanged: never,
+      onUserForwardsChanged: (listener) =>
+        adminEvent('forwards.changed', (event) => listener(event.status)),
+      onInboxChanged: (listener) => adminEvent('inbox.changed', (event) => listener(event.status)),
+      onTransferEvent: (listener) => {
+        webTransferListeners.add(listener)
+        return () => {
+          webTransferListeners.delete(listener)
+        }
+      },
       onPairing: (listener) => adminEvent('remote.pairing', (event) => listener(event.event)),
     },
-    // 配置 E2EE 云同步仅在桌面客户端本机管理，Web 客户端屏蔽全部变更调用。
+    // 已配对 Web 客户端经主机 HostAdmin 管理目标主机的 E2EE 云同步状态与策略。
     configSync: {
-      getState: () => unsupported('manage E2EE config sync'),
-      enableFresh: () => unsupported('enable E2EE config sync'),
-      restoreWithRecoveryCode: () => unsupported('restore E2EE config sync recovery code'),
-      requestKeyHandoff: () => unsupported('request E2EE config sync key handoff'),
-      approveKeyHandoff: () => unsupported('approve E2EE config sync key handoff'),
-      rejectKeyHandoff: () => unsupported('reject E2EE config sync key handoff'),
-      getRecoveryCode: () => unsupported('view E2EE config sync recovery code'),
-      setEnabled: () => unsupported('toggle E2EE config sync'),
-      setDomainEnabled: () => unsupported('change E2EE config sync domains'),
-      setRelayPushEnabled: () => unsupported('toggle E2EE config sync relay push'),
-      setBackend: () => unsupported('change E2EE config sync backend'),
-      syncNow: () => unsupported('trigger E2EE config sync'),
-      resolveGateItems: () => unsupported('approve E2EE config sync gate items'),
-      resolveConflict: () => unsupported('resolve E2EE config sync conflicts'),
-      restoreSnapshot: () => unsupported('restore E2EE config sync snapshots'),
-      resetCloudVault: () => unsupported('reset E2EE config sync vault'),
-      onChange: never,
+      getState: () => admin('sync.status'),
+      enableFresh: () => unsupported('initialize a new E2EE sync master key from the browser'),
+      restoreWithRecoveryCode: () =>
+        unsupported('restore an E2EE sync recovery code from the browser'),
+      requestKeyHandoff: (targetHostId) =>
+        admin('sync.handoff', targetHostId ? { targetHostId } : {}),
+      approveKeyHandoff: () => unsupported('approve E2EE sync key handoff from the browser'),
+      rejectKeyHandoff: () => unsupported('reject E2EE sync key handoff from the browser'),
+      getRecoveryCode: () => unsupported('view the E2EE sync recovery code from the browser'),
+      setEnabled: (enabled) => admin('sync.setEnabled', { enabled }),
+      setDomainEnabled: (domain, enabled) => admin('sync.setDomain', { domain, enabled }),
+      setRelayPushEnabled: () => unsupported('toggle E2EE sync relay push from the browser'),
+      setAutoTrustKeyHandoff: (enabled) => admin('sync.setAutoTrustHandoff', { enabled }),
+      setRequireExecutableGate: (enabled) => admin('sync.setRequireExecutableGate', { enabled }),
+      setBackend: (backendId) => admin('sync.setBackend', { backendId }),
+      syncNow: () => admin('sync.now'),
+      resolveGateItems: () => unsupported('approve E2EE sync gate items from the browser'),
+      resolveConflict: () => unsupported('resolve E2EE sync conflicts from the browser'),
+      restoreSnapshot: () => unsupported('restore E2EE sync snapshots from the browser'),
+      resetCloudVault: () => unsupported('reset E2EE sync vault from the browser'),
+      onChange: (listener) => adminEvent('sync.changed', (event) => listener(event.state)),
     },
     // This page reaches only the host that served it, which Settings > Hosts shows from the
     // connection itself.
@@ -610,20 +727,19 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         done(admin('settings.setAgentSharedConfig', { agentId, sharedConfig })),
       removeAgent: (agentId, trash) => done(admin('settings.removeAgent', { agentId, trash })),
     },
-    themes: webThemes({
-      admin,
-      onHostChanged: (listener) => adminEvent('themes.changed', ({ themes }) => listener(themes)),
-      onConnected: (listener) =>
-        link.onState((state) => {
-          if (state.kind === 'connected') listener()
-        }),
-      settings,
-      storage: context.storage,
-      pickFile: pickThemeFile,
-      download: downloadFile,
-      copyPath,
-    }),
-    avatars: { load: async () => null },
+    shortcuts: {
+      globalStatus: async () => ({ shortcut: '', state: 'disabled', wayland: false }),
+      retryGlobal: async () => ({ shortcut: '', state: 'disabled', wayland: false }),
+      onGlobalStatusChanged: () => () => {},
+    },
+    themes: themesApi,
+    avatars: {
+      load: async (url) => {
+        const known = useWebHostStore.getState().info ?? (await hostInfo().catch(() => null))
+        if (!known?.avatars) return null
+        return admin('avatars.load', { url }).catch(() => null)
+      },
+    },
     loginItem: { getStatus: async () => ({ available: false, requiresApproval: false }) },
     // A browser has no system dialog for the host's files, so the path is typed in the page.
     dialogs: {
@@ -635,27 +751,10 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
           activeProjects(useProjectsStore.getState().projects)[0]?.path ?? null,
         )
       },
+      chooseScratchRoot: (defaultPath = null) => askPath('scratchRoot', defaultPath ?? null),
       chooseRepository: (defaultPath = null) => askPath('project', defaultPath ?? null),
       chooseAgentFolder: () => askPath('agentFolder', null),
       chooseMcpbFile: () => Promise.resolve(null),
-      chooseTokenFile: async () => {
-        const file = await new Promise<File | null>((resolve) => {
-          const input = document.createElement('input')
-          input.type = 'file'
-          let settled = false
-          const finish = (picked: File | null): void => {
-            if (settled) return
-            settled = true
-            resolve(picked)
-          }
-          input.onchange = () => finish(input.files?.[0] ?? null)
-          input.oncancel = () => finish(null)
-          input.click()
-        })
-        if (!file) return null
-        if (file.size > 1024 * 1024) throw new Error('Token file is too large (max 1 MiB)')
-        return { name: file.name, content: await file.text() }
-      },
       chooseAgentBinary: (harnessId) =>
         askPath(
           'agentProgram',
@@ -681,6 +780,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         downloadFile(new Blob([zip], { type: 'application/zip' }), name)
         return true
       },
+      saveBotFile: async () => false,
     },
     // Paired devices can see debug mode and restart normally, but never turn debug mode on.
     debug: {
@@ -703,6 +803,10 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       clearVerbose: () => done(admin('diagnostics.clearVerbose')),
       // The host logs what a browser's requests do; the page itself keeps no log.
       recordActions: () => undefined,
+    },
+    storage: {
+      scan: () => admin('storage.scan'),
+      clean: (categories) => admin('storage.clean', { categories }),
     },
     shell: {
       showDataFolder: async () => copyPath((await hostInfo()).userDataPath),
@@ -770,6 +874,9 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       uninstall: () => unsupported('uninstall a native desktop plugin'),
       setEnabled: () => unsupported('toggle a native desktop plugin'),
       restart: () => unsupported('restart a native desktop plugin'),
+      checkUpdates: async () => [],
+      update: () => unsupported('update a native desktop plugin'),
+      rollback: () => unsupported('roll back a native desktop plugin'),
       onChanged: never,
     },
     updates: {
@@ -778,8 +885,8 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       download: () => done(admin('updates.download')),
       cancel: () => done(admin('updates.cancel')),
       restart: () => done(admin('updates.restart')),
-      // The computer's own window asks about its running work; a browser cannot see it.
-      runningWork: () => Promise.resolve({ sessions: [], terminals: [] }),
+      runningWork: () =>
+        admin('updates.runningWork').catch(() => ({ sessions: [], terminals: [] })),
       restartConfirmed: () => done(admin('updates.restart')),
       restartWhenIdle: () => unsupported('restart the computer once its sessions finish'),
       cancelRestartWhenIdle: () => done(admin('updates.cancel')),
@@ -789,6 +896,55 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
           'updates.releaseNotes',
           options?.revalidate ? { version, revalidate: true } : { version },
         ),
+      releaseNotesRange: async (version, options) => {
+        const params: HostAdminParams<'updates.releaseNotesRange'> = {
+          version,
+          ...(options?.fromVersion !== undefined ? { fromVersion: options.fromVersion } : {}),
+          ...(options?.revalidate ? { revalidate: true } : {}),
+          ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        }
+        try {
+          return await admin('updates.releaseNotesRange', params)
+        } catch (error) {
+          // 兼容尚未升级的旧版宿主：若远端不支持范围方法，则优雅回退至单版本更新说明接口。
+          const code =
+            typeof error === 'object' && error !== null && 'code' in error
+              ? String((error as { code?: unknown }).code)
+              : ''
+          const msg = error instanceof Error ? error.message : String(error)
+          if (code === 'unknown_method' || /unknown method/i.test(msg)) {
+            const single = await admin(
+              'updates.releaseNotes',
+              options?.revalidate ? { version, revalidate: true } : { version },
+            )
+            const toVersion = normalizeReleaseVersion(version) ?? single.version
+            const rawFrom = options?.fromVersion
+              ? normalizeReleaseVersion(options.fromVersion)
+              : null
+            const fromVersion =
+              rawFrom && compareReleaseVersions(rawFrom, toVersion) < 0 ? rawFrom : null
+            return {
+              fromVersion,
+              toVersion,
+              releases: [single],
+              ...(fromVersion ? { partial: true } : {}),
+            }
+          }
+          throw error
+        }
+      },
+      releaseNotesHighlight: async (version, options) => {
+        try {
+          return await admin('updates.releaseNotesHighlight', {
+            version,
+            lang: options.lang,
+            theme: options.theme,
+            ...(options.revalidate ? { revalidate: true } : {}),
+          })
+        } catch {
+          return null
+        }
+      },
       onChanged: (listener) => adminEvent('updates.changed', (event) => listener(event.status)),
     },
     // Computer use drives the apps of the host; paired devices can only read its status.
@@ -797,6 +953,11 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       requestPermission: () => unsupported('use the computer'),
       // The app's icon lies on the host, which the page cannot read; the label shows a generic one.
       appIcon: async () => null,
+    },
+    fileAccess: {
+      status: async () => (await admin('computer.status')).fullDiskAccess ?? 'unknown',
+      openSettings: () => unsupported('open System Settings'),
+      startAppDrag: async () => false,
     },
     browser: {
       show: () => unsupported('show the browser'),
@@ -829,6 +990,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       takeOver: () => unsupported('show the browser'),
       handBack: () => unsupported('show the browser'),
       releaseTakeover: async () => {},
+      transfer: async () => false,
       answerAsk: () => unsupported('show the browser'),
       answerOrigin: () => unsupported('show the browser'),
       allowedSites: async () => [],
@@ -956,6 +1118,10 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         link.request('providers.applyModelSync', input) as ReturnType<
           KettuApi['providers']['applyModelSync']
         >,
+      refreshModels: (input) =>
+        link.request('providers.refreshModels', input) as ReturnType<
+          KettuApi['providers']['refreshModels']
+        >,
       discover: (input) =>
         link.request('providers.discover', input) as ReturnType<KettuApi['providers']['discover']>,
       import: (input) =>
@@ -1059,6 +1225,26 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         downloadFile(new Blob([data]), `${safeName(device, 'Device')}.${kind}`)
         return null
       },
+    },
+    remoteDesktop: {
+      request: (async (method: string, params: unknown) => {
+        if (isRemoteDesktopLocalMethod(method)) {
+          throw new Error(
+            'This Remote Desktop action is only available locally on the host computer',
+          )
+        }
+        return link.request(method, params)
+      }) as KettuApi['remoteDesktop']['request'],
+      onEvent: (listener) =>
+        link.onRemoteDesktopEvent((event) => {
+          const rdEvent = event as RemoteDesktopEvent
+          if (rdEvent.type === 'remoteDesktop.frame' && typeof rdEvent.data === 'string') {
+            listener({ ...rdEvent, data: new Uint8Array(fromBase64(rdEvent.data)) })
+          } else {
+            listener(rdEvent)
+          }
+        }),
+      onConnection: connectionListener,
     },
   }
 }

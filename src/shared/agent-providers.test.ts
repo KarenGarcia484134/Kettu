@@ -1,92 +1,426 @@
 import { describe, expect, it } from 'vitest'
 import {
-  checkHarnessProviderCompatibility,
   classifyProviderSwitch,
-  decodeProviderModelChoice,
-  encodeProviderModelChoice,
-  formatContextTokens,
-  formatProviderBalance,
-  isProviderUnreachable,
-  supportedProtocolsForHarness,
-  supportsModelProviders,
+  isProviderConversionEnabled,
+  resolveConvertedProtocolProbe,
+  resolveProviderRoute,
+  routeUpstreamProtocol,
 } from './agent-providers'
 
-describe('agent-providers 共享规则', () => {
-  it('正确声明各内置智能体支持的直连协议', () => {
-    expect(supportedProtocolsForHarness('claude-code')).toEqual(['anthropic'])
-    expect(supportedProtocolsForHarness('codex')).toEqual(['responses'])
-    expect(supportedProtocolsForHarness('opencode')).toEqual(['anthropic', 'chat', 'responses'])
-    expect(supportedProtocolsForHarness('pi')).toEqual(['anthropic', 'chat', 'responses'])
-    expect(supportsModelProviders('claude-code')).toBe(true)
-    expect(supportsModelProviders('antigravity')).toBe(false)
+describe('isProviderConversionEnabled', () => {
+  it('defaults to true when binding or convert flag is absent', () => {
+    expect(isProviderConversionEnabled(undefined)).toBe(true)
+    expect(isProviderConversionEnabled(null)).toBe(true)
+    expect(isProviderConversionEnabled({})).toBe(true)
+    expect(isProviderConversionEnabled({ convert: true })).toBe(true)
+    expect(isProviderConversionEnabled({ convert: false })).toBe(false)
+  })
+})
+
+describe('resolveProviderRoute', () => {
+  it('uses direct connection whenever agent and provider share a native protocol', () => {
+    expect(
+      resolveProviderRoute(
+        'claude-code',
+        {
+          endpoints: {
+            anthropic: 'https://api.example.com/anthropic',
+            chat: 'https://api.example.com/v1',
+          },
+        },
+        { convert: false },
+      ),
+    ).toEqual({ kind: 'direct', protocol: 'anthropic' })
+
+    expect(
+      resolveProviderRoute(
+        'codex',
+        {
+          endpoints: {
+            responses: 'https://api.example.com/v1',
+            chat: 'https://api.example.com/v1',
+          },
+        },
+        { convert: false },
+      ),
+    ).toEqual({ kind: 'direct', protocol: 'responses' })
   })
 
-  it('按优先级校验智能体与服务商协议兼容性', () => {
-    expect(
-      checkHarnessProviderCompatibility('claude-code', {
-        anthropic: 'https://api.deepseek.com/anthropic',
-        chat: 'https://api.deepseek.com/v1',
-      }),
-    ).toEqual({ compatible: true, protocol: 'anthropic' })
+  it('always routes OpenCode and Pi directly across all three protocols', () => {
+    for (const agent of ['opencode', 'pi'] as const) {
+      expect(
+        resolveProviderRoute(agent, { endpoints: { chat: 'https://api.example.com/v1' } }),
+      ).toEqual({ kind: 'direct', protocol: 'chat' })
+      expect(
+        resolveProviderRoute(agent, { endpoints: { responses: 'https://api.example.com/v1' } }),
+      ).toEqual({ kind: 'direct', protocol: 'responses' })
+      expect(
+        resolveProviderRoute(agent, {
+          endpoints: { anthropic: 'https://api.example.com/anthropic' },
+        }),
+      ).toEqual({ kind: 'direct', protocol: 'anthropic' })
+    }
+  })
 
+  it('prefers OpenAI Chat then Responses when converting for Claude Code', () => {
     expect(
-      checkHarnessProviderCompatibility('codex', {
-        anthropic: 'https://api.deepseek.com/anthropic',
-        chat: 'https://api.deepseek.com/v1',
+      resolveProviderRoute('claude-code', {
+        endpoints: {
+          chat: 'https://api.example.com/v1',
+          responses: 'https://api.example.com/v1',
+        },
       }),
     ).toEqual({
-      compatible: false,
-      availableProtocols: ['anthropic', 'chat'],
-      supportedProtocols: ['responses'],
+      kind: 'convert',
+      agentProtocol: 'anthropic',
+      upstreamProtocol: 'chat',
     })
 
     expect(
-      checkHarnessProviderCompatibility('opencode', {
-        chat: 'http://127.0.0.1:11434/v1',
+      resolveProviderRoute('claude-code~work', {
+        endpoints: { responses: 'https://api.example.com/v1' },
       }),
-    ).toEqual({ compatible: true, protocol: 'chat' })
+    ).toEqual({
+      kind: 'convert',
+      agentProtocol: 'anthropic',
+      upstreamProtocol: 'responses',
+    })
   })
 
-  it('准确判定会话中切换服务商的模式（原地 / 同协议下一轮 / 跨边界交接）', () => {
+  it('prefers OpenAI Chat then Anthropic when converting for Codex', () => {
     expect(
-      classifyProviderSwitch({
-        harnessId: 'claude-code',
-        hasTurns: false,
-        current: { kind: 'official' },
-        next: {
-          kind: 'provider',
-          providerId: 'deepseek',
-          protocol: 'anthropic',
-          model: 'deepseek-chat',
+      resolveProviderRoute('codex', {
+        endpoints: {
+          anthropic: 'https://api.example.com/anthropic',
+          chat: 'https://api.example.com/v1',
         },
       }),
-    ).toEqual({ kind: 'in-place' })
+    ).toEqual({
+      kind: 'convert',
+      agentProtocol: 'responses',
+      upstreamProtocol: 'chat',
+    })
 
     expect(
-      classifyProviderSwitch({
-        harnessId: 'claude-code',
-        hasTurns: true,
-        current: { kind: 'official' },
-        next: {
-          kind: 'provider',
-          providerId: 'deepseek',
-          protocol: 'anthropic',
-          model: 'deepseek-chat',
+      resolveProviderRoute('codex~team', {
+        endpoints: { anthropic: 'https://api.example.com/anthropic' },
+      }),
+    ).toEqual({
+      kind: 'convert',
+      agentProtocol: 'responses',
+      upstreamProtocol: 'anthropic',
+    })
+  })
+
+  it('marks route unavailable when conversion is disabled on the binding', () => {
+    const route = resolveProviderRoute(
+      'codex',
+      { endpoints: { chat: 'https://api.deepseek.com/v1' } },
+      { convert: false },
+    )
+    expect(route).toEqual({
+      kind: 'unavailable',
+      reason: 'conversion-disabled',
+      agentProtocol: 'responses',
+      upstreamProtocol: 'chat',
+      availableProtocols: ['chat'],
+      supportedProtocols: ['responses'],
+    })
+    expect(routeUpstreamProtocol(route)).toBeNull()
+  })
+
+  it('respects model-level protocol restrictions and reports missing endpoints or unsupported agents', () => {
+    const restricted = resolveProviderRoute(
+      'claude-code',
+      {
+        endpoints: {
+          anthropic: 'https://api.example.com/anthropic',
+          chat: 'https://api.example.com/v1',
+        },
+      },
+      null,
+      { protocols: ['chat'] },
+    )
+    expect(restricted).toEqual({
+      kind: 'convert',
+      agentProtocol: 'anthropic',
+      upstreamProtocol: 'chat',
+    })
+    expect(routeUpstreamProtocol(restricted)).toBe('chat')
+
+    expect(resolveProviderRoute('codex', { endpoints: {} })).toMatchObject({
+      kind: 'unavailable',
+      reason: 'no-endpoints',
+    })
+
+    expect(
+      resolveProviderRoute('qwen', { endpoints: { chat: 'https://api.example.com/v1' } }),
+    ).toMatchObject({
+      kind: 'unavailable',
+      reason: 'unsupported-agent',
+    })
+  })
+
+  it('prefers the Gemini endpoint when converting for Claude Code and Codex', () => {
+    const google = {
+      endpoints: {
+        chat: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        gemini: 'https://generativelanguage.googleapis.com/v1beta',
+      },
+    }
+    expect(resolveProviderRoute('claude-code', google)).toEqual({
+      kind: 'convert',
+      agentProtocol: 'anthropic',
+      upstreamProtocol: 'gemini',
+    })
+    expect(resolveProviderRoute('codex~team', google)).toEqual({
+      kind: 'convert',
+      agentProtocol: 'responses',
+      upstreamProtocol: 'gemini',
+    })
+    // A native endpoint still wins over conversion.
+    expect(
+      resolveProviderRoute('claude-code', {
+        endpoints: { ...google.endpoints, anthropic: 'https://api.example.com/anthropic' },
+      }),
+    ).toEqual({ kind: 'direct', protocol: 'anthropic' })
+    // A model limited to Chat skips the Gemini endpoint.
+    expect(resolveProviderRoute('codex', google, null, { protocols: ['chat'] })).toEqual({
+      kind: 'convert',
+      agentProtocol: 'responses',
+      upstreamProtocol: 'chat',
+    })
+  })
+
+  it('routes Gemini CLI to Gemini directly, else converts through Chat, Anthropic, then Responses', () => {
+    expect(
+      resolveProviderRoute('gemini', {
+        endpoints: {
+          chat: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          gemini: 'https://generativelanguage.googleapis.com/v1beta',
         },
       }),
-    ).toEqual({ kind: 'handoff', reason: 'official-boundary' })
+    ).toEqual({ kind: 'direct', protocol: 'gemini' })
 
+    const all = {
+      anthropic: 'https://api.example.com/anthropic',
+      chat: 'https://api.example.com/v1',
+      responses: 'https://api.example.com/v1',
+    }
+    expect(resolveProviderRoute('gemini', { endpoints: all })).toEqual({
+      kind: 'convert',
+      agentProtocol: 'gemini',
+      upstreamProtocol: 'chat',
+    })
+    expect(
+      resolveProviderRoute('gemini', {
+        endpoints: { anthropic: all.anthropic, responses: all.responses },
+      }),
+    ).toEqual({ kind: 'convert', agentProtocol: 'gemini', upstreamProtocol: 'anthropic' })
+    expect(resolveProviderRoute('gemini', { endpoints: { responses: all.responses } })).toEqual({
+      kind: 'convert',
+      agentProtocol: 'gemini',
+      upstreamProtocol: 'responses',
+    })
+    expect(
+      resolveProviderRoute('gemini', { endpoints: { chat: all.chat } }, { convert: false }),
+    ).toMatchObject({
+      kind: 'unavailable',
+      reason: 'conversion-disabled',
+      agentProtocol: 'gemini',
+      upstreamProtocol: 'chat',
+    })
+  })
+
+  it('leaves a Gemini-only provider unavailable to agents that do not convert', () => {
+    expect(
+      resolveProviderRoute('opencode', {
+        endpoints: { gemini: 'https://generativelanguage.googleapis.com/v1beta' },
+      }),
+    ).toMatchObject({ kind: 'unavailable', reason: 'no-compatible-protocol' })
+  })
+
+  it('skips configured protocols whose latest probe failed when another protocol probed ok', () => {
+    const provider = {
+      endpoints: {
+        anthropic: 'https://api.example.com',
+        chat: 'https://api.example.com/v1',
+        responses: 'https://api.example.com/v1',
+        gemini: 'https://api.example.com/v1beta',
+      },
+      status: {
+        protocols: {
+          anthropic: {
+            protocol: 'anthropic' as const,
+            status: 'ok' as const,
+            url: 'https://api.example.com',
+            latencyMs: 185,
+          },
+          chat: {
+            protocol: 'chat' as const,
+            status: 'error' as const,
+            url: 'https://api.example.com/v1',
+            latencyMs: 90,
+            httpStatus: 403,
+          },
+          responses: {
+            protocol: 'responses' as const,
+            status: 'unsupported' as const,
+            url: 'https://api.example.com/v1',
+            latencyMs: 95,
+            httpStatus: 404,
+          },
+          gemini: {
+            protocol: 'gemini' as const,
+            status: 'error' as const,
+            url: 'https://api.example.com/v1beta',
+            latencyMs: 100,
+            httpStatus: 403,
+          },
+        },
+      },
+    }
+
+    // Claude Code still uses direct Anthropic; Codex and Gemini CLI convert through Anthropic
+    // instead of routing directly to the failed/unsupported preset endpoints.
+    expect(resolveProviderRoute('claude-code', provider)).toEqual({
+      kind: 'direct',
+      protocol: 'anthropic',
+    })
+    expect(resolveProviderRoute('codex', provider)).toEqual({
+      kind: 'convert',
+      agentProtocol: 'responses',
+      upstreamProtocol: 'anthropic',
+    })
+    expect(resolveProviderRoute('gemini', provider)).toEqual({
+      kind: 'convert',
+      agentProtocol: 'gemini',
+      upstreamProtocol: 'anthropic',
+    })
+
+    // When zero protocols probed ok, fall back to configured endpoints as before.
+    expect(
+      resolveProviderRoute('codex', {
+        endpoints: provider.endpoints,
+        status: {
+          protocols: {
+            anthropic: {
+              protocol: 'anthropic',
+              status: 'error',
+              url: provider.endpoints.anthropic,
+              latencyMs: 120,
+              httpStatus: 401,
+            },
+            responses: {
+              protocol: 'responses',
+              status: 'skipped',
+              url: provider.endpoints.responses,
+              latencyMs: null,
+            },
+          },
+        },
+      }),
+    ).toEqual({ kind: 'direct', protocol: 'responses' })
+  })
+})
+
+describe('resolveConvertedProtocolProbe', () => {
+  it('picks the preferred working upstream and carries its latency for unreached protocols', () => {
+    const results = {
+      anthropic: {
+        protocol: 'anthropic' as const,
+        status: 'ok' as const,
+        url: 'https://claude.example.com',
+        latencyMs: 198,
+      },
+      chat: {
+        protocol: 'chat' as const,
+        status: 'error' as const,
+        url: 'https://claude.example.com/v1',
+        latencyMs: 120,
+        httpStatus: 403,
+      },
+      responses: {
+        protocol: 'responses' as const,
+        status: 'unsupported' as const,
+        url: 'https://claude.example.com/v1',
+        latencyMs: 110,
+        httpStatus: 404,
+      },
+    }
+
+    expect(resolveConvertedProtocolProbe('anthropic', results)).toBeNull()
+    expect(resolveConvertedProtocolProbe('chat', results)).toEqual({
+      upstream: 'anthropic',
+      latencyMs: 198,
+    })
+    expect(resolveConvertedProtocolProbe('responses', results)).toEqual({
+      upstream: 'anthropic',
+      latencyMs: 198,
+    })
+    expect(resolveConvertedProtocolProbe('gemini', results)).toEqual({
+      upstream: 'anthropic',
+      latencyMs: 198,
+    })
+
+    // Prefers Chat over Anthropic for Responses and Gemini when both are ok.
+    const dual = {
+      ...results,
+      chat: {
+        protocol: 'chat' as const,
+        status: 'ok' as const,
+        url: 'https://claude.example.com/v1',
+        latencyMs: 142,
+      },
+    }
+    expect(resolveConvertedProtocolProbe('responses', dual)).toEqual({
+      upstream: 'chat',
+      latencyMs: 142,
+    })
+    expect(resolveConvertedProtocolProbe('gemini', dual)).toEqual({
+      upstream: 'chat',
+      latencyMs: 142,
+    })
+
+    // Returns null when no protocol probed ok (total failure).
+    expect(
+      resolveConvertedProtocolProbe('chat', {
+        anthropic: {
+          protocol: 'anthropic',
+          status: 'error',
+          url: 'https://claude.example.com',
+          latencyMs: 80,
+          httpStatus: 401,
+        },
+        chat: {
+          protocol: 'chat',
+          status: 'skipped',
+          url: 'https://claude.example.com/v1',
+          latencyMs: null,
+        },
+      }),
+    ).toBeNull()
+  })
+})
+
+describe('classifyProviderSwitch (D7 next-turn cross-protocol policy)', () => {
+  it('switches mid-session across protocols on the next turn', () => {
     expect(
       classifyProviderSwitch({
-        harnessId: 'claude-code',
+        harnessId: 'codex',
         hasTurns: true,
         current: {
           kind: 'provider',
+          providerId: 'openai-p',
+          protocol: 'responses',
+          model: 'gpt-5',
+        },
+        next: {
+          kind: 'provider',
           providerId: 'deepseek',
-          protocol: 'anthropic',
+          protocol: 'chat',
           model: 'deepseek-chat',
         },
-        next: { kind: 'provider', providerId: 'glm', protocol: 'anthropic', model: 'glm-4.7' },
       }),
     ).toEqual({ kind: 'same-protocol' })
 
@@ -94,66 +428,58 @@ describe('agent-providers 共享规则', () => {
       classifyProviderSwitch({
         harnessId: 'claude-code',
         hasTurns: true,
+        current: { kind: 'official' },
+        next: {
+          kind: 'provider',
+          providerId: 'deepseek',
+          protocol: 'chat',
+          model: 'deepseek-chat',
+        },
+      }),
+    ).toEqual({ kind: 'same-protocol' })
+  })
+
+  it('only requires an agent handoff when switching back to the official subscription', () => {
+    expect(
+      classifyProviderSwitch({
+        harnessId: 'claude-code',
+        hasTurns: true,
         current: {
           kind: 'provider',
           providerId: 'deepseek',
-          protocol: 'anthropic',
-          model: 'deepseek-reasoner',
+          protocol: 'chat',
+          model: 'deepseek-chat',
         },
-        next: { kind: 'provider', providerId: 'glm', protocol: 'anthropic', model: 'glm-4.7' },
-        currentHasReasoning: true,
+        next: { kind: 'official' },
       }),
-    ).toEqual({ kind: 'handoff', reason: 'thinking-format' })
+    ).toEqual({ kind: 'handoff', reason: 'official-boundary' })
+
+    expect(
+      classifyProviderSwitch({
+        harnessId: 'codex',
+        hasTurns: true,
+        current: {
+          kind: 'provider',
+          providerId: 'deepseek',
+          protocol: 'chat',
+          model: 'deepseek-chat',
+        },
+        next: { kind: 'official' },
+      }),
+    ).toEqual({ kind: 'handoff', reason: 'official-boundary' })
 
     expect(
       classifyProviderSwitch({
         harnessId: 'opencode',
         hasTurns: true,
-        current: { kind: 'provider', providerId: 'a', protocol: 'anthropic', model: 'm1' },
-        next: { kind: 'provider', providerId: 'b', protocol: 'chat', model: 'm2' },
+        current: {
+          kind: 'provider',
+          providerId: 'deepseek',
+          protocol: 'chat',
+          model: 'deepseek-chat',
+        },
+        next: { kind: 'official' },
       }),
-    ).toEqual({ kind: 'handoff', reason: 'protocol' })
-  })
-
-  it('正确编解码模型菜单中的服务商模型标识', () => {
-    const encoded = encodeProviderModelChoice('my_proxy-1', 'anthropic/claude-sonnet-4-5')
-    expect(decodeProviderModelChoice(encoded)).toEqual({
-      providerId: 'my_proxy-1',
-      modelId: 'anthropic/claude-sonnet-4-5',
-    })
-    expect(decodeProviderModelChoice('claude-sonnet-4-5')).toBeNull()
-    expect(decodeProviderModelChoice('kettu-provider:/model')).toBeNull()
-  })
-
-  it('格式化上下文窗口、余额与不可达状态', () => {
-    expect(formatContextTokens(128_000)).toBe('128K')
-    expect(formatContextTokens(1_000_000)).toBe('1M')
-    expect(formatContextTokens(0)).toBe('')
-    expect(
-      formatProviderBalance({
-        total: 82.4,
-        currency: 'CNY',
-        fetchedAt: Date.now(),
-        error: null,
-      }),
-    ).toBe('¥82.40')
-    expect(
-      formatProviderBalance({
-        total: 12.5,
-        currency: 'USD',
-        fetchedAt: Date.now(),
-        error: null,
-      }),
-    ).toBe('$12.50')
-    expect(
-      isProviderUnreachable({
-        status: { state: 'unreachable', checkedAt: 1, latencyMs: null, error: 'refused' },
-      }),
-    ).toBe(true)
-    expect(
-      isProviderUnreachable({
-        status: { state: 'connected', checkedAt: 1, latencyMs: 12, error: null },
-      }),
-    ).toBe(false)
+    ).toEqual({ kind: 'same-protocol' })
   })
 })

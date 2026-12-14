@@ -66,7 +66,10 @@ async function callSessionMcpTool(
 
 /** 搭建用真实 handleHostBridgeCall 互联的双 AgentHost 测试环境。 */
 async function setupTwoHosts() {
-  const hostB = await startTestHost({ fakeAs: ['claude-code', 'codex'] })
+  const hostB = await startTestHost({
+    fakeAs: ['claude-code', 'codex'],
+    agentEnv: { FAKE_AGENT_EXTRA_MODES: 'bypassPermissions' },
+  })
   hosts.push(hostB)
   const portB = hostB.connect()
   await portB.request('projects.add', { path: hostB.project })
@@ -381,14 +384,57 @@ describe('unified cross-host session dispatch (end-to-end two hosts)', () => {
     })
     expect(stoppedB.isError).toBeUndefined()
 
-    const archivedB = await callSessionMcpTool(
+    // existingB 仍在 Host B 打开视野内，默认允许智能体归档会话时，跨机 archive_session 可直接归档。
+    const archivedExistingB = await callSessionMcpTool(
       hostA,
       originA.id,
       hostA.project,
       'archive_session',
       { host: REMOTE_HOST_ID, id: existingB.id },
     )
+    expect(archivedExistingB.isError).toBeUndefined()
+    const listAfterExistingArchive = await portB.request('sessions.list', {})
+    expect(listAfterExistingArchive.find((s) => s.id === existingB.id)?.archivedAt).not.toBeNull()
+
+    // 跨机归档并取消归档由 Host A 发起的远端派生子会话并验证幂等 (#4647 / #4923)。
+    const archivedB = await callSessionMcpTool(
+      hostA,
+      originA.id,
+      hostA.project,
+      'archive_session',
+      { host: REMOTE_HOST_ID, id: startedData.id },
+    )
     expect(archivedB.isError).toBeUndefined()
+    const listAfterArchive = await portB.request('sessions.list', {})
+    expect(listAfterArchive.find((s) => s.id === startedData.id)?.archivedAt).not.toBeNull()
+
+    const unarchivedB = await callSessionMcpTool(
+      hostA,
+      originA.id,
+      hostA.project,
+      'unarchive_session',
+      { host: REMOTE_HOST_ID, id: startedData.id },
+    )
+    expect(unarchivedB.isError).toBeUndefined()
+    expect(unarchivedB.structuredContent).toEqual({
+      id: startedData.id,
+      unarchived: true,
+    })
+    const listAfterUnarchive = await portB.request('sessions.list', {})
+    expect(listAfterUnarchive.find((s) => s.id === startedData.id)?.archivedAt).toBeNull()
+
+    const unarchivedBAgain = await callSessionMcpTool(
+      hostA,
+      originA.id,
+      hostA.project,
+      'unarchive_session',
+      { host: REMOTE_HOST_ID, id: startedData.id },
+    )
+    expect(unarchivedBAgain.isError).toBeUndefined()
+    expect(unarchivedBAgain.structuredContent).toEqual({
+      id: startedData.id,
+      unarchived: false,
+    })
   })
 
   it('handles sessions.dispatchRemote (#2581) on the host with Full access and reconciles missed reports on reconnect', async () => {

@@ -148,7 +148,27 @@
     "hostOffline": "主机“{{host}}”当前离线，重新连上后自动开始。",
     "hostUnknown": "主机“{{host}}”未与这台电脑配对，请先配对或固定到其他主机。",
     "pin": "切换智能体 / 自定义模型…",
-    "runLocal": "转到本机续跑"
+    "runLocal": "转到本机续跑",
+    "ignoreLimit": "忽略限额继续",
+    "ignoreLimitHint": "为本次工作流跳过本地套餐限额预检，适合账号有额外积分或余额时使用。",
+    "poolEmpty": "本次任务的 Auto 候选池为空。请至少添加一个智能体 + 模型组合，或解除本次任务的候选池限制后继续。",
+    "poolUnavailable": "本次任务的 Auto 候选池中当前没有可用组合：{{summary}}。",
+    "poolPinConflict": "该步骤固定了 {{agent}}（{{model}}），但不在本次任务锁定的 Auto 候选池中。请调整候选池、改选池内模型或切回 Auto。",
+    "poolReviewConflict": "该审查步骤不能复用被审步骤使用的 {{agent}}（{{model}}），且本次任务的 Auto 候选池中没有其他可用组合。",
+    "defaultModel": "默认模型",
+    "poolIssue": {
+      "disabled": "智能体已停用",
+      "removed": "智能体已移除",
+      "harness": "不支持步骤执行",
+      "not_allowed": "未开启 Auto",
+      "model": "模型不可用",
+      "tools": "缺少所需工具",
+      "limit": "已达套餐限额"
+    },
+    "adjustPool": "调整本次候选池…",
+    "applyPool": "应用到本次任务",
+    "useAutoPool": "改用 Auto 候选池",
+    "allowSharedReview": "允许同模型审查"
   },
   "stuckTitle": "{{step}} 卡住了",
   "stuck": {
@@ -162,6 +182,25 @@
     "extendLimit": "允许再退回 1 轮",
     "reopenRound": "重开此轮次",
     "switchModel": "切换模型…"
+  },
+  "circuitBreaker": {
+    "roundsTitle": "已触达全局轮数熔断上限",
+    "durationTitle": "已触达全局时长熔断上限",
+    "roundsBody": "已完成 {{rounds}}/{{limit}} 轮步骤。任务已优雅暂停转「等你处理」，可加轮继续或终止任务。",
+    "durationBody": "持续运行已达 {{elapsed}}（上限 {{limit}} 分钟）。任务已优雅暂停转「等你处理」，可加时继续或终止任务。",
+    "limitsMeta": "当前熔断上限：{{summary}}",
+    "addRoundsLabel": "追加轮数",
+    "addMinutesLabel": "追加分钟",
+    "extendRounds": "加 {{count}} 轮并继续",
+    "extendDuration": "加时 {{count}} 分钟并继续",
+    "removeLimit": "不限上限继续",
+    "cancelTask": "终止任务",
+    "notePlaceholder": "给续跑步骤的补充说明（可选）",
+    "badgeLabel": "全局熔断",
+    "roundsShort": "{{count}} 轮",
+    "durationShort": "{{count}} 分钟",
+    "unlimited": "不限",
+    "pausedBadge": "已熔断暂停"
   },
   "merge": {
     "title": "结束时需求的分支没能合并",
@@ -181,7 +220,9 @@
     "notYet": "已固定，但 {{agent}} 现在还接不了这一步。",
     "host": "主机",
     "thisComputer": "这台电脑",
-    "customModelPlaceholder": "或手填自定义模型 ID（如 xingchiapi/gpt-6.1-sol）…",
+    "permission": "权限模式",
+    "permissionFollow": "跟随工作流",
+    "customModelPlaceholder": "或手填自定义模型 ID…",
     "saveCustom": "保存到常用自定义模型"
   },
   "flow": {
@@ -247,8 +288,21 @@
     "modelAndEffort": "模型与力度",
     "host": "执行主机",
     "roundAndTime": "轮次 / 用时",
+    "permission": "权限模式",
+    "permissionDefault": "智能体默认",
+    "permissionStepOverride": "单步覆盖 · {{mode}}",
+    "permissionHint": "对后续新启动的步骤生效",
     "remoteBanner": "跨主机桥接 · {{host}}",
     "reassign": "改派",
+    "autoPool": {
+      "title": "Auto 候选模型池",
+      "source": {
+        "settings": "沿用设置",
+        "override": "本次覆盖"
+      },
+      "adjust": "调整…",
+      "empty": "候选池为空（未选择模型）"
+    },
     "stepNeedsAction": "此步骤正在等待你的处理或审阅",
     "handleNow": "立即处理",
     "document": "产出文档",
@@ -303,6 +357,12 @@
     "globalLimitDesc": "单条退回分支未单独设置时跟随此上限",
     "globalLimitDecrease": "减少退回上限",
     "globalLimitIncrease": "增加退回上限",
+    "circuitBreakerTitle": "全局防跑飞熔断（可选）",
+    "circuitBreakerDesc": "总轮数或总时长触达上限时暂停转「等你处理」，支持人工加时继续；留空即不限。",
+    "circuitBreakerUnlimited": "不限",
+    "circuitBreakerMaxRounds": "最大总轮数",
+    "circuitBreakerMaxDuration": "最大总时长（分钟）",
+    "circuitBreakerPlaceholder": "不限",
     "addStep": "普通步骤",
     "addStepShort": "步骤",
     "addHuman": "人工决策",

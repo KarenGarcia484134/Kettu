@@ -2,7 +2,17 @@
 // Your page, one 3-column card everywhere, Discover organized by purpose with search counts and
 // Workflows intro.
 
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import {
   Add01Icon,
   ArrowDown01Icon,
@@ -18,7 +28,8 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { BundlePlan } from '@shared/market-community'
-import type { PublishKind } from '@shared/market-publish'
+import type { PublishableKind } from '@shared/market-publish'
+import { PROTOCOL_BRIDGE_PLUGIN_ID } from '@shared/native-plugins'
 import { Dropdown, EmptyState, Icon, SearchField } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { toast } from '@renderer/components/ui/toast'
@@ -64,11 +75,14 @@ import { QuietNote, SkeletonSection } from './rows'
 import { addWorkflowFromFile, retryWorkflows, useWorkflows } from './workflow-actions'
 import { AddWorkflowDialog } from './workflows'
 
+const loadInstalledView = () => import('./installed')
+const loadPublishedView = () => import('./published')
+
 const InstalledView = lazy(() =>
-  import('./installed').then((module) => ({ default: module.InstalledView })),
+  loadInstalledView().then((module) => ({ default: module.InstalledView })),
 )
 const PublishedView = lazy(() =>
-  import('./published').then((module) => ({ default: module.PublishedView })),
+  loadPublishedView().then((module) => ({ default: module.PublishedView })),
 )
 const McpAddDialog = lazy(() =>
   import('./mcp-review').then((module) => ({ default: module.McpAddDialog })),
@@ -95,10 +109,17 @@ const AddFromLocalChooserDialog = lazy(() =>
   import('./add-dialogs').then((module) => ({ default: module.AddFromLocalChooserDialog })),
 )
 
-const DISCOVER_KINDS: readonly DiscoverKind[] = ['all', 'plugins', 'skills', 'mcp', 'workflow']
+const DISCOVER_KINDS: readonly DiscoverKind[] = [
+  'all',
+  'plugins',
+  'skills',
+  'mcp',
+  'workflow',
+  'themes',
+]
 const SEARCH_DELAY_MS = 260
 
-const tabToPublishKind = (tab: MarketplaceTab): PublishKind | null =>
+const tabToPublishKind = (tab: MarketplaceTab): PublishableKind | null =>
   tab === 'plugins'
     ? 'agent-plugin'
     : tab === 'skills'
@@ -107,7 +128,9 @@ const tabToPublishKind = (tab: MarketplaceTab): PublishKind | null =>
         ? 'mcp-server'
         : tab === 'workflow'
           ? 'workflow'
-          : null
+          : tab === 'themes'
+            ? 'theme'
+            : null
 
 function communityScopeFor(tab: MarketplaceTab, query: string): CommunityScope {
   const kind = tabToPublishKind(tab)
@@ -128,7 +151,11 @@ function useDiscoverSources(): DiscoverSources {
   const workflowsPending = !workflowsLoaded
   const nativeAll = useNativePlugins()
   const nativePlugins = useMemo(
-    () => (hostId === null && !isWeb ? nativeAll.plugins.filter((p) => p.compatible) : []),
+    // The protocol converter installs itself when a provider needs it, so it is never offered.
+    () =>
+      hostId === null && !isWeb
+        ? nativeAll.plugins.filter((p) => p.compatible && p.id !== PROTOCOL_BRIDGE_PLUGIN_ID)
+        : [],
     [hostId, nativeAll.plugins],
   )
   const communityPages = useMarketplaceStore((s) => s.communityPages)
@@ -246,7 +273,44 @@ export function Directory({
   const space: MarketSpace =
     tab === 'installed' ? 'installed' : tab === 'published' ? 'you' : 'discover'
   const discoverKind: DiscoverKind =
-    tab === 'plugins' || tab === 'skills' || tab === 'mcp' || tab === 'workflow' ? tab : 'all'
+    tab === 'plugins' || tab === 'skills' || tab === 'mcp' || tab === 'workflow' || tab === 'themes'
+      ? tab
+      : 'all'
+
+  const prefetchInstalled = useCallback(() => {
+    void loadInstalledView()
+  }, [])
+  const prefetchYou = useCallback(() => {
+    void loadPublishedView()
+  }, [])
+
+  // Prefetch the Installed and Published bundles while idle to avoid skeleton flashes on first switch.
+  useEffect(() => {
+    const prefetch = () => {
+      void loadInstalledView()
+      void loadPublishedView()
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(prefetch, { timeout: 600 })
+      return () => window.cancelIdleCallback(id)
+    }
+    const timer = window.setTimeout(prefetch, 150)
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  // Animate the stage only when switching between spaces, not on initial mount or history back.
+  const stageRef = useRef<HTMLDivElement>(null)
+  const prevSpaceRef = useRef<MarketSpace>(space)
+  useLayoutEffect(() => {
+    const prev = prevSpaceRef.current
+    prevSpaceRef.current = space
+    if (prev === space) return
+    const el = stageRef.current
+    if (!el) return
+    el.classList.remove('mx-space-panel--enter')
+    void el.offsetWidth
+    el.classList.add('mx-space-panel--enter')
+  }, [space])
 
   const q = query.trim()
   const [filter, setFilter] = useState(q)
@@ -410,36 +474,43 @@ export function Directory({
   return (
     <div className="ui-as-integrations k-mkt mx">
       <MarketAway>
-        <MarketShellHeader space={space} end={barEnd} />
+        <MarketShellHeader
+          space={space}
+          end={barEnd}
+          onPrefetchInstalled={prefetchInstalled}
+          onPrefetchYou={prefetchYou}
+        />
 
-        {space === 'you' ? (
-          <div key="you">
-            <Suspense fallback={<SkeletonSection />}>
-              <PublishedView query="" />
-            </Suspense>
-          </div>
-        ) : space === 'installed' ? (
-          <div key="installed">
-            <Suspense fallback={<SkeletonSection />}>
-              <InstalledView
-                query=""
-                subtab={subtab}
-                onSubtabChange={(next) => setMarketplaceSubtab(next)}
-                onOpenImport={() => setDialog('import')}
-                onOpenDiscover={() => setMarketplaceTab('all')}
-              />
-            </Suspense>
-          </div>
-        ) : (
-          <DiscoverBody
-            kind={discoverKind}
-            query={filter}
-            registry={registry}
-            expandedSectionId={expandedSectionId}
-            onExpandSection={onExpandSection}
-            manualAddItems={manualAddItems}
-          />
-        )}
+        <div ref={stageRef} className="mx-space-panel">
+          {space === 'you' ? (
+            <div key="you">
+              <Suspense fallback={<SkeletonSection />}>
+                <PublishedView query="" />
+              </Suspense>
+            </div>
+          ) : space === 'installed' ? (
+            <div key="installed">
+              <Suspense fallback={<SkeletonSection />}>
+                <InstalledView
+                  query=""
+                  subtab={subtab}
+                  onSubtabChange={(next) => setMarketplaceSubtab(next)}
+                  onOpenImport={() => setDialog('import')}
+                  onOpenDiscover={() => setMarketplaceTab('all')}
+                />
+              </Suspense>
+            </div>
+          ) : (
+            <DiscoverBody
+              kind={discoverKind}
+              query={filter}
+              registry={registry}
+              expandedSectionId={expandedSectionId}
+              onExpandSection={onExpandSection}
+              manualAddItems={manualAddItems}
+            />
+          )}
+        </div>
 
         {dialog === 'github' && (
           <Suspense fallback={null}>
@@ -462,6 +533,7 @@ export function Directory({
               onPickPluginFolder={() => void addPluginFolder()}
               onPickWorkflowFile={() => addWorkflowFromFile(scope)}
               onPickMcpbFile={() => void pickLocalMcpbFile()}
+              onPickTheme={() => setMarketplaceTab('installed', 'themes')}
             />
           </Suspense>
         )}
@@ -621,7 +693,13 @@ function DiscoverBody({
           </div>
           <div className="mx-grid">
             {expandedSection.entries.map((entry) => (
-              <DiscoverCard key={entry.key} entry={entry} tab={kind} hideKind={kind !== 'all'} />
+              <DiscoverCard
+                key={entry.key}
+                entry={entry}
+                tab={kind}
+                hideKind={kind !== 'all'}
+                themeCard={kind === 'themes' ? 'rich' : 'compact'}
+              />
             ))}
           </div>
           {expandedSection.hasMorePages && expandedSection.communityScope && (
@@ -659,7 +737,9 @@ function DiscoverBody({
                       ? t('empty.pluginsTitle')
                       : kind === 'workflow'
                         ? t('page.tabs.workflow')
-                        : t('catalog.emptyTitle')
+                        : kind === 'themes'
+                          ? t('empty.themesTitle')
+                          : t('catalog.emptyTitle')
                 }
                 text={
                   kind === 'skills'
@@ -668,7 +748,20 @@ function DiscoverBody({
                       ? t(isWeb ? 'empty.pluginsWeb' : 'empty.plugins')
                       : kind === 'workflow'
                         ? t('workflow.communityEmpty')
-                        : t('catalog.emptyText')
+                        : kind === 'themes'
+                          ? t('empty.themes')
+                          : t('catalog.emptyText')
+                }
+                action={
+                  kind === 'themes' ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setMarketplaceTab('installed', 'themes')}
+                    >
+                      {t('themes.manageInstalled')}
+                    </Button>
+                  ) : undefined
                 }
               />
             </div>
@@ -732,10 +825,18 @@ function DiscoverSection({
 
       <div className="mx-grid">
         {shown.map((entry) => (
-          <DiscoverCard key={entry.key} entry={entry} tab={kind} hideKind={kind !== 'all'} />
+          <DiscoverCard
+            key={entry.key}
+            entry={entry}
+            tab={kind}
+            hideKind={kind !== 'all'}
+            themeCard={kind === 'themes' ? 'rich' : 'compact'}
+          />
         ))}
         {shown.length === 0 &&
-          Array.from({ length: section.pending }, (_, i) => <MarketCardSkeleton key={i} />)}
+          Array.from({ length: section.pending }, (_, i) => (
+            <MarketCardSkeleton key={i} variant={kind === 'themes' ? 'rich' : 'compact'} />
+          ))}
       </div>
 
       {!limit && section.hasMorePages && section.communityScope && (
@@ -779,13 +880,19 @@ function SearchResultsView({
       {entries.length > 0 ? (
         <div className="mx-grid">
           {entries.map((entry) => (
-            <DiscoverCard key={entry.key} entry={entry} tab={kind} hideKind={kind !== 'all'} />
+            <DiscoverCard
+              key={entry.key}
+              entry={entry}
+              tab={kind}
+              hideKind={kind !== 'all'}
+              themeCard={kind === 'themes' ? 'rich' : 'compact'}
+            />
           ))}
         </div>
       ) : buckets.pending ? (
         <div className="mx-grid">
           {Array.from({ length: 6 }, (_, i) => (
-            <MarketCardSkeleton key={i} />
+            <MarketCardSkeleton key={i} variant={kind === 'themes' ? 'rich' : 'compact'} />
           ))}
         </div>
       ) : (

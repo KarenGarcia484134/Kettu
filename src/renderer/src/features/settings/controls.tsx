@@ -326,6 +326,7 @@ export function SettingSelect<T extends string>({
   options,
   onChange,
   disabled,
+  placeholder,
   className,
   fullWidth,
   align,
@@ -339,12 +340,15 @@ export function SettingSelect<T extends string>({
     /** Quiet inline badge shown next to the chosen value on the trigger (such as a version). */
     meta?: string
     hint?: string
+    divider?: boolean
     disabled?: boolean
     /** Red, for a choice that removes a safeguard, as Full access does. */
     danger?: boolean
   }[]
   onChange: (value: T) => void
   disabled?: boolean
+  /** 当前值未匹配到任何选项时展示的占位提示文案。 */
+  placeholder?: string
   className?: string
   /** Matches the popover menu width to the full-width trigger and aligns it to the start edge. */
   fullWidth?: boolean
@@ -352,6 +356,7 @@ export function SettingSelect<T extends string>({
   align?: 'start' | 'end'
 }) {
   const chosen = options.find((o) => o.value === value)
+  const isPlaceholder = !chosen && Boolean(placeholder)
   const isFull = fullWidth || !!className?.split(/\s+/).includes('k-select--full')
   return (
     <>
@@ -362,6 +367,7 @@ export function SettingSelect<T extends string>({
           label: o.label,
           logo: o.icon,
           description: o.hint,
+          divider: o.divider,
           checked: o.value === value,
           danger: o.danger,
           disabled: o.disabled,
@@ -381,9 +387,10 @@ export function SettingSelect<T extends string>({
           >
             <SelectFace
               mark={chosen?.icon}
-              value={chosen?.label ?? ''}
+              value={chosen?.label ?? placeholder ?? ''}
               meta={chosen?.meta}
               danger={chosen?.danger}
+              placeholder={isPlaceholder}
               chevrons={isFull}
             />
           </button>
@@ -402,12 +409,15 @@ export function SelectFace({
   value,
   meta,
   danger,
+  placeholder,
   chevrons,
 }: {
   mark?: ReactNode
   value: string
   meta?: string
   danger?: boolean
+  /** 仅展示未选占位提示文案时使用较浅文字色。 */
+  placeholder?: boolean
   /** Double up/down arrows for full-width dialog selects. */
   chevrons?: boolean
 }) {
@@ -415,7 +425,15 @@ export function SelectFace({
     <>
       <SecurityStyles />
       {mark && <span className="k-select__lead">{mark}</span>}
-      <span className={cn('k-select__value', danger && 'text-danger')}>{value}</span>
+      <span
+        className={cn(
+          'k-select__value',
+          danger && 'text-danger',
+          placeholder && 'k-select__value--placeholder',
+        )}
+      >
+        {value}
+      </span>
       {meta && <span className="k-select__meta">{meta}</span>}
       <Icon icon={chevrons ? UnfoldMoreIcon : ArrowDown01Icon} size={14} />
     </>

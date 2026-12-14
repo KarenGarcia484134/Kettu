@@ -22,9 +22,11 @@ import {
   type CommunityStanding,
 } from '@shared/market-community'
 import { compareVersions } from '@shared/market-publish'
+import { BUILTIN_THEME_ID } from '@shared/themes'
 import { basename } from '@renderer/lib/format'
 import { currentLocale } from '@renderer/lib/i18n'
 import type { HostScope } from '@renderer/stores/host-scope'
+import { useThemesStore } from '@renderer/stores/themes'
 import { workflowsKey, useWorkflowsStore } from '@renderer/stores/workflows'
 import { workflowName } from './workflow-model'
 import { publishedStore } from '@renderer/stores/market-published'
@@ -96,21 +98,7 @@ export function fromKept(server: MarketServer): Listing {
   }
 }
 
-/**
- * A path with the home folder as `~`, for showing only. The renderer is not told the home folder,
- * so this knows the usual places of macOS, Linux and Windows.
- */
-export function homeShort(path: string): string {
-  return path.replace(
-    /^(\/Users\/[^/]+|\/home\/[^/]+|\/root|[A-Za-z]:\\Users\\[^\\]+)(?=[\\/]|$)/,
-    '~',
-  )
-}
-
-/** The folder a file or folder is in, by either separator. */
-export function parentPath(path: string): string {
-  return path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')))
-}
+export { homeShort, parentPath } from '@shared/marketplace-import'
 
 /** The catalog's entry for a server, from its sections or the last search. */
 export function catalogEntry(scope: HostScope, id: string): CatalogServer | null {
@@ -139,11 +127,12 @@ export type ItemRef =
   | { kind: 'mcp'; id: string }
   | { kind: 'skill'; id: string }
   | { kind: 'workflow'; id: string }
+  | { kind: 'theme'; id: string }
   | { kind: 'community'; id: string }
 
 /**
  * The `item` of a listing's view: `plugin:<id>` for an installed Kettu plugin, `mcp:<id>`,
- * `skill:<id>`, `workflow:<id>` or `community:<listing>`.
+ * `skill:<id>`, `workflow:<id>`, `theme:<id>` or `community:<listing>`.
  */
 export function itemKey(ref: ItemRef): string {
   return `${ref.kind}:${ref.id}`
@@ -159,6 +148,7 @@ export function parseItem(key: string): ItemRef | null {
     kind === 'mcp' ||
     kind === 'skill' ||
     kind === 'workflow' ||
+    kind === 'theme' ||
     kind === 'community'
   ) {
     return { kind, id: rest }
@@ -172,6 +162,13 @@ export function listingTitle(scope: HostScope, key: string): string | null {
   if (own !== undefined) return own
   const ref = parseItem(key)
   if (!ref) return null
+  if (ref.kind === 'theme') {
+    if (ref.id === BUILTIN_THEME_ID) return 'Kettu'
+    return (
+      useThemesStore.getState().state.installed.find((item) => item.id === ref.id)?.theme.name ??
+      null
+    )
+  }
   if (ref.kind === 'plugin') {
     const plugin = scope.useMarketplaceStore.getState().plugins?.find((p) => p.id === ref.id)
     return plugin ? pluginTitle(plugin.contents, currentLocale()) : null

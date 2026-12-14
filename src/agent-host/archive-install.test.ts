@@ -1,220 +1,129 @@
-import { createHash } from 'node:crypto'
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
-import { createServer, type Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
+import JSZip from 'jszip'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  installArchive,
-  listArchiveInstalls,
-  removeStaleArchives,
-  type InstalledArchive,
-} from './archive-install'
-import { detectAgent, type AgentDefinition, type DetectContext } from './catalog'
-import { orderInstalls, type VersionChoice } from './harness-versions'
-import { tempFolder } from './testing/temp'
+import { extractArchive, normalizeArchiveEntry } from './archive-install'
 
-const PROGRAM = '#!/bin/sh\necho tool\n'
-const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex')
+const dirs: string[] = []
 
-let server: Server | null = null
-
-afterEach(async () => {
-  await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()))
-  server = null
-})
-
-/** Serves `body` as the program a registry entry names. */
-async function serve(body: string): Promise<string> {
-  server = createServer((_request, response) => {
-    response.writeHead(200, { 'content-type': 'application/octet-stream' })
-    response.end(body)
-  })
-  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
-  return `http://127.0.0.1:${(server!.address() as AddressInfo).port}/tool`
-}
-
-/** An archive install as Kettu records it, written straight to disk. */
-async function installed(root: string, version: string, installedAt: number): Promise<string> {
-  const dir = path.join(root, 'harn', version)
-  await mkdir(dir, { recursive: true })
-  await writeFile(path.join(dir, 'tool'), PROGRAM, { mode: 0o755 })
-  const record = { version, url: 'https://example.com/tool', sha256: sha256(PROGRAM) }
-  await writeFile(
-    path.join(dir, 'installed.json'),
-    JSON.stringify({ ...record, cmd: './tool', installedAt }),
-  )
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-archive-install-'))
+  dirs.push(dir)
   return dir
 }
 
-const archive = (version: string, installedAt: number): InstalledArchive => ({
-  version,
-  dir: `/kettu/harnesses/harn/${version}`,
-  url: 'https://example.com/tool',
-  sha256: 'ab'.repeat(32),
-  cmd: './tool',
-  args: [],
-  installedAt,
-})
-
-describe('an update from a registry archive', () => {
-  it('installs beside the current version, which a start runs once it is wanted', async () => {
-    const root = await tempFolder('kettu-archive-')
-    await installed(root, '1.0.0', 1)
-    const url = await serve(PROGRAM)
-    const update = await installArchive({
-      root,
-      agentId: 'harn',
-      version: '1.1.0',
-      url,
-      sha256: sha256(PROGRAM),
-      cmd: './tool',
-      bare: true,
-      platform: process.platform,
-      env: {},
-      timeoutMs: 10_000,
-    })
-    expect(update.version).toBe('1.1.0')
-    const installs = await listArchiveInstalls(root, 'harn')
-    expect(installs.map((install) => install.version).sort()).toEqual(['1.0.0', '1.1.0'])
-    expect(orderInstalls(installs, { wanted: '1.1.0', ran: '1.0.0' }).runs[0]?.version).toBe(
-      '1.1.0',
-    )
-  })
-
-  it('installs nothing when the download does not match the hash, and the current one stays', async () => {
-    const root = await tempFolder('kettu-archive-')
-    const current = await installed(root, '1.0.0', 1)
-    const before = await readFile(path.join(current, 'installed.json'), 'utf8')
-    const url = await serve('#!/bin/sh\necho tampered\n')
-    await expect(
-      installArchive({
-        root,
-        agentId: 'harn',
-        version: '1.1.0',
-        url,
-        sha256: sha256(PROGRAM),
-        cmd: './tool',
-        bare: true,
-        platform: process.platform,
-        env: {},
-        timeoutMs: 10_000,
-      }),
-    ).rejects.toThrow(/does not match its SHA-256/)
-    expect(await readdir(path.join(root, 'harn'))).toEqual(['1.0.0'])
-    expect(await readFile(path.join(current, 'installed.json'), 'utf8')).toBe(before)
-  })
-})
-
-describe('the archive install a start runs', () => {
-  const versions = (installs: InstalledArchive[], choice: VersionChoice): string[] =>
-    orderInstalls(installs, choice).runs.map((install) => install.version)
-
-  it('is the version wanted, then the one that ran, then the newest', () => {
-    const installs = [archive('1.2.0', 1), archive('0.9.0', 2), archive('1.0.0', 3)]
-    expect(versions(installs, { wanted: '1.0.0', ran: '0.9.0' })).toEqual([
-      '1.0.0',
-      '0.9.0',
-      '1.2.0',
-    ])
-    expect(versions(installs, { wanted: '2.0.0', ran: '0.9.0' })[0]).toBe('0.9.0')
-    const again = { ...archive('1.0.0', 9), dir: '/kettu/harnesses/harn/again' }
-    expect(orderInstalls([...installs, again], { wanted: '1.0.0' }).runs[0]?.dir).toBe(again.dir)
-  })
-
-  it('follows a downgrade to an older version that is installed', () => {
-    const installs = [archive('1.0.0', 1), archive('1.1.0', 2)]
-    expect(versions(installs, { wanted: '1.0.0', ran: '1.1.0' })[0]).toBe('1.0.0')
-  })
-
-  it('never runs a version that failed to start, or one below the catalog minimum', () => {
-    const installs = [archive('0.9.0', 1), archive('1.0.0', 2), archive('1.1.0', 3)]
-    expect(versions(installs, { wanted: '1.1.0', failed: '1.1.0', ran: '1.0.0' })).toEqual([
-      '1.0.0',
-      '0.9.0',
-    ])
-    expect(versions(installs, { wanted: '1.1.0', minimum: '1.0.0' })).toEqual(['1.1.0', '1.0.0'])
-  })
-
-  it('runs a vendor release from the bundled version up, the newest first', () => {
-    const installs = [archive('1.2.0', 1), archive('0.9.0', 2), archive('1.0.0', 3)]
-    const { runs, below } = orderInstalls(installs, { wanted: '1.0.0', floor: true })
-    expect(runs.map((install) => install.version)).toEqual(['1.2.0', '1.0.0'])
-    expect(below?.version).toBe('0.9.0')
-  })
-
-  const def: AgentDefinition = {
-    id: 'harn',
-    name: 'Harn',
-    registryId: 'harn',
-    launch: { kind: 'binary', command: 'harn', args: ['serve', 'acp'] },
-    install: { hint: 'detect.hint.archive', url: 'https://harnlang.com' },
-    installs: { archive: {} },
+/** Sets every central directory entry's external file attributes in a zip buffer. */
+function withExternalFileAttributes(zipBuffer: Buffer, attributes: number): Buffer {
+  const buf = Buffer.from(zipBuffer)
+  const eocdOffset = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
+  if (eocdOffset < 0) throw new Error('missing end of central directory record')
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16)
+  const cdSize = buf.readUInt32LE(eocdOffset + 12)
+  let offset = cdOffset
+  while (offset < cdOffset + cdSize) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error(`unexpected central directory signature at ${offset}`)
+    }
+    buf.writeUInt32LE(attributes, offset + 38)
+    const nameLen = buf.readUInt16LE(offset + 28)
+    const extraLen = buf.readUInt16LE(offset + 30)
+    const commentLen = buf.readUInt16LE(offset + 32)
+    offset += 46 + nameLen + extraLen + commentLen
   }
+  return buf
+}
 
-  const context = (
-    installs: InstalledArchive[],
-    executable: (file: string) => boolean,
-  ): DetectContext => ({
-    platform: 'linux',
-    env: { PATH: '/usr/bin' },
-    nodeRuntime: { command: '/usr/bin/node', env: {} },
-    binaryOverride: null,
-    node: { nodeVersion: null, npmPath: null, nodePath: null },
-    adaptersDir: '/kettu/harnesses',
-    versions: { wanted: '1.1.0', ran: '1.0.0' },
-    isExecutable: async (file) => executable(file),
-    installedArchives: async () => installs,
-  })
+afterEach(async () => {
+  while (dirs.length > 0) {
+    const dir = dirs.pop()!
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
 
-  it('runs the wanted version Kettu installed, and names the release it runs', async () => {
-    const installs = [archive('1.0.0', 1), archive('1.1.0', 2)]
-    const found = await detectAgent(
-      def,
-      context(installs, (file) => file.includes('/harn/')),
-    )
-    expect(found).toMatchObject({
-      state: 'available',
-      spec: { command: '/kettu/harnesses/harn/1.1.0/tool', version: '1.1.0' },
-      release: { version: '1.1.0', dir: '/kettu/harnesses/harn/1.1.0' },
+describe('normalizeArchiveEntry', () => {
+  it('reclassifies file entries with a trailing separator as directories', () => {
+    expect(
+      normalizeArchiveEntry({
+        path: 'dist-package/node_modules/',
+        type: 'file',
+        mode: 0o644,
+      }),
+    ).toEqual({
+      path: 'dist-package/node_modules',
+      type: 'directory',
+      mode: 0o755,
+    })
+
+    expect(
+      normalizeArchiveEntry({
+        path: 'dist-package\\node_modules\\',
+        type: 'file',
+        mode: 0o750,
+      }),
+    ).toEqual({
+      path: 'dist-package\\node_modules',
+      type: 'directory',
+      mode: 0o750,
     })
   })
 
-  it('runs the version before when the update cannot run', async () => {
-    const installs = [archive('1.0.0', 1), archive('1.1.0', 2)]
-    const found = await detectAgent(
-      def,
-      context(installs, (file) => file.includes('/1.0.0/')),
-    )
-    expect(found).toMatchObject({ release: { version: '1.0.0' } })
-  })
+  it('leaves regular files, directories, and symlinks unchanged', () => {
+    const file = { path: 'dist-package/cursor-agent.cmd', type: 'file' as const, mode: 0o644 }
+    const dir = { path: 'dist-package/', type: 'directory' as const, mode: 0o755 }
+    const symlink = { path: 'dist-package/link/', type: 'symlink' as const, mode: 0o777 }
 
-  it('names no release when the user program on PATH runs', async () => {
-    const installs = [archive('1.0.0', 1)]
-    const found = await detectAgent(
-      def,
-      context(installs, (file) => file === '/usr/bin/harn'),
-    )
-    expect(found).toMatchObject({ state: 'available', spec: { command: '/usr/bin/harn' } })
-    expect(found).not.toHaveProperty('release')
+    expect(normalizeArchiveEntry(file)).toBe(file)
+    expect(normalizeArchiveEntry(dir)).toBe(dir)
+    expect(normalizeArchiveEntry(symlink)).toBe(symlink)
   })
 })
 
-describe('the archive installs an update replaces', () => {
-  it('keeps the one before the version that runs to fall back to, and removes the older', async () => {
-    const root = await tempFolder('kettu-archive-')
-    await installed(root, '0.9.0', 1)
-    await installed(root, '1.0.0', 2)
-    const keep = await installed(root, '1.1.0', 3)
-    await installed(root, '1.2.0', 4)
-    await mkdir(path.join(root, 'harn', '.extensions'))
-    const [current] = (await listArchiveInstalls(root, 'harn')).filter((i) => i.dir === keep)
-    expect(await removeStaleArchives(root, 'harn', current!)).toEqual(['0.9.0'])
-    expect((await readdir(path.join(root, 'harn'))).sort()).toEqual([
-      '.extensions',
-      '1.0.0',
-      '1.1.0',
-      '1.2.0',
-    ])
+describe('extractArchive', () => {
+  it('extracts zip directory entries that have zero external file attributes', async () => {
+    const zip = new JSZip()
+    zip.file('dist-package/node_modules/', null, { dir: true })
+    zip.file('dist-package/node_modules/empty-dir/', null, { dir: true })
+    zip.file('dist-package/node_modules/pkg/index.js', 'module.exports = 1\n')
+    zip.file('dist-package/cursor-agent.cmd', '@echo off\r\n')
+    const raw = await zip.generateAsync({ type: 'nodebuffer' })
+
+    const dir = await tempDir()
+    const archive = path.join(dir, 'agent-cli-package.zip')
+    const out = path.join(dir, 'out')
+    await writeFile(archive, withExternalFileAttributes(raw, 0))
+
+    await extractArchive(archive, out)
+
+    expect((await stat(path.join(out, 'dist-package', 'node_modules'))).isDirectory()).toBe(true)
+    expect(
+      (await stat(path.join(out, 'dist-package', 'node_modules', 'empty-dir'))).isDirectory(),
+    ).toBe(true)
+    expect(
+      await readFile(path.join(out, 'dist-package', 'node_modules', 'pkg', 'index.js'), 'utf8'),
+    ).toBe('module.exports = 1\n')
+    expect(await readFile(path.join(out, 'dist-package', 'cursor-agent.cmd'), 'utf8')).toBe(
+      '@echo off\r\n',
+    )
+  })
+
+  it('extracts zip directory entries with extra DOS attribute bits set', async () => {
+    const zip = new JSZip()
+    zip.file('dist-package/node_modules/', null, { dir: true })
+    zip.file('dist-package/node_modules/pkg/index.js', 'ok\n')
+    const raw = await zip.generateAsync({ type: 'nodebuffer' })
+
+    const dir = await tempDir()
+    const archive = path.join(dir, 'dos-attrs.zip')
+    const out = path.join(dir, 'out')
+    // DOS directory (0x10) + archive (0x20) = 0x30.
+    await writeFile(archive, withExternalFileAttributes(raw, 0x30))
+
+    await extractArchive(archive, out)
+
+    expect((await stat(path.join(out, 'dist-package', 'node_modules'))).isDirectory()).toBe(true)
+    expect(
+      await readFile(path.join(out, 'dist-package', 'node_modules', 'pkg', 'index.js'), 'utf8'),
+    ).toBe('ok\n')
   })
 })

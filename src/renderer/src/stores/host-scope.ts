@@ -6,11 +6,12 @@
 import { createContext, useContext } from 'react'
 import { create, type StoreApi, type UseBoundStore } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
-import type { HostEvent } from '@shared/agent-host'
+import type { AgentStatus, HostEvent } from '@shared/agent-host'
 import type { ComputerUseStatus } from '@shared/computer-use'
 import type { GitTools } from '@shared/git'
 import type { AppInfo, KettuApi } from '@shared/ipc'
 import type { Platform } from '@shared/platform'
+import { normalizeDeviceName } from '@shared/remote/device'
 import {
   hostSettingsPart,
   isHostAdminEvent,
@@ -31,16 +32,18 @@ import { parseDiscoveryEvent } from '@shared/remote/discovery'
 import {
   applyListEdit,
   DEFAULT_SETTINGS,
+  normalizeNewSessionWorkspace,
+  type NewSessionWorkspace,
   type SettingsFile,
   type SettingsPatch,
 } from '@shared/settings'
-import type { AgentId, HarnessId } from '@shared/thread'
+import { sortAgentIds, type AgentId, type HarnessId } from '@shared/thread'
 import type { UsageStatus } from '@shared/usage'
 import { copyPath } from '@renderer/lib/copy-path'
 import { host, hostAt, type HostRequest } from '@renderer/lib/host'
 import { folderOf, homeStart } from '@renderer/web/host-path'
 import { askHostPath, type HostPathPurpose } from '@renderer/web/host-path-request'
-import { createAgentsStore, useAgentsStore, type AgentsStoreHook } from './agents'
+import { createAgentsStore, setHostAgents, useAgentsStore, type AgentsStoreHook } from './agents'
 import { useDebugStore } from './debug'
 import { useLocalDiagnosticsStore, type DiagnosticsStore } from './diagnostics'
 import { hostGitOf, loadGitTools, receiveGitTools, useGitStore } from './git'
@@ -58,8 +61,9 @@ import { createMcpStore, useMcpStore, type McpStoreHook } from './mcp'
 import { useRemoteStore, type RemoteStore } from './remote'
 import { useSettingsStore, type SettingsStore } from './settings'
 import { createSharing, localSharing, type Sharing } from './sharing'
-import { receiveSshLeases, receiveSshVault } from './ssh-vault'
+import { receiveSshForwards, receiveSshLeases, receiveSshVault } from './ssh-vault'
 import { receiveProvidersChanged } from './providers'
+import { notifyProjectConfigConsentsChanged } from './project-config-events'
 import { useUsageStore } from './usage'
 import { useWebHostStore } from './web-host'
 
@@ -74,10 +78,10 @@ export interface ScopeApi {
     KettuApi['dialogs'],
     | 'chooseAgentFolder'
     | 'chooseMcpbFile'
-    | 'chooseTokenFile'
     | 'chooseAgentBinary'
     | 'chooseShell'
     | 'openProject'
+    | 'chooseScratchRoot'
   >
   /** Shows a file of the host in this computer's file manager, or copies a path it cannot show. */
   showItem(path: string): Promise<void>
@@ -92,6 +96,8 @@ export interface ScopeApi {
     clearVerbose(): Promise<void>
     restartNormally(): Promise<void>
   }
+  /** Lossless local storage scanning and safe cleanup on this host. */
+  storage: KettuApi['storage']
   /** Sets or clears a variable an agent of the host starts with; the value is never read back. */
   setAgentEnv: KettuApi['marketplace']['setAgentEnv']
   /** Host-local Managed SSH Servers vault, shared credentials, import and audit log. */
@@ -187,6 +193,9 @@ export const LOCAL_SCOPE: HostScope = {
       clearVerbose: () => window.kettu.diagnostics.clearVerbose(),
       restartNormally: () => window.kettu.debug.restart(false),
     },
+    get storage() {
+      return window.kettu.storage
+    },
     setAgentEnv: (agentId, variable, value) =>
       window.kettu.marketplace.setAgentEnv(agentId, variable, value),
     get sshVault() {
@@ -217,6 +226,7 @@ interface OtherScope {
   scope: HostScope
   part: UseBoundStore<StoreApi<{ part: HostSettingsPart | null }>>
   remote: UseBoundStore<StoreApi<RemoteStore>>
+  remoteSync: { rev: number }
   usage: UseBoundStore<StoreApi<{ status: UsageStatus | null }>>
   info: UseBoundStore<StoreApi<{ info: HostInfo | null }>>
   diagnostics: UseBoundStore<StoreApi<DiagnosticsStore>>
@@ -228,6 +238,17 @@ const scopes = new Map<string, OtherScope>()
 /** The scope of another host if already initialized, without triggering remote loads during render. */
 export function cachedHostScopeOf(hostId: string): HostScope | null {
   return scopes.get(hostId)?.scope ?? null
+}
+
+/** Pushes fresh remote agent statuses into an already-open HostScope without duplicating global writes. */
+export function syncHostScopeAgents(hostId: string, statuses: AgentStatus[]): void {
+  const other = scopes.get(hostId)
+  if (!other) return
+  other.scope.useAgentsStore.setState({
+    byId: Object.fromEntries(statuses.map((s) => [s.id, s])),
+    order: sortAgentIds(statuses.map((s) => s.id)),
+    loaded: true,
+  })
 }
 
 function ensureScope(hostId: string): OtherScope {
@@ -304,6 +325,14 @@ export function useHostDefaultAgent(hostId: string | null): {
   )
 }
 
+/** Reactive read of a target host's default workspace policy for new project sessions. */
+export function useHostNewSessionWorkspace(hostId: string | null): NewSessionWorkspace {
+  const scope = hostId === null ? LOCAL_SCOPE : hostScope(hostId)
+  return scope.useSettingsStore((s) =>
+    normalizeNewSessionWorkspace(s.settings.git.newSessionWorkspace),
+  )
+}
+
 /** One of another host's events, for its scope, if Settings has shown it. */
 export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent): void {
   const other = scopes.get(hostId)
@@ -359,8 +388,14 @@ export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent
     case 'ssh.leases':
       receiveSshLeases(hostId, event.leases)
       break
+    case 'ssh.forwards':
+      receiveSshForwards(hostId, event.forwards)
+      break
     case 'providers.changed':
       receiveProvidersChanged(hostId)
+      break
+    case 'projectConfig.consentsChanged':
+      notifyProjectConfigConsentsChanged(hostId, event)
       break
   }
 }
@@ -373,8 +408,10 @@ export function hostScopeOpened(hostId: string): void {
 
 function adminEvent(other: OtherScope, event: HostAdminEvent): void {
   if (event.type === 'settings.changed') other.part.setState({ part: event.settings })
-  else if (event.type === 'remote.changed') other.remote.setState({ status: event.status })
-  else if (event.type === 'sharing.changed') {
+  else if (event.type === 'remote.changed') {
+    other.remoteSync.rev += 1
+    other.remote.setState({ status: event.status })
+  } else if (event.type === 'sharing.changed') {
     other.scope.sharing.useSharingStore.setState({ status: event.status })
   } else if (event.type === 'diagnostics.changed') {
     other.diagnostics.setState({ status: event.status })
@@ -422,7 +459,12 @@ async function load(other: OtherScope): Promise<void> {
       }
     }),
     scope.useAgentsStore.getState().refresh(),
-    admin('remote.status').then((status) => other.remote.setState({ status })),
+    (() => {
+      const remoteAt = other.remoteSync.rev
+      return admin('remote.status').then((status) => {
+        if (other.remoteSync.rev === remoteAt) other.remote.setState({ status })
+      })
+    })(),
     scope.request('usage.status', undefined).then((status) => other.usage.setState({ status })),
     scope.loadGitTools(),
   ]
@@ -492,6 +534,7 @@ function createScope(hostId: string): OtherScope {
   const request: HostRequest = (method, params) => hostAt(hostId, method, params)
   const part = create<{ part: HostSettingsPart | null }>()(() => ({ part: null }))
   const remote = create<RemoteStore>()(() => ({ status: null }))
+  const remoteSync = { rev: 0 }
   const usage = create<{ status: UsageStatus | null }>()(() => ({ status: null }))
   const info = create<{ info: HostInfo | null }>()(() => ({ info: null }))
   const diagnostics = create<DiagnosticsStore>()(() => ({ status: null }))
@@ -601,7 +644,49 @@ function createScope(hostId: string): OtherScope {
     offer: () => Promise.resolve(null),
     answerOffer: () => Promise.reject(new Error('Answered on the host itself')),
     onOffer: () => () => {},
-    renameDevice: (id, name) => admin('remote.renameDevice', { id, name }),
+    renameDevice: async (id, name) => {
+      const failed = await admin('remote.renameDevice', { id, name })
+      if (failed === null) {
+        const renamed = normalizeDeviceName(name)
+        const at = ++remoteSync.rev
+        if (renamed) {
+          const current = remote.getState().status
+          if (current) {
+            remote.setState({
+              status: {
+                ...current,
+                devices: current.devices.map((device) =>
+                  device.id === id ? { ...device, name: renamed } : device,
+                ),
+              },
+            })
+          }
+        }
+        void admin('remote.status')
+          .then((status) => {
+            if (remoteSync.rev !== at) return
+            // An older daemon may reply before its remote-host flushes devices.json; preserve the
+            // renamed value until remote.changed delivers the persisted state.
+            if (
+              renamed &&
+              !status.devices.some((device) => device.id === id && device.name === renamed)
+            ) {
+              remote.setState({
+                status: {
+                  ...status,
+                  devices: status.devices.map((device) =>
+                    device.id === id ? { ...device, name: renamed } : device,
+                  ),
+                },
+              })
+              return
+            }
+            remote.setState({ status })
+          })
+          .catch(() => {})
+      }
+      return failed
+    },
     removeDevice: (id) => admin('remote.removeDevice', { id }),
     activity: (id) => admin('remote.activity', { id }),
     reset: () => done(admin('remote.reset')),
@@ -609,35 +694,45 @@ function createScope(hostId: string): OtherScope {
     retryRelay: () => done(admin('remote.retryRelay')),
     measureRelays: () => done(admin('remote.measureRelays')),
     useOwnRelay: (input) => admin('remote.useOwnRelay', input),
-    // 端口隧道与文件收件箱属远程主机只读安全边界，远端仅提供降级只读快照，严禁跨主机改写。
     userForwardsStatus: () =>
-      Promise.resolve({
+      admin('forwards.status').catch(() => ({
         enabled: settings.getState().settings.remote.allowUserForwards,
         activeTunnels: [],
+      })),
+    disconnectAllUserForwards: () => admin('forwards.disconnectAll'),
+    inboxStatus: () =>
+      admin('inbox.status').catch(() => {
+        const inbox = settings.getState().settings.remote.inbox
+        const resolvedDir = inbox.dir?.trim() || '~/Downloads/Kettu Drop'
+        return {
+          resolvedDir,
+          defaultDir: '~/Downloads/Kettu Drop',
+          isCustomDir: inbox.dir !== null && inbox.dir.trim().length > 0,
+          freeBytes: null,
+          requireConfirm: inbox.requireConfirm,
+          minFreeBytes: inbox.minFreeBytes,
+          activeTransfers: 0,
+          recent: [],
+        }
       }),
-    disconnectAllUserForwards: () =>
-      Promise.reject(new Error('Only the host itself can manage port forwarding tunnels')),
-    inboxStatus: () => {
-      const inbox = settings.getState().settings.remote.inbox
-      const resolvedDir = inbox.dir?.trim() || '~/Downloads/Kettu Drop'
-      return Promise.resolve({
-        resolvedDir,
-        defaultDir: '~/Downloads/Kettu Drop',
-        isCustomDir: inbox.dir !== null && inbox.dir.trim().length > 0,
-        freeBytes: null,
-        requireConfirm: inbox.requireConfirm,
-        minFreeBytes: inbox.minFreeBytes,
-        activeTransfers: 0,
-        recent: [],
-      })
-    },
     chooseInboxDir: () =>
-      Promise.reject(new Error('Only the host itself can change the file inbox directory')),
+      Promise.reject(new Error('Native folder picker is only available on the host itself')),
     openInboxDir: () =>
-      Promise.reject(new Error('Only the host itself can open the file inbox directory')),
+      Promise.reject(new Error('Opening file manager is only available on the host itself')),
+    listHostPorts: () => admin('forwards.listPorts').catch(() => []),
+    downloadFile: (input) => window.kettu.remote.downloadFile(input),
+    downloadArchive: (input) => window.kettu.remote.downloadArchive(input),
+    uploadFile: (input) => window.kettu.remote.uploadFile(input),
+    cancelTransfer: (transferId) => window.kettu.remote.cancelTransfer(transferId),
+    openTunnel: (input) => window.kettu.remote.openTunnel(input),
+    closeTunnel: (tunnelId) => window.kettu.remote.closeTunnel(tunnelId),
+    listTunnels: (filterHostId) => window.kettu.remote.listTunnels(filterHostId ?? hostId),
+    discoverPorts: (targetHostId) => window.kettu.remote.discoverPorts(targetHostId ?? hostId),
     onChanged: (listener) => listen('remote.changed', (event) => listener(event.status)),
-    onUserForwardsChanged: () => () => {},
-    onInboxChanged: () => () => {},
+    onUserForwardsChanged: (listener) =>
+      listen('forwards.changed', (event) => listener(event.status)),
+    onInboxChanged: (listener) => listen('inbox.changed', (event) => listener(event.status)),
+    onTransferEvent: (listener) => window.kettu.remote.onTransferEvent(listener),
     onPairing: (listener) => listen('remote.pairing', (event) => listener(event.event)),
   }
   const sharingApi: KettuApi['sharing'] = {
@@ -680,8 +775,8 @@ function createScope(hostId: string): OtherScope {
       dialogs: {
         chooseAgentFolder: () => askPath('agentFolder', null),
         chooseMcpbFile: () => Promise.resolve(null),
-        chooseTokenFile: () => window.kettu.dialogs.chooseTokenFile(),
         openProject: () => askPath('project', null),
+        chooseScratchRoot: (defaultPath = null) => askPath('scratchRoot', defaultPath ?? null),
         chooseAgentBinary: (harnessId: HarnessId) =>
           askPath(
             'agentProgram',
@@ -715,6 +810,10 @@ function createScope(hostId: string): OtherScope {
         clearVerbose: () => done(admin('diagnostics.clearVerbose')),
         restartNormally: () => done(admin('diagnostics.restartNormally')),
       },
+      storage: {
+        scan: () => admin('storage.scan'),
+        clean: (categories) => admin('storage.clean', { categories }),
+      },
       setAgentEnv: (agentId, variable, value) =>
         admin('marketplace.setAgentEnv', { agentId, variable, value }),
       sshVault: {
@@ -731,11 +830,14 @@ function createScope(hostId: string): OtherScope {
           admin('sshVault.importServers', { candidates, options }),
         queryAudit: (query) => admin('sshVault.queryAudit', { query }),
         exportAudit: () => admin('sshVault.exportAudit'),
+        openConfig: () => Promise.resolve(),
         onChanged: (listener) => listen('sshVault.changed', (event) => listener(event.snapshot)),
       },
     },
     useSettingsStore: settings,
-    useAgentsStore: createAgentsStore(request),
+    useAgentsStore: createAgentsStore(request, {
+      onStatuses: (statuses) => setHostAgents(hostId, statuses),
+    }),
     useRemoteStore: remote,
     sharing: createSharing(() => sharingApi),
     useUsageStore: usage,
@@ -748,7 +850,7 @@ function createScope(hostId: string): OtherScope {
     ),
     useMcpStore: createMcpStore(request),
   }
-  return { scope, part, remote, usage, info, diagnostics, adminListeners }
+  return { scope, part, remote, remoteSync, usage, info, diagnostics, adminListeners }
 }
 
 /** Which host Settings' host sections show; null for this computer. */

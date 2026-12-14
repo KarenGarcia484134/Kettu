@@ -11,17 +11,23 @@ export type HostFeature = keyof Pick<
   | 'updates'
   | 'remoteSwitch'
   | 'remotePair'
+  | 'webRemoteAdmin'
   | 'remoteReset'
   | 'thumbnails'
   | 'partThumbnails'
   | 'pinnedModels'
   | 'drives'
   | 'mkdir'
+  | 'folderAttachments'
+  | 'fileAttachments'
   | 'ownRelay'
   | 'computerUse'
   | 'dualRelay'
   | 'relayMeasure'
   | 'diagnostics'
+  | 'remoteDataControl'
+  | 'configSync'
+  | 'storage'
 >
 
 /**

@@ -1,28 +1,34 @@
-import { useMemo, useState, type ReactNode } from 'react'
-import { Activity01Icon } from '@hugeicons/core-free-icons'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
+import { formatActivityWorkflowSummary, summarizeActivityWorkflow } from '@shared/activity-workflow'
 import type { SessionSummary } from '@shared/agent-host'
 import { botChatOfSession } from '@shared/bots'
 import type { TaskSummary } from '@shared/workflow'
-import { Button } from '@renderer/components/ui/button'
+import { archiveSession, unarchiveSession } from '@renderer/app/actions'
+import { toast } from '@renderer/components/ui/toast'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { useBotChannels } from '@renderer/features/bots/bot-page-model'
 import { ChannelMark } from '@renderer/features/bots/channel-mark'
 import { TurnDots } from '@renderer/features/session/turn-dots'
-import { Glyph } from '@renderer/features/shell/glyph'
 import { updateTask } from '@renderer/features/tasks/actions'
-import { errorMessage } from '@renderer/lib/host'
+import { deepActiveElement, eventOriginTarget } from '@renderer/lib/affect-popover'
+import { errorMessage, host } from '@renderer/lib/host'
+import { queryProtectedOverlayLayers } from '@renderer/lib/protected-surface'
 import { useBotsStore } from '@renderer/stores/bots'
+import { useOverlayStore } from '@renderer/stores/overlays'
 import {
   dismissInterruptedSession,
   dismissInterruptedSessions,
   markSessionsRead,
   resumeInterruptedSession,
+  useSessionsStore,
 } from '@renderer/stores/sessions'
+import { useTasksStore } from '@renderer/stores/tasks'
 import { setSidebarView, useViewStore } from '@renderer/stores/view'
 import {
   activityContextText,
+  collectArchivableCompletedTargets,
   collectInterruptedSessionIds,
   collectUnreadSessionIds,
   collectUnreadTaskIds,
@@ -44,13 +50,72 @@ const ACTIVITY_INTERRUPTED_GROUP = 'activity:interrupted'
 const ACTIVITY_RUNNING_GROUP = 'activity:running'
 const ACTIVITY_COMPLETED_GROUP = 'activity:completed'
 
+const OPEN_POPUP_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-haspopup][aria-expanded="true"]'
+
+function isEditableOrInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (
+    target.tagName === 'INPUT' ||
+    target.tagName === 'TEXTAREA' ||
+    target.tagName === 'SELECT' ||
+    target.isContentEditable
+  ) {
+    return true
+  }
+  return target.closest('.cm-editor, .ProseMirror, .xterm') !== null
+}
+
+async function setTaskArchived(taskId: string, archived: boolean): Promise<void> {
+  const view = await host('tasks.update', { taskId, archived })
+  useTasksStore.getState().receive(view, useTasksStore.getState().hosts[taskId] ?? null)
+}
+
 /**
  * Focused sidebar list showing non-archived sessions that need attention, were interrupted by a
- * restart/update/crash, are actively running, or finished in the background with unread replies.
+ * restart/update/crash, are actively running, or completed a run and await archiving.
  */
 export function ActivityView() {
   const { t } = useTranslation('sidebar')
   const { items, showHost, activeIds, activeTaskIds } = useActivitySessions()
+  const [archivingCompleted, setArchivingCompleted] = useState(false)
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey
+      ) {
+        return
+      }
+      const view = useViewStore.getState()
+      if (
+        view.sidebarView !== 'activity' ||
+        view.settings.open ||
+        view.searchOpen ||
+        view.renamingIn !== null ||
+        view.sidebarPeek === 'open'
+      ) {
+        return
+      }
+      if (Object.keys(useOverlayStore.getState().holding).length > 0) return
+      if (isEditableOrInteractiveTarget(eventOriginTarget(event) ?? deepActiveElement())) return
+      if (
+        document.querySelector(OPEN_POPUP_SELECTOR) !== null ||
+        queryProtectedOverlayLayers(OPEN_POPUP_SELECTOR).length > 0
+      ) {
+        return
+      }
+      setSidebarView('projects')
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
   const shownDirectId = useViewStore((s) => {
     if (s.settings.open) return null
     if (s.main.kind === 'session') return s.main.sessionId
@@ -76,6 +141,16 @@ export function ActivityView() {
     [items],
   )
   const completed = useMemo(() => items.filter((item) => item.bucket === 'completed'), [items])
+  const archivableCompleted = useMemo(
+    () => collectArchivableCompletedTargets(completed),
+    [completed],
+  )
+  const hasUnreadCompleted = useMemo(
+    () =>
+      collectUnreadSessionIds(completed, activeIds).length > 0 ||
+      collectUnreadTaskIds(completed, activeTaskIds).length > 0,
+    [completed, activeIds, activeTaskIds],
+  )
 
   const tabStopId = useMemo(() => {
     if (items.length === 0) return null
@@ -90,6 +165,58 @@ export function ActivityView() {
     for (const taskId of taskIds) {
       void updateTask(taskId, { unread: false }).catch(() => {})
     }
+  }
+
+  const handleArchiveAllCompleted = () => {
+    if (archivingCompleted || archivableCompleted.total === 0) return
+    const { sessionIds, taskIds, total } = archivableCompleted
+    setArchivingCompleted(true)
+    void Promise.allSettled([
+      ...sessionIds.map((id) => archiveSession(id, true)),
+      ...taskIds.map((id) => setTaskArchived(id, true)),
+    ])
+      .then((results) => {
+        const doneSessions: string[] = []
+        const doneTasks: string[] = []
+        let firstError: string | null = null
+        results.forEach((result, index) => {
+          if (result.status === 'fulfilled') {
+            if (index < sessionIds.length) doneSessions.push(sessionIds[index]!)
+            else doneTasks.push(taskIds[index - sessionIds.length]!)
+          } else if (firstError === null) {
+            firstError = errorMessage(result.reason)
+          }
+        })
+        const doneCount = doneSessions.length + doneTasks.length
+        if (doneCount === 0) {
+          if (firstError) toast(firstError, undefined, { tone: 'warning' })
+          return
+        }
+        const message = firstError
+          ? t('activity.archivedSome', { done: doneCount, total, error: firstError })
+          : t('activity.archivedCompleted', { count: doneCount })
+        toast(
+          message,
+          {
+            label: t('row.undo'),
+            onClick: () => {
+              void Promise.allSettled([
+                ...doneSessions.map((id) => unarchiveSession(id)),
+                ...doneTasks.map((id) => setTaskArchived(id, false)),
+              ]).then((undoResults) => {
+                const failed = undoResults.find(
+                  (item): item is PromiseRejectedResult => item.status === 'rejected',
+                )
+                if (failed) toast(errorMessage(failed.reason), undefined, { tone: 'warning' })
+              })
+            },
+          },
+          firstError ? { tone: 'warning' } : undefined,
+        )
+      })
+      .finally(() => {
+        setArchivingCompleted(false)
+      })
   }
 
   const handleDismissAllInterrupted = () => {
@@ -122,30 +249,12 @@ export function ActivityView() {
           <span>{t('activity.title')}</span>
           {items.length > 0 && <span className="tabular-nums">{items.length}</span>}
         </span>
-        <button
-          type="button"
-          onClick={() => setSidebarView('projects')}
-          className="kettu-activity-head__back"
-        >
-          {t('nav.projects')}
-        </button>
       </div>
 
       {items.length === 0 ? (
         <div className="kettu-activity-empty" data-activity-empty="">
-          <span className="kettu-activity-empty__icon" aria-hidden>
-            <Glyph icon={Activity01Icon} size={18} />
-          </span>
           <p className="kettu-activity-empty__title">{t('activity.emptyTitle')}</p>
           <p className="kettu-activity-empty__body">{t('activity.emptyBody')}</p>
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() => setSidebarView('projects')}
-            className="mt-1"
-          >
-            {t('activity.backToProjects')}
-          </Button>
         </div>
       ) : (
         <div className="flex flex-col gap-2">
@@ -202,14 +311,28 @@ export function ActivityView() {
               onOpenSession={handleOpenCompletedSession}
               onOpenTask={handleOpenCompletedTask}
               action={
-                <button
-                  type="button"
-                  data-activity-mark-all-read=""
-                  onClick={handleMarkAllRead}
-                  className="kettu-activity-section__action"
-                >
-                  {t('activity.markAllRead')}
-                </button>
+                archivableCompleted.total > 0 ? (
+                  <button
+                    type="button"
+                    disabled={archivingCompleted}
+                    data-activity-archive-all=""
+                    title={t('activity.archiveAllCompleted')}
+                    aria-label={t('activity.archiveAllCompleted')}
+                    onClick={handleArchiveAllCompleted}
+                    className="kettu-activity-section__action"
+                  >
+                    {t('activity.archiveAll')}
+                  </button>
+                ) : hasUnreadCompleted ? (
+                  <button
+                    type="button"
+                    data-activity-mark-all-read=""
+                    onClick={handleMarkAllRead}
+                    className="kettu-activity-section__action"
+                  >
+                    {t('activity.markAllRead')}
+                  </button>
+                ) : undefined
               }
             />
           )}
@@ -297,8 +420,23 @@ function ActivityTaskItem({
 }) {
   const { t } = useTranslation('sidebar')
   const hostName = useHostLabel(item.hostId)
+  const byId = useSessionsStore((s) => s.byId)
+  const workflowSummary = useMemo(
+    () => summarizeActivityWorkflow(item.task, item.stepSessions, byId),
+    [byId, item.stepSessions, item.task],
+  )
+  const progressText = formatActivityWorkflowSummary(workflowSummary, item.task.status, {
+    needsApproval: t('activity.workflowNeedsApproval'),
+    needsApprovalStep: (step, completed, total) =>
+      t('activity.workflowNeedsApprovalStep', { step, completed, total }),
+    needsApprovalProgress: (completed, total) =>
+      t('activity.workflowNeedsApprovalProgress', { completed, total }),
+    progress: (completed, total) => t('activity.workflowProgress', { completed, total }),
+    completed: (completed, total) => t('activity.workflowCompleted', { completed, total }),
+  })
   const context = activityContextText(item, {
     noProjectLabel: t('project.noProject'),
+    progressText,
     hostName,
     showHost,
     separator: t('activity.separator'),
@@ -315,6 +453,7 @@ function ActivityTaskItem({
       context={context}
       footer={footer}
       onOpen={onOpen}
+      flat
     />
   )
 }

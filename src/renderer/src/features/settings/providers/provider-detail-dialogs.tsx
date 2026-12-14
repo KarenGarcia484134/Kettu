@@ -4,8 +4,13 @@ import { useId, useMemo, useState, type FormEvent } from 'react'
 import { Add01Icon, Cancel01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
+  MODEL_REASONING_LEVELS,
   PROVIDER_PROTOCOLS,
+  isLocalEndpoints,
+  rewritePresetEndpointsBaseUrl,
+  sharedEndpointsBaseAddress,
   type ModelProvider,
+  type ModelReasoningLevel,
   type ProviderAuthKind,
   type ProviderEndpoints,
   type ProviderModel,
@@ -46,13 +51,18 @@ import {
   SettingsDialogHeader,
   SettingsField,
 } from '../settings-dialog'
+import { BalanceSpecFields } from './balance-fields'
 import {
   CONTEXT_WINDOW_PRESETS,
+  balanceSpecToDraft,
+  draftToBalanceSpec,
   endpointsProtocols,
   formatContextWindow,
   formatNameList,
   headersToRecord,
+  isBalanceSpecDraftValid,
   recordToHeaders,
+  type BalanceSpecDraft,
 } from './helpers'
 
 export function SyncModelsDialog({
@@ -115,7 +125,8 @@ export function SyncModelsDialog({
           reasoningLevels: item.reasoningLevels,
           protocols: item.protocols,
           price: null,
-          enabled: false,
+          enabled: true,
+          isNew: true,
           source: 'synced',
         }))
       await onApply({
@@ -299,7 +310,7 @@ export function UpdateKeyDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
+    <Dialog protected surface="secret-entry" open={open} onOpenChange={handleOpenChange}>
       <SettingsDialogContent>
         <SettingsDialogHeader
           title={t('providers.dialogs.updateKeyTitle', { name: provider.name })}
@@ -345,18 +356,24 @@ export function UpdateKeyDialog({
   )
 }
 
+const EDITABLE_REASONING_LEVELS: readonly ModelReasoningLevel[] = MODEL_REASONING_LEVELS.filter(
+  (level) => level !== 'none',
+)
+
 export function ModelMetaDialog({
   open,
   model,
   defaultCurrency,
   onOpenChange,
   onSave,
+  onDelete,
 }: {
   open: boolean
   model: ProviderModel | null
   defaultCurrency: string
   onOpenChange: (open: boolean) => void
   onSave: (model: ProviderModel) => Promise<void>
+  onDelete?: (modelId: string) => Promise<void>
 }) {
   const { t } = useTranslation(['settings', 'common'])
   const formId = useId()
@@ -371,6 +388,9 @@ export function ModelMetaDialog({
     model?.contextWindow ? String(model.contextWindow) : '128000',
   )
   const [reasoning, setReasoning] = useState(model?.reasoning === true)
+  const [reasoningLevels, setReasoningLevels] = useState<ModelReasoningLevel[]>(
+    model?.reasoningLevels ? [...model.reasoningLevels] : [],
+  )
   const [inputPrice, setInputPrice] = useState(model?.price ? String(model.price.input) : '')
   const [outputPrice, setOutputPrice] = useState(model?.price ? String(model.price.output) : '')
   const [currency, setCurrency] = useState(model?.price?.currency ?? defaultCurrency)
@@ -385,11 +405,19 @@ export function ModelMetaDialog({
       setModelId(model?.id ?? '')
       setContextInput(model?.contextWindow ? String(model.contextWindow) : '128000')
       setReasoning(model?.reasoning === true)
+      setReasoningLevels(model?.reasoningLevels ? [...model.reasoningLevels] : [])
       setInputPrice(model?.price ? String(model.price.input) : '')
       setOutputPrice(model?.price ? String(model.price.output) : '')
       setCurrency(model?.price?.currency ?? defaultCurrency)
       setError(null)
     }
+  }
+
+  const toggleReasoningLevel = (level: ModelReasoningLevel) => {
+    setReasoningLevels((prev) => {
+      if (prev.includes(level)) return prev.filter((item) => item !== level)
+      return EDITABLE_REASONING_LEVELS.filter((item) => item === level || prev.includes(item))
+    })
   }
 
   const parsedCtx = Number(contextInput.trim())
@@ -409,12 +437,13 @@ export function ModelMetaDialog({
     setBusy(true)
     setError(null)
     try {
-      await onSave({
+      const nextModel: ProviderModel = {
         ...(model ?? {}),
         id: modelId.trim(),
         enabled: model ? model.enabled : true,
         contextWindow: Math.round(parsedCtx),
         reasoning,
+        ...(reasoning && reasoningLevels.length > 0 ? { reasoningLevels } : {}),
         price: hasAnyPrice
           ? {
               ...(model?.price ?? {}),
@@ -425,7 +454,25 @@ export function ModelMetaDialog({
           : null,
         source: model?.source ?? 'custom',
         userModified: true,
-      })
+      }
+      if (!reasoning || reasoningLevels.length === 0) {
+        delete nextModel.reasoningLevels
+      }
+      await onSave(nextModel)
+      onOpenChange(false)
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleDelete = async () => {
+    if (!isEdit || !onDelete || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await onDelete(model.id)
       onOpenChange(false)
     } catch (e) {
       setError(errorMessage(e))
@@ -555,9 +602,43 @@ export function ModelMetaDialog({
               </SettingsField>
             </div>
 
+            {reasoning && (
+              <SettingsField
+                label={t('providers.dialogs.reasoningLevelsLabel')}
+                hint={t('providers.dialogs.reasoningLevelsHint')}
+              >
+                <div className="kmp-fam__chips">
+                  {EDITABLE_REASONING_LEVELS.map((level) => {
+                    const active = reasoningLevels.includes(level)
+                    return (
+                      <button
+                        key={level}
+                        type="button"
+                        className="kmp-chip"
+                        aria-pressed={active}
+                        onClick={() => toggleReasoningLevel(level)}
+                      >
+                        {level}
+                      </button>
+                    )
+                  })}
+                </div>
+              </SettingsField>
+            )}
+
             <ControlError error={error} wrap />
           </SettingsDialogBody>
           <SettingsDialogFooter>
+            {isEdit && onDelete && (
+              <SetButton
+                variant="destructive"
+                onClick={() => void handleDelete()}
+                disabled={busy}
+                className="mr-auto"
+              >
+                {t('providers.dialogs.deleteModel')}
+              </SetButton>
+            )}
             <SetButton onClick={() => onOpenChange(false)} disabled={busy}>
               {t('common:actions.cancel')}
             </SetButton>
@@ -571,20 +652,31 @@ export function ModelMetaDialog({
   )
 }
 
+function rowsToEndpoints(rows: { protocol: ProviderProtocol; url: string }[]): ProviderEndpoints {
+  const endpoints: ProviderEndpoints = {}
+  for (const row of rows) {
+    if (row.url.trim()) endpoints[row.protocol] = row.url.trim()
+  }
+  return endpoints
+}
+
 export function EditEndpointsDialog({
   open,
   provider,
+  presetBalanceReader,
   onOpenChange,
   onSave,
 }: {
   open: boolean
   provider: ModelProvider
+  presetBalanceReader?: string | null
   onOpenChange: (open: boolean) => void
   onSave: (patch: ProviderUpdatePatch) => Promise<void>
 }) {
   const { t } = useTranslation(['settings', 'common'])
   const formId = useId()
   const nameField = useId()
+  const baseAddressField = useId()
   const [name, setName] = useState(provider.name)
   const [rows, setRows] = useState<{ protocol: ProviderProtocol; url: string }[]>(() => {
     const protos = endpointsProtocols(provider.endpoints)
@@ -592,9 +684,18 @@ export function EditEndpointsDialog({
       ? protos.map((protocol) => ({ protocol, url: provider.endpoints[protocol] ?? '' }))
       : [{ protocol: 'chat', url: '' }]
   })
+  const [baseAddress, setBaseAddress] = useState(
+    () => sharedEndpointsBaseAddress(provider.endpoints) ?? '',
+  )
+  const [baseTemplate, setBaseTemplate] = useState<ProviderEndpoints | null>(() =>
+    sharedEndpointsBaseAddress(provider.endpoints) ? { ...provider.endpoints } : null,
+  )
   const [authKind, setAuthKind] = useState<ProviderAuthKind>(provider.authKind)
   const [headers, setHeaders] = useState<{ name: string; value: string }[]>(() =>
     recordToHeaders(provider.headers),
+  )
+  const [balanceDraft, setBalanceDraft] = useState<BalanceSpecDraft>(() =>
+    balanceSpecToDraft(provider.balanceSpec),
   )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -611,30 +712,58 @@ export function EditEndpointsDialog({
           ? protos.map((protocol) => ({ protocol, url: provider.endpoints[protocol] ?? '' }))
           : [{ protocol: 'chat', url: '' }],
       )
+      const shared = sharedEndpointsBaseAddress(provider.endpoints)
+      setBaseAddress(shared ?? '')
+      setBaseTemplate(shared ? { ...provider.endpoints } : null)
       setAuthKind(provider.authKind)
       setHeaders(recordToHeaders(provider.headers))
+      setBalanceDraft(balanceSpecToDraft(provider.balanceSpec))
       setError(null)
     }
   }
 
   const used = new Set(rows.map((r) => r.protocol))
   const nextProto = PROVIDER_PROTOCOLS.find((p) => !used.has(p))
+  const showBaseAddress = rows.length > 1 && baseTemplate !== null
+  const currentEndpoints = useMemo(() => rowsToEndpoints(rows), [rows])
+  const isLocalTarget = isLocalEndpoints(currentEndpoints)
+  const balanceValid = isLocalTarget || isBalanceSpecDraftValid(balanceDraft)
+  const canSubmit =
+    name.trim().length > 0 && rows.some((row) => row.url.trim().length > 0) && balanceValid
+
+  const syncBaseFromRows = (nextRows: { protocol: ProviderProtocol; url: string }[]) => {
+    const nextEndpoints = rowsToEndpoints(nextRows)
+    const shared = sharedEndpointsBaseAddress(nextEndpoints)
+    setBaseAddress(shared ?? '')
+    if (shared) setBaseTemplate(nextEndpoints)
+  }
+
+  const handleBaseAddressChange = (value: string) => {
+    setBaseAddress(value)
+    if (!baseTemplate) return
+    const rewritten = rewritePresetEndpointsBaseUrl(baseTemplate, value)
+    setRows((prev) =>
+      prev.map((row) =>
+        Object.prototype.hasOwnProperty.call(rewritten, row.protocol)
+          ? { ...row, url: rewritten[row.protocol] ?? '' }
+          : row,
+      ),
+    )
+  }
 
   const protocolOptions = useMemo(
     () => [
       { value: 'anthropic' as const, label: t('providers.protocols.anthropic') },
       { value: 'chat' as const, label: t('providers.protocols.chat') },
       { value: 'responses' as const, label: t('providers.protocols.responses') },
+      { value: 'gemini' as const, label: t('providers.protocols.gemini') },
     ],
     [t],
   )
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    const endpoints: ProviderEndpoints = {}
-    for (const row of rows) {
-      if (row.url.trim()) endpoints[row.protocol] = row.url.trim()
-    }
+    const endpoints = rowsToEndpoints(rows)
     if (!name.trim() || endpointsProtocols(endpoints).length === 0) return
     setBusy(true)
     setError(null)
@@ -644,6 +773,7 @@ export function EditEndpointsDialog({
         endpoints,
         authKind,
         headers: headersToRecord(headers),
+        balanceSpec: isLocalEndpoints(endpoints) ? null : draftToBalanceSpec(balanceDraft),
       })
       onOpenChange(false)
     } catch (e) {
@@ -672,6 +802,25 @@ export function EditEndpointsDialog({
               />
             </SettingsField>
 
+            {showBaseAddress && (
+              <SettingsField
+                label={t('providers.dialogs.baseAddressLabel')}
+                hint={t('providers.dialogs.baseAddressHint')}
+                htmlFor={baseAddressField}
+              >
+                <input
+                  id={baseAddressField}
+                  className={DIALOG_MONO_FIELD}
+                  value={baseAddress}
+                  spellCheck={false}
+                  placeholder={
+                    sharedEndpointsBaseAddress(provider.endpoints) ?? 'http://127.0.0.1:8000'
+                  }
+                  onChange={(e) => handleBaseAddressChange(e.target.value)}
+                />
+              </SettingsField>
+            )}
+
             <SettingsField
               label={t('providers.add.endpointsLabel')}
               hint={t('providers.add.endpointsHint')}
@@ -687,30 +836,36 @@ export function EditEndpointsDialog({
                         ...opt,
                         disabled: opt.value !== row.protocol && used.has(opt.value),
                       }))}
-                      onChange={(next) =>
-                        setRows((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, protocol: next } : item)),
+                      onChange={(next) => {
+                        const nextRows = rows.map((item, i) =>
+                          i === idx ? { ...item, protocol: next } : item,
                         )
-                      }
+                        setRows(nextRows)
+                        syncBaseFromRows(nextRows)
+                      }}
                     />
                     <input
                       className={DIALOG_MONO_FIELD}
                       value={row.url}
                       spellCheck={false}
-                      onChange={(e) =>
-                        setRows((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, url: e.target.value } : item,
-                          ),
+                      onChange={(e) => {
+                        const nextRows = rows.map((item, i) =>
+                          i === idx ? { ...item, url: e.target.value } : item,
                         )
-                      }
+                        setRows(nextRows)
+                        syncBaseFromRows(nextRows)
+                      }}
                     />
                     <button
                       type="button"
                       className="ui-as-icon-btn"
                       aria-label={t('providers.add.removeEndpoint')}
                       disabled={rows.length <= 1}
-                      onClick={() => setRows((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => {
+                        const nextRows = rows.filter((_, i) => i !== idx)
+                        setRows(nextRows)
+                        syncBaseFromRows(nextRows)
+                      }}
                     >
                       <Icon icon={Cancel01Icon} size={14} />
                     </button>
@@ -720,7 +875,10 @@ export function EditEndpointsDialog({
                   <button
                     type="button"
                     className="kmp-add"
-                    onClick={() => setRows((prev) => [...prev, { protocol: nextProto, url: '' }])}
+                    onClick={() => {
+                      const nextRows = [...rows, { protocol: nextProto, url: '' }]
+                      setRows(nextRows)
+                    }}
                   >
                     <Icon icon={Add01Icon} size={14} />
                     {t('providers.add.addEndpoint')}
@@ -793,13 +951,22 @@ export function EditEndpointsDialog({
               </div>
             )}
 
+            {!isLocalTarget && (
+              <BalanceSpecFields
+                draft={balanceDraft}
+                endpoints={currentEndpoints}
+                presetReader={presetBalanceReader ?? null}
+                onChange={setBalanceDraft}
+              />
+            )}
+
             <ControlError error={error} wrap />
           </SettingsDialogBody>
           <SettingsDialogFooter>
             <SetButton onClick={() => onOpenChange(false)} disabled={busy}>
               {t('common:actions.cancel')}
             </SetButton>
-            <SetButton type="submit" variant="primary" loading={busy}>
+            <SetButton type="submit" variant="primary" loading={busy} disabled={!canSubmit}>
               {t('providers.dialogs.save')}
             </SetButton>
           </SettingsDialogFooter>

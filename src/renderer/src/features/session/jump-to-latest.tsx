@@ -12,8 +12,8 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { stopReasonText } from './entries/helpers'
 import { useDotLoops } from './dot-loops'
-import { BY_PHASE, CELLS, turnDotAnimations } from './turn-dot-patterns'
-import { turnPhase } from './turn-phase'
+import { BY_PHASE, CELLS, isDotCellStill } from './turn-dot-patterns'
+import { replicaTurnPhase } from './turn-phase'
 
 type Mark = 'idle' | 'running' | 'waiting' | 'ended' | 'failed'
 
@@ -26,6 +26,7 @@ const AFTER_END = new Set([
   'surface_access',
   'computer_app',
   'computer_setup',
+  'file_access',
   'control_ask',
   'control_note',
   'project_mcp',
@@ -36,6 +37,7 @@ const AFTER_END = new Set([
   'settings_change',
   'routine_change',
   'mcp_change',
+  'extension_change',
   'bot_change',
   'bot_target_access',
   'bot_ssh_access',
@@ -107,7 +109,7 @@ export const JumpToLatest = memo(function JumpToLatest({
   const { t } = useTranslation('session')
   const { end: below } = useMessageScrollerScrollable()
   const { phase, count } = useThreadsStore(
-    useShallow((s) => turnPhase(s.replicas[sessionId]?.state)),
+    useShallow((s) => replicaTurnPhase(s.replicas[sessionId])),
   )
   const ending = useThreadsStore(useShallow((s) => turnEnding(s.replicas[sessionId]?.state)))
 
@@ -131,13 +133,13 @@ export const JumpToLatest = memo(function JumpToLatest({
   else if (mark === 'failed') state = t('thread.jump.failed')
 
   const pattern = mark === 'running' && !waiting ? BY_PHASE[phase] : null
-  const dots = useMemo(() => (pattern ? turnDotAnimations(pattern) : null), [pattern])
+  const spec = useMemo(() => (pattern ? { pattern, slower: 1 } : null), [pattern])
   // Pointed at, the hidden dots stop and start their loop again after; out of view at the thread's
   // end, they hold still instead of animating unseen.
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
   const cells = useRef<(SVGCircleElement | null)[]>([])
-  useDotLoops(cells, hovered || focused ? null : dots, !below)
+  useDotLoops(cells, hovered || focused ? null : spec, !below)
 
   return (
     <Tooltip>
@@ -166,7 +168,7 @@ export const JumpToLatest = memo(function JumpToLatest({
                 cells.current[i] = cell
               }}
               data-cell={i}
-              data-still={dots && !dots[i] ? '' : undefined}
+              data-still={pattern && isDotCellStill(pattern, i) ? '' : undefined}
               cx={3 + x * 5}
               cy={3 + y * 5}
               r={1.6}

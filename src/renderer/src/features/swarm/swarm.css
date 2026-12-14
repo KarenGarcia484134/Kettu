@@ -1,0 +1,491 @@
+/* Swarm lanes + board seating, member marks, header chip, thread approval row, sidebar rows,
+   and slash menu badges. All color values come from tokens.css. */
+
+.ksw-pane,
+.ksw-badge,
+.ksw-header-chip,
+.ksw-approval-row {
+  --ksw-accent: var(--control-on);
+  --ksw-accent-soft: color-mix(in srgb, var(--control-on) 11%, transparent);
+  --ksw-accent-hover: color-mix(in srgb, var(--control-on) 17%, transparent);
+  --ksw-accent-ring: color-mix(in srgb, var(--control-on) 36%, transparent);
+  --ksw-ok: var(--success);
+  --ksw-ok-soft: color-mix(in srgb, var(--success) 12%, transparent);
+  --ksw-fox: var(--attention-dot);
+  --ksw-fox-ink: var(--attention);
+  --ksw-fox-soft: color-mix(in srgb, var(--attention-dot) 12%, transparent);
+  --ksw-danger: var(--danger);
+  --ksw-danger-soft: color-mix(in srgb, var(--danger) 11%, transparent);
+}
+
+/* ========================= Common badges, dots, buttons ========================= */
+
+.ksw-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--spacing-scale));
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+.ksw-badge--sm {
+  height: 18px;
+  padding: 0 6px;
+  font-size: calc(10.5px * var(--type-scale-caption));
+}
+.ksw-badge--accent {
+  background: var(--ksw-accent-soft);
+  color: var(--ksw-accent);
+}
+.ksw-badge--fox {
+  background: var(--ksw-fox-soft);
+  color: var(--ksw-fox-ink);
+}
+
+.ksw-empty {
+  padding: 36px 16px;
+  text-align: center;
+  font-size: calc(12.5px * var(--type-scale-small));
+  color: var(--text-tertiary);
+}
+
+/* ========================= Swarm side pane: lanes over board ========================= */
+
+.ksw-pane {
+  --aui-font: var(--font-sans);
+  --aui-font-mono: var(--font-mono);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 6px 12px 12px;
+  background: var(--bg-app);
+  color: var(--text-primary);
+}
+.ksw-pane--wide {
+  padding: 10px 20px 16px;
+}
+.ksw-pane[data-board-open='false'] {
+  overflow-y: auto;
+}
+
+.ksw-combo {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-height: 0;
+}
+.ksw-pane[data-board-open='false'] .ksw-combo {
+  height: auto;
+}
+.ksw-combo__lanes {
+  flex: none;
+}
+.ksw-combo__board-section {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+.ksw-pane[data-board-open='true'] .ksw-combo__board-section {
+  flex: 1;
+}
+.ksw-combo__board {
+  flex: 1;
+  min-height: 0;
+}
+
+/* Quiet disclosure bar for expanding/collapsing the shared message board below the lanes. */
+.ksw-board-toggle {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8px * var(--spacing-scale));
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: calc(12px * var(--type-scale-small));
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-xs) ease,
+    box-shadow var(--duration-xs) ease,
+    color var(--duration-xs) ease;
+}
+.ksw-board-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.ksw-board-toggle[aria-expanded='true'] {
+  box-shadow: none;
+  color: var(--text-primary);
+}
+.ksw-board-toggle[aria-expanded='true']:hover {
+  background: var(--bg-hover);
+}
+.ksw-board-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.ksw-board-toggle__lead {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--spacing-scale));
+  min-width: 0;
+}
+.ksw-board-toggle__chev {
+  flex: none;
+  color: var(--text-tertiary);
+  transition: color var(--duration-xs) ease;
+}
+.ksw-board-toggle:hover .ksw-board-toggle__chev,
+.ksw-board-toggle[aria-expanded='true'] .ksw-board-toggle__chev {
+  color: var(--text-secondary);
+}
+.ksw-board-toggle__title {
+  white-space: nowrap;
+}
+.ksw-board-toggle__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--type-scale-caption));
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.ksw-board-toggle__meta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: calc(8px * var(--spacing-scale));
+  min-width: 0;
+  font-size: calc(11.5px * var(--type-scale-caption));
+  font-weight: var(--weight-normal);
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+.ksw-board-toggle__focus {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
+}
+.ksw-board-toggle__live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-tertiary);
+}
+.ksw-board-toggle__pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--control-on);
+  animation: ksw-board-pulse 1400ms ease-in-out infinite;
+}
+@keyframes ksw-board-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ksw-board-toggle,
+  .ksw-board-toggle__chev,
+  .ksw-board-toggle__pulse {
+    animation: none;
+    transition: none;
+  }
+}
+:root[data-reduce-motion='always'] .ksw-board-toggle,
+:root[data-reduce-motion='always'] .ksw-board-toggle__chev,
+:root[data-reduce-motion='always'] .ksw-board-toggle__pulse {
+  animation: none;
+  transition: none;
+}
+
+/* Fill the panel width instead of capping at 760px. */
+.ksw-pane .ui-alc {
+  max-width: none;
+}
+/* Room for member name and state tag side by side at >= 700px. */
+@container (min-width: 700px) {
+  .ksw-pane .ui-alc__body {
+    grid-template-columns: 200px minmax(0, 1fr);
+  }
+}
+/* Narrow lanes (< 700px): hide state tags next to the name so the name and model keep room. */
+@container (min-width: 521px) and (max-width: 699px) {
+  .ksw-pane .ui-alc__state {
+    display: none;
+  }
+  .ksw-pane .ui-alc__body {
+    grid-template-columns: 180px minmax(0, 1fr);
+  }
+}
+/* <= 520px: avatars only. */
+@container (max-width: 520px) {
+  .ksw-pane .ui-alc__state {
+    display: none;
+  }
+  .ksw-pane .ui-alc__body {
+    grid-template-columns: 48px minmax(0, 1fr);
+  }
+}
+/* Maximized: the board and its disclosure bar read as one centered column, max 880px. */
+.ksw-pane--wide .ksw-board-toggle,
+.ksw-pane--wide .ksw-combo__board .ui-crsc {
+  max-width: 880px;
+  margin: 0 auto;
+}
+/* The panel tab already names Swarm, so the lanes header needs no spark mark of its own. */
+.ksw-pane .ui-alc__spark {
+  display: none;
+}
+/* Member mark sits straight in the lane without an extra white tile behind it. */
+.ksw-pane .ui-alc__avatar[data-logo] {
+  background: none;
+  box-shadow: none;
+}
+/* A truncated block title ends in an ellipsis; the tooltip shows the full line. */
+.ksw-pane .ui-alc__label {
+  text-overflow: ellipsis;
+}
+/* Keep waiting-block titles clear of the trailing "Needs you" flag. */
+.ksw-pane .ui-alc__block[data-status='waiting'] {
+  padding-right: 84px;
+}
+/* A block narrower than 64px hides its title; the tooltip shows it. */
+.ksw-pane .ui-alc__slot {
+  container-type: inline-size;
+}
+@container (max-width: 64px) {
+  .ksw-pane .ui-alc__label {
+    visibility: hidden;
+  }
+}
+
+/* ========================= Member mark & You avatar ========================= */
+
+.ksw-av {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ksw-c) 15%, transparent);
+  color: var(--ksw-c);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  line-height: 1;
+  user-select: none;
+}
+.ksw-av[data-size='16'] {
+  width: 16px;
+  height: 16px;
+  border-radius: 4.5px;
+  font-size: 9px;
+}
+:where(.dark, [data-theme='dark']) .ksw-av {
+  background: color-mix(in srgb, var(--ksw-c) 24%, transparent);
+  color: color-mix(in srgb, var(--ksw-c) 55%, var(--swarm-av-bright));
+}
+
+.ksw-you {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--control-on);
+  color: var(--swarm-you-ink);
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: var(--weight-semibold);
+  line-height: 1;
+  user-select: none;
+}
+.ksw-you-img {
+  display: block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+/* ========================= Top bar Swarm chip ========================= */
+
+.ksw-header-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--spacing-scale));
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--bg-app);
+  box-shadow: inset 0 0 0 0.5px var(--border-default);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: calc(11.5px * var(--type-scale-caption));
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-xs) ease,
+    color var(--duration-xs) ease;
+}
+.ksw-header-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.ksw-header-chip[data-open='true'] {
+  background: var(--bg-subtle);
+  box-shadow: inset 0 0 0 0.5px var(--border-subtle);
+  color: var(--text-primary);
+}
+.ksw-header-chip__attn {
+  color: var(--attention);
+}
+.ksw-header-chip__sep {
+  color: var(--text-disabled);
+}
+
+/* ========================= Thread end approval row ========================= */
+
+.ksw-approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+}
+.ksw-approval-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  min-width: 0;
+  font-size: var(--ui-size);
+  line-height: 1.4;
+}
+.ksw-approval-row__icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--attention);
+}
+.ksw-approval-row__text {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+.ksw-approval-row__who {
+  flex: none;
+  font-weight: var(--weight-medium);
+  color: var(--attention);
+  white-space: nowrap;
+}
+.ksw-approval-row__sep {
+  flex: none;
+  color: var(--text-disabled);
+}
+.ksw-approval-row__req {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ksw-approval-open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--bg-app);
+  box-shadow: inset 0 0 0 1px var(--border-default);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--duration-xs) ease;
+}
+.ksw-approval-open:hover {
+  background: var(--bg-hover);
+}
+.ksw-approval-open:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+/* ========================= Sidebar Swarm member rows ========================= */
+
+.ksw-srow .ksw-av {
+  margin-right: 2px;
+}
+.ksw-srow__spin {
+  border-top-color: var(--control-on);
+}
+.ksw-srow__needs {
+  width: 7px;
+  height: 7px;
+  margin-right: 3px;
+  border-radius: 50%;
+  background: var(--attention);
+  flex: none;
+}
+
+/* Match AgentModelPicker's .ui-mdpc__trigger inside the Session Composer tools row. */
+.kettu-composer .ksw-model-trigger {
+  gap: 6px;
+  padding: 0 6px;
+  border-radius: calc(var(--radius) - 1px);
+  font-weight: var(--weight-medium);
+  color: var(--composer-text);
+  --agent-dot-ring: var(--composer-bg);
+}
+.kettu-composer .ksw-model-trigger:hover,
+.kettu-composer .ksw-model-trigger:is([aria-expanded='true'], [data-popup-open]) {
+  background: var(--composer-hover-fill);
+  color: var(--composer-ink);
+}
+.kettu-composer .ksw-model-trigger .ui-ccc__model-logo {
+  overflow: visible;
+}
+.kettu-composer .ksw-model-trigger .ui-ccc__chevron {
+  margin-left: -2px;
+}

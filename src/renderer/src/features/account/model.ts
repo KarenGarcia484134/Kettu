@@ -1,15 +1,19 @@
 import type { AccountStatus } from '@shared/account'
 import type { AgentAccount, PlanLimit, ProviderBalance } from '@shared/agent-host'
-import type { AgentId } from '@shared/thread'
+import type { AgentId, ConfigOption, HarnessId } from '@shared/thread'
 import type { UpdateStatus } from '@shared/updates'
 import { platformName } from '@shared/platform'
-import { windowParts } from '@shared/plan-limits'
+import {
+  summarizeAgentPlanLimits,
+  windowParts,
+  type SecondaryPoolExhaustion,
+} from '@shared/plan-limits'
 import { planName } from '@shared/session-groups'
 import type { UpdateItem } from '@renderer/features/updates/card-model'
 import { limitLevel, orderPlanWindows, type LimitLevel } from '@renderer/lib/plan-limit'
 import type { AccountAgent, CardResets } from '@renderer/lib/plan-readings'
 import { planTier } from '@renderer/lib/plan-tier'
-import { THIS_COMPUTER } from '@renderer/stores/view'
+import { ONLINE_HOSTS, THIS_COMPUTER } from '@renderer/stores/view'
 
 export { joinPlanTier, planTier } from '@renderer/lib/plan-tier'
 
@@ -40,7 +44,15 @@ export function identityOf(status: AccountStatus | null): Identity {
 }
 
 /** The windows a card draws as rings, ordered from shortest to longest. */
-const RING_WINDOWS = ['five_hour', 'seven_day', 'monthly'] as const
+const RING_WINDOWS = [
+  'five_hour',
+  'seven_day',
+  'monthly',
+  'annual',
+  'budget',
+  'usage',
+  'unlimited',
+] as const
 export type RingWindow = (typeof RING_WINDOWS)[number]
 
 /** OpenCode Go's rolling window is its 5-hour one. */
@@ -50,6 +62,10 @@ const RING_OF: Readonly<Record<string, RingWindow>> = {
   seven_day: 'seven_day',
   weekly: 'seven_day',
   monthly: 'monthly',
+  annual: 'annual',
+  budget: 'budget',
+  usage: 'usage',
+  unlimited: 'unlimited',
 }
 
 export interface CardWindow {
@@ -75,13 +91,18 @@ export interface PlanCard {
   /** Every host shown that the account is on. */
   hostIds: (string | null)[]
   agentId: AgentId
+  harnessId: HarnessId
   agentName: string
   /** The agent's name, or for OpenCode the provider's. */
   name: string
   /** The plan without its brand, such as "Ultra"; null when it is unknown. */
   tier: string | null
-  /** Display order, outermost ring first. */
+  /** Display order, outermost ring first, across every window for expanded cards. */
   windows: CardWindow[]
+  /** Windows drawn on the compact sidebar ring (dual-window selected pool for multi-pool agents). */
+  ringWindows: CardWindow[]
+  /** Exhausted secondary model pools when the compact ring shows an available primary pool. */
+  exhaustedSecondary: SecondaryPoolExhaustion[]
   /** Every window and the plan, for the card's details. */
   limits: PlanLimit[]
   balances: ProviderBalance[]
@@ -128,6 +149,41 @@ function cardWindows(limits: readonly PlanLimit[], now: number): CardWindow[] {
   )
 }
 
+export interface RingSummaryResult {
+  ringWindows: CardWindow[]
+  exhaustedSecondary: SecondaryPoolExhaustion[]
+}
+
+export function ringSummaryFor(
+  harnessId: HarnessId,
+  limits: readonly PlanLimit[],
+  windows: readonly CardWindow[],
+  now: number,
+  model?: ConfigOption,
+): RingSummaryResult {
+  if (windows.length === 0) {
+    return { ringWindows: [], exhaustedSecondary: [] }
+  }
+  const summary = summarizeAgentPlanLimits(limits, {
+    harnessId,
+    now,
+    keepExpired: true,
+    ...(model ? { model } : {}),
+  })
+  const matched: CardWindow[] = []
+  const seen = new Set<string>()
+  for (const limit of summary.poolWindows) {
+    const found = windows.find((w) => w.id === limit.window || w.id === RING_OF[limit.window])
+    if (!found || seen.has(found.id)) continue
+    seen.add(found.id)
+    matched.push(found)
+  }
+  return {
+    ringWindows: matched.length > 0 ? matched : [...windows],
+    exhaustedSecondary: summary.primaryReached ? [] : summary.exhaustedSecondary,
+  }
+}
+
 /**
  * Rebuilds OpenCode provider cards from persisted `providerId:window` limits before the live
  * provider list has been refreshed after a restart.
@@ -157,10 +213,13 @@ function persistedOpenCodeCards(entry: AccountAgent, now: number): PlanCard[] {
       hostId: entry.hostId,
       hostIds: entry.hostIds,
       agentId: entry.agent.id,
+      harnessId: entry.agent.harnessId,
       agentName: entry.agent.name,
       name: planName(entry.agent.harnessName, name),
       tier: null,
       windows,
+      ringWindows: windows,
+      exhaustedSecondary: [],
       limits,
       balances: [],
       account: { kind: 'external', label: name, email: null },
@@ -193,10 +252,13 @@ export function planCards(accounts: readonly AccountAgent[], now: number): PlanC
             hostId,
             hostIds,
             agentId: agent.id,
+            harnessId: agent.harnessId,
             agentName: agent.name,
             name: planName(agent.harnessName, provider.name),
             tier: null,
             windows,
+            ringWindows: windows,
+            exhaustedSecondary: [],
             limits: providerLimits,
             balances,
             account: { kind: 'external', label: provider.name, email: null },
@@ -209,16 +271,25 @@ export function planCards(accounts: readonly AccountAgent[], now: number): PlanC
     const windows = cardWindows(limits, now)
     const balances = agent.balances ?? []
     if (windows.length === 0 && balances.length === 0) return []
+    const { ringWindows, exhaustedSecondary } = ringSummaryFor(
+      agent.harnessId,
+      limits,
+      windows,
+      now,
+    )
     return [
       {
         key,
         hostId,
         hostIds,
         agentId: agent.id,
+        harnessId: agent.harnessId,
         agentName: agent.name,
         name,
         tier: planTier(agent.account),
         windows,
+        ringWindows,
+        exhaustedSecondary,
         limits,
         balances,
         account: agent.account,
@@ -232,9 +303,10 @@ export function planCards(accounts: readonly AccountAgent[], now: number): PlanC
 const LEVEL_RANK: Record<LimitLevel, number> = { ok: 0, warn: 1, bad: 2 }
 const windowRank = (w: CardWindow): number => LEVEL_RANK[w.level] * 1000 + w.percent
 
-/** A card's tightest window, a reached or red one first, which orders the cards. */
+/** A card's tightest summary window, a reached or red one first, which orders the cards. */
 export function tightestWindow(card: PlanCard): CardWindow {
-  return card.windows.reduce((a, b) => (windowRank(b) > windowRank(a) ? b : a))
+  const pool = card.ringWindows.length > 0 ? card.ringWindows : card.windows
+  return pool.reduce((a, b) => (windowRank(b) > windowRank(a) ? b : a))
 }
 
 /** What the account row writes for an account that reports a balance and no plan windows. */
@@ -259,10 +331,21 @@ const cardRank = (card: PlanCard): number =>
   card.windows.length > 0 ? windowRank(tightestWindow(card)) : -1
 
 /**
- * The card of the account `key` names: its own, or for an OpenCode agent the tightest of its
- * providers'. Null when the account reports no plan windows.
+ * The card of the account `key` names: its own, or for an OpenCode agent the provider matching
+ * `activeModelValue` (when prefixed as `providerId/model`) before falling back to the tightest
+ * provider card. Null when the account reports no plan windows.
  */
-export function currentCard(cards: readonly PlanCard[], key: string): PlanCard | null {
+export function currentCard(
+  cards: readonly PlanCard[],
+  key: string,
+  activeModelValue?: string | null,
+): PlanCard | null {
+  const providerPrefix = activeModelValue?.trim().split('/')[0]?.trim() || null
+  if (providerPrefix) {
+    const providerKey = `${key}:${providerPrefix}`
+    const exactProvider = cards.find((card) => card.key === providerKey)
+    if (exactProvider) return exactProvider
+  }
   let found: PlanCard | null = null
   for (const card of cards) {
     if (card.key !== key && !card.key.startsWith(`${key}:`)) continue
@@ -319,11 +402,12 @@ export function ringCard(
   currentKey: string | null,
   kept: RingCardRef | null = null,
   hasAgent = currentKey !== null,
+  activeModelValue?: string | null,
 ): PlanCard | null {
   const displayable = cards.filter(hasRingDisplay)
   if (displayable.length === 0) return null
 
-  if (currentKey !== null) return currentCard(displayable, currentKey)
+  if (currentKey !== null) return currentCard(displayable, currentKey, activeModelValue)
   if (hasAgent || kept === null) return null
 
   const keptByKey = currentCard(displayable, kept.key)
@@ -349,8 +433,9 @@ export function resolvePlanRingCard(
   currentKey: string | null,
   kept: RingCardRef | null = null,
   hasAgent = currentKey !== null,
+  activeModelValue?: string | null,
 ): { card: PlanCard | null; kept: RingCardRef | null } {
-  const card = ringCard(cards, currentKey, kept, hasAgent)
+  const card = ringCard(cards, currentKey, kept, hasAgent, activeModelValue)
   if (card) return { card, kept: ringCardRef(card) }
   return { card: null, kept: hasAgent || currentKey !== null ? null : kept }
 }
@@ -380,9 +465,33 @@ export function hasModelGroups(card: PlanCard): boolean {
   return card.windows.some((w) => w.model !== null && w.window === 'five_hour')
 }
 
-/** The host choice the menu checks: one host by its filter value, or null for every host. */
+/**
+ * Whether each card in the two-column popover grid spans the full row: model-group cards always
+ * do, and any single-column card left alone in its row expands to fill it so no empty half column
+ * remains.
+ */
+export function fullWidthCards(cards: readonly PlanCard[]): boolean[] {
+  const wide = cards.map(hasModelGroups)
+  let pending: number | null = null
+  for (let i = 0; i < wide.length; i++) {
+    if (wide[i]) {
+      if (pending !== null) {
+        wide[pending] = true
+        pending = null
+      }
+    } else if (pending === null) {
+      pending = i
+    } else {
+      pending = null
+    }
+  }
+  if (pending !== null) wide[pending] = true
+  return wide
+}
+
+/** 解析当前生效的主机筛选值：单台主机、本机、`ONLINE_HOSTS`（在线电脑）或 `null`（全部电脑）。 */
 export function chosenHost(filter: string | null, hostIds: readonly string[]): string | null {
-  if (filter === null || filter === THIS_COMPUTER) return filter
+  if (filter === null || filter === THIS_COMPUTER || filter === ONLINE_HOSTS) return filter
   return hostIds.includes(filter) ? filter : null
 }
 
@@ -400,16 +509,20 @@ export function settingsAttention({
   dot,
   status,
   items,
+  fleetPending = false,
 }: {
   signIn: number
   dot: boolean
   status: UpdateStatus | null
   items: readonly UpdateItem[]
+  fleetPending?: boolean
 }): boolean {
   if (signIn > 0) return true
   if (!dot) return false
   const state = status?.state
   const appDismissed =
     (state?.kind === 'ready' || state?.kind === 'available') && status?.dismissed === state.version
-  return appDismissed || items.some((item) => item.kind === 'harness' && item.skipped)
+  return (
+    appDismissed || fleetPending || items.some((item) => item.kind === 'harness' && item.skipped)
+  )
 }

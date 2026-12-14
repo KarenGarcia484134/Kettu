@@ -24,6 +24,8 @@ export interface ThoughtTranslationActionProps {
 }
 
 export interface ThoughtSummaryViewProps extends ThoughtTranslationActionProps {
+  /** Stable lineage token across pure `entry.appendText` updates of the thought entry. */
+  textLineage?: symbol
   maxHeight: number
   defaultOpen?: boolean
   resetKey?: string
@@ -58,6 +60,7 @@ function useThoughtTranslationState({
     record.translation !== null
   const translationAgent = record.agent?.trim() || null
   const translationModel = record.model?.trim() || null
+  const translationFallbackFrom = record.fallbackFrom?.trim() || null
   const translationAttribution =
     translationAgent && translationModel
       ? translationAgent.toLowerCase() === translationModel.toLowerCase()
@@ -65,7 +68,12 @@ function useThoughtTranslationState({
         : `${translationAgent} · ${translationModel}`
       : (translationAgent ?? translationModel)
   const translationSource = translationAttribution
-    ? t('thoughtTranslation.translatedBy', { agent: translationAttribution })
+    ? translationFallbackFrom
+      ? t('thoughtTranslation.translatedByFallback', {
+          agent: translationAttribution,
+          from: translationFallbackFrom,
+        })
+      : t('thoughtTranslation.translatedBy', { agent: translationAttribution })
     : null
   const displayedMarkdown = showingTranslation ? record.translation! : markdown
 
@@ -232,6 +240,7 @@ export const ThoughtSummaryView = memo(function ThoughtSummaryView({
   entryId,
   markdown,
   streaming,
+  textLineage,
   maxHeight,
   defaultOpen = false,
   resetKey,
@@ -354,6 +363,7 @@ export const ThoughtSummaryView = memo(function ThoughtSummaryView({
               <Markdown
                 markdown={displayedMarkdown}
                 streaming={showingTranslation ? false : streaming}
+                textLineage={showingTranslation ? undefined : textLineage}
                 className="markdown-muted markdown-thought"
               />
             </div>

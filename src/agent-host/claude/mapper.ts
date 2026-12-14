@@ -10,6 +10,7 @@ import type {
   ToolEntry,
   UserContent,
 } from '@shared/thread'
+import { kettuGatewayCallOf } from '@shared/mcp-call'
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
 import { t } from '../i18n'
 import { isSleepToolName } from '../interruptible-wait'
@@ -25,11 +26,17 @@ import {
 import {
   addEntry,
   commandDescription,
+  compactionEntryId,
+  findActiveToolEntryId,
+  findMessageEntryId,
+  findToolEntryId,
   messageEntryId,
   rateLimitEffects,
   rawInputText,
+  sessionMessageEntryId,
   toLf,
   toolEffects,
+  toolEntryId,
   withoutAhead,
   type MapperContext,
   type MapperEffect,
@@ -63,10 +70,12 @@ interface RequestTiming {
   tokens: number
 }
 
-/** Output for one session, built against its thread when it is delivered. */
+/** 单条会话投递，在送达时基于目标线程上下文生成补丁与副作用。 */
 export interface Delivery {
-  /** The agent's own id of the session: the session's, or a subagent's task id. */
+  /** Agent 侧的会话 ID：主会话 ID 或原生子代理的 task ID。 */
   sessionId: string
+  /** 若本条投递报告了后台运行状态切换，附带其摘要以便连接层做唤醒交接保护。 */
+  backgroundRunning?: { running: boolean; listed: boolean }
   map(ctx: MapperContext): MapperOutput
 }
 
@@ -184,12 +193,20 @@ const TASK_TITLE_LIMIT = 300
 const TASK_SUMMARY_LIMIT = 1000
 const TASK_COMMAND_LIMIT = 2000
 
-/** The board's kind for a Claude Code task type, or null for a subagent, which is a session. */
-function backgroundKind(taskType: unknown): BackgroundTaskView['kind'] | null {
+/** 将 Claude Code 的任务类型映射到任务面板分类；原生子代理返回 null（走独立会话）。 */
+function backgroundKind(
+  taskType: unknown,
+  toolName?: string,
+  taskKind?: unknown,
+): BackgroundTaskView['kind'] | null {
   const type = typeof taskType === 'string' ? taskType.toLowerCase() : ''
+  const explicitKind = typeof taskKind === 'string' ? taskKind.toLowerCase() : ''
   if (type === 'local_agent' || type === 'subagent') return null
+  // 内置 Monitor 工具在线上发送 task_type: 'local_bash'，需结合工具名或 kind 映射为 monitor。
+  if (toolName === 'Monitor' || explicitKind === 'monitor' || type.includes('monitor')) {
+    return 'monitor'
+  }
   if (type.includes('bash') || type.includes('shell')) return 'shell'
-  if (type.includes('monitor')) return 'monitor'
   if (type.includes('workflow')) return 'workflow'
   return 'other'
 }
@@ -226,12 +243,12 @@ export class ClaudeMapper {
   private listed = false
   /** What the session was last told about `working`; null before anything ran. */
   private told: { running: boolean; listed: boolean } | null = null
-  private compacting: string | null = null
+  private compacting: { rawId: string; entryId: string | null } | null = null
   /**
    * The compaction whose `compact_result` came before its `compact_boundary`, which the boundary
    * still ends: one compaction is one entry whichever of the two comes first.
    */
-  private compacted: string | null = null
+  private compacted: { rawId: string; entryId: string | null } | null = null
   /** In a replay: the subagents its history started, whose own histories follow. */
   readonly replayed: ReplayedSubagent[] = []
   /** In a subagent's replay: its parent, whose prompt its first message is. */
@@ -314,14 +331,15 @@ export class ClaudeMapper {
     for (const toolUseId of message.preceding_tool_use_ids) {
       const tool = this.tools.get(toolUseId)
       if (!tool) continue
-      bySession.set(tool.sessionId, [...(bySession.get(tool.sessionId) ?? []), `t:${toolUseId}`])
+      bySession.set(tool.sessionId, [...(bySession.get(tool.sessionId) ?? []), toolUseId])
     }
-    return [...bySession].map(([sessionId, ids]) => ({
+    return [...bySession].map(([sessionId, toolUseIds]) => ({
       sessionId,
       map: (ctx) => {
         const out = output()
-        for (const id of ids) {
-          if (ctx.thread.byId[id]?.kind === 'tool') {
+        for (const toolUseId of toolUseIds) {
+          const id = findToolEntryId(ctx, toolUseId)
+          if (id && ctx.thread.byId[id]?.kind === 'tool') {
             out.patches.push({ op: 'entry.update', id, changes: { label } })
           }
         }
@@ -435,9 +453,9 @@ export class ClaudeMapper {
    */
   private written(ctx: MapperContext, messageId: string): MapperOutput {
     const out = output()
-    const id = messageEntryId(ctx, 'agent', messageId)!
-    const entry = ctx.thread.byId[id]
-    if (entry?.kind === 'agent' && entry.streaming) {
+    const id = findMessageEntryId(ctx, 'agent', messageId)
+    const entry = id ? ctx.thread.byId[id] : undefined
+    if (id && entry?.kind === 'agent' && entry.streaming) {
       out.patches.push({ op: 'entry.update', id, changes: { streaming: false } })
     }
     return out
@@ -736,11 +754,11 @@ export class ClaudeMapper {
     if (SUBAGENT_TOOLS.has(name) && !asked) return out
     // A plan Claude Code writes into its own folder is no change of the project, so it shows no
     // row; in Plan mode a write's row waits for the path that tells.
-    if (FILE_WRITES.has(name) && !asked && !ctx.thread.byId[`t:${block.id}`]) {
+    if (FILE_WRITES.has(name) && !asked && !findActiveToolEntryId(ctx, block.id)) {
       if (!complete && planning(ctx)) return out
       if (complete && this.isPlan(block.input)) return out
     }
-    const id = `t:${block.id}`
+    const id = toolEntryId(ctx, block.id)
     if (!ctx.replaying && isSleepToolName(name)) {
       out.effects.push({ kind: 'interruptibleWait', id, active: true })
     }
@@ -795,9 +813,9 @@ export class ClaudeMapper {
   /** Moves a tool call to `status`, as a permission or Claude Code's progress tells. */
   toolStatus(ctx: MapperContext, toolUseId: string, status: ToolEntry['status']): MapperOutput {
     const out = output()
-    const id = `t:${toolUseId}`
-    const entry = ctx.thread.byId[id]
-    if (entry?.kind !== 'tool' || entry.status !== 'pending') return out
+    const id = findActiveToolEntryId(ctx, toolUseId)
+    const entry = id ? ctx.thread.byId[id] : undefined
+    if (!id || entry?.kind !== 'tool' || entry.status !== 'pending') return out
     out.patches.push({ op: 'entry.update', id, changes: { status } })
     toolEffects(out, toolUseId, id, entry.status, { ...entry, status })
     return out
@@ -857,13 +875,16 @@ export class ClaudeMapper {
       this.subagentResult(ctx, out, block, structured, tool!)
       return out
     }
-    const id = `t:${block.tool_use_id}`
+    const existingId = findActiveToolEntryId(ctx, block.tool_use_id)
     if (!ctx.replaying && isSleepToolName(name)) {
-      out.effects.push({ kind: 'interruptibleWait', id, active: false })
+      const waitId =
+        existingId ?? findToolEntryId(ctx, block.tool_use_id) ?? `t:${block.tool_use_id}`
+      out.effects.push({ kind: 'interruptibleWait', id: waitId, active: false })
     }
-    const entry = ctx.thread.byId[id]
+    const entry = existingId ? ctx.thread.byId[existingId] : undefined
     if (!entry && tool && block.is_error === true && isClaudeRowWhenFailed(name)) {
       // A memory write that failed wrote nothing, so its call shows as a failed row.
+      const id = toolEntryId(ctx, block.tool_use_id)
       const view = toolView(name, tool.input, this.cwd)
       addEntry(ctx, out, {
         kind: 'tool',
@@ -878,11 +899,15 @@ export class ClaudeMapper {
       })
       return out
     }
-    if (entry?.kind !== 'tool') return out
+    if (!existingId || entry?.kind !== 'tool') return out
+    const id = existingId
     const status: ToolEntry['status'] = block.is_error === true ? 'failed' : 'completed'
     const content = resultContent(name, block, structured, entry.content)
     const own = name.startsWith(KETTU_PREFIX)
-      ? workflowToolStructured(name.slice(KETTU_PREFIX.length), structured)
+      ? workflowToolStructured(
+          kettuGatewayCallOf(name, tool?.input)?.tool ?? name.slice(KETTU_PREFIX.length),
+          structured,
+        )
       : undefined
     const changes = {
       status,
@@ -943,7 +968,7 @@ export class ClaudeMapper {
     const content = resultContent(tool.name, block, structured, view.content) ?? view.content
     addEntry(ctx, out, {
       kind: 'tool',
-      id: `t:${block.tool_use_id}`,
+      id: toolEntryId(ctx, block.tool_use_id),
       title: view.title,
       toolKind: view.toolKind,
       status: failed ? 'failed' : 'completed',
@@ -1035,7 +1060,7 @@ export class ClaudeMapper {
     if (COMPACT_SUMMARY.test(joined)) {
       addEntry(ctx, out, {
         kind: 'compaction',
-        id: `c:${uuid}`,
+        id: compactionEntryId(ctx, uuid),
         status: 'completed',
         summary: toLf(joined),
       })
@@ -1047,7 +1072,7 @@ export class ClaudeMapper {
       this.prompter = null
       addEntry(ctx, out, {
         kind: 'session_message',
-        id: `sm:${prompter.messageId}`,
+        id: sessionMessageEntryId(ctx, prompter.messageId),
         senderId: ctx.sessionIdFor(prompter.parentId),
         content: [{ type: 'text', text: toLf(joined) }],
       })
@@ -1096,10 +1121,14 @@ export class ClaudeMapper {
       out.patches.push({
         op: 'entry.update',
         id,
-        changes: { content: appendContent(existing.content, content) },
+        changes: {
+          content: appendContent(existing.content, content),
+          ...(existing.agentRef || !uuid ? {} : { agentRef: uuid }),
+        },
       })
     } else {
-      addEntry(ctx, out, { kind: 'user', id, content })
+      // 回放历史用户消息时保留其 Claude transcript uuid 作为 agentRef，供后续 fork / rewind 精确匹配。
+      addEntry(ctx, out, { kind: 'user', id, content, ...(uuid ? { agentRef: uuid } : {}) })
     }
     return out
   }
@@ -1125,13 +1154,15 @@ export class ClaudeMapper {
           deliveries.push({ sessionId: parent, map: (ctx) => modeChange(ctx, mode) })
         }
         if (status === 'compacting' && !this.compacting) {
-          const id = `c:${String(message.uuid ?? Date.now())}`
-          this.compacting = id
+          const ref = { rawId: String(message.uuid ?? Date.now()), entryId: null as string | null }
+          this.compacting = ref
           this.compacted = null
           deliveries.push({
             sessionId: parent,
             map: (ctx) => {
               const out = output()
+              const id = compactionEntryId(ctx, ref.rawId)
+              ref.entryId = id
               if (!ctx.thread.byId[id]) {
                 addEntry(ctx, out, { kind: 'compaction', id, status: 'in_progress', summary: '' })
               }
@@ -1139,15 +1170,17 @@ export class ClaudeMapper {
             },
           })
         } else if (status !== 'compacting' && this.compacting && message.compact_result) {
-          const id = this.compacting
+          const ref = this.compacting
           this.compacting = null
           const failed = message.compact_result === 'failed'
-          this.compacted = failed ? null : id
+          this.compacted = failed ? null : ref
           const error = typeof message.compact_error === 'string' ? message.compact_error : ''
           deliveries.push({
             sessionId: parent,
             map: (ctx) => {
               const out = output()
+              const id = ref.entryId ?? compactionEntryId(ctx, ref.rawId)
+              ref.entryId = id
               if (ctx.thread.byId[id]?.kind !== 'compaction') return out
               out.patches.push({
                 op: 'entry.update',
@@ -1161,7 +1194,8 @@ export class ClaudeMapper {
         return deliveries
       }
       case 'compact_boundary': {
-        const id = this.compacting ?? this.compacted ?? `c:${String(message.uuid ?? Date.now())}`
+        const ref = this.compacting ?? this.compacted
+        const fallbackRawId = String(message.uuid ?? Date.now())
         this.compacting = null
         this.compacted = null
         return [
@@ -1169,6 +1203,8 @@ export class ClaudeMapper {
             sessionId: parent,
             map: (ctx) => {
               const out = output()
+              const id = ref?.entryId ?? compactionEntryId(ctx, ref?.rawId ?? fallbackRawId)
+              if (ref) ref.entryId = id
               const entry = ctx.thread.byId[id]
               if (entry?.kind === 'compaction') {
                 if (entry.status !== 'completed') {
@@ -1202,13 +1238,14 @@ export class ClaudeMapper {
     const taskId = typeof message.task_id === 'string' ? message.task_id : null
     if (!taskId) return []
     const counts = message.ambient !== true && message.skip_transcript !== true
-    const work = counts && message.is_backgrounded === true ? this.workStarted(taskId) : []
     const subagent =
       message.task_type === 'local_agent' || typeof message.subagent_type === 'string'
+    // 原生子代理仅在明确 is_backgrounded === true 时计入后台；非子代理（shell / Monitor / workflow 等）
+    // 除明确在前台阻塞（is_backgrounded === false）外均计入 working，确保结束通知能正确回落 backgroundRunning。
+    const trackedBackground =
+      counts && (subagent ? message.is_backgrounded === true : message.is_backgrounded !== false)
+    const work = trackedBackground ? this.workStarted(taskId) : []
     if (!subagent) {
-      // A command that still blocks its call is no background work, and sends no list or end that
-      // would take it back; one moved there later is counted by its update.
-      if (counts && message.is_backgrounded === undefined) this.unreported.add(taskId)
       const started: Delivery[] =
         counts && message.is_backgrounded !== false
           ? [
@@ -1252,7 +1289,7 @@ export class ClaudeMapper {
         sessionId: taskId,
         map: (ctx) => {
           const out = output()
-          const id = `sm:${toolUseId ?? taskId}`
+          const id = sessionMessageEntryId(ctx, toolUseId ?? taskId)
           if (ctx.thread.byId[id]) return out
           addEntry(ctx, out, {
             kind: 'session_message',
@@ -1334,12 +1371,12 @@ export class ClaudeMapper {
     }
   }
 
-  /** A command or monitor Claude Code started: listed unless it still blocks its tool call. */
+  /** Claude Code 启动的后台命令或 Monitor：仅在非前台阻塞时展示到后台任务列表。 */
   private backgroundStarted(message: SystemMessage, taskId: string): Delivery[] {
-    const kind = backgroundKind(message.task_type)
-    if (kind === null || message.ambient === true || message.skip_transcript === true) return []
     const tool =
       typeof message.tool_use_id === 'string' ? this.tools.get(message.tool_use_id) : null
+    const kind = backgroundKind(message.task_type, tool?.name, message.kind)
+    if (kind === null || message.ambient === true || message.skip_transcript === true) return []
     const title = taskTitle(
       message.description,
       inputOf(tool?.input).command,
@@ -1348,13 +1385,20 @@ export class ClaudeMapper {
     const command = this.taskCommand(kind, message.tool_use_id)
     const known = this.background.get(taskId)
     if (known?.status === 'running') {
-      // The report that listed it first may have come without its description or its call.
+      // 若 background_tasks_changed 先于 task_started 到达且未带 tool_use_id，需在此补齐 monitor 类型、标题与命令。
       const next = {
         ...known,
+        ...(kind === 'monitor' && known.kind !== 'monitor' ? { kind } : {}),
         ...(title !== '' ? { title } : {}),
         ...(command !== undefined ? { command } : {}),
       }
-      if (next.title === known.title && next.command === known.command) return []
+      if (
+        next.kind === known.kind &&
+        next.title === known.title &&
+        next.command === known.command
+      ) {
+        return []
+      }
       this.background.set(taskId, next)
       return this.backgroundDelivery()
     }
@@ -1379,9 +1423,9 @@ export class ClaudeMapper {
     return this.backgroundDelivery()
   }
 
-  /** The command of the Bash call that started a shell task, when that call is known. */
+  /** 提取 shell 或命令型 Monitor 任务对应的命令行文本。 */
   private taskCommand(kind: BackgroundTaskView['kind'], toolUseId: unknown): string | undefined {
-    if (kind !== 'shell' || typeof toolUseId !== 'string') return undefined
+    if ((kind !== 'shell' && kind !== 'monitor') || typeof toolUseId !== 'string') return undefined
     const command = inputOf(this.tools.get(toolUseId)?.input).command
     return typeof command === 'string' && command !== ''
       ? clip(command, TASK_COMMAND_LIMIT)
@@ -1418,8 +1462,20 @@ export class ClaudeMapper {
         this.foreground.delete(id)
         continue
       }
-      const kind = typeof entry.subagent_type === 'string' ? null : backgroundKind(entry.task_type)
-      if (kind === null || this.background.has(id)) continue
+      const tool = typeof entry.tool_use_id === 'string' ? this.tools.get(entry.tool_use_id) : null
+      const kind =
+        typeof entry.subagent_type === 'string'
+          ? null
+          : backgroundKind(entry.task_type, tool?.name, entry.kind)
+      if (kind === null) continue
+      const existing = this.background.get(id)
+      if (existing) {
+        if (existing.status === 'running' && kind === 'monitor' && existing.kind !== 'monitor') {
+          this.background.set(id, { ...existing, kind })
+          changed = true
+        }
+        continue
+      }
       const held = this.foreground.get(id)
       this.foreground.delete(id)
       const command = this.taskCommand(kind, entry.tool_use_id)
@@ -1462,7 +1518,13 @@ export class ClaudeMapper {
     }
     this.told = now
     const effect: MapperEffect = { kind: 'backgroundRunning', ...now }
-    return [{ sessionId: this.sessionId, map: () => ({ patches: [], effects: [effect] }) }]
+    return [
+      {
+        sessionId: this.sessionId,
+        backgroundRunning: now,
+        map: () => ({ patches: [], effects: [effect] }),
+      },
+    ]
   }
 
   /**
@@ -1537,6 +1599,7 @@ export class ClaudeMapper {
       ? [
           {
             sessionId: this.sessionId,
+            backgroundRunning: { running: false, listed: false },
             map: () => ({
               patches: [],
               effects: [{ kind: 'backgroundRunning', running: false, listed: false }],
@@ -1579,11 +1642,11 @@ export class ClaudeMapper {
     return this.subagentState(parent, taskId, { kind: waits ? 'requires_action' : 'running' })
   }
 
-  /** Whether a running subagent or non-shell background task keeps Claude Code from going idle. */
+  /** 只要仍有运行中的原生子代理或任意后台任务（含 shell / Monitor / workflow 等），即可能延后 idle。 */
   holdsIdleBack(): boolean {
-    if (this.running.size > 0) return true
+    if (this.running.size > 0 || this.working.size > 0) return true
     for (const task of this.background.values()) {
-      if (task.kind !== 'shell' && task.status === 'running') return true
+      if (task.status === 'running') return true
     }
     return false
   }

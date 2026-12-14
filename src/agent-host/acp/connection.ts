@@ -21,6 +21,7 @@ import {
   type AvailableCommand,
   type ClientConnection,
   type ContentBlock,
+  type CreateElicitationResponse,
   type InitializeResponse,
   type McpServer as AcpMcpServer,
   type PromptResponse,
@@ -44,6 +45,7 @@ import {
   type AgentConnection,
   type AgentInit,
   type AuthMethodInfo,
+  type CollectedTurn,
   type ConnectionHooks,
   type ForkPoint,
   type ListedSession,
@@ -65,6 +67,7 @@ import type { AgentTransport, MessageTransport } from '../driver'
 import type { Env } from '../find-command'
 import {
   findCommandRoots,
+  findUniqueDirectChild,
   processControl,
   stopCommandInTree,
   type ProcessControl,
@@ -73,6 +76,7 @@ import {
 import { withHome } from '../shell-env'
 import { isAgyTokenRefreshFailure } from '../antigravity-token'
 import { t } from '../i18n'
+import { normalizeLocalPath } from '../paths'
 import {
   AgySuggestionStripper,
   type MarkerOutcome,
@@ -82,6 +86,9 @@ import { planRevision } from '../plan-revision'
 import {
   addEntry,
   addTokenTotals,
+  findMessageEntryId,
+  findToolEntryId,
+  isEntryOccupied,
   isStopReason,
   mergeConfig,
   type MapperContext,
@@ -96,6 +103,7 @@ import {
   antigravityTierSignIn,
 } from '../vendor-usage/antigravity'
 import { AcpMetrics } from './acp-metrics'
+import { geminiOAuthAuthError, inspectGeminiSavedAuth } from './gemini-auth'
 import {
   GOOSE_SESSION_UPDATE,
   KNOWN_UPDATES,
@@ -127,6 +135,16 @@ import {
   resolveSafeAgyTaskLogFile,
 } from './agy-task-log'
 import {
+  agyModelOptionOf,
+  hasEmptyAgyModelTable,
+  isAgyModelOptionId,
+  isAgyPoisonedModelError,
+  isValidAgyModelId,
+  pickFallbackAgyModel,
+  sanitizeAgyModelChoices,
+  withAgyModelValue,
+} from './agy-model'
+import {
   approved,
   buildMode,
   currentMode,
@@ -137,6 +155,32 @@ import {
   plansAgy,
   planWrite,
 } from './agy-plan'
+import {
+  DEFAULT_OMP_MODE,
+  OMP_AUTO_MODE,
+  OMP_DEFAULT_MODE,
+  OMP_FULL_ACCESS_MODE,
+  OMP_MODE_OPTION,
+  OMP_PLAN_MODE,
+  OMP_SESSION_ALLOW_OPTION_ID,
+  OmpSessionGrants,
+  evaluateOmpPermission,
+  hasNativeOmpFullMode,
+  isOmpMode,
+  ompPermissionOptions,
+  supportsOmpPlanMode,
+  withOmpMode,
+  type OmpBuildMode,
+  type OmpMode,
+  type OmpPolicyDecision,
+} from './omp-access'
+import {
+  OMP_ELICITATION,
+  askOmpInCard,
+  extractOmpPlanWrite,
+  parseOmpPlanApproval,
+  promptOmpPlanApproval,
+} from './omp-elicitation'
 import {
   GROK_AUTO_MODE,
   GROK_DEFAULT_MODE,
@@ -170,6 +214,11 @@ import {
   buildSessionGrantOption,
   evaluateAgyPermission,
 } from './agy-auto-policy'
+import {
+  forbidsAutoReviewSessionGrant,
+  isHardAutoReviewEscalation,
+  readPermissionAutoReview,
+} from './agy-auto-review'
 import { AgyBackgroundWait, agyTailReader, type AgyTailReader } from './agy-background-wait'
 import { AgyCommands } from './agy-commands'
 import {
@@ -178,9 +227,21 @@ import {
   readAgyMaxGenIdx,
   scanAgySkillsOnDisk,
 } from './agy-context'
+import {
+  AGY_FORK_MIN_VERSION,
+  acpDeclaresForkAtMessage,
+  isAgyForkInvalidPointError,
+  isAgyForkUnsupportedError,
+} from './agy-fork'
 import { AgyMetrics, agyStepReader, type AgyStepReader } from './agy-metrics'
 import { systemPromptMeta, takesSystemPromptAppend } from './agy-prompt'
-import { AGY_ELICITATION, askInCard, asksQuestions, OpenAsks } from './agy-questions'
+import {
+  AGY_ELICITATION,
+  askInCard,
+  asksQuestions,
+  describeAgyForm,
+  OpenAsks,
+} from './agy-questions'
 import {
   AgySubagents,
   agyStore,
@@ -193,10 +254,14 @@ import {
   AGY_APP_DATA_DIR_FLAG,
   DEFAULT_AGY_APP_DATA_DIR,
   isSafeAgyAppDataDir,
+  listAgySessionsAcrossStores,
   offersSessionArg,
   resolveAgyAppDataDir,
   SESSION_ARGS_META,
 } from './agy-store'
+import { AgySwarm, stripAgySwarmDeadHint } from './agy-swarm'
+import { inferSwarmWorkerRole } from '@shared/swarm'
+import { mcpCallOf } from '@shared/mcp-call'
 import {
   AGY_TRANSIENT_NOT_FOUND_CONTINUE_PROMPT,
   AgyNotFoundRetryState,
@@ -205,6 +270,7 @@ import {
 import { addModels, PromptChain, steersAgy, type ChainAnswer } from './agy-steering'
 import {
   agyAutoAllowed,
+  agyMcpOrigin,
   agyPlanUpdate,
   fromAgy,
   inWholeFile,
@@ -214,7 +280,22 @@ import {
 } from './agy-tools'
 import { fromCodeMode } from './code-mode'
 import { fromCodebuddy, parseCodebuddyContextBreakdown } from './codebuddy-tools'
+import {
+  CURSOR_PARAMETERIZED_MODEL_PICKER_META,
+  encodeCursorConfigValue,
+  normalizeCursorConfig,
+  type CursorBooleanSelectEncoding,
+} from './cursor-config'
+import {
+  SESSION_MODELS_META,
+  mergeHermesModelConfig,
+  readHermesConfigOption,
+  readHermesSessionModelState,
+  sessionModelStateConfigOption,
+  withModelChoiceValue,
+} from './hermes-config'
 import { forkPointMeta, forksAtMessage } from './fork-point'
+import { resolveHiddenPermission } from './hidden-permission'
 import {
   DELETE_AGAIN_MS,
   hiddenRemoval,
@@ -377,6 +458,10 @@ export interface AcpOptions {
   agyAppDataDir?: (sessionId: string) => Promise<string | null>
   /** 可注入的 agy 隐藏会话清理器，便于单元测试验证清理流程。 */
   agyCleaner?: AgySessionCleaner | null
+  /** 可选的 agy Swarm 磁盘监听防抖毫秒数，便于单元测试注入。 */
+  agySwarmDebounceMs?: number
+  /** 可选的 agy Swarm 磁盘轮询兜底毫秒数，便于单元测试注入。 */
+  agySwarmPollMs?: number
   /** ACP protocol selection for dual-stack negotiation: auto-negotiate (default), v1, or v2. */
   protocol?: 'auto' | 1 | 2
 }
@@ -404,10 +489,22 @@ const GOOSE_CLIENT_CAPABILITIES = {
   _meta: { ...CLIENT_CAPABILITIES._meta, goose: { customNotifications: true } },
 }
 
+/** Cursor 仅在客户端声明 `parameterizedModelPicker` 时下发独立思考强度与上下文/快速模式选项。 */
+const CURSOR_CLIENT_CAPABILITIES = {
+  ...CLIENT_CAPABILITIES,
+  _meta: {
+    ...CLIENT_CAPABILITIES._meta,
+    [CURSOR_PARAMETERIZED_MODEL_PICKER_META]: true,
+  },
+}
+
 /** Client capabilities advertised during an ACP v1 `initialize` handshake for `agentId`. */
 export function v1ClientCapabilities(agentId?: AgentId): Record<string, unknown> {
-  if (agentId === 'antigravity') return { ...CLIENT_CAPABILITIES, elicitation: AGY_ELICITATION }
-  if (agentId === 'goose') return GOOSE_CLIENT_CAPABILITIES
+  const harness = agentId ? harnessOf(agentId) : undefined
+  if (harness === 'antigravity') return { ...CLIENT_CAPABILITIES, elicitation: AGY_ELICITATION }
+  if (harness === 'omp') return { ...CLIENT_CAPABILITIES, elicitation: OMP_ELICITATION }
+  if (harness === 'goose') return GOOSE_CLIENT_CAPABILITIES
+  if (harness === 'cursor') return CURSOR_CLIENT_CAPABILITIES
   return CLIENT_CAPABILITIES
 }
 
@@ -530,6 +627,17 @@ interface AgyPlans {
   last: string | null
 }
 
+/** 单个会话取消链路的关键时间点（单调时钟毫秒），用于定位取消卡顿阶段。 */
+interface AcpCancelTrace {
+  startedAt: number
+  notifiedAt: number | null
+  responseAt: number | null
+}
+
+function elapsedMs(start: number, end: number): number {
+  return Math.max(0, Math.round(end - start))
+}
+
 /** agy 会话的访问模式与重启状态（同时承载完全访问重启与 Kettu 托管 Auto 模式）。 */
 interface AgyAccess {
   cwd: string
@@ -561,6 +669,20 @@ interface GrokAccess {
   /** 上游是否已原生提供包含完全访问的 mode 选项（为 true 时直接透传上游）。 */
   nativeMode: boolean
   /** 展示给界面的最新配置列表。 */
+  config: ConfigOption[]
+}
+
+/** Per-session Kettu-managed permission and plan state for OMP (`omp acp`). */
+interface OmpAccess {
+  mode: OmpMode
+  beforePlan: OmpBuildMode
+  switchingTo: OmpMode | null
+  nativeMode: boolean
+  supportsPlan: boolean
+  enforced: boolean
+  cwd: string | null
+  grants: OmpSessionGrants
+  lastPlanMarkdown: string | null
   config: ConfigOption[]
 }
 
@@ -619,6 +741,33 @@ export function isAgyServerRestartNotice(text: string): boolean {
   return AGY_SERVER_RESTART_NOTICE.test(text)
 }
 
+function matchesAgyServerRestartUpdate(update: SessionUpdate): boolean {
+  switch (update.sessionUpdate) {
+    case 'notice':
+      return (
+        isAgyServerRestartNotice(update.title) ||
+        (typeof update.description === 'string' && isAgyServerRestartNotice(update.description))
+      )
+    case 'session_message': {
+      const text = (update.content ?? [])
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('')
+      return isAgyServerRestartNotice(text)
+    }
+    case 'session_message_chunk':
+      return update.content.type === 'text' && isAgyServerRestartNotice(update.content.text)
+    case 'user_message_chunk':
+      return update.content.type === 'text' && isAgyServerRestartNotice(update.content.text)
+    case 'agent_message_chunk': {
+      if (update.content.type !== 'text') return false
+      const inlineWarning = parseAgyInlineWarning(update.content.text)
+      return inlineWarning !== null && isAgyServerRestartNotice(inlineWarning)
+    }
+    default:
+      return false
+  }
+}
+
 /** Kettu's prompt blocks as ACP content blocks. */
 function contentBlocks(prompt: readonly PromptBlock[]): ContentBlock[] {
   return prompt.map((block): ContentBlock => {
@@ -632,6 +781,12 @@ function contentBlocks(prompt: readonly PromptBlock[]): ContentBlock[] {
           data: block.data,
           ...(block.uri !== undefined ? { uri: block.uri } : {}),
         }
+      case 'audio':
+        return {
+          type: 'audio',
+          mimeType: block.mimeType,
+          data: block.data,
+        }
       case 'resource_link':
         return {
           type: 'resource_link',
@@ -643,11 +798,18 @@ function contentBlocks(prompt: readonly PromptBlock[]): ContentBlock[] {
       case 'resource':
         return {
           type: 'resource',
-          resource: {
-            uri: block.resource.uri,
-            mimeType: block.resource.mimeType,
-            text: block.resource.text,
-          },
+          resource:
+            'text' in block.resource
+              ? {
+                  uri: block.resource.uri,
+                  mimeType: block.resource.mimeType,
+                  text: block.resource.text,
+                }
+              : {
+                  uri: block.resource.uri,
+                  mimeType: block.resource.mimeType,
+                  blob: block.resource.blob,
+                },
         }
     }
   })
@@ -680,6 +842,8 @@ export class AcpConnection implements AgentConnection {
   private readonly unregistered = new Set<string>()
   /** Sessions Kettu runs a report in, which no thread shows. */
   private readonly collectors = new Map<string, (update: SessionUpdate) => void>()
+  /** 隐藏会话（侧聊/摘要等）打开或 fork 时的工作目录，用于只读权限敏感路径判定。 */
+  private readonly hiddenCwds = new Map<string, string>()
   /** OpenCode's subagent sessions, to the session each runs under. */
   private readonly children = new Map<string, string>()
   /** How its hidden sessions go, once `initialize` has answered. */
@@ -716,6 +880,8 @@ export class AcpConnection implements AgentConnection {
   private agyAppDataDirRouting = false
   /** Resolved `app_data_dir` for loaded/resumed agy sessions (e.g. `'antigravity'` for IDE). */
   private readonly agyAppDataDirs = new Map<string, string>()
+  /** Non-default `app_data_dir` observed during multi-store `session/list`, bounded LRU fallback. */
+  private readonly agyListedAppDataDirs = new Map<string, string>()
   /** agy 打开的隐藏会话集合，用于识别发过 prompt 后需要静默清理的会话。 */
   private readonly agyHidden = new Set<string>()
   /** 已落盘（发过 prompt 或由隐藏 fork 创建）、关闭后必须执行清理的 agy 隐藏会话集合。 */
@@ -728,10 +894,30 @@ export class AcpConnection implements AgentConnection {
   private supportsAdditionalDirectories = false
   /** agy 会话的托管模式与完全访问状态（按 sessionId 索引）。 */
   private readonly agyAccess = new Map<string, AgyAccess>()
+  /** 按会话缓存 Antigravity 最新已知配置（含隐藏会话），供模型前置校验与回退使用。 */
+  private readonly agySessionConfigs = new Map<string, ConfigOption[]>()
+  /** Antigravity sessions whose backing `agy acp` subprocess reported an empty/poisoned model table. */
+  private readonly agyPoisonedSessions = new Set<string>()
   /** Grok 会话的托管权限模式状态（按 sessionId 索引）。 */
   private readonly grokAccess = new Map<string, GrokAccess>()
+  /** Per-session Kettu-managed permission state for OMP sessions. */
+  private readonly ompAccess = new Map<string, OmpAccess>()
+  /** Monotonic counter for synthetic tool call IDs on OMP form elicitations. */
+  private ompElicitationSeq = 0
+  /** Cursor 被规范化为布尔开关的字符串下拉选项编码表，供 `setConfigOption` 还原线上字符串值。 */
+  private readonly cursorBooleanSelects = new Map<string, CursorBooleanSelectEncoding>()
+  /** Sessions whose model selector came from legacy ACP `models` (`SessionModelState`) or Hermes config fallback. */
+  private readonly legacyModelSessions = new Set<string>()
+  /** Latest known config snapshot for Hermes and legacy-model sessions, used after `session/set_model`. */
+  private readonly sessionModelConfigs = new Map<string, ConfigOption[]>()
+  /** Latest Hermes `config.yaml` model option read for this connection. */
+  private hermesConfigOption: ConfigOption | null = null
   /** Per-session serialization tail for config mutations and agy access restarts. */
   private readonly configQueues = new Map<string, Promise<void>>()
+  /** 正在入口等待挂起配置或 agy 重启完成的 prompt 取消唤醒回调集合（按 sessionId 索引）。 */
+  private readonly promptConfigWaiters = new Map<string, Set<() => void>>()
+  /** 当前会话进行中的取消耗时追踪记录（按 sessionId 索引），供退出 prompt 时输出结构化日志。 */
+  private readonly cancelTraces = new Map<string, AcpCancelTrace>()
   /** agy 根会话（及其子智能体共享）的「本会话总是允许」授权记忆。 */
   private readonly agySessionGrants = new Map<string, AgySessionGrants>()
   /** agy 用户 settings.json 中 permissions.ask 规则缓存（按文件 mtime 自动刷新）。 */
@@ -746,6 +932,10 @@ export class AcpConnection implements AgentConnection {
   private readonly agyBoundProbed = new Map<string, Set<string>>()
   /** agy's sub-agents, once `initialize` named a version they were measured on. */
   private subagents: AgySubagents | null = null
+  /** Antigravity Swarm 只读监听与无盘降级引擎。 */
+  private agySwarm: AgySwarm | null = null
+  /** 已通过 `loadSubagent` 挂入父 agy 进程的子代理会话 ID 集合。 */
+  private readonly loadedSubagents = new Set<string>()
   /** Where each agy session was opened and with which servers, which its sub-agents load with. */
   private readonly agyOpened = new Map<string, { cwd: string; options: SessionOptions }>()
   /** Skill names discovered on disk for each agy working directory, to tag skills as stackable. */
@@ -827,12 +1017,38 @@ export class AcpConnection implements AgentConnection {
       .onRequest(methods.client.session.requestPermission, async (ctx) => {
         const target = this.targets.get(ctx.params.sessionId)
         if (!target) {
+          // 隐藏收集会话（侧聊 fork/hidden、后台标题/摘要等）不在 targets 中，按只读策略静默裁决：
+          // 安全只读工具放行，写/执行/危险/未知工具返回 reject_once 而非 cancelled，避免整轮中止。
+          if (this.collectors.has(ctx.params.sessionId)) {
+            const asked = this.agy ? unwrapAgyMcpTool(ctx.params.toolCall) : ctx.params.toolCall
+            const userAskRules = this.agy
+              ? await this.agyUserAskRules.read(this.hooks.home)
+              : undefined
+            const resolved = resolveHiddenPermission(asked, ctx.params.options, {
+              cwd: this.hiddenCwds.get(ctx.params.sessionId) ?? null,
+              agy: this.agy,
+              platform: this.hooks.platform,
+              homeDir: this.hooks.home,
+              userAskRules,
+            })
+            if (resolved.decision === 'cancelled') {
+              hooks.log(
+                'warn',
+                `Hidden session ${ctx.params.sessionId} permission request lacked reject_once option`,
+              )
+            }
+            return resolved.response
+          }
           // Never approve without the user: a request for an unknown session is declined.
           hooks.log('warn', `Permission request for unknown session ${ctx.params.sessionId}`)
           return { outcome: { outcome: 'cancelled' } }
         }
         // 解包 agy 懒加载 MCP 包装层（call_mcp_tool）与 Kettu 网关（call_kettu_tool），还原为真实工具再做权限判定。
-        const asked = this.agy ? unwrapAgyMcpTool(ctx.params.toolCall) : ctx.params.toolCall
+        const asked = this.agy
+          ? unwrapAgyMcpTool(ctx.params.toolCall, target.context().scope)
+          : ctx.params.toolCall
+        const autoReview = this.agy ? readPermissionAutoReview(ctx.params) : null
+        const hardAutoReviewEscalation = isHardAutoReviewEscalation(autoReview)
         const allowOnceId =
           ctx.params.options.find((option) => option.kind === 'allow_once')?.optionId ?? null
         let agyDecision: ReturnType<typeof evaluateAgyPermission> | null = null
@@ -842,9 +1058,12 @@ export class AcpConnection implements AgentConnection {
           const rootId = this.agyRootOf(ctx.params.sessionId)
           const access = this.agyAccess.get(rootId)
           const cwd = this.agyOpened.get(rootId)?.cwd ?? null
-          // 用户已切到完全访问（含回合运行中挂起等待重启生效期间）时，自动放行工具权限请求，
+          // 用户已切到完全访问（含回合运行中挂起或后台重启切换中）时，自动放行工具权限请求，
           // 避免本轮或子代理结束前仍反复弹窗（仍遵守下方 PLUG-7 插件预检）。
-          const fullAccess = access?.full === true || access?.pending === FULL_ACCESS
+          const fullAccess =
+            access?.full === true ||
+            access?.pending === FULL_ACCESS ||
+            access?.switching === FULL_ACCESS
           const autoMode = !fullAccess && this.agyMode(ctx.params.sessionId) === AUTO_MODE
           agyGrants = this.agyGrantsOf(rootId)
           const userAskRules = autoMode
@@ -861,6 +1080,41 @@ export class AcpConnection implements AgentConnection {
                 agentHome: this.hooks.home,
                 agyAppDataDir: this.agyAppDataDirs.get(rootId),
               })
+          // Never let managed Auto or a session grant silently bypass a hard upstream escalation
+          // (e.g. PreToolUse force_ask_hook, secure_mode, cross_project_isolation, effective_grant).
+          if (
+            hardAutoReviewEscalation &&
+            !fullAccess &&
+            agyDecision.action === 'allow' &&
+            agyDecision.source !== 'always'
+          ) {
+            const meta = evaluateAgyPermission(asked, {
+              cwd,
+              autoMode: false,
+              allowed: this.autoAllowed.get(ctx.params.sessionId),
+              agentHome: this.hooks.home,
+              agyAppDataDir: this.agyAppDataDirs.get(rootId),
+            })
+            agyDecision = {
+              action: 'ask',
+              risk: meta.action === 'ask' && meta.risk === 'destructive' ? 'destructive' : 'risky',
+              ...(meta.action === 'ask' && meta.reason ? { reason: meta.reason } : {}),
+              sessionGrant:
+                forbidsAutoReviewSessionGrant(autoReview) || meta.action !== 'ask'
+                  ? null
+                  : meta.sessionGrant,
+            }
+          } else if (hardAutoReviewEscalation && agyDecision.action === 'ask') {
+            const redundantUserRule =
+              autoReview?.trigger?.type === 'effective_grant' &&
+              agyDecision.reason === t('antigravity.auto.reason.userRule')
+            agyDecision = {
+              ...agyDecision,
+              risk: agyDecision.risk === 'safe' ? 'risky' : agyDecision.risk,
+              ...(redundantUserRule ? { reason: undefined } : {}),
+              ...(forbidsAutoReviewSessionGrant(autoReview) ? { sessionGrant: null } : {}),
+            }
+          }
           if (agyDecision.action === 'allow' && allowOnceId !== null) {
             // 遵守 PLUG-7：即便命中自动放行，也必须先经过已安装插件的权限预检（插件可拒绝、不能批准）。
             if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
@@ -921,6 +1175,46 @@ export class AcpConnection implements AgentConnection {
           }
         }
 
+        let ompDecision: OmpPolicyDecision | null = null
+        let ompState: OmpAccess | undefined
+        if (this.omp) {
+          ompState = this.ompAccess.get(ctx.params.sessionId)
+          if (ompState && !ompState.nativeMode) {
+            ompDecision = evaluateOmpPermission(ctx.params.toolCall, {
+              mode: ompState.switchingTo ?? ompState.mode,
+              cwd: ompState.cwd,
+              enforced: ompState.enforced,
+              grants: ompState.grants,
+              platform: this.hooks.platform,
+              homeDir: this.hooks.home,
+            })
+            if (ompDecision.action === 'allow' && allowOnceId !== null) {
+              // Respect PLUG-7: even auto-allowed calls run installed permission plugin preflight.
+              if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
+                const context = target.context()
+                const toolCall = askedCall(ctx.params.toolCall, this.naming, context)
+                const { entryId, output } = mapPermissionToolCall(toolCall, context)
+                const denied = await target.checkPermissionPlugin(
+                  {
+                    toolCallId: ctx.params.toolCall.toolCallId,
+                    toolEntryId: entryId,
+                    output,
+                    options: ompPermissionOptions(ctx.params.options, ompDecision),
+                  },
+                  ctx.signal,
+                )
+                if (denied !== null) {
+                  const picked = optionAnswer(denied)
+                  return picked === 'cancelled'
+                    ? { outcome: { outcome: 'cancelled' } }
+                    : { outcome: { outcome: 'selected', optionId: picked.optionId } }
+                }
+              }
+              return { outcome: { outcome: 'selected', optionId: allowOnceId } }
+            }
+          }
+        }
+
         const shaped = this.agy
           ? await inWholeFile(
               fromAgy(asked),
@@ -930,7 +1224,10 @@ export class AcpConnection implements AgentConnection {
         const context = target.context()
         const toolCall = askedCall(shaped, this.naming, context)
         const { entryId, output } = mapPermissionToolCall(toolCall, context)
-        const options = mapPermissionOptions(ctx.params.options)
+        const options =
+          this.omp && ompDecision !== null
+            ? ompPermissionOptions(ctx.params.options, ompDecision)
+            : mapPermissionOptions(ctx.params.options)
         // agy ACP 仅提供 allow_once / reject_once；对非高危拦截补齐「本会话总是允许」选项。
         if (
           this.agy &&
@@ -944,22 +1241,77 @@ export class AcpConnection implements AgentConnection {
           if (insertAt >= 0) options.splice(insertAt + 1, 0, sessionOption)
           else options.unshift(sessionOption)
         }
+        const resolvedMcpTool = (():
+          { server: string; tool: string; rawInput?: unknown } | undefined => {
+          const origin = agyMcpOrigin(asked)
+          if (origin) {
+            return {
+              server: origin.server,
+              tool: origin.tool,
+              ...(asked.rawInput !== undefined ? { rawInput: asked.rawInput } : {}),
+            }
+          }
+          const rawName = (asked as { name?: unknown }).name
+          const name = typeof rawName === 'string' ? rawName.trim() : ''
+          const claudeCall =
+            mcpCallOf(name) ??
+            (typeof toolCall.title === 'string' ? mcpCallOf(toolCall.title) : null)
+          if (claudeCall && claudeCall.direct) {
+            return {
+              server: claudeCall.server,
+              tool: claudeCall.tool,
+              ...(asked.rawInput !== undefined ? { rawInput: asked.rawInput } : {}),
+            }
+          }
+          if (this.agy && name.startsWith('mcp_')) {
+            const rest = name.slice(4)
+            const knownServers = [
+              ...(this.autoAllowed.get(ctx.params.sessionId)?.byServer.keys() ?? []),
+            ].sort((a, b) => b.length - a.length)
+            for (const server of knownServers) {
+              if (rest.startsWith(`${server}_`) && rest.length > server.length + 1) {
+                return {
+                  server,
+                  tool: rest.slice(server.length + 1),
+                  ...(asked.rawInput !== undefined ? { rawInput: asked.rawInput } : {}),
+                }
+              }
+            }
+            const split = rest.indexOf('_')
+            if (split > 0 && split < rest.length - 1) {
+              return {
+                server: rest.slice(0, split),
+                tool: rest.slice(split + 1),
+                ...(asked.rawInput !== undefined ? { rawInput: asked.rawInput } : {}),
+              }
+            }
+          }
+          return undefined
+        })()
         this.agyWait?.onCardStart(ctx.params.sessionId)
         this.ompWait?.onCardStart(ctx.params.sessionId)
         let answer: PermissionAnswer
         try {
+          const riskDecision =
+            agyDecision?.action === 'ask'
+              ? agyDecision
+              : ompDecision?.action === 'ask'
+                ? ompDecision
+                : null
           answer = await target.requestPermission(
             {
               toolCallId: ctx.params.toolCall.toolCallId,
               toolEntryId: entryId,
               output,
               options,
-              ...(agyDecision?.action === 'ask'
+              ...(resolvedMcpTool ? { mcpTool: resolvedMcpTool } : {}),
+              ...(riskDecision
                 ? {
-                    risk: agyDecision.risk,
-                    ...(agyDecision.reason ? { reason: agyDecision.reason } : {}),
+                    risk: riskDecision.risk,
+                    ...(riskDecision.reason ? { reason: riskDecision.reason } : {}),
                   }
                 : {}),
+              ...(autoReview ? { autoReview } : {}),
             },
             ctx.signal,
           )
@@ -980,6 +1332,17 @@ export class AcpConnection implements AgentConnection {
           agyGrants?.add(agyDecision.sessionGrant)
           return { outcome: { outcome: 'selected', optionId: allowOnceId } }
         }
+        // Record fine-grained OMP session grant and return allow_once so OMP stays reversible.
+        if (
+          this.omp &&
+          picked.optionId === OMP_SESSION_ALLOW_OPTION_ID &&
+          ompDecision?.action === 'ask' &&
+          ompDecision.sessionGrant &&
+          allowOnceId !== null
+        ) {
+          ompState?.grants.add(ompDecision.sessionGrant)
+          return { outcome: { outcome: 'selected', optionId: allowOnceId } }
+        }
         return { outcome: { outcome: 'selected', optionId: picked.optionId } }
       })
       .onRequest(methods.client.elicitation.create, async (ctx) => {
@@ -990,12 +1353,39 @@ export class AcpConnection implements AgentConnection {
           this.agyWait?.onCardStart(sessionId)
           try {
             const answer = await this.openAsks.run(ctx.params, ctx.signal, (signal) =>
-              askInCard(ctx.params, asked, signal),
+              askInCard(ctx.params, asked, signal, (message) =>
+                hooks.log('info', message, { sessionId }),
+              ),
             )
             if (answer) return answer
           } finally {
             this.agyWait?.onCardEnd(sessionId)
           }
+          if (ctx.params.mode === 'form') {
+            const info = describeAgyForm(ctx.params)
+            const detail = `unrecognized agy form elicitation (toolCallId=${info.toolCallId ?? 'none'}, keys=${info.keys.join(',') || 'none'})`
+            hooks.ignored(sessionId, detail)
+            hooks.log('warn', detail, {
+              sessionId,
+              toolCallId: info.toolCallId,
+              keys: info.keys,
+            })
+            // Returning an RPC error lets agy 1.5.28+ fall back to asking the question in chat
+            // instead of silently marking all questions skipped via `{ action: 'decline' }`.
+            if (info.toolCallId !== null) {
+              throw RequestError.invalidParams(undefined, detail)
+            }
+            return { action: 'decline' }
+          }
+        }
+        if (this.omp && asked && typeof sessionId === 'string') {
+          const ompResponse = await this.handleOmpElicitation(
+            sessionId,
+            ctx.params,
+            asked,
+            ctx.signal,
+          )
+          if (ompResponse) return ompResponse
         }
         // Otherwise only a sign-in's page is taken, on the client that asked for that sign-in.
         const page = requestUrlElicitation(ctx.params)
@@ -1160,7 +1550,7 @@ export class AcpConnection implements AgentConnection {
           const target = this.targets.get(sessionId)
           if (target) this.showCommands(target, commands)
           if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-            void this.switchPending(sessionId)
+            this.triggerSwitchPending(sessionId)
           }
           return
         }
@@ -1194,7 +1584,7 @@ export class AcpConnection implements AgentConnection {
               const target = this.targets.get(sessionId)
               if (target) this.showCommands(target, commands)
               if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-                void this.switchPending(sessionId)
+                this.triggerSwitchPending(sessionId)
               }
               return
             }
@@ -1218,7 +1608,7 @@ export class AcpConnection implements AgentConnection {
         const target = this.targets.get(sessionId)
         if (target) this.showCommands(target, commands)
         if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-          void this.switchPending(sessionId)
+          this.triggerSwitchPending(sessionId)
         }
       }
       this.taskLog = async (sessionId, taskId, options) => {
@@ -1286,6 +1676,32 @@ export class AcpConnection implements AgentConnection {
    * 随后由 `mapSessionUpdate` 识别标记并保留已有上下文计数。
    */
   private normalizeIncomingMessage(message: AnyMessage): AnyMessage {
+    if (!('method' in message) && 'result' in message) {
+      const result = message.result
+      if (typeof result === 'object' && result !== null && !Array.isArray(result)) {
+        const record = result as Record<string, unknown>
+        const models = readHermesSessionModelState(record.models)
+        if (models) {
+          const meta =
+            typeof record._meta === 'object' &&
+            record._meta !== null &&
+            !Array.isArray(record._meta)
+              ? { ...(record._meta as Record<string, unknown>) }
+              : {}
+          if (!(SESSION_MODELS_META in meta)) {
+            meta[SESSION_MODELS_META] = models
+            return {
+              ...message,
+              result: {
+                ...record,
+                _meta: meta,
+              },
+            } as AnyMessage
+          }
+        }
+      }
+      return message
+    }
     if (!('method' in message) || message.method !== methods.client.session.update) return message
     const params = message.params as {
       sessionId?: unknown
@@ -1396,9 +1812,9 @@ export class AcpConnection implements AgentConnection {
     return null
   }
 
-  /** Whether the agent is agy, whose tool calls take a shape of their own. */
+  /** 判断当前连接是否属于 Antigravity（含多账号实例），其工具调用与能力探测有专属适配。 */
   private get agy(): boolean {
-    return this.hooks.agentId === 'antigravity'
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'antigravity'
   }
 
   private get goose(): boolean {
@@ -1417,8 +1833,48 @@ export class AcpConnection implements AgentConnection {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'grok'
   }
 
+  private get cursor(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'cursor'
+  }
+
+  private get gemini(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'gemini'
+  }
+
+  private get hermes(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'hermes'
+  }
+
   private map(sessionId: string, update: SessionUpdate, ctx: MapperContext): MapperOutput {
     if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') {
+      if (
+        (this.cursor || this.agy || this.hermes || this.legacyModelSessions.has(sessionId)) &&
+        update.sessionUpdate === 'config_option_update'
+      ) {
+        const mapped = this.config(update.configOptions, null)
+        if (mapped.some((option) => option.category === 'model')) {
+          this.legacyModelSessions.delete(sessionId)
+        }
+        const mergedBase = mergeConfig(ctx.thread.session.config, mapped)
+        const next = this.hermes
+          ? mergeHermesModelConfig(mergedBase, this.hermesConfigOption)
+          : mergedBase
+        if (this.agy) this.agySessionConfigs.set(sessionId, next)
+        if (this.hermes || this.legacyModelSessions.has(sessionId)) {
+          this.sessionModelConfigs.set(sessionId, next)
+        }
+        return {
+          patches: [
+            {
+              op: 'session.update',
+              changes: {
+                config: next,
+              },
+            },
+          ],
+          effects: [],
+        }
+      }
       if (this.agy && update.sessionUpdate === 'available_commands_update') {
         this.agyRawCommands.set(sessionId, update.availableCommands)
         const cwd = this.agyOpened.get(this.agyRootOf(sessionId))?.cwd
@@ -1491,6 +1947,74 @@ export class AcpConnection implements AgentConnection {
     return state
   }
 
+  /** 在写入线程前原地剥离单条 `entry.add` 中的 agy Swarm CLI 死文案与 `sidecar://` 链接。 */
+  private stripSwarmDeadHintInOutput(out: MapperOutput): MapperOutput {
+    if (!this.agy || out.patches.length === 0) return out
+    let changed = false
+    const patches = out.patches.map((patch) => {
+      if (patch.op !== 'entry.add' || patch.entry.kind !== 'agent') return patch
+      const cleaned = stripAgySwarmDeadHint(patch.entry.markdown)
+      if (!cleaned.stripped) return patch
+      changed = true
+      return {
+        ...patch,
+        entry: { ...patch.entry, markdown: cleaned.text },
+      }
+    })
+    return changed ? { ...out, patches } : out
+  }
+
+  /** 对流式分片拼接后的当前 `agent` 条目补做一次死文案与 `sidecar://` 链接清洗，避免跨 chunk 漏网或入库。 */
+  private reconcileAgySwarmDeadHint(target: SessionTarget, messageId?: string | null): void {
+    if (!this.agy) return
+    const ctx = target.context()
+    const thread = ctx.thread
+    let entryId: string | null = findMessageEntryId(ctx, 'agent', messageId)
+    if (entryId === null) {
+      for (let i = thread.order.length - 1; i >= 0; i--) {
+        const id = thread.order[i]!
+        if (thread.byId[id]?.kind === 'agent') {
+          entryId = id
+          break
+        }
+      }
+    }
+    if (entryId === null) return
+    const entry = thread.byId[entryId]
+    if (!entry || entry.kind !== 'agent') return
+    const cleaned = stripAgySwarmDeadHint(entry.markdown)
+    if (!cleaned.stripped || cleaned.text === entry.markdown) return
+    target.apply({
+      patches: [{ op: 'entry.update', id: entry.id, changes: { markdown: cleaned.text } }],
+      effects: [],
+    })
+  }
+
+  /** 将底层 agy `conversation_id` 映射到 Kettu 内部会话 ID（若已登记）。 */
+  private resolveKettuSessionId(conversationId: string, coordinatorId?: string): string | null {
+    const direct = this.targets.get(conversationId)?.context().thread.session.id
+    if (direct) return direct
+    if (coordinatorId) {
+      const viaCoord = this.targets.get(coordinatorId)?.context().sessionIdFor(conversationId)
+      if (viaCoord) return viaCoord
+    }
+    for (const target of this.targets.values()) {
+      const found = target.context().sessionIdFor(conversationId)
+      if (found) return found
+    }
+    return null
+  }
+
+  /** 清理属于指定父会话的已加载子代理标记（父进程重启、关闭或忘记会话时调用）。 */
+  private clearLoadedSubagentsOf(parentId: string): void {
+    this.loadedSubagents.delete(parentId)
+    for (const childId of [...this.loadedSubagents]) {
+      if (this.agyRootOf(childId) === parentId || this.subagentParents.get(childId) === parentId) {
+        this.loadedSubagents.delete(childId)
+      }
+    }
+  }
+
   private emitStrippedAgentText(
     sessionId: string,
     target: SessionTarget,
@@ -1503,7 +2027,11 @@ export class AcpConnection implements AgentConnection {
       content: { type: 'text', text },
       ...(messageId !== null ? { messageId } : {}),
     }
-    target.apply(this.withAccess(sessionId, this.map(sessionId, chunk, target.context())))
+    const mapped = this.stripSwarmDeadHintInOutput(
+      this.withAccess(sessionId, this.map(sessionId, chunk, target.context())),
+    )
+    target.apply(mapped)
+    this.reconcileAgySwarmDeadHint(target, messageId)
   }
 
   /** Flushes held text before a non-text update or turn boundary without leaking markers. */
@@ -1519,6 +2047,7 @@ export class AcpConnection implements AgentConnection {
     const { text, marker } = state.stripper.flushBoundary()
     state.messageId = null
     if (text !== '' && target) this.emitStrippedAgentText(sessionId, target, text, messageId)
+    else if (target) this.reconcileAgySwarmDeadHint(target, messageId)
     if (!keepPending) {
       state.pendingMarker = null
     } else if (marker !== null && !target?.context().replaying) {
@@ -1540,6 +2069,8 @@ export class AcpConnection implements AgentConnection {
     state.messageId = null
     if (result.text !== '' && target) {
       this.emitStrippedAgentText(sessionId, target, result.text, messageId)
+    } else if (target) {
+      this.reconcileAgySwarmDeadHint(target, messageId)
     }
     const pending = state.pendingMarker
     const hadReplyText = state.hadReplyText
@@ -1616,6 +2147,10 @@ export class AcpConnection implements AgentConnection {
       return
     }
     if (this.shouldSuppressAgyRestartUpdate(sessionId, update)) return
+    if (!target.context().replaying && matchesAgyServerRestartUpdate(update)) {
+      // agy stopped all subagents when its server restarted; converge tracked running children.
+      this.subagents?.restarted(this.agyRootOf(sessionId))
+    }
     if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
       const replaying = target.context().replaying
       const inlineWarning = parseAgyInlineWarning(update.content.text)
@@ -1662,7 +2197,11 @@ export class AcpConnection implements AgentConnection {
         ...update,
         content: { ...update.content, text: clean },
       }
-      target.apply(this.withAccess(sessionId, this.map(sessionId, filtered, target.context())))
+      const mapped = this.stripSwarmDeadHintInOutput(
+        this.withAccess(sessionId, this.map(sessionId, filtered, target.context())),
+      )
+      target.apply(mapped)
+      this.reconcileAgySwarmDeadHint(target, nextMessageId)
       return
     }
     if (!target.context().replaying && AGY_PROGRESS_UPDATES.has(update.sessionUpdate)) {
@@ -1715,6 +2254,7 @@ export class AcpConnection implements AgentConnection {
       this.applyUpdate(sessionId, update, target)
       this.noteCommand(sessionId, update, target)
       this.subagents?.noted(sessionId, update, replaying)
+      this.agySwarm?.noted(sessionId, update, replaying)
       this.agyMetrics?.onUpdate(sessionId, update, replaying)
       if (!replaying && this.acpMetrics) {
         if (
@@ -1827,6 +2367,8 @@ export class AcpConnection implements AgentConnection {
     if (options?.unload) return
     this.pending.delete(sessionId)
     this.prompting.delete(sessionId)
+    this.cancelPromptConfigWaiters(sessionId)
+    this.cancelTraces.delete(sessionId)
     const access = this.agyAccess.get(sessionId)
     if (access) access.pending = null
     this.agyPlans.delete(sessionId)
@@ -1839,6 +2381,8 @@ export class AcpConnection implements AgentConnection {
     this.acpMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
     this.ompWait?.forget(sessionId)
+    this.agySwarm?.forget(sessionId)
+    this.clearLoadedSubagentsOf(sessionId)
     this.agyWindows.delete(sessionId)
     this.codebuddyContext.delete(sessionId)
     this.agySuggestions.delete(sessionId)
@@ -1873,6 +2417,8 @@ export class AcpConnection implements AgentConnection {
 
   close(): void {
     this.configQueues.clear()
+    this.cancelAllPromptConfigWaiters()
+    this.cancelTraces.clear()
     this.prompting.clear()
     for (const commands of this.agyCommands.values()) commands.dispose()
     this.agyCommands.clear()
@@ -1882,6 +2428,8 @@ export class AcpConnection implements AgentConnection {
     this.acpMetrics?.stop()
     this.agyWait?.stop()
     this.ompWait?.stop()
+    this.agySwarm?.stop()
+    this.loadedSubagents.clear()
     this.agyWindows.clear()
     this.agySuggestions.clear()
     this.agyPendingCompact.clear()
@@ -1889,7 +2437,14 @@ export class AcpConnection implements AgentConnection {
     this.agyNotFoundRetry.clear()
     this.agyCleanResumes.clear()
     this.agySuppressedMessages.clear()
+    this.agySessionConfigs.clear()
+    this.agyPoisonedSessions.clear()
     this.grokAccess.clear()
+    this.ompAccess.clear()
+    this.cursorBooleanSelects.clear()
+    this.legacyModelSessions.clear()
+    this.sessionModelConfigs.clear()
+    this.hermesConfigOption = null
     this.connection.close()
     this.transport.close()
   }
@@ -1897,8 +2452,18 @@ export class AcpConnection implements AgentConnection {
   private config(
     options: Parameters<typeof mapConfig>[0],
     modes: Parameters<typeof mapConfig>[1],
+    meta?: Record<string, unknown> | null,
   ): ConfigOption[] {
-    return mapConfig(options, modes)
+    const mapped = mapConfig(options, modes)
+    if (meta && !mapped.some((option) => option.category === 'model')) {
+      const modelOption = sessionModelStateConfigOption(
+        readHermesSessionModelState(meta[SESSION_MODELS_META]),
+      )
+      if (modelOption) mapped.push(modelOption)
+    }
+    if (this.cursor) return normalizeCursorConfig(mapped, this.cursorBooleanSelects)
+    if (this.agy) return sanitizeAgyModelChoices(mapped)
+    return mapped
   }
 
   private async call<T>(run: () => Promise<T>): Promise<T> {
@@ -1958,17 +2523,21 @@ export class AcpConnection implements AgentConnection {
   }
 
   async initialize(appVersion: string, signal?: AbortSignal): Promise<AgentInit> {
+    if (this.gemini) {
+      const auth = await inspectGeminiSavedAuth({
+        env: this.hooks.env,
+        home: this.hooks.home,
+        platform: this.hooks.platform,
+      })
+      if (!auth.ok) throw geminiOAuthAuthError(auth.reason)
+    }
     const init: InitializeResponse = await this.call(() =>
       this.connection.agent.request(
         methods.agent.initialize,
         {
           protocolVersion: PROTOCOL_VERSION,
           clientInfo: { name: 'Kettu', title: 'Kettu', version: appVersion },
-          clientCapabilities: this.agy
-            ? { ...CLIENT_CAPABILITIES, elicitation: AGY_ELICITATION }
-            : this.goose
-              ? GOOSE_CLIENT_CAPABILITIES
-              : CLIENT_CAPABILITIES,
+          clientCapabilities: v1ClientCapabilities(this.hooks.agentId),
         },
         signal ? { cancellationSignal: signal } : undefined,
       ),
@@ -1983,18 +2552,23 @@ export class AcpConnection implements AgentConnection {
     }
     const caps = init.agentCapabilities ?? {}
     const session = caps.sessionCapabilities ?? {}
+    const canListSessions = session.list != null
     const result: AgentInit = {
       protocolVersion: init.protocolVersion,
       name: init.agentInfo?.title ?? init.agentInfo?.name ?? null,
       version: init.agentInfo?.version ?? null,
       capabilities: {
         loadSession: caps.loadSession === true,
-        listSessions: session.list != null,
+        listSessions: canListSessions,
+        // ACP v1 声明 `session.list` 时默认开启跨目录列表能力，若上游 CLI 拒绝缺 `cwd` 则由会话层降级。
+        listAllSessions: canListSessions,
         resumeSession: session.resume != null,
         closeSession: session.close != null,
         deleteSession: session.delete != null,
         forkSession: session.fork != null,
-        forkAtMessage: session.fork != null && forksAtMessage(init.agentInfo),
+        forkAtMessage:
+          session.fork != null &&
+          (forksAtMessage(init.agentInfo) || acpDeclaresForkAtMessage(session.fork, caps._meta)),
         ownTitles: ownTitles(init.agentInfo),
         logout: caps.auth?.logout != null,
         authStatus: caps.auth?.status != null,
@@ -2014,6 +2588,11 @@ export class AcpConnection implements AgentConnection {
           image: caps.promptCapabilities?.image === true,
           audio: caps.promptCapabilities?.audio === true,
           embeddedContext: caps.promptCapabilities?.embeddedContext === true,
+          ...(this.agy &&
+          caps.promptCapabilities?.audio === true &&
+          caps.promptCapabilities?.embeddedContext === true
+            ? { embeddedMedia: true }
+            : {}),
         },
       },
       authMethods: (init.authMethods ?? []).map(authMethod),
@@ -2044,7 +2623,9 @@ export class AcpConnection implements AgentConnection {
                 await this.targets.get(parentId)?.prepareSubagent?.(childId)
               },
               load: (childId, parentId, quiet) => this.loadSubagent(childId, parentId, quiet),
-              settled: (id) => void this.switchPending(id),
+              settled: (id) => {
+                this.triggerSwitchPending(id)
+              },
               childEnded: (parentId, childId) => {
                 this.finishAgySuggestion(childId, this.targets.get(childId), 'replay')
                 const commands = this.agyCommands.get(parentId)
@@ -2052,8 +2633,30 @@ export class AcpConnection implements AgentConnection {
                 if (commands && target && commands.onSenderEvent(childId, Date.now())) {
                   this.showCommands(target, commands)
                   if (!this.prompting.has(parentId) && !this.runsCommands(parentId)) {
-                    void this.switchPending(parentId)
+                    this.triggerSwitchPending(parentId)
                   }
+                }
+              },
+              childStateChanged: (parentId) => {
+                void this.agySwarm?.refresh(this.agyRootOf(parentId))
+              },
+              swarmMemberFor: (childId, parentId, agentName) => {
+                const snap = this.agySwarm?.snapshotOf(this.agyRootOf(parentId))
+                if (!snap) return null
+                const matched =
+                  snap.members.find(
+                    (m) => m.role !== 'coordinator' && m.conversationId === childId,
+                  ) ??
+                  (agentName
+                    ? snap.members.find((m) => m.role !== 'coordinator' && m.name === agentName)
+                    : undefined)
+                if (!matched) return null
+                return {
+                  name: matched.name,
+                  role: inferSwarmWorkerRole(matched.name, matched.role),
+                  model: matched.model,
+                  workspaceMode: matched.workspaceMode,
+                  killed: matched.state === 'killed',
                 }
               },
               log: (level, message) => this.hooks.log(level, message),
@@ -2063,6 +2666,34 @@ export class AcpConnection implements AgentConnection {
     if (this.subagents) {
       const subagents = this.subagents
       void this.connection.closed.then(() => subagents.stop())
+    }
+    this.agySwarm?.stop()
+    this.agySwarm = this.agy
+      ? new AgySwarm({
+          home: this.hooks.home,
+          appDataDirOf: (id) => this.agyAppDataDirOf(id),
+          rootOf: (id) => this.agyRootOf(id),
+          sessionIdFor: (convId) => this.resolveKettuSessionId(convId),
+          memberRuntimeState: (convId, coordinatorId) => {
+            if (this.prompting.has(convId)) return { running: true }
+            if (convId === coordinatorId) return { running: false }
+            return this.subagents?.memberState(convId) ?? null
+          },
+          onSnapshot: (coordinatorId, snapshot) => {
+            this.targets.get(coordinatorId)?.apply({
+              patches: [{ op: 'session.update', changes: { swarm: snapshot } }],
+              effects: [],
+            })
+            this.subagents?.syncSwarmSnapshot(coordinatorId, snapshot)
+          },
+          log: (level, message) => this.hooks.log(level, message),
+          debounceMs: this.hooks.agySwarmDebounceMs,
+          pollMs: this.hooks.agySwarmPollMs,
+        })
+      : null
+    if (this.agySwarm) {
+      const swarm = this.agySwarm
+      void this.connection.closed.then(() => swarm.stop())
     }
     this.agyWait?.stop()
     this.agyWait =
@@ -2116,10 +2747,16 @@ export class AcpConnection implements AgentConnection {
           onTasksChange: (sessionId, tasks, running) => {
             const target = this.targets.get(sessionId)
             if (!target) return
+            const ctx = target.context()
+            const resolved = tasks.map((task) => {
+              if (!task.entryId) return task
+              const entryId = findToolEntryId(ctx, task.id)
+              return entryId && entryId !== task.entryId ? { ...task, entryId } : task
+            })
             target.apply({
               patches: [],
               effects: [
-                { kind: 'tasks', tasks },
+                { kind: 'tasks', tasks: resolved },
                 { kind: 'backgroundRunning', running, listed: false },
               ],
             })
@@ -2129,8 +2766,14 @@ export class AcpConnection implements AgentConnection {
             if (!target) return
             const effects: MapperEffect[] = []
             if (waiting) {
+              const ctx = target.context()
+              const tasks = (this.ompWait?.tasksOf(sessionId) ?? []).map((task) => {
+                if (!task.entryId) return task
+                const entryId = findToolEntryId(ctx, task.id)
+                return entryId && entryId !== task.entryId ? { ...task, entryId } : task
+              })
               effects.push(
-                { kind: 'tasks', tasks: this.ompWait?.tasksOf(sessionId) ?? [] },
+                { kind: 'tasks', tasks },
                 {
                   kind: 'backgroundRunning',
                   running: this.ompWait?.runningOf(sessionId) === true,
@@ -2175,10 +2818,24 @@ export class AcpConnection implements AgentConnection {
           _meta: { [PARENT_SESSION_META]: parentId },
         }),
       )
+      this.loadedSubagents.add(childId)
     } finally {
       this.finishAgySuggestion(childId, this.targets.get(childId), 'replay')
       this.muted.delete(childId)
     }
+  }
+
+  /**
+   * 按需在父会话的同一底层 agy 进程内加载子代理（供未移除的 Swarm Worker 直连私信复用父进程）。
+   * 若已在当前父进程加载过则直接幂等返回。
+   */
+  async ensureSubagentLoaded(childId: string, parentId: string, quiet = true): Promise<void> {
+    if (!this.agy) return
+    if (this.loadedSubagents.has(childId) && this.subagentParents.get(childId) === parentId) {
+      return
+    }
+    await this.loadSubagent(childId, parentId, quiet)
+    this.subagents?.markLoaded(childId, parentId)
   }
 
   private meta(options: SessionOptions): Record<string, unknown> | undefined {
@@ -2212,6 +2869,9 @@ export class AcpConnection implements AgentConnection {
           `Could not resolve agy app_data_dir for ${sessionId}: ${(error as Error).message}`,
         )
         dir = null
+      }
+      if (dir === null) {
+        dir = this.agyListedAppDataDirs.get(sessionId) ?? null
       }
       if (dir !== null && isSafeAgyAppDataDir(dir)) this.agyAppDataDirs.set(sessionId, dir)
       else this.agyAppDataDirs.delete(sessionId)
@@ -2284,22 +2944,41 @@ export class AcpConnection implements AgentConnection {
     this.recordSessionProcess(response.sessionId, response._meta)
     this.allowWithoutAsking(response.sessionId, options)
     if (options.hidden) {
+      this.hiddenCwds.set(response.sessionId, cwd)
       if (!this.hiddenSessions) this.unprompted.add(response.sessionId)
       if (this.agy) this.agyHidden.add(response.sessionId)
     } else {
       this.openedAgy(response.sessionId, cwd, options)
       this.agyMetrics?.onNewSession(response.sessionId)
     }
-    const openedConfig = this.opened(
-      response.sessionId,
-      cwd,
-      options,
-      this.config(response.configOptions, response.modes),
-      full,
+    const hasNativeModelOption = (response.configOptions ?? []).some(
+      (option) => option.category === 'model',
     )
+    const ensuredConfig = await this.ensureAgyModelForSession(
+      response.sessionId,
+      this.config(response.configOptions, response.modes, response._meta),
+      {
+        applyRemote: options.hidden !== 'options' && options.hidden !== 'limits',
+        requireModelOption: !options.hidden,
+      },
+    )
+    const openedConfig = this.opened(response.sessionId, cwd, options, ensuredConfig, full)
     return {
       sessionId: response.sessionId,
-      config: await this.openedGrok(response.sessionId, openedConfig, options),
+      config: await this.openedHermes(
+        response.sessionId,
+        await this.openedGemini(
+          response.sessionId,
+          await this.openedOmp(
+            response.sessionId,
+            cwd,
+            await this.openedGrok(response.sessionId, openedConfig, options),
+            options,
+          ),
+          options,
+        ),
+        hasNativeModelOption,
+      ),
     }
   }
 
@@ -2319,6 +2998,8 @@ export class AcpConnection implements AgentConnection {
     )
     // The replay shows its sub-agents again, below.
     this.subagents?.forget(sessionId)
+    this.agySwarm?.forget(sessionId)
+    this.clearLoadedSubagentsOf(sessionId)
     if (this.agy && options.afterCleanIdleRelease === true) {
       this.agyCleanResumes.add(sessionId)
       this.agySuppressedMessages.delete(sessionId)
@@ -2345,15 +3026,35 @@ export class AcpConnection implements AgentConnection {
     this.allowWithoutAsking(sessionId, options)
     this.openedAgy(sessionId, cwd, options)
     this.agyMetrics?.onExistingSession(sessionId)
+    await this.agySwarm?.refresh(sessionId)
     await this.subagents?.replay(sessionId)
-    const openedConfig = this.opened(
-      sessionId,
-      cwd,
-      options,
-      this.config(response.configOptions, response.modes),
+    if (this.agySwarm?.snapshotOf(sessionId)) {
+      await this.agySwarm.refresh(sessionId)
+    }
+    const hasNativeModelOption = (response.configOptions ?? []).some(
+      (option) => option.category === 'model',
     )
+    const ensuredConfig = await this.ensureAgyModelForSession(
+      sessionId,
+      this.config(response.configOptions, response.modes, response._meta),
+      { applyRemote: options.hidden !== 'options' && options.hidden !== 'limits' },
+    )
+    const openedConfig = this.opened(sessionId, cwd, options, ensuredConfig)
     return {
-      config: await this.openedGrok(sessionId, openedConfig, options),
+      config: await this.openedHermes(
+        sessionId,
+        await this.openedGemini(
+          sessionId,
+          await this.openedOmp(
+            sessionId,
+            cwd,
+            await this.openedGrok(sessionId, openedConfig, options),
+            options,
+          ),
+          options,
+        ),
+        hasNativeModelOption,
+      ),
     }
   }
 
@@ -2381,8 +3082,15 @@ export class AcpConnection implements AgentConnection {
     } finally {
       this.finishAgySuggestion(sessionId, this.targets.get(sessionId), 'replay')
     }
+    const hasNativeModelOption = (response.configOptions ?? []).some(
+      (option) => option.category === 'model',
+    )
     return {
-      config: this.config(response.configOptions, response.modes),
+      config: await this.openedHermes(
+        sessionId,
+        this.config(response.configOptions, response.modes, response._meta),
+        hasNativeModelOption,
+      ),
     }
   }
 
@@ -2441,9 +3149,14 @@ export class AcpConnection implements AgentConnection {
     this.openedAgy(sessionId, cwd, options)
     this.agyMetrics?.onExistingSession(sessionId)
     // Its process started again, without the sub-agents it ran.
+    this.clearLoadedSubagentsOf(sessionId)
     this.subagents?.restarted(sessionId)
+    void this.agySwarm?.refresh(sessionId)
     const previousAccess = this.agy ? this.agyAccess.get(sessionId) : undefined
-    const resumedConfig = this.config(response.configOptions, response.modes)
+    const hasNativeModelOption = (response.configOptions ?? []).some(
+      (option) => option.category === 'model',
+    )
+    const resumedConfig = this.config(response.configOptions, response.modes, response._meta)
     const preserved = previousAccess
       ? mergePreservedConfig(
           previousAccess.rawMode !== null
@@ -2452,9 +3165,26 @@ export class AcpConnection implements AgentConnection {
           resumedConfig,
         )
       : resumedConfig
-    const openedConfig = this.opened(sessionId, cwd, options, preserved, full)
+    const ensuredConfig = await this.ensureAgyModelForSession(sessionId, preserved, {
+      applyRemote: options.hidden !== 'options' && options.hidden !== 'limits',
+      preferredModel: previousAccess ? agyModelOptionOf(previousAccess.config)?.value : undefined,
+    })
+    const openedConfig = this.opened(sessionId, cwd, options, ensuredConfig, full)
     return {
-      config: await this.openedGrok(sessionId, openedConfig, options),
+      config: await this.openedHermes(
+        sessionId,
+        await this.openedGemini(
+          sessionId,
+          await this.openedOmp(
+            sessionId,
+            cwd,
+            await this.openedGrok(sessionId, openedConfig, options),
+            options,
+          ),
+          options,
+        ),
+        hasNativeModelOption,
+      ),
     }
   }
 
@@ -2489,6 +3219,22 @@ export class AcpConnection implements AgentConnection {
         }
       })
       .catch(() => {})
+  }
+
+  /** 构造 Antigravity 旧版 CLI 不支持原生 `session/fork` 的降级提示错误。 */
+  private agyForkUnsupportedError(): AgentRequestError {
+    const agent = this.hooks.name ?? t('agent.theAgent')
+    const message = this.version
+      ? t('session.cannotForkAgyVersion', {
+          agent,
+          version: this.version,
+          minVersion: AGY_FORK_MIN_VERSION,
+        })
+      : t('session.cannotForkAgyUpgrade', {
+          agent,
+          minVersion: AGY_FORK_MIN_VERSION,
+        })
+    return new AgentRequestError('agent_error', message)
   }
 
   /**
@@ -2538,15 +3284,29 @@ export class AcpConnection implements AgentConnection {
     try {
       response = await open(full)
     } catch (error) {
+      if (this.agy && isAgyForkUnsupportedError(error)) {
+        throw this.agyForkUnsupportedError()
+      }
+      if (this.agy && point && isAgyForkInvalidPointError(error)) {
+        throw error
+      }
       if (!full) throw error
       // 带完全访问参数分支失败时回退为普通分支，由后续模式恢复流程接手处理。
       this.hooks.log('warn', `agy did not fork with full access: ${(error as Error).message}`)
       full = false
-      response = await open(false)
+      try {
+        response = await open(false)
+      } catch (retryError) {
+        if (this.agy && isAgyForkUnsupportedError(retryError)) {
+          throw this.agyForkUnsupportedError()
+        }
+        throw retryError
+      }
     }
     this.readPlan(response._meta)
     this.recordSessionProcess(response.sessionId, response._meta)
     this.allowWithoutAsking(response.sessionId, options)
+    if (options.hidden) this.hiddenCwds.set(response.sessionId, cwd)
     if (this.agy) {
       if (options.hidden) {
         this.agyHidden.add(response.sessionId)
@@ -2557,7 +3317,20 @@ export class AcpConnection implements AgentConnection {
         this.agyMetrics?.onExistingSession(response.sessionId)
       }
     }
-    let baseConfig = this.config(response.configOptions, response.modes)
+    const sourceModel = this.agy
+      ? agyModelOptionOf(this.agyKnownConfig(sessionId))?.value
+      : undefined
+    const hasNativeModelOption = (response.configOptions ?? []).some(
+      (option) => option.category === 'model',
+    )
+    let baseConfig = await this.ensureAgyModelForSession(
+      response.sessionId,
+      this.config(response.configOptions, response.modes, response._meta),
+      {
+        applyRemote: options.hidden !== 'options' && options.hidden !== 'limits',
+        preferredModel: sourceModel,
+      },
+    )
     if (this.agy && !options.hidden && currentMode(baseConfig) === null) {
       // 若上游 `session/fork` 省略了 mode 选项，沿用源会话的 mode 结构（默认回落到 default），
       // 确保分支会话仍能组装完整的托管审批模式菜单。
@@ -2574,7 +3347,20 @@ export class AcpConnection implements AgentConnection {
         : baseConfig
     return {
       sessionId: response.sessionId,
-      config: await this.openedGrok(response.sessionId, forkedConfig, options),
+      config: await this.openedHermes(
+        response.sessionId,
+        await this.openedGemini(
+          response.sessionId,
+          await this.openedOmp(
+            response.sessionId,
+            cwd,
+            await this.openedGrok(response.sessionId, forkedConfig, options),
+            options,
+          ),
+          options,
+        ),
+        hasNativeModelOption,
+      ),
     }
   }
 
@@ -2603,17 +3389,25 @@ export class AcpConnection implements AgentConnection {
 
   private forgetSession(sessionId: string): void {
     this.pending.delete(sessionId)
+    this.hiddenCwds.delete(sessionId)
     this.prompting.delete(sessionId)
     this.unprompted.delete(sessionId)
     this.muted.delete(sessionId)
     this.autoAllowed.delete(sessionId)
     this.agyAccess.delete(sessionId)
+    this.agySessionConfigs.delete(sessionId)
+    this.agyPoisonedSessions.delete(sessionId)
     this.grokAccess.delete(sessionId)
+    this.ompAccess.delete(sessionId)
+    this.legacyModelSessions.delete(sessionId)
+    this.sessionModelConfigs.delete(sessionId)
     this.agyPlans.delete(sessionId)
     this.agyBuildModes.delete(sessionId)
     this.agyWindows.delete(sessionId)
     this.codebuddyContext.delete(sessionId)
     this.configQueues.delete(sessionId)
+    this.cancelPromptConfigWaiters(sessionId)
+    this.cancelTraces.delete(sessionId)
     this.agyAppDataDirs.delete(sessionId)
     this.agyHidden.delete(sessionId)
     this.agyDirtyHidden.delete(sessionId)
@@ -2625,8 +3419,10 @@ export class AcpConnection implements AgentConnection {
     this.agyOpened.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
     this.agySuppressedMessages.delete(sessionId)
+    this.clearLoadedSubagentsOf(sessionId)
     this.subagentParents.delete(sessionId)
     this.subagents?.forget(sessionId)
+    this.agySwarm?.forget(sessionId)
     this.agyMetrics?.forget(sessionId)
     this.acpMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
@@ -2641,26 +3437,73 @@ export class AcpConnection implements AgentConnection {
     this.gooseCalls.delete(sessionId)
   }
 
-  async listSessions(
+  private rememberAgyListedAppDataDirs(appDataDirs: ReadonlyMap<string, string>): void {
+    const LIMIT = 1024
+    for (const [sessionId, dir] of appDataDirs) {
+      if (dir === DEFAULT_AGY_APP_DATA_DIR || !isSafeAgyAppDataDir(dir)) continue
+      this.agyListedAppDataDirs.delete(sessionId)
+      this.agyListedAppDataDirs.set(sessionId, dir)
+      while (this.agyListedAppDataDirs.size > LIMIT) {
+        const oldest = this.agyListedAppDataDirs.keys().next().value
+        if (oldest === undefined) break
+        this.agyListedAppDataDirs.delete(oldest)
+      }
+    }
+  }
+
+  private async listSessionsFromStore(
+    appDataDir: string,
     cwd: string | null,
     cursor: string | null,
   ): Promise<{ sessions: ListedSession[]; nextCursor: string | null }> {
-    if (cwd === null) return { sessions: [], nextCursor: null }
+    const meta =
+      appDataDir !== DEFAULT_AGY_APP_DATA_DIR
+        ? { [SESSION_ARGS_META]: { [AGY_APP_DATA_DIR_FLAG]: appDataDir } }
+        : undefined
+    // Omit `params.cwd` when `cwd === null` to request sessions across all folders.
     const response = await this.call(() =>
       this.connection.agent.request(methods.agent.session.list, {
-        cwd,
+        ...(cwd ? { cwd } : {}),
         ...(cursor ? { cursor } : {}),
+        ...(meta ? { _meta: meta } : {}),
       }),
     )
+    const platform = this.hooks.platform ?? (process.platform as Platform)
     return {
       sessions: response.sessions.map((info) => ({
         sessionId: info.sessionId,
         title: info.title ?? null,
         updatedAt: info.updatedAt ?? null,
-        cwd: info.cwd,
+        cwd: info.cwd ? normalizeLocalPath(info.cwd, platform) : info.cwd,
       })),
       nextCursor: response.nextCursor ?? null,
     }
+  }
+
+  async listSessions(
+    cwd: string | null,
+    cursor: string | null,
+  ): Promise<{ sessions: ListedSession[]; nextCursor: string | null }> {
+    if (!this.agy || !this.agyAppDataDirRouting) {
+      return this.listSessionsFromStore(DEFAULT_AGY_APP_DATA_DIR, cwd, cursor)
+    }
+    const merged = await listAgySessionsAcrossStores({
+      cursor,
+      home: this.hooks.home,
+      resolveOwner: (sessionId) =>
+        this.hooks.agyAppDataDir
+          ? this.hooks.agyAppDataDir(sessionId)
+          : resolveAgyAppDataDir(sessionId, this.hooks.home),
+      fetchStore: (store, storeCursor) => this.listSessionsFromStore(store, cwd, storeCursor),
+      onStoreError: (store, error) => {
+        this.hooks.log(
+          'warn',
+          `Failed to list Antigravity sessions from ${store}: ${(error as Error)?.message ?? String(error)}`,
+        )
+      },
+    })
+    this.rememberAgyListedAppDataDirs(merged.appDataDirs)
+    return { sessions: merged.sessions, nextCursor: merged.nextCursor }
   }
 
   async prompt(sessionId: string, prompt: readonly PromptBlock[]): Promise<PromptResult> {
@@ -2671,8 +3514,17 @@ export class AcpConnection implements AgentConnection {
     if (this.agy && this.agyHidden.has(sessionId)) {
       this.agyDirtyHidden.add(sessionId)
     }
-    await this.configQueues.get(sessionId)
-    await this.agyAccess.get(sessionId)?.restarting
+    if (!(await this.waitForPendingConfig(sessionId))) {
+      this.logCancelTiming(sessionId, {
+        stopReason: 'cancelled',
+        failed: false,
+        pendingSwitch: false,
+        cancelledWhileWaitingConfig: true,
+      })
+      return { stopReason: 'cancelled', tokens: null, models: [] }
+    }
+    await this.ensureAgyModelBeforePrompt(sessionId)
+    this.cancelTraces.delete(sessionId)
     const planning = this.agy && plansAgy(this.version) && this.targets.has(sessionId)
     if (planning) {
       const plans = this.agyPlans.get(sessionId)
@@ -2692,6 +3544,7 @@ export class AcpConnection implements AgentConnection {
     }
     const promptToken = Symbol('prompt')
     this.prompting.set(sessionId, promptToken)
+    this.agySwarm?.onPromptStart(sessionId)
     const agyRetry = this.agy
       ? new AgyNotFoundRetryState(
           this.hooks.agyNotFoundRetryDelaysMs,
@@ -2712,6 +3565,7 @@ export class AcpConnection implements AgentConnection {
     let called: TokenTotals | null = null
     let failed = false
     let ranCompact = false
+    let pendingSwitch = false
     let totalTokens: TokenTotals | null = null
     let totalModels: ModelTokens[] = []
     let nextPrompt: readonly PromptBlock[] = prompt
@@ -2745,7 +3599,15 @@ export class AcpConnection implements AgentConnection {
               models: mapModelUsage(response._meta),
             }
           }
+          const activeCancel = this.cancelTraces.get(sessionId)
+          if (activeCancel && activeCancel.responseAt === null) {
+            activeCancel.responseAt = performance.now()
+          }
         } catch (attemptError) {
+          const activeCancel = this.cancelTraces.get(sessionId)
+          if (activeCancel && activeCancel.responseAt === null) {
+            activeCancel.responseAt = performance.now()
+          }
           const currentPrompt = this.prompting.get(sessionId) === promptToken
           if (
             this.agy &&
@@ -2859,6 +3721,9 @@ export class AcpConnection implements AgentConnection {
       }
     } catch (error) {
       failed = true
+      if (this.agy && isAgyPoisonedModelError(error)) {
+        this.agyPoisonedSessions.add(sessionId)
+      }
       if (this.prompting.get(sessionId) === promptToken) {
         this.finishAgySuggestion(sessionId, this.targets.get(sessionId), 'abort')
       }
@@ -2880,7 +3745,16 @@ export class AcpConnection implements AgentConnection {
         const aborted = failed || answer?.response.stopReason === 'cancelled'
         this.carryCommands(sessionId, aborted)
         this.subagents?.turnEnded(sessionId)
-        await this.switchPending(sessionId, { aborted })
+        this.agySwarm?.onPromptEnd(sessionId)
+        // 同步占位后异步执行挂起的完全访问切换，避免重启进程阻塞 prompt() 退出与 cancel 收敛。
+        pendingSwitch = this.triggerSwitchPending(sessionId, { aborted })
+        if (failed) {
+          this.logCancelTiming(sessionId, {
+            stopReason: null,
+            failed: true,
+            pendingSwitch,
+          })
+        }
       }
     }
     const { response, tokens, models } = answer!
@@ -2898,6 +3772,11 @@ export class AcpConnection implements AgentConnection {
     if (this.agy && result.stopReason === 'end_turn' && compactsAgy(this.version)) {
       if (ranCompact) this.showCompaction(sessionId)
     }
+    this.logCancelTiming(sessionId, {
+      stopReason: result.stopReason,
+      failed: false,
+      pendingSwitch,
+    })
     return result
   }
 
@@ -2921,7 +3800,7 @@ export class AcpConnection implements AgentConnection {
       if (commands?.onSenderEvent(update.senderSessionId, Date.now())) {
         this.showCommands(target, commands)
         if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-          void this.switchPending(sessionId)
+          this.triggerSwitchPending(sessionId)
         }
       }
       return
@@ -2939,7 +3818,7 @@ export class AcpConnection implements AgentConnection {
           if (!current || !tracked || tracked !== commands) return
           this.showCommands(current, tracked)
           if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-            void this.switchPending(sessionId)
+            this.triggerSwitchPending(sessionId)
           }
         },
       })
@@ -2949,7 +3828,7 @@ export class AcpConnection implements AgentConnection {
     this.bindBackgroundCommands(sessionId, commands)
     if (!changed) return
     this.showCommands(target, commands)
-    if (!inTurn && !this.runsCommands(sessionId)) void this.switchPending(sessionId)
+    if (!inTurn && !this.runsCommands(sessionId)) this.triggerSwitchPending(sessionId)
   }
 
   /** The turn ended: the commands still running carry on, on the session board. */
@@ -3004,12 +3883,33 @@ export class AcpConnection implements AgentConnection {
       .listWithCommand()
       .then((rows) => {
         if (this.isClosed || this.agyCommands.get(sessionId) !== commands) return
+        const unresolved: typeof pending = []
         for (const item of pending) {
           const roots = findCommandRoots(rows, root, control.platform, item.command, item.startedAt)
           if (roots.length === 1) {
             commands.setBoundProcess(item.toolCallId, {
               pid: roots[0]!.pid,
               startedAt: roots[0]!.startedAt,
+            })
+          } else {
+            unresolved.push(item)
+          }
+        }
+        // 保守兜底：对任意会通过脚本 `exec` 彻底改写 argv 的启动器，仅在当前所有未绑定活跃后台任务
+        // 恰好仅剩 1 条、且 `root.pid` 下恰好仅新增了 1 个未绑定的时间窗内直接子进程时绑定，避免误杀。
+        if (unresolved.length === 1 && commands.unboundBackgroundCommands().length === 1) {
+          const item = unresolved[0]!
+          const uniqueChild = findUniqueDirectChild(
+            rows,
+            root,
+            control.platform,
+            item.startedAt,
+            commands.boundProcesses(),
+          )
+          if (uniqueChild) {
+            commands.setBoundProcess(item.toolCallId, {
+              pid: uniqueChild.pid,
+              startedAt: uniqueChild.startedAt,
             })
           }
         }
@@ -3018,10 +3918,16 @@ export class AcpConnection implements AgentConnection {
   }
 
   private showCommands(target: SessionTarget, commands: AgyCommands): void {
+    const ctx = target.context()
+    const tasks = commands.tasks().map((task) => {
+      if (!task.entryId) return task
+      const entryId = findToolEntryId(ctx, task.id)
+      return entryId && entryId !== task.entryId ? { ...task, entryId } : task
+    })
     target.apply({
       patches: [],
       effects: [
-        { kind: 'tasks', tasks: commands.tasks() },
+        { kind: 'tasks', tasks },
         { kind: 'backgroundRunning', running: commands.running, listed: false },
         { kind: 'scheduled', jobs: commands.scheduledCount },
       ],
@@ -3075,9 +3981,16 @@ export class AcpConnection implements AgentConnection {
     target.apply(out)
   }
 
-  /** Notes a call of agy's that writes the session's plan, once it has written it. */
+  /** Notes a call that writes a session's plan file (agy artifacts or OMP `local://*.md`). */
   private notePlanWrite(sessionId: string, update: SessionUpdate): void {
     if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return
+    if (this.omp) {
+      const access = this.ompAccess.get(sessionId)
+      if (access && (access.mode === OMP_PLAN_MODE || access.switchingTo === OMP_PLAN_MODE)) {
+        const plan = extractOmpPlanWrite(update)
+        if (plan !== null) access.lastPlanMarkdown = plan
+      }
+    }
     const plans = this.agyPlans.get(sessionId)
     if (!plans || !this.prompting.has(sessionId)) return
     const file = plans.calls.get(update.toolCallId) ?? planWrite(update, sessionId, plans.last)
@@ -3096,6 +4009,15 @@ export class AcpConnection implements AgentConnection {
     const target = this.targets.get(sessionId)
     if (!plans || !written || !target?.readAgentFile) return
     plans.last = written.file
+    const access = this.agyAccess.get(sessionId)
+    if (
+      (access?.switching !== null &&
+        access?.switching !== undefined &&
+        access.switching !== PLAN_MODE) ||
+      (access?.pending !== null && access?.pending !== undefined && access.pending !== PLAN_MODE)
+    ) {
+      return
+    }
     const { config } = target.context().thread.session
     if (currentMode(config) !== PLAN_MODE) return
     const options = planOptions(config, [
@@ -3109,7 +4031,19 @@ export class AcpConnection implements AgentConnection {
     }
     const ctx = target.context()
     // Its own entry: the call that wrote the file keeps its row when agy asked to write it.
-    const entryId = `t:${written.toolCallId}#plan`
+    const toolId = findToolEntryId(ctx, written.toolCallId) ?? `t:${written.toolCallId}`
+    const basePlanId = `${toolId}#plan`
+    let entryId = basePlanId
+    if (isEntryOccupied(ctx, entryId)) {
+      for (let n = 2; ; n++) {
+        const candidate = `${basePlanId}#${n}`
+        if (!isEntryOccupied(ctx, candidate)) {
+          entryId = candidate
+          break
+        }
+      }
+    }
+    ctx.scope?.claimed?.add(entryId)
     const out: MapperOutput = { patches: [], effects: [] }
     addEntry(ctx, out, {
       kind: 'tool',
@@ -3183,7 +4117,15 @@ export class AcpConnection implements AgentConnection {
     }
   }
 
-  async collect(sessionId: string, text: string): Promise<string[]> {
+  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
+    return (await this.collectWithUsage(sessionId, prompt)).texts
+  }
+
+  async collectWithUsage(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+  ): Promise<CollectedTurn> {
+    const startedAt = performance.now()
     const messages: { id: string | null; text: string }[] = []
     this.pending.delete(sessionId)
     this.collectors.set(sessionId, (update) => {
@@ -3193,13 +4135,25 @@ export class AcpConnection implements AgentConnection {
       if (last && (id === null || last.id === id)) last.text += update.content.text
       else messages.push({ id, text: update.content.text })
     })
+    let result: PromptResult
     try {
-      await this.prompt(sessionId, [{ type: 'text', text }])
+      result = await this.prompt(
+        sessionId,
+        typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt,
+      )
     } finally {
       this.collectors.delete(sessionId)
       this.unregister(sessionId)
     }
-    return messages.map((message) => message.text)
+    const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
+    return {
+      texts: messages.map((message) => message.text),
+      tokens: result.tokens,
+      model: result.models[0]?.model ?? null,
+      models: result.models,
+      durationMs,
+      coldStartMs: null,
+    }
   }
 
   /**
@@ -3255,19 +4209,137 @@ export class AcpConnection implements AgentConnection {
     )
   }
 
+  /** 等待当前会话挂起的配置队列与 agy 重启全部完成；若等待期间被取消则返回 false。 */
+  private async waitForPendingConfig(sessionId: string): Promise<boolean> {
+    let cancelled = false
+    let notifyCancel: (() => void) | null = null
+    const cancelPromise = new Promise<'cancelled'>((resolve) => {
+      notifyCancel = () => {
+        cancelled = true
+        resolve('cancelled')
+      }
+    })
+    let waiters = this.promptConfigWaiters.get(sessionId)
+    if (!waiters) {
+      waiters = new Set()
+      this.promptConfigWaiters.set(sessionId, waiters)
+    }
+    const wake = notifyCancel!
+    waiters.add(wake)
+    try {
+      for (;;) {
+        if (cancelled) return false
+        const queued = this.configQueues.get(sessionId)
+        if (queued) {
+          const outcome = await Promise.race([queued.then(() => 'done' as const), cancelPromise])
+          if (outcome === 'cancelled' || cancelled) return false
+          continue
+        }
+        const restarting = this.agyAccess.get(sessionId)?.restarting
+        if (restarting) {
+          const outcome = await Promise.race([
+            restarting.then(() => 'done' as const),
+            cancelPromise,
+          ])
+          if (outcome === 'cancelled' || cancelled) return false
+          continue
+        }
+        return true
+      }
+    } finally {
+      waiters.delete(wake)
+      if (waiters.size === 0 && this.promptConfigWaiters.get(sessionId) === waiters) {
+        this.promptConfigWaiters.delete(sessionId)
+      }
+    }
+  }
+
+  /** 唤醒指定会话正在入口等待配置/重启的 prompt，使其立即按取消退出。 */
+  private cancelPromptConfigWaiters(sessionId: string): boolean {
+    const waiters = this.promptConfigWaiters.get(sessionId)
+    if (!waiters || waiters.size === 0) return false
+    this.promptConfigWaiters.delete(sessionId)
+    for (const wake of waiters) wake()
+    return true
+  }
+
+  /** 连接关闭时唤醒全部等待中的 prompt 入口，避免永久挂起。 */
+  private cancelAllPromptConfigWaiters(): void {
+    for (const waiters of this.promptConfigWaiters.values()) {
+      for (const wake of waiters) wake()
+    }
+    this.promptConfigWaiters.clear()
+  }
+
+  /** 输出 ACP 取消链路的关键阶段耗时打点（cancel 下发、ACP 响应、prompt 退出与收尾耗时）。 */
+  private logCancelTiming(
+    sessionId: string,
+    outcome: {
+      stopReason: PromptResult['stopReason'] | null
+      failed: boolean
+      pendingSwitch: boolean
+      cancelledWhileWaitingConfig?: boolean
+    },
+  ): void {
+    const trace = this.cancelTraces.get(sessionId)
+    if (!trace) return
+    this.cancelTraces.delete(sessionId)
+    const exitAt = performance.now()
+    const cancelNotifyMs =
+      trace.notifiedAt !== null ? elapsedMs(trace.startedAt, trace.notifiedAt) : null
+    const acpResponseMs =
+      trace.responseAt !== null ? elapsedMs(trace.startedAt, trace.responseAt) : null
+    const promptExitMs = elapsedMs(trace.startedAt, exitAt)
+    const postResponseMs = trace.responseAt !== null ? elapsedMs(trace.responseAt, exitAt) : null
+    this.hooks.log('info', 'acp cancel timing', {
+      sessionId,
+      cancelNotifyMs,
+      acpResponseMs,
+      promptExitMs,
+      postResponseMs,
+      stopReason: outcome.stopReason,
+      failed: outcome.failed,
+      pendingSwitch: outcome.pendingSwitch,
+      ...(outcome.cancelledWhileWaitingConfig ? { cancelledWhileWaitingConfig: true } : {}),
+    })
+  }
+
   async cancel(sessionId: string): Promise<void> {
+    const trace: AcpCancelTrace = {
+      startedAt: performance.now(),
+      notifiedAt: null,
+      responseAt: null,
+    }
+    this.cancelTraces.set(sessionId, trace)
     if (this.agy) {
       this.agyPendingCompact.delete(sessionId)
       this.agyNotFoundRetry.get(sessionId)?.cancel()
       this.finishAgySuggestion(sessionId, this.targets.get(sessionId), 'abort')
     }
+    // 若当前没有已发出的 prompt，仅存在入口等待配置/重启的 prompt，直接取消等待而不误向重启中的进程发 cancel。
+    if (!this.prompting.has(sessionId) && this.cancelPromptConfigWaiters(sessionId)) {
+      const doneAt = performance.now()
+      trace.notifiedAt = doneAt
+      trace.responseAt = doneAt
+      return
+    }
     await this.call(() => this.connection.agent.notify(methods.agent.session.cancel, { sessionId }))
+    trace.notifiedAt = performance.now()
   }
 
-  async setMode(sessionId: string, modeId: string): Promise<void> {
+  private async requestSetMode(sessionId: string, modeId: string): Promise<void> {
     await this.call(() =>
       this.connection.agent.request(methods.agent.session.setMode, { sessionId, modeId }),
     )
+  }
+
+  async setMode(sessionId: string, modeId: string): Promise<void> {
+    const ompAccess = this.ompAccess.get(sessionId)
+    if (ompAccess && !ompAccess.nativeMode && isOmpMode(modeId)) {
+      await this.setConfigOption(sessionId, OMP_MODE_OPTION, modeId)
+      return
+    }
+    await this.requestSetMode(sessionId, modeId)
   }
 
   /** Runs config mutations for a session strictly one at a time so restarts snapshot settled config. */
@@ -3299,6 +4371,15 @@ export class AcpConnection implements AgentConnection {
         const config = await this.requestConfig(sessionId, optionId, value)
         grokAccess.config = withGrokMode(config, grokAccess.mode)
         return grokAccess.config
+      }
+      const ompAccess = this.ompAccess.get(sessionId)
+      if (ompAccess && !ompAccess.nativeMode) {
+        if (optionId === OMP_MODE_OPTION && typeof value === 'string' && isOmpMode(value)) {
+          return this.switchOmpMode(sessionId, ompAccess, value)
+        }
+        const config = await this.requestConfig(sessionId, optionId, value)
+        ompAccess.config = withOmpMode(config, ompAccess.mode, ompAccess.supportsPlan)
+        return ompAccess.config
       }
       const access = this.agyAccess.get(sessionId)
       if (access) {
@@ -3360,15 +4441,297 @@ export class AcpConnection implements AgentConnection {
     optionId: string,
     value: string | boolean,
   ): Promise<ConfigOption[]> {
-    const response = await this.call(() =>
-      this.connection.agent.request(
-        methods.agent.session.setConfigOption,
-        typeof value === 'boolean'
-          ? { sessionId, configId: optionId, type: 'boolean', value }
-          : { sessionId, configId: optionId, value },
-      ),
+    if (
+      this.agy &&
+      isAgyModelOptionId(optionId, this.agyKnownConfig(sessionId)) &&
+      !isValidAgyModelId(value)
+    ) {
+      throw new AgentRequestError(
+        'agent_error',
+        t('antigravity.model.invalid', { model: String(value) }),
+      )
+    }
+    const wireValue = this.cursor
+      ? encodeCursorConfigValue(optionId, value, this.cursorBooleanSelects, {
+          fallbackString: true,
+        })
+      : value
+    const isModelSwitch = typeof wireValue === 'string' && this.isModelOption(sessionId, optionId)
+    if (isModelSwitch && this.legacyModelSessions.has(sessionId)) {
+      try {
+        return await this.requestSessionModel(sessionId, optionId, wireValue)
+      } catch (error) {
+        if (!(error instanceof AgentRequestError && error.code === -32601)) throw error
+        // Agent did not accept legacy `session/set_model`; fall back to `session/set_config_option`.
+        this.legacyModelSessions.delete(sessionId)
+      }
+    }
+    let response
+    try {
+      response = await this.call(() =>
+        this.connection.agent.request(
+          methods.agent.session.setConfigOption,
+          typeof wireValue === 'boolean'
+            ? { sessionId, configId: optionId, type: 'boolean', value: wireValue }
+            : { sessionId, configId: optionId, value: wireValue },
+        ),
+      )
+    } catch (error) {
+      if (
+        isModelSwitch &&
+        (this.hermes || optionId === 'model') &&
+        error instanceof AgentRequestError &&
+        error.code === -32601
+      ) {
+        this.legacyModelSessions.add(sessionId)
+        return await this.requestSessionModel(sessionId, optionId, wireValue)
+      }
+      if (
+        this.agy &&
+        isAgyModelOptionId(optionId, this.agyKnownConfig(sessionId)) &&
+        isAgyPoisonedModelError(error)
+      ) {
+        this.agyPoisonedSessions.add(sessionId)
+      }
+      throw error
+    }
+    const mapped = this.config(response.configOptions, null)
+    if (this.hermes) {
+      const reconciled = mergeHermesModelConfig(mapped, this.hermesConfigOption)
+      this.sessionModelConfigs.set(sessionId, reconciled)
+      return reconciled
+    }
+    if (this.agy) {
+      const merged = mergePreservedConfig(this.agySessionConfigs.get(sessionId) ?? [], mapped)
+      this.agySessionConfigs.set(sessionId, merged)
+      const modelOption = agyModelOptionOf(merged)
+      if (modelOption && isValidAgyModelId(modelOption.value)) {
+        this.agyPoisonedSessions.delete(sessionId)
+      }
+    }
+    return mapped
+  }
+
+  private isModelOption(sessionId: string, optionId: string): boolean {
+    if (optionId === 'model') return true
+    const known =
+      this.targets.get(sessionId)?.context().thread.session.config ??
+      this.sessionModelConfigs.get(sessionId) ??
+      []
+    return known.some((option) => option.id === optionId && option.category === 'model')
+  }
+
+  /**
+   * Sends ACP `session/set_model` for agents (such as Hermes ACP) that expose session models via
+   * `SessionModelState` rather than `configOptions`, returning the updated `ConfigOption[]`.
+   */
+  private async requestSessionModel(
+    sessionId: string,
+    optionId: string,
+    modelId: string,
+  ): Promise<ConfigOption[]> {
+    const rawResponse = await this.call(() =>
+      this.connection.agent.request('session/set_model', { sessionId, modelId }),
     )
-    return this.config(response.configOptions, null)
+    const responseRecord =
+      typeof rawResponse === 'object' && rawResponse !== null
+        ? (rawResponse as {
+            configOptions?: Parameters<typeof mapConfig>[0]
+            _meta?: Record<string, unknown> | null
+          })
+        : null
+    if (Array.isArray(responseRecord?.configOptions)) {
+      const mapped = this.config(responseRecord.configOptions, null, responseRecord._meta)
+      const reconciled = this.hermes
+        ? mergeHermesModelConfig(mapped, this.hermesConfigOption)
+        : mapped
+      this.sessionModelConfigs.set(sessionId, reconciled)
+      return reconciled
+    }
+    const current =
+      this.sessionModelConfigs.get(sessionId) ??
+      this.targets.get(sessionId)?.context().thread.session.config ??
+      []
+    const base = this.hermes ? mergeHermesModelConfig(current, this.hermesConfigOption) : current
+    const updated = withModelChoiceValue(base, optionId, modelId)
+    this.sessionModelConfigs.set(sessionId, updated)
+    return updated
+  }
+
+  /**
+   * Reconciles live ACP session options with Hermes's `config.yaml` model catalog and records
+   * sessions whose model option originated from legacy `SessionModelState` (`models`) so
+   * in-session switches route cleanly to `session/set_model`.
+   */
+  private async openedHermes(
+    sessionId: string,
+    config: ConfigOption[],
+    hasNativeModelOption: boolean,
+  ): Promise<ConfigOption[]> {
+    let next = config
+    if (this.hermes) {
+      const read = await readHermesConfigOption({
+        env: this.hooks.env,
+        home: this.hooks.home,
+        platform: this.hooks.platform,
+      })
+      this.hermesConfigOption = read.option
+      next = mergeHermesModelConfig(config, read.option)
+    }
+    const hasModel = next.some((option) => option.category === 'model')
+    if (!hasNativeModelOption && hasModel) {
+      this.legacyModelSessions.add(sessionId)
+    } else if (hasNativeModelOption) {
+      this.legacyModelSessions.delete(sessionId)
+    }
+    if (this.hermes || this.legacyModelSessions.has(sessionId)) {
+      this.sessionModelConfigs.set(sessionId, next)
+    }
+    return next
+  }
+
+  /**
+   * Aligns a Gemini CLI provider session's ACP model config option with `GEMINI_MODEL` when the
+   * harness reports a different default model after `session/new` / `load` / `resume` / `fork`.
+   */
+  private async openedGemini(
+    sessionId: string,
+    config: ConfigOption[],
+    options: SessionOptions,
+  ): Promise<ConfigOption[]> {
+    if (!this.gemini || options.hidden) return config
+    const wanted = options.providerLaunch?.env.GEMINI_MODEL?.trim()
+    if (!wanted) return config
+    const modelOption = config.find(
+      (option) =>
+        option.type === 'select' && (option.category === 'model' || option.id === 'model'),
+    )
+    if (!modelOption || modelOption.value === wanted) return config
+    try {
+      const updated = await this.requestConfig(sessionId, modelOption.id, wanted)
+      return mergeConfig(config, updated)
+    } catch (error) {
+      this.hooks.log(
+        'warn',
+        `Gemini CLI session ${sessionId} did not accept ACP model ${wanted}: ${(error as Error).message}`,
+      )
+      return config
+    }
+  }
+
+  isAgySessionPoisoned(sessionId: string): boolean {
+    return this.agy && this.agyPoisonedSessions.has(sessionId)
+  }
+
+  /** 返回 Antigravity 会话当前已知的合并配置快照（覆盖顺序：缓存 < 目标状态 < 托管态）。 */
+  private agyKnownConfig(sessionId: string): ConfigOption[] {
+    const cached = this.agySessionConfigs.get(sessionId) ?? []
+    const target = this.targets.get(sessionId)?.context().thread.session.config ?? []
+    const access = this.agyAccess.get(sessionId)?.config ?? []
+    return mergePreservedConfig(mergePreservedConfig(cached, target), access)
+  }
+
+  /**
+   * 校验并兜底 Antigravity 会话初始/恢复后的模型配置：
+   * 若 `model` 选项为空串、缺省哨兵或未解析占位符且存在有效可选模型，自动回落至可用默认模型。
+   */
+  private async ensureAgyModelForSession(
+    sessionId: string,
+    config: ConfigOption[],
+    options: { applyRemote: boolean; preferredModel?: unknown; requireModelOption?: boolean },
+  ): Promise<ConfigOption[]> {
+    if (!this.agy) return config
+    let current = sanitizeAgyModelChoices(config)
+    const modelOption = agyModelOptionOf(current)
+    if (hasEmptyAgyModelTable(current, { requireModelOption: options.requireModelOption })) {
+      this.agyPoisonedSessions.add(sessionId)
+      this.hooks.log(
+        'warn',
+        `agy session ${sessionId} initialized with an empty model table; marking subprocess for eviction`,
+      )
+      this.agySessionConfigs.set(sessionId, current)
+      return current
+    }
+    if (!modelOption || isValidAgyModelId(modelOption.value)) {
+      if (modelOption && isValidAgyModelId(modelOption.value)) {
+        this.agyPoisonedSessions.delete(sessionId)
+      }
+      this.agySessionConfigs.set(sessionId, current)
+      return current
+    }
+    const fallback = pickFallbackAgyModel(modelOption, options.preferredModel)
+    if (fallback === null) {
+      this.agyPoisonedSessions.add(sessionId)
+      this.hooks.log(
+        'warn',
+        `agy session ${sessionId} reported invalid model (${JSON.stringify(modelOption.value)}) with no valid fallback choice`,
+      )
+      this.agySessionConfigs.set(sessionId, current)
+      return current
+    }
+    if (!options.applyRemote) {
+      current = withAgyModelValue(current, modelOption.id, fallback)
+      this.agyPoisonedSessions.delete(sessionId)
+      this.agySessionConfigs.set(sessionId, current)
+      return current
+    }
+    this.hooks.log(
+      'warn',
+      `agy session ${sessionId} reported invalid model (${JSON.stringify(modelOption.value)}); falling back to ${fallback}`,
+    )
+    try {
+      const updated = await this.requestConfig(sessionId, modelOption.id, fallback)
+      current = mergePreservedConfig(current, updated)
+      const afterModel = agyModelOptionOf(current)
+      if (afterModel && isValidAgyModelId(afterModel.value)) {
+        this.agyPoisonedSessions.delete(sessionId)
+      }
+    } catch (error) {
+      if (isAgyPoisonedModelError(error)) {
+        this.agyPoisonedSessions.add(sessionId)
+      }
+      this.hooks.log(
+        'warn',
+        `agy session ${sessionId} failed to apply fallback model ${fallback}: ${(error as Error).message}`,
+      )
+    }
+    this.agySessionConfigs.set(sessionId, current)
+    return current
+  }
+
+  /** 在向 Antigravity 发送 `session/prompt` 前核验模型参数，避免透传空/占位 `plan model`。 */
+  private async ensureAgyModelBeforePrompt(sessionId: string): Promise<void> {
+    if (!this.agy) return
+    const current = this.agyKnownConfig(sessionId)
+    const modelOption = agyModelOptionOf(current)
+    if (!modelOption || isValidAgyModelId(modelOption.value)) return
+    const fallback = pickFallbackAgyModel(modelOption)
+    if (fallback !== null) {
+      try {
+        const updated = await this.setConfigOption(sessionId, modelOption.id, fallback)
+        const merged = mergePreservedConfig(current, updated)
+        this.agySessionConfigs.set(sessionId, merged)
+        const afterModel = agyModelOptionOf(merged)
+        if (!afterModel || isValidAgyModelId(afterModel.value)) {
+          this.agyPoisonedSessions.delete(sessionId)
+          this.targets.get(sessionId)?.apply({
+            patches: [{ op: 'session.update', changes: { config: merged } }],
+            effects: [],
+          })
+          return
+        }
+      } catch (error) {
+        this.hooks.log(
+          'warn',
+          `agy session ${sessionId} pre-prompt fallback model ${fallback} failed: ${(error as Error).message}`,
+        )
+      }
+    }
+    this.agyPoisonedSessions.add(sessionId)
+    throw new AgentRequestError(
+      'agent_error',
+      t('antigravity.model.notSpecified', { agent: this.hooks.name ?? 'Google Antigravity' }),
+    )
   }
 
   // agy 的托管模式与完全访问切换。
@@ -3393,7 +4756,11 @@ export class AcpConnection implements AgentConnection {
     if (access.pending !== null) {
       return {
         value: access.pending,
-        wait: this.prompting.has(sessionId) ? 'turn' : 'background',
+        wait: this.prompting.has(sessionId)
+          ? 'turn'
+          : this.runsCommands(sessionId)
+            ? 'background'
+            : 'restarting',
       }
     }
     return null
@@ -3424,6 +4791,7 @@ export class AcpConnection implements AgentConnection {
       switching: null,
       restarting: null,
     })
+    this.agySessionConfigs.set(sessionId, shown)
     this.syncAgyWindowModel(sessionId, shown, false)
     return shown
   }
@@ -3433,6 +4801,10 @@ export class AcpConnection implements AgentConnection {
     const grokAccess = this.grokAccess.get(sessionId)
     if (grokAccess && !grokAccess.nativeMode) {
       return this.withGrokAccess(sessionId, grokAccess, out, update)
+    }
+    const ompAccess = this.ompAccess.get(sessionId)
+    if (ompAccess && !ompAccess.nativeMode) {
+      return this.withOmpAccess(ompAccess, out, update)
     }
     const access = this.agyAccess.get(sessionId)
     if (!access) return out
@@ -3451,6 +4823,7 @@ export class AcpConnection implements AgentConnection {
       access.rawMode = currentMode(patch.changes.config) ?? access.rawMode
       access.config = this.formatAgyConfig(patch.changes.config, access, pending)
       patch.changes.config = access.config
+      this.agySessionConfigs.set(sessionId, access.config)
       this.syncAgyWindowModel(sessionId, patch.changes.config, true)
     }
     return out
@@ -3570,6 +4943,194 @@ export class AcpConnection implements AgentConnection {
     return out
   }
 
+  // Kettu-managed permission modes and form elicitations for OMP (`omp acp`).
+
+  private async openedOmp(
+    sessionId: string,
+    cwd: string,
+    config: ConfigOption[],
+    options: SessionOptions,
+  ): Promise<ConfigOption[]> {
+    if (!this.omp) return config
+    const supportsPlan = supportsOmpPlanMode(config)
+    const grants = new OmpSessionGrants(this.hooks.platform)
+    if (hasNativeOmpFullMode(config)) {
+      this.ompAccess.set(sessionId, {
+        mode: OMP_DEFAULT_MODE,
+        beforePlan: OMP_AUTO_MODE,
+        switchingTo: null,
+        nativeMode: true,
+        supportsPlan,
+        enforced: options.enforcePermissions === true,
+        cwd,
+        grants,
+        lastPlanMarkdown: null,
+        config,
+      })
+      return config
+    }
+    const upstreamMode = currentMode(config)
+    const initialMode: OmpMode =
+      options.fullAccess === true && !options.hidden
+        ? OMP_FULL_ACCESS_MODE
+        : options.enforcePermissions === true
+          ? OMP_DEFAULT_MODE
+          : upstreamMode === OMP_PLAN_MODE && supportsPlan
+            ? OMP_PLAN_MODE
+            : DEFAULT_OMP_MODE
+    if (!options.hidden && upstreamMode === OMP_PLAN_MODE && initialMode !== OMP_PLAN_MODE) {
+      await this.requestSetMode(sessionId, OMP_DEFAULT_MODE).catch(() => {})
+    }
+    const shown = withOmpMode(config, initialMode, supportsPlan)
+    const beforePlan: OmpBuildMode =
+      initialMode === OMP_DEFAULT_MODE ? OMP_DEFAULT_MODE : OMP_AUTO_MODE
+    this.ompAccess.set(sessionId, {
+      mode: initialMode,
+      beforePlan,
+      switchingTo: null,
+      nativeMode: false,
+      supportsPlan,
+      enforced: options.enforcePermissions === true,
+      cwd,
+      grants,
+      lastPlanMarkdown: null,
+      config: shown,
+    })
+    return shown
+  }
+
+  private async switchOmpMode(
+    sessionId: string,
+    access: OmpAccess,
+    target: OmpMode,
+  ): Promise<ConfigOption[]> {
+    const previous = access.mode
+    if (target === OMP_PLAN_MODE) {
+      if (!access.supportsPlan) {
+        throw new AgentRequestError('agent_error', 'Plan mode is not available in this OMP session')
+      }
+      if (previous === OMP_DEFAULT_MODE || previous === OMP_AUTO_MODE) {
+        access.beforePlan = previous
+      }
+      access.switchingTo = OMP_PLAN_MODE
+      try {
+        if (previous !== OMP_PLAN_MODE) {
+          await this.requestSetMode(sessionId, OMP_PLAN_MODE)
+        }
+        access.mode = OMP_PLAN_MODE
+      } finally {
+        access.switchingTo = null
+      }
+    } else if (previous === OMP_PLAN_MODE) {
+      access.switchingTo = target
+      try {
+        await this.requestSetMode(sessionId, OMP_DEFAULT_MODE)
+        access.mode = target
+        access.lastPlanMarkdown = null
+        if (target === OMP_DEFAULT_MODE || target === OMP_AUTO_MODE) {
+          access.beforePlan = target
+        }
+      } finally {
+        access.switchingTo = null
+      }
+    } else {
+      access.mode = target
+      if (target === OMP_DEFAULT_MODE || target === OMP_AUTO_MODE) {
+        access.beforePlan = target
+      }
+    }
+    const base = this.targets.get(sessionId)?.context().thread.session.config ?? access.config
+    access.config = withOmpMode(
+      base.length > 0 ? base : access.config,
+      access.mode,
+      access.supportsPlan,
+    )
+    return access.config
+  }
+
+  private withOmpAccess(
+    access: OmpAccess,
+    out: MapperOutput,
+    update?: SessionUpdate,
+  ): MapperOutput {
+    if (update?.sessionUpdate === 'current_mode_update' && access.switchingTo === null) {
+      if (update.currentModeId === OMP_PLAN_MODE) {
+        if (access.mode === OMP_DEFAULT_MODE || access.mode === OMP_AUTO_MODE) {
+          access.beforePlan = access.mode
+        }
+        access.mode = OMP_PLAN_MODE
+      } else if (access.mode === OMP_PLAN_MODE) {
+        access.mode = access.beforePlan
+        access.lastPlanMarkdown = null
+      }
+    }
+    const activeMode = access.switchingTo ?? access.mode
+    for (const patch of out.patches) {
+      if (patch.op !== 'session.update' || !patch.changes.config) continue
+      access.config = withOmpMode(patch.changes.config, activeMode, access.supportsPlan)
+      patch.changes.config = access.config
+    }
+    return out
+  }
+
+  private async handleOmpElicitation(
+    sessionId: string,
+    params: unknown,
+    target: SessionTarget,
+    signal: AbortSignal,
+  ): Promise<CreateElicitationResponse | null> {
+    const planPrompt = parseOmpPlanApproval(params)
+    if (planPrompt) {
+      const access = this.ompAccess.get(sessionId)
+      const preferredMode: OmpBuildMode = access?.beforePlan ?? OMP_AUTO_MODE
+      this.ompWait?.onCardStart(sessionId)
+      try {
+        const outcome = await promptOmpPlanApproval(planPrompt, {
+          toolCallId: `omp-plan-${++this.ompElicitationSeq}`,
+          planMarkdown: access?.lastPlanMarkdown ?? null,
+          preferredMode,
+          target,
+          signal,
+        })
+        if (outcome.approvedMode !== null && access && !access.nativeMode) {
+          access.mode = outcome.approvedMode
+          access.beforePlan = outcome.approvedMode
+          access.lastPlanMarkdown = null
+          const base = target.context().thread.session.config
+          access.config = withOmpMode(
+            base.length > 0 ? base : access.config,
+            access.mode,
+            access.supportsPlan,
+          )
+          target.apply({
+            patches: [{ op: 'session.update', changes: { config: access.config } }],
+            effects: [],
+          })
+        } else if (outcome.approvedMode === null && outcome.note) {
+          // OMP's Refine plan elicitation carries no free-text field; steer the user's revision
+          // note into the active turn so OMP refines the plan with their exact feedback.
+          const note = outcome.note
+          queueMicrotask(() => {
+            void this.steer(sessionId, [{ type: 'text', text: note }]).catch(() => {})
+          })
+        }
+        return outcome.response
+      } finally {
+        this.ompWait?.onCardEnd(sessionId)
+      }
+    }
+    this.ompWait?.onCardStart(sessionId)
+    try {
+      return await askOmpInCard(params, {
+        toolCallId: `omp-elicit-${++this.ompElicitationSeq}`,
+        target,
+        signal,
+      })
+    } finally {
+      this.ompWait?.onCardEnd(sessionId)
+    }
+  }
+
   private windowStateOf(sessionId: string) {
     let win = this.agyWindows.get(sessionId)
     if (!win) {
@@ -3676,6 +5237,22 @@ export class AcpConnection implements AgentConnection {
     }
     access.pending = null
     return this.restartAgy(sessionId, access, full, mode)
+  }
+
+  /**
+   * 同步在会话配置队列（及无前序阻塞时的重启态）占位后异步执行挂起的 agy 完全访问切换，
+   * 确保不阻塞当前回合结束与取消收敛，同时兜底捕获异常防止产生 unhandledRejection。
+   */
+  private triggerSwitchPending(sessionId: string, options: { aborted?: boolean } = {}): boolean {
+    if (!this.agyAccess.get(sessionId)?.pending) return false
+    void this.switchPending(sessionId, options).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      this.hooks.log(
+        'warn',
+        `Unexpected error during background agy access switch for ${sessionId}: ${message}`,
+      )
+    })
+    return true
   }
 
   /**
@@ -3888,6 +5465,7 @@ export class AcpConnection implements AgentConnection {
     const managedAuto = !full && mode === AUTO_MODE
     access.full = full
     access.managedAuto = managedAuto
+    this.clearLoadedSubagentsOf(sessionId)
     this.subagents?.restarted(sessionId)
     this.readPlan(response._meta)
     this.recordSessionProcess(sessionId, response._meta)
@@ -3914,6 +5492,10 @@ export class AcpConnection implements AgentConnection {
         )
       }
     }
+    config = await this.ensureAgyModelForSession(sessionId, config, {
+      applyRemote: true,
+      preferredModel: agyModelOptionOf(values)?.value,
+    })
     const wanted = full || managedAuto ? HELD_MODE : mode
     if (currentMode(config) !== wanted) {
       const modeMissing = currentMode(config) === null
@@ -3937,6 +5519,7 @@ export class AcpConnection implements AgentConnection {
     }
     access.rawMode = currentMode(config) ?? wanted
     access.config = this.formatAgyConfig(config, access)
+    this.agySessionConfigs.set(sessionId, access.config)
     this.syncAgyWindowModel(sessionId, access.config, true)
     return access.config
   }

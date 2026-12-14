@@ -1,24 +1,27 @@
 import {
+  lazy,
+  Suspense,
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type CSSProperties,
   type ReactNode,
-  type Ref,
 } from 'react'
 import { PinIcon, SidebarLeftIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { ALWAYS_ON_TOP_SHORTCUT, toggleAlwaysOnTop } from '@renderer/app/always-on-top'
+import { toggleAlwaysOnTop } from '@renderer/app/always-on-top'
+import { useHistoryDialog } from '@renderer/app/history'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { BackForward } from '@renderer/features/shell/back-forward'
 import { DebugMarker } from '@renderer/features/shell/debug-mode'
-import { HistoryDialog } from '@renderer/features/shell/history-dialog'
 import { TITLE_BUTTON } from '@renderer/features/shell/title-button'
 import { ToolbarButtonShell, ToolbarItemButton } from '@renderer/features/shell/toolbar-buttons'
 import { useToolbarStore, visibleToolbarItems } from '@renderer/features/shell/toolbar-model'
 import { useNotices } from '@renderer/features/sidebar/notices'
-import { formatShortcut, hasBand, isMac, isWeb } from '@renderer/lib/platform'
+import { hasBand, isWeb } from '@renderer/lib/platform'
+import { useAriaShortcut, useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { cn } from '@renderer/lib/utils'
 import { useWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -26,6 +29,10 @@ import { toggleSidebar, useViewStore } from '@renderer/stores/view'
 import { useCornered } from './corner'
 import { useNarrowWindow } from './narrow'
 import { leaveToggle, pointAtToggle } from './sidebar-peek'
+
+const HistoryDialog = lazy(() =>
+  import('@renderer/features/shell/history-dialog').then((m) => ({ default: m.HistoryDialog })),
+)
 
 /**
  * A sheet's head, as App Shell's chat bar: 52 px, the window's drag region. In the window's top
@@ -45,8 +52,9 @@ export function TopBar({
   const cornered = (given ?? true) && corner
   return (
     <header
+      data-kettu-region="topbar"
       className={cn(
-        '@container/top-bar app-region-drag flex h-top-bar shrink-0 items-center gap-2.5 bg-app pr-3 pl-5',
+        '@container/top-bar app-region-drag flex h-top-bar shrink-0 items-center gap-2.5 bg-app pr-3 pl-5 [--agent-dot-ring:var(--bg-app)]',
         className,
         cornered && 'pl-(--corner-inset)',
       )}
@@ -77,6 +85,8 @@ export function TitleBandActions() {
 export function WindowPinButton({ className }: { className?: string }) {
   const { t } = useTranslation('shell')
   const pinned = useSettingsStore((s) => s.settings.appearance.alwaysOnTop)
+  const shortcut = useFormattedShortcut('toggleAlwaysOnTop')
+  const ariaKey = useAriaShortcut('toggleAlwaysOnTop')
   if (isWeb) return null
   const label = pinned ? t('topBar.unpinWindow') : t('topBar.pinWindow')
   return (
@@ -88,7 +98,7 @@ export function WindowPinButton({ className }: { className?: string }) {
             data-pin-window=""
             aria-label={label}
             aria-pressed={pinned}
-            aria-keyshortcuts={isMac ? 'Meta+Shift+P' : 'Control+Shift+P'}
+            aria-keyshortcuts={ariaKey}
             onClick={toggleAlwaysOnTop}
             className={cn(TITLE_BUTTON, className)}
           />
@@ -98,7 +108,7 @@ export function WindowPinButton({ className }: { className?: string }) {
       </TooltipTrigger>
       <TooltipContent side="bottom" className="px-2.25 py-1.5">
         <span>
-          {label} <span className="opacity-60">{formatShortcut(ALWAYS_ON_TOP_SHORTCUT)}</span>
+          {label} <span className="opacity-60">{shortcut}</span>
         </span>
       </TooltipContent>
     </Tooltip>
@@ -115,6 +125,9 @@ export function CornerControls() {
   const toolbarRight = useSettingsStore((s) => s.settings.appearance.toolbarRight)
   const toolbarHidden = useSettingsStore((s) => s.settings.appearance.toolbarHidden)
   const folded = useToolbarStore((s) => s.folded)
+  const historyOpen = useHistoryDialog((s) => s.open)
+  const [historyMounted, setHistoryMounted] = useState(historyOpen)
+  if (historyOpen && !historyMounted) setHistoryMounted(true)
 
   const { left, showHistory } = visibleToolbarItems({ toolbarLeft, toolbarRight, toolbarHidden })
   const foldedSet = new Set(folded)
@@ -128,7 +141,11 @@ export function CornerControls() {
         <ToolbarItemButton key={item} item={item} side="left" />
       ))}
       <DebugMarker />
-      <HistoryDialog />
+      {historyMounted && (
+        <Suspense fallback={null}>
+          <HistoryDialog />
+        </Suspense>
+      )}
     </>
   )
 }
@@ -217,17 +234,9 @@ export function CornerControlsSpace({ className }: { className?: string; divided
 }
 
 /** Something clickable inside the drag region. */
-export function NoDrag({
-  children,
-  className,
-  ref,
-}: {
-  children: ReactNode
-  className?: string
-  ref?: Ref<HTMLDivElement>
-}) {
+export function NoDrag({ children, className, ref, ...props }: ComponentProps<'div'>) {
   return (
-    <div ref={ref} className={cn('app-region-no-drag flex items-center', className)}>
+    <div ref={ref} {...props} className={cn('app-region-no-drag flex items-center', className)}>
       {children}
     </div>
   )
@@ -260,6 +269,7 @@ export function SidebarToggle({ className }: { className?: string }) {
   // Hidden, the sidebar's notices are out of sight, so the toggle marks and names them.
   const notices = shown ? null : summary
   const label = shown ? t('topBar.hideSidebar') : t('topBar.showSidebar')
+  const sidebarShortcut = useFormattedShortcut('toggleSidebar')
   return (
     <ToolbarButtonShell
       tooltipDisabled={peeking}
@@ -267,7 +277,7 @@ export function SidebarToggle({ className }: { className?: string }) {
       tooltip={
         <>
           <span>
-            {label} <span className="opacity-60">{formatShortcut('Mod+B')}</span>
+            {label} <span className="opacity-60">{sidebarShortcut}</span>
           </span>
           {notices?.labels.map((notice) => (
             <span key={notice} className="opacity-60">

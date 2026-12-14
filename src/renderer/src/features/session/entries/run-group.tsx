@@ -18,6 +18,7 @@ import { cn } from '@renderer/lib/utils'
 import { useFindRevealGroupNonce } from '@renderer/stores/find'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { useEntryAnimation } from '../use-thread'
+import { NoticeEntry } from './basic'
 import { runLabels, runSummary, type RunStep, type SummaryPart } from './helpers'
 import { RowThumbs } from './row-thumbs'
 import {
@@ -85,6 +86,7 @@ const STEP_PX = 30
 
 interface CachedRunSelection {
   sessionId: string
+  projectPath: string
   latest: boolean
   entryIds: readonly string[]
   rawEntries: (ThreadEntry | undefined)[]
@@ -93,6 +95,7 @@ interface CachedRunSelection {
 
 function useRunSnapshot(
   sessionId: string,
+  projectPath: string,
   entryIds: readonly string[],
   latest: boolean,
 ): RunSnapshot {
@@ -103,6 +106,7 @@ function useRunSnapshot(
     if (
       prev &&
       prev.sessionId === sessionId &&
+      prev.projectPath === projectPath &&
       prev.latest === latest &&
       prev.entryIds.length === entryIds.length
     ) {
@@ -118,9 +122,16 @@ function useRunSnapshot(
     }
 
     const rawEntries = entryIds.map((id) => byId?.[id])
-    const candidate = buildRunSnapshot(sessionId, rawEntries, latest)
+    const candidate = buildRunSnapshot(sessionId, rawEntries, latest, projectPath)
     if (prev && sameRunSnapshot(prev.snapshot, candidate)) {
-      cache.current = { sessionId, latest, entryIds, rawEntries, snapshot: prev.snapshot }
+      cache.current = {
+        sessionId,
+        projectPath,
+        latest,
+        entryIds,
+        rawEntries,
+        snapshot: prev.snapshot,
+      }
       return prev.snapshot
     }
 
@@ -136,7 +147,7 @@ function useRunSnapshot(
           lastThoughtTitle: candidate.lastThoughtTitle,
         }
       : candidate
-    cache.current = { sessionId, latest, entryIds, rawEntries, snapshot: next }
+    cache.current = { sessionId, projectPath, latest, entryIds, rawEntries, snapshot: next }
     return next
   })
 }
@@ -191,7 +202,7 @@ export const RunGroup = memo(function RunGroup({
   const { t } = useTranslation('session')
   const labels = useToolCallLabels()
   const animation = useEntryAnimation(sessionId, entryIds[0]!)
-  const snapshot = useRunSnapshot(sessionId, entryIds, latest)
+  const snapshot = useRunSnapshot(sessionId, projectPath, entryIds, latest)
   // Loads the counts of every edit's diffs, which the line then reads from the cache.
   useDiffStats(snapshot.diffs)
   const prefs = useThreadExpandPrefs()
@@ -274,7 +285,7 @@ export const RunGroup = memo(function RunGroup({
         const startedAt = item.facts?.startedAt
         if (duration !== undefined) total += duration
         else if (!summary.running || startedAt === undefined) known = false
-      } else if (item.kind !== 'memory') {
+      } else if (item.kind !== 'memory' && item.kind !== 'notice') {
         known = false
       }
     }
@@ -302,6 +313,14 @@ export const RunGroup = memo(function RunGroup({
   )
 
   const card = (item: RunItemSnapshot, index: number, folded: boolean) => {
+    if (item.kind === 'notice') {
+      if (folded) return null
+      return (
+        <div key={item.id} data-entry-id={item.id} className="ks-fold-note" data-kind="other">
+          <NoticeEntry sessionId={sessionId} entryId={item.id} projectPath={projectPath} />
+        </div>
+      )
+    }
     const { facts } = item
     if (!facts) return null
     const { glyph, ...rest } = facts

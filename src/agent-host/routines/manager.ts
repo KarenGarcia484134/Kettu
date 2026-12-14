@@ -9,6 +9,7 @@ import type { BotSessionRef } from '@shared/bots'
 import type { HostSyncRoutineItem } from '@shared/config-sync-bridge'
 import { markdownFirstLine } from '@shared/markdown-line'
 import { isWorkflowPermissionMode } from '@shared/permission-modes'
+import type { Platform } from '@shared/platform'
 import { nextRuns } from '@shared/schedule'
 import {
   isKeptRunSessions,
@@ -37,11 +38,14 @@ import {
   limitsForModel,
   modelOptionForValue,
   resetTimeText,
+  shownPercent,
   windowParts,
+  type LimitView,
 } from '@shared/plan-limits'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import { HostError } from '../errors'
 import { currentLocale, t } from '../i18n'
+import { pathKey } from '../paths'
 import type { JsonFile, LogFn, RoutinesFile } from '../storage'
 import type { ThreadStore } from '../threads/store'
 import type { RoutineCallName, RoutineCalls, RoutineRunStats } from './calls'
@@ -138,10 +142,14 @@ export interface RoutinesDeps {
   events: RoutineEvents
   /** A project folder, canonical; rejects when it is missing. */
   resolveProject(path: string): Promise<string>
+  /** 当前宿主机平台，用于额外可读文件夹按平台规则去重；未传时取 process.platform。 */
+  platform?: Platform
   now?: () => number
   /** The scheduler's clock and timer; the system's by default, or a test's. */
   clock?: RoutineClock
   timings?: Partial<RoutineTimings>
+  /** Plan limit percentage display mode; defaults to `'used'` when omitted. */
+  limitView?: () => LimitView
 }
 
 /** A run in flight: its record, the clock of its time limit, and how it is being stopped. */
@@ -177,6 +185,7 @@ export class RoutinesManager {
   private readonly clock: RoutineClock
   private readonly scheduler: RoutineScheduler
   private readonly now: () => number
+  private readonly platform: Platform
   private readonly timings: RoutineTimings
   private problem: RoutinesProblem | null = null
   private loaded = false
@@ -186,6 +195,7 @@ export class RoutinesManager {
   constructor(private readonly deps: RoutinesDeps) {
     this.clock = deps.clock ?? { ...SYSTEM_CLOCK, now: deps.now ?? SYSTEM_CLOCK.now }
     this.now = () => this.clock.now()
+    this.platform = deps.platform ?? (process.platform as Platform)
     this.timings = { ...ROUTINE_TIMINGS, ...deps.timings }
     this.scheduler = new RoutineScheduler({
       clock: this.clock,
@@ -250,6 +260,17 @@ export class RoutinesManager {
   /** The computer slept or woke; the timer starts over from the wall clock. */
   power(state: 'suspend' | 'resume'): void {
     this.scheduler.power(state)
+    if (state === 'resume') {
+      // 睡眠恢复后按墙钟时间重新校准所有活跃运行（含等待审批状态）的超时定时器。
+      for (const live of this.runs.values()) {
+        if (
+          (live.run.status === 'running' || live.run.status === 'waiting') &&
+          live.intent === null
+        ) {
+          this.arm(live)
+        }
+      }
+    }
   }
 
   /**
@@ -437,16 +458,20 @@ export class RoutinesManager {
   async create(draft: RoutineDraft): Promise<RoutineView> {
     if (!this.loaded) await this.load()
     const now = this.now()
-    const { botId, permissionMode, allowSubsessions, ...rest } = draft
+    const { botId, permissionMode, allowSubsessions, readRoots: draftReadRoots, ...rest } = draft
+    const projectPath =
+      draft.projectPath === null ? null : await this.deps.resolveProject(draft.projectPath)
+    const readRoots =
+      draftReadRoots && draftReadRoots.length > 0 ? await this.resolveReadRoots(draftReadRoots) : []
     const routine: Routine = {
       ...rest,
+      ...(readRoots.length > 0 ? { readRoots } : {}),
       ...(typeof botId === 'string' && botId.length > 0 ? { botId } : {}),
       ...(permissionMode ? { permissionMode } : {}),
       ...(allowSubsessions === true ? { allowSubsessions: true } : {}),
       id: `r-${randomBytes(6).toString('hex')}`,
       name: routineName(draft.name, draft.prompt),
-      projectPath:
-        draft.projectPath === null ? null : await this.deps.resolveProject(draft.projectPath),
+      projectPath,
       enabled: true,
       createdAt: now,
       updatedAt: now,
@@ -468,6 +493,12 @@ export class RoutinesManager {
       changes.projectPath === undefined || changes.projectPath === null
         ? changes.projectPath
         : await this.deps.resolveProject(changes.projectPath)
+    const readRoots =
+      changes.readRoots === undefined
+        ? undefined
+        : changes.readRoots.length > 0
+          ? await this.resolveReadRoots(changes.readRoots)
+          : []
     // Read again after the wait, so a routine deleted meanwhile is not saved back.
     const routine = this.presentOf(routineId)
     const next: Routine = { ...routine }
@@ -477,6 +508,10 @@ export class RoutinesManager {
     if (changes.prompt !== undefined) next.prompt = changes.prompt
     if (changes.agentId !== undefined) next.agentId = changes.agentId
     if (projectPath !== undefined) next.projectPath = projectPath
+    if (readRoots !== undefined) {
+      if (readRoots.length > 0) next.readRoots = readRoots
+      else delete next.readRoots
+    }
     if (changes.botId !== undefined) {
       if (changes.botId === null || changes.botId === '') delete next.botId
       else next.botId = changes.botId
@@ -501,6 +536,18 @@ export class RoutinesManager {
     next.updatedAt = this.now()
     this.routines.set(routineId, next)
     this.save()
+    if (changes.timeLimitMinutes !== undefined) {
+      // 修改时间限制时立即重设当前正在运行或等待审批中的定时任务超时计时器。
+      for (const live of this.runs.values()) {
+        if (
+          live.run.routineId === routineId &&
+          (live.run.status === 'running' || live.run.status === 'waiting') &&
+          live.intent === null
+        ) {
+          this.arm(live)
+        }
+      }
+    }
     // Fewer kept sessions take effect at once, as the confirmation before it said.
     if (next.keptRunSessions < routine.keptRunSessions) await this.trim(next)
     const view = await this.viewOf(next)
@@ -578,13 +625,14 @@ export class RoutinesManager {
       return
     }
     live.intent = 'cancelled'
-    this.pauseClock(live)
+    this.stopClock(live)
     const sessionId = live.run.sessionId
     if (!sessionId) return // The start stops its session once it exists.
     await this.deps.sessions.cancel(sessionId).catch((error: unknown) => {
       this.deps.log('warn', `Could not stop the run's turn: ${messageOf(error)}`)
       this.finish(live, 'cancelled', {})
     })
+    this.finishIfSessionIdle(live, sessionId, 'cancelled')
   }
 
   async runsOf(routineId: string, before?: number): Promise<RunPage> {
@@ -715,11 +763,13 @@ export class RoutinesManager {
     }
   }
 
-  /** One notification per pause: the agent, the window, its use and when it resets. */
+  /** One notification per pause: the agent, the window, its usage or remaining share, and when it resets. */
   private announce({ agentId, limit }: LimitPause): void {
+    const view = this.deps.limitView?.() ?? 'used'
+    const used = Math.min(100, Math.max(0, Math.round(limit.usedPercent ?? 0)))
     const params = {
       limit: windowName(limit),
-      percent: Math.round(limit.usedPercent ?? 0),
+      percent: shownPercent(used, view),
       time: limit.resetsAt === null ? '' : resetTime(limit.resetsAt, this.now()),
     }
     const reached = limit.state === 'reached'
@@ -727,10 +777,10 @@ export class RoutinesManager {
       limit.resetsAt === null
         ? reached
           ? t('routines.pausedReachedNoReset', params)
-          : t('routines.pausedUsedNoReset', params)
+          : t(view === 'left' ? 'routines.pausedLeftNoReset' : 'routines.pausedUsedNoReset', params)
         : reached
           ? t('routines.pausedReached', params)
-          : t('routines.pausedUsed', params)
+          : t(view === 'left' ? 'routines.pausedLeft' : 'routines.pausedUsed', params)
     const title = t('routines.pausedTitle', { agent: this.deps.agents.name(agentId) })
     this.deps.events.paused(agentId, title, body)
   }
@@ -859,7 +909,14 @@ export class RoutinesManager {
 
   private turnStarted(sessionId: string): void {
     const live = this.liveOfSession(sessionId)
-    if (!live || live.run.status === 'waiting' || this.deleting.has(live.run.routineId)) return
+    if (
+      !live ||
+      live.intent !== null ||
+      live.run.status === 'waiting' ||
+      this.deleting.has(live.run.routineId)
+    ) {
+      return
+    }
     live.run.status = 'running'
     live.run.startedAt ??= this.now()
     this.resumeClock(live)
@@ -871,11 +928,14 @@ export class RoutinesManager {
 
   private setWaiting(sessionId: string, waiting: boolean, title?: string): void {
     const live = this.liveOfSession(sessionId)
-    if (!live || this.deleting.has(live.run.routineId)) return
+    if (!live || live.intent !== null || this.deleting.has(live.run.routineId)) return
     if (waiting) {
       if (live.run.status !== 'running' && live.run.status !== 'starting') return
-      this.pauseClock(live)
+      // 等待审批时仅暂停累计工作时长，保留并校准总超时计时器，避免无限挂起。
+      this.pauseWorking(live)
       live.run.status = 'waiting'
+      live.run.startedAt ??= this.now()
+      this.arm(live)
       this.persist(live.run)
       this.emit(live.run)
       void this.publish(live.run.routineId)
@@ -952,9 +1012,7 @@ export class RoutinesManager {
     this.stopped = true
     this.scheduler.stop()
     for (const live of this.runs.values()) {
-      this.pauseClock(live)
-      if (live.timer) clearTimeout(live.timer)
-      live.timer = null
+      this.stopClock(live)
       const next: RoutineRun = {
         ...live.run,
         status: 'interrupted',
@@ -1028,8 +1086,9 @@ export class RoutinesManager {
         return
       }
       // Bot-assigned routines stay capped by the Bot's scope sandbox and never bypass it via
-      // routine-level permission presets.
+      // routine-level permission presets or extra read roots.
       const effectivePermissionMode = routine.botId ? null : (routine.permissionMode ?? null)
+      const effectiveReadRoots = routine.botId ? [] : (routine.readRoots ?? [])
       summary = await this.deps.sessions.createRun({
         agentId: effectiveAgent,
         projectPath: folder,
@@ -1042,6 +1101,7 @@ export class RoutinesManager {
           scheduledFor: live.run.scheduledFor,
         },
         scope: effectiveScope,
+        ...(effectiveReadRoots.length > 0 ? { readRoots: effectiveReadRoots } : {}),
         mode: askingModeForScope(effectiveAgent, effectiveScope.level),
         ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
         ...(routine.allowSubsessions === true ? { allowSubsessions: true } : {}),
@@ -1083,7 +1143,7 @@ export class RoutinesManager {
     const current = this.runs.get(live.run.id)
     // A run that ended by itself keeps its session, which stays in the session index.
     if (!current) return
-    if (current.run.status === 'starting') {
+    if (current.run.status === 'starting' && current.intent === null) {
       current.run.status = 'running'
       this.resumeClock(current)
     }
@@ -1131,9 +1191,7 @@ export class RoutinesManager {
       this.discard(live)
       return
     }
-    this.pauseClock(live)
-    if (live.timer) clearTimeout(live.timer)
-    live.timer = null
+    this.stopClock(live)
     const run: RoutineRun = {
       ...live.run,
       status,
@@ -1172,7 +1230,7 @@ export class RoutinesManager {
    * no notification, and its session goes with the routine.
    */
   private discard(live: LiveRun): void {
-    this.pauseClock(live)
+    this.stopClock(live)
     this.dequeue(live.run.id)
     if (this.runs.get(live.run.id) === live) this.runs.delete(live.run.id)
     const sessionId = live.run.sessionId
@@ -1191,7 +1249,7 @@ export class RoutinesManager {
   /** A scheduled run that has not started waits for a plan limit: its record becomes the skip. */
   private skipHeld(live: LiveRun): void {
     if (this.runs.get(live.run.id) !== live) return
-    this.pauseClock(live)
+    this.stopClock(live)
     this.dequeue(live.run.id)
     this.runs.delete(live.run.id)
     const run: RoutineRun = {
@@ -1266,16 +1324,36 @@ export class RoutinesManager {
     this.deps.events.working(working)
   }
 
+  /** 校验并规范化额外可读文件夹路径，按平台路径规则去重并保持原顺序。 */
+  private async resolveReadRoots(paths: readonly string[]): Promise<string[]> {
+    const resolved: string[] = []
+    const seen = new Set<string>()
+    for (const folder of paths) {
+      const canonical = await this.deps.resolveProject(folder)
+      const key = pathKey(canonical, this.platform)
+      if (seen.has(key)) continue
+      seen.add(key)
+      resolved.push(canonical)
+    }
+    return resolved
+  }
+
   private resumeClock(live: LiveRun): void {
     if (live.workingSince === null) live.workingSince = this.now()
     this.arm(live)
   }
 
-  private pauseClock(live: LiveRun): void {
+  /** 仅暂停累计实际工作时长（workingMs），保留超时定时器继续生效。 */
+  private pauseWorking(live: LiveRun): void {
     if (live.workingSince !== null) {
       live.run.workingMs += Math.max(0, this.now() - live.workingSince)
       live.workingSince = null
     }
+  }
+
+  /** 停止累计工作时长并清除超时定时器。 */
+  private stopClock(live: LiveRun): void {
+    this.pauseWorking(live)
     if (live.timer) clearTimeout(live.timer)
     live.timer = null
   }
@@ -1283,11 +1361,15 @@ export class RoutinesManager {
   private arm(live: LiveRun): void {
     if (live.timer) clearTimeout(live.timer)
     live.timer = null
-    if (live.run.status !== 'running' || live.workingSince === null) return
+    if ((live.run.status !== 'running' && live.run.status !== 'waiting') || live.intent !== null) {
+      return
+    }
     const routine = this.routines.get(live.run.routineId)
     if (!routine) return
-    const worked = live.run.workingMs + Math.max(0, this.now() - live.workingSince)
-    const left = routine.timeLimitMinutes * this.timings.minuteMs - worked
+    // 超时上限按本次运行的总墙钟耗时计算（含等待审批耗时），防止 waiting 永久挂起。
+    const startedAt = live.run.startedAt ?? this.now()
+    const elapsed = Math.max(0, this.now() - startedAt)
+    const left = routine.timeLimitMinutes * this.timings.minuteMs - elapsed
     if (left <= 0) {
       void this.reachLimit(live)
       return
@@ -1297,9 +1379,9 @@ export class RoutinesManager {
   }
 
   private async reachLimit(live: LiveRun): Promise<void> {
-    if (live.run.status !== 'running' || live.intent) return
+    if ((live.run.status !== 'running' && live.run.status !== 'waiting') || live.intent) return
     live.intent = 'timed_out'
-    this.pauseClock(live)
+    this.stopClock(live)
     const sessionId = live.run.sessionId
     if (!sessionId) {
       this.finish(live, 'timed_out', {})
@@ -1309,6 +1391,30 @@ export class RoutinesManager {
       this.deps.log('warn', `Could not stop the run at its time limit: ${messageOf(error)}`)
       this.finish(live, 'timed_out', {})
     })
+    this.finishIfSessionIdle(live, sessionId, 'timed_out')
+  }
+
+  /**
+   * Settles a timed-out or cancelled run immediately when `sessions.cancel()` returned without an
+   * active turn (so `turnEnded` will never arrive to close the run).
+   */
+  private finishIfSessionIdle(
+    live: LiveRun,
+    sessionId: string,
+    status: 'timed_out' | 'cancelled',
+  ): void {
+    if (this.runs.get(live.run.id) !== live) return
+    const exists = this.deps.sessions.has(sessionId)
+    const summary = exists ? this.deps.sessions.summary(sessionId) : null
+    const idleOrGone =
+      !exists ||
+      (summary !== null &&
+        summary.status !== 'running' &&
+        summary.status !== 'starting' &&
+        summary.status !== 'awaiting_permission')
+    if (idleOrGone) {
+      this.finish(live, status, {})
+    }
   }
 
   private liveOfSession(sessionId: string): LiveRun | null {

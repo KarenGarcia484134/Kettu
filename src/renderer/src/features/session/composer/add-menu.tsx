@@ -1,4 +1,5 @@
 import {
+  ArchiveArrowDownIcon,
   ArrowMoveDownRightIcon,
   AtIcon,
   Attachment01Icon,
@@ -6,6 +7,7 @@ import {
   Camera01Icon,
   CommandLineIcon,
   ComputerIcon,
+  FileUploadIcon,
   FolderAddIcon,
   StackStarIcon,
 } from '@hugeicons/core-free-icons'
@@ -13,8 +15,12 @@ import { useTranslation } from 'react-i18next'
 import type { SlashCommand } from '@shared/thread'
 import type { ComposerAddSection } from '@renderer/components/affect/chat-composer'
 import { formatShortcut, isWeb } from '@renderer/lib/platform'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { useBrowserStore } from '@renderer/stores/browser'
+import { isHostOnline, useOtherHost } from '@renderer/stores/hosts'
+import { PROMPT_STASH_SHORTCUT } from '@renderer/stores/prompt-stash'
 import { shownSidePane, useViewStore } from '@renderer/stores/view'
+import { useWebHostStore } from '@renderer/stores/web-host'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { insertSign } from './mentions'
@@ -29,6 +35,8 @@ export function useAddMenu({
   box,
   agentName,
   commands,
+  onStash,
+  canStash = false,
   onDelegate,
   delegateDisabled,
   onCrossHostDelegate,
@@ -38,6 +46,10 @@ export function useAddMenu({
   box: PromptBoxState
   agentName: string
   commands: readonly SlashCommand[]
+  /** 主动暂存当前提示词；为空时禁用。 */
+  onStash?: () => void
+  /** 输入框当前是否存在可暂存内容。 */
+  canStash?: boolean
   /** Opens the delegation agent picker; absent where this session cannot delegate. */
   onDelegate?: () => void
   /** Why delegation cannot be used right now (e.g. no agents available). */
@@ -50,18 +62,64 @@ export function useAddMenu({
   onSideChat?: () => void
 }): { sections: ComposerAddSection[]; onAttach: (id: string) => void; disabled?: string } {
   const { t } = useTranslation('composer')
+  const sideChatShortcut = useFormattedShortcut('sideChat')
   const phone = usePhoneWindow()
-  const { disabled, full, remote, source, editor, update, sessionId } = box
+  const { disabled, full, hostId, remote, source, editor, update, sidePanel } = box
+  const isRemoteTarget = isWeb || remote
+  const otherHost = useOtherHost(hostId)
+  const webHost = useWebHostStore((s) => s.host)
+  const webFolderAttachments = useWebHostStore((s) => s.info?.folderAttachments)
+  const webFileAttachments = useWebHostStore((s) => s.info?.fileAttachments)
+  const targetHost = hostId !== null ? otherHost : isWeb ? webHost : null
+  const targetHostName = targetHost?.name?.trim() || ''
+  const targetConnection = targetHost?.connection ?? null
+  const targetOnline = isRemoteTarget ? isHostOnline(targetConnection) : true
+  const targetConnecting = targetConnection?.state === 'connecting'
+  const webFolderSupported = !isWeb || webFolderAttachments !== false
+  const webFileSupported = !isWeb || webFileAttachments !== false
+  const browserPanel = sidePanel
   const hasPage = useBrowserStore((s) => {
-    const page = sessionId ? s.bySession[sessionId] : undefined
+    const page = browserPanel ? s.bySession[browserPanel] : undefined
     // A released tab keeps its address for the pane, with no live page behind it.
     return !!page?.url && !page.tabs.find((tab) => tab.id === page.selected)?.released
   })
   // Only a page in front draws a frame to capture; verify this session's browser is displayed.
   const pageShown = useViewStore(
-    (s) => sessionId !== null && shownSidePane(s, sessionId) === 'browser',
+    (s) => browserPanel !== null && shownSidePane(s, browserPanel) === 'browser',
   )
   const atMost = full ? t('attachments.atMost') : undefined
+  const offlineReason =
+    isRemoteTarget && !targetOnline
+      ? targetConnecting
+        ? t('attachments.remoteHostConnecting')
+        : t('attachments.remoteHostOffline')
+      : undefined
+  const remoteFilesLabel = targetHostName
+    ? t('attachments.addFilesFromHost', { host: targetHostName })
+    : t('attachments.addRemoteFiles')
+  const remoteFilesReason = offlineReason
+    ? offlineReason
+    : !webFileSupported
+      ? targetHostName
+        ? t('attachments.updateHostForFiles', { host: targetHostName })
+        : t('attachments.updateRemoteHostForFiles')
+      : atMost
+  const remoteFilesDisabled = !targetOnline || !webFileSupported || full
+  const folderLabel = isRemoteTarget
+    ? targetHostName
+      ? t('attachments.addFolderFromHost', { host: targetHostName })
+      : t('attachments.addRemoteFolder')
+    : t('attachments.addFolder')
+  const folderReason = isRemoteTarget
+    ? offlineReason
+      ? offlineReason
+      : !webFolderSupported
+        ? targetHostName
+          ? t('attachments.updateHostForFolder', { host: targetHostName })
+          : t('attachments.updateRemoteHostForFolder')
+        : atMost
+    : atMost
+  const folderDisabled = isRemoteTarget ? !targetOnline || !webFolderSupported || full : full
   const shot = full
     ? t('attachments.atMost')
     : !hasPage
@@ -72,33 +130,48 @@ export function useAddMenu({
   const sections: ComposerAddSection[] = [
     {
       rows: [
-        {
-          id: 'files',
-          label: t('attachments.addFiles'),
-          icon: <Glyph icon={Attachment01Icon} />,
-          shortcut: phone ? undefined : formatShortcut('Mod+U'),
-          description: atMost,
-          disabled: full,
-        },
-        // A folder here, or a browser's, means nothing on the host.
-        ...(!isWeb && !remote
+        ...(isRemoteTarget
           ? [
               {
-                id: 'folder',
-                label: t('attachments.addFolder'),
-                icon: <Glyph icon={FolderAddIcon} />,
+                id: 'files',
+                label: t('attachments.uploadFromThisComputer'),
+                icon: <Glyph icon={FileUploadIcon} />,
+                shortcut: phone ? undefined : formatShortcut('Mod+U'),
+                description: offlineReason ?? atMost,
+                disabled: !targetOnline || full,
+              },
+              {
+                id: 'remote-files',
+                label: remoteFilesLabel,
+                icon: <Glyph icon={Attachment01Icon} />,
+                description: remoteFilesReason,
+                disabled: remoteFilesDisabled,
+              },
+            ]
+          : [
+              {
+                id: 'files',
+                label: t('attachments.addFiles'),
+                icon: <Glyph icon={Attachment01Icon} />,
+                shortcut: phone ? undefined : formatShortcut('Mod+U'),
                 description: atMost,
                 disabled: full,
               },
-            ]
-          : []),
+            ]),
+        {
+          id: 'folder',
+          label: folderLabel,
+          icon: <Glyph icon={FolderAddIcon} />,
+          description: folderReason,
+          disabled: folderDisabled,
+        },
         {
           id: 'artifact',
           label: t('attachments.attachArtifact'),
           icon: <Glyph icon={StackStarIcon} />,
         },
-        // The session's own browser tab, which New session and the web client have none of.
-        ...(!isWeb && sessionId
+        // The session's (or New session draft's) own browser tab; the web client has none.
+        ...(!isWeb && browserPanel
           ? [
               {
                 id: 'screenshot',
@@ -126,6 +199,18 @@ export function useAddMenu({
                 label: t('attachments.slashCommands'),
                 icon: <Glyph icon={CommandLineIcon} />,
                 shortcut: '/',
+              },
+            ]
+          : []),
+        ...(onStash
+          ? [
+              {
+                id: 'stash',
+                label: t('stash.stashAction'),
+                icon: <Glyph icon={ArchiveArrowDownIcon} />,
+                shortcut: phone ? undefined : formatShortcut(PROMPT_STASH_SHORTCUT),
+                description: canStash ? undefined : t('stash.emptyToStash'),
+                disabled: !canStash,
               },
             ]
           : []),
@@ -163,7 +248,7 @@ export function useAddMenu({
                       id: 'side-chat',
                       label: t('attachments.sideChat'),
                       icon: <Glyph icon={BubbleChatQuestionIcon} />,
-                      shortcut: formatShortcut('Mod+J'),
+                      shortcut: sideChatShortcut,
                     },
                   ]
                 : []),
@@ -181,10 +266,12 @@ export function useAddMenu({
   }
   const onAttach = (id: string) => {
     if (id === 'files' || id === 'folder') box.pick(id)
+    else if (id === 'remote-files') box.openRemoteFilePicker()
     else if (id === 'artifact') box.openArtifactPicker()
     else if (id === 'screenshot') box.screenshot()
     else if (id === 'mention') startWord('@')
     else if (id === 'commands') startWord('/')
+    else if (id === 'stash') onStash?.()
     else if (id === 'delegate') onDelegate?.()
     else if (id === 'cross-host-delegate') onCrossHostDelegate?.()
     else if (id === 'side-chat') onSideChat?.()

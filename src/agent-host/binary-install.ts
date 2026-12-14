@@ -8,9 +8,9 @@ import path from 'node:path'
 import type { AgentInstallMethod, ProgramMethod } from '@shared/agent-host'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
-import { findCommand, type Env } from './find-command'
+import { findCommand, getEnv, type Env } from './find-command'
 import type { ManifestBinarySpec } from './manifest-binary-update'
-import { formatCommand } from './quote'
+import { formatCommand, quotePowerShell } from './quote'
 
 /** One platform's release archive, as the ACP Registry lists it. */
 export interface ArchiveEntry {
@@ -56,6 +56,8 @@ export interface BinaryInstalls {
   brewCask?: string
   /** The install script's URL, piped to `scriptShell` (bash when not given). */
   script?: string
+  /** The Windows PowerShell install script's URL, run through pwsh or Windows PowerShell. */
+  scriptWin?: string
   scriptShell?: 'bash' | 'sh'
   /** Constant arguments passed to the script through the shell's stdin mode. */
   scriptArgs?: string[]
@@ -65,6 +67,11 @@ export interface BinaryInstalls {
   scriptHome?: string[]
   /** Where the Windows installer keeps the program, from the home directory, when different. */
   scriptHomeWin?: string[]
+  /**
+   * Additional home-relative folders that hold a standalone/script install (e.g. a direct binary
+   * placed in `~/.local/bin` or `~/.gemini/bin`).
+   */
+  scriptExtraHomes?: string[][]
   /** The program's own update command, for a script install that has one, such as `claude update`. */
   selfUpdate?: string[]
   /** Official release version endpoint for standalone/script installs. */
@@ -75,6 +82,12 @@ export interface BinaryInstalls {
   winget?: string
   /** The npm package, installed globally. */
   npm?: string
+  /**
+   * The npm package does not ship a runnable native executable on Windows (for example, it only
+   * writes a `.cmd` shim for a JS script), so Windows omits npm from offered install and update
+   * plans while still keeping `npm` to recognize and uninstall legacy global installs.
+   */
+  npmUnsupportedOnWindows?: true
   /**
    * The dist-tag the vendor's install names, such as `prerelease`, which installs and updates take
    * in place of `latest`. Removing and finding the program use the bare package.
@@ -122,7 +135,7 @@ export interface ArchivePlan {
 export interface InstallPlan extends AgentInstallMethod {
   /** The program and its constant arguments; null while the tool it needs is not found. */
   run: { program: string; args: string[] } | null
-  /** The tool found for it: brew, bash or npm. */
+  /** The tool found for it: brew, bash, PowerShell or npm. */
   tool: string | null
   archive?: ArchivePlan
   /** Direct release-manifest installation when no shell script route applies (e.g. Windows). */
@@ -188,9 +201,116 @@ function scriptPlan(
   }
 }
 
+/** Finds PowerShell on Windows: `pwsh.exe` on PATH, else `powershell.exe` on PATH or built-in 5.1. */
+async function findPowerShell(
+  ctx: Pick<PlanContext, 'platform' | 'env' | 'isExecutable'>,
+): Promise<string | null> {
+  const onPath = (await findCommand('pwsh.exe', ctx)) ?? (await findCommand('powershell.exe', ctx))
+  if (onPath) return onPath
+  const root =
+    getEnv(ctx.env, 'SystemRoot', 'win32') ?? getEnv(ctx.env, 'windir', 'win32') ?? 'C:\\Windows'
+  const fallback = path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  return (await ctx.isExecutable(fallback)) ? fallback : null
+}
+
+/**
+ * Builds the PowerShell command that downloads and runs a vendor's Windows `.ps1` installer.
+ * Uses only single quotes so Windows argv quoting never mangles the script, runs the downloaded
+ * script from a temp file so `$PSCommandPath` is set (scripts like Grok's only exit non-zero on
+ * failure when invoked as a file rather than through `irm | iex`), prepends a UTF-8 BOM on
+ * Windows PowerShell 5.1 so non-ASCII bytes parse safely on legacy ANSI codepages, and bridges
+ * `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` into `[Net.WebRequest]::DefaultWebProxy` for PS 5.1.
+ */
+function powerShellRunnerScript(url: string, args: readonly string[] = []): string {
+  const quotedUrl = `'${url.replace(/'/g, "''")}'`
+  const invoke =
+    args.length > 0 ? `. $__kettu_tmp ${args.map(quotePowerShell).join(' ')}` : '. $__kettu_tmp'
+  return [
+    "$ProgressPreference='SilentlyContinue'",
+    'try{$__kettu_utf8=New-Object System.Text.UTF8Encoding($false);[Console]::OutputEncoding=$__kettu_utf8;$OutputEncoding=$__kettu_utf8}catch{}',
+    '&{' +
+      'try{[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12}catch{};' +
+      "if($PSVersionTable.PSEdition -ne 'Core'){" +
+      '$p=if($env:HTTPS_PROXY){$env:HTTPS_PROXY}elseif($env:HTTP_PROXY){$env:HTTP_PROXY}else{$null};' +
+      "$p=if($p){$p.Trim()}else{''};" +
+      "$np=if($env:NO_PROXY){$env:NO_PROXY.Trim()}else{''};" +
+      "if($p -and $np -ne '*'){" +
+      'try{' +
+      "if($p -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://'){$p='http://'+$p};" +
+      '$u=[Uri]$p;' +
+      "if($u.Scheme -eq 'http' -or $u.Scheme -eq 'https'){" +
+      '$wp=New-Object Net.WebProxy($u.GetComponents([UriComponents]::SchemeAndServer,[UriFormat]::UriEscaped),$true);' +
+      'if($u.UserInfo){' +
+      "$c=$u.UserInfo -split ':',2;" +
+      "$pw=if($c.Length -gt 1){[Uri]::UnescapeDataString($c[1])}else{''};" +
+      '$wp.Credentials=New-Object Net.NetworkCredential([Uri]::UnescapeDataString($c[0]),$pw)' +
+      '};' +
+      'if($np){' +
+      '$bp=@();' +
+      "foreach($e in ($np -split '[,;]')){" +
+      '$t=$e.Trim();' +
+      "if($t -and $t -ne '<local>'){" +
+      "$t=$t.TrimStart('.');" +
+      "if($t){$bp+='^https?://([^/]+\\.)?'+[regex]::Escape($t).Replace('\\*','.*')+'(:|/|$)'}" +
+      '}' +
+      '};' +
+      'if($bp.Count -gt 0){$wp.BypassList=$bp}' +
+      '};' +
+      '[Net.WebRequest]::DefaultWebProxy=$wp' +
+      '}' +
+      '}catch{}' +
+      '}' +
+      '}' +
+      '}',
+    "$__kettu_tmp=Join-Path ([IO.Path]::GetTempPath()) ('kettu-install-'+[Guid]::NewGuid().ToString('N')+'.ps1')",
+    'try{' +
+      `Invoke-WebRequest -Uri ${quotedUrl} -OutFile $__kettu_tmp -UseBasicParsing -ErrorAction Stop;` +
+      "&{param($f)if($PSVersionTable.PSEdition -ne 'Core'){$b=[IO.File]::ReadAllBytes($f);if($b.Length -lt 3 -or $b[0] -ne 0xEF -or $b[1] -ne 0xBB -or $b[2] -ne 0xBF){[IO.File]::WriteAllText($f,[Text.Encoding]::UTF8.GetString($b),(New-Object Text.UTF8Encoding($true)))}}} $__kettu_tmp;" +
+      `${invoke};` +
+      'exit 0' +
+      '}finally{' +
+      'Remove-Item -LiteralPath $__kettu_tmp -Force -ErrorAction SilentlyContinue' +
+      '}',
+  ].join(';')
+}
+
+/** The Windows PowerShell install script, shown as `irm <url> | iex` and run via PowerShell. */
+function powerShellScriptPlan(
+  url: string,
+  powershell: string | null,
+  args: readonly string[] = [],
+): InstallPlan {
+  const quoted = quotePowerShell(url)
+  const display =
+    args.length > 0
+      ? `& ([scriptblock]::Create((irm ${quoted}))) ${args.map(quotePowerShell).join(' ')}`
+      : `irm ${quoted} | iex`
+  return {
+    id: 'script',
+    label: display,
+    command: display,
+    available: !!powershell,
+    run: powershell
+      ? {
+          program: powershell,
+          args: [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-Command',
+            powerShellRunnerScript(url, args),
+          ],
+        }
+      : null,
+    tool: powershell,
+  }
+}
+
 /**
  * The routes in the order Kettu prefers; the archive comes first when the registry ships one
- * for this platform, then Homebrew and the script on macOS and Linux, then npm.
+ * for this platform, then Homebrew and the script on macOS and Linux (or the Windows script /
+ * manifest installer and WinGet on Windows), then npm.
  */
 export async function installPlans(
   installs: BinaryInstalls,
@@ -257,6 +377,9 @@ export async function installPlans(
         manifest: { spec: installs.manifestUpdate, url: manifestUrl },
       })
     }
+  } else if (platform === 'win32' && installs.scriptWin) {
+    const powershell = await findPowerShell(ctx)
+    plans.push(powerShellScriptPlan(installs.scriptWin, powershell))
   }
   if (platform === 'win32' && installs.winget) {
     const winget = await findCommand('winget', ctx)
@@ -272,7 +395,7 @@ export async function installPlans(
       tool: winget ?? null,
     })
   }
-  if (installs.npm) {
+  if (installs.npm && !(platform === 'win32' && installs.npmUnsupportedOnWindows)) {
     const npmArgs = [
       'install',
       '-g',
@@ -350,7 +473,7 @@ export function routeFolder(
 export function installMethodOf(
   installs: BinaryInstalls,
   realPath: string,
-  ctx: { platform: Platform; home: string },
+  ctx: { platform: Platform; home: string; xdgDataHome?: string },
 ): ProgramMethod | null {
   const p = platformPath(ctx.platform)
   const file = ctx.platform === 'win32' ? realPath.toLowerCase().replaceAll('\\', '/') : realPath
@@ -358,16 +481,44 @@ export function installMethodOf(
     const base = ctx.platform === 'win32' ? folder.toLowerCase().replaceAll('\\', '/') : folder
     return file.startsWith(base.endsWith('/') ? base : `${base}/`)
   }
+  const global = installs.npm ? globalInstallOf(realPath, installs.npm, ctx.platform) : null
+  // A package manager's global store (pnpm/yarn/bun, or Unix npm `<prefix>/lib/node_modules`)
+  // always beats script folders, including a pnpm global store nested under ~/.local/bin.
+  // Non-global node_modules trees (and Windows app-managed homes like ~/.pi/agent/install) yield
+  // to dedicated scriptHome folders, while still taking precedence over generic scriptExtraHomes.
+  if (
+    global &&
+    (global.manager === 'pnpm' ||
+      global.manager === 'yarn' ||
+      global.manager === 'bun' ||
+      (ctx.platform !== 'win32' && global.dir !== null))
+  ) {
+    return global.manager
+  }
   const scriptHome =
     ctx.platform === 'win32' ? (installs.scriptHomeWin ?? installs.scriptHome) : installs.scriptHome
   if (scriptHome && under(p.join(ctx.home, ...scriptHome))) return 'script'
-  const global = installs.npm ? globalInstallOf(realPath, installs.npm, ctx.platform) : null
-  if (global) return global.manager
+  // Official Unix installers using ~/.local/share/<app> follow XDG_DATA_HOME when set.
+  if (
+    ctx.platform !== 'win32' &&
+    ctx.xdgDataHome &&
+    installs.scriptHome &&
+    installs.scriptHome[0] === '.local' &&
+    installs.scriptHome[1] === 'share' &&
+    installs.scriptHome.length > 2 &&
+    under(p.join(ctx.xdgDataHome, ...installs.scriptHome.slice(2)))
+  ) {
+    return 'script'
+  }
   // A formula's keg is named for it, which tells OpenCode 2's formula from OpenCode 1's.
   const formula = installs.brew?.split('/').pop()
   if (formula && file.includes(`/Cellar/${formula}/`)) return 'brew'
   if (installs.brewCask && file.includes('/Caskroom/')) return 'brew'
   if (installs.winget && file.includes('/winget/')) return 'winget'
+  if (global) return global.manager
+  if (installs.scriptExtraHomes?.some((folder) => under(p.join(ctx.home, ...folder)))) {
+    return 'script'
+  }
   return null
 }
 
@@ -454,6 +605,28 @@ export interface UpdatePlan {
 }
 
 /**
+ * Builds the program's own self-update command (e.g. `agy update` or `/custom/bin/agy update`).
+ * Uses the bare executable name for standard script installs and the full path for custom locations
+ * so a copy-pasted command targets the exact active binary.
+ */
+export function selfUpdatePlan(
+  installs: Pick<BinaryInstalls, 'selfUpdate'>,
+  program: string,
+  platform: Platform,
+  fullPath = false,
+): UpdatePlan | null {
+  if (!installs.selfUpdate) return null
+  const words = {
+    command: fullPath ? program : platformPath(platform).basename(program),
+    args: installs.selfUpdate,
+  }
+  return {
+    command: formatCommand(words, platform),
+    run: { program, args: installs.selfUpdate },
+  }
+}
+
+/**
  * The update for the way the program was installed: its own update command or the install script
  * again, `brew upgrade`, `winget upgrade`, or the package manager's global install at the latest
  * version.
@@ -474,12 +647,13 @@ export async function updatePlan(
   const { platform } = ctx
   switch (method) {
     case 'script': {
-      if (installs.selfUpdate) {
-        const words = { command: path.basename(ctx.program), args: installs.selfUpdate }
-        return {
-          command: formatCommand(words, platform),
-          run: { program: ctx.program, args: installs.selfUpdate },
-        }
+      const selfPlan = selfUpdatePlan(installs, ctx.program, platform)
+      if (selfPlan) return selfPlan
+      if (platform === 'win32') {
+        if (!installs.scriptWin) return null
+        const powershell = await findPowerShell(ctx)
+        const plan = powerShellScriptPlan(installs.scriptWin, powershell)
+        return { command: plan.command, run: plan.run }
       }
       if (!installs.script) return null
       const shellName = installs.scriptShell ?? 'bash'
@@ -516,7 +690,7 @@ export async function updatePlan(
       }
     }
     case 'npm': {
-      if (!installs.npm) return null
+      if (!installs.npm || (platform === 'win32' && installs.npmUnsupportedOnWindows)) return null
       const args = [
         'install',
         '-g',
@@ -532,7 +706,7 @@ export async function updatePlan(
     case 'pnpm':
     case 'bun':
     case 'yarn': {
-      if (!installs.npm) return null
+      if (!installs.npm || (platform === 'win32' && installs.npmUnsupportedOnWindows)) return null
       const args = [
         ...GLOBAL_ADD[method],
         ...(ctx.globalDir && method !== 'bun' ? [DIR_FLAG[method], ctx.globalDir] : []),

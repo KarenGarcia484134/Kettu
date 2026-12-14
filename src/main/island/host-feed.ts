@@ -13,6 +13,7 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import { pendingRequests, type PendingRequest } from '@shared/pending-requests'
+import { userWaitingCount } from '@shared/session-groups'
 import type { AgentId } from '@shared/thread'
 import type { TaskSummary } from '@shared/workflow'
 import type { IslandTaskState } from './view'
@@ -90,6 +91,31 @@ function taskState(value: unknown): IslandTaskState | null {
     })),
     updatedAt: typeof task.updatedAt === 'number' ? task.updatedAt : 0,
   }
+}
+
+function sameTaskState(a: IslandTaskState | undefined, b: IslandTaskState): boolean {
+  if (!a) return false
+  if (
+    a.title !== b.title ||
+    a.asksYou !== b.asksYou ||
+    a.updatedAt !== b.updatedAt ||
+    a.steps.length !== b.steps.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < a.steps.length; i++) {
+    const as = a.steps[i]!
+    const bs = b.steps[i]!
+    if (
+      as.id !== bs.id ||
+      as.name !== bs.name ||
+      as.state !== bs.state ||
+      as.sessionId !== bs.sessionId
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 /** 从单个 Bot 对象中安全提取 `[botId, name]`，不合法时返回 null。 */
@@ -223,7 +249,7 @@ export class HostFeed {
         const id = (event.task as { id?: unknown } | undefined)?.id
         const state = taskState(event.task)
         if (typeof id !== 'string' || !state) return
-        if (JSON.stringify(this.tasks.get(id)) === JSON.stringify(state)) return
+        if (sameTaskState(this.tasks.get(id), state)) return
         this.tasks.set(id, state)
         break
       }
@@ -257,8 +283,8 @@ export class HostFeed {
   }
 
   private follow(summary: SessionSummary): void {
-    // Bot 工作会话只读不可直接审批，跳过拉取其待审批列表，统一从 bot_main 读取上报卡片。
-    const count = summary.origin === 'bot_work' ? 0 : summary.permissionCount
+    // bot_work 工具权限统一在 bot_main 上报呈现；此处仅拉取无法上报的直审非工具等待项（站点/应用/控制等）。
+    const count = userWaitingCount(summary)
     if (count === 0) {
       this.readAt.delete(summary.id)
       if (this.requests.delete(summary.id)) this.deps.changed()
@@ -273,9 +299,15 @@ export class HostFeed {
     this.reading.add(sessionId)
     try {
       const { entries, askedAt } = await this.deps.request('sessions.requests', { sessionId })
-      if (generation !== this.generation || !this.sessions.has(sessionId)) return
+      const summary = this.sessions.get(sessionId)
+      if (generation !== this.generation || !summary) return
       this.readAt.set(sessionId, count)
-      this.requests.set(sessionId, { requests: pendingRequests(entries), askedAt: askedAt ?? {} })
+      const visibleEntries =
+        summary.origin === 'bot_work' ? entries.filter((entry) => entry.kind !== 'tool') : entries
+      this.requests.set(sessionId, {
+        requests: pendingRequests(visibleEntries),
+        askedAt: askedAt ?? {},
+      })
       this.deps.changed()
     } catch (error) {
       // Read again only once the count moves, so a host that keeps failing is not asked in a loop.

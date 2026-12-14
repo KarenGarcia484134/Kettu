@@ -1,8 +1,26 @@
+import {
+  DEFAULT_BOT_BROWSER_WIDTH,
+  MAX_BOT_BROWSER_WIDTH,
+  MIN_BOT_BROWSER_CHAT_WIDTH,
+  MIN_BOT_BROWSER_WIDTH,
+  resolveBotBrowserButtonState,
+  resolveBotBrowserLayout,
+  type BotBrowserButtonState,
+  type BotBrowserLayout,
+} from '@shared/bot-open-targets'
 import { botChats } from '@shared/bots'
 import { create } from 'zustand'
+import { markSwarmAutoOpenDismissed } from '@renderer/features/swarm/swarm-store'
 import { readJson, writeJson } from '@renderer/lib/storage'
 import { useBotsStore } from './bots'
-import { botPanel, closeBotManage, useViewStore } from './view'
+import {
+  botPanel,
+  closeBotManage,
+  closeSidePanel,
+  toggleSidePane,
+  useViewStore,
+  type DocTab,
+} from './view'
 
 // Per-Bot right column state (open/closed, section, width), plus transient task focus, work record,
 // and the 720px memory document editor.
@@ -34,6 +52,73 @@ export const ICONS_ONLY_BOT_PANEL_WIDTH = 360
 /** Single keyboard Arrow step in px; Shift moves four times as far. */
 export const BOT_PANEL_WIDTH_KEY_STEP = 32
 
+export {
+  DEFAULT_BOT_BROWSER_WIDTH,
+  MAX_BOT_BROWSER_WIDTH,
+  MIN_BOT_BROWSER_CHAT_WIDTH,
+  MIN_BOT_BROWSER_WIDTH,
+  resolveBotBrowserButtonState,
+  resolveBotBrowserLayout,
+  type BotBrowserButtonState,
+  type BotBrowserLayout,
+}
+
+/** Bot 工作台单卡片容器的派生布局状态（仅在真正跨阈值或宽度被夹紧变化时才需要重渲）。 */
+export interface BotSheetLayout {
+  floating: boolean
+  dockedWidth: number
+  floatWidth: number
+}
+
+/** 最近一次观测到的 Bot 单卡片宽度与对应窗口宽度，用于切页回挂时免回流预估首帧宽度。 */
+export interface BotSheetMeasurement {
+  sheetWidth: number
+  windowWidth: number
+}
+
+/** 依据历史实测与当前窗口宽度估算 Bot 单卡片首帧宽度，避免挂载期同步读取 clientWidth 触发强制回流。 */
+export function estimateBotSheetWidth(
+  last: BotSheetMeasurement | null,
+  windowWidth: number,
+  preferredWidth: number,
+): number {
+  const validWindow = Number.isFinite(windowWidth) && windowWidth > 0 ? Math.round(windowWidth) : 0
+  if (last && Number.isFinite(last.sheetWidth) && last.sheetWidth > 0) {
+    if (validWindow > 0 && Number.isFinite(last.windowWidth) && last.windowWidth > 0) {
+      const estimated = Math.round(last.sheetWidth + (validWindow - last.windowWidth))
+      return Math.min(validWindow, Math.max(0, estimated))
+    }
+    return Math.round(last.sheetWidth)
+  }
+  if (validWindow > 0 && validWindow - preferredWidth < MIN_BOT_CHAT_WIDTH) {
+    return validWindow
+  }
+  return 0
+}
+
+/** 将容器宽度与偏好列宽映射为浮层/停靠判定与最终列宽；未测量（0）与常规宽窗产出完全一致，可免去首帧双渲染。 */
+export function resolveBotSheetLayout(sheetWidth: number, preferredWidth: number): BotSheetLayout {
+  if (!Number.isFinite(sheetWidth) || sheetWidth <= 0) {
+    return {
+      floating: false,
+      dockedWidth: preferredWidth,
+      floatWidth: preferredWidth,
+    }
+  }
+  return {
+    floating: sheetWidth - preferredWidth < MIN_BOT_CHAT_WIDTH,
+    dockedWidth: clampBotPanelWidth(preferredWidth, sheetWidth),
+    floatWidth: Math.min(preferredWidth, Math.max(MIN_BOT_PANEL_WIDTH, sheetWidth - 12)),
+  }
+}
+
+/** 判断两次 Bot 单卡片派生布局是否视觉等价。 */
+export function sameBotSheetLayout(a: BotSheetLayout, b: BotSheetLayout): boolean {
+  return (
+    a.floating === b.floating && a.dockedWidth === b.dockedWidth && a.floatWidth === b.floatWidth
+  )
+}
+
 interface BotPanelState {
   /** Bots whose column the user closed on this device; open is the default. */
   closed: Record<string, true>
@@ -47,6 +132,12 @@ interface BotPanelState {
   overlay: string | null
   /** A task the column opens once it renders (work request or workflow); not kept. */
   focus: BotTaskFocus | null
+  /** A workspace file the Files column opens in its inline preview; not kept. */
+  fileFocus: BotSpaceFileFocus | null
+  /** A workspace folder the Files column navigates into; not kept. */
+  folderFocus: BotSpaceFolderFocus | null
+  /** A read-only diff opened in a lightweight sheet from a Bot chat; not kept. */
+  diffPreview: BotDiffPreviewTarget | null
   /** The Bot whose work record shows in place of its chat; not kept. */
   record: string | null
   /** The Bot memory currently open in the full-sheet document editor; not kept. */
@@ -57,6 +148,27 @@ export interface BotTaskFocus {
   botId: string
   kind: 'request' | 'workflow'
   id: string
+}
+
+export interface BotSpaceFileFocus {
+  botId: string
+  /** Workspace-relative POSIX file path (e.g. `notes/review.md`). */
+  path: string
+  line: number | null
+  seq: number
+}
+
+export interface BotSpaceFolderFocus {
+  botId: string
+  /** Workspace-relative POSIX folder path (e.g. `notes/sub`). */
+  path: string
+  seq: number
+}
+
+export interface BotDiffPreviewTarget {
+  botId: string
+  projectPath: string
+  tab: Extract<DocTab, { kind: 'diff' }>
 }
 
 const KEY = 'bot-panel'
@@ -145,7 +257,19 @@ function read(): BotPanelState {
     }
     if (typeof saved.width === 'number') width = sanitizeWidth(saved.width)
   }
-  return { closed, view, widths, width, overlay: null, focus: null, record: null, memoryDoc: null }
+  return {
+    closed,
+    view,
+    widths,
+    width,
+    overlay: null,
+    focus: null,
+    fileFocus: null,
+    folderFocus: null,
+    diffPreview: null,
+    record: null,
+    memoryDoc: null,
+  }
 }
 
 export const useBotPanelStore = create<BotPanelState>(() => read())
@@ -199,6 +323,7 @@ export function setBotPanelView(botId: string, view: BotPanelView): void {
 /** Opens `botId`'s column (docked or floating) and optionally selects a section. */
 export function openBotColumn(botId: string, view?: BotPanelView): void {
   closeBotManage()
+  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
   useBotPanelStore.setState((s) => {
     const closed = { ...s.closed }
     delete closed[botId]
@@ -206,11 +331,147 @@ export function openBotColumn(botId: string, view?: BotPanelView): void {
       closed,
       ...(view ? { view: { ...s.view, [botId]: view } } : {}),
       overlay: botId,
+      diffPreview: s.diffPreview?.botId === botId ? null : s.diffPreview,
       record: s.record === botId ? null : s.record,
       memoryDoc: s.memoryDoc?.botId === botId ? null : s.memoryDoc,
     }
   })
   save()
+}
+
+let fileFocusSeq = 0
+
+/** Opens `botId`'s Files column and previews the workspace-relative file at `path`. */
+export function openBotSpaceFile(botId: string, path: string, line: number | null = null): void {
+  const normalized = path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!normalized) return
+  closeBotManage()
+  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
+  const seq = ++fileFocusSeq
+  useBotPanelStore.setState((s) => {
+    const closed = { ...s.closed }
+    delete closed[botId]
+    return {
+      closed,
+      view: { ...s.view, [botId]: 'space' },
+      overlay: botId,
+      fileFocus: { botId, path: normalized, line, seq },
+      diffPreview: s.diffPreview?.botId === botId ? null : s.diffPreview,
+      record: s.record === botId ? null : s.record,
+      memoryDoc: s.memoryDoc?.botId === botId ? null : s.memoryDoc,
+    }
+  })
+  save()
+}
+
+/** Clears the pending workspace file focus once the Bot column consumes it. */
+export function takeBotFileFocus(): void {
+  useBotPanelStore.setState({ fileFocus: null })
+}
+
+let folderFocusSeq = 0
+
+/** Opens `botId`'s Files column and navigates into the workspace-relative folder at `path`. */
+export function openBotSpaceFolder(botId: string, path: string): void {
+  const normalized = path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!normalized) {
+    openBotColumn(botId, 'space')
+    return
+  }
+  closeBotManage()
+  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
+  const seq = ++folderFocusSeq
+  useBotPanelStore.setState((s) => {
+    const closed = { ...s.closed }
+    delete closed[botId]
+    return {
+      closed,
+      view: { ...s.view, [botId]: 'space' },
+      overlay: botId,
+      fileFocus: null,
+      folderFocus: { botId, path: normalized, seq },
+      diffPreview: s.diffPreview?.botId === botId ? null : s.diffPreview,
+      record: s.record === botId ? null : s.record,
+      memoryDoc: s.memoryDoc?.botId === botId ? null : s.memoryDoc,
+    }
+  })
+  save()
+}
+
+/** Clears the pending workspace folder focus once the Bot column consumes it. */
+export function takeBotFolderFocus(): void {
+  useBotPanelStore.setState({ folderFocus: null })
+}
+
+/** Opens the Bot built-in browser drawer for `sessionId` and dismisses competing sheet views. */
+export function openBotBrowser(sessionId: string, botId?: string | null): void {
+  closeBotManage()
+  useBotPanelStore.setState((s) => ({
+    overlay: botId ? (s.overlay === botId ? null : s.overlay) : null,
+    record: botId ? (s.record === botId ? null : s.record) : null,
+    memoryDoc: botId ? (s.memoryDoc?.botId === botId ? null : s.memoryDoc) : null,
+    diffPreview: botId ? (s.diffPreview?.botId === botId ? null : s.diffPreview) : null,
+  }))
+  toggleSidePane(sessionId, 'browser', true)
+}
+
+/** Hides the Bot built-in browser drawer while keeping its tabs alive in the background. */
+export function closeBotBrowser(sessionId: string | null | undefined): void {
+  if (!sessionId) return
+  if (useViewStore.getState().sidePane[sessionId] === 'browser') {
+    closeSidePanel(sessionId)
+  }
+}
+
+/** Opens the Bot Swarm drawer for `sessionId` and dismisses competing sheet views. */
+export function openBotSwarm(sessionId: string, botId?: string | null): void {
+  closeBotManage()
+  useBotPanelStore.setState((s) => ({
+    overlay: botId ? (s.overlay === botId ? null : s.overlay) : null,
+    record: botId ? (s.record === botId ? null : s.record) : null,
+    memoryDoc: botId ? (s.memoryDoc?.botId === botId ? null : s.memoryDoc) : null,
+    diffPreview: botId ? (s.diffPreview?.botId === botId ? null : s.diffPreview) : null,
+  }))
+  toggleSidePane(sessionId, 'swarm', true)
+}
+
+/** Hides the Bot Swarm drawer and optionally records that the user dismissed auto-open. */
+export function closeBotSwarm(
+  sessionId: string | null | undefined,
+  options?: { markDismissed?: boolean },
+): void {
+  if (!sessionId) return
+  if (useViewStore.getState().sidePane[sessionId] === 'swarm') {
+    if (options?.markDismissed) markSwarmAutoOpenDismissed(sessionId)
+    closeSidePanel(sessionId)
+  }
+}
+
+/** Closes whichever Bot right-side drawer (browser or Swarm) is currently open on `sessionId`. */
+export function closeBotRightDrawer(
+  sessionId: string | null | undefined,
+  options?: { markDismissed?: boolean },
+): void {
+  closeBotBrowser(sessionId)
+  closeBotSwarm(sessionId, options)
+}
+
+/** Opens a read-only diff sheet in the Bot workbench for a direct workspace/repo change. */
+export function openBotDiffPreview(
+  botId: string,
+  projectPath: string,
+  tab: Extract<DocTab, { kind: 'diff' }>,
+): void {
+  useBotPanelStore.setState({ diffPreview: { botId, projectPath, tab } })
+}
+
+/** Closes the Bot read-only diff sheet. */
+export function closeBotDiffPreview(botId?: string): void {
+  useBotPanelStore.setState((s) => {
+    if (!s.diffPreview) return s
+    if (botId !== undefined && s.diffPreview.botId !== botId) return s
+    return { diffPreview: null }
+  })
 }
 
 /** Resolves the active chat panel key for `botId` (for bottom terminal dock and file ops). */
@@ -229,6 +490,7 @@ export function activeBotPanel(botId: string): string {
 /** Opens a task detail in `botId`'s own column and closes any full-sheet overlay. */
 export function openBotTask(botId: string, kind: BotTaskFocus['kind'], id: string): void {
   closeBotManage()
+  closeBotRightDrawer(activeBotPanel(botId), { markDismissed: true })
   useBotPanelStore.setState((s) => {
     const closed = { ...s.closed }
     delete closed[botId]
@@ -237,6 +499,7 @@ export function openBotTask(botId: string, kind: BotTaskFocus['kind'], id: strin
       view: { ...s.view, [botId]: 'tasks' },
       overlay: botId,
       focus: { botId, kind, id },
+      diffPreview: s.diffPreview?.botId === botId ? null : s.diffPreview,
       record: s.record === botId ? null : s.record,
       memoryDoc: s.memoryDoc?.botId === botId ? null : s.memoryDoc,
     }
@@ -253,7 +516,11 @@ export function takeBotTaskFocus(): void {
 export function setBotRecord(botId: string, open: boolean): void {
   useBotPanelStore.setState((s) =>
     open
-      ? { record: botId, memoryDoc: s.memoryDoc?.botId === botId ? null : s.memoryDoc }
+      ? {
+          record: botId,
+          diffPreview: s.diffPreview?.botId === botId ? null : s.diffPreview,
+          memoryDoc: s.memoryDoc?.botId === botId ? null : s.memoryDoc,
+        }
       : s.record === botId
         ? { record: null }
         : s,
@@ -262,7 +529,10 @@ export function setBotRecord(botId: string, open: boolean): void {
 
 /** Opens the 720px memory document editor for creating or editing a Bot memory. */
 export function openBotMemoryDoc(target: BotMemoryDocTarget): void {
-  useBotPanelStore.setState({ memoryDoc: target })
+  useBotPanelStore.setState((s) => ({
+    memoryDoc: target,
+    diffPreview: s.diffPreview?.botId === target.botId ? null : s.diffPreview,
+  }))
 }
 
 /** Closes the memory document editor and returns to its previous view. */

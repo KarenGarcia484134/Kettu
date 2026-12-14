@@ -1,25 +1,51 @@
 import { describe, expect, it } from 'vitest'
 import {
+  addBotMcpToolGrant,
+  authorizedHostsFromGrants,
   botTurnLevel,
   botWorktreeForLevel,
   callerLevelOfRank,
   entryCeiling,
   grantLevelForTarget,
+  grantLevelOfWorkflowPermission,
   grantNotHeldBy,
   grantsFromAuthorizedHosts,
+  hasBotMcpToolGrant,
+  highestGrantLevel,
+  maxGrantLevel,
+  mcpToolGrantsOf,
   minGrantLevel,
   normalizeBotGrants,
+  removeBotMcpToolGrant,
   scopeOfLevel,
   sshGrantsAt,
   widerGrantIndices,
+  workflowPermissionOfGrantLevel,
 } from './bot-grants'
-import type { BotGrant } from './bots'
+import {
+  isBotGrant,
+  resolveAuthorizedTarget,
+  type BotAuthorizedHost,
+  type BotGrant,
+  type BotHostTarget,
+} from './bots'
 
 describe('Bot grant levels', () => {
   it('runs a session at the lowest of its grant, its entry ceiling and what was asked for', () => {
     expect(minGrantLevel('full', 'commands')).toBe('commands')
     expect(minGrantLevel('write', 'full', 'read')).toBe('read')
     expect(minGrantLevel('commands', null, undefined)).toBe('commands')
+    expect(maxGrantLevel('read', 'commands')).toBe('commands')
+    expect(maxGrantLevel('write', null, undefined, 'full')).toBe('full')
+    expect(maxGrantLevel('commands', 'read')).toBe('commands')
+    expect(grantLevelOfWorkflowPermission('full-access')).toBe('full')
+    expect(grantLevelOfWorkflowPermission('auto')).toBe('commands')
+    expect(grantLevelOfWorkflowPermission('accept-edits')).toBe('write')
+    expect(grantLevelOfWorkflowPermission('ask')).toBe('read')
+    expect(workflowPermissionOfGrantLevel('full')).toBe('full-access')
+    expect(workflowPermissionOfGrantLevel('commands')).toBe('auto')
+    expect(workflowPermissionOfGrantLevel('write')).toBe('accept-edits')
+    expect(workflowPermissionOfGrantLevel('read')).toBe('ask')
 
     // The owner and the owner's Routines go up to the grant.
     expect(minGrantLevel('full', entryCeiling({ kind: 'owner' }))).toBe('full')
@@ -66,6 +92,9 @@ describe('Bot grant levels', () => {
     // A computer grant does not cover folders that are not projects.
     expect(at(null, '/Users/dev/other', 'extra_folder')).toBeNull()
     expect(at(null, '/Users/dev/notes', 'extra_folder')).toBe('read')
+    // Subdirectories under a granted folder inherit its level; sibling prefixes never match (#4281).
+    expect(at(null, '/Users/dev/notes/sub/nested', 'extra_folder')).toBe('read')
+    expect(at(null, '/Users/dev/notes-private', 'extra_folder')).toBeNull()
     // Grants never cross computers.
     expect(at('host-linux', '/srv/api', 'project')).toBe('commands')
     expect(at('host-linux', '/srv/billing', 'project')).toBeNull()
@@ -106,6 +135,24 @@ describe('Bot grant levels', () => {
     ).toEqual([
       { kind: 'project', hostId: null, path: '/a', level: 'commands' },
       { kind: 'computer', hostId: 'h1', level: 'write' },
+    ])
+
+    // Collapses same-path folder + project pairs to a single project grant without downgrading,
+    // while preserving parent-folder grants and grants on different hosts.
+    expect(
+      normalizeBotGrants([
+        { kind: 'folder', hostId: null, path: '/workspace/demo', level: 'commands' },
+        { kind: 'project', hostId: null, path: '/workspace/demo/', level: 'read' },
+        { kind: 'project', hostId: 'host-remote', path: '/srv/app', level: 'full' },
+        { kind: 'folder', hostId: 'host-remote', path: '/srv/app', level: 'write' },
+        { kind: 'folder', hostId: null, path: '/workspace', level: 'write' },
+        { kind: 'folder', hostId: 'host-other', path: '/workspace/demo', level: 'read' },
+      ]),
+    ).toEqual([
+      { kind: 'project', hostId: null, path: '/workspace/demo/', level: 'commands' },
+      { kind: 'project', hostId: 'host-remote', path: '/srv/app', level: 'full' },
+      { kind: 'folder', hostId: null, path: '/workspace', level: 'write' },
+      { kind: 'folder', hostId: 'host-other', path: '/workspace/demo', level: 'read' },
     ])
   })
 
@@ -281,5 +328,121 @@ describe('wider grant detection for Bot-proposed create_bot cards', () => {
       { kind: 'ssh', serverId: 'srv-stage', level: 'exec' },
     ]
     expect(widerGrantIndices(proposed, proposerGrants, () => 'darwin')).toEqual([1, 2])
+  })
+
+  it('resolves subdirectories inside granted extra folders while rejecting sibling prefixes and dangerous subdirs (#4281)', () => {
+    const localHost: BotHostTarget = {
+      hostId: null,
+      name: 'MacBook Pro',
+      platform: 'darwin',
+      online: true,
+      self: true,
+      projects: [{ path: '/Users/alice/repo', name: 'repo' }],
+      agents: [{ id: 'claude-code', name: 'Claude Code', ready: true, mcp: true }],
+      load: { cpuPct: null, memPct: null, workingSessions: 0 },
+    }
+    const remoteHost: BotHostTarget = {
+      hostId: 'host-linux',
+      name: 'Linux Box',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/srv/api', name: 'api' }],
+      agents: [{ id: 'codex', name: 'Codex', ready: true, mcp: true }],
+      load: { cpuPct: null, memPct: null, workingSessions: 0 },
+    }
+    const hosts: BotAuthorizedHost[] = [
+      {
+        hostId: 'host-linux',
+        projectMode: 'all_projects',
+        projects: [],
+        extraFolders: [{ path: '/srv/shared/notes', name: 'notes', access: 'write' }],
+      },
+    ]
+
+    expect(
+      resolveAuthorizedTarget(
+        { authorizedHosts: hosts },
+        'host-linux',
+        '/srv/shared/notes/ideas/sub',
+        [localHost, remoteHost],
+      ),
+    ).toMatchObject({
+      ok: true,
+      source: 'extra_folder',
+      folderAccess: 'write',
+      project: { path: '/srv/shared/notes/ideas/sub', name: 'sub' },
+    })
+    expect(
+      resolveAuthorizedTarget({ authorizedHosts: hosts }, 'host-linux', '/srv/shared/notes-other', [
+        localHost,
+        remoteHost,
+      ]),
+    ).toMatchObject({ ok: false })
+    expect(
+      resolveAuthorizedTarget({ authorizedHosts: hosts }, 'host-linux', '/srv/shared/notes/.ssh', [
+        localHost,
+        remoteHost,
+      ]),
+    ).toMatchObject({ ok: false, code: 'dangerous_path' })
+  })
+})
+
+describe('Bot MCP tool grants (#4605)', () => {
+  it('validates, normalizes, adds, checks, and removes concrete mcp_tool grants', () => {
+    expect(isBotGrant({ kind: 'mcp_tool', server: 'magpie', tool: 'yunxiao__get_user' })).toBe(true)
+    expect(
+      isBotGrant({ kind: 'mcp_tool', server: 'magpie', tool: 'yunxiao__get_user', grantedAt: 100 }),
+    ).toBe(true)
+    expect(isBotGrant({ kind: 'mcp_tool', server: '', tool: 'get_user' })).toBe(false)
+    expect(isBotGrant({ kind: 'mcp_tool', server: 'magpie', tool: 'yunxiao__*' })).toBe(false)
+    expect(isBotGrant({ kind: 'mcp_tool', server: '*', tool: 'get_user' })).toBe(false)
+    expect(isBotGrant({ kind: 'mcp_tool', server: 'magpie', tool: 'get_user', extra: true })).toBe(
+      false,
+    )
+
+    const normalized = normalizeBotGrants([
+      { kind: 'mcp_tool', server: ' magpie ', tool: ' yunxiao__get_user ', grantedAt: 100 },
+      { kind: 'mcp_tool', server: 'magpie', tool: 'yunxiao__get_user', grantedAt: 200 },
+      { kind: 'mcp_tool', server: 'github', tool: 'list_issues' },
+      { kind: 'mcp_tool', server: 'magpie', tool: '*' },
+    ])
+    expect(normalized).toEqual([
+      { kind: 'mcp_tool', server: 'magpie', tool: 'yunxiao__get_user', grantedAt: 200 },
+      { kind: 'mcp_tool', server: 'github', tool: 'list_issues' },
+    ])
+
+    expect(hasBotMcpToolGrant(normalized, 'magpie', 'yunxiao__get_user')).toBe(true)
+    expect(hasBotMcpToolGrant(normalized, 'magpie', 'yunxiao__create_workitem')).toBe(false)
+    expect(mcpToolGrantsOf(normalized)).toHaveLength(2)
+
+    const added = addBotMcpToolGrant(normalized, {
+      server: 'linear',
+      tool: 'get_issue',
+      grantedAt: 300,
+    })
+    expect(hasBotMcpToolGrant(added, 'linear', 'get_issue')).toBe(true)
+    const removed = removeBotMcpToolGrant(added, 'magpie', 'yunxiao__get_user')
+    expect(hasBotMcpToolGrant(removed, 'magpie', 'yunxiao__get_user')).toBe(false)
+    expect(hasBotMcpToolGrant(removed, 'linear', 'get_issue')).toBe(true)
+
+    // mcp_tool grants never leak into place levels or authorizedHosts.
+    expect(authorizedHostsFromGrants(removed)).toEqual([])
+    expect(highestGrantLevel(removed)).toBeNull()
+    expect(
+      grantLevelForTarget(removed, [], { hostId: null, path: '/app', source: 'project' }, 'darwin'),
+    ).toBeNull()
+
+    // Proposer check flags unheld mcp_tool grants.
+    expect(
+      grantNotHeldBy({ kind: 'mcp_tool', server: 'linear', tool: 'get_issue' }, removed, 'darwin'),
+    ).toBe(false)
+    expect(
+      grantNotHeldBy(
+        { kind: 'mcp_tool', server: 'magpie', tool: 'yunxiao__get_user' },
+        removed,
+        'darwin',
+      ),
+    ).toBe(true)
   })
 })

@@ -16,15 +16,20 @@ import {
   DEFAULT_SETTINGS,
   isCodeSize,
   isConversationWidth,
+  isEffortStyle,
   isTokenUnit,
   normalizeAppIcon,
+  normalizeTrayIconColor,
+  normalizeTrayIconStyle,
   normalizeToolbarSettings,
   readSidebarOrder,
   readSidebarPages,
+  readUsageIndicators,
   type SettingsFile,
   type SettingsPatch,
 } from '@shared/settings'
 import { readTrayWidgets } from '@shared/tray-widgets'
+import { sanitizeShortcutOverrides, sanitizeToggleWindowShortcut } from '@shared/shortcuts'
 import type { LinkState } from '@shared/remote/link'
 
 const KEY = 'kettu.settings'
@@ -41,7 +46,7 @@ export interface SettingsLink {
 
 type Section = Exclude<
   keyof SettingsFile,
-  'version' | 'agentRegistrationVersion' | 'remoteDirectVersion'
+  'version' | 'agentRegistrationVersion' | 'remoteDirectVersion' | 'startedSessionsLimitsVersion'
 >
 
 /** The keys this browser keeps, by section: every key the host does not take. */
@@ -50,7 +55,8 @@ const CLIENT_KEYS: Partial<Record<Section, readonly string[]>> = Object.fromEntr
     if (
       section === 'version' ||
       section === 'agentRegistrationVersion' ||
-      section === 'remoteDirectVersion'
+      section === 'remoteDirectVersion' ||
+      section === 'startedSessionsLimitsVersion'
     ) {
       return []
     }
@@ -127,11 +133,12 @@ export class WebSettings {
    * browser's part, so a refused change leaves nothing half done.
    */
   async update(patch: SettingsPatch): Promise<SettingsFile> {
-    const readOnly = readOnlyHostKeys(patch as Record<string, unknown>)
+    const webRemoteAdmin = this.host?.remote?.webRemoteAdmin === true
+    const readOnly = readOnlyHostKeys(patch as Record<string, unknown>, { webRemoteAdmin })
     if (readOnly.length > 0) {
       throw new Error(`Only the host itself can change these settings: ${readOnly.join(', ')}`)
     }
-    const { host, client } = splitSettingsPatch(patch)
+    const { host, client } = splitSettingsPatch(patch, { webRemoteAdmin })
     if (host) {
       if (!this.link) throw new Error('This page is not connected to the host')
       this.host = (await this.link.request('settings.update', { patch: host })) as HostSettingsPart
@@ -255,6 +262,16 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
   next.appearance = {
     ...next.appearance,
     appIcon: normalizeAppIcon(next.appearance.appIcon) ?? DEFAULT_SETTINGS.appearance.appIcon,
+    trayIconStyle:
+      next.appearance.trayIconStyle === null
+        ? null
+        : (normalizeTrayIconStyle(next.appearance.trayIconStyle) ?? null),
+    trayIconColor:
+      normalizeTrayIconColor(next.appearance.trayIconColor) ??
+      DEFAULT_SETTINGS.appearance.trayIconColor,
+    effortStyle: isEffortStyle(next.appearance.effortStyle)
+      ? next.appearance.effortStyle
+      : DEFAULT_SETTINGS.appearance.effortStyle,
     codeSize: isCodeSize(next.appearance.codeSize)
       ? next.appearance.codeSize
       : DEFAULT_SETTINGS.appearance.codeSize,
@@ -271,6 +288,7 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     tokenUnit: isTokenUnit(next.usage.tokenUnit)
       ? next.usage.tokenUnit
       : DEFAULT_SETTINGS.usage.tokenUnit,
+    indicators: readUsageIndicators(next.usage.indicators),
   }
   const givenSounds =
     typeof patch.notifications?.sounds === 'object' &&
@@ -288,6 +306,20 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
         ? { ...settings.notifications.sounds, ...givenSounds }
         : settings.notifications.sounds,
     ),
+  }
+  const givenOverrides =
+    typeof patch.shortcuts?.overrides === 'object' &&
+    patch.shortcuts.overrides !== null &&
+    !Array.isArray(patch.shortcuts.overrides)
+      ? patch.shortcuts.overrides
+      : settings.shortcuts.overrides
+  const givenToggleWindow =
+    typeof patch.shortcuts?.toggleWindow === 'string'
+      ? patch.shortcuts.toggleWindow
+      : settings.shortcuts.toggleWindow
+  next.shortcuts = {
+    overrides: sanitizeShortcutOverrides(givenOverrides),
+    toggleWindow: sanitizeToggleWindowShortcut(givenToggleWindow),
   }
   return next
 }

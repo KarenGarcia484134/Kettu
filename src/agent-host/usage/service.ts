@@ -2,6 +2,8 @@
 // Requests are answered in order; a scan runs in the background, so queries keep being answered
 // while the logs are read.
 
+import { harnessOf } from '@shared/agents'
+import type { AgentId } from '@shared/thread'
 import type { ScanProgress } from '@shared/usage'
 import { UsageDb } from './db'
 import type { LogReader, ScanContext } from './model'
@@ -19,6 +21,21 @@ export interface ScanOutcome {
   results: ScanResult[]
   cancelled: boolean
 }
+
+export interface UsageReclaimOptions {
+  /** Delay after startup before checking whether freelist pages should be reclaimed. */
+  startDelayMs?: number
+  /** Rest between bounded incremental_vacuum slices so worker queries stay responsive. */
+  sliceRestMs?: number
+  /** Maximum pages moved per incremental_vacuum slice. */
+  pagesPerSlice?: number
+  /** Called once a reclaim pass finishes (or finds nothing to reclaim); for tests. */
+  onIdle?: () => void
+}
+
+const DEFAULT_RECLAIM_START_DELAY_MS = 5_000
+const DEFAULT_RECLAIM_SLICE_REST_MS = 50
+const DEFAULT_RECLAIM_PAGES_PER_SLICE = 500
 
 /** Calls `run` at most once per `ms`, the last call coming through. */
 function throttle(run: () => void, ms: number): { call(): void; flush(): void } {
@@ -49,6 +66,7 @@ export function startUsageService(
   readers: readonly LogReader[],
   reply: (message: UsageReply) => void,
   now?: () => number,
+  reclaimOptions?: UsageReclaimOptions,
 ): (request: UsageRequest) => void {
   const log = (level: 'info' | 'warn' | 'error', message: string): void =>
     reply({ type: 'log', level, message })
@@ -67,6 +85,56 @@ export function startUsageService(
   let scanning: AbortController | null = null
   // Scans run one after another; a request during one waits for it.
   let queue: Promise<unknown> = Promise.resolve()
+  const readerCache = new Map<AgentId, LogReader>(readers.map((reader) => [reader.agentId, reader]))
+
+  const reclaimStartDelayMs = reclaimOptions?.startDelayMs ?? DEFAULT_RECLAIM_START_DELAY_MS
+  const reclaimSliceRestMs = reclaimOptions?.sliceRestMs ?? DEFAULT_RECLAIM_SLICE_REST_MS
+  const reclaimPagesPerSlice = reclaimOptions?.pagesPerSlice ?? DEFAULT_RECLAIM_PAGES_PER_SLICE
+  let reclaimTimer: ReturnType<typeof setTimeout> | null = null
+  let reclaimedSinceCheckpoint = false
+  let closed = false
+
+  function scheduleReclaim(delayMs: number): void {
+    if (closed || !db || !db.open) return
+    if (reclaimTimer) clearTimeout(reclaimTimer)
+    reclaimTimer = setTimeout(stepReclaim, delayMs)
+    reclaimTimer.unref()
+  }
+
+  function stepReclaim(): void {
+    reclaimTimer = null
+    if (closed || !db || !db.open) return
+    // Defer reclamation while a log scan is actively writing; scan's finally block reschedules it.
+    if (scanning) return
+    try {
+      const result = db.reclaim(reclaimPagesPerSlice)
+      if (result.before > result.after) reclaimedSinceCheckpoint = true
+      if (result.autoVacuum !== 2 || result.after === 0 || result.after >= result.before) {
+        if (reclaimedSinceCheckpoint) {
+          reclaimedSinceCheckpoint = false
+          db.checkpointPassive()
+        }
+        reclaimOptions?.onIdle?.()
+        return
+      }
+      scheduleReclaim(reclaimSliceRestMs)
+    } catch (error) {
+      reclaimedSinceCheckpoint = false
+      log('warn', `Could not reclaim usage database pages: ${(error as Error).message}`)
+    }
+  }
+
+  if (db?.open) scheduleReclaim(reclaimStartDelayMs)
+
+  function resolveReader(agentId: AgentId): LogReader | null {
+    const cached = readerCache.get(agentId)
+    if (cached) return cached
+    const base = readers.find((reader) => reader.agentId === harnessOf(agentId))
+    if (!base?.forAgent) return null
+    const derived = base.forAgent(agentId)
+    readerCache.set(agentId, derived)
+    return derived
+  }
 
   async function scan(store: UsageDb, request: ScanRequest): Promise<ScanOutcome> {
     const controller = new AbortController()
@@ -77,7 +145,7 @@ export function startUsageService(
     let cancelled = false
     try {
       for (const agentId of request.agents) {
-        const reader = readers.find((r) => r.agentId === agentId)
+        const reader = resolveReader(agentId)
         if (!reader) continue
         const context: ScanContext = {
           env: request.envs[agentId] ?? {},
@@ -118,6 +186,7 @@ export function startUsageService(
       changed.flush()
       progressed.call()
       progressed.flush()
+      if (!closed) scheduleReclaim(reclaimSliceRestMs)
     }
     return { results, cancelled }
   }
@@ -152,8 +221,15 @@ export function startUsageService(
           request.op === 'scan'
             ? () => scan(store, request)
             : async () => {
-                store.removeLogs(request.agentId)
+                store.removeLogs(request.agentId, request.includeAdded)
+                // Reset cached reader state (such as Codex deferred rollouts) before re-import.
+                const base = readers.find((reader) => reader.agentId === harnessOf(request.agentId))
+                if (request.agentId !== base?.agentId) readerCache.delete(request.agentId)
+                else if (base?.forAgent) {
+                  readerCache.set(request.agentId, base.forAgent(request.agentId))
+                }
                 changed.call()
+                scheduleReclaim(reclaimSliceRestMs)
                 return null
               }
         queue = queue.then(run, run).then(
@@ -204,10 +280,16 @@ export function startUsageService(
         answer(() => {
           store.clearRecord()
           changed.call()
+          scheduleReclaim(reclaimSliceRestMs)
           return null
         })
         return
       case 'close':
+        closed = true
+        if (reclaimTimer) {
+          clearTimeout(reclaimTimer)
+          reclaimTimer = null
+        }
         scanning?.abort()
         answer(() => {
           store.close()

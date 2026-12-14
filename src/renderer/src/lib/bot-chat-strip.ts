@@ -32,6 +32,13 @@ const STRIP_CHIP_GAP = 2
 const STRIP_END_GAP = 8
 
 /**
+ * 标签在无状态点时的最小固定非文本占用宽度（px）：
+ * 左内边距 10 + 右内边距 4 + 内部间距 2 + 关闭/归档按钮 20 = 36px。
+ * 与 `.kbw-chat[data-dismissable]` 及 `.kbw-chat__action` 的几何尺寸一致。
+ */
+const CHIP_MIN_CHROME = 36
+
+/**
  * 标签非文本基础占用宽度（px）：
  * 左内边距 10 + 右内边距 4 + 内部间距 2 + 关闭/归档按钮 20 + 6px 状态点/加粗稳定余量。
  * 使用稳定余量而非动态状态点宽度，避免对话在运行/未读切换时导致可见数量反复抖动。
@@ -52,8 +59,12 @@ export interface BotChatStripItem {
   id: string
   /** 对话实际展示标题（用于估算标签自然宽度）。 */
   title: string
-  /** 最近活跃时间戳（毫秒），用于对非默认对话降序排序。 */
+  /** 最近活跃时间戳（毫秒），用于溢出裁剪时挑选保留的近期对话与全部列表排序。 */
   activityAt: number
+  /** 对话创建/打开时间戳（毫秒），用于可见非默认标签按创建顺序稳定排列、新标签落在末尾。 */
+  createdAt?: number
+  /** 调用方透传原始对话对象时，自动回退读取 `chat.createdAt`。 */
+  chat?: { createdAt?: number }
   /** 是否带有前导图标（默认对话或外部渠道对话）。 */
   hasLeadIcon?: boolean
 }
@@ -67,6 +78,29 @@ export interface PlanBotChatStripInput<T extends BotChatStripItem> {
   shownChatId: string
   /** 对话条容器当前实测宽度（px）；未测量或非正值时回退到默认可见数。 */
   containerWidth: number | null
+}
+
+/**
+ * 对话标签的 Flex 布局档位：
+ * - `short`：自然宽 ≤ 76px，禁用收缩以精准落实 `min(自然宽, 76px)`，既不撑胖极短标题也不压扁「新对话」；
+ * - `medium`：自然宽 > 76px 且估算宽 ≤ 156px，保持自然宽并以 `76px` 作为最小宽度兜底；
+ * - `long`：估算宽 > 156px，以 `156px` 作为有界 `flex-basis` 对齐 `planBotChatStrip()` 预算，消除 Flexbox 冻结效应。
+ */
+export type BotChatChipFlexTier = 'short' | 'medium' | 'long'
+
+export interface BotChatChipFlexSpec {
+  /** 标签 Flex 布局档位。 */
+  tier: BotChatChipFlexTier
+  /** 与 `planBotChatStrip()` 对齐的 CSS `flex-basis`（短/中标题为 `'auto'`，长标题为 `156`）。 */
+  flexBasis: 'auto' | number
+  /** 仅长标题在容器存在余量时于 `[156, maxWidth]` 间自然舒展。 */
+  flexGrow: 0 | 1
+  /** 自然宽 ≤ 76px 的短标题禁用收缩，防止被长标题挤成「新.」或 `0px`。 */
+  flexShrink: 0 | 1
+  /** CSS `min-width` 下限（px）；`short` 档由 `flexShrink: 0` 维持真实自然宽，不强制撑宽至 76px。 */
+  minWidth: number
+  /** CSS `max-width` 上限（px）；长标题按估算自然宽钳位在 `[156, 204]`，避免宽屏右侧留白。 */
+  maxWidth: number
 }
 
 export interface BotChatStripPlan<T extends BotChatStripItem> {
@@ -114,6 +148,17 @@ export function estimateChatTitleWidth(title: string): number {
 }
 
 /**
+ * 估算单个对话标签在无状态点时的自然宽度（px，不做 76px 下限钳位），
+ * 用于准确判断短标题（如 3 字「新对话」≈ 75px）是否小于等于 `BOT_CHAT_CHIP_MIN_WIDTH`。
+ */
+export function estimateBotChatChipNaturalWidth(
+  item: Pick<BotChatStripItem, 'title' | 'hasLeadIcon'>,
+): number {
+  const chrome = CHIP_MIN_CHROME + (item.hasLeadIcon ? CHIP_LEAD_ICON_WIDTH : 0)
+  return chrome + estimateChatTitleWidth(item.title)
+}
+
+/**
  * 估算单个对话标签的自然宽度（px），钳位在 `[BOT_CHAT_CHIP_MIN_WIDTH, BOT_CHAT_CHIP_MAX_WIDTH]`。
  */
 export function estimateBotChatChipWidth(
@@ -122,6 +167,50 @@ export function estimateBotChatChipWidth(
   const chrome = CHIP_BASE_CHROME + (item.hasLeadIcon ? CHIP_LEAD_ICON_WIDTH : 0)
   const raw = chrome + estimateChatTitleWidth(item.title)
   return Math.min(BOT_CHAT_CHIP_MAX_WIDTH, Math.max(BOT_CHAT_CHIP_MIN_WIDTH, raw))
+}
+
+/**
+ * 为单个可见对话标签计算与 `planBotChatStrip()` 宽度预算一致的 Flexbox 参数：
+ * 1. 自然宽 ≤ 76px 的短标题：保持自然宽并禁用收缩，落实 `min(自然宽, 76px)` 保护；
+ * 2. 估算宽 ≤ 156px 的中短标题：保持自然宽并设置 `min-width: 76px` 保护，避免 `.kbw-chat__t` 归零；
+ * 3. 估算宽 > 156px 的长标题：以 `156px`（`BOT_CHAT_CHIP_COMFORT_WIDTH`）作为有界 `flex-basis`，
+ *    消除 W3C Flexbox §9.7 下因 `flex-basis: auto`（未截断文本宽）导致的 204px 冻结挤压效应。
+ */
+export function resolveBotChatChipFlex(
+  item: Pick<BotChatStripItem, 'title' | 'hasLeadIcon'>,
+): BotChatChipFlexSpec {
+  const naturalWidth = estimateBotChatChipNaturalWidth(item)
+  if (naturalWidth <= BOT_CHAT_CHIP_MIN_WIDTH) {
+    return {
+      tier: 'short',
+      flexBasis: 'auto',
+      flexGrow: 0,
+      flexShrink: 0,
+      minWidth: 0,
+      maxWidth: BOT_CHAT_CHIP_MAX_WIDTH,
+    }
+  }
+
+  const estimatedWidth = estimateBotChatChipWidth(item)
+  if (estimatedWidth <= BOT_CHAT_CHIP_COMFORT_WIDTH) {
+    return {
+      tier: 'medium',
+      flexBasis: 'auto',
+      flexGrow: 0,
+      flexShrink: 1,
+      minWidth: BOT_CHAT_CHIP_MIN_WIDTH,
+      maxWidth: BOT_CHAT_CHIP_MAX_WIDTH,
+    }
+  }
+
+  return {
+    tier: 'long',
+    flexBasis: BOT_CHAT_CHIP_COMFORT_WIDTH,
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: BOT_CHAT_CHIP_MIN_WIDTH,
+    maxWidth: Math.min(BOT_CHAT_CHIP_MAX_WIDTH, estimatedWidth),
+  }
 }
 
 /**
@@ -143,7 +232,32 @@ export function estimateBotChatEndWidth(
   return 100 + hiddenDigits * 7 + totalDigits * 7
 }
 
-/** 按指定槽位数上限截取可见对话，确保当前活跃对话始终可见且不破坏前排顺序。 */
+function createdAtOf(item: BotChatStripItem): number | null {
+  const value = item.createdAt ?? item.chat?.createdAt
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/**
+ * 非默认可见标签的稳定排列规则：按创建/打开时间升序排列（新对话自然追加到末尾），
+ * 缺失创建时间时回退按活跃时间升序，最后按 ID 兜底，避免发消息或切换标签时来回跳动。
+ */
+function compareTabOrder(a: BotChatStripItem, b: BotChatStripItem): number {
+  const ca = createdAtOf(a)
+  const cb = createdAtOf(b)
+  if (ca !== null && cb !== null && ca !== cb) return ca - cb
+  if (ca !== null && cb === null) return -1
+  if (ca === null && cb !== null) return 1
+  if (a.activityAt !== b.activityAt) return a.activityAt - b.activityAt
+  return a.id.localeCompare(b.id)
+}
+
+/** 默认对话固定置首，其余可见非默认标签按稳定创建顺序排列（新标签自然落在最后一位）。 */
+function orderVisibleTabs<T extends BotChatStripItem>(lead: T, rest: readonly T[]): T[] {
+  if (rest.length <= 1) return [lead, ...rest]
+  return [lead, ...[...rest].sort(compareTabOrder)]
+}
+
+/** 按指定槽位数上限截取可见对话，按最近活跃挑选子集并保持非默认标签的稳定创建顺序。 */
 function pickBySlotLimit<T extends BotChatStripItem>(
   ordered: readonly T[],
   shown: T,
@@ -157,17 +271,19 @@ function pickBySlotLimit<T extends BotChatStripItem>(
   const recent = ordered.slice(1)
   const maxRecent = cap - 1
   const strip = recent.slice(0, maxRecent)
-  if (shown.id !== lead.id && !strip.some((chat) => chat.id === shown.id)) {
-    return [lead, ...strip.slice(0, maxRecent - 1), shown]
-  }
-  return [lead, ...strip]
+  const picked =
+    shown.id !== lead.id && !strip.some((chat) => chat.id === shown.id)
+      ? [...strip.slice(0, maxRecent - 1), shown]
+      : strip
+  return orderVisibleTabs(lead, picked)
 }
 
 /**
  * 根据对话条容器可用宽度与对话列表，动态规划可见对话标签与溢出计数：
  * 1. 无有效容器宽度时回退到默认 5 个；
  * 2. 优先检验全量能否在无 `+N` 模式下放下，从根源消除临界宽度处的溢出态来回振荡；
- * 3. 存在溢出时先为默认对话与当前活跃对话预留空间，再按最近活跃度顺次铺满，
+ * 3. 存在溢出时先为默认对话与当前活跃对话预留空间，再按最近活跃度挑选保留子集；
+ * 4. 最终可见标签始终保持默认对话置首、非默认标签按创建顺序升序排列（新标签落在末尾），
  *    同时保持极窄屏至少展示当前活跃对话、超宽屏不超过上限 `BOT_CHAT_STRIP_MAX_VISIBLE`。
  */
 export function planBotChatStrip<T extends BotChatStripItem>({
@@ -212,7 +328,7 @@ export function planBotChatStrip<T extends BotChatStripItem>({
     }
     if (totalFitWidth <= availableAll) {
       return {
-        visible: ordered,
+        visible: orderVisibleTabs(lead, others),
         hiddenCount: 0,
         ordered,
         compactEnd,
@@ -240,15 +356,16 @@ export function planBotChatStrip<T extends BotChatStripItem>({
   const maxVisibleCap = Math.min(BOT_CHAT_STRIP_MAX_VISIBLE, ordered.length - 1)
 
   if (shown.id === lead.id) {
-    const visible: T[] = [lead]
+    const picked: T[] = []
     let usedWidth = fitWidthOf(lead)
     for (const candidate of recent) {
-      if (visible.length >= maxVisibleCap) break
+      if (picked.length + 1 >= maxVisibleCap) break
       const nextWidth = usedWidth + STRIP_CHIP_GAP + fitWidthOf(candidate)
       if (nextWidth > availableOverflow) break
-      visible.push(candidate)
+      picked.push(candidate)
       usedWidth = nextWidth
     }
+    const visible = orderVisibleTabs(lead, picked)
     return {
       visible,
       hiddenCount: ordered.length - visible.length,
@@ -283,13 +400,7 @@ export function planBotChatStrip<T extends BotChatStripItem>({
     usedWidth = nextWidth
   }
 
-  // 若当前活跃对话本身位于前排活跃区间，维持其在 ordered 中的自然位置避免切页跳动；
-  // 若是从溢出区选中的旧对话，则追加至末尾与前排最近对话清晰区分。
-  const shownRecentIndex = recent.findIndex((chat) => chat.id === shown.id)
-  const visible: T[] =
-    shownRecentIndex >= 0 && shownRecentIndex <= extras.length
-      ? [lead, ...extras.slice(0, shownRecentIndex), shown, ...extras.slice(shownRecentIndex)]
-      : [lead, ...extras, shown]
+  const visible = orderVisibleTabs(lead, [...extras, shown])
 
   return {
     visible,

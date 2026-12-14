@@ -1,4 +1,5 @@
 import { ALREADY_ANSWERED } from '@shared/agent-host'
+import { singleLineCommandPreview } from '@shared/command-preview'
 import {
   entryMessageId,
   isDiffContentItem,
@@ -116,9 +117,10 @@ export function toolLabel(
 
 /** A label as one line, as a card or a list names the call: "Read a.ts", "Find settings · proxy". */
 export function labelText(label: ToolLabel): string {
-  if (!label.verb || !label.target) return label.verb ?? label.target ?? ''
+  const target = label.target ? singleLineCommandPreview(label.target) : null
+  if (!label.verb || !target) return label.verb ?? target ?? ''
   const separator = label.kind === 'tool' ? i18n.t('session:summary.separator') : ' '
-  return `${label.verb}${separator}${label.target}`
+  return `${label.verb}${separator}${target}`
 }
 
 /** An option's answer; `note` goes with an option that takes one, such as keeping on planning. */
@@ -384,19 +386,38 @@ export { thoughtTitle } from '@renderer/lib/thought-title'
 
 export { reportSentence } from './session-report'
 
+export type ForkCapabilities = {
+  forkSession: boolean
+  forkAtMessage: boolean
+  forkAtMessageFallback?: boolean
+}
+
 /**
  * The agent message a reply's Fork starts the new session at, or null when it offers none. The
  * latest reply forks the whole session, which any agent with `session/fork` can; an earlier one
- * needs an agent that forks at a message, and a message the agent gave an id.
+ * uses native `forkAtMessage` when available and carrying a message id, or falls back when the
+ * agent supports carried-context earlier-reply forks.
  */
 export function forkEntry(
   reply: { latest: boolean; agentIds: readonly string[] },
-  agent: { forkSession: boolean; forkAtMessage: boolean } | undefined,
+  agent: ForkCapabilities | undefined,
 ): string | null {
   const last = reply.agentIds.at(-1)
   if (last === undefined || !agent?.forkSession) return null
   if (reply.latest) return last
-  return agent.forkAtMessage && entryMessageId(last) !== null ? last : null
+  if (agent.forkAtMessage && entryMessageId(last) !== null) return last
+  return agent.forkAtMessageFallback ? last : null
+}
+
+/** 判断指定回复的分叉按钮是否将走「历史消息点上下文延续」降级路径。 */
+export function isCarriedForkEntry(
+  reply: { latest: boolean; agentIds: readonly string[] },
+  agent: ForkCapabilities | undefined,
+): boolean {
+  const last = reply.agentIds.at(-1)
+  if (last === undefined || !agent?.forkSession || reply.latest) return false
+  if (agent.forkAtMessage && entryMessageId(last) !== null) return false
+  return agent.forkAtMessageFallback === true
 }
 
 /** Whether a reply's Fork cannot start in this session status. A running turn does not stop it. */

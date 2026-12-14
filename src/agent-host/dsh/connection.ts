@@ -30,12 +30,23 @@ import {
 import { messageStream, RpcClosed, RpcError, RpcPeer } from '../codex/rpc'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
+import type { DshProviderLaunchPayload } from '../providers/adapters'
 import {
   addTokenTotals,
+  toolEntryId,
   type MapperContext,
   type MapperOutput,
   type SubagentState,
 } from '../session-updates'
+import {
+  catalogSkillsFromEvent,
+  commandList,
+  parseQueryCommand,
+  queryContentBlocks,
+  scanDshSkills,
+  type DshCommand,
+  type DshSkill,
+} from './commands'
 import { SessionMapper, tokenTotals } from './mapper'
 import {
   CONFIG,
@@ -53,12 +64,15 @@ import {
 import type {
   ApprovalOutcome,
   ApprovalRequestParams,
+  CommandResult,
   EventData,
   PromptContent,
+  QueryResult,
   QuestionRequest,
   QuestionResult,
   SessionEvent,
   SessionEventNotification,
+  SessionQueryCompletedNotification,
   SessionStatusNotification,
   SubagentFinishedNotification,
   SubagentStartedNotification,
@@ -124,6 +138,20 @@ interface Turn {
   model: string | null
   /** Started by dsh itself between Kettu's turns, such as when a subagent's result came back. */
   own: boolean
+  /** Canonical command name when dispatched through `session/query`. */
+  command?: DshCommand
+  /** Active `session/query` command id awaiting `session.query.completed`. */
+  commandId?: string
+  /** Immediate command result returned by `session/query` before completion arrives. */
+  commandResult?: CommandResult
+  /** Whether a compaction event was observed during this turn. */
+  sawCompaction?: boolean
+  /** Whether a model turn started during this command query. */
+  sawTurn?: boolean
+  /** Turn failure observed before `session.query.completed` settled the command. */
+  lastError?: Error
+  /** `turn/end` reason if it arrived before a fallback `session/query` response returned. */
+  earlyEnd?: EventData['turn/end']['reason']
 }
 
 interface Proc {
@@ -132,6 +160,8 @@ interface Proc {
   ready: Promise<void>
   /** The `--patch` file with the home's model routes and the session's MCP servers. */
   folder: string | null
+  /** 临时 `--patch` 目录清理任务（幂等，供 stop 等待彻底删除）。 */
+  cleanup?: Promise<void>
   stopping: boolean
 }
 
@@ -155,6 +185,16 @@ interface Session {
   questions: Map<string, AbortController>
   /** 当前进程中正阻塞等待用户确认的审批请求数，用于避免切到完全访问时与 session/query 互锁。 */
   openApprovals: number
+  /** Local filesystem skills discovered from DSH's project and user skill roots. */
+  diskSkills: DshSkill[]
+  /** Local filesystem skill names explicitly marked `user-invocable: false`. */
+  nonUserInvocable: Set<string>
+  /** Skills reported by DSH's runtime `skill-catalog` message event. */
+  catalogSkills: DshSkill[]
+  /** Serialized last emitted slash-command list for deduplication. */
+  commandsKey: string | null
+  /** `session.query.completed` notices that arrived ahead of their `session/query` response. */
+  completedQueries: Map<string, SessionQueryCompletedNotification>
 }
 
 type Deferred = (ctx: MapperContext) => MapperOutput | null
@@ -190,10 +230,16 @@ export function promptContent(blocks: readonly PromptBlock[]): PromptContent[] {
         // dsh opens a path with its own tools; a link reads as one in the message.
         content.push({ type: 'text', text: `@${fileOf(block.uri)}` })
         break
+      case 'audio':
+        if (block.uri) content.push({ type: 'text', text: fileOf(block.uri) })
+        break
       case 'resource':
         content.push({
           type: 'text',
-          text: `<file path="${fileOf(block.resource.uri)}">\n${block.resource.text}\n</file>`,
+          text:
+            'text' in block.resource
+              ? `<file path="${fileOf(block.resource.uri)}">\n${block.resource.text}\n</file>`
+              : fileOf(block.resource.uri),
         })
         break
     }
@@ -212,6 +258,20 @@ function fileOf(uri: string): string {
 
 function stopReason(reason: EventData['turn/end']['reason']): StopReason {
   switch (reason.kind) {
+    case 'aborted':
+    case 'interrupted':
+      return 'cancelled'
+    case 'max-tokens':
+      return 'max_tokens'
+    case 'blocked':
+      return 'refusal'
+    default:
+      return 'end_turn'
+  }
+}
+
+function queryStopReason(reason: string | undefined): StopReason {
+  switch (reason) {
     case 'aborted':
     case 'interrupted':
       return 'cancelled'
@@ -282,6 +342,70 @@ export function mcpPatch(servers: readonly McpServer[]): {
     }
   })
   return { yaml: taken.size > 0 ? `${lines.join('\n')}\n` : '', env }
+}
+
+/**
+ * 将单会话纯静态直连模型服务商配置编译为 `dsh --profile sdk --patch` 的临时 YAML 覆盖行与内存环境变量：
+ * - 仅写入会话级临时 patch，不修改用户原有的 `cordis.patch.yml` 或 `.credentials.yaml`；
+ * - 严禁将密钥或请求头值明文写入磁盘：密钥走 `apiKeyEnv`，请求头走 `!!js process.env.*`，
+ *   所有环境变量名均包含 `SECRET`，使 `dsh` 自动将其从工具子进程中隔离。
+ */
+export function providerPatch(spec: DshProviderLaunchPayload): {
+  yaml: string
+  env: Record<string, string>
+} {
+  const env: Record<string, string> = {}
+  const q = (value: string): string => JSON.stringify(value)
+  const lines: string[] = [
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    `      ${q(spec.providerKey)}:`,
+    `        displayName: ${q(spec.displayName)}`,
+    `        api: ${q(spec.api)}`,
+    `        baseURL: ${q(spec.baseUrl)}`,
+  ]
+  if (spec.apiKey !== null) {
+    const keyEnv = 'KETTU_PROVIDER_SECRET_KEY'
+    env[keyEnv] = spec.apiKey
+    lines.push(`        apiKeyEnv: ${q(keyEnv)}`)
+  }
+  const headerEntries = Object.entries(spec.headers ?? {})
+  if (headerEntries.length > 0) {
+    lines.push('        headers:')
+    headerEntries.forEach(([name, value], index) => {
+      const headerEnv = `KETTU_PROVIDER_SECRET_HEADER_${index}`
+      env[headerEnv] = value
+      lines.push(`          ${q(name)}: !!js process.env.${headerEnv}`)
+    })
+  }
+  lines.push('        models:')
+  for (const model of spec.models) {
+    lines.push(`          - id: ${q(model.id)}`)
+    lines.push(`            name: ${q(model.name)}`)
+    if (
+      typeof model.contextWindow === 'number' &&
+      Number.isInteger(model.contextWindow) &&
+      model.contextWindow > 0
+    ) {
+      lines.push(`            contextWindow: ${model.contextWindow}`)
+    }
+    if (
+      typeof model.maxTokens === 'number' &&
+      Number.isInteger(model.maxTokens) &&
+      model.maxTokens > 0
+    ) {
+      lines.push(`            maxTokens: ${model.maxTokens}`)
+    }
+    if (model.input && model.input.length > 0) {
+      lines.push(`            input: [${model.input.map(q).join(', ')}]`)
+    }
+  }
+  lines.push('- id: agent-default-model')
+  lines.push('  config:')
+  lines.push(`    provider: ${q(spec.providerKey)}`)
+  lines.push(`    model: ${q(spec.model)}`)
+  return { yaml: `${lines.join('\n')}\n`, env }
 }
 
 /** The plan card's answer as dsh's: Approve, or Keep planning with what to change. */
@@ -575,6 +699,12 @@ export class DshConnection implements AgentConnection {
 
   /** Keeps the session on a model the home lists, and on a level that model has. */
   private settle(session: Session): ModelChoice | null {
+    const dshProvider = session.options.providerLaunch?.dshProvider
+    if (dshProvider) {
+      session.model = dshProvider.model
+      session.effort = null
+      return null
+    }
     const listed = this.models.find((choice) => choice.value === session.model)
     if (listed) {
       // A level the model lacks goes to the nearest lower one it has, else to its own.
@@ -621,29 +751,67 @@ export class DshConnection implements AgentConnection {
       persisted,
       model: '',
       effort: null,
-      preset: DEFAULT_PRESET,
+      preset:
+        options.fullAccess === true && !options.hidden ? 'danger-full-access' : DEFAULT_PRESET,
       plan: false,
       turn: null,
       cancelling: false,
       questions: new Map(),
       openApprovals: 0,
+      diskSkills: [],
+      nonUserInvocable: new Set(),
+      catalogSkills: [],
+      commandsKey: null,
+      completedQueries: new Map(),
     }
     this.sessions.set(sessionId, session)
     return session
   }
 
+  private announceCommands(session: Session, force = false): void {
+    if (session.options.hidden) return
+    const commands = commandList(
+      session.diskSkills,
+      session.catalogSkills,
+      session.nonUserInvocable,
+    )
+    const key = JSON.stringify(commands)
+    if (!force && session.commandsKey === key) return
+    session.commandsKey = key
+    this.deliver(session.id, {
+      patches: [{ op: 'session.update', changes: { commands } }],
+      effects: [],
+    })
+  }
+
+  private async loadSkillsAndAnnounce(session: Session, force = false): Promise<void> {
+    if (session.options.hidden) return
+    const scanned = await scanDshSkills(session.cwd, this.context.env).catch(() => ({
+      skills: [] as DshSkill[],
+      nonUserInvocable: new Set<string>(),
+    }))
+    if (this.done || this.sessions.get(session.id) !== session) return
+    session.diskSkills = scanned.skills
+    session.nonUserInvocable = scanned.nonUserInvocable
+    this.announceCommands(session, force)
+  }
+
   async newSession(cwd: string, options: SessionOptions = {}): Promise<OpenedSession> {
     this.assertOpen()
-    await this.refresh()
-    // A session goes by dsh's own list: the first waits for it, as does Kettu's own read of the
-    // options, which is also how it learns that a sign-in was made.
-    if (options.hidden || this.listed === null) await this.listSoon()
-    if (options.hidden && this.reported === 'none') {
-      throw new AgentRequestError('auth_required', t('dsh.noModel'))
+    const dshProvider = options.providerLaunch?.dshProvider
+    if (!dshProvider) {
+      await this.refresh()
+      // A session goes by dsh's own list: the first waits for it, as does Kettu's own read of the
+      // options, which is also how it learns that a sign-in was made.
+      if (options.hidden || this.listed === null) await this.listSoon()
+      if (options.hidden && this.reported === 'none') {
+        throw new AgentRequestError('auth_required', t('dsh.noModel'))
+      }
     }
     // dsh makes the id a folder name, so it stays short and plain.
     const sessionId = `kettu-${randomUUID().replace(/-/g, '')}`
     const session = this.open(sessionId, cwd, options, false)
+    await this.loadSkillsAndAnnounce(session, true)
     return { sessionId, config: this.options(session) }
   }
 
@@ -653,14 +821,20 @@ export class DshConnection implements AgentConnection {
     options: SessionOptions = {},
   ): Promise<SessionSetup> {
     this.assertOpen()
-    await this.refresh()
-    if (this.listed === null) await this.listSoon()
+    const dshProvider = options.providerLaunch?.dshProvider
+    if (!dshProvider) {
+      await this.refresh()
+      if (this.listed === null) await this.listSoon()
+    }
     const existing = this.sessions.get(sessionId)
     if (existing) {
       existing.options = options
+      await this.loadSkillsAndAnnounce(existing, true)
       return { config: this.options(existing) }
     }
-    return { config: this.options(this.open(sessionId, cwd, options, true)) }
+    const session = this.open(sessionId, cwd, options, true)
+    await this.loadSkillsAndAnnounce(session, true)
+    return { config: this.options(session) }
   }
 
   loadSession(): Promise<SessionSetup> {
@@ -731,23 +905,116 @@ export class DshConnection implements AgentConnection {
     if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.turnRunning'))
     const proc = await this.ready(session)
     session.cancelling = false
+    const command = parseQueryCommand(prompt)
+    let resolveTurn!: (result: PromptResult) => void
+    let rejectTurn!: (error: Error) => void
     const result = new Promise<PromptResult>((resolve, reject) => {
-      session.turn = { resolve, reject, tokens: null, model: this.modelId(session), own: false }
+      resolveTurn = resolve
+      rejectTurn = reject
     })
+    const turn: Turn = {
+      resolve: resolveTurn,
+      reject: rejectTurn,
+      tokens: null,
+      model: this.modelId(session),
+      own: false,
+      ...(command ? { command } : {}),
+    }
+    session.turn = turn
     try {
-      await proc.rpc.request('session/prompt', {
-        sessionId,
-        contentBlocks: promptContent(prompt),
-      })
-      session.persisted = true
+      if (command) {
+        const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
+          sessionId,
+          contentBlocks: queryContentBlocks(promptContent(prompt)),
+        })
+        session.persisted = true
+        if (response?.kind === 'command' && response.execution) {
+          const { commandId, result: cmdResult } = response.execution
+          const completed = session.completedQueries.get(commandId)
+          if (completed) {
+            session.completedQueries.delete(commandId)
+            this.finishQueryCommand(session, turn, command, cmdResult, completed)
+          } else if (cmdResult?.kind === 'error') {
+            this.finishQueryCommand(session, turn, command, cmdResult, null)
+          } else {
+            turn.commandId = commandId
+            turn.commandResult = cmdResult
+          }
+        } else {
+          turn.command = undefined
+          if (turn.earlyEnd && session.turn === turn) {
+            const early = turn.earlyEnd
+            session.turn = null
+            if (early.kind === 'error') turn.reject(turnError(early.error))
+            else turn.resolve(this.result(turn, stopReason(early)))
+          }
+        }
+      } else {
+        await proc.rpc.request('session/prompt', {
+          sessionId,
+          contentBlocks: promptContent(prompt),
+        })
+        session.persisted = true
+      }
     } catch (error) {
-      session.turn = null
+      if (session.turn === turn) session.turn = null
       throw this.requestError(error)
     }
     return result
   }
 
-  async collect(sessionId: string, text: string): Promise<string[]> {
+  private finishQueryCommand(
+    session: Session,
+    turn: Turn,
+    command: DshCommand,
+    cmdResult: CommandResult | undefined,
+    completed: SessionQueryCompletedNotification | null,
+  ): void {
+    if (session.turn === turn) session.turn = null
+    if (cmdResult?.kind === 'error') {
+      const message = cmdResult.text || completed?.finalResponse || ''
+      if (command === 'compact') {
+        turn.reject(new AgentRequestError('agent_error', message || 'Compaction failed'))
+      } else {
+        if (message.trim()) this.say(session, message.trim())
+        turn.resolve(this.result(turn, 'end_turn'))
+      }
+      return
+    }
+    if (completed?.finishReason === 'error') {
+      if (turn.lastError) turn.reject(turn.lastError)
+      else {
+        turn.reject(
+          new AgentRequestError(
+            'agent_error',
+            completed.finalResponse ||
+              (command === 'compact' ? 'Compaction failed' : 'Command failed'),
+          ),
+        )
+      }
+      return
+    }
+    const reason = queryStopReason(completed?.finishReason)
+    if (reason === 'cancelled') {
+      turn.resolve(this.result(turn, 'cancelled'))
+      return
+    }
+    const text =
+      (cmdResult?.kind === 'success' ? cmdResult.text : undefined) || completed?.finalResponse || ''
+    if (!turn.sawTurn && !(command === 'compact' && turn.sawCompaction) && text.trim()) {
+      this.say(session, text.trim())
+    }
+    turn.resolve(this.result(turn, reason))
+  }
+
+  private say(session: Session, markdown: string): void {
+    if (session.options.hidden) return
+    const target = this.targets.get(session.id)
+    if (target) target.apply(session.mapper.say(target.context(), markdown))
+    else this.hold(session.id, (ctx) => session.mapper.say(ctx, markdown))
+  }
+
+  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
     const texts: string[] = []
     const session = this.requireSession(sessionId)
     const proc = await this.ready(session)
@@ -764,7 +1031,8 @@ export class DshConnection implements AgentConnection {
     try {
       await proc.rpc.request('session/prompt', {
         sessionId,
-        contentBlocks: [{ type: 'text', text }],
+        contentBlocks:
+          typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : promptContent(prompt),
       })
       session.persisted = true
       await done
@@ -812,6 +1080,14 @@ export class DshConnection implements AgentConnection {
     switch (optionId) {
       case CONFIG.model:
       case CONFIG.effort: {
+        const dshProvider = session.options.providerLaunch?.dshProvider
+        if (dshProvider) {
+          if (optionId === CONFIG.model && value === dshProvider.model) break
+          throw new AgentRequestError(
+            'agent_error',
+            t('agentRun.noChoice', { option: optionId, value }),
+          )
+        }
         // A model added in dsh since the home was last read is one of its models too.
         if (optionId === CONFIG.model && !this.models.some((choice) => choice.value === value)) {
           await this.refresh()
@@ -878,10 +1154,13 @@ export class DshConnection implements AgentConnection {
 
   private async command(session: Session, text: string): Promise<void> {
     const proc = await this.ready(session)
-    await proc.rpc.request('session/query', {
+    const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
       sessionId: session.id,
       contentBlocks: [{ type: 'text', text }],
     })
+    if (response?.kind === 'command' && response.execution?.commandId) {
+      session.completedQueries.delete(response.execution.commandId)
+    }
     session.persisted = true
   }
 
@@ -909,34 +1188,55 @@ export class DshConnection implements AgentConnection {
   private async spawn(session: Session): Promise<Proc> {
     const { spec, env } = this.context
     const servers = session.options.mcpServers ?? []
-    const patch = mcpPatch(servers)
-    await this.refresh()
-    if (this.listed === null) await this.listSoon()
-    // A model the user removed in dsh since leaves the session on another, which its menu shows.
-    const { model, effort } = session
-    this.settle(session)
-    if (session.model !== model || session.effort !== effort) this.config(session)
-    // The routes' rows come as the user wrote them in dsh's own files.
-    const rows = `${this.routes.yaml}${patch.yaml}`
+    const mcp = mcpPatch(servers)
+    const dshProvider = session.options.providerLaunch?.dshProvider
+    let rows: string
+    let extraEnv: Record<string, string>
+    if (dshProvider) {
+      const provider = providerPatch(dshProvider)
+      rows = `${provider.yaml}${mcp.yaml}`
+      extraEnv = { ...provider.env, ...mcp.env }
+    } else {
+      await this.refresh()
+      if (this.listed === null) await this.listSoon()
+      // A model the user removed in dsh since leaves the session on another, which its menu shows.
+      const { model, effort } = session
+      this.settle(session)
+      if (session.model !== model || session.effort !== effort) this.config(session)
+      // The routes' rows come as the user wrote them in dsh's own files.
+      rows = `${this.routes.yaml}${mcp.yaml}`
+      extraEnv = mcp.env
+    }
     let folder: string | null = null
     const args = [...spec.args, '--profile', 'sdk']
     if (rows) {
       folder = await mkdtemp(path.join(os.tmpdir(), 'kettu-dsh-'))
       const file = path.join(folder, 'kettu.patch.yml')
-      await writeFile(file, rows, { mode: 0o600 })
+      try {
+        await writeFile(file, rows, { mode: 0o600 })
+      } catch (error) {
+        await rm(folder, { recursive: true, force: true }).catch(() => {})
+        throw error
+      }
       args.push('--patch', file)
     }
-    const child = this.context.spawn({
-      command: spec.command,
-      args,
-      cwd: session.cwd,
-      env: {
-        ...env,
-        ...spec.env,
-        ...patch.env,
-        DSH_PERMISSION_MODE: session.preset,
-      },
-    })
+    let child: ChildProcess
+    try {
+      child = this.context.spawn({
+        command: spec.command,
+        args,
+        cwd: session.cwd,
+        env: {
+          ...env,
+          ...spec.env,
+          ...extraEnv,
+          DSH_PERMISSION_MODE: session.preset,
+        },
+      })
+    } catch (error) {
+      if (folder) await rm(folder, { recursive: true, force: true }).catch(() => {})
+      throw error
+    }
     const { stream, close } = messageStream({
       kind: 'stdio',
       stdin: child.stdin!,
@@ -968,10 +1268,20 @@ export class DshConnection implements AgentConnection {
   }
 
   private async handshake(session: Session, proc: Proc): Promise<void> {
-    const model = this.settle(session)
-    if (!model) throw new AgentRequestError('auth_required', t('dsh.noModel'))
-    const provider = model.provider ?? this.signedIn ?? 'deepseek-official'
-    const effort = session.effort === DEFAULT_LEVEL ? null : session.effort
+    const dshProvider = session.options.providerLaunch?.dshProvider
+    let provider: string
+    let modelId: string
+    let effort: string | null = null
+    if (dshProvider) {
+      provider = dshProvider.providerKey
+      modelId = dshProvider.model
+    } else {
+      const model = this.settle(session)
+      if (!model) throw new AgentRequestError('auth_required', t('dsh.noModel'))
+      provider = model.provider ?? this.signedIn ?? 'deepseek-official'
+      modelId = model.model
+      effort = session.effort === DEFAULT_LEVEL ? null : session.effort
+    }
     const timeout = new Promise<never>((_, reject) =>
       setTimeout(() => reject(new Error(t('dsh.didNotStart'))), INITIALIZE_TIMEOUT_MS).unref(),
     )
@@ -980,7 +1290,7 @@ export class DshConnection implements AgentConnection {
         cwd: session.cwd,
         approvalRequests: true,
         provider,
-        model: model.model,
+        model: modelId,
         ...(effort !== null ? { reasoningEffort: effort } : {}),
         capabilities: { userQuestions: true },
       }),
@@ -1002,10 +1312,13 @@ export class DshConnection implements AgentConnection {
         ? ['/plan']
         : []
     for (const text of commands) {
-      await proc.rpc.request('session/query', {
+      const response = await proc.rpc.request<QueryResult | undefined>('session/query', {
         sessionId: session.id,
         contentBlocks: [{ type: 'text', text }],
       })
+      if (response?.kind === 'command' && response.execution?.commandId) {
+        session.completedQueries.delete(response.execution.commandId)
+      }
     }
   }
 
@@ -1027,11 +1340,22 @@ export class DshConnection implements AgentConnection {
     }
     if (proc.child.exitCode === null && proc.child.signalCode === null) proc.child.kill()
     await proc.rpc.closed
+    await this.cleanFolder(proc)
+  }
+
+  private cleanFolder(proc: Proc): Promise<void> {
+    if (proc.cleanup) return proc.cleanup
+    const folder = proc.folder
+    if (!folder) return Promise.resolve()
+    proc.folder = null
+    proc.cleanup = rm(folder, { recursive: true, force: true }).catch(() => {})
+    return proc.cleanup
   }
 
   private exited(session: Session, proc: Proc): void {
-    if (proc.folder) void rm(proc.folder, { recursive: true, force: true })
+    void this.cleanFolder(proc)
     if (session.proc === proc) session.proc = null
+    session.completedQueries.clear()
     const turn = session.turn
     if (!turn) return
     session.turn = null
@@ -1059,6 +1383,21 @@ export class DshConnection implements AgentConnection {
             state: status === 'running' ? { kind: 'running' } : undefined,
           })
         }
+        break
+      }
+      case 'session.query.completed': {
+        const completed = params as SessionQueryCompletedNotification
+        if (completed.sessionId !== session.id) break
+        const turn = session.turn
+        if (turn?.commandId === completed.commandId && turn.command) {
+          this.finishQueryCommand(session, turn, turn.command, turn.commandResult, completed)
+          break
+        }
+        if (session.completedQueries.size >= 64) {
+          const oldest = session.completedQueries.keys().next().value
+          if (oldest !== undefined) session.completedQueries.delete(oldest)
+        }
+        session.completedQueries.set(completed.commandId, completed)
         break
       }
       case 'subagent.started': {
@@ -1177,17 +1516,36 @@ export class DshConnection implements AgentConnection {
             own: true,
           }
           this.deliver(session.id, agentTurn('started'))
+        } else {
+          session.turn.sawTurn = true
         }
         break
       case 'turn/end': {
         const turn = session.turn
         if (!turn) break
-        session.turn = null
         const { reason } = event.data as EventData['turn/end']
+        if (turn.command) {
+          if (reason.kind === 'error') turn.lastError = turnError(reason.error)
+          if (!turn.commandId) turn.earlyEnd = reason
+          break
+        }
+        session.turn = null
         if (reason.kind === 'error') turn.reject(turnError(reason.error))
         else turn.resolve(this.result(turn, stopReason(reason)))
         break
       }
+      case 'user/message': {
+        const skills = catalogSkillsFromEvent(event)
+        if (skills) {
+          session.catalogSkills = skills
+          this.announceCommands(session)
+        }
+        break
+      }
+      case 'compaction/start':
+      case 'compaction/end':
+        if (session.turn) session.turn.sawCompaction = true
+        break
       case 'assistant/message': {
         const data = event.data as EventData['assistant/message']
         const tokens = tokenTotals(data.usage)
@@ -1214,6 +1572,7 @@ export class DshConnection implements AgentConnection {
         break
       }
       case 'model/selection': {
+        if (session.options.providerLaunch?.dshProvider) break
         const data = event.data as EventData['model/selection']
         const model = choiceOf(this.models, data.provider, data.model)
         if (!model) break
@@ -1234,6 +1593,8 @@ export class DshConnection implements AgentConnection {
 
   /** The id of the session's model, which its usage is counted under. */
   private modelId(session: Session): string {
+    const dshProvider = session.options.providerLaunch?.dshProvider
+    if (dshProvider) return dshProvider.model
     return this.models.find((choice) => choice.value === session.model)?.model ?? session.model
   }
 
@@ -1294,7 +1655,7 @@ export class DshConnection implements AgentConnection {
     if (!target || !params.callId) return 'cancelled'
     const request = {
       toolCallId: params.callId,
-      toolEntryId: `t:${params.callId}`,
+      toolEntryId: toolEntryId(target.context(), params.callId),
       output: { patches: [], effects: [] },
       options: [
         { id: OPTION.allow, name: t('permission.allowOnce'), kind: 'allow_once' as const },
@@ -1346,7 +1707,7 @@ export class DshConnection implements AgentConnection {
         const answer = await target.requestPermission(
           {
             toolCallId: callId,
-            toolEntryId: `t:${callId}`,
+            toolEntryId: toolEntryId(target.context(), callId),
             output: { patches: [], effects: [] },
             options: [
               {
@@ -1375,7 +1736,7 @@ export class DshConnection implements AgentConnection {
       const answer = await target.requestPermission(
         {
           toolCallId: callId,
-          toolEntryId: `t:${callId}`,
+          toolEntryId: toolEntryId(target.context(), callId),
           output: { patches: [], effects: [] },
           options: [
             ...(first.options ?? []).map((option, index) => ({

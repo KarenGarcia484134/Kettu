@@ -14,15 +14,11 @@ import {
   ArrowTurnBackwardIcon,
   ArrowUp01Icon,
   ComputerIcon,
-  ComputerTerminal01Icon,
   Cursor02Icon,
   DashboardSquare01Icon,
   Globe02Icon,
-  Key01Icon,
   KeyboardIcon,
   Layers01Icon,
-  LockPasswordIcon,
-  SmartPhone01Icon,
   StopCircleIcon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -36,9 +32,10 @@ import { useControlAgent } from '@renderer/components/control/use-control-agent'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { usePane } from '@renderer/features/split/pane-context'
 import { errorMessage, host } from '@renderer/lib/host'
-import { platform } from '@renderer/lib/platform'
+import { isWeb, platform } from '@renderer/lib/platform'
 import { useSeconds } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { openBotBrowser } from '@renderer/stores/bot-panel'
 import { useBrowserStore } from '@renderer/stores/browser'
 import { controlDevice, useDevicesStore } from '@renderer/stores/devices'
 import { useSessionsStore } from '@renderer/stores/sessions'
@@ -51,7 +48,7 @@ import {
   useTerminalsStore,
 } from '@renderer/stores/terminals'
 import { useThreadsStore } from '@renderer/stores/threads'
-import { focusPane, toggleBoard } from '@renderer/stores/view'
+import { focusPane, isBotBoardPanel, toggleBoard, useViewStore } from '@renderer/stores/view'
 import { useAppIcon } from './app-icon'
 import {
   buildDockEntries,
@@ -118,7 +115,7 @@ function BackgroundCountdownRow({
 }: {
   work: BackgroundWork
   hint: ScheduleHint
-  onOpenBoard: () => void
+  onOpenBoard?: () => void
   item?: boolean
 }) {
   const { t } = useTranslation('session')
@@ -145,7 +142,7 @@ function BackgroundRowView({
   headline: string
   hint: string | null
   openBoardLabel: string
-  onOpenBoard: () => void
+  onOpenBoard?: () => void
   item?: boolean
 }) {
   const fullTitle = hint ? `${headline} · ${hint}` : headline
@@ -169,12 +166,14 @@ function BackgroundRowView({
           </>
         )}
       </span>
-      <div className="ks-row__end">
-        <button type="button" className="ks-tray-btn ks-tray-btn--quiet" onClick={onOpenBoard}>
-          {openBoardLabel}
-          <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={2} className="size-3" aria-hidden />
-        </button>
-      </div>
+      {onOpenBoard && (
+        <div className="ks-row__end">
+          <button type="button" className="ks-tray-btn ks-tray-btn--quiet" onClick={onOpenBoard}>
+            {openBoardLabel}
+            <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={2} className="size-3" aria-hidden />
+          </button>
+        </div>
+      )}
     </div>
   )
 }
@@ -210,12 +209,13 @@ interface DockHandlers {
   onBrowserTakeOver: () => void
   onBrowserHandBack: () => void
   onBrowserDone: () => void
+  onOpenBrowser?: () => void
   onDeviceTakeOver: (id: string) => void
   onDeviceHandBack: (id: string) => void
   onTerminalTakeOver: (id: string) => void
   onTerminalHandBack: (id: string) => void
   onTerminalPassword: (id: string) => void
-  onOpenBoard: () => void
+  onOpenBoard?: () => void
 }
 
 function GroupSubList({ entry, handlers }: { entry: DockGroupEntry; handlers: DockHandlers }) {
@@ -246,7 +246,7 @@ function GroupSubList({ entry, handlers }: { entry: DockGroupEntry; handlers: Do
           </span>
           <button
             type="button"
-            className="ks-tray-btn ks-tray-btn--quiet"
+            className="ks-tray-btn ks-tray-btn--agent"
             onClick={() => takeOver(item)}
           >
             <HugeiconsIcon icon={Cursor02Icon} strokeWidth={1.9} className="size-3.5" aria-hidden />
@@ -281,6 +281,7 @@ function DockEntryRow({
   const { t: tControl } = useTranslation('control')
   const { t: tSession } = useTranslation('session')
   const { t: tTerminal } = useTranslation('terminal')
+  const { t: tBots } = useTranslation('bots')
   const textId = useId()
   const agentName = handlers.agent?.name ?? tControl('agent')
   const b = <b dir="auto" />
@@ -314,11 +315,10 @@ function DockEntryRow({
     const isTerminals = entry.groupKind === 'terminals'
     const count = entry.items.length
     const titleKey = isTerminals ? 'dock.groupTerminals' : 'dock.groupDevices'
-    const icon = isTerminals ? ComputerTerminal01Icon : SmartPhone01Icon
     const inner = (
       <>
         <span className="ks-row__mark" aria-hidden>
-          <HugeiconsIcon icon={icon} strokeWidth={1.9} className="size-3.75" />
+          <TurnDots phase="working" className="ks-row__dots" />
         </span>
         {error ? (
           <span role="alert" className="ks-row__text ks-row__error" title={error}>
@@ -380,7 +380,7 @@ function DockEntryRow({
 
   switch (entry.kind) {
     case 'computer-waiting':
-      mark = <HugeiconsIcon icon={DashboardSquare01Icon} strokeWidth={1.9} className="size-3.75" />
+      mark = <TurnDots phase="edit" className="ks-row__dots" />
       title = entry.app
       text = (
         <Trans
@@ -393,7 +393,7 @@ function DockEntryRow({
       break
 
     case 'terminal-password':
-      mark = <HugeiconsIcon icon={LockPasswordIcon} strokeWidth={1.9} className="size-3.5" />
+      mark = <TurnDots phase="edit" className="ks-row__dots" />
       title = entry.name
       text = (
         <Trans
@@ -406,7 +406,7 @@ function DockEntryRow({
       actions = (
         <button
           type="button"
-          className="ks-tray-btn ks-tray-btn--amber"
+          className="ks-tray-btn ks-tray-btn--asks"
           aria-describedby={textId}
           onClick={() => handlers.onTerminalPassword(entry.id)}
         >
@@ -417,29 +417,47 @@ function DockEntryRow({
       break
 
     case 'browser-asks':
-      mark = <HugeiconsIcon icon={Key01Icon} strokeWidth={1.9} className="size-3.5" />
+      mark = <TurnDots phase="edit" className="ks-row__dots" />
       title = entry.ask.target ?? tControl('target.browser')
       text = <AskText ask={entry.ask} agentName={agentName} fallback={tControl('target.browser')} />
       actions = (
-        <button
-          type="button"
-          className="ks-tray-btn ks-tray-btn--amber"
-          aria-describedby={textId}
-          onClick={handlers.onBrowserDone}
-        >
-          {tControl('actions.done')}
-        </button>
+        <>
+          {handlers.onOpenBrowser && (
+            <button
+              type="button"
+              className="ks-tray-btn ks-tray-btn--quiet"
+              aria-describedby={textId}
+              onClick={handlers.onOpenBrowser}
+            >
+              <HugeiconsIcon
+                icon={Globe02Icon}
+                strokeWidth={1.9}
+                className="size-3.5"
+                aria-hidden
+              />
+              {tBots('browser.open')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="ks-tray-btn ks-tray-btn--asks"
+            aria-describedby={textId}
+            onClick={handlers.onBrowserDone}
+          >
+            {tControl('actions.done')}
+          </button>
+        </>
       )
       break
 
     case 'device-asks':
-      mark = <HugeiconsIcon icon={Key01Icon} strokeWidth={1.9} className="size-3.5" />
+      mark = <TurnDots phase="edit" className="ks-row__dots" />
       title = entry.ask.target ?? entry.name
       text = <AskText ask={entry.ask} agentName={agentName} fallback={entry.name} />
       actions = (
         <button
           type="button"
-          className="ks-tray-btn ks-tray-btn--amber"
+          className="ks-tray-btn ks-tray-btn--asks"
           aria-describedby={textId}
           onClick={() => handlers.onDeviceHandBack(entry.id)}
         >
@@ -449,13 +467,13 @@ function DockEntryRow({
       break
 
     case 'terminal-asks':
-      mark = <HugeiconsIcon icon={Key01Icon} strokeWidth={1.9} className="size-3.5" />
+      mark = <TurnDots phase="edit" className="ks-row__dots" />
       title = entry.ask.target ?? entry.name
       text = <AskText ask={entry.ask} agentName={agentName} fallback={entry.name} />
       actions = (
         <button
           type="button"
-          className="ks-tray-btn ks-tray-btn--amber"
+          className="ks-tray-btn ks-tray-btn--asks"
           aria-describedby={textId}
           onClick={() => handlers.onTerminalHandBack(entry.id)}
         >
@@ -635,7 +653,7 @@ function DockEntryRow({
 
     case 'browser-agent': {
       const target = tControl('target.browser')
-      mark = <HugeiconsIcon icon={Globe02Icon} strokeWidth={1.9} className="size-3.5" />
+      mark = <TurnDots phase="working" className="ks-row__dots" />
       title = target
       text = (
         <Trans
@@ -648,7 +666,7 @@ function DockEntryRow({
       actions = (
         <button
           type="button"
-          className="ks-tray-btn ks-tray-btn--quiet"
+          className="ks-tray-btn ks-tray-btn--agent"
           aria-describedby={textId}
           onClick={handlers.onBrowserTakeOver}
         >
@@ -660,7 +678,7 @@ function DockEntryRow({
     }
 
     case 'device-agent':
-      mark = <HugeiconsIcon icon={SmartPhone01Icon} strokeWidth={1.9} className="size-3.5" />
+      mark = <TurnDots phase="working" className="ks-row__dots" />
       title = entry.name
       text = (
         <Trans
@@ -673,7 +691,7 @@ function DockEntryRow({
       actions = (
         <button
           type="button"
-          className="ks-tray-btn ks-tray-btn--quiet"
+          className="ks-tray-btn ks-tray-btn--agent"
           aria-describedby={textId}
           onClick={() => handlers.onDeviceTakeOver(entry.id)}
         >
@@ -684,7 +702,7 @@ function DockEntryRow({
       break
 
     case 'terminal-agent':
-      mark = <HugeiconsIcon icon={ComputerTerminal01Icon} strokeWidth={1.9} className="size-3.5" />
+      mark = <TurnDots phase="working" className="ks-row__dots" />
       title = entry.name
       text = (
         <Trans
@@ -697,7 +715,7 @@ function DockEntryRow({
       actions = (
         <button
           type="button"
-          className="ks-tray-btn ks-tray-btn--quiet"
+          className="ks-tray-btn ks-tray-btn--agent"
           aria-describedby={textId}
           onClick={() => handlers.onTerminalTakeOver(entry.id)}
         >
@@ -708,14 +726,12 @@ function DockEntryRow({
       break
   }
 
-  const you = entry.kind.endsWith('-you')
   return (
     <div
       className="ks-row"
       data-entry-key={entry.key}
       data-priority={entry.priority}
       data-tone={entry.tone}
-      data-you={you ? '' : undefined}
       data-item={item ? '' : undefined}
     >
       <span className="ks-row__mark" aria-hidden>
@@ -788,13 +804,17 @@ export const SessionLiveDock = memo(function SessionLiveDock({
   const computerIcon = useAppIcon(computerView?.appPath ?? null)
   const waitingApp = useWaitingApp(sessionId, !!computerView)
   const stopShortcut = useSettingsStore((s) => s.settings.computerUse.stopShortcut)
+  const sidePanelAvailable = useViewStore(
+    (s) => s.main.kind !== 'bot' && !isBotBoardPanel(s, sessionId),
+  )
+  const browserOpen = useViewStore((s) => s.sidePane[sessionId] === 'browser')
 
   const browser = useBrowserStore((s) =>
     showSurfaces ? activeBrowserControl(s.bySession[sessionId]) : null,
   )
   const rawDevices = useDevicesStore(
     useShallow((s) =>
-      showSurfaces
+      showSurfaces && sidePanelAvailable
         ? s.devices.filter((device) => device.sessionId === sessionId && device.operator !== null)
         : [],
     ),
@@ -941,6 +961,7 @@ export const SessionLiveDock = memo(function SessionLiveDock({
       onComputerStop: () => void onComputerStop(),
       onBrowserTakeOver: () => {
         onError(null)
+        if (!isWeb && !sidePanelAvailable) openBotBrowser(sessionId)
         window.kettu.browser.takeOver(sessionId).catch(browserFailed)
       },
       onBrowserHandBack: () => {
@@ -951,6 +972,14 @@ export const SessionLiveDock = memo(function SessionLiveDock({
         onError(null)
         window.kettu.browser.answerAsk(sessionId, 'done').catch(browserFailed)
       },
+      ...(!isWeb && !sidePanelAvailable && !browserOpen
+        ? {
+            onOpenBrowser: () => {
+              close()
+              openBotBrowser(sessionId)
+            },
+          }
+        : {}),
       onDeviceTakeOver: (id) => controlDevice('devices.takeOver', id, sessionId),
       onDeviceHandBack: (id) => controlDevice('devices.handBack', id, sessionId),
       onTerminalTakeOver: (id) => takeOverTerminal(id),
@@ -959,11 +988,12 @@ export const SessionLiveDock = memo(function SessionLiveDock({
         close()
         revealTerminal(id)
       },
-      onOpenBoard: openBoard,
+      ...(sidePanelAvailable ? { onOpenBoard: openBoard } : {}),
     }),
     [
       agent,
       browserFailed,
+      browserOpen,
       close,
       computerIcon,
       onComputerControl,
@@ -972,6 +1002,7 @@ export const SessionLiveDock = memo(function SessionLiveDock({
       openBoard,
       scheduleHint,
       sessionId,
+      sidePanelAvailable,
       stopTitle,
     ],
   )

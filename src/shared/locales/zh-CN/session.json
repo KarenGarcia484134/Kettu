@@ -114,13 +114,19 @@
     "get_session": "查看会话",
     "rename_session": "重命名会话",
     "archive_session": "归档会话",
+    "unarchive_session": "取消归档会话",
+    "set_session_visibility": "切换会话可见性",
     "start_session": "开始新会话",
     "read_session_history": "读取会话历史",
     "send_message": "发送消息",
     "stop_session": "停止会话",
     "request_decision": "请你选方案",
+    "post_inbox": "发送收件箱消息",
+    "request_file_access": "请求文件访问权限",
     "set_plan": "更新计划",
     "report_problem": "起草问题报告",
+    "browser_targets": "查看浏览器目标",
+    "browser_select_target": "切换浏览器目标",
     "browser_navigate": "打开网页",
     "browser_navigate_back": "返回上一页",
     "browser_reload": "重新载入网页",
@@ -130,6 +136,7 @@
     "browser_press_key": "在网页中按键",
     "browser_scroll": "滚动网页",
     "browser_select_option": "在网页中选择",
+    "browser_upload_file": "在网页中上传文件",
     "browser_take_screenshot": "浏览器截图",
     "browser_wait_for": "等待网页",
     "browser_console_messages": "读取控制台",
@@ -185,8 +192,14 @@
     "marketplace_publish": "发布到市场",
     "marketplace_mine": "列出已发布的",
     "marketplace_unlist": "从市场下架",
+    "marketplace_delete": "删除私有条目",
+    "search_marketplace": "搜索市场",
+    "list_extensions": "列出已装扩展",
+    "install_extension": "安装扩展",
+    "switch_extension": "切换扩展设置",
     "list_workflows": "列出工作流",
     "suggest_workflow": "推荐工作流",
+    "revoke_workflow_suggestion": "作废工作流建议卡片",
     "create_workflow": "创建工作流",
     "report_step": "报告步骤",
     "pick_step_agents": "为步骤选智能体",
@@ -206,7 +219,11 @@
     "ssh_list_servers": "列出托管 SSH 服务器",
     "ssh_request_access": "申请 SSH 访问授权",
     "ssh_read_file": "读取远程 SSH 文件",
-    "ssh_exec": "执行 SSH 命令"
+    "ssh_exec": "执行 SSH 命令",
+    "ssh_list_ports": "探测远程 SSH 端口",
+    "ssh_forward_port": "转发远程 SSH 端口",
+    "ssh_stop_forward": "管理 SSH 端口转发",
+    "register_project": "将文件夹添加为项目"
   },
   "agyTool": {
     "invoke_subagent": "启动子智能体",
@@ -223,14 +240,48 @@
       "list": "列出子智能体",
       "kill": "停止子智能体",
       "kill_all": "停止所有子智能体"
-    }
+    },
+    "swarm": {
+      "title": "命名 Swarm",
+      "add": "添加成员",
+      "model": "切换成员模型",
+      "kill": "移除成员",
+      "status": "查看 Swarm 状态",
+      "models": "查看 Swarm 可用模型",
+      "default": "执行 Swarm 操作",
+      "worktreeTag": "独立工作区"
+    },
+    "post_message": "在留言板发言",
+    "read_board": "读取 Swarm 留言板",
+    "swarm_wait": "等待 Swarm 动态"
   },
   "permission": {
     "outsideScope": "超出此定时任务的权限：{{level}}。",
+    "autoReview": {
+      "escalated": "自动审查 · 已升级确认",
+      "approved": "自动审查 · 已自动放行",
+      "approvedNote": "自动审查已放行",
+      "mode": {
+        "default": "默认模式",
+        "acceptEdits": "接受编辑",
+        "auto": "自动模式",
+        "plan": "计划模式"
+      },
+      "trigger": {
+        "effective_grant": "命中权限询问规则",
+        "default_grant": "默认权限策略要求确认",
+        "cross_project_isolation": "触发跨项目隔离边界",
+        "secure_mode": "安全模式要求人工确认",
+        "default_fallback": "未命中自动放行规则，回退到人工确认",
+        "force_ask_hook": "前置工具钩子强制要求确认",
+        "unknown": "策略触发：{{type}}"
+      }
+    },
     "answer": {
       "allowOnce": "已允许一次",
       "allowAlways": "已始终允许",
       "allowSession": "本会话已始终允许",
+      "allowBotMcp": "已对此 Bot 始终允许",
       "rejectOnce": "已拒绝",
       "rejectAlways": "已始终拒绝",
       "allowedByRoutine": "由定时任务允许",
@@ -265,6 +316,7 @@
       "allowOnce": "允许一次",
       "allowAlways": "始终允许",
       "allowSession": "本会话始终允许",
+      "allowBotMcp": "对此 Bot 始终允许",
       "deny": "拒绝",
       "touches": "涉及的内容",
       "more": "还有 {{count}} 项",
@@ -273,6 +325,7 @@
         "allowOnce": "仅此一次，不会延续到下次",
         "allowAlways": "{{agent}} 不会再为此询问",
         "allowSession": "{{agent}} 在本会话中将不再询问",
+        "allowBotMcp": "已在本 Bot 的所有会话中始终允许，可在 Bot 设置中随时撤销",
         "rejectOnce": "已告知 {{agent}}，它不会执行",
         "rejectAlways": "{{agent}} 不会再为此询问",
         "cancelled": "回合在回答前已结束",
@@ -307,7 +360,7 @@
       "timeout": "没有及时回答",
       "revoked": "本次会话已允许，后来撤回"
     },
-    "where": "点按、输入和截图，截图会交给这个智能体的模型服务商"
+    "where": "点按、输入和截图，截图会交给这个智能体的模型 API"
   },
   "terminalAccess": {
     "decision": {
@@ -326,6 +379,21 @@
   },
   "tabAccess": {
     "where": "读取这个网页，并在里面点击和输入；用的是这个浏览器里你的登录"
+  },
+  "browserTargetAccess": {
+    "where": "在这个浏览器配置中打开并操作网页，使用的是里面的登录状态"
+  },
+  "browserUploadAccess": {
+    "where_other": "将这台电脑上的 {{count}} 个本地文件上传到 {{url}}",
+    "filesTitle_other": "待上传文件（{{count}}）",
+    "decision": {
+      "allow": "允许上传",
+      "deny": "拒绝"
+    },
+    "answer": {
+      "allow": "已允许上传",
+      "deny": "已拒绝上传"
+    }
   },
   "terminalRename": {
     "to": "改成「{{name}}」",
@@ -351,7 +419,8 @@
       "deny": "已拒绝",
       "timeout": "未在限定时间内得到答复"
     },
-    "where": "读取它的窗口，在后台点击和输入"
+    "where": "读取它的窗口，在后台点击和输入",
+    "fromWorkSession": "来自任务「{{title}}」"
   },
   "projectMcp": {
     "where": "来自项目的 .mcp.json；使用后它们在这台电脑上以你的权限运行。",
@@ -380,7 +449,19 @@
       "skip": "未使用",
       "timeout": "未回答"
     },
-    "notice": "<b>{{agent}}</b> 会在第一条消息时运行这个项目的 {{names}}，没有开关能拦住。来自 {{files}}。"
+    "notice": "<b>{{agent}}</b> 会在第一条消息时运行这个项目的 {{names}}，没有开关能拦住。来自 {{files}}。",
+    "skippedBanner": {
+      "messageSettings": "此项目的自定义配置曾被跳过，项目级 Skill 与规则未加载",
+      "messageMcp": "此项目的 MCP 配置曾被跳过，项目级 MCP 服务器未加载",
+      "messageBoth": "此项目的自定义配置曾被跳过，项目级 Skill 与 MCP 未加载",
+      "filesTooltip": "{{message}}（{{files}}）",
+      "allowReload": "允许并重新加载",
+      "reloading": "正在加载…",
+      "dismiss": "本会话不再提示",
+      "allowedReloaded": "已允许此项目配置并重新加载",
+      "allowedPending": "已允许此项目配置，将在本轮结束后自动重新加载",
+      "allowFailed": "没能启用此项目配置：{{error}}"
+    }
   },
   "projectHooks": {
     "where": "这个项目的 .claude 设置会在特定时刻自动执行这些命令，比如会话开始时，以你的权限在这台电脑上运行。允许之前，这个会话不会自动执行任何命令，包括你自己设置的。",
@@ -488,7 +569,7 @@
     "stopLabel": "这一轮不再使用电脑，回合继续"
   },
   "computerPane": {
-    "title": "Computer",
+    "title": "电脑",
     "live": "实时",
     "paused": "已暂停",
     "show": "显示 {{app}}",
@@ -538,12 +619,89 @@
     "elsewhere": "要在{{host}}上完成设置",
     "elsewhereBody": "开关和系统权限只能在那台电脑的 Kettu 里打开。设置好后，{{agent}} 会自动继续。",
     "thatComputer": "运行它的那台电脑",
+    "fromWorkSession": "由任务「{{title}}」发起",
     "outcome": {
       "ready": "已设置好 Computer use",
       "declined": "没有设置 Computer use",
       "timeout": "没有在限定时间内设置好 Computer use"
     },
     "declinedNote": "不用了"
+  },
+  "fileAccess": {
+    "waitingTag": "等你处理",
+    "thisMac": "这台 Mac",
+    "away": "请在 {{host}} 上完成：macOS 会在那边弹窗询问。",
+    "title": {
+      "readFile": "{{agent}} 需要读取 macOS 保护的文件",
+      "readFiles": "{{agent}} 需要读取 macOS 保护的文件",
+      "readFolder": "{{agent}} 需要读取 macOS 保护的文件夹",
+      "editFile": "{{agent}} 需要修改 macOS 保护的文件",
+      "editFiles": "{{agent}} 需要修改 macOS 保护的文件",
+      "editFolder": "{{agent}} 需要修改 macOS 保护的文件夹"
+    },
+    "location": {
+      "appData": "{{app}} 的数据"
+    },
+    "category": {
+      "otherApp": "其他应用的数据",
+      "desktop": "桌面",
+      "documents": "文稿",
+      "downloads": "下载",
+      "icloud": "iCloud 云盘",
+      "volumes": "外置与网络宗卷",
+      "mail": "邮件",
+      "messages": "信息",
+      "safari": "Safari 浏览器",
+      "protected": "macOS 受保护位置"
+    },
+    "morePaths_other": "以及另外 {{count}} 个",
+    "whyWithMode": "这是 macOS 系统隐私保护，和 {{agent}} 的权限模式无关：<b>{{mode}}</b> 决定 Kettu 允许 {{agent}} 做什么；macOS 决定 Kettu 能打开哪些文件。",
+    "whyGeneric": "这是 macOS 系统隐私保护，和 {{agent}} 的权限模式无关：macOS 决定 Kettu 能打开哪些文件。",
+    "option": {
+      "fdaTitle": "开启完全磁盘访问权限",
+      "recommended": "推荐",
+      "fdaSummary": "在系统设置里开启一次，之后 Kettu 里的所有智能体和终端都能直接访问这类文件。",
+      "singleTitle": "仅允许这一个文件",
+      "singleSummary": "在访达中选中它。Kettu 会把它复制到本次会话供 {{agent}} 读取，修改不会写回原文件。"
+    },
+    "fdaRequiredNote": "写入文件或读取文件夹需要开启“完全磁盘访问权限”。",
+    "step1": {
+      "pane": "完全磁盘访问权限",
+      "waitingInSettings": "正在等待你在系统设置中开启",
+      "title": "在完全磁盘访问权限里打开 Kettu",
+      "body": "系统设置会打开 <b>隐私与安全性 › 完全磁盘访问权限</b>，请打开 Kettu 旁的开关。不在列表里？把下方图标拖进去。",
+      "pickLaterNote": "如果 macOS 弹窗询问是否退出并重新打开，请先选“以后”——Kettu 会自动检测。",
+      "dragIntoList": "拖进列表",
+      "dragTitle": "拖动 Kettu 图标到“完全磁盘访问权限”列表中"
+    },
+    "step2": {
+      "title": "已打开 Kettu？重新打开 Kettu 以完成",
+      "body": "重新打开 Kettu 后，macOS 会生效完全磁盘访问权限。这个任务会接着刚才的位置继续。",
+      "bodyWithOther_other": "重新打开 Kettu 后，macOS 会生效完全磁盘访问权限。这个任务会接着刚才的位置继续，另外 {{count}} 个正在运行的会话也会恢复。"
+    },
+    "actions": {
+      "continue": "继续",
+      "openSettings": "打开系统设置",
+      "openAgain": "再打开一次",
+      "reopen": "重新打开 Kettu",
+      "notNow": "暂不",
+      "later": "稍后"
+    },
+    "done": {
+      "fdaOn": "已开启完全磁盘访问权限",
+      "fdaReopened": "已开启完全磁盘访问权限 · 已重新打开 Kettu",
+      "copied": "已复制 {{name}} · 只读副本",
+      "fileFallback": "文件",
+      "declined": "未允许",
+      "notApplicable": "此处无需授权"
+    },
+    "fallback": {
+      "titleRead": "macOS 阻止了 {{agent}} 读取 {{file}}",
+      "titleWrite": "macOS 阻止了 {{agent}} 修改 {{file}}",
+      "moreFiles_other": "{{file}} 等 {{count}} 个文件",
+      "body": "允许后，{{agent}} 会接着刚才的任务继续。",
+      "dismiss": "关闭"
+    }
   },
   "subagent": {
     "fallbackTitle": "子智能体",
@@ -604,12 +762,19 @@
       "totalCost": "同组费用",
       "ioSummary": "输入 {{input}} · 输出 {{output}}",
       "partial": "部分汇总",
+      "estimatedTag": "含估算",
+      "costSourceMixed": "实报 {{reported}} · 估算 {{estimated}}",
+      "costSourceEstimatedOnly": "按价目表估算",
+      "estimatedNote": "含按内置价目表估算的会话费用。",
+      "partialEstimatedNote_other": "其中 {{count}} 个会话含无定价的轮次或模型，估算值未计入该部分。",
       "unavailable": "无数据",
       "unavailableShort": "无数据",
       "noTokensShort": "无 Token",
       "noCostShort": "无费用",
       "tokensUnavailable": "缺失 Token 数据",
       "costUnavailable": "缺失费用数据",
+      "rowCostEstimated": "{{cost}}（按内置价目表估算）",
+      "rowCostEstimatedPartial": "{{cost}}（按内置价目表估算，不含无定价轮次）",
       "rowUnavailable": "该会话暂无可用用量数据",
       "rowLoadFailed": "无法加载该会话的用量数据",
       "loadingRow": "正在加载用量数据…",
@@ -673,6 +838,22 @@
       "background": "电脑断开时后台还有活，Kettu 让它检查后台的活并接着做",
       "released": "重新发起，Kettu 让它从停下的地方接着做"
     },
+    "resumeDivider": {
+      "label": "{{prefix}} · {{suffix}}",
+      "prefix": {
+        "update": "Kettu 已更新到 {{version}}",
+        "updateBare": "Kettu 更新重启过",
+        "restart": "Kettu 重启过",
+        "crash": "Kettu 异常退出过",
+        "retry": "重试上一轮"
+      },
+      "suffix": {
+        "default": "从中断处继续",
+        "background": "检查后台任务后继续",
+        "user": "重新确认后继续"
+      },
+      "sentToAgent": "Kettu 发给它的内容"
+    },
     "decisionAnswer": {
       "pick": "你选了 {{label}}",
       "pickWithNote": "你选了 {{label}} — {{note}}",
@@ -681,7 +862,15 @@
       "none": "都没选",
       "noneWithNote": "都没选：{{note}}"
     },
-    "decisionUndo": "撤回了上一次选择"
+    "decisionUndo": "撤回了上一次选择",
+    "inboxAnswer": {
+      "withLabel": "来自收件箱的回复：{{label}}",
+      "withLabelAndNote": "来自收件箱的回复：{{label}} — {{note}}",
+      "withNote": "来自收件箱的回复：{{note}}",
+      "bare": "来自收件箱的回复"
+    },
+    "fileAccessReopened": "Kettu 已获得完全磁盘访问权限并重新打开 · 接着刚才的任务",
+    "fileAccessAllowed": "已允许读取 {{label}}，接着刚才的任务"
   },
   "sessionReport": {
     "agent": "该会话",
@@ -747,20 +936,26 @@
     "labelDone": "计划：{{total}} 步都已完成",
     "title": "任务进度",
     "count": "{{step}}/{{total}}",
-    "metaRunning": "进行中 {{step}}/{{total}}",
-    "metaDone": "已完成 {{done}}/{{total}}",
-    "metaProgress": "{{done}}/{{total}}",
-    "jumpHint": "点击步骤跳转子会话",
-    "subagentCount_other": "{{count}} 个子会话",
     "openSubagent": "跳转到子会话 {{title}}",
-    "toggleSubagents": "展开或收起「{{step}}」的 {{count}} 个子会话",
-    "mainSessionHint": "主会话执行",
     "subagentStatus": {
       "running": "运行中",
       "waiting": "待审批",
       "background": "后台运行",
       "failed": "失败",
       "done": "已完成"
+    },
+    "trail": {
+      "running": "进行中",
+      "waiting": "待审批",
+      "failed": "失败",
+      "done": "已完成",
+      "pending": "待开始",
+      "empty": "还没有步骤",
+      "untitled": "未命名步骤",
+      "earlier": "条更早",
+      "more": "条更多",
+      "fewer": "收起",
+      "count": "已完成 {done}/{total} 步"
     }
   },
   "userActions": {
@@ -787,6 +982,7 @@
   "replyFooter": {
     "copyReply": "复制回复",
     "fork": "从这里另开会话",
+    "forkCarried": "从这里另开会话（携带截断上下文）",
     "forking": "正在另开会话…",
     "forkNotReady": "会话就绪后才能另开会话",
     "label": "回复操作",
@@ -833,11 +1029,14 @@
     "commitRepo": "提交 {{repo}} 的改动",
     "more_other": "再显示 {{count}} 个文件",
     "fewer": "收起",
-    "openInFiles": "在文件面板中打开"
+    "openInFiles": "在文件面板中打开",
+    "openInFilesShort": "打开文件",
+    "openGroupInFiles": "在文件面板中打开 {{name}} 中的文件"
   },
   "workspace": {
-    "title": "会话工作区",
+    "title": "工作区",
     "chip_other": "{{name}} + {{count}} 个目录",
+    "foldersTitle": "授权目录",
     "writable": "可写",
     "readOnly": "只读",
     "primary": "主目录 cwd",
@@ -845,7 +1044,49 @@
     "granted": "已授权",
     "notGranted": "未授权",
     "cwdOnlyHint": "{{agent}} 仅支持访问主工作目录（cwd），外部额外目录不会授予其沙箱。",
-    "acpDependsHint": "外部额外目录授权取决于 {{agent}} 的 ACP 适配器是否声明支持。"
+    "acpDependsHint": "外部额外目录授权取决于 {{agent}} 的 ACP 适配器是否声明支持。",
+    "openIn": {
+      "fileManagerAction": "在{{name}}中打开",
+      "appAction": "在 {{name}} 中打开",
+      "chooseTarget": "切换外部打开方式",
+      "groupFileManager": "文件管理器",
+      "groupEditors": "编辑器与 IDE",
+      "groupTerminals": "外部终端"
+    },
+    "scripts": {
+      "title": "项目脚本",
+      "manage": "管理脚本…",
+      "addShort": "添加",
+      "addButton": "添加项目脚本",
+      "addTitle": "添加项目脚本",
+      "editTitle": "编辑项目脚本",
+      "empty": "将常用命令保存在这里，点击即可在当前目录的内置终端中一键运行。",
+      "nameLabel": "脚本名称",
+      "namePlaceholder": "开发服务、单测、Lint…",
+      "iconLabel": "图标",
+      "commandLabel": "Shell 命令",
+      "commandPlaceholder": "pnpm dev",
+      "runDirHint": "将在 {{name}}（或当前会话的 worktree）的内置终端中运行。",
+      "runDisabled": "当前会话暂不支持运行内置终端脚本。",
+      "cancel": "取消",
+      "saveAdd": "添加脚本",
+      "saveEdit": "保存更改",
+      "edit": "编辑脚本",
+      "delete": "删除脚本",
+      "deleted": "已删除脚本「{{name}}」",
+      "moveUp": "上移",
+      "moveDown": "下移",
+      "icons": {
+        "play": "运行",
+        "terminal": "终端",
+        "hammer": "构建",
+        "test": "测试",
+        "rocket": "启动",
+        "wrench": "工具",
+        "bug": "调试",
+        "spark": "快捷"
+      }
+    }
   },
   "undoTurn": {
     "title": "撤销本轮更改",
@@ -921,6 +1162,23 @@
     "below_other": "下面还有 {{count}} 条",
     "commentsTag_other": "{{count}} 条评论"
   },
+  "interSessionQueue": {
+    "label": "等待执行的任务：{{count}} 项",
+    "header": "等待执行 ({{count}})",
+    "headerRunningNote": "当前任务完成后按顺序自动执行",
+    "headerIdleNote": "来自其他会话的按顺序排队任务",
+    "runningNow": "正在执行",
+    "runningFallback": "当前任务执行中",
+    "next": "下一项",
+    "queued": "排队中",
+    "fromSource": "来自 {{source}}",
+    "emptySummary": "未命名任务",
+    "details": "查看",
+    "showAll": "查看全部",
+    "hide": "收起",
+    "above_other": "上面还有 {{count}} 项",
+    "below_other": "下面还有 {{count}} 项"
+  },
   "agentStart": {
     "installing": "正在安装 {{agent}}…",
     "installingSdk": "正在安装 Claude Agent SDK…",
@@ -962,7 +1220,7 @@
     "openProject": "打开项目…",
     "agent": "智能体",
     "chooseAgentShort": "选择智能体",
-    "noProject": "不属于项目",
+    "noProject": "无项目",
     "searchProjects": "搜索项目…",
     "searchProjectsLabel": "搜索项目",
     "recent": "最近",
@@ -1055,6 +1313,7 @@
     "updateHarness": "更新 Harness…",
     "thisComputer": "本机",
     "hostOffline": "离线",
+    "hostsHeader": "电脑",
     "hostNotConnected": "{{host}} 还没有连上",
     "openProjectHere": "在本机打开项目…",
     "openProjectOn": "在 {{host}} 上打开项目…",
@@ -1062,6 +1321,11 @@
     "hostFolders": {
       "title": "在 {{host}} 上打开项目",
       "description": "项目留在 {{host}} 上，不会复制到这台电脑；智能体在那里读写它。",
+      "attachTitle": "从 {{host}} 添加文件夹",
+      "attachTitleUnnamed": "从远端主机添加文件夹",
+      "attachDescription": "浏览 {{host}} 上的项目外目录；目录留在 {{host}} 上，不会从本机上传。",
+      "attachDescriptionUnnamed": "浏览远端主机上的项目外目录；目录留在远端主机上，不会从本机上传。",
+      "attachScopeNotice": "仅当前会话临时授权附加，不修改左侧项目配置。",
       "up": "上一级",
       "location": "位置",
       "list": "{{folder}} 里的文件夹",
@@ -1070,12 +1334,22 @@
       "goUp": "上一级",
       "empty": "这里没有文件夹。",
       "emptyHint": "仍可打开这个文件夹。",
+      "attachEmptyHint": "仍可附加这个文件夹。",
       "errorHint": "可以回到上一级，或重试。",
+      "permissionDenied": "没有权限读取此文件夹",
+      "permissionDeniedHint": "请检查主机目录权限，或返回上一级选择其他文件夹。",
+      "folderMissing": "找不到这个文件夹",
+      "folderUnreadable": "无法读取此文件夹",
+      "hostOfflineTitle": "{{host}} 已离线",
+      "hostOfflineTitleUnnamed": "远端主机已离线",
+      "hostOfflineHint": "重新连上后即可继续浏览或附加该主机上的目录。",
       "retry": "重试",
       "repo": "Git 仓库",
       "note": "只列文件夹。路径按 {{host}} 的格式。",
       "opens": "将打开",
       "open": "打开",
+      "attaches": "将附加",
+      "attach": "附加文件夹",
       "thisPc": "此电脑",
       "drives": "驱动器",
       "noDrives": "没有找到驱动器。",
@@ -1180,7 +1454,7 @@
       "about": {
         "claude-code": "Anthropic 出品，用 Claude 订阅或 API key 登录。",
         "codex": "OpenAI 出品，用 ChatGPT 或 API key 登录。",
-        "opencode": "开源，可以接任意模型服务商。",
+        "opencode": "开源，可以接任意模型 API。",
         "pi": "小巧、可扩展的终端智能体。"
       },
       "found": "已在这台电脑上找到",
@@ -1248,6 +1522,8 @@
       "stepPinOption": "单独指定",
       "stepFollowCurrentLabel": "当前跟随任务所选模型：",
       "runOnHostLabel": "执行电脑：",
+      "stepPermissionLabel": "权限模式：",
+      "stepPermissionFollow": "跟随工作流",
       "stepHintHeading": "步骤说明",
       "zoomIn": "放大",
       "zoomOut": "缩小",
@@ -1320,7 +1596,17 @@
     "pageOpen": "等待浏览器",
     "pageOpenHint": "{{agent}} 的登录页面已在这台设备的浏览器中打开，请在那里完成登录。",
     "openPageAgain": "再次打开页面",
-    "onComputer": "这种方式会在 {{agent}} 所在的电脑上打开浏览器，请到那台电脑上登录，然后重试。"
+    "onComputer": "这种方式会在 {{agent}} 所在的电脑上打开浏览器，请到那台电脑上登录，然后重试。",
+    "expiredTitle": "当前登录凭据已失效（401）",
+    "expiredDescription": "{{agent}} 返回 401 认证失败，当前登录状态已失效。请重新登录以刷新凭据。",
+    "expiredDescriptionWithClear": "{{agent}} 返回 401 认证失败，本地缓存的登录凭据已失效或损坏。请重新登录，或清除本地失效凭据后重新登录。",
+    "reSignIn": "重新登录",
+    "reSignInInTerminal": "在终端中重新登录",
+    "reSignInRetry": "重新登录 / 重试",
+    "clearCredentialsTitle": "重新登录后仍提示 401？",
+    "clearCredentialsDescription": "仅删除本机上 {{agent}} 对应的本地失效凭据文件，便于彻底重新登录。",
+    "clearCredentialsAndReSignIn": "清除本地失效凭据并重登",
+    "credentialsClearedHint": "已清除 {{agent}} 的本地失效凭据，请选择下方方式重新登录。"
   },
   "takeover": {
     "title": "由 {{agent}} 接手",
@@ -1335,10 +1621,12 @@
     "stopped": "{{agent}} 已停止",
     "couldNotContinue": "{{agent}} 无法继续此会话。",
     "signInToContinue": "登录 {{agent}} 以继续",
+    "credentialsExpiredToContinue": "{{agent}} 当前登录凭据已失效（401）",
     "addProviderToContinue": "为 {{agent}} 配置模型厂商后继续",
     "accountMoved": "{{agent}} 用不了这个账号",
     "openHarness": "打开 {{name}}",
     "signIn": "登录…",
+    "reSignIn": "重新登录…",
     "addProvider": "配置厂商…",
     "agentRemoved": "{{agent}} 已移除",
     "agentTurnedOff": "{{agent}} 已停用",
@@ -1374,10 +1662,27 @@
     "unsupported": "这台电脑还不能在会话中查找"
   },
   "continueLimit": {
-    "planned": "{{time}} 自动继续 · {{limit}}限额",
+    "planned": "将在 {{time}} 限额重置后自动继续",
+    "plannedWithLimit": "将在 {{time}} 限额重置后自动继续 · {{limit}}限额",
     "off": "不会自动继续",
-    "cancel": "不继续",
+    "cancel": "取消自动继续",
     "cancelFailed": "没能取消自动继续"
+  },
+  "protocolConversion": {
+    "useAnotherProvider": "换一个 API"
+  },
+  "limitReached": {
+    "title": "{{limit}}限额已用完",
+    "resets": "{{time}} 重置",
+    "note": "可以换一个智能体在这个会话里继续。",
+    "noteNoSwitch": "可等待限额重置，或打开用量查看各账号额度。",
+    "backupAvailable": "检测到同模型可用账号 {{agent}}（剩余 {{percent}}%）",
+    "backupAvailableNoPercent": "检测到同模型可用账号 {{agent}}",
+    "retryWithBackup": "用 {{agent}} 重试",
+    "switchAgent": "换智能体",
+    "viewUsage": "查看用量",
+    "noOtherAgent": "暂无其他可切换的智能体",
+    "heldOutside": "请先在终端结束接管后再切换智能体"
   },
   "thread": {
     "label": "对话",
@@ -1524,6 +1829,11 @@
     "copyLatex": "复制 LaTeX",
     "copyMarkdown": "复制为 Markdown",
     "downloadCsv": "下载 CSV",
+    "expandTable": "放大查看表格",
+    "tableDialogTitle": "表格",
+    "filterTable": "筛选行内容…",
+    "tableFilteredCount": "{{shown}} / {{total}}",
+    "noMatchingRows": "没有匹配的行",
     "tableSize": "{{rows}} · {{columns}}",
     "rows_other": "{{count}} 行",
     "columns_other": "{{count}} 列"
@@ -1724,6 +2034,7 @@
     },
     "copy": "复制{{what}}",
     "copied": "已复制",
+    "collapse": "收起",
     "section": {
       "command": "命令",
       "output": "输出",
@@ -1741,6 +2052,8 @@
       "device": "使用设备",
       "terminal": "使用你的终端",
       "tab": "使用你的标签页",
+      "browserTarget": "切换到你的浏览器",
+      "browserUpload": "上传本地文件到",
       "terminalRename": "给你的终端改名",
       "app": "使用应用",
       "projectMcp": "启动 MCP 服务器",
@@ -1754,7 +2067,6 @@
     "where": "会话在哪里工作",
     "local": "本地",
     "new": "新工作树",
-    "localTrigger": "本地 · <name>{{branch}}</name>",
     "newTrigger": "工作树 · <name>{{branch}}</name>",
     "newMultiTrigger_other": "新工作树 · {{count}} 个仓库",
     "reposHeading": "工作树仓库",
@@ -1819,6 +2131,8 @@
     "missingTitle": "工作树的文件夹在 Kettu 之外被删掉了",
     "removedTitle": "工作树的文件夹已删除",
     "recreate": "下一条消息会按分支 <branch/> 重建",
+    "goneTitle": "原工作树和分支已删除",
+    "goneRecreate": "下一条消息会基于最新默认分支自动新建工作树继续",
     "gone": "这个会话的工作树和分支都已删除，不能再继续对话。",
     "agentWorktree": "在自己的工作树 <branch/> 里工作过",
     "agentWorktreeUnnamed": "在自己的工作树里工作过",
@@ -1840,7 +2154,7 @@
       "modes": {
         "ask": {
           "name": "每次询问",
-          "description": "工作区之外的改动和命令需要确认"
+          "description": "文件修改和命令执行前均需确认"
         },
         "accept-edits": {
           "name": "自动接受编辑",
@@ -1857,6 +2171,41 @@
       }
     },
     "hint": "“{{hint}}”",
+    "autoPool": {
+      "popoverTitle": "Auto 候选模型池",
+      "taskStrategyLabel": "本次任务步骤选模策略",
+      "strategyDefault": "沿用默认策略",
+      "strategyAuto": "本次启用 Auto",
+      "defaultModeHint": "当前步骤沿用默认工作流设置。切到“本次启用 Auto”可为本次任务动态选模或覆写候选池。",
+      "triggerDefault": "Auto 候选池",
+      "triggerAll": "Auto · 全部模型",
+      "triggerSettingsCount": "Auto · 沿用设置（{{count}}）",
+      "triggerOverrideAll": "Auto · 全部（本次覆盖）",
+      "triggerOverrideCount": "Auto · 本次覆盖（{{count}}）",
+      "inheritBadge": "沿用设置中的默认候选集合",
+      "overrideBadge": "仅覆盖本次任务（不改写默认设置）",
+      "resetToSettings": "恢复沿用设置",
+      "modeLabel": "Auto 候选范围",
+      "modeAll": "全部已允许模型",
+      "modePool": "限定候选模型",
+      "modePoolCount": "已限定（{{count}}）",
+      "allHint": "Auto 可从「设置 › 智能体」中已允许的智能体及其任意模型中自动选择。",
+      "removeCandidate": "移除 {{agent}} · {{model}}",
+      "emptyWarning": "尚未选择任何候选模型。Auto 步骤将暂停并提示调整，不会静默回退到不限范围。",
+      "noneUsableWarning": "当前候选池中没有可用模型。请在设置中启用智能体 / 打开 Auto 许可，或调整本次候选池。",
+      "pinConflictWarning": "以下固定步骤的模型不在候选池内：{{steps}}。执行前将暂停等待调整，不会绕过候选池。",
+      "reviewConflictWarning": "该工作流包含交叉审查步骤，至少需要 2 个不同候选模型。当前可用模型不足 2 个，审查步骤将暂停等待确认。",
+      "noAgents": "当前主机没有已启用且可执行工作流步骤的智能体。",
+      "readingModels": "正在加载模型列表…",
+      "noModelsForAgent": "暂未读取到模型列表。",
+      "customBadge": "自定义",
+      "issue": {
+        "disabled": "智能体已停用",
+        "removed": "智能体已移除",
+        "notAllowed": "未开启 Auto",
+        "modelMissing": "模型不可用"
+      }
+    },
     "pinEveryTask": "为每个需求固定步骤",
     "suggest": {
       "steps_other": "{{count}} 步"
@@ -1876,6 +2225,17 @@
       "firstRun": "第一次用，估不出时间",
       "about": "大约 {{time}}",
       "autoModel": "Auto · 按需求选模型",
+      "lockedModelBadge": "锁定 · {{target}}",
+      "lockedModelEmpty": "锁定 · 选择模型",
+      "modelPicker": {
+        "label": "步骤模型策略",
+        "auto": "Auto",
+        "locked": "锁定模型",
+        "autoHint": "各步骤按需求自动挑选智能体与模型。",
+        "lockedHint": "全流程各步骤默认使用此处锁定的智能体、模型与思考层级，覆盖自动选模。",
+        "agentLabel": "智能体、模型与思考层级",
+        "customModelPlaceholder": "自定义模型 ID（可选）"
+      },
       "usesMore": "比直接做多用一些额度",
       "usesMuchMore": "比直接做多用不少额度",
       "worktree": "新工作树",
@@ -1947,6 +2307,26 @@
       },
       "viewFile": "查看工作流文件",
       "another": "换一个做法",
+      "revoke": "作废",
+      "revokeHint": "作废此工作流建议卡片并锁定启动按钮",
+      "supersededBadge": "已作废 · 有更新方案",
+      "revokedBadge": "已作废",
+      "revokedByAgentBadge": "已撤回",
+      "invalidatedHint": "启动按钮已锁定禁用，保留只读记录供回溯。",
+      "lockedStart": "已锁定",
+      "breaker": {
+        "label": "全局防跑飞熔断",
+        "title": "全局防跑飞熔断（可选）",
+        "hint": "触达上限时暂停转「等你处理」，支持一键加时继续；留空即不限。",
+        "unlimited": "熔断：不限",
+        "rounds": "{{count}} 轮",
+        "duration": "{{count}} 分钟",
+        "maxRounds": "最大总轮数",
+        "maxDuration": "最大总时长（分钟）",
+        "placeholder": "不限",
+        "reset": "恢复不限",
+        "workflowDefault": "流程默认"
+      },
       "reading": "正在读取…",
       "loadFailed": "无法加载这条工作流建议",
       "unavailable": "这条工作流建议已不在主机上",
@@ -2040,7 +2420,8 @@
       "plugin": "插件",
       "mcp-server": "MCP 服务器",
       "agent-plugin": "插件",
-      "workflow": "工作流"
+      "workflow": "工作流",
+      "theme": "主题"
     },
     "visibility": {
       "public": "所有人",
@@ -2097,12 +2478,14 @@
     "title": {
       "new": "发布到 Kettu 市场？",
       "version": "发布 {{name}} 的 {{version}}？",
-      "unlist": "把 {{name}} 从 Kettu 市场下架？"
+      "unlist": "把 {{name}} 从 Kettu 市场下架？",
+      "delete": "删除私有条目 {{name}}？"
     },
     "description": {
       "new": "点发布之前什么都不上传。以后的新版本还会再问你。",
       "version_other": "{{count}} 人装着它，他们下次更新时拿到 {{version}}。",
-      "unlist": "它会从市场里去掉。已经装了的人照常能用，也照常收到新版本。"
+      "unlist": "它会从市场里去掉。已经装了的人照常能用，也照常收到新版本。",
+      "delete": "这个私有条目及其上传的文件会被永久删除，并释放对应的云端存储空间。"
     },
     "notes": "更新说明 · {{agent}} 写的，能改",
     "notesYours": "更新说明",
@@ -2113,21 +2496,29 @@
     "publish": "发布",
     "publishVersion": "发布 {{version}}",
     "unlist": "下架",
+    "delete": "删除",
     "notNow": "以后再说",
     "keptDraft": "已留成草稿",
     "heldMeta": "审核通过后才会上架",
     "heldStays": "{{previous}} 照常在架",
     "showProblems_other": "显示 {{count}} 个问题",
     "hideProblems": "收起问题",
+    "showFindings_other": "查看 {{count}} 条风控提示",
+    "hideFindings": "收起风控提示",
     "outcome": {
       "publishing": "正在发布 {{name}}…",
       "unlisting": "正在下架 {{name}}…",
+      "deleting": "正在删除 {{name}}…",
       "published": "已发布 {{name}} {{version}}",
       "held": "{{name}} {{version}} 等待审核",
       "unlisted": "已下架 {{name}}",
+      "deleted": "已删除 {{name}}",
       "failed": "没能发布 {{name}}",
       "unlistFailed": "没能下架 {{name}}",
+      "deleteFailed": "没能删除 {{name}}",
       "later": "没有发布",
+      "unlistLater": "保持在架",
+      "deleteLater": "没有删除",
       "expired": "没有及时回答",
       "ended": "这一轮先结束了",
       "interrupted": "市场回复之前 Kettu 停止了"
@@ -2144,7 +2535,7 @@
     "script": {
       "label": "脚本",
       "noPermissions": "不要任何权限。",
-      "onlyKettu": "带脚本的插件暂时只有 Kettu 自己的发布者能发布。"
+      "onlyKettu": "私有脚本插件通过基础校验后直接放行给本人使用；公开发布需要人工审核。"
     },
     "converted": {
       "label": "转换",
@@ -2172,7 +2563,7 @@
       }
     },
     "reviewNoticePublic": "公开发布的条目会先经过自动安全扫描与后台审核，通过后将在 Discover 市场中展示。",
-    "reviewNoticePrivate": "仅自己可见的条目仅供你的 Kettu 账号在已配对电脑间私有同步，不会对外公开。"
+    "reviewNoticePrivate": "仅自己可见的条目通过基础格式、密钥与硬性恶意检查后即直接放行给本人多机安装；后续转为公开时才会触发审核。"
   },
   "sideChat": {
     "title": "侧聊",
@@ -2238,20 +2629,70 @@
     },
     "placeholder": {
       "first": "问一句…",
-      "more": "追问…"
+      "more": "追问…",
+      "runningQueue": "排队一条追问…",
+      "runningSteer": "立即引导当前这一轮…"
     },
     "hint": {
       "keys": "{{send}} 问 · Esc 回到对话",
+      "runningQueue": "{{queue}} 排队 · Esc 回到对话",
+      "runningSteer": "{{queue}} 排队 · {{steer}} 引导",
       "close": "{{keys}} 收起"
     },
+    "queue": {
+      "label": "排队中的侧聊问题：{{count}} 条",
+      "header_other": "排队 {{count}} 条",
+      "headerNote": "本轮答完后依次发出",
+      "edit": "放回输入框编辑",
+      "removedToast": "已移出排队的侧聊问题"
+    },
+    "steerFallbackQueued": "当前轮次无法即时引导，已加入队列待本轮结束后发送",
     "clear": "清空",
     "cleared": "已清空侧聊",
     "undo": "撤销",
     "send": "问",
     "quoted": "引用的段落",
     "removeQuote": "去掉引用",
+    "images": {
+      "add": "添加图片",
+      "list": "已添加的图片",
+      "remove": "移除 {{name}}",
+      "dropTitle": "松开以添加图片",
+      "dropHint": "单次最多 {{count}} 张图片",
+      "limit": "单条侧聊问题最多附带 {{max}} 张图片",
+      "onlyImages": "侧聊仅支持添加图片附件",
+      "unsupported": "{{agent}} 暂不支持在侧聊中接收图片",
+      "unsupportedHint": "{{agent}} 不支持图片输入，请移除图片后再发送。",
+      "count_other": "{{count}} 张图片"
+    },
     "seconds": "{{n}} 秒",
-    "by": "由 {{agent}} 回答"
+    "by": "由 {{agent}} 回答",
+    "controls": {
+      "followSession": "跟随当前会话",
+      "followSessionShort": "跟随会话",
+      "followSessionValue": "跟随会话（{{value}}）",
+      "agentDefault": "智能体默认",
+      "model": "模型",
+      "modelAria": "侧聊模型：{{value}}",
+      "modelFollowTip": "模型：{{model}}（跟随当前会话）",
+      "modelOverrideTip": "模型：{{agent}} · {{model}}",
+      "modelCrossAgentTip": "{{agent}} · {{model}}（临时会话）",
+      "moreModels": "更多模型",
+      "otherAgents": "其他智能体",
+      "otherAgentsNote": "临时会话",
+      "effort": "思考深度",
+      "effortAria": "思考深度：{{value}}",
+      "effortAuto": "默认",
+      "effortFollowTip": "思考深度：{{value}}（跟随当前会话）",
+      "effortOverrideTip": "思考深度：{{value}}",
+      "fast": "快速",
+      "fastOffBadge": "标准",
+      "fastAria": "快速模式",
+      "fastOnTip": "快速模式：已开启",
+      "fastOffTip": "快速模式：已关闭",
+      "fastFollowOnTip": "快速模式：已开启（跟随当前会话）",
+      "fastFollowOffTip": "快速模式：已关闭（跟随当前会话）"
+    }
   },
   "genui": {
     "waiting": "等待确认",
@@ -2267,6 +2708,7 @@
     "filterAll": "全部",
     "selectAll": "全选",
     "emptyTable": "无匹配数据",
+    "chartTotal": "总计",
     "copied": "已复制到剪贴板",
     "copyFailed": "复制失败",
     "promoteArtifact": "升格为 Artifact",
@@ -2462,6 +2904,88 @@
     "undo": "撤销",
     "undoLabel": "撤销对 {{name}} 的修改"
   },
+  "extensionChange": {
+    "title_install_plugin": "安装插件",
+    "title_install_skill": "安装 Skill",
+    "title_install_theme": "安装主题",
+    "title_switch": "修改扩展设置",
+    "whoMac_install": "{{agent}} 想在这台 Mac 上安装一个扩展",
+    "whoComputer_install": "{{agent}} 想在这台电脑上安装一个扩展",
+    "whoOther_install": "{{agent}} 想在 {{computer}} 上安装一个扩展",
+    "whoMac_switch": "{{agent}} 想修改这台 Mac 上的扩展设置",
+    "whoComputer_switch": "{{agent}} 想修改这台电脑上的扩展设置",
+    "whoOther_switch": "{{agent}} 想修改 {{computer}} 上的扩展设置",
+    "rows": "扩展详情",
+    "name": "扩展",
+    "source": "来源",
+    "activate": "安装后立即启用",
+    "agents": "适用智能体",
+    "allowedTools": "预允许工具",
+    "tier": "运行档位",
+    "tier_1": "Tier 1 · 纯内容包",
+    "tier_2": "Tier 2 · 沙箱脚本",
+    "tier_3": "Tier 3 · 原生插件",
+    "includes": "包含内容",
+    "count_skills_other": "{{count}} 个 Skill",
+    "count_servers_other": "{{count}} 个 MCP 服务器",
+    "count_commands_other": "{{count}} 条命令",
+    "count_roles_other": "{{count}} 个角色",
+    "count_workflows_other": "{{count}} 个工作流",
+    "count_themes_other": "{{count}} 个主题",
+    "count_templates_other": "{{count}} 个模板",
+    "mcpServer": "MCP · {{name}}",
+    "permissions": "脚本权限",
+    "permRisk_caution": "注意",
+    "permRisk_high": "高风险",
+    "mcpPermissionsNote": "其包含的 MCP 服务器将以你的本机权限运行。",
+    "nativeNote": "原生插件在脚本沙箱之外运行原生程序。",
+    "externalSourceNote": "来自未经审核的外部来源，请确认后再安装。",
+    "hooksNote": "此插件的可移植 hooks 不会在 Kettu 中运行。",
+    "kind_plugin": "插件",
+    "kind_skill": "Skill",
+    "kind_theme": "主题",
+    "trust_official": "官方",
+    "trust_verified": "认证发布者",
+    "trust_community": "社区",
+    "trust_private": "仅自己可见",
+    "trust_external": "外部来源",
+    "yes": "是",
+    "no": "否",
+    "itemAgents": "{{name}} · 适用智能体",
+    "view": "在市场中查看",
+    "declineInstall": "不安装",
+    "declineSwitch": "不修改",
+    "install": "安装",
+    "apply": "应用更改",
+    "doing": "正在处理…",
+    "needsSetup": "需要设置",
+    "open": "打开",
+    "undo": "撤销",
+    "undoLabel": "撤销对 {{name}} 的更改",
+    "showRows": "显示每一项",
+    "installed_plugin": "已安装插件 <b>{{name}}</b>",
+    "installed_skill": "已安装 Skill <b>{{name}}</b>",
+    "installed_theme": "已安装主题 <b>{{name}}</b>",
+    "notInstalled_plugin": "未安装插件 <b>{{name}}</b>",
+    "notInstalled_skill": "未安装 Skill <b>{{name}}</b>",
+    "notInstalled_theme": "未安装主题 <b>{{name}}</b>",
+    "undoneInstall_plugin": "已撤销安装插件 <b>{{name}}</b>",
+    "undoneInstall_skill": "已撤销安装 Skill <b>{{name}}</b>",
+    "undoneInstall_theme": "已撤销安装主题 <b>{{name}}</b>",
+    "switched_plugin_on": "已启用插件 <b>{{name}}</b>",
+    "switched_plugin_off": "已停用插件 <b>{{name}}</b>",
+    "switched_skill_on": "已启用 Skill <b>{{name}}</b>",
+    "switched_skill_off": "已停用 Skill <b>{{name}}</b>",
+    "switchedAgents_plugin": "已将插件 <b>{{name}}</b> 的适用智能体设为 {{value}}",
+    "switchedAgents_skill": "已将 Skill <b>{{name}}</b> 的适用智能体设为 {{value}}",
+    "switchedTheme": "已切换主题为 <b>{{name}}</b>",
+    "switchedMany_other": "已修改 {{count}} 项扩展设置",
+    "undone": "已撤销：{{what}}",
+    "undoneMany_other": "已撤销 {{count}} 项扩展更改",
+    "notSwitched": "未修改：{{what}}",
+    "notSwitchedMany_other": "未修改 {{count}} 项扩展设置",
+    "row": "{{kind}} · {{name}}：{{from}} → {{to}}"
+  },
   "thoughtTranslation": {
     "translate": "翻译",
     "translating": "翻译中…",
@@ -2469,6 +2993,7 @@
     "translation": "译文",
     "translated": "译文",
     "translatedBy": "由 {{agent}} 翻译",
+    "translatedByFallback": "由 {{agent}} 翻译（已从 {{from}} 自动回退）",
     "switchLabel": "思考摘要原文与译文切换",
     "failed": "翻译失败",
     "empty": "没有返回译文。"
@@ -2585,12 +3110,26 @@
       "unverifiedTitle": "已阻断：未验证的 SSH 主机 {{alias}}",
       "unverifiedBody": "请先在「设置 › SSH 服务器」中测试并信任 {{host}} 的主机指纹，智能体才能发起连接。",
       "openSettings": "打开设置"
+    },
+    "forwards": {
+      "regionLabel": "活跃 SSH 端口转发隧道",
+      "countLabel_other": "{{count}} 条 SSH 隧道",
+      "open": "预览",
+      "copyUrl": "复制地址",
+      "disconnect": "断开",
+      "disconnectAll": "全部断开",
+      "showAll": "展开",
+      "hide": "收起",
+      "copiedToast": "已复制 {{url}}",
+      "remoteHostHint": "监听在 {{host}} 的 127.0.0.1",
+      "localLoopbackOnly": "仅监听于主机 127.0.0.1"
     }
   },
   "stateRow": {
     "details": "详情",
     "hide": "收起",
     "signInNote": "历史记录会保留",
+    "credentialsExpiredNote": "请重新登录，或在智能体设置中清除本地失效凭据后重登",
     "removedNote": "换一个智能体接着做，或重新添加它",
     "offNote": "启用它，或换一个智能体接着做",
     "actionFailed": "操作没有完成"
@@ -2625,5 +3164,95 @@
     "count_other": "{{count}} 项",
     "back": "返回",
     "viewers": "同时查看的设备"
+  },
+  "swarm": {
+    "untitled": "未命名 Swarm",
+    "empty": {
+      "noSwarm": "当前会话尚未开启 Swarm 多代理协作。",
+      "loading": "正在同步 Swarm 协作状态…"
+    },
+    "role": {
+      "coordinator": "协调者",
+      "worker": "执行",
+      "verifier": "验证",
+      "monitor": "监控"
+    },
+    "workspace": {
+      "inherit": "共享工作区",
+      "share": "独立副本",
+      "branch": "独立克隆"
+    },
+    "lanes": {
+      "running": "{{count}} 运行中",
+      "needsYou_other": "{{count}} 需要你",
+      "done": "已完成",
+      "lastWindow": "最近 {{window}}",
+      "idle": "空闲",
+      "needsYouTag": "需要你",
+      "now": "现在",
+      "approve": "批准",
+      "reject": "拒绝",
+      "showMessages": "查看消息",
+      "state": {
+        "done": "已完成",
+        "running": "运行中",
+        "waiting": "需要你",
+        "failed": "已停滞"
+      },
+      "decideLabel": "审批：{{title}}",
+      "tasksLabel": "{{name}} 的任务",
+      "took": "耗时 {{duration}}",
+      "liveNeeds_other": "{{count}} 项任务需要你处理"
+    },
+    "board": {
+      "title": "消息板",
+      "expand": "展开消息板",
+      "collapse": "收起消息板",
+      "everyone": "全部",
+      "everyoneLower": "所有人",
+      "you": "你",
+      "live": "实时",
+      "to": "发给",
+      "toEveryone": "发给所有人",
+      "handoff": "交接",
+      "needsYou": "需要你",
+      "reply": "回复",
+      "writing": "正在输入…",
+      "emptyLive": "暂无消息——团队开始协作后会在这里出现。",
+      "emptyIdle": "暂无消息。",
+      "newCount": "{{count}} 条新消息",
+      "closePreview": "关闭预览",
+      "noPreview": "{{label}} 暂无预览",
+      "factPost": "序号",
+      "factChannel": "频道",
+      "factModel": "模型"
+    },
+    "headerChip": {
+      "working": "{{count}} 运行中",
+      "needsYou_other": "{{count}} 需要你",
+      "done": "已完成",
+      "tooltip": "{{title}} · 点击打开面板（{{shortcut}}）"
+    },
+    "approval": {
+      "needsApproval": "{{member}} 需要你审批",
+      "open": "打开",
+      "fallbackTitle": "待审批请求"
+    },
+    "workerBar": {
+      "killedNotice": "<b>@{{name}}</b> 已由 Coordinator 永久移除，其工作区已清理。",
+      "backToCoordinator": "返回 Coordinator",
+      "dmBadge": "直连私信 · @{{name}}",
+      "privateHint": "仅此成员可见，不发至共享消息板",
+      "askSwitchModel": "请 Coordinator 切换模型",
+      "modelManagedHint": "Swarm 成员 @{{name}} 的模型由 Coordinator 统一切换，点击下方将在 Coordinator 输入框预填切换指令。",
+      "modelMenuLabel": "@{{name}} 当前模型：{{model}}",
+      "placeholder": "给 @{{name}} 发私信…",
+      "inputLabel": "给 @{{name}} 发送直连私信",
+      "defaultModel": "默认模型"
+    },
+    "toast": {
+      "switchModelPrefilled": "已切回 Coordinator 并预填 @{{name}} 的换模型指令，请确认后发送",
+      "killPrefilled": "已切回 Coordinator 并预填移除 @{{name}} 的安全指令，请确认后发送"
+    }
   }
 }

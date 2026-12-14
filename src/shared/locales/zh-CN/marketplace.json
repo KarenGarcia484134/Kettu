@@ -15,7 +15,8 @@
       "skills": "技能",
       "workflow": "工作流",
       "published": "已发布",
-      "plugins": "插件"
+      "plugins": "插件",
+      "themes": "主题"
     },
     "searchPublished": "搜索你发布的"
   },
@@ -37,7 +38,9 @@
     "pluginGithub": "来自 GitHub 的插件…",
     "pluginGithubLine": "一个仓库，或仓库中的一个文件夹",
     "pluginFolder": "来自文件夹的插件…",
-    "pluginFolderLine": "含有 plugin.json 的文件夹，用来开发插件"
+    "pluginFolderLine": "含有 plugin.json 的文件夹，用来开发插件",
+    "themeFile": "从文件或文件夹安装主题",
+    "themeFileLine": "安装主题包文件夹、.zip 压缩包或格式 1 JSON 文件。"
   },
   "sections": {
     "featured": "精选",
@@ -322,7 +325,8 @@
     "mcp": "MCP",
     "plugin": "插件",
     "skill": "技能",
-    "workflow": "工作流"
+    "workflow": "工作流",
+    "theme": "主题"
   },
   "notes": {
     "agentPlugins": "无法读取 {{agent}} 的插件：{{error}}",
@@ -342,7 +346,9 @@
     "skills": "技能目录是空的。可以用“添加”从 GitHub 或文件夹加入技能。",
     "pluginsTitle": "没有可显示的插件",
     "plugins": "Kettu 插件在你用的每个智能体上都能用。可以用“添加”从 GitHub 或文件夹加入插件。",
-    "pluginsWeb": "Kettu 插件在你用的每个智能体上都能用。可以用“添加”从 GitHub 加入插件。"
+    "pluginsWeb": "Kettu 插件在你用的每个智能体上都能用。可以用“添加”从 GitHub 加入插件。",
+    "themesTitle": "暂无可显示的主题",
+    "themes": "市场里还没有上架主题。你仍可以在“已安装 > 主题”中从文件或文件夹安装主题。"
   },
   "plugin": {
     "installs_one": "{{value}} 次安装",
@@ -411,6 +417,14 @@
       "remoteForward": {
         "name": "请求回环端口转发",
         "description": "向已显式允许的已配对主机请求受控的本机回环端口转发。"
+      },
+      "desktopControl": {
+        "name": "查看屏幕并控制键鼠",
+        "description": "在明确开启远程桌面后，采集此电脑屏幕画面并注入鼠标、滚轮与键盘输入。"
+      },
+      "usageRead": {
+        "name": "读取订阅额度快照",
+        "description": "只读访问已缓存的订阅额度快照（脱敏账号标识、套餐名称、已用/剩余比例与重置时间），不包含邮箱、凭证，也不会额外请求服务商。"
       },
       "network": {
         "name": "网络",
@@ -529,6 +543,13 @@
       "workflow": "工作流",
       "theme": "主题",
       "template": "模板",
+      "templateType": {
+        "document": "文档",
+        "slides": "幻灯片",
+        "sheet": "表格"
+      },
+      "templateFiles_other": "{{count}} 个起始文件",
+      "templateSummaryFiles": "{{summary}} · {{files}}",
       "open": "管理"
     },
     "row": {
@@ -999,6 +1020,14 @@
       "refusedLine": "{{version}} 没有通过审核：{{reason}}",
       "refusedBare": "{{version}} 没有通过审核。",
       "heldNote": "审核通过后才会上架。",
+      "heldFindingsTitle": "{{version}} 因命中以下风控项进入人工审核：",
+      "privateFindingsNote": "私有版本已放行给本人安装；若转为公开，以下风控项将触发审核：",
+      "findingsCount_other": "命中 {{count}} 条风控规则",
+      "ruleSource": {
+        "rules": "静态规则",
+        "model": "安全模型",
+        "review": "分级复审"
+      },
       "open": "打开"
     },
     "table": {
@@ -1070,6 +1099,7 @@
       "deleted": "已删除 {{name}}",
       "withdrawn": "已撤回 {{name}} 的 {{version}}",
       "saved": "已保存 {{name}}",
+      "submittedForReview": "{{name}} 已转为公开并提交审核",
       "profile": "发布者名已改成 @{{handle}}",
       "discarded": "已丢弃 {{name}} 的草稿"
     },
@@ -1101,6 +1131,7 @@
         "visibleTo": "谁能看到",
         "hint": {
           "public": "列进市场，登录 Kettu 的人都能看到。",
+          "privateToPublic": "从私有转为公开会触发安全扫描，命中规则或脚本/高危权限时将进入人工审核队列。",
           "private": "不进目录，只在登录了你账号的电脑上安装，算进云端存储。",
           "unlisted": "不在市场里了。装了的人照常能用，也照常收到更新。"
         },
@@ -1197,6 +1228,12 @@
       "remote": {
         "title": "远程地址"
       },
+      "scan": {
+        "title": "安全扫描"
+      },
+      "review": {
+        "title": "人工审核"
+      },
       "size": {
         "title": "大小"
       },
@@ -1243,7 +1280,7 @@
       "eager": "预加载",
       "eagerTip": "Claude Code 每次请求默认预加载的入口工具",
       "core": "核心",
-      "coreTip": "在工具预算受限智能体（如 Antigravity）中直接声明的核心工具"
+      "coreTip": "在网关与非延迟智能体中直接声明的核心入口工具，其余工具经 call_kettu_tool 按需调用"
     },
     "runtimeNote": {
       "workflows": "关闭后仅影响普通会话；运行中的工作流步骤仍会强制保留上报与选人工具。",
@@ -1252,12 +1289,11 @@
     },
     "contextCard": {
       "title": "上下文占用估算",
-      "fullSchema": "全量工具声明",
-      "tieredDirect": "分级直出（非延迟）",
-      "claudeEager": "Claude 预加载",
-      "agyCore": "Antigravity 核心槽位",
+      "fullSchema": "全量未延迟上限",
+      "claudeEager": "Claude 首屏预加载",
+      "agyCore": "核心网关直出",
       "skills": "生效内置技能",
-      "note": "关闭能力组时同步移除关联内置技能与系统提示词引用，对新建会话立即生效。",
+      "note": "Claude / Codex 首屏仅预加载入口工具，其余工具与内置技能正文均按需加载；非延迟类智能体仅直出核心槽位，其余经网关按需调用。能力组变更对新建会话生效。",
       "manageSkills": "管理内置技能"
     },
     "groups": {
@@ -1289,7 +1325,8 @@
       "marketplace_convert": "把 Claude Code 或 Codex 的插件转换成 Kettu 插件，写到它旁边的新文件夹里，原来的不会改动。",
       "marketplace_publish": "把一个文件夹发布成新的一项，或者你已有一项的新版本。",
       "marketplace_mine": "列出你发布的：版本、谁能看到、安装数和问题。",
-      "marketplace_unlist": "把你的一项从市场下架，装了的人照常能用。"
+      "marketplace_unlist": "把你的公开条目从市场下架，装了的人照常能用。",
+      "marketplace_delete": "永久删除你的一项私有条目，并释放对应的云端存储空间。"
     },
     "useIn": "用在",
     "useInNote": "关掉后，这个智能体的会话拿不到这些工具，市场的也一样。",
@@ -1557,7 +1594,7 @@
     "elapsed": "{{ms}} 毫秒",
     "step": {
       "start": "启动或连接",
-      "initialize": "initialize",
+      "initialize": "初始化",
       "tools": "工具列表"
     },
     "timeout": "每步等待时间（秒）",
@@ -1720,6 +1757,8 @@
     },
     "addServer": "添加服务器",
     "addHeader": "添加请求头",
+    "headerNamePlaceholder": "请求头名称",
+    "headerValuePlaceholder": "值",
     "removeHeader": "移除",
     "managedByPlugin": "由插件提供，如需移除请前往所属插件主页卸载整套插件。"
   },
@@ -1886,33 +1925,43 @@
     "downloading": "正在下载… {{percent}}%",
     "verifying": "正在校验 SHA-256 与签名…",
     "restart": "重启",
+    "checkUpdates": "检查插件更新",
+    "rollback": "回退至 v{{version}}",
     "retry": "重试",
+    "updateBanner": {
+      "title": "发现插件新版本 v{{version}}",
+      "fallbackBody": "可直接原地更新此插件，无需升级 Kettu 主程序。",
+      "action": "立即更新"
+    },
     "uninstall": "卸载…",
-    "uninstallHint": "卸载将从本机彻底删除 {{size}} 原生二进制文件，并自动恢复系统通知。",
-    "uninstallHintGeneric": "卸载将停止原生进程并从本机彻底删除 {{size}} 二进制文件。",
+    "uninstallHint": "卸载将移除 {{size}} 插件文件，并自动恢复系统通知。",
+    "uninstallHintRemoteDesktop": "卸载将立即断开所有远端会话、移除 {{size}} 辅助程序文件，并关闭远程桌面开关。",
+    "uninstallHintGeneric": "卸载将停止插件并移除 {{size}} 插件文件。",
     "state": {
       "running": "正在内置显示器上运行",
       "runningGeneric": "正在本机运行",
       "starting": "正在启动…",
       "off": "已关闭",
       "notInstalled": "未安装",
-      "failed": "已停止"
+      "failed": "已停止",
+      "onDemand": "会话需要时自动启动"
     },
     "failure": {
       "crashedTitle": "因连续崩溃已自动停用",
-      "crashedBody": "该原生插件在 1 分钟内连续异常退出 3 次，Kettu 已自动将其停用并恢复系统通知兜底，不影响主程序使用。",
-      "protocolTitle": "本地 IPC 协议版本不匹配",
-      "protocolBody": "已安装的原生二进制与当前 Kettu 协议版本不一致，请重新安装以获取匹配版本。",
-      "missingTitle": "受管原生二进制缺失",
-      "missingBody": "磁盘上未找到该插件的可执行文件，重新安装即可恢复；在此期间系统通知照常生效。",
+      "crashedBody": "该插件在 1 分钟内连续异常退出 3 次，Kettu 已自动将其停用并恢复系统通知，不影响主程序使用。",
+      "protocolTitle": "插件版本不兼容",
+      "protocolBody": "已安装的插件版本与当前 Kettu 不兼容，请重新安装以获取匹配版本。",
+      "missingTitle": "插件文件缺失",
+      "missingBody": "磁盘上未找到该插件文件，重新安装即可恢复；在此期间系统通知照常生效。",
       "untrustedTitle": "签名或完整性校验未通过",
-      "untrustedBody": "该二进制未通过 Ed25519 签名或 SHA-256 哈希核验，Kettu 已严格拒绝执行。",
+      "untrustedBody": "该插件未通过签名或完整性校验，Kettu 已拒绝运行。",
       "installErrorTitle": "安装失败"
     },
+    "permissionsFallbackTitle": "仅限受控权限运行",
     "sections": {
       "settings": "设置",
       "where": "出现在哪",
-      "permissions": "原生进程与权限"
+      "permissions": "权限与安全"
     },
     "badge": {
       "active": "运行中",
@@ -1920,9 +1969,46 @@
       "automatic": "自动",
       "notarized": "Apple 公证",
       "sha256Verified": "SHA-256 已校验",
-      "builtin": "内建行为"
+      "builtin": "内建行为",
+      "highRisk": "高风险"
+    },
+    "remoteDesktop": {
+      "enableLabel": "允许已配对的主人设备控制此电脑",
+      "enableDesc": "开启后，同一账号下已配对的桌面、网页与移动设备可在 Kettu 运行期间查看或操控此屏幕。",
+      "enableLocalOnly": "出于安全限制，仅允许在该电脑本机开启远程桌面。",
+      "permissionsCardTitle": "macOS 系统权限",
+      "permissionsCardDesc": "请为独立的 Kettu Remote Desktop 辅助程序授予以下两项系统权限，以便采集屏幕并注入键鼠操作。",
+      "stepScreenTitle": "1. 屏幕录制",
+      "stepScreenDesc": "用于采集并硬件编码显示器画面。",
+      "stepAccessibilityTitle": "2. 辅助功能",
+      "stepAccessibilityDesc": "用于注入远端鼠标点击、滚轮与键盘输入。",
+      "permissionGranted": "已授权",
+      "permissionPending": "未授权",
+      "openSystemSettings": "打开系统设置",
+      "pollingHint": "正在自动检测权限状态，请在系统设置中勾选后稍候…",
+      "defaultQuality": "默认编码画质",
+      "defaultQualityDesc": "新会话默认采用的画质档位；连接后仍可在查看器顶部随时切换。",
+      "qualityOptions": {
+        "smooth": "流畅",
+        "auto": "自动",
+        "crisp": "高清",
+        "native": "原画"
+      },
+      "emergencyShortcut": "紧急断开快捷键",
+      "emergencyShortcutDesc": "任意界面按下即可立即断开所有远端桌面连接。",
+      "autoLock": "断开连接后自动锁屏",
+      "autoLockDesc": "当活跃的远程控制会话结束时自动锁定此电脑屏幕。",
+      "smartModifiers": "智能修饰键映射",
+      "smartModifiersDesc": "在 macOS 与 Windows/Linux 键盘之间自动适配主快捷键修饰键。"
     },
     "islandSettings": {
+      "cutoutStyle": "屏幕形态",
+      "cutoutStyleDesc": "默认自动识别贴顶刘海与新款 MacBook Pro 悬空药丸屏，也可按机型或个人偏好手动切换。",
+      "cutoutStyleOptions": {
+        "auto": "自动",
+        "notch": "刘海",
+        "pill": "药丸"
+      },
       "replaceNotifications": "运行中自动替代系统通知",
       "replaceNotificationsDesc": "灵动岛运行时不再重复弹出 macOS 系统通知横幅；关闭或卸载后自动恢复系统通知。",
       "remoteHosts": "包含已配对的远程主机",
@@ -1936,12 +2022,13 @@
       "stuckMinutes": "{{minutes}} 分钟"
     },
     "side": {
-      "runtimeTier": "运行档位",
-      "runtimeTierValue": "Tier 3 · 客户端原生插件",
+      "runtimeTier": "运行方式",
+      "runtimeTierValue": "客户端原生插件",
       "scope": "生效范围",
       "scopeValue": "本机（{{platform}}）",
       "publisher": "发布者",
       "version": "版本",
+      "versionIndependent": "v{{version}}（独立更新）",
       "versionSynced": "{{version}}（随 Kettu 同步）",
       "diskSize": "磁盘占用",
       "signing": "代码签名",
@@ -1951,14 +2038,19 @@
     },
     "remove": {
       "title": "卸载 {{name}}？",
-      "bodyIsland": "卸载会立即停止灵动岛进程，从本机彻底删除 {{size}} 原生二进制文件，并自动恢复 macOS 系统通知。",
-      "bodyGeneric": "卸载会立即停止 {{name}} 进程，并从本机彻底删除 {{size}} 原生二进制文件。",
+      "bodyIsland": "卸载会立即停止灵动岛、移除 {{size}} 插件文件，并自动恢复 macOS 系统通知。",
+      "bodyRemoteDesktop": "卸载会立即断开所有远端连接、移除 {{size}} 辅助程序与独立应用包，并自动关闭远程桌面开关。",
+      "bodyGeneric": "卸载会立即停止 {{name}} 并移除 {{size}} 插件文件。",
       "confirm": "确认卸载"
     },
     "toast": {
       "installed": "{{name}} 已安装并启用",
-      "uninstalled": "{{name}} 已卸载并清理本机二进制",
+      "uninstalled": "{{name}} 已卸载",
       "restarted": "{{name}} 已重启",
+      "updateFound": "发现 {{name}} 新版本 v{{version}}",
+      "upToDate": "{{name}} 已是当前兼容的最新版本",
+      "updated": "{{name}} 已更新至 v{{version}}",
+      "rolledBack": "{{name}} 已回退至 v{{version}}",
       "failed": "操作失败：{{error}}"
     }
   },
@@ -2020,6 +2112,8 @@
       "runs": "运行方式",
       "remoteServer": "远程服务器",
       "about": "简介",
+      "originalEnglish": "EN 原文",
+      "originalLanguageHint": "该条目暂未提供当前语言的简介译文，当前展示英文原文。",
       "beforeYouInstall": "安装前须知",
       "whatItNeeds": "所需条件",
       "sourceCode": "源代码",
@@ -2109,6 +2203,11 @@
       "empty": "各智能体中配置的能力均已导入到 Kettu。",
       "mcpMeta": "{{kind}} · 来自 {{sources}}",
       "skillMeta": "{{kind}} · 位于 {{folder}}",
+      "selectionToolbar": "选择操作",
+      "selectionSummary": "已选 {{selected}} / {{total}} 项",
+      "selectAll": "全选",
+      "deselectAll": "全不选",
+      "invertSelection": "反选",
       "selected": "已选 {{count}} 项",
       "advanced": "高级导入选项…",
       "confirm": "导入 {{count}} 项",
@@ -2156,9 +2255,9 @@
       "readyWithTools_other": "就绪 · {{count}} 个工具",
       "workflowMenu": "已在工作流菜单中可用",
       "builtIntoKettu": "Kettu 内置能力",
-      "builtInSummary": "制品、浏览器、会话与工作流 · 始终面向所有智能体开启",
-      "builtInSummaryWithSkills_one": "制品、浏览器、会话、工作流与 {{count}} 项内置技能 · 始终面向所有智能体开启",
-      "builtInSummaryWithSkills_other": "制品、浏览器、会话、工作流与 {{count}} 项内置技能 · 始终面向所有智能体开启"
+      "builtInSummary": "制品、浏览器、会话与工作流 · 内置 MCP 工具组与智能体可按需开关",
+      "builtInSummaryWithSkills_one": "制品、浏览器、会话、工作流与 {{count}} 项内置技能 · 工具组、技能与智能体可按需开关",
+      "builtInSummaryWithSkills_other": "制品、浏览器、会话、工作流与 {{count}} 项内置技能 · 工具组、技能与智能体可按需开关"
     },
     "mcpPage": {
       "lastUsed": "最近使用于 {{when}}",
@@ -2261,6 +2360,406 @@
       "kettuOfficialTagline": "来自 Kettu 官方团队的插件与工作流。",
       "publishingSince": "发布始于",
       "empty": "这位发布者还没有公开作品。"
+    }
+  },
+  "themes": {
+    "inUse": "使用中",
+    "use": "使用",
+    "installAndUse": "安装并使用",
+    "reinstall": "重新安装",
+    "openThemes": "打开主题",
+    "manageInstalled": "管理已安装主题",
+    "customizeMix": "混搭与管理",
+    "viewListing": "查看详情",
+    "openPlugin": "打开插件",
+    "installFromFile": "从文件安装…",
+    "installFileOption": "主题文件（.zip、.json）…",
+    "installFolderOption": "主题文件夹…",
+    "fromMarketplace": "市场",
+    "fromMarketplaceBy": "市场 · {{publisher}}",
+    "modesBoth": "浅色与深色",
+    "modeOnly": {
+      "light": "仅浅色",
+      "dark": "仅深色"
+    },
+    "whatItIncludes": "包含内容",
+    "cloudOffNote": "已关闭 Kettu 云服务。已安装的主题仍可正常使用，你也可以从本地文件或文件夹安装主题。",
+    "loadFailedMarker": "主题加载失败",
+    "loadFailedAttentionNote": "已回退到 Kettu 内置主题。请打开“主题”恢复或重新安装。",
+    "installFailed": "无法安装 {{name}}：{{reason}}。",
+    "contrastWarningTitle": "对比度不足提醒",
+    "contrastCountMode": "{{mode}}：有 {{count}} 组配色低于建议对比度",
+    "contrastBeforeDetail": "部分文字或控件配色低于建议对比度，可能不够清晰。",
+    "contrastWarningInstalled": "共有 {{count}} 组配色低于建议对比度，部分界面文字或控件可能较难看清。",
+    "contrastWarningSummary": "该主题有 {{count}} 组配色低于建议对比度，部分界面文字或控件可能较难看清。",
+    "facts": {
+      "modes": "外观模式",
+      "includes": "包含"
+    },
+    "parts": {
+      "colors": "配色",
+      "fonts": "字体",
+      "shape": "造型",
+      "type": "排版",
+      "density": "间距",
+      "components": "组件",
+      "background": "背景",
+      "icons": "文件图标",
+      "sounds": "提示音",
+      "code": "代码配色",
+      "css": "自定义 CSS"
+    },
+    "partDetails": {
+      "colors": "界面背景、文字、边框与强调色板。",
+      "fonts": "内置或打包的界面、正文、标题与代码字体。",
+      "shape": "圆角、边框、阴影与窗口样式。",
+      "type": "字号阶梯、行高与标题样式。",
+      "density": "面板与列表的留白与紧凑度。",
+      "components": "组件级视觉令牌。",
+      "background": "窗口、侧边栏、会话或输入框背景图。",
+      "icons": "文件树与标签页的自定义文件类型图标。",
+      "sounds": "自定义通知提示音效。",
+      "code": "代码块与差异视图的语法高亮配色。",
+      "css": "通过 Kettu 规则校验的附加样式表。"
+    },
+    "cssNote": {
+      "title": "包含自定义 CSS",
+      "description": "Kettu 会在安装前校验 theme.css，且自定义主题样式绝不会作用于权限确认框或恢复提示。"
+    },
+    "before": {
+      "checkedTitle": "写入前整包校验",
+      "checkedDetail": "安装前会逐一检查包内所有文件、资源与样式表。",
+      "protectedTitle": "恢复入口始终清晰可读",
+      "protectedDetail": "权限弹窗与恢复提示始终保留 Kettu 内置高对比度样式。",
+      "cssTitle": "包含自定义 CSS",
+      "cssDetail": "会在工作区中应用通过校验的 theme.css 规则。"
+    },
+    "toast": {
+      "installed": "已安装主题“{{name}}”",
+      "updated": "已更新主题“{{name}}”",
+      "reinstalled": "已重新安装主题"
+    },
+    "preview": {
+      "screenLabel": "预览界面",
+      "screens": {
+        "session": "会话",
+        "files": "文件与代码",
+        "settings": "设置",
+        "image": "预览图"
+      },
+      "mock": {
+        "explorer": "文件",
+        "settings": "设置",
+        "general": "通用",
+        "appearance": "外观",
+        "appearanceSub": "配色、表面与文字对比度",
+        "shortcuts": "快捷键",
+        "accent": "主要操作",
+        "accentSub": "按钮与选中高亮",
+        "apply": "应用",
+        "sessions": "会话",
+        "sessionOne": "设计评审",
+        "sessionTwo": "修复单元测试",
+        "sessionThree": "发布检查单",
+        "userMsg": "运行主题包校验的单元测试。",
+        "assistantMsg": "所有主题包校验均已通过，无错误。",
+        "askPlaceholder": "输入你的问题…"
+      }
+    },
+    "mix": {
+      "title": "混搭",
+      "description": "保留当前选用的主题，同时从其他已安装主题单独借用某个部分。",
+      "followTheme": "跟随主题",
+      "parts": {
+        "backgrounds": {
+          "title": "背景",
+          "description": "窗口、侧边栏、会话与输入框背景。"
+        },
+        "fileIcons": {
+          "title": "文件图标",
+          "description": "文件浏览器与标签页中的文件类型图标。"
+        },
+        "sounds": {
+          "title": "提示音",
+          "description": "通知提示音效。"
+        },
+        "code": {
+          "title": "代码配色",
+          "description": "代码块与文件预览中的语法高亮。"
+        }
+      }
+    },
+    "update": "更新",
+    "tweaks": {
+      "title": "微调主题",
+      "heading": "微调 {{name}}",
+      "subtitle": "微调按主题单独保存，不会改动主题包原文件；切换主题不会串用，换回来后自动恢复。",
+      "tweakedBadge": "已微调",
+      "saving": "保存中…",
+      "editModeLabel": "正在编辑的外观模式",
+      "modeLockedHint": "此主题仅提供{{mode}}模式。",
+      "clearTweaks": "清除微调",
+      "clearedToast": "已清除“{{name}}”的微调",
+      "saveAsTheme": "另存为主题",
+      "safeModePaused": "当前处于主题安全模式，退出安全模式后微调会立即生效。",
+      "livePreview": "实时预览",
+      "contrastOk": "所有检查的配色对比度均达标",
+      "darkenOverlay": "加深遮罩",
+      "darkenApplied": "已提高遮罩不透明度以恢复文字对比度",
+      "resetControl": "恢复为主题默认值",
+      "remove": "移除",
+      "chooseFile": "选择文件…",
+      "layersLabel": "主题层级",
+      "layers": {
+        "colors": "颜色",
+        "shape": "形状",
+        "type": "文字",
+        "density": "密度与动效",
+        "components": "组件",
+        "background": "背景与窗口",
+        "icons": "图标",
+        "sounds": "声音",
+        "code": "代码",
+        "css": "自定义 CSS"
+      },
+      "colors": {
+        "searchPlaceholder": "筛选颜色 token…",
+        "groups": {
+          "surfaces": "表面背景",
+          "text": "文字与图标",
+          "borders": "边框线条",
+          "accent": "强调色与控件",
+          "status": "状态语义",
+          "syntax": "语法与差异",
+          "terminal": "终端"
+        }
+      },
+      "shape": {
+        "radius": "圆角",
+        "borders": "描边粗细",
+        "blur": "毛玻璃模糊",
+        "shadows": "阴影与层次",
+        "shadowPresets": {
+          "none": "无",
+          "subtle": "柔和",
+          "medium": "中等",
+          "deep": "深邃"
+        }
+      },
+      "type": {
+        "baseSizeNote": "基础文字大小和代码字号属于个人偏好，保留在“设置 > 外观”中调整。",
+        "families": "字体族",
+        "followTheme": "跟随主题",
+        "roles": {
+          "ui": "界面字体",
+          "prose": "正文与回复",
+          "heading": "标题与问候",
+          "code": "代码字体"
+        },
+        "fontNames": {
+          "system": "系统默认",
+          "inter": "Inter",
+          "source-serif-4": "Source Serif 4",
+          "jetbrains-mono": "JetBrains Mono"
+        },
+        "customFonts": "自定义字体文件（.woff2、.ttf、.otf）",
+        "familyPlaceholder": "字体名称（可选）",
+        "addFontFile": "添加字体文件…",
+        "scale": "字号比例",
+        "rhythm": "行高、字间距与字重"
+      },
+      "density": {
+        "spacing": "行高与控件尺寸",
+        "motion": "动效",
+        "motionNote": "系统的“减少动态效果”与“设置 > 减少动态效果”始终优先于主题动效设置。",
+        "reduceMotion": "关闭主题动效"
+      },
+      "components": {
+        "groups": {
+          "messages": "消息",
+          "links": "链接",
+          "codeBlock": "代码块",
+          "composer": "输入框",
+          "sidebar": "侧边栏",
+          "tabs": "标签页",
+          "buttons": "按钮",
+          "switches": "开关",
+          "scrollbars": "滚动条",
+          "subagents": "子智能体",
+          "statusDots": "状态点"
+        }
+      },
+      "background": {
+        "regionsTitle": "区域背景",
+        "regions": {
+          "window": "窗口",
+          "sidebar": "侧边栏",
+          "thread": "对话区",
+          "composer": "输入框"
+        },
+        "mediaLabel": "图片、动图或循环短视频",
+        "none": "无",
+        "chooseMedia": "选择媒体文件…",
+        "fit": "铺放方式",
+        "fits": {
+          "cover": "铺满裁剪",
+          "contain": "完整显示",
+          "fill": "拉伸填充",
+          "tile": "平铺"
+        },
+        "position": "对齐位置",
+        "mediaOpacity": "背景不透明度",
+        "blur": "模糊半径",
+        "overlayColor": "遮罩颜色",
+        "overlayOpacity": "遮罩不透明度",
+        "contrastShortfall": "当前区域背景使文字对比度低于建议标准。",
+        "windowTitle": "窗口半透明",
+        "windowNote": "在 macOS 和 Windows 上启用系统材质，系统的“降低透明度”设置始终优先。",
+        "windowMaterial": "窗口材质",
+        "windowOpacity": "窗口不透明度",
+        "materials": {
+          "none": "不透明（无）",
+          "vibrancy": "毛玻璃（Vibrancy）",
+          "under-window": "窗口底材",
+          "sidebar": "侧边栏材质",
+          "hud": "HUD 材质",
+          "mica": "云母（Mica）",
+          "acrylic": "亚克力（Acrylic）"
+        }
+      },
+      "icons": {
+        "files": "文件图标",
+        "folders": "文件夹图标",
+        "ui": "界面图标覆盖",
+        "desktopTitle": "应用与菜单栏图标（需手动开启）",
+        "app": "应用图标",
+        "tray": "菜单栏 / 托盘图标",
+        "defaultIcon": "默认",
+        "fileKeyPlaceholder": "扩展名或文件名（如 rs、Dockerfile）",
+        "folderKeyPlaceholder": "文件夹名（如 tests、components）",
+        "uiKeyPlaceholder": "图标名（如 send、terminal、search）"
+      },
+      "sounds": {
+        "note": "自定义提示音支持 .wav、.mp3、.ogg、.m4a 和 .flac 文件。",
+        "defaultSound": "默认通知提示音",
+        "chooseAudio": "选择音频…",
+        "preview": "试听提示音",
+        "playFailed": "无法播放该音频文件。",
+        "scenarios": {
+          "approval": "权限与审批",
+          "turnEnded": "回复完成",
+          "bot": "Bot 消息",
+          "subtask": "子智能体完成",
+          "error": "出错提示"
+        }
+      },
+      "code": {
+        "syntaxTitle": "代码高亮配色",
+        "contrastLiftNote": "与代码块底色对比度低于 4.5:1 的语法颜色会自动提亮以保证可读性。",
+        "shikiPreset": "Shiki 代码主题",
+        "defaultTheme": "默认（Kettu）",
+        "textmateLabel": "TextMate JSON 配色",
+        "noTextmate": "未导入",
+        "importJson": "导入 .json…",
+        "terminalTitle": "终端光标",
+        "cursorStyle": "光标样式",
+        "cursors": {
+          "bar": "竖线",
+          "block": "方块",
+          "underline": "下划线"
+        }
+      },
+      "css": {
+        "note": "遵循与主题包一致的安全检查：禁止 @import、外部网址和文字注入，受保护弹窗始终隔离。",
+        "additiveNote": "会在该主题自带的 theme.css 之后生效，并遵循相同安全检查；受保护弹窗始终隔离。",
+        "placeholder": "/* 示例：\n[data-kettu-region=\"sidebar\"] {\n  backdrop-filter: blur(12px);\n}\n*/",
+        "valid": "CSS 校验通过",
+        "empty": "未添加自定义 CSS",
+        "apply": "应用 CSS",
+        "assetsTitle": "可用的主题包与微调资源",
+        "addImage": "添加图片…",
+        "addFont": "添加字体…",
+        "noAssets": "暂无图片或字体资源。可在上方添加后通过 url(\"assets/tweaks/...\") 引用。",
+        "copyUrl": "复制 url() 片段",
+        "copiedUrl": "已复制 url(\"{{asset}}\")"
+      },
+      "saveDialog": {
+        "title": "另存为主题",
+        "description": "将当前主题与微调合并导出为通过整包校验的第 2 版主题包，可直接分享或发布到 Marketplace。",
+        "nameLabel": "主题名称",
+        "nameInvalid": "请输入不超过 64 个字符的名称。",
+        "authorLabel": "作者",
+        "authorPlaceholder": "你的名字或账号",
+        "versionLabel": "版本号",
+        "versionInvalid": "请使用语义化版本号（如 1.0.0）。",
+        "licenseLabel": "许可证",
+        "descriptionLabel": "简介",
+        "descriptionPlaceholder": "用一句话介绍这个主题",
+        "formatLabel": "导出格式",
+        "formatHint": "主题文件夹可直接用于 Marketplace 发布；.zip 压缩包便于分享或从文件安装。",
+        "formatFolder": "主题文件夹",
+        "formatZip": "压缩包（.zip）",
+        "submit": "导出主题包",
+        "exportedToast": "已导出 {{name}}（共 {{count}} 个文件）"
+      }
+    },
+    "configure": "配置",
+    "configuredBadge": "已配置",
+    "optionsCount": "{{count}} 项主题选项",
+    "builtInDescription": "Kettu 默认外观，中性白与炭灰，贴近原生桌面质感。",
+    "home": {
+      "backToThemes": "主题",
+      "useTheme": "使用此主题",
+      "resetDefaults": "恢复主题默认",
+      "resetToast": "已恢复“{{name}}”的默认配置",
+      "legacyNotice": "此主题仍保留你在旧版微调器中修改过的 {{count}} 项高级样式，已继续生效。",
+      "clearLegacy": "清除旧微调",
+      "legacyClearedToast": "已清除“{{name}}”的旧版高级微调",
+      "optionsTitle": "主题选项",
+      "overridesTitle": "个性化覆盖",
+      "background": {
+        "title": "背景图",
+        "emptyDesc": "给窗口或对话区设置自己的背景图片或静音短视频。",
+        "activeDesc": "已覆盖当前主题的背景图，仅对本主题生效。",
+        "choose": "选择图片…",
+        "replace": "更换…",
+        "region": "显示区域",
+        "blur": "背景模糊",
+        "overlay": "遮罩颜色",
+        "overlayOpacity": "遮罩深度"
+      },
+      "readingFont": {
+        "title": "正文字体",
+        "desc": "覆盖对话与文档字体；字号仍在「设置 › 外观」中统一调节。"
+      },
+      "codeTheme": {
+        "title": "代码配色",
+        "desc": "覆盖{{mode}}模式下代码块与文件预览的语法高亮主题。"
+      },
+      "themeIcons": {
+        "title": "允许替换应用与菜单栏图标",
+        "desc": "此主题自带图标资源；关闭时沿用你在「设置 › 外观」中的选择。"
+      },
+      "customizeTitle": "深度定制与导出",
+      "agent": {
+        "title": "用 Agent 定制这个主题",
+        "desc": "用自然语言调整任意颜色、组件圆角或样式，自动生成并校验新的主题包。",
+        "action": "用 Agent 定制",
+        "prompt": "帮我基于「{{name}}」主题（id：{{id}}）定制一套新的 Kettu 第 2 版主题包。先向我确认想调整的视觉方向，并确保生成的 theme.json 与可选 theme.css 通过 Kettu 的主题包与对比度校验。"
+      },
+      "export": {
+        "title": "导出或编辑源文件",
+        "desc": "将当前配置另存为独立主题包（可直接发布到市场），或在本地文件夹中查看。",
+        "savePackage": "另存为主题包…"
+      },
+      "css": {
+        "title": "自定义 CSS",
+        "optional": "可选",
+        "filled": "已填写",
+        "desc": "面向高级用户的附加样式表，写入前自动校验，不作用于权限弹窗与恢复提示。",
+        "hint": "仅允许引用包内 assets/ 资源，禁止外链与 content 文本。",
+        "appliedToast": "自定义 CSS 校验通过并已生效"
+      }
     }
   }
 }

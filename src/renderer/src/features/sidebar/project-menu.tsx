@@ -1,4 +1,5 @@
 import {
+  Add01Icon,
   Archive01Icon,
   ArrowUpDownIcon,
   ComputerTerminal01Icon,
@@ -7,6 +8,7 @@ import {
   FolderMinusIcon,
   FolderOpenIcon,
   GitBranchIcon,
+  Layers01Icon,
   PencilEdit02Icon,
   PinIcon,
   PinOffIcon,
@@ -17,8 +19,10 @@ import {
   SESSION_SORT_MODES,
   type PinnedSessionSortMode,
   type Project,
+  type ProjectGroup,
   type SessionSortMode,
 } from '@shared/agent-host'
+import { PROJECT_SORT_MODES, type ProjectSortMode } from '@shared/project-sort'
 import { newSession } from '@renderer/app/actions'
 import {
   DropdownMenuGroup,
@@ -36,13 +40,17 @@ import { openHostSettingsItem } from '@renderer/features/settings/host-sections'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { openWorktreeSettings } from '@renderer/features/worktrees/worktree-settings-model'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import { fileManagerName, formatShortcut, isWeb } from '@renderer/lib/platform'
+import { fileManagerName, isWeb } from '@renderer/lib/platform'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { useGitStore } from '@renderer/stores/git'
 import { useHostsStore, useTerminalAllowed } from '@renderer/stores/hosts'
 import {
   canArchiveProject,
+  canManageProjectGroups,
   canSortProjectSessions,
+  hostProjectGroups,
   projectSessionSort,
+  useProjectsStore,
 } from '@renderer/stores/projects'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import {
@@ -76,19 +84,27 @@ function useProjectHostVersion(hostId: string | null): string | null {
 export function ProjectMenuItems({
   project,
   away,
+  finishedCount = 0,
   onEdit,
   onPin,
+  onAssignGroup,
+  onNewGroupForProject,
   onSortChange,
   onImport,
+  onArchiveFinished,
   onArchive,
   onRemove,
 }: {
   project: Project
   away: boolean
+  finishedCount?: number
   onEdit: () => void
   onPin: (pinned: boolean) => Promise<void>
+  onAssignGroup?: (groupId: string | null) => void
+  onNewGroupForProject?: () => void
   onSortChange?: (sort: SessionSortMode) => void
   onImport: () => void
+  onArchiveFinished?: () => void
   onArchive: () => void
   onRemove: () => void
 }) {
@@ -110,6 +126,10 @@ export function ProjectMenuItems({
   const worktreeSettings = hostSupportsWorktreeSettings(hostVersion)
   const pinned = project.pinnedAt != null
   const sortMode = projectSessionSort(project)
+  const allHostGroups = useProjectsStore((s) => s.projectGroups)
+  const hostGroups = hostProjectGroups(allHostGroups, hostId)
+  const canGroup =
+    Boolean(onAssignGroup || onNewGroupForProject) && canManageProjectGroups(allHostGroups, hostId)
 
   const groups = projectMenuGroups({
     revealable,
@@ -117,12 +137,15 @@ export function ProjectMenuItems({
     git,
     worktreeSettings,
     canPin: project.pinnedAt !== undefined,
+    canGroup,
     canSort: Boolean(onSortChange) && canSortProjectSessions(project),
+    finishedCount: onArchiveFinished ? finishedCount : 0,
     canArchive: canArchiveProject(project),
     gone,
     away,
   })
 
+  const newSessionShortcut = useFormattedShortcut('newSession')
   const renderItem = (item: ProjectMenuItem) => {
     const disabled = isProjectMenuItemDisabled(item, { gone, away })
     switch (item) {
@@ -131,7 +154,7 @@ export function ProjectMenuItems({
           <DropdownMenuItem key={item} disabled={disabled} onClick={() => newSession(project.path)}>
             <MenuGlyph icon={PencilEdit02Icon} />
             {t('project.menu.newSession')}
-            <DropdownMenuShortcut>{formatShortcut('Mod+N')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{newSessionShortcut}</DropdownMenuShortcut>
           </DropdownMenuItem>
         )
       case 'edit':
@@ -147,6 +170,17 @@ export function ProjectMenuItems({
             <MenuGlyph icon={pinned ? PinOffIcon : PinIcon} />
             {t(pinned ? 'project.menu.unpin' : 'project.menu.pin')}
           </DropdownMenuItem>
+        )
+      case 'group':
+        return (
+          <ProjectGroupSubMenu
+            key={item}
+            groups={hostGroups}
+            currentGroupId={project.groupId ?? null}
+            disabled={disabled}
+            onAssign={(groupId) => onAssignGroup?.(groupId)}
+            onCreateGroup={() => onNewGroupForProject?.()}
+          />
         )
       case 'sortBy':
         return (
@@ -195,6 +229,13 @@ export function ProjectMenuItems({
           >
             <MenuGlyph icon={GitBranchIcon} />
             {t('project.menu.worktreeSettings')}
+          </DropdownMenuItem>
+        )
+      case 'archiveFinished':
+        return (
+          <DropdownMenuItem key={item} disabled={disabled} onClick={onArchiveFinished}>
+            <MenuGlyph icon={Archive01Icon} />
+            {t('project.menu.archiveFinished', { count: finishedCount })}
           </DropdownMenuItem>
         )
       case 'showArchived':
@@ -246,23 +287,29 @@ export function NoProjectMenuItems({
   pinned,
   sortMode,
   canSort = false,
+  finishedCount = 0,
   away,
   onPin,
   onSortChange,
+  onArchiveFinished,
 }: {
   hostId: string | null
   pinned: boolean | undefined
   sortMode?: SessionSortMode
   canSort?: boolean
+  finishedCount?: number
   away: boolean
   onPin: (pinned: boolean) => Promise<void>
   onSortChange?: (sort: SessionSortMode) => void
+  onArchiveFinished?: () => void
 }) {
   const { t } = useTranslation('sidebar')
+  const newSessionShortcut = useFormattedShortcut('newSession')
   const groups = noProjectMenuGroups({
     local: hostId === null,
     canPin: pinned !== undefined,
     canSort: Boolean(onSortChange) && canSort,
+    finishedCount: onArchiveFinished ? finishedCount : 0,
     away,
   })
 
@@ -278,7 +325,7 @@ export function NoProjectMenuItems({
           >
             <MenuGlyph icon={PencilEdit02Icon} />
             {t('project.menu.newSession')}
-            <DropdownMenuShortcut>{formatShortcut('Mod+N')}</DropdownMenuShortcut>
+            <DropdownMenuShortcut>{newSessionShortcut}</DropdownMenuShortcut>
           </DropdownMenuItem>
         )
       case 'pin':
@@ -296,6 +343,13 @@ export function NoProjectMenuItems({
             disabled={disabled}
             onChange={(next) => onSortChange?.(next)}
           />
+        )
+      case 'archiveFinished':
+        return (
+          <DropdownMenuItem key={item} disabled={disabled} onClick={onArchiveFinished}>
+            <MenuGlyph icon={Archive01Icon} />
+            {t('project.menu.archiveFinished', { count: finishedCount })}
+          </DropdownMenuItem>
         )
       case 'showArchived':
         return (
@@ -320,6 +374,62 @@ export function NoProjectMenuItems({
         </DropdownMenuGroup>
       ))}
     </>
+  )
+}
+
+/** Submenu for moving a project into an existing group, creating a new group, or ungrouping it. */
+function ProjectGroupSubMenu({
+  groups,
+  currentGroupId,
+  disabled,
+  onAssign,
+  onCreateGroup,
+}: {
+  groups: readonly ProjectGroup[]
+  currentGroupId: string | null
+  disabled: boolean
+  onAssign: (groupId: string | null) => void
+  onCreateGroup: () => void
+}) {
+  const { t } = useTranslation('sidebar')
+  const inValidGroup =
+    currentGroupId !== null && groups.some((group) => group.id === currentGroupId)
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger disabled={disabled}>
+        <MenuGlyph icon={Layers01Icon} />
+        {t('project.menu.moveToGroup')}
+      </DropdownMenuSubTrigger>
+      <DropdownMenuSubContent>
+        {groups.length > 0 && (
+          <>
+            <DropdownMenuRadioGroup
+              value={inValidGroup ? currentGroupId : ''}
+              onValueChange={(next) => {
+                if (next && next !== currentGroupId) onAssign(next)
+              }}
+            >
+              {groups.map((group) => (
+                <DropdownMenuRadioItem key={group.id} value={group.id}>
+                  <span className="truncate">{group.name}</span>
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+            <DropdownMenuSeparator />
+          </>
+        )}
+        {inValidGroup && (
+          <DropdownMenuItem onClick={() => onAssign(null)}>
+            <MenuGlyph icon={FolderMinusIcon} />
+            {t('project.menu.removeFromGroup')}
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem onClick={onCreateGroup}>
+          <MenuGlyph icon={Add01Icon} />
+          {t('project.menu.newGroup')}
+        </DropdownMenuItem>
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
   )
 }
 
@@ -360,14 +470,17 @@ function SessionSortSubMenu({
 export function PinnedSortMenuItems({
   value,
   onChange,
+  label,
 }: {
   value: PinnedSessionSortMode
   onChange: (next: PinnedSessionSortMode) => void
+  /** The group's title, where the menu holds more than this choice. */
+  label?: string
 }) {
   const { t } = useTranslation('sidebar')
   return (
     <DropdownMenuGroup>
-      <DropdownMenuLabel>{t('project.menu.sortBy')}</DropdownMenuLabel>
+      <DropdownMenuLabel>{label ?? t('project.menu.sortBy')}</DropdownMenuLabel>
       <DropdownMenuRadioGroup
         value={value}
         onValueChange={(next) => onChange(next as PinnedSessionSortMode)}
@@ -375,6 +488,32 @@ export function PinnedSortMenuItems({
         {PINNED_SESSION_SORT_MODES.map((mode) => (
           <DropdownMenuRadioItem key={mode} value={mode}>
             {t(`sort.${mode}`)}
+          </DropdownMenuRadioItem>
+        ))}
+      </DropdownMenuRadioGroup>
+    </DropdownMenuGroup>
+  )
+}
+
+/** Direct single-level radio menu for choosing how the sidebar sorts projects and No project. */
+export function ProjectSortMenuItems({
+  value,
+  onChange,
+}: {
+  value: ProjectSortMode
+  onChange: (next: ProjectSortMode) => void
+}) {
+  const { t } = useTranslation('sidebar')
+  return (
+    <DropdownMenuGroup>
+      <DropdownMenuLabel>{t('projectSort.label')}</DropdownMenuLabel>
+      <DropdownMenuRadioGroup
+        value={value}
+        onValueChange={(next) => onChange(next as ProjectSortMode)}
+      >
+        {PROJECT_SORT_MODES.map((mode) => (
+          <DropdownMenuRadioItem key={mode} value={mode}>
+            {t(`projectSort.${mode}`)}
           </DropdownMenuRadioItem>
         ))}
       </DropdownMenuRadioGroup>

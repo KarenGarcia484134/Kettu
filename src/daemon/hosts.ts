@@ -1,4 +1,15 @@
 import type { McpInstallEntry } from '@shared/mcp-discovery'
+import type { ConfigSyncOnlinePeer } from '@shared/config-sync'
+import type {
+  HostSyncApplyRequest,
+  HostSyncApplyResult,
+  HostSyncSnapshot,
+} from '@shared/config-sync-bridge'
+import type {
+  PluginSyncBackendAnswer,
+  PluginSyncBackendCall,
+  PluginSyncBackendInfo,
+} from '@shared/plugin-sync'
 // The daemon's side of the hosts, as main's AgentHost, TerminalHost and RemoteHost are the app's:
 // their init, what they ask of main, and what is left after a crash. The daemon has no windows,
 // notifications, tray or browser, so what serves those is not answered; remote access is always on,
@@ -11,6 +22,8 @@ import type { ExternalMcpStatus } from '@shared/external-mcp'
 import type { HostBridgeAnswer, HostBridgeCall } from '@shared/host-dispatch'
 import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
 import type { TerminalCall } from '@shared/terminal-agent'
+import { statfs } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import type {
   AdminAnswer,
@@ -28,8 +41,12 @@ import type {
   RelayInit,
   RemoteHostStatus,
   RemoteHostToMain,
+  RemoteSyncHandoffConfirmPrompt,
+  RemoteSyncHandoffResult,
+  RemoteSyncPeerNotificationWire,
   SettingsCallAnswer,
   TerminalHostToMain,
+  ThemeCallAnswer,
 } from '@shared/host-control'
 import { pushedAttention } from '@shared/attention'
 import { mcpBridgeFile } from '@shared/mcp-bridge'
@@ -59,6 +76,7 @@ import {
   parseHostStatus,
   type ClientRelayNodes,
   type HostPairingState,
+  type HostRelayRoute,
   type HostStatus as KnownHostStatus,
   type SshAddress,
 } from '@shared/remote/hosts'
@@ -68,14 +86,31 @@ import { relayReport, type RelayReport, type RemoteStatus } from '@shared/remote
 import { accessKeyEnd, relayChoiceInit } from '@shared/remote/own-relay'
 import type { MarketAccount, MarketCall, MarketCallAnswer } from '@shared/market-publish'
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
-import type { DirectSettings, SettingsFile } from '@shared/settings'
-import type { SshAuditRecord, SshSecretsPush, SshVaultSnapshot } from '@shared/ssh-vault'
+import type { HostInboxStatus, InboxRecentItem } from '@shared/remote/inbox'
+import type {
+  ActiveUserForwardTunnel,
+  DiscoveredLoopbackPort,
+  UserForwardsStatus,
+} from '@shared/remote/user-forwards'
+import {
+  DEFAULT_INBOX_DIR_NAME,
+  type DirectSettings,
+  type RemoteInboxSettings,
+  type SettingsFile,
+} from '@shared/settings'
+import type {
+  SshAuditRecord,
+  SshSecretsPush,
+  SshTestResult,
+  SshVaultSnapshot,
+} from '@shared/ssh-vault'
 import { processControl, stopTrees, type ProcessId } from '../agent-host/process-tree'
 import { readOsSystemProxy } from '../agent-host/proxy-resolve'
 import { botRemoteSessionUpdateEvent, handleBotRemoteCall } from '../main/bot-remote-dispatch'
 import { handleHostBridgeCall } from '../main/host-bridge'
 import { t } from '../main/i18n'
 import { createLogger } from '../main/log'
+import { protocolBridgeFailure } from '../main/native-plugins/protocol-bridge'
 import { marketCallOf } from '../main/market-api'
 import type { MarketKeysPush } from '../main/market-keys'
 import {
@@ -84,6 +119,12 @@ import {
   terminalSettings,
   type SettingsSection,
 } from '../main/settings-schema'
+import {
+  OWN_RELAY_ON_DEMAND_PROBE_WAIT_MS,
+  OwnRelayCapabilities,
+  resolveBotWebhookRoute,
+  sameRelayFeatureList,
+} from '../main/webhook-route'
 import { ControlError, type DeviceSummary, type HostName, type HostStatus } from './control'
 import { DaemonHostPool } from './host-pool'
 import { PluginHost } from './plugin-host'
@@ -178,6 +219,8 @@ export interface HostsOptions {
   sshSecrets?(): SshSecretsPush
   /** Appends an SSH audit record emitted by agent-host to the host-local audit log. */
   onSshAudit?(record: SshAuditRecord): void
+  /** Persists Managed SSH probe results emitted by agent-host into ssh-servers.json. */
+  onSshProbeResults?(results: SshTestResult[]): void
   /** The agent host asks to keep or clear a server's OAuth sign-in, checked against the settings. */
   marketOAuth?(serverId: unknown, state: unknown): void
   /** 可选：宿主外部浏览器打开回调；无头 daemon 默认不提供并返回 false。 */
@@ -188,6 +231,10 @@ export interface HostsOptions {
   marketCall?(call: MarketCall): Promise<MarketCallAnswer>
   /** An agent's settings tool reads or changes the daemon's settings. */
   settingsCall?(call: unknown): SettingsCallAnswer
+  /** An agent's extension tools list, install, or undo themes via the daemon's ThemeStore. */
+  themeCall?(call: unknown): Promise<ThemeCallAnswer>
+  /** The installed protocol converter's binary, downloaded first when missing. */
+  ensureProtocolBridge?(onProgress: (percent: number) => void): Promise<string>
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
   installMcp?(entries: McpInstallEntry[]): Promise<string | null>
   /** Makes the key store's backup key if it has none: null once it is there, else why not. */
@@ -245,6 +292,16 @@ export interface HostsOptions {
   deviceJoined?(device: JoinedDevice, via: JoinedVia): void
   /** An official relay refused the active credential (4401); parent refreshes if still current. */
   relayUnauthorized?(token: string): void
+  /** 同账号已配对主机经 Noise 推送的配置同步增量通知。 */
+  syncPeerNotified?(notification: RemoteSyncPeerNotificationWire): void
+  /** 入站同步主密钥转交确认请求（高信任开启时自动放行）。 */
+  syncHandoffConfirm?(prompt: RemoteSyncHandoffConfirmPrompt): void
+  /** agent-host 已启用第三方同步后端插件列表发生变化。 */
+  pluginSyncBackendsChanged?(): void
+  /** 自建中继特性能力列表探测或更新完成。 */
+  ownRelayCapsChanged?(): void
+  /** 可选自定义自建中继能力探测缓存（主要用于单测注入无网络探针）。 */
+  ownRelayCaps?: OwnRelayCapabilities
 }
 
 type AnyHost = ForkedHost<unknown, { type: string }>
@@ -257,6 +314,7 @@ export class Hosts {
   private readonly pluginHost: PluginHost
   private readonly hostPool: DaemonHostPool
   private remoteHosts: KnownHostStatus[] = []
+  private remoteHostsReady = false
   private relayNodesState: ClientRelayNodes | undefined = undefined
   private readonly hostsListeners = new Set<() => void>()
   private readonly hostPairings = new Map<number, (pairing: HostPairingState) => void>()
@@ -285,13 +343,20 @@ export class Hosts {
   private sentDirect: string | null = null
   /** Whether devices may use the terminal, as the remote host was last told. */
   private sentTerminal: boolean | null = null
+  private sentAllowUserForwards: boolean | null = null
+  private sentAllowLanForwards: boolean | null = null
+  private sentInbox: string | null = null
+  private activeUserForwards: ActiveUserForwardTunnel[] = []
+  private recentInboxItems: InboxRecentItem[] = []
+  private readonly forwardsListeners = new Set<(status: UserForwardsStatus) => void>()
+  private readonly inboxListeners = new Set<(status: HostInboxStatus) => void>()
   private sentHostName: string | null = null
   private readonly requests = new Map<number, (message: RemoteHostToMain | null) => void>()
   private nextRequest = 1
   /** The discovery request the owner is asked about now. */
   private discoveryRequest: DiscoveryRequestEvent | null = null
-  /** The request the owner said add to, which waits for its device to confirm the code. */
-  private ownerAdded: number | null = null
+  /** The request the owner said add to (and under what name), waiting for its device to confirm. */
+  private ownerAdded: { requestId: number; name: string } | null = null
   private readonly settings: () => SettingsFile
   private readonly statusListeners = new Set<() => void>()
   private readonly attentionListeners = new Set<(message: Attention) => void>()
@@ -317,8 +382,31 @@ export class Hosts {
   /** 最近一次从 agent-host 同步的已启用插件权限与标题，remote-host 重启后自动重放。 */
   private pluginPermissions: Record<string, string[]> = {}
   private pluginTitles: Record<string, string> = {}
+  private pluginSyncBackends: PluginSyncBackendInfo[] = []
+  private readonly syncSnapshotRequests = new Map<
+    number,
+    (snapshot: HostSyncSnapshot | null) => void
+  >()
+  private nextSyncSnapshotId = 1
+  private readonly syncApplyRequests = new Map<
+    number,
+    (result: HostSyncApplyResult | null) => void
+  >()
+  private nextSyncApplyId = 1
+  private readonly syncBackendRequests = new Map<
+    number,
+    (answer: PluginSyncBackendAnswer) => void
+  >()
+  private nextSyncBackendId = 1
+  private readonly rebuildSearchRequests = new Map<
+    number,
+    (result: { ok: boolean; error?: string }) => void
+  >()
+  private nextRebuildSearchId = 1
+  private readonly ownRelayCaps: OwnRelayCapabilities
 
   constructor(private readonly options: HostsOptions) {
+    this.ownRelayCaps = options.ownRelayCaps ?? new OwnRelayCapabilities()
     this.settings = options.settings
     this.privateKey = options.privateKey
     this.relayKey = options.relayKey
@@ -353,7 +441,7 @@ export class Hosts {
           mcpBridgeFile(process.platform),
         ),
         mcpCommandPath: path.join(options.bundleDir, '..', 'bin', 'kettu'),
-        settings: hostSettings(options.settings(), options.systemLocale),
+        settings: this.buildHostSettings(options.settings()),
         socketPath: socketPath ?? undefined,
         userAgent: daemonUserAgent(options.version, process.platform, process.arch),
         accountId: options.accountId?.() ?? null,
@@ -514,11 +602,19 @@ export class Hosts {
               event: { kind: 'session_update', hostId, summary },
             })
           }
-        } else if (typed?.type === 'session.removed' && this.wantsHostBridgeEvents) {
-          this.agent.post({
-            type: 'host:bridge-event',
-            event: { kind: 'session_removed', hostId, sessionId: typed.sessionId },
-          })
+        } else if (typed?.type === 'session.removed') {
+          if (this.wantsBotRemoteEvents) {
+            this.agent.post({
+              type: 'host:bot-remote-event',
+              event: { kind: 'session_removed', hostId, sessionId: typed.sessionId },
+            })
+          }
+          if (this.wantsHostBridgeEvents) {
+            this.agent.post({
+              type: 'host:bridge-event',
+              event: { kind: 'session_removed', hostId, sessionId: typed.sessionId },
+            })
+          }
         }
       },
     })
@@ -544,6 +640,9 @@ export class Hosts {
         // out/web, beside the daemon's build in out/daemon.
         webRoot: path.join(options.bundleDir, '../web'),
         terminal: this.initTerminal(),
+        allowUserForwards: this.initAllowUserForwards(),
+        allowLanForwards: this.initAllowLanForwards(),
+        inbox: this.initInbox(),
         // The agent host's socket outlives its restarts, so a device's session finds it again.
         agentHostSocket: this.agent.socketPath ?? undefined,
         ...(this.options.deviceKey
@@ -589,6 +688,7 @@ export class Hosts {
             own: this.relayNodesState.own.map((node) => ({ ...node, inUse: false })),
           }
         }
+        this.remoteHostsReady = false
         this.setRemoteHosts([])
         this.voidCodes()
         this.failHostPairings('unreachable')
@@ -605,6 +705,8 @@ export class Hosts {
 
   /** Starts the agent host and outbound host pool, then the remote host; the terminal host waits. */
   start(): void {
+    // 启动阶段立即探测自建中继能力，使 Bot Webhook 与云同步自建后端在守护进程重启后自动就绪。
+    void this.refreshOwnRelayCapabilities()
     const poolReady = this.options.deviceKey
       ? this.hostPool.start().catch((error: unknown) => {
           log.error(
@@ -701,6 +803,245 @@ export class Hosts {
     }
   }
 
+  /** Seeds self-hosted relay capabilities after `checkOwnRelay` succeeds. */
+  seedOwnRelayFeatures(
+    url: string,
+    pin: string | null,
+    features: readonly string[] | undefined,
+  ): void {
+    this.ownRelayCaps.seed(url, pin, features)
+    this.pushAgentSettings()
+    this.options.ownRelayCapsChanged?.()
+  }
+
+  /** 读取已探测缓存的自建中继特性列表（用于判断 `sync` 与 `webhooks` 支持）。 */
+  ownRelayFeatures(url: string, pin: string | null): readonly string[] | null {
+    return this.ownRelayCaps.peek(url, pin)
+  }
+
+  /** 按需幂等探测自建中继能力（缓存有效直接返回；超时先返回，后台完成后再推送更新）。 */
+  async ensureOwnRelayCapabilities(
+    waitMs = OWN_RELAY_ON_DEMAND_PROBE_WAIT_MS,
+  ): Promise<readonly string[] | null> {
+    const file = this.settings()
+    const own = file.remote.ownRelay
+    if (!file.remote.ownRelayEnabled || !own?.url || !this.options.accessKey()) return null
+    const before = this.ownRelayCaps.peek(own.url, own.pin)
+    return this.ownRelayCaps.ensureWithin(own.url, own.pin, waitMs, (features, timedOut) => {
+      if (!sameRelayFeatureList(before, features)) {
+        this.pushAgentSettings()
+        if (timedOut) {
+          this.options.ownRelayCapsChanged?.()
+        }
+      }
+    })
+  }
+
+  /** 订阅出向已配对主机列表在线状态变化，供云同步感知在线对端设备。 */
+  onHostsChanged(listener: () => void): () => void {
+    this.hostsListeners.add(listener)
+    return () => this.hostsListeners.delete(listener)
+  }
+
+  /** 返回当前在线的已配对对端主机列表，供云同步热推与主密钥交接使用。 */
+  onlinePeers(): ConfigSyncOnlinePeer[] {
+    return this.remoteHosts
+      .filter((host) => !host.removed && host.connection.state === 'online')
+      .map((host) => ({
+        hostId: host.id,
+        name: hostDisplayName(host),
+        platform: host.platform,
+      }))
+  }
+
+  /** 向 agent-host 请求读取托管同步域快照；未就绪或超时时返回 null 优雅降级。 */
+  readConfigSyncSnapshot(timeoutMs = 15_000): Promise<HostSyncSnapshot | null> {
+    if (this.agent.state !== 'ready') return Promise.resolve(null)
+    const requestId = this.nextSyncSnapshotId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncSnapshotRequests.delete(requestId)
+        resolve(null)
+      }, timeoutMs)
+      this.syncSnapshotRequests.set(requestId, (snapshot) => {
+        clearTimeout(timer)
+        resolve(snapshot)
+      })
+      if (!this.agent.post({ type: 'host:sync-snapshot-request', requestId })) {
+        this.syncSnapshotRequests.get(requestId)?.(null)
+        this.syncSnapshotRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** 将远端云同步变更下发至 agent-host 真实存储落盘；未就绪或超时返回 null。 */
+  applyConfigSyncChanges(
+    request: HostSyncApplyRequest,
+    timeoutMs = 30_000,
+  ): Promise<HostSyncApplyResult | null> {
+    if (this.agent.state !== 'ready') return Promise.resolve(null)
+    const requestId = this.nextSyncApplyId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncApplyRequests.delete(requestId)
+        resolve(null)
+      }, timeoutMs)
+      this.syncApplyRequests.set(requestId, (result) => {
+        clearTimeout(timer)
+        resolve(result)
+      })
+      if (!this.agent.post({ type: 'host:sync-apply-request', requestId, request })) {
+        this.syncApplyRequests.get(requestId)?.(null)
+        this.syncApplyRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** 返回当前已启用插件声明的第三方同步后端列表副本。 */
+  listPluginSyncBackends(): PluginSyncBackendInfo[] {
+    return this.pluginSyncBackends.map((item) => ({ ...item }))
+  }
+
+  /** Asks agent-host to rebuild and compact search.db online without modifying threads.db. */
+  rebuildSearchIndex(timeoutMs = 120_000): Promise<void> {
+    if (this.agent.state !== 'ready') {
+      return Promise.reject(new Error('Agent host is not ready'))
+    }
+    const requestId = this.nextRebuildSearchId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.rebuildSearchRequests.delete(requestId)
+        reject(new Error(`Search index rebuild timed out after ${timeoutMs} ms`))
+      }, timeoutMs)
+      this.rebuildSearchRequests.set(requestId, (result) => {
+        clearTimeout(timer)
+        if (result.ok) resolve()
+        else reject(new Error(result.error ?? 'Failed to rebuild search index'))
+      })
+      if (!this.agent.post({ type: 'host:storage-rebuild-search-request', requestId })) {
+        this.rebuildSearchRequests.get(requestId)?.({
+          ok: false,
+          error: 'Agent host is not ready',
+        })
+        this.rebuildSearchRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** 经 agent-host 调用指定第三方同步后端插件的 `sync.*` 事件处理器。 */
+  invokePluginSyncBackend(
+    call: PluginSyncBackendCall,
+    timeoutMs = 30_000,
+  ): Promise<PluginSyncBackendAnswer> {
+    if (this.agent.state !== 'ready') {
+      return Promise.resolve({
+        ok: false,
+        code: 'unavailable',
+        message: 'Agent host is not ready',
+      })
+    }
+    const requestId = this.nextSyncBackendId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.syncBackendRequests.delete(requestId)
+        resolve({ ok: false, code: 'timeout', message: 'Sync backend plugin call timed out' })
+      }, timeoutMs)
+      this.syncBackendRequests.set(requestId, (answer) => {
+        clearTimeout(timer)
+        resolve(answer)
+      })
+      if (!this.agent.post({ type: 'host:sync-backend-call', requestId, call })) {
+        this.syncBackendRequests.get(requestId)?.({
+          ok: false,
+          code: 'unavailable',
+          message: 'Agent host is not ready',
+        })
+        this.syncBackendRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** 经 remote-host 向在线配对主机热推配置同步增量通知。 */
+  sendSyncPeerNotification(notification: RemoteSyncPeerNotificationWire): boolean {
+    return this.remote.post({ type: 'remote-host:sync-notify', notification })
+  }
+
+  /** 经 remote-host 向指定在线配对主机发起 Noise 通道同步主密钥交接请求。 */
+  async requestSyncKeyHandoff(params: {
+    hostId: string
+    accountId: string
+    targetDeviceId: string
+    nonce: string
+    ttlMs?: number
+  }): Promise<RemoteSyncHandoffResult> {
+    const answer = await this.request(
+      (requestId) => ({
+        type: 'remote-host:sync-handoff-request',
+        requestId,
+        hostId: params.hostId,
+        accountId: params.accountId,
+        targetDeviceId: params.targetDeviceId,
+        nonce: params.nonce,
+        ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      }),
+      (params.ttlMs ?? 60_000) + 5_000,
+    )
+    if (answer?.type !== 'remote-host:sync-handoff-result') {
+      return { ok: false, code: 'timeout', message: 'Key handoff request timed out' }
+    }
+    return answer.result
+  }
+
+  /** 应答入站同步主密钥交接确认（高信任自动批准或人工确认）。 */
+  answerSyncKeyHandoffConfirm(
+    confirmId: number,
+    approved: boolean,
+    masterKeyBase64?: string,
+  ): boolean {
+    return this.remote.post({
+      type: 'remote-host:sync-handoff-confirm-answer',
+      confirmId,
+      approved,
+      ...(approved && masterKeyBase64 ? { masterKeyBase64 } : {}),
+    })
+  }
+
+  private buildHostSettings(file: SettingsFile = this.settings()) {
+    const own = file.remote.ownRelay
+    const resolved = resolveBotWebhookRoute({
+      cloudEnabled: true,
+      signedIn: this.options.signedIn(),
+      officialRelayEnabled: file.remote.relay,
+      officialAccessToken: null,
+      ownRelayEnabled: file.remote.ownRelayEnabled,
+      ownRelay: own,
+      ownRelayKey: this.options.accessKey(),
+      ownRelayFeatures: own ? this.ownRelayCaps.peek(own.url, own.pin) : null,
+    })
+    return {
+      ...hostSettings(file, this.options.systemLocale),
+      webhookRoute: resolved.info,
+    }
+  }
+
+  private pushAgentSettings(file: SettingsFile = this.settings()): void {
+    this.agent.post({
+      type: 'host:settings',
+      settings: this.buildHostSettings(file),
+    })
+  }
+
+  private refreshOwnRelayCapabilities(): Promise<readonly string[] | null> {
+    const file = this.settings()
+    const own = file.remote.ownRelay
+    if (!file.remote.ownRelayEnabled || !own) return Promise.resolve(null)
+    return this.ownRelayCaps.ensure(own.url, own.pin).then((features) => {
+      this.pushAgentSettings()
+      this.options.ownRelayCapsChanged?.()
+      return features
+    })
+  }
+
   /** Tells the remote host when the relay to use changed; each start reads it. */
   relayChanged(): void {
     const relay = this.relayInit()
@@ -716,6 +1057,13 @@ export class Hosts {
       ) {
         this.sentRelay = sent
       }
+    }
+    this.pushAgentSettings()
+    const { ownRelayEnabled, ownRelay } = this.settings().remote
+    if (ownRelayEnabled && ownRelay) {
+      void this.refreshOwnRelayCapabilities()
+    } else {
+      this.options.ownRelayCapsChanged?.()
     }
     this.directChanged()
     for (const listener of [...this.statusListeners]) listener()
@@ -744,6 +1092,7 @@ export class Hosts {
     if (account === this.account) return
     this.account = account
     this.agent.post({ type: 'host:account', accountId: account })
+    this.pushAgentSettings()
     this.remote.post({ type: 'remote-host:account', account })
   }
 
@@ -791,10 +1140,84 @@ export class Hosts {
     return () => this.attentionListeners.delete(listener)
   }
 
-  /** Renames a device, which its sessions hear; false when it is not paired or not running. */
-  renameDevice(id: string, name: string): boolean {
+  /** Calls `listener` whenever active user forwards or switch state changes. */
+  onForwardsChanged(listener: (status: UserForwardsStatus) => void): () => void {
+    this.forwardsListeners.add(listener)
+    return () => this.forwardsListeners.delete(listener)
+  }
+
+  /** Calls `listener` whenever host inbox status or recent items change. */
+  onInboxChanged(listener: (status: HostInboxStatus) => void): () => void {
+    this.inboxListeners.add(listener)
+    return () => this.inboxListeners.delete(listener)
+  }
+
+  userForwardsStatus(): UserForwardsStatus {
+    return {
+      enabled: this.settings().remote.allowUserForwards,
+      activeTunnels: [...this.activeUserForwards],
+    }
+  }
+
+  disconnectAllUserForwards(): UserForwardsStatus {
+    this.remote.post({ type: 'remote-host:user-forwards-drop' })
+    if (this.activeUserForwards.length > 0) {
+      this.activeUserForwards = []
+      this.emitForwardsChanged()
+    }
+    return this.userForwardsStatus()
+  }
+
+  async listListeningPorts(): Promise<DiscoveredLoopbackPort[]> {
+    const reply = await this.request(
+      (requestId) => ({ type: 'remote-host:list-ports', requestId }),
+      5_000,
+    )
+    if (reply?.type !== 'remote-host:ports-list' || !Array.isArray(reply.ports)) return []
+    return reply.ports
+  }
+
+  async inboxStatus(): Promise<HostInboxStatus> {
+    const inbox = this.settings().remote.inbox
+    const defaultDir = path.join(os.homedir(), 'Downloads', DEFAULT_INBOX_DIR_NAME)
+    const customDir = inbox.dir?.trim() || null
+    const resolvedDir = customDir ?? defaultDir
+    let freeBytes: number | null = null
+    let probe = resolvedDir
+    for (let depth = 0; depth < 8; depth += 1) {
+      try {
+        const stats = await statfs(probe)
+        const avail = Number(stats.bavail) * Number(stats.bsize)
+        freeBytes = Number.isFinite(avail) && avail >= 0 ? Math.floor(avail) : null
+        break
+      } catch {
+        const parent = path.dirname(probe)
+        if (parent === probe) break
+        probe = parent
+      }
+    }
+    return {
+      resolvedDir,
+      defaultDir,
+      isCustomDir: customDir !== null,
+      freeBytes,
+      requireConfirm: inbox.requireConfirm,
+      minFreeBytes: inbox.minFreeBytes,
+      activeTransfers: 0,
+      recent: [...this.recentInboxItems],
+    }
+  }
+
+  /** Renames a device, settled once persisted and reported; false when unknown or not running. */
+  async renameDevice(id: string, name: string): Promise<boolean> {
     if (!this.remoteStatus?.devices.some((device) => device.id === id)) return false
-    return this.remote.post({ type: 'remote-host:rename-device', id, name })
+    const answer = await this.request((requestId) => ({
+      type: 'remote-host:rename-device',
+      requestId,
+      id,
+      name,
+    }))
+    return answer?.type === 'remote-host:device-renamed' && answer.renamed === true
   }
 
   /**
@@ -881,19 +1304,35 @@ export class Hosts {
     })
   }
 
-  /** Busy foreground terminals on the terminal host, or none when unavailable or silent. */
-  busyTerminals(timeoutMs: number): Promise<BusyTerminal[]> {
-    if (this.terminal.state !== 'ready') return Promise.resolve([])
+  /** Busy foreground terminals and shell background children on the terminal host. */
+  busyTerminals(timeoutMs: number, excludePids?: readonly number[]): Promise<BusyTerminal[]> {
+    return this.busyTerminalsChecked(timeoutMs, excludePids).then((result) => result.terminals)
+  }
+
+  /** 查询终端宿主上的活跃终端与后台子进程，并标明终端宿主是否已就绪应答（便于 cgroup 扫描去重）。 */
+  busyTerminalsChecked(
+    timeoutMs: number,
+    excludePids?: readonly number[],
+  ): Promise<{ terminals: BusyTerminal[]; covered: boolean }> {
+    if (this.terminal.state !== 'ready') return Promise.resolve({ terminals: [], covered: false })
     const requestId = this.nextTerminalBusy++
     return new Promise((resolve) => {
-      const done = (terminals: BusyTerminal[]): void => {
+      const done = (terminals: BusyTerminal[], covered: boolean): void => {
         clearTimeout(timer)
         this.terminalBusyRequests.delete(requestId)
-        resolve(terminals)
+        resolve({ terminals, covered })
       }
-      const timer = setTimeout(() => done([]), timeoutMs)
-      this.terminalBusyRequests.set(requestId, done)
-      if (!this.terminal.post({ type: 'terminal-host:busy-request', requestId })) done([])
+      const timer = setTimeout(() => done([], false), timeoutMs)
+      this.terminalBusyRequests.set(requestId, (terminals) => done(terminals, true))
+      const payload =
+        excludePids && excludePids.length > 0
+          ? {
+              type: 'terminal-host:busy-request' as const,
+              requestId,
+              excludePids: [...excludePids],
+            }
+          : { type: 'terminal-host:busy-request' as const, requestId }
+      if (!this.terminal.post(payload)) done([], false)
     })
   }
 
@@ -945,12 +1384,18 @@ export class Hosts {
 
   /** Whether the owner already said add to the request that waits, so only its device is left. */
   discoveryAdded(): boolean {
-    return this.ownerAdded !== null && this.ownerAdded === this.discoveryRequest?.requestId
+    return (
+      this.ownerAdded !== null && this.ownerAdded.requestId === this.discoveryRequest?.requestId
+    )
+  }
+
+  /** The name the owner approved for the waiting discovery request, if any. */
+  discoveryAddedName(): string | null {
+    return this.discoveryAdded() ? this.ownerAdded!.name : null
   }
 
   /**
-   * An answer to that request, from the CLI or, under `by`, a paired device: true when it was the
-   * first and counted.
+   * An answer to that request, from the CLI or, under `by`, a paired device: true when it counted.
    */
   async answerDiscovery(
     discoveryId: number,
@@ -968,7 +1413,7 @@ export class Hosts {
       by,
     }))
     const counted = answer?.type === 'remote-host:discovery-answer' && answer.counted === true
-    if (counted && add) this.ownerAdded = discoveryId
+    if (counted && add) this.ownerAdded = { requestId: discoveryId, name }
     return counted
   }
 
@@ -1023,12 +1468,9 @@ export class Hosts {
     const settings = this.settings()
     // The agent host reads `general.sessionTitles`, `general.lightModel`,
     // `general.localizeUpstreamTitles`, `general.sessionTitleConstraints`,
-    // `general.thinkingTranslationModel` and the language, which `reachesHost` leaves.
-    if (reachesHost(changed) || changed.has('general')) {
-      this.agent.post({
-        type: 'host:settings',
-        settings: hostSettings(settings, this.options.systemLocale),
-      })
+    // `general.thinkingTranslationModel`, `general.scratchRoot` and the language, which `reachesHost` leaves.
+    if (reachesHost(changed) || changed.has('general') || changed.has('remote')) {
+      this.pushAgentSettings(settings)
     }
     // Hosts that are not running read it when they start.
     const locale = this.locale()
@@ -1041,6 +1483,8 @@ export class Hosts {
     if (changed.has('remote')) {
       this.directChanged()
       this.terminalChanged()
+      this.userForwardsChanged()
+      this.inboxChanged()
       this.relayChanged()
       this.relayPreferenceChanged()
       this.discoverableChanged()
@@ -1065,10 +1509,18 @@ export class Hosts {
   async addDevice(device: NewDevice): Promise<void> {
     const id = await deviceId(Buffer.from(device.publicKey, 'base64'))
     await this.untilRemote(
-      () => this.remoteStatus?.devices.some((paired) => paired.id === id) === true,
+      () =>
+        this.remoteStatus?.devices.some(
+          (paired) => paired.id === id && paired.name === device.name,
+        ) === true,
       () => this.remote.post({ type: 'remote-host:add-device', device }),
       'The remote host did not report it added',
     )
+  }
+
+  /** This computer's host X25519 public key in base64 once remote access has started. */
+  publicKey(): string | null {
+    return this.remoteStatus?.publicKey ?? null
   }
 
   /** What a computer adding this one over SSH connects with; throws while it cannot. */
@@ -1166,6 +1618,23 @@ export class Hosts {
   /** Outbound paired hosts reported by the remote host. */
   knownHosts(): KnownHostStatus[] {
     return [...this.remoteHosts]
+  }
+
+  /** Known hosts snapshot once reported by the remote host, or null while not ready yet. */
+  knownHostsSnapshot(): KnownHostStatus[] | null {
+    return this.remoteHostsReady ? [...this.remoteHosts] : null
+  }
+
+  /** Sets the local display alias for a known outbound host; false when unknown. */
+  setHostDisplayName(id: string, name: string | null): boolean {
+    if (!this.remoteHosts.some((entry) => entry.id === id)) return false
+    return this.remote.post({ type: 'remote-host:host-display-name', id, name })
+  }
+
+  /** Sets the per-host relay route preference ('auto', 'own', or 'official'); false when unknown. */
+  setHostRelayRoute(id: string, route: HostRelayRoute): boolean {
+    if (!this.remoteHosts.some((entry) => entry.id === id)) return false
+    return this.remote.post({ type: 'remote-host:host-relay-route', id, route })
   }
 
   /** Client-side relay selection snapshot from the remote host, when reported. */
@@ -1381,6 +1850,57 @@ export class Hosts {
     if (this.remote.post({ type: 'remote-host:terminal', allowed })) this.sentTerminal = allowed
   }
 
+  private initAllowUserForwards(): boolean {
+    this.sentAllowUserForwards = this.settings().remote.allowUserForwards !== false
+    return this.sentAllowUserForwards
+  }
+
+  private initAllowLanForwards(): boolean {
+    this.sentAllowLanForwards = this.settings().remote.allowLanForwards === true
+    return this.sentAllowLanForwards
+  }
+
+  private initInbox(): RemoteInboxSettings {
+    const inbox = this.settings().remote.inbox
+    this.sentInbox = JSON.stringify(inbox)
+    return inbox
+  }
+
+  private userForwardsChanged(): void {
+    const allowed = this.settings().remote.allowUserForwards !== false
+    const allowLan = this.settings().remote.allowLanForwards === true
+    if (allowed === this.sentAllowUserForwards && allowLan === this.sentAllowLanForwards) return
+    if (this.remote.post({ type: 'remote-host:user-forwards', allowed, allowLan })) {
+      this.sentAllowUserForwards = allowed
+      this.sentAllowLanForwards = allowLan
+    }
+    if (!allowed && this.activeUserForwards.length > 0) {
+      this.activeUserForwards = []
+    }
+    this.emitForwardsChanged()
+  }
+
+  private inboxChanged(): void {
+    const inbox = this.settings().remote.inbox
+    const serialized = JSON.stringify(inbox)
+    if (serialized === this.sentInbox) return
+    if (this.remote.post({ type: 'remote-host:inbox', inbox })) {
+      this.sentInbox = serialized
+      void this.emitInboxChanged()
+    }
+  }
+
+  private emitForwardsChanged(): void {
+    const status = this.userForwardsStatus()
+    for (const listener of this.forwardsListeners) listener(status)
+  }
+
+  private async emitInboxChanged(): Promise<void> {
+    if (this.inboxListeners.size === 0) return
+    const status = await this.inboxStatus()
+    for (const listener of this.inboxListeners) listener(status)
+  }
+
   /** The name devices show for this computer: the owner's, or the system's. */
   private hostName(): string {
     return this.settings().remote.name?.trim() || this.options.hostName
@@ -1502,6 +2022,28 @@ export class Hosts {
         const accessToken = this.options.accessToken
           ? await this.options.accessToken().catch(() => null)
           : null
+        const file = this.settings()
+        const own = file.remote.ownRelay
+        const ownRelayKey = this.options.accessKey()
+        if (file.remote.ownRelayEnabled && own && ownRelayKey) {
+          const ownFeatures = await this.ownRelayCaps.ensure(own.url, own.pin)
+          const resolved = resolveBotWebhookRoute({
+            cloudEnabled: true,
+            signedIn: this.options.signedIn(),
+            officialRelayEnabled: file.remote.relay,
+            officialAccessToken: accessToken,
+            ownRelayEnabled: true,
+            ownRelay: own,
+            ownRelayKey,
+            ownRelayFeatures: ownFeatures,
+          })
+          return {
+            hostId: this.hostName() || this.options.hostName,
+            accessToken,
+            webhookRoute: resolved.route,
+            webhookUnavailable: resolved.info.unavailable ?? null,
+          }
+        }
         return {
           hostId: this.hostName() || this.options.hostName,
           accessToken,
@@ -1656,6 +2198,12 @@ export class Hosts {
       case 'remote-host:open-device-port':
         if (Number.isSafeInteger(message.requestId)) void this.openDevices(message.requestId)
         break
+      case 'remote-host:open-remote-desktop-port':
+      case 'remote-host:open-remote-desktop-lane-port':
+        if (Number.isSafeInteger(message.requestId)) {
+          this.remote.post({ type: 'remote-host:port', requestId: message.requestId })
+        }
+        break
       case 'remote-host:open-host-port':
         // Node.js 下 remote-host 直接连入 hostPortSocket，忽略 Electron transfer 协议请求。
         break
@@ -1670,6 +2218,7 @@ export class Hosts {
           const parsedNodes = parseClientRelayNodes(message.relayNodes)
           if (parsedNodes) this.relayNodesState = parsedNodes
         }
+        this.remoteHostsReady = true
         this.setRemoteHosts(parsed)
         break
       }
@@ -1686,8 +2235,10 @@ export class Hosts {
       case 'remote-host:discovery': {
         const event = parseDiscoveryEvent(message.event)
         if (!event) break
-        if (event.request.state === 'confirm') this.discoveryRequest = event
-        else if (this.discoveryRequest?.requestId === event.requestId) {
+        if (event.request.state === 'confirm') {
+          if (this.discoveryRequest?.requestId !== event.requestId) this.ownerAdded = null
+          this.discoveryRequest = event
+        } else if (this.discoveryRequest?.requestId === event.requestId) {
           this.discoveryRequest = null
           this.ownerAdded = null
         }
@@ -1703,7 +2254,9 @@ export class Hosts {
       case 'remote-host:relay-measured':
       case 'remote-host:reset':
       case 'remote-host:discovery-answer':
+      case 'remote-host:device-renamed':
       case 'remote-host:discovered':
+      case 'remote-host:ports-list':
       case 'remote-host:reverse-host':
       case 'remote-host:plugin-remote-result':
         this.requests.get(message.requestId)?.(message)
@@ -1724,10 +2277,33 @@ export class Hosts {
         }
         break
       case 'remote-host:user-forwards-changed':
+        if (Array.isArray(message.tunnels)) {
+          this.activeUserForwards = message.tunnels
+          this.emitForwardsChanged()
+        }
+        break
       case 'remote-host:inbox-received':
+        if (message.item) {
+          this.recentInboxItems = [
+            message.item,
+            ...this.recentInboxItems.filter((item) => item.transferId !== message.item.transferId),
+          ].slice(0, 10)
+          void this.emitInboxChanged()
+        }
+        break
       case 'remote-host:sync-peer-notify':
+        if (message.notification) this.options.syncPeerNotified?.(message.notification)
+        break
       case 'remote-host:sync-handoff-confirm':
+        if (message.prompt) this.options.syncHandoffConfirm?.(message.prompt)
+        break
       case 'remote-host:sync-handoff-result':
+        this.requests.get(message.requestId)?.(message)
+        break
+      case 'remote-host:client-tunnel-result':
+      case 'remote-host:client-tunnels-list':
+      case 'remote-host:client-ports-result':
+      case 'remote-host:file-transfer-event':
         break
       case 'remote-host:admin-call':
         void this.answerAdmin(message)
@@ -1771,6 +2347,11 @@ export class Hosts {
           this.options.onSshAudit?.(message.record)
         }
         break
+      case 'host:ssh-probe-results':
+        if (Array.isArray(message.results)) {
+          this.options.onSshProbeResults?.(message.results)
+        }
+        break
       case 'host:first-start':
         this.options.firstStart?.(message.harnesses)
         break
@@ -1793,6 +2374,17 @@ export class Hosts {
         this.options.pluginThemes?.()
         break
       case 'host:plugin-state':
+        this.pluginSyncBackends = Array.isArray(message.syncBackends)
+          ? message.syncBackends.filter(
+              (item): item is PluginSyncBackendInfo =>
+                typeof item === 'object' &&
+                item !== null &&
+                typeof item.id === 'string' &&
+                typeof item.pluginId === 'string' &&
+                typeof item.name === 'string',
+            )
+          : []
+        this.options.pluginSyncBackendsChanged?.()
         this.pluginPermissions =
           typeof message.permissions === 'object' &&
           message.permissions !== null &&
@@ -1881,6 +2473,24 @@ export class Hosts {
           })
         }
         break
+      case 'host:theme-call':
+        if (Number.isSafeInteger(message.callId)) {
+          const run = this.options.themeCall
+          void (
+            run
+              ? run(message.call)
+              : Promise.resolve<ThemeCallAnswer>({
+                  error: 'The daemon keeps no themes for agents.',
+                })
+          ).then((answer) =>
+            this.agent.post({
+              type: 'theme-result',
+              callId: message.callId,
+              answer,
+            }),
+          )
+        }
+        break
       case 'host:resolve-proxy': {
         const { callId, url } = message
         if (!Number.isSafeInteger(callId)) break
@@ -1894,6 +2504,32 @@ export class Hosts {
             ? readOsSystemProxy(validUrl, process.platform).catch(() => null)
             : Promise.resolve<string | null>(null)
         ).then((proxy) => this.agent.post({ type: 'proxy-result', callId, proxy }))
+        break
+      }
+      case 'host:protocol-bridge': {
+        const { callId } = message
+        if (!Number.isSafeInteger(callId)) break
+        const run = this.options.ensureProtocolBridge
+        if (!run) {
+          this.agent.post({
+            type: 'protocol-bridge-result',
+            callId,
+            path: null,
+            error: {
+              code: 'not_found',
+              message: 'This build cannot install the protocol converter',
+            },
+          })
+          break
+        }
+        void run((percent) =>
+          this.agent.post({ type: 'protocol-bridge-progress', callId, percent }),
+        )
+          .then(
+            (binary) => ({ path: binary, error: null }),
+            (error: unknown) => ({ path: null, error: protocolBridgeFailure(error) }),
+          )
+          .then((answer) => this.agent.post({ type: 'protocol-bridge-result', callId, ...answer }))
         break
       }
       case 'host:mcp-install': {
@@ -2074,10 +2710,39 @@ export class Hosts {
       case 'host:artifact-content':
       case 'host:artifact-list':
       case 'host:artifact-import':
-      case 'host:sync-snapshot':
-      case 'host:sync-apply':
-      case 'host:sync-backend-result':
         break
+      case 'host:sync-snapshot': {
+        const resolve = this.syncSnapshotRequests.get(message.requestId)
+        if (resolve) {
+          this.syncSnapshotRequests.delete(message.requestId)
+          resolve(message.snapshot ?? null)
+        }
+        break
+      }
+      case 'host:sync-apply': {
+        const resolve = this.syncApplyRequests.get(message.requestId)
+        if (resolve) {
+          this.syncApplyRequests.delete(message.requestId)
+          resolve(message.result ?? null)
+        }
+        break
+      }
+      case 'host:sync-backend-result': {
+        const resolve = this.syncBackendRequests.get(message.requestId)
+        if (resolve) {
+          this.syncBackendRequests.delete(message.requestId)
+          resolve(message.answer)
+        }
+        break
+      }
+      case 'host:storage-rebuild-search': {
+        const resolve = this.rebuildSearchRequests.get(message.requestId)
+        if (resolve) {
+          this.rebuildSearchRequests.delete(message.requestId)
+          resolve({ ok: message.ok, ...(message.error ? { error: message.error } : {}) })
+        }
+        break
+      }
       default:
         log.warn(`Ignored unknown message "${(message as { type: string }).type}"`)
     }
@@ -2096,6 +2761,22 @@ export class Hosts {
     }
     for (const answer of [...this.agentBusyRequests.values()]) answer([])
     for (const answer of [...this.externalMcpRequests.values()]) answer(null)
+    for (const answer of [...this.syncSnapshotRequests.values()]) answer(null)
+    this.syncSnapshotRequests.clear()
+    for (const answer of [...this.syncApplyRequests.values()]) answer(null)
+    this.syncApplyRequests.clear()
+    for (const answer of [...this.syncBackendRequests.values()]) {
+      answer({ ok: false, code: 'unavailable', message: 'Agent host exited' })
+    }
+    this.syncBackendRequests.clear()
+    for (const answer of [...this.rebuildSearchRequests.values()]) {
+      answer({ ok: false, error: 'Agent host exited' })
+    }
+    this.rebuildSearchRequests.clear()
+    if (this.pluginSyncBackends.length > 0) {
+      this.pluginSyncBackends = []
+      this.options.pluginSyncBackendsChanged?.()
+    }
     const roots = this.agentProcesses
     this.agentProcesses = []
     // After a clean stop the host has stopped every agent itself.

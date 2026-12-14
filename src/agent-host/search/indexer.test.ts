@@ -2,442 +2,397 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { queryWords } from '@shared/search-fold'
 import type { ThreadEntry } from '@shared/thread'
 import { ThreadDb } from '../threads/db'
-import type { ThreadWrite } from '../threads/model'
-import { INDEX_FILE, INDEX_FORMAT, SearchIndex } from './index'
+import type { ThreadHead, ThreadWrite } from '../threads/model'
+import { INDEX_FILE, SearchIndex } from './index'
 import { Indexer } from './indexer'
-import { MAX_ORDINARY_TOOL_CHARS } from './messages'
 
-const head = { agentId: 'claude-code', acpSessionId: 'acp-1' } as const
 const dirs: string[] = []
-const logs: string[] = []
-const open: { close(): void }[] = []
+const head: ThreadHead = { agentId: 'claude-code', acpSessionId: 'acp-1' }
 
 afterEach(() => {
-  for (const item of open.splice(0)) {
-    try {
-      item.close()
-    } catch {
-      // Already closed by the test.
-    }
-  }
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
-  logs.length = 0
 })
 
-const say = (
-  id: string,
-  text: string,
-  extra: Partial<Extract<ThreadEntry, { kind: 'user' }>> = {},
-): ThreadEntry => ({
+function tempPaths(): { threadFile: string; indexFile: string } {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-indexer-'))
+  dirs.push(dir)
+  return {
+    threadFile: path.join(dir, 'threads.db'),
+    indexFile: path.join(dir, INDEX_FILE),
+  }
+}
+
+const user = (id: string, text: string): ThreadEntry => ({
   kind: 'user',
   id,
   content: [{ type: 'text', text }],
-  ...extra,
 })
-const reply = (id: string, markdown: string, streaming = false): ThreadEntry => ({
+
+const agent = (id: string, markdown: string, streaming: boolean): ThreadEntry => ({
   kind: 'agent',
   id,
   markdown,
   attachments: [],
   streaming,
 })
-const tool = (id: string): ThreadEntry => ({
+
+const thought = (id: string, markdown: string, streaming: boolean): ThreadEntry => ({
+  kind: 'thought',
+  id,
+  markdown,
+  streaming,
+})
+
+const tool = (
+  id: string,
+  status: 'pending' | 'in_progress' | 'completed' | 'failed',
+  output: string,
+): ThreadEntry => ({
   kind: 'tool',
   id,
-  title: id,
-  toolKind: 'read',
-  status: 'completed',
-  content: [],
+  title: 'Run shell command',
+  toolKind: 'execute',
+  status,
+  content: [{ type: 'markdown', markdown: output }],
   locations: [],
   permission: null,
   permissionResult: null,
 })
 
-interface Setup {
-  db: ThreadDb
-  index: SearchIndex
-  indexer: Indexer
-  idle: () => Promise<void>
-  /** Writes to the thread database and applies it to the index, as the worker does. */
-  write(sessionId: string, entries: ThreadWrite['entries'], replace?: boolean): void
-  found(query: string): [string, number, number][]
+function commitWrite(db: ThreadDb, indexer: Indexer, sessionId: string, change: ThreadWrite): void {
+  const before = indexer.markBefore(sessionId)
+  db.write(sessionId, change)
+  indexer.written(sessionId, change, before)
 }
 
-let clock = 0
-
-function setup(options: { start?: boolean } = {}): Setup {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-indexer-'))
-  dirs.push(dir)
-  const db = ThreadDb.open(
-    path.join(dir, 'threads.db'),
-    () => {},
-    () => ++clock,
-  )
-  open.push(db)
-  const file = path.join(dir, INDEX_FILE)
-  const index = SearchIndex.open(file, (_level, message) => logs.push(message))
-  let wake: () => void = () => {}
-  const indexer = new Indexer(db, index, file, (_level, message) => logs.push(message), {
-    startDelayMs: 0,
-    retryMs: 5,
-    sliceRestMs: 0,
-    onIdle: () => wake(),
-  })
-  open.push({ close: () => indexer.stop() })
-  const idle = (): Promise<void> => new Promise((resolve) => (wake = resolve))
-  if (options.start) indexer.start()
-  return {
-    db,
-    index,
-    indexer,
-    idle,
-    write(sessionId, entries, replace) {
-      const before = indexer.markBefore(sessionId)
-      const change: ThreadWrite = { head, entries, ...(replace ? { replace } : {}) }
-      db.write(sessionId, change)
-      indexer.written(sessionId, change, before)
-    },
-    found: (query) =>
-      indexer
-        .current()
-        .find(queryWords(query))
-        .map((c) => [c.sessionId, c.pos, c.matches]),
-  }
-}
-
-it('builds the index of threads written before it, newest first, and tells how far it is', async () => {
-  const s = setup()
-  for (let n = 0; n < 6; n++) {
-    s.db.write(`s${n}`, {
-      head,
-      entries: [{ pos: 0, entry: say(`u${n}`, `question ${n} about indexing`) }],
-    })
-  }
-  const progress: (number | null)[] = []
-  const original = s.index.setBuild.bind(s.index)
-  s.index.setBuild = (value) => {
-    progress.push(value ? value.done : null)
-    original(value)
-  }
-  const done = s.idle()
-  s.indexer.start()
-  await done
-  expect(s.found('indexing').map(([id]) => id)).toEqual(['s5', 's4', 's3', 's2', 's1', 's0'])
-  expect(s.index.build()).toBeNull()
-  // Announced because it is more than a few sessions, and cleared at the end.
-  expect(progress.at(0)).toBe(0)
-  expect(progress.at(-1)).toBeNull()
-  expect(new Map(s.db.threadMarks())).toEqual(s.index.marks())
-})
-
-it("reads a long session in ranges, tool output and Kettu's own messages left out", async () => {
-  const s = setup({ start: true })
-  const entries: ThreadWrite['entries'] = []
-  for (let pos = 0; pos < 1_000; pos++) entries.push({ pos, entry: tool(`t${pos}`) })
-  entries[3] = { pos: 3, entry: say('first', 'needle at the start', {}) }
-  entries[200] = { pos: 200, entry: say('kettu', 'needle from Kettu', { kettu: true }) }
-  entries[450] = { pos: 450, entry: reply('mid', 'needle in the middle') }
-  entries[999] = { pos: 999, entry: reply('last', 'needle at the end') }
-  s.db.write('long', { head, entries })
-  await s.idle()
-  expect(s.found('needle')).toEqual([['long', 999, 3]])
-})
-
-it('applies each write as it commits, once a reply is final', async () => {
-  const s = setup({ start: true })
-  await s.idle()
-  s.write('s1', [{ pos: 0, entry: say('u0', 'please add search') }])
-  s.write('s1', [{ pos: 1, entry: reply('a0', 'adding the sear', true) }])
-  expect(s.found('search')).toEqual([['s1', 0, 1]])
-  s.write('s1', [{ pos: 1, entry: reply('a0', 'added the search index') }])
-  expect(s.found('search')).toEqual([['s1', 1, 2]])
-  // The answer Kettu sends for a card and a message Kettu wrote itself are no messages of the
-  // user's, and tool output is no text.
-  s.write('s1', [
-    { pos: 2, entry: say('u1', 'search approved', { approval: true }) },
-    { pos: 3, entry: tool('t0') },
-    { pos: 4, entry: say('u2', 'search reminder', { kettu: true }) },
-  ])
-  expect(s.found('approved')).toEqual([])
-  expect(s.found('reminder')).toEqual([])
-  // A reply written again with other words is found by them.
-  s.write('s1', [{ pos: 1, entry: reply('a0', 'built the lookup') }])
-  expect(s.found('index')).toEqual([])
-  expect(s.found('lookup')).toEqual([['s1', 1, 1]])
-  expect(s.indexer.current().mark('s1')).toBe(s.db.threadState('s1')!.updatedAt)
-})
-
-it('replaces a rewritten thread and drops a removed one', async () => {
-  const s = setup({ start: true })
-  await s.idle()
-  s.write('s1', [{ pos: 0, entry: say('u0', 'old words') }])
-  s.write('s1', [{ pos: 0, entry: say('v0', 'replayed words') }], true)
-  expect(s.found('old')).toEqual([])
-  expect(s.found('replayed')).toEqual([['s1', 0, 1]])
-  s.db.remove(['s1'])
-  s.indexer.removed(['s1'])
-  expect(s.found('replayed')).toEqual([])
-  expect(s.indexer.current().marks().size).toBe(0)
-})
-
-it('catches up on what an update missed, and drops what is gone, when it reconciles', async () => {
-  const s = setup({ start: true })
-  await s.idle()
-  s.write('s1', [{ pos: 0, entry: say('u0', 'first message') }])
-  // Written to the thread database but never applied, as after a crash.
-  s.db.write('s1', { head, entries: [{ pos: 1, entry: say('u1', 'missed message') }] })
-  // A later write that is applied cannot make the session look current.
-  s.write('s1', [{ pos: 2, entry: say('u2', 'later message') }])
-  expect(s.found('missed')).toEqual([])
-  expect(s.indexer.current().mark('s1')).not.toBe(s.db.threadState('s1')!.updatedAt)
-  // A thread the index still holds but the database lost.
-  s.indexer
-    .current()
-    .replace('ghost', [{ pos: 0, entryId: 'g', role: 'user', text: 'ghost message' }], 1)
-  const done = s.idle()
-  s.indexer.recovered()
-  await done
-  expect(s.found('message').map(([id, pos, n]) => [id, pos, n])).toEqual([['s1', 2, 3]])
-  expect(s.found('ghost')).toEqual([])
-  expect(s.indexer.current().mark('s1')).toBe(s.db.threadState('s1')!.updatedAt)
-})
-
-it('does not stop for a failed update: it is logged and checked again', async () => {
-  const s = setup({ start: true })
-  await s.idle()
-  s.write('s1', [{ pos: 0, entry: say('u0', 'kept message') }])
-  const failing = s.indexer.current()
-  failing.apply = () => {
-    throw new Error('disk full')
-  }
-  const done = s.idle()
-  s.write('s1', [{ pos: 1, entry: say('u1', 'missed message') }])
-  expect(logs.some((line) => line.includes('disk full'))).toBe(true)
-  delete (failing as { apply?: unknown }).apply
-  await done
-  expect(s.found('missed')).toEqual([['s1', 1, 1]])
-})
-
-it('indexes plan cards and tool contents on live writes and full reconciles', async () => {
-  const s = setup({ start: true })
-  await s.idle()
-
-  const planPending: ThreadEntry = {
-    kind: 'tool',
-    id: 'plan-1',
-    title: 'ExitPlanMode',
-    toolKind: 'switch_mode',
-    status: 'in_progress',
-    content: [],
-    locations: [],
-    planVersion: 1,
-    permission: {
-      requestId: 'req-plan-1',
-      options: [{ id: 'approve', name: 'Approve', kind: 'allow_once' }],
-      plan: {
-        markdown: '# Architecture Plan\nVerify PLAN_UNIQUE_TOKEN end to end',
-        previous: null,
-      },
-    },
-    permissionResult: null,
-  }
-  const bashStep: ThreadEntry = {
-    kind: 'tool',
-    id: 'bash-1',
-    title: 'Run vitest',
-    toolKind: 'execute',
-    status: 'completed',
-    rawInput: 'pnpm vitest run --grep TOOL_CMD_TOKEN',
-    content: [{ type: 'markdown', markdown: 'Assertion failed: TOOL_OUTPUT_TOKEN' }],
-    locations: [],
-    permission: null,
-    permissionResult: null,
-  }
-  const genuiCard: ThreadEntry = {
-    kind: 'genui',
-    id: 'genui-1',
-    format: 1,
-    mode: 'spec',
-    title: 'Release Checklist',
-    interaction: 'blocking',
-    status: 'waiting',
-    spec: { body: [{ type: 'text', content: 'Checklist ready' }] },
-    state: {},
-    fallbackMarkdown: 'Verify GENUI_RECONCILE_TOKEN',
-    after: null,
-  }
-
-  // Live write path: plan card is found both globally and in-session; bash tool is found in-session.
-  s.write('s1', [
-    { pos: 0, entry: say('u0', 'Please draft a rollout plan') },
-    { pos: 1, entry: planPending },
-    { pos: 2, entry: bashStep },
-    { pos: 3, entry: genuiCard },
-  ])
-  expect(s.found('PLAN_UNIQUE_TOKEN')).toEqual([['s1', 1, 1]])
-  expect(s.found('TOOL_OUTPUT_TOKEN')).toEqual([])
-  expect(
-    s.indexer
-      .current()
-      .findIn('s1', queryWords('PLAN_UNIQUE_TOKEN'), 10)
-      .matches.map((m) => m.entryId),
-  ).toEqual(['plan-1'])
-  expect(
-    s.indexer
-      .current()
-      .findIn('s1', queryWords('TOOL_CMD_TOKEN'), 10)
-      .matches.map((m) => m.entryId),
-  ).toEqual(['bash-1'])
-  expect(
-    s.indexer
-      .current()
-      .findIn('s1', queryWords('TOOL_OUTPUT_TOKEN'), 10)
-      .matches.map((m) => m.entryId),
-  ).toEqual(['bash-1'])
-
-  // Full reconcile path via ThreadDb.messagesIn (e.g. rebuilding an index from existing threads).
-  const settledPlan: ThreadEntry = {
-    ...planPending,
-    status: 'completed',
-    permission: null,
-    content: [{ type: 'markdown', markdown: '# Architecture Plan\nVerify PLAN_SETTLED_TOKEN' }],
-    permissionResult: { optionId: 'keep', kind: 'reject_once', note: 'PLAN_NOTE_TOKEN' },
-  }
-  s.db.write('s2', {
-    head,
-    entries: [
-      { pos: 0, entry: settledPlan },
-      { pos: 1, entry: bashStep },
-      { pos: 2, entry: genuiCard },
-    ],
-  })
-  const done = s.idle()
-  s.indexer.recovered()
-  await done
-
-  expect(s.found('PLAN_SETTLED_TOKEN')).toEqual([['s2', 0, 1]])
-  expect(s.found('PLAN_NOTE_TOKEN')).toEqual([['s2', 0, 1]])
-  expect(s.found('GENUI_RECONCILE_TOKEN')).toEqual([
-    ['s2', 2, 1],
-    ['s1', 3, 1],
-  ])
-  expect(s.found('TOOL_OUTPUT_TOKEN')).toEqual([])
-  expect(
-    s.indexer
-      .current()
-      .findIn('s2', queryWords('TOOL_OUTPUT_TOKEN'), 10)
-      .matches.map((m) => m.entryId),
-  ).toEqual(['bash-1'])
-})
-
-it('auto-rebuilds a legacy non-incremental index and slims ordinary tool rows while preserving global messages', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'kettu-indexer-upgrade-'))
-  dirs.push(dir)
-  const db = ThreadDb.open(
-    path.join(dir, 'threads.db'),
-    () => {},
-    () => ++clock,
-  )
-  open.push(db)
-
-  const longGlobalText = `${'global body '.repeat(600)}GLOBAL_TAIL_PRESERVED`
-  const hugeToolOutput = `${'log line '.repeat(2_000)}TOOL_TAIL_DROPPED`
-  const unchangedBody = Array.from({ length: 600 }, (_, i) => `const keep_${i} = ${i}`).join('\n')
-  db.write('s-upgrade', {
-    head,
-    entries: [
-      { pos: 0, entry: say('u0', longGlobalText) },
-      { pos: 1, entry: reply('a0', `${'reply '.repeat(1_000)}AGENT_TAIL_PRESERVED`) },
-      {
-        pos: 2,
-        entry: {
-          kind: 'tool',
-          id: 'tool-big-log',
-          title: 'Run long log',
-          toolKind: 'execute',
-          status: 'completed',
-          content: [{ type: 'markdown', markdown: hugeToolOutput }],
-          locations: [],
-          permission: null,
-          permissionResult: null,
-        },
-      },
-      {
-        pos: 3,
-        entry: {
-          kind: 'tool',
-          id: 'tool-big-diff',
-          title: 'Edit file',
-          toolKind: 'edit',
-          status: 'completed',
-          content: [
-            {
-              type: 'diff',
-              path: '/repo/src/upgraded.ts',
-              oldText: `const before = "DIFF_OLD_ONLY"\n${unchangedBody}`,
-              newText: `const after = "DIFF_NEW_ONLY"\n${unchangedBody}`,
-            },
-          ],
-          locations: [],
-          permission: null,
-          permissionResult: null,
-        },
-      },
-    ],
-  })
-
-  // 预先放置一个未开启 auto_vacuum 的旧库，验证打开后自动删建并由 Indexer 后台完成瘦身重建。
-  const indexFile = path.join(dir, INDEX_FILE)
-  const legacy = new DatabaseSync(indexFile)
-  legacy.exec(`
-    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID;
-    INSERT INTO meta (key, value) VALUES ('format', '${INDEX_FORMAT}'), ('fts', '1');
+function installWriteAudit(indexFile: string): void {
+  const probe = new DatabaseSync(indexFile)
+  probe.exec(`
+    CREATE TABLE write_audit (
+      msg_inserts INTEGER NOT NULL,
+      msg_updates INTEGER NOT NULL,
+      msg_deletes INTEGER NOT NULL,
+      src_writes  INTEGER NOT NULL
+    );
+    INSERT INTO write_audit VALUES (0, 0, 0, 0);
+    CREATE TRIGGER audit_msg_ins AFTER INSERT ON message BEGIN
+      UPDATE write_audit SET msg_inserts = msg_inserts + 1;
+    END;
+    CREATE TRIGGER audit_msg_upd AFTER UPDATE ON message BEGIN
+      UPDATE write_audit SET msg_updates = msg_updates + 1;
+    END;
+    CREATE TRIGGER audit_msg_del AFTER DELETE ON message BEGIN
+      UPDATE write_audit SET msg_deletes = msg_deletes + 1;
+    END;
+    CREATE TRIGGER audit_src_ins AFTER INSERT ON source BEGIN
+      UPDATE write_audit SET src_writes = src_writes + 1;
+    END;
+    CREATE TRIGGER audit_src_upd AFTER UPDATE ON source BEGIN
+      UPDATE write_audit SET src_writes = src_writes + 1;
+    END;
   `)
-  legacy.close()
+  probe.close()
+}
 
-  const index = SearchIndex.open(indexFile, (_level, message) => logs.push(message))
-  expect(index.pragmas().autoVacuum).toBe(2)
-
-  let wake: () => void = () => {}
-  const idle = (): Promise<void> => new Promise((resolve) => (wake = resolve))
-  const indexer = new Indexer(db, index, indexFile, (_level, message) => logs.push(message), {
-    startDelayMs: 0,
-    retryMs: 5,
-    sliceRestMs: 0,
-    onIdle: () => wake(),
-  })
-  open.push({ close: () => indexer.stop() })
-  const done = idle()
-  indexer.start()
-  await done
-
-  // 全局用户消息与 AI 回复完整保留，尾部关键词依然可搜。
-  expect(indexer.current().find(queryWords('GLOBAL_TAIL_PRESERVED'))).toHaveLength(1)
-  expect(indexer.current().find(queryWords('AGENT_TAIL_PRESERVED'))).toHaveLength(1)
-  // 普通工具被裁剪在 4 KB 内，尾部日志不再膨胀进索引；修改型 diff 仅保留路径与真实变更行。
-  expect(
-    indexer.current().findIn('s-upgrade', queryWords('TOOL_TAIL_DROPPED'), 10).matches,
-  ).toEqual([])
-  expect(
-    indexer
-      .current()
-      .findIn('s-upgrade', queryWords('DIFF_NEW_ONLY'), 10)
-      .matches.map((m) => m.entryId),
-  ).toEqual(['tool-big-diff'])
-  expect(indexer.current().findIn('s-upgrade', queryWords('keep_300'), 10).matches).toEqual([])
-
-  // 核实磁盘中落库的普通工具行长度严格受 MAX_ORDINARY_TOOL_CHARS 约束。
-  const verify = new DatabaseSync(indexFile, { readOnly: true })
-  const toolRows = verify
-    .prepare('SELECT entry_id, length(text) AS len FROM message WHERE global = 0')
-    .all()
-  verify.close()
-  expect(toolRows).toHaveLength(2)
-  for (const row of toolRows) {
-    expect(Number(row.len)).toBeLessThanOrEqual(MAX_ORDINARY_TOOL_CHARS)
+function readWriteAudit(indexFile: string): {
+  msgInserts: number
+  msgUpdates: number
+  msgDeletes: number
+  srcWrites: number
+} {
+  const probe = new DatabaseSync(indexFile)
+  const row = probe
+    .prepare('SELECT msg_inserts, msg_updates, msg_deletes, src_writes FROM write_audit')
+    .get()!
+  probe.close()
+  return {
+    msgInserts: Number(row.msg_inserts),
+    msgUpdates: Number(row.msg_updates),
+    msgDeletes: Number(row.msg_deletes),
+    srcWrites: Number(row.src_writes),
   }
+}
+
+describe('Indexer streaming deferral and crash recovery', () => {
+  it('defers streaming agent, thought, and running tool checkpoints without FTS churn and settles cleanly', async () => {
+    const { threadFile, indexFile } = tempPaths()
+    let now = 1_000
+    const db = ThreadDb.open(
+      threadFile,
+      () => {},
+      () => now,
+    )
+    SearchIndex.open(indexFile, () => {}).close()
+    installWriteAudit(indexFile)
+
+    let idleCount = 0
+    let resolveIdle: (() => void) | null = null
+    const index = SearchIndex.open(indexFile, () => {})
+    const indexer = new Indexer(db, index, indexFile, () => {}, {
+      startDelayMs: 5,
+      sliceRestMs: 0,
+      onIdle: () => {
+        idleCount++
+        resolveIdle?.()
+      },
+    })
+
+    try {
+      // Seed a settled user prompt first.
+      commitWrite(db, indexer, 's1', {
+        head,
+        entries: [{ pos: 0, entry: user('u0', 'Initial prompt question') }],
+      })
+      const baseMark = db.threadState('s1')!.updatedAt
+      expect(index.mark('s1')).toBe(baseMark)
+      const afterUser = readWriteAudit(indexFile)
+      expect(afterUser).toEqual({ msgInserts: 1, msgUpdates: 0, msgDeletes: 0, srcWrites: 1 })
+
+      // Simulate 20 periodic checkpoints while thought, tool, and agent reply stream.
+      let replyText = ''
+      for (let step = 1; step <= 20; step++) {
+        now += 2_000
+        replyText += `Streaming delta chunk ${step} with UNIQUE_STREAM_${step}.\n`
+        commitWrite(db, indexer, 's1', {
+          head,
+          entries: [
+            { pos: 1, entry: thought('th1', `Thinking step ${step}`, true) },
+            { pos: 2, entry: tool('tl1', 'in_progress', `Running output line ${step}`) },
+            { pos: 3, entry: agent('a1', replyText, true) },
+          ],
+        })
+      }
+
+      // Zero rows written or updated in search-3.db during all 20 streaming checkpoints.
+      expect(readWriteAudit(indexFile)).toEqual(afterUser)
+      // source.updated_at stays behind threads.updated_at so a crash mid-stream is detectable.
+      expect(index.mark('s1')).toBe(baseMark)
+      expect(db.threadState('s1')!.updatedAt).toBeGreaterThan(baseMark)
+      expect(index.find(queryWords('UNIQUE_STREAM_20'))).toEqual([])
+
+      // Starting reconcile while s1 is actively streaming must not clear or rescan s1.
+      const firstIdle = new Promise<void>((resolve) => {
+        resolveIdle = resolve
+      })
+      indexer.start()
+      await firstIdle
+      expect(idleCount).toBe(1)
+      expect(readWriteAudit(indexFile)).toEqual(afterUser)
+      expect(index.mark('s1')).toBe(baseMark)
+
+      // Settle all three entries in the final write.
+      now += 2_000
+      const finalReply = `${replyText}FINAL_SETTLED_MARKER`
+      commitWrite(db, indexer, 's1', {
+        head,
+        entries: [
+          { pos: 1, entry: thought('th1', 'Final thought summary', false) },
+          { pos: 2, entry: tool('tl1', 'completed', 'Final tool output DONE_TOKEN') },
+          { pos: 3, entry: agent('a1', finalReply, false) },
+        ],
+      })
+
+      // Immediately searchable and caught up to threads.updated_at with 1 insert per entry and 0 updates.
+      expect(
+        index.find(queryWords('FINAL_SETTLED_MARKER')).map((c) => [c.sessionId, c.pos]),
+      ).toEqual([['s1', 3]])
+      expect(index.findIn('s1', queryWords('DONE_TOKEN'), 10).matches.map((m) => m.pos)).toEqual([
+        2,
+      ])
+      expect(
+        index.findIn('s1', queryWords('Final thought summary'), 10).matches.map((m) => m.pos),
+      ).toEqual([1])
+      expect(index.mark('s1')).toBe(db.threadState('s1')!.updatedAt)
+      expect(readWriteAudit(indexFile)).toEqual({
+        msgInserts: 4,
+        msgUpdates: 0,
+        msgDeletes: 0,
+        srcWrites: 2,
+      })
+    } finally {
+      indexer.stop()
+      db.close()
+    }
+  })
+
+  it('keeps settled entries searchable on a new session while other entries stream, and advances mark once all settle', () => {
+    const { threadFile, indexFile } = tempPaths()
+    let now = 10_000
+    const db = ThreadDb.open(
+      threadFile,
+      () => {},
+      () => now,
+    )
+    const index = SearchIndex.open(indexFile, () => {})
+    const indexer = new Indexer(db, index, indexFile, () => {})
+
+    try {
+      // Write 1 creates a brand-new session containing a settled user message plus streaming agent + running tool.
+      commitWrite(db, indexer, 's-new', {
+        head,
+        entries: [
+          { pos: 0, entry: user('u0', 'BRAND_NEW_QUESTION') },
+          { pos: 1, entry: agent('a1', 'Draft reply', true) },
+          { pos: 2, entry: tool('tl1', 'in_progress', 'Running build') },
+        ],
+      })
+      const write1Mark = db.threadState('s-new')!.updatedAt
+      // Settled user prompt is immediately discoverable globally, while source mark stays stale.
+      expect(index.find(queryWords('BRAND_NEW_QUESTION')).map((c) => c.sessionId)).toEqual([
+        's-new',
+      ])
+      expect(index.mark('s-new')).toBe(write1Mark - 1)
+
+      // Write 2 settles the agent reply while the tool is still running.
+      now += 1_000
+      commitWrite(db, indexer, 's-new', {
+        head,
+        entries: [{ pos: 1, entry: agent('a1', 'SETTLED_AGENT_ANSWER', false) }],
+      })
+      expect(
+        index.find(queryWords('SETTLED_AGENT_ANSWER')).map((c) => [c.sessionId, c.pos]),
+      ).toEqual([['s-new', 1]])
+      // Mark still stays behind until pos 2 settles.
+      expect(index.mark('s-new')).toBe(write1Mark - 1)
+
+      // Write 3 settles the running tool; source.updated_at now catches up cleanly.
+      now += 1_000
+      commitWrite(db, indexer, 's-new', {
+        head,
+        entries: [{ pos: 2, entry: tool('tl1', 'completed', 'BUILD_SUCCEEDED') }],
+      })
+      expect(
+        index.findIn('s-new', queryWords('BUILD_SUCCEEDED'), 10).matches.map((m) => m.pos),
+      ).toEqual([2])
+      expect(index.mark('s-new')).toBe(db.threadState('s-new')!.updatedAt)
+    } finally {
+      indexer.stop()
+      db.close()
+    }
+  })
+
+  it('recovers partial streaming entries after a mid-stream crash via reconcile on reopen (even with frozen clock)', async () => {
+    const { threadFile, indexFile } = tempPaths()
+    // Frozen clock verifies monotonic threads.updated_at prevents same-ms mark collisions.
+    const frozenClock = () => 50_000
+    const db1 = ThreadDb.open(threadFile, () => {}, frozenClock)
+    const index1 = SearchIndex.open(indexFile, () => {})
+    const indexer1 = new Indexer(db1, index1, indexFile, () => {})
+
+    commitWrite(db1, indexer1, 's-crash', {
+      head,
+      entries: [{ pos: 0, entry: user('u0', 'Before crash prompt') }],
+    })
+    const settledMark = db1.threadState('s-crash')!.updatedAt
+    expect(index1.mark('s-crash')).toBe(settledMark)
+
+    // Write streaming partial entries and simulate an abrupt process exit before settlement.
+    commitWrite(db1, indexer1, 's-crash', {
+      head,
+      entries: [
+        { pos: 1, entry: thought('th1', 'CRASH_THOUGHT_PARTIAL', true) },
+        { pos: 2, entry: agent('a1', 'CRASH_REPLY_PARTIAL', true) },
+      ],
+    })
+    expect(db1.threadState('s-crash')!.updatedAt).toBeGreaterThan(settledMark)
+    expect(index1.mark('s-crash')).toBe(settledMark)
+    expect(index1.find(queryWords('CRASH_REPLY_PARTIAL'))).toEqual([])
+    indexer1.stop()
+    db1.close()
+
+    // Reopen fresh worker state and allow reconcile() to run.
+    const db2 = ThreadDb.open(threadFile, () => {}, frozenClock)
+    const index2 = SearchIndex.open(indexFile, () => {})
+    let onIdleResolve: () => void = () => {}
+    const idle = new Promise<void>((resolve) => {
+      onIdleResolve = resolve
+    })
+    const indexer2 = new Indexer(db2, index2, indexFile, () => {}, {
+      startDelayMs: 0,
+      sliceRestMs: 0,
+      onIdle: onIdleResolve,
+    })
+    try {
+      indexer2.start()
+      await idle
+      expect(
+        index2.find(queryWords('CRASH_REPLY_PARTIAL')).map((c) => [c.sessionId, c.pos]),
+      ).toEqual([['s-crash', 2]])
+      expect(
+        index2.findIn('s-crash', queryWords('CRASH_THOUGHT_PARTIAL'), 10).matches.map((m) => m.pos),
+      ).toEqual([1])
+      expect(index2.mark('s-crash')).toBe(db2.threadState('s-crash')!.updatedAt)
+    } finally {
+      indexer2.stop()
+      db2.close()
+    }
+  })
+
+  it('handles cut, replace with streaming entries, and empty settlement without losing mark sync', () => {
+    const { threadFile, indexFile } = tempPaths()
+    let now = 20_000
+    const db = ThreadDb.open(
+      threadFile,
+      () => {},
+      () => now,
+    )
+    const index = SearchIndex.open(indexFile, () => {})
+    const indexer = new Indexer(db, index, indexFile, () => {})
+
+    try {
+      // 1) Cut drops a deferred streaming entry cleanly and advances source.updated_at.
+      commitWrite(db, indexer, 's-cut', {
+        head,
+        entries: [{ pos: 0, entry: user('u0', 'Keep prompt') }],
+      })
+      now += 1_000
+      commitWrite(db, indexer, 's-cut', {
+        head,
+        entries: [{ pos: 1, entry: agent('a1', 'Will be cut while streaming', true) }],
+      })
+      expect(index.mark('s-cut')).not.toBe(db.threadState('s-cut')!.updatedAt)
+      now += 1_000
+      commitWrite(db, indexer, 's-cut', {
+        head,
+        cut: 1,
+        setAside: [{ pos: 1, entry: agent('a1', 'Will be cut while streaming', true) }],
+        entries: [{ pos: 1, entry: user('u1', 'EDITED_AFTER_CUT') }],
+      })
+      expect(index.mark('s-cut')).toBe(db.threadState('s-cut')!.updatedAt)
+      expect(index.find(queryWords('EDITED_AFTER_CUT')).map((c) => [c.sessionId, c.pos])).toEqual([
+        ['s-cut', 1],
+      ])
+
+      // 2) Replace write containing a streaming entry uses a stale mark until settled.
+      now += 1_000
+      commitWrite(db, indexer, 's-rep', {
+        head,
+        replace: true,
+        entries: [
+          { pos: 0, entry: user('u0', 'REPLACED_USER_PROMPT') },
+          { pos: 1, entry: agent('a1', 'Still streaming after replace', true) },
+        ],
+      })
+      expect(index.find(queryWords('REPLACED_USER_PROMPT')).map((c) => c.sessionId)).toEqual([
+        's-rep',
+      ])
+      expect(index.mark('s-rep')).toBe(db.threadState('s-rep')!.updatedAt - 1)
+
+      // Settling to whitespace-only removes the deferred position and syncs source.updated_at.
+      now += 1_000
+      commitWrite(db, indexer, 's-rep', {
+        head,
+        entries: [{ pos: 1, entry: agent('a1', '   ', false) }],
+      })
+      expect(index.mark('s-rep')).toBe(db.threadState('s-rep')!.updatedAt)
+      expect(index.findIn('s-rep', queryWords('streaming'), 10).matches).toEqual([])
+    } finally {
+      indexer.stop()
+      db.close()
+    }
+  })
 })

@@ -6,6 +6,7 @@ import {
   defaultUses,
   moreInOrder,
   splitQualifier,
+  visibleMainModels,
   type ModelLists,
   type ModelRead,
 } from './model-list'
@@ -13,15 +14,17 @@ import { ModelMark } from './model-mark'
 import { modelRating } from './model-ratings'
 
 /**
- * The Model Picker's rows for an agent's lists: at most four in the main list, a chosen model the
- * list leaves out taking its last row, and the rest for More models, grouped by provider when the
- * models come from several.
+ * The Model Picker's rows for an agent's lists: keeps all pinned favorites in order and appends an
+ * unpinned active model as a temporary trailing row, or caps auto mode at `limit`, with the rest
+ * in More models grouped by provider when the models come from several.
  */
 export function pickerModels(
   lists: ModelLists,
   agentId: AgentId,
   t: TFunction<'composer'>,
+  limit: number = MAIN_MODELS,
 ): { models: PickerModel[]; more: PickerModel[]; byValue: Map<string, ModelRead> } {
+  const cap = Math.max(1, limit)
   const row = (read: ModelRead): PickerModel => {
     const uses = read.isDefault ? defaultUses(read, lists.all) : null
     // A row's name keeps the model alone, so a long one is not cut; its qualifier leads the line under it.
@@ -50,16 +53,14 @@ export function pickerModels(
       ...(rating ?? {}),
     }
   }
-  // Four rows at most: a chosen model the main list leaves out takes a row after it, or its last
-  // row when it has four, which moves to More.
-  const shown = lists.extra ? [...lists.main.slice(0, MAIN_MODELS - 1), lists.extra] : lists.main
+  const { models: shown, extra } = visibleMainModels(lists, cap)
   const left = lists.all.filter((read) => !shown.includes(read))
   return {
-    models: shown.map(row),
+    models: shown.map((read) =>
+      read === extra ? { ...row(read), tag: t('controls.currentTag'), separated: true } : row(read),
+    ),
     more: moreInOrder(left).map((read): PickerModel => ({
-      id: read.value,
-      name: read.name,
-      icon: <ModelMark read={read} agentId={agentId} />,
+      ...row(read),
       ...(lists.several && read.provider ? { group: read.provider } : {}),
     })),
     byValue: new Map(lists.all.map((read) => [read.value, read])),

@@ -190,6 +190,9 @@
     "notYet": "No plan usage reported yet.",
     "accounts_one": "{{count}} account",
     "accounts_other": "{{count}} accounts",
+    "profiles_one": "{{count}} profile · {{names}}",
+    "profiles_other": "{{count}} profiles · {{names}}",
+    "profileOnHost": "{{name}} ({{host}})",
     "perHost": "Per-host reading",
     "reading": "Reading the plan usage",
     "failed": "Couldn’t read",
@@ -197,7 +200,7 @@
     "lastRead": "Last read {{ago}}",
     "nextReset": "Next reset: {{window}}, {{time}}",
     "notStarted": "Not started",
-    "backIn": "Back in {{time}}",
+    "reached": "Used up",
     "windowUsed": "{{window}}: {{percent}}% used.",
     "windowLeft": "{{window}}: {{percent}}% left.",
     "prepaidBalance": "Prepaid balance",
@@ -218,11 +221,11 @@
     "passedKey": "Darker track: time passed",
     "percentUsed": "{{percent}}% used",
     "percentLeft": "{{percent}}% left",
-    "outIn": "Runs out in {{time}} · back {{day}}",
+    "outIn": "Est. runs out in {{time}}",
     "pace": {
       "passed": "{{share}} of the window has passed",
-      "out": "runs out in {{time}}, back {{back}}",
-      "heads": "heads for {{percent}}% by the reset"
+      "out": "est. runs out in {{time}}",
+      "heads": "projected {{percent}}% by reset"
     },
     "resets": {
       "title": "Resets ahead",
@@ -389,6 +392,7 @@
     },
     "notFound": "No logs found",
     "notRead": "Not read yet",
+    "sharedWith": "Shares logs with {{agent}}",
     "covers_one": "since {{date}} · {{requests}} request",
     "covers_other": "since {{date}} · {{requests}} requests",
     "coversNone": "No requests yet",
@@ -406,6 +410,14 @@
       "cost": "Today’s estimated cost",
       "limit": "Tightest plan limit",
       "off": "Nothing"
+    },
+    "indicators": {
+      "name": "Composer usage indicators",
+      "description": "Choose which live indicators appear on the session composer bar.",
+      "keywords": "usage indicators composer bar context window model quota reset time status bar",
+      "context": "Context window",
+      "quota": "Model quota",
+      "reset": "Quota reset"
     },
     "tokenUnit": {
       "name": "Token unit",

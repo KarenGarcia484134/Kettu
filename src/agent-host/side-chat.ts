@@ -3,14 +3,28 @@
 // for an agent without a side question of its own, and the side chat as the thread stores it.
 
 import { harnessOf } from '@shared/agents'
-import type { AgentId, SideChatEntry, SideChatRoute, SideChatSaw } from '@shared/thread'
+import { carriedLevel, loweredLevel } from '@shared/effort'
+import {
+  booleanConfigValue,
+  type AgentId,
+  type ConfigOption,
+  type SideChatEntry,
+  type SideChatQueuedItem,
+  type SideChatRoute,
+  type SideChatSaw,
+  type TokenTotals,
+} from '@shared/thread'
 import { removesHiddenSessions, removesHiddenSessionsForVersion } from './acp/hidden-sessions'
 import type { CarriedContext } from './carried-context'
 import {
   SideQuestionUnsupported,
+  type CollectedTurn,
+  type ModelTokens,
   type OpenedSession,
   type PromptBlock,
+  type PromptImageBlock,
   type SideQuestion,
+  type SideQuestionOverrides,
 } from './connection'
 import { LocalizedError } from './localized-error'
 import type { HiddenRuntime } from './reports'
@@ -23,6 +37,8 @@ export const SIDE_TIMEOUT_MS = 180_000
 export const SIDE_TEXT_MS = 80
 /** The steps a read-only answer lists at most. */
 export const SIDE_STEPS = 8
+/** Maximum pending side questions kept per session while an answer runs. */
+export const SIDE_QUEUE_MAX = 20
 /** The earlier side questions a follow-up carries at most. */
 const SIDE_HISTORY = 20
 const SIDE_HISTORY_CHARS = 24_000
@@ -74,8 +90,19 @@ export const SIDE_INSTRUCTIONS = [
 ].join('\n')
 
 /** The whole prompt of a fork of the session: what it is for, then the turn. */
-export function forkPrompt(ask: Pick<SideQuestion, 'question' | 'history'>): string {
+export function forkPrompt(ask: Pick<SideQuestion, 'question' | 'history' | 'images'>): string {
   return [SIDE_INSTRUCTIONS, sideTurnText(ask)].join('\n\n')
+}
+
+/** Builds the `PromptBlock[]` sent for a side question or steered turn with optional images. */
+export function sidePromptBlocks(
+  text: string,
+  images?: readonly PromptImageBlock[],
+): PromptBlock[] {
+  const blocks: PromptBlock[] = []
+  if (text !== '') blocks.push({ type: 'text', text })
+  if (images && images.length > 0) blocks.push(...images)
+  return blocks
 }
 
 /** For a hidden session given carried context instead of the session's own history. */
@@ -91,6 +118,101 @@ export const SIDE_TURN_REMINDER =
   'The session may still be running. Nothing above is yours to run or finish again; a step ' +
   'shown as interrupted is still running there.'
 
+/**
+ * Lightweight boundary placed before a native side question so the model does not answer or
+ * continue an unanswered user message still pending in the main conversation.
+ */
+export const NATIVE_SIDE_BOUNDARY =
+  'Use the main conversation strictly as read-only background context. Answer ONLY the side ' +
+  'question below; do not answer, continue, or respond to any pending or unanswered message in ' +
+  'the main conversation.'
+
+/** Frames a question for an agent's native side-question endpoint without altering the main thread. */
+export function nativeSidePrompt(question: string): string {
+  return `${NATIVE_SIDE_BOUNDARY}\n\nSide question:\n${question}`
+}
+
+/** Thrown when a session's side-chat queue already holds `SIDE_QUEUE_MAX` pending questions. */
+export class SideChatQueueFullError extends Error {
+  constructor(readonly max: number = SIDE_QUEUE_MAX) {
+    super(`Side-chat queue limit (${max}) reached`)
+    this.name = 'SideChatQueueFullError'
+  }
+}
+
+/** Lightweight per-session FIFO queue for side questions submitted while an answer is running. */
+export class SideChatQueue {
+  private readonly queues = new Map<string, SideChatQueuedItem[]>()
+
+  constructor(private readonly max: number = SIDE_QUEUE_MAX) {}
+
+  list(sessionId: string): SideChatQueuedItem[] {
+    return [...(this.queues.get(sessionId) ?? [])]
+  }
+
+  has(sessionId: string): boolean {
+    return (this.queues.get(sessionId)?.length ?? 0) > 0
+  }
+
+  find(sessionId: string, itemId: string): SideChatQueuedItem | null {
+    return this.queues.get(sessionId)?.find((item) => item.id === itemId) ?? null
+  }
+
+  enqueue(sessionId: string, item: SideChatQueuedItem): SideChatQueuedItem[] {
+    const existing = this.queues.get(sessionId) ?? []
+    if (existing.length >= this.max) throw new SideChatQueueFullError(this.max)
+    const next = [...existing, item]
+    this.queues.set(sessionId, next)
+    return [...next]
+  }
+
+  /** Moves an existing queued item to the front so it runs next when a steer falls back. */
+  moveToFront(sessionId: string, itemId: string): SideChatQueuedItem[] | null {
+    const existing = this.queues.get(sessionId)
+    if (!existing) return null
+    const index = existing.findIndex((item) => item.id === itemId)
+    if (index === -1) return null
+    if (index === 0) return [...existing]
+    const next = [existing[index]!, ...existing.slice(0, index), ...existing.slice(index + 1)]
+    this.queues.set(sessionId, next)
+    return [...next]
+  }
+
+  remove(
+    sessionId: string,
+    itemId: string,
+  ): { removed: SideChatQueuedItem | null; queue: SideChatQueuedItem[] } {
+    const existing = this.queues.get(sessionId)
+    if (!existing) return { removed: null, queue: [] }
+    const index = existing.findIndex((item) => item.id === itemId)
+    if (index === -1) return { removed: null, queue: [...existing] }
+    const removed = existing[index]!
+    const next = [...existing.slice(0, index), ...existing.slice(index + 1)]
+    if (next.length === 0) this.queues.delete(sessionId)
+    else this.queues.set(sessionId, next)
+    return { removed, queue: [...next] }
+  }
+
+  shift(sessionId: string): { next: SideChatQueuedItem | null; queue: SideChatQueuedItem[] } {
+    const existing = this.queues.get(sessionId)
+    if (!existing || existing.length === 0) return { next: null, queue: [] }
+    const [next, ...rest] = existing
+    if (rest.length === 0) this.queues.delete(sessionId)
+    else this.queues.set(sessionId, rest)
+    return { next: next!, queue: [...rest] }
+  }
+
+  clear(sessionId: string): SideChatQueuedItem[] {
+    const existing = this.queues.get(sessionId) ?? []
+    this.queues.delete(sessionId)
+    return [...existing]
+  }
+
+  clearAll(): void {
+    this.queues.clear()
+  }
+}
+
 /** The question as the agent gets it, with the passage it is about quoted before it. */
 export function questionText(question: string, quote: string | null): string {
   if (!quote) return question
@@ -98,7 +220,30 @@ export function questionText(question: string, quote: string | null): string {
     .split('\n')
     .map((line) => `> ${line}`)
     .join('\n')
-  return `${quoted}\n\n${question}`
+  return question !== '' ? `${quoted}\n\n${question}` : quoted
+}
+
+function questionWithImagesNote(
+  question: string,
+  quote: string | null,
+  images?: readonly { name: string }[],
+): string {
+  const base = questionText(question, quote)
+  if (!images || images.length === 0) return base
+  const note = `[Attached ${images.length === 1 ? 'image' : 'images'}: ${images.map((img) => img.name).join(', ')}]`
+  return base !== '' ? `${base}\n${note}` : note
+}
+
+/** Full question text of a side-chat entry, including any guidance steered into its turn. */
+export function entryQuestionText(
+  entry: Pick<SideChatEntry, 'question' | 'quote' | 'images' | 'steers'>,
+): string {
+  const base = questionWithImagesNote(entry.question, entry.quote, entry.images)
+  if (!entry.steers || entry.steers.length === 0) return base
+  const steered = entry.steers.map((item) =>
+    questionWithImagesNote(item.question, item.quote, item.images),
+  )
+  return [base, ...steered].filter(Boolean).join('\n\n')
 }
 
 /** The answered side questions a follow-up carries, oldest first. */
@@ -110,7 +255,7 @@ export function sideHistory(
   let used = 0
   for (let i = answered.length - 1; i >= 0 && picked.length < SIDE_HISTORY; i--) {
     const entry = answered[i]!
-    const turn = { question: questionText(entry.question, entry.quote), answer: entry.answer }
+    const turn = { question: entryQuestionText(entry), answer: entry.answer }
     used += turn.question.length + turn.answer.length
     if (used > SIDE_HISTORY_CHARS && picked.length > 0) break
     picked.unshift(turn)
@@ -123,21 +268,26 @@ export function sideHistory(
  * session runs on, then the question. A fork told only in its instructions ran the interrupted
  * command again and finished the session's task.
  */
-export function sideTurnText(ask: Pick<SideQuestion, 'question' | 'history'>): string {
+export function sideTurnText(ask: Pick<SideQuestion, 'question' | 'history' | 'images'>): string {
   const parts: string[] = []
   if (ask.history.length > 0) {
     const earlier = ask.history.map((turn) => `Q: ${turn.question}\nA: ${turn.answer}`)
     parts.push(`<earlier_side_questions>\n${earlier.join('\n\n')}\n</earlier_side_questions>`)
   }
   parts.push(SIDE_TURN_REMINDER)
-  parts.push(`Side question:\n${ask.question}`)
+  const question = ask.question.trim()
+  parts.push(
+    question !== ''
+      ? `Side question:\n${ask.question}`
+      : 'Side question:\n(See the attached image(s).)',
+  )
   return parts.join('\n\n')
 }
 
 /** The whole prompt of a hidden session: what it is for, the carried conversation and the turn. */
 export function hiddenPrompt(
   carried: string | null,
-  ask: Pick<SideQuestion, 'question' | 'history'>,
+  ask: Pick<SideQuestion, 'question' | 'history' | 'images'>,
 ): string {
   return [
     HIDDEN_INSTRUCTIONS,
@@ -172,12 +322,73 @@ export function copySaw(
   return { source: 'copy', compacted, copy, fellBackFrom }
 }
 
+const FAST_ALIASES = new Set(['fast', 'priority'])
+const STANDARD_SPEED_ALIASES = new Set(['default', 'standard', 'off', 'normal'])
+
+const isFastBooleanOption = (option: ConfigOption): boolean =>
+  option.type === 'boolean' &&
+  (option.id === 'fast-mode' || option.id === 'fast' || /fast/i.test(option.id))
+
+const isSpeedSelectOption = (option: ConfigOption): boolean =>
+  option.category === 'model_config' && option.type === 'select' && option.id === 'service-tier'
+
+/** The active `thought_level` value of a session's config, or null when absent. */
+export function effortOf(config: readonly ConfigOption[]): string | null {
+  const option = config.find((o) => o.category === 'thought_level' && o.type === 'select')
+  return typeof option?.value === 'string' ? option.value : null
+}
+
+/** The active fast-mode state of a session's config, or null when absent or non-binary (e.g. ultrafast). */
+export function fastOf(config: readonly ConfigOption[]): boolean | null {
+  const boolOption = config.find(isFastBooleanOption)
+  if (boolOption) return booleanConfigValue(boolOption) ?? null
+  const speedOption = config.find(isSpeedSelectOption)
+  if (speedOption && typeof speedOption.value === 'string') {
+    const normalized = speedOption.value.trim().toLowerCase()
+    if (STANDARD_SPEED_ALIASES.has(normalized)) return false
+    if (FAST_ALIASES.has(normalized)) return true
+  }
+  return null
+}
+
+/**
+ * Whether any requested side-chat override (`model`, `effort`, `fast`) differs from the session's
+ * active configuration (treating a model choice's `shownAs` alias as matching the active model).
+ */
+export function sideOverridesDiffer(
+  config: readonly ConfigOption[],
+  overrides: SideQuestionOverrides | undefined,
+): boolean {
+  if (!overrides) return false
+  const wantedModel =
+    typeof overrides.model === 'string' && overrides.model.trim() !== '' ? overrides.model : null
+  if (wantedModel !== null) {
+    const modelOption = config.find((o) => o.category === 'model' && o.type === 'select')
+    if (!modelOption || typeof modelOption.value !== 'string') return true
+    const activeChoice = modelOption.choices?.find((choice) => choice.value === modelOption.value)
+    if (wantedModel !== modelOption.value && wantedModel !== activeChoice?.shownAs) return true
+  }
+  const wantedEffort =
+    typeof overrides.effort === 'string' && overrides.effort.trim() !== '' ? overrides.effort : null
+  if (wantedEffort !== null) {
+    const activeEffort = effortOf(config)
+    if (activeEffort === null || wantedEffort !== activeEffort) return true
+  }
+  if (typeof overrides.fast === 'boolean') {
+    if (config.length === 0) return true
+    const fastOption = config.find(isFastBooleanOption) ?? config.find(isSpeedSelectOption)
+    const activeFast = fastOption ? fastOf(config) : false
+    if (activeFast === null || overrides.fast !== activeFast) return true
+  }
+  return false
+}
+
 /** Sets the model on a session the agent opened when it offers it, so it answers as the session does. */
 async function useModel(
   connection: HiddenRuntime['connection'],
   setup: OpenedSession,
   model: string | null,
-): Promise<void> {
+): Promise<ConfigOption[]> {
   const option = setup.config.find((o) => o.category === 'model' && o.type === 'select')
   if (
     option &&
@@ -185,7 +396,118 @@ async function useModel(
     model !== option.value &&
     option.choices?.some((choice) => choice.value === model)
   ) {
-    await connection.setConfigOption(setup.sessionId, option.id, model)
+    const updated = await connection.setConfigOption(setup.sessionId, option.id, model)
+    return Array.isArray(updated) && updated.length > 0 ? updated : setup.config
+  }
+  return setup.config
+}
+
+/**
+ * Sets `thought_level` on an opened hidden/forked session to `effort` (falling back to the nearest
+ * lower supported level via `carriedLevel` when the model lacks that exact tier). Best-effort: an
+ * adapter that refuses the override still answers at its active effort.
+ */
+async function useEffort(
+  connection: HiddenRuntime['connection'],
+  sessionId: string,
+  config: readonly ConfigOption[],
+  effort: string | null,
+  signal: AbortSignal,
+  log: (message: string) => void,
+): Promise<readonly ConfigOption[]> {
+  if (!effort) return config
+  const option = config.find((o) => o.category === 'thought_level' && o.type === 'select')
+  if (!option) return config
+  const target = option.choices?.some((choice) => choice.value === effort)
+    ? effort
+    : carriedLevel(option, effort)
+  if (target === null || target === option.value) return config
+  try {
+    const updated = await connection.setConfigOption(sessionId, option.id, target)
+    return Array.isArray(updated) && updated.length > 0 ? updated : config
+  } catch (error) {
+    if (signal.aborted) throw error
+    log(
+      `Could not set thinking effort on ${sessionId} to ${target}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return config
+  }
+}
+
+/**
+ * Sets fast mode on an opened hidden/forked session when it exposes a boolean fast toggle
+ * (`fast-mode` / `fast`) or a multi-tier `service-tier` select with Fast and Standard choices.
+ */
+async function useFast(
+  connection: HiddenRuntime['connection'],
+  sessionId: string,
+  config: readonly ConfigOption[],
+  fast: boolean | null,
+  signal: AbortSignal,
+  log: (message: string) => void,
+): Promise<readonly ConfigOption[]> {
+  if (typeof fast !== 'boolean') return config
+  const boolOption = config.find(isFastBooleanOption)
+  if (boolOption) {
+    if (booleanConfigValue(boolOption) === fast) return config
+    try {
+      const updated = await connection.setConfigOption(sessionId, boolOption.id, fast)
+      return Array.isArray(updated) && updated.length > 0 ? updated : config
+    } catch (error) {
+      if (signal.aborted) throw error
+      log(
+        `Could not set fast mode on ${sessionId} to ${String(fast)}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return config
+    }
+  }
+  const speedOption = config.find(isSpeedSelectOption)
+  if (!speedOption?.choices) return config
+  const targetChoice = fast
+    ? speedOption.choices.find(
+        (choice) =>
+          FAST_ALIASES.has(choice.value.trim().toLowerCase()) ||
+          FAST_ALIASES.has(choice.name.trim().toLowerCase()),
+      )
+    : speedOption.choices.find((choice) =>
+        STANDARD_SPEED_ALIASES.has(choice.value.trim().toLowerCase()),
+      )
+  if (!targetChoice || targetChoice.value === speedOption.value) return config
+  try {
+    const updated = await connection.setConfigOption(sessionId, speedOption.id, targetChoice.value)
+    return Array.isArray(updated) && updated.length > 0 ? updated : config
+  } catch (error) {
+    if (signal.aborted) throw error
+    log(
+      `Could not set speed tier on ${sessionId} to ${targetChoice.value}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return config
+  }
+}
+
+/**
+ * Lowers a fork's `thought_level` option to the lowest safer level offered, used for lightweight
+ * background next-message suggestions. Best-effort: an adapter that refuses the override still
+ * answers at its inherited effort.
+ */
+async function useLowestEffort(
+  connection: HiddenRuntime['connection'],
+  sessionId: string,
+  config: readonly ConfigOption[],
+  signal: AbortSignal,
+  log: (message: string) => void,
+): Promise<void> {
+  const option = config.find((o) => o.category === 'thought_level' && o.type === 'select')
+  const target = loweredLevel(option)
+  if (!option || target === null) return
+  try {
+    await connection.setConfigOption(sessionId, option.id, target)
+  } catch (error) {
+    if (!signal.aborted) {
+      log(
+        `Could not lower thinking effort on fork ${sessionId} to ${target}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
   }
 }
 
@@ -193,8 +515,14 @@ export interface HiddenAnswerRequest {
   /** The folder the hidden session runs in: Kettu's own, never the project's. */
   dir: string
   prompt: string
-  /** The session's model, set on the hidden session when the agent offers it. */
+  /** Optional image blocks attached to the side question. */
+  images?: readonly PromptImageBlock[]
+  /** The model to set on the hidden session when the agent offers it. */
   model: string | null
+  /** Optional reasoning effort to apply on the hidden session when offered. */
+  effort?: string | null
+  /** Optional fast mode to apply on the hidden session when offered. */
+  fast?: boolean | null
   signal: AbortSignal
   text(answer: string): void
   log(message: string): void
@@ -212,7 +540,7 @@ export async function answerHidden(
 ): Promise<string> {
   const { connection } = runtime
   const timeoutMs = request.timeoutMs ?? SIDE_TIMEOUT_MS
-  const blocks: PromptBlock[] = [{ type: 'text', text: request.prompt }]
+  const blocks = sidePromptBlocks(request.prompt, request.images)
   const timeout = AbortSignal.timeout(timeoutMs)
   const signal = AbortSignal.any([request.signal, timeout])
   if (connection.answerQuestion) {
@@ -222,7 +550,18 @@ export async function answerHidden(
         answer += delta
         request.text(answer)
       }
-      return await connection.answerQuestion(request.dir, blocks, grow, signal)
+      const overrides: SideQuestionOverrides = {
+        ...(typeof request.model === 'string' && request.model !== ''
+          ? { model: request.model }
+          : {}),
+        ...(typeof request.effort === 'string' && request.effort !== ''
+          ? { effort: request.effort }
+          : {}),
+        ...(typeof request.fast === 'boolean' ? { fast: request.fast } : {}),
+      }
+      return Object.keys(overrides).length > 0
+        ? await connection.answerQuestion(request.dir, blocks, grow, signal, overrides)
+        : await connection.answerQuestion(request.dir, blocks, grow, signal)
     } catch (error) {
       if (timeout.aborted) {
         throw new LocalizedError(
@@ -250,8 +589,39 @@ export async function answerHidden(
     const setup = await opening
     sessionId = setup.sessionId
     signal.throwIfAborted()
-    await useModel(connection, setup, request.model)
-    const messages = await connection.collect(setup.sessionId, request.prompt)
+    const afterModel = await useModel(connection, setup, request.model)
+    if (timeout.aborted) {
+      throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
+    }
+    signal.throwIfAborted()
+    const afterEffort = await useEffort(
+      connection,
+      setup.sessionId,
+      afterModel,
+      request.effort ?? null,
+      signal,
+      request.log,
+    )
+    if (timeout.aborted) {
+      throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
+    }
+    signal.throwIfAborted()
+    await useFast(
+      connection,
+      setup.sessionId,
+      afterEffort,
+      request.fast ?? null,
+      signal,
+      request.log,
+    )
+    if (timeout.aborted) {
+      throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
+    }
+    signal.throwIfAborted()
+    const messages = await connection.collect(
+      setup.sessionId,
+      request.images && request.images.length > 0 ? blocks : request.prompt,
+    )
     if (timeout.aborted) {
       throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
     }
@@ -275,8 +645,19 @@ export interface ForkAnswerRequest {
   /** Forks the session where no thread shows the fork; rejects when the agent cannot. */
   open(signal?: AbortSignal): Promise<OpenedSession>
   prompt: string
-  /** The session's model, set on the fork when the agent offers it. */
+  /** Optional image blocks attached to the side question. */
+  images?: readonly PromptImageBlock[]
+  /** The model to set on the fork when the agent offers it. */
   model: string | null
+  /** Optional reasoning effort to apply on the fork when offered. */
+  effort?: string | null
+  /** Optional fast mode to apply on the fork when offered. */
+  fast?: boolean | null
+  /**
+   * Lowers thinking effort on the fork to its lowest safer offered level after syncing the model,
+   * used for lightweight background next-message suggestions.
+   */
+  minimizeEffort?: boolean
   signal: AbortSignal
   text(answer: string): void
   log(message: string): void
@@ -301,16 +682,37 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   })
 }
 
+export interface ForkAnswerResult {
+  text: string
+  tokens: TokenTotals | null
+  model: string | null
+  models: ModelTokens[]
+  /** End-to-end wall-clock duration from fork open through collect completion, in milliseconds. */
+  durationMs: number
+  /** Subprocess cold-start / handshake duration in milliseconds, when reported by the adapter. */
+  coldStartMs: number | null
+  /** Wall-clock duration spent opening the fork session, in milliseconds. */
+  forkOpenMs: number
+  /** Wall-clock duration spent running the collect turn, in milliseconds. */
+  collectDurationMs: number
+}
+
+function selectedModelOf(config: readonly ConfigOption[]): string | null {
+  const option = config.find((o) => o.category === 'model' && o.type === 'select')
+  return typeof option?.value === 'string' && option.value !== '' ? option.value : null
+}
+
 /**
  * Answers in a fork of the session the agent makes, then removes the fork, however the answer
- * ended. Rejects with `SideQuestionUnsupported` when the agent cannot remove a hidden session
- * without a trace or the fork cannot be made, so the question can go another way; any other
- * failure, a stop or a time-out rejects as it is.
+ * ended, returning text along with collected token usage, model, and timing metrics. Rejects with
+ * `SideQuestionUnsupported` when the agent cannot remove a hidden session without a trace or the
+ * fork cannot be made, so the question can go another way; any other failure, a stop or a time-out
+ * rejects as it is.
  */
-export async function answerFork(
+export async function answerForkWithUsage(
   runtime: HiddenRuntime,
   request: ForkAnswerRequest,
-): Promise<string> {
+): Promise<ForkAnswerResult> {
   const { connection } = runtime
   if (!connection.hiddenSessions) {
     throw new SideQuestionUnsupported(
@@ -330,6 +732,7 @@ export async function answerFork(
     if (sessionId) void connection.cancel(sessionId).catch(() => {})
   }
   signal.addEventListener('abort', stop)
+  const startedAt = performance.now()
   const opening = request.open(signal)
   // Avoid an unhandled rejection if abort or timeout settles before `opening` rejects.
   opening.catch(() => {})
@@ -349,17 +752,91 @@ export async function answerFork(
         `the session could not be forked: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
+    const forkOpenMs = Math.max(0, Math.round(performance.now() - startedAt))
     sessionId = setup.sessionId
     signal.throwIfAborted()
-    await useModel(connection, setup, request.model)
-    const messages = await connection.collect(setup.sessionId, request.prompt)
+    const afterModel = await useModel(connection, setup, request.model)
+    let currentConfig: readonly ConfigOption[] = afterModel
+    if (typeof request.effort === 'string' && request.effort !== '') {
+      if (timeout.aborted) {
+        throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
+      }
+      signal.throwIfAborted()
+      currentConfig = await useEffort(
+        connection,
+        setup.sessionId,
+        currentConfig,
+        request.effort,
+        signal,
+        request.log,
+      )
+    } else if (request.minimizeEffort) {
+      if (timeout.aborted) {
+        throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
+      }
+      signal.throwIfAborted()
+      await useLowestEffort(connection, setup.sessionId, currentConfig, signal, request.log)
+    }
+    if (typeof request.fast === 'boolean') {
+      if (timeout.aborted) {
+        throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
+      }
+      signal.throwIfAborted()
+      await useFast(connection, setup.sessionId, currentConfig, request.fast, signal, request.log)
+    }
     if (timeout.aborted) {
       throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
     }
     signal.throwIfAborted()
-    const answer = messages.join('\n\n')
+    const promptInput =
+      request.images && request.images.length > 0
+        ? sidePromptBlocks(request.prompt, request.images)
+        : request.prompt
+    const collectStartedAt = performance.now()
+    let collected: CollectedTurn
+    if (connection.collectWithUsage) {
+      collected = await connection.collectWithUsage(setup.sessionId, promptInput)
+    } else {
+      const texts = await connection.collect(setup.sessionId, promptInput)
+      collected = {
+        texts,
+        tokens: null,
+        model: null,
+        models: [],
+        durationMs: Math.max(0, Math.round(performance.now() - collectStartedAt)),
+        coldStartMs: null,
+      }
+    }
+    const collectDurationMs =
+      typeof collected.durationMs === 'number' && Number.isFinite(collected.durationMs)
+        ? Math.max(0, Math.round(collected.durationMs))
+        : Math.max(0, Math.round(performance.now() - collectStartedAt))
+    if (timeout.aborted) {
+      throw new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } })
+    }
+    signal.throwIfAborted()
+    const answer = collected.texts.join('\n\n')
     request.text(answer)
-    return answer
+    const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
+    const resolvedModel =
+      collected.model ??
+      collected.models?.[0]?.model ??
+      selectedModelOf(currentConfig) ??
+      request.model ??
+      null
+    return {
+      text: answer,
+      tokens: collected.tokens ?? null,
+      model: resolvedModel,
+      models: collected.models ?? [],
+      durationMs,
+      coldStartMs:
+        typeof collected.coldStartMs === 'number' && Number.isFinite(collected.coldStartMs)
+          ? Math.max(0, Math.round(collected.coldStartMs))
+          : null,
+      forkOpenMs,
+      collectDurationMs,
+    }
   } finally {
     signal.removeEventListener('abort', stop)
     if (sessionId) await remove(sessionId)
@@ -370,4 +847,17 @@ export async function answerFork(
         () => {},
       )
   }
+}
+
+/**
+ * Answers in a fork of the session the agent makes, then removes the fork, however the answer
+ * ended. Rejects with `SideQuestionUnsupported` when the agent cannot remove a hidden session
+ * without a trace or the fork cannot be made, so the question can go another way; any other
+ * failure, a stop or a time-out rejects as it is.
+ */
+export async function answerFork(
+  runtime: HiddenRuntime,
+  request: ForkAnswerRequest,
+): Promise<string> {
+  return (await answerForkWithUsage(runtime, request)).text
 }

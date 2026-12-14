@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { WORKFLOW_DESCRIPTION_CHARS, outcomeName, stepName, workflowText } from '@shared/workflow'
-import { addParallelSplit, patchWorkflowMeta, patchWorkflowStep } from '@shared/workflow-ast'
+import {
+  addParallelSplit,
+  inspectWorkflowYaml,
+  patchWorkflowMeta,
+  patchWorkflowStep,
+} from '@shared/workflow-ast'
+import { diffWorkflows } from '@shared/workflow-diff'
 import { parseWorkflow, workflowHash, toolProblems } from './format'
+import { sameFlow } from './graph'
 
 const STEPS = `
 steps:
@@ -492,5 +499,129 @@ steps:
       'backend',
       splitRes.stepId,
     ])
+  })
+
+  it('#4724：解析并校验步骤级可选字段 interactive（默认 false、true 正常解析、非法类型及人工步骤报错）', () => {
+    // 1. 省略 interactive 默认为 false
+    const omitted = parseWorkflow(workflow(STEPS))
+    expect(omitted.problems).toEqual([])
+    expect(omitted.workflow!.steps[0]!.interactive).toBe(false)
+    expect(omitted.workflow!.steps[1]!.interactive).toBe(false)
+
+    // 2. 显式 interactive: true / false 正常解析
+    const withInteractive = (line: string) =>
+      workflow(STEPS.replace('prompt: Build it.', `prompt: Build it.\n    ${line}`))
+    const enabled = parseWorkflow(withInteractive('interactive: true'))
+    expect(enabled.problems).toEqual([])
+    expect(enabled.workflow!.steps[0]!.interactive).toBe(true)
+    expect(enabled.workflow!.steps[1]!.interactive).toBe(false)
+
+    const disabled = parseWorkflow(withInteractive('interactive: false'))
+    expect(disabled.problems).toEqual([])
+    expect(disabled.workflow!.steps[0]!.interactive).toBe(false)
+
+    // 3. 非法非布尔类型（字符串、数字、null）报错
+    expect(problemsOf(withInteractive('interactive: "yes"'))).toEqual([
+      'steps[0].interactive: must be true or false',
+    ])
+    expect(problemsOf(withInteractive('interactive: 1'))).toEqual([
+      'steps[0].interactive: must be true or false',
+    ])
+    expect(problemsOf(withInteractive('interactive: null'))).toEqual([
+      'steps[0].interactive: must be true or false',
+    ])
+
+    // 4. 人工步骤（by: you）不允许开启 interactive
+    const personInteractive = workflow(`
+steps:
+  - id: ok
+    name: Approve
+    by: you
+    interactive: true
+    prompt: Approve?
+    outcomes:
+      - name: Yes
+        end: done
+      - name: No
+        end: dropped
+`)
+    expect(problemsOf(personInteractive)).toContain(
+      "steps[0].interactive: a person's step cannot be interactive",
+    )
+
+    // 5. workflow-ast 无损解析、校验与写回，以及 diffWorkflows / sameFlow 识别变更
+    const astEnabled = inspectWorkflowYaml(withInteractive('interactive: true'))
+    expect(astEnabled.syntaxError).toBeNull()
+    expect(astEnabled.view!.problems).toEqual([])
+    expect(astEnabled.view!.steps[0]!.interactive).toBe(true)
+    expect(astEnabled.view!.workflow!.steps[0]!.interactive).toBe(true)
+
+    const astInvalid = inspectWorkflowYaml(withInteractive('interactive: "yes"'))
+    expect(astInvalid.view!.problems).toContainEqual({
+      at: 'steps[0].interactive',
+      message: 'must be true or false',
+    })
+
+    const patchedOn = patchWorkflowStep(workflow(STEPS), 'build', { interactive: true })
+    expect(parseWorkflow(patchedOn).workflow!.steps[0]!.interactive).toBe(true)
+    const patchedOff = patchWorkflowStep(patchedOn, 'build', { interactive: false })
+    expect(parseWorkflow(patchedOff).workflow!.steps[0]!.interactive).toBe(false)
+    expect(patchedOff).not.toContain('interactive:')
+
+    const diff = diffWorkflows(omitted.workflow!, enabled.workflow!)
+    expect(diff.stepsModified).toHaveLength(1)
+    expect(diff.stepsModified[0]!.changes).toContain('interactive')
+    expect(sameFlow(omitted.workflow!, enabled.workflow!)).toBe(false)
+    expect(sameFlow(omitted.workflow!, disabled.workflow!)).toBe(true)
+  })
+
+  it('#4410: parses, validates, AST-patches, and diffs optional global max_rounds and max_duration_minutes', () => {
+    // 1. Omitted by default (zero breaking change, unlimited).
+    const base = parseWorkflow(workflow(STEPS))
+    expect(base.problems).toEqual([])
+    expect(base.workflow!.maxRounds).toBeUndefined()
+    expect(base.workflow!.maxDurationMinutes).toBeUndefined()
+
+    // 2. Valid positive integers parse cleanly.
+    const capped = parseWorkflow(workflow(`max_rounds: 12\nmax_duration_minutes: 45\n${STEPS}`))
+    expect(capped.problems).toEqual([])
+    expect(capped.workflow!.maxRounds).toBe(12)
+    expect(capped.workflow!.maxDurationMinutes).toBe(45)
+
+    // 3. Out-of-range or non-integer values are rejected with clear paths.
+    expect(problemsOf(workflow(`max_rounds: 0\n${STEPS}`))).toEqual([
+      'max_rounds: must be a whole number from 1 to 500',
+    ])
+    expect(problemsOf(workflow(`max_rounds: 501\n${STEPS}`))).toEqual([
+      'max_rounds: must be a whole number from 1 to 500',
+    ])
+    expect(problemsOf(workflow(`max_duration_minutes: -5\n${STEPS}`))).toEqual([
+      'max_duration_minutes: must be a whole number from 1 to 10080',
+    ])
+    expect(problemsOf(workflow(`max_duration_minutes: "30"\n${STEPS}`))).toEqual([
+      'max_duration_minutes: must be a whole number from 1 to 10080',
+    ])
+
+    // 4. Lossless YAML AST inspection and patching preserve comments and clear cleanly to unlimited.
+    const withComment = `# Keep this comment\n${workflow(STEPS)}`
+    const patched = patchWorkflowMeta(withComment, { maxRounds: 10, maxDurationMinutes: 60 })
+    expect(patched).toContain('# Keep this comment')
+    const inspected = inspectWorkflowYaml(patched)
+    expect(inspected.syntaxError).toBeNull()
+    expect(inspected.view!.problems).toEqual([])
+    expect(inspected.view!.maxRounds).toBe(10)
+    expect(inspected.view!.maxDurationMinutes).toBe(60)
+    expect(inspected.view!.workflow!.maxRounds).toBe(10)
+    expect(inspected.view!.workflow!.maxDurationMinutes).toBe(60)
+
+    const cleared = patchWorkflowMeta(patched, { maxRounds: null, maxDurationMinutes: null })
+    expect(cleared).not.toContain('max_rounds')
+    expect(cleared).not.toContain('max_duration_minutes')
+    expect(inspectWorkflowYaml(cleared).view!.maxRounds).toBeNull()
+    expect(inspectWorkflowYaml(cleared).view!.maxDurationMinutes).toBeNull()
+
+    // 5. diffWorkflows surfaces metadata changes on global circuit breaker caps.
+    const diff = diffWorkflows(base.workflow!, capped.workflow!)
+    expect(diff.metaChanged).toEqual(['max_rounds', 'max_duration_minutes'])
   })
 })

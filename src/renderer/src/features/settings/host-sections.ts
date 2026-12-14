@@ -4,25 +4,24 @@ import {
   openSettingsItem,
   openSettingsRow,
   useViewStore,
-  type SettingsSection,
+  type SettingsPart,
 } from '@renderer/stores/view'
 import { windowHost } from '@renderer/stores/window-host'
 
 /** The sections that belong to a host, which the host picker switches. */
-export const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
+export const HOST_SECTIONS: ReadonlySet<SettingsPart> = new Set<SettingsPart>([
+  'remote',
   'agents',
   'harnesses',
   'providers',
   'memory',
-  'usage',
-  'git',
-  'archived',
+  'workflows',
+  'bots',
+  'devtools',
+  'permissions',
   'artifacts',
-  'sharing',
-  'terminal',
-  'ssh-servers',
-  'computer-use',
-  'remote',
+  'usage',
+  'storage',
   'advanced',
 ])
 
@@ -49,7 +48,7 @@ export function openHostSettings(hostId: string | null): void {
 /** Opens one of the host's sections at an item's own page, as a link from its thread does. */
 export function openHostSettingsItem(
   hostId: string | null,
-  section: SettingsSection,
+  section: SettingsPart,
   item: string | null,
 ): void {
   if (!useViewStore.getState().settings.open) picked = true
@@ -60,7 +59,7 @@ export function openHostSettingsItem(
 /** Opens one of the host's sections, or an item's page there, at a row, which flashes. */
 export function openHostSettingsRow(
   hostId: string | null,
-  section: SettingsSection,
+  section: SettingsPart,
   item: string | null,
   row: string,
 ): void {

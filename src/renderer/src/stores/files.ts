@@ -5,6 +5,7 @@ import type { AgentId } from '@shared/agents'
 import { isDirectoryReadError, type FileContent, type FolderList } from '@shared/files'
 import type { FileDiff } from '@shared/git'
 import { mediaUrlVersion, sameMediaGrant } from '@shared/media'
+import { buildNfcPathMap } from '@shared/reply-file-link'
 import { errorCode, errorMessage, host } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { sessionFolder } from '@renderer/lib/session-folder'
@@ -16,6 +17,12 @@ import {
   invalidateAllMedia,
   invalidateMediaForProject,
 } from '@renderer/features/session/media/grants'
+import {
+  activeBotPageId,
+  openDiffOnBotPage,
+  openFileOnBotPage,
+  revealFolderOnBotPage,
+} from '@renderer/features/bots/bot-open-targets'
 import { useGitStore } from './git'
 import { isPathWithinRepo } from './project-repos'
 import { useProjectsStore } from './projects'
@@ -49,10 +56,16 @@ export interface ProjectFiles {
   ignored: string[]
   /** Folders git ignores as a whole, read with `readIgnoredFolder` only once opened. */
   ignoredFolders: string[]
+  /** Symlinked folders pointing outside the project root; shown as non-expandable notices. */
+  externalSymlinks: string[]
   /** The same paths, for telling whether a reference in a reply names a file. */
   known: ReadonlySet<string>
   /** 项目内所有已知目录（含文件祖先目录、空目录与被忽略目录），用于区分文件夹引用与文件引用。 */
   knownFolders: ReadonlySet<string>
+  /** Optional NFC -> exact disk path maps when the host returns non-NFC Unicode paths (e.g. macOS). */
+  normalizedKnown?: ReadonlyMap<string, string>
+  normalizedIgnored?: ReadonlyMap<string, string>
+  normalizedFolders?: ReadonlyMap<string, string>
   truncated: boolean
   error: string | null
 }
@@ -266,6 +279,12 @@ const queuedReloads = new Set<string>()
 /** By project, how many views show its list now: the Files pane and an open `@` mention list. */
 const watchers = new Map<string, number>()
 
+/** By project, how many mounted session views render replies referencing its files. */
+const activeSessions = new Map<string, number>()
+
+const isTrackedRoot = (projectPath: string): boolean =>
+  watchers.has(projectPath) || activeSessions.has(projectPath)
+
 /** Projects whose working tree changed since their list was read, while nothing showed it. */
 const staleLists = new Set<string>()
 
@@ -287,31 +306,55 @@ export function loadFiles(projectPath: string, options: { queue?: boolean } = {}
   }
   staleLists.delete(projectPath)
   const request = host('files.list', { projectPath })
-    .then(({ paths, folders = [], ignored = [], ignoredFolders = [], truncated }): ProjectFiles => {
-      // An unchanged list keeps its arrays, so nothing that indexes them works again.
-      const before = useFilesStore.getState().byProject[projectPath]
-      if (
-        before &&
-        !before.error &&
-        before.truncated === truncated &&
-        samePaths(before.paths, paths) &&
-        samePaths(before.folders, folders) &&
-        samePaths(before.ignored, ignored) &&
-        samePaths(before.ignoredFolders, ignoredFolders)
-      ) {
-        return before
-      }
-      return {
+    .then(
+      ({
         paths,
-        folders,
-        ignored,
-        ignoredFolders,
-        known: new Set(paths),
-        knownFolders: collectKnownFolders(paths, folders, ignored, ignoredFolders),
+        folders = [],
+        ignored = [],
+        ignoredFolders = [],
+        externalSymlinks = [],
         truncated,
-        error: null,
-      }
-    })
+      }): ProjectFiles => {
+        // An unchanged list keeps its arrays, so nothing that indexes them works again.
+        const before = useFilesStore.getState().byProject[projectPath]
+        if (
+          before &&
+          !before.error &&
+          before.truncated === truncated &&
+          samePaths(before.paths, paths) &&
+          samePaths(before.folders, folders) &&
+          samePaths(before.ignored, ignored) &&
+          samePaths(before.ignoredFolders, ignoredFolders) &&
+          samePaths(before.externalSymlinks, externalSymlinks)
+        ) {
+          return before
+        }
+        const knownFolders = collectKnownFolders(
+          paths,
+          folders,
+          ignored,
+          ignoredFolders,
+          externalSymlinks,
+        )
+        const normalizedKnown = buildNfcPathMap(paths)
+        const normalizedIgnored = buildNfcPathMap(ignored)
+        const normalizedFolders = buildNfcPathMap(knownFolders)
+        return {
+          paths,
+          folders,
+          ignored,
+          ignoredFolders,
+          externalSymlinks,
+          known: new Set(paths),
+          knownFolders,
+          ...(normalizedKnown && { normalizedKnown }),
+          ...(normalizedIgnored && { normalizedIgnored }),
+          ...(normalizedFolders && { normalizedFolders }),
+          truncated,
+          error: null,
+        }
+      },
+    )
     .catch((error: unknown) => {
       // A failed refresh keeps the list it had.
       const before = useFilesStore.getState().byProject[projectPath]
@@ -320,8 +363,12 @@ export function loadFiles(projectPath: string, options: { queue?: boolean } = {}
         folders: before?.folders ?? [],
         ignored: before?.ignored ?? [],
         ignoredFolders: before?.ignoredFolders ?? [],
+        externalSymlinks: before?.externalSymlinks ?? [],
         known: before?.known ?? new Set<string>(),
         knownFolders: before?.knownFolders ?? new Set<string>(),
+        ...(before?.normalizedKnown && { normalizedKnown: before.normalizedKnown }),
+        ...(before?.normalizedIgnored && { normalizedIgnored: before.normalizedIgnored }),
+        ...(before?.normalizedFolders && { normalizedFolders: before.normalizedFolders }),
         truncated: before?.truncated ?? false,
         error: errorMessage(error),
       }
@@ -339,7 +386,7 @@ export function loadFiles(projectPath: string, options: { queue?: boolean } = {}
             const oldest = keys[i]!
             if (
               oldest === projectPath ||
-              watchers.has(oldest) ||
+              isTrackedRoot(oldest) ||
               (s.open[oldest]?.length ?? 0) > 0
             ) {
               continue
@@ -404,7 +451,8 @@ const sameRead = (read: FolderRead | undefined, list: FolderList): boolean =>
   read?.status === 'read' &&
   read.truncated === list.truncated &&
   samePaths(read.files, list.files) &&
-  samePaths(read.folders, list.folders)
+  samePaths(read.folders, list.folders) &&
+  samePaths(read.externalSymlinks ?? [], list.externalSymlinks ?? [])
 
 /**
  * Reads again the folders read before that are still in an ignored folder of the new list, and
@@ -449,9 +497,61 @@ export function ensureFiles(projectPath: string): void {
 
 /** Lists the project's files unless they are known and nothing changed on disk since. */
 export function ensureFreshFiles(projectPath: string): void {
-  if (!useFilesStore.getState().byProject[projectPath] || staleLists.has(projectPath)) {
-    void loadFiles(projectPath)
+  const stale = staleLists.has(projectPath)
+  if (!useFilesStore.getState().byProject[projectPath] || stale) {
+    void loadFiles(projectPath, stale ? { queue: true } : undefined)
   }
+}
+
+/**
+ * Keeps the project's cached file index up to date with `files.changed`, git updates, and window
+ * focus while a session view is mounted, without starting a host filesystem watcher.
+ */
+export function keepFilesFresh(projectPath: string): () => void {
+  const count = activeSessions.get(projectPath) ?? 0
+  activeSessions.set(projectPath, count + 1)
+  if (!useFilesStore.getState().byProject[projectPath]) void loadFiles(projectPath)
+  else if (staleLists.has(projectPath)) refreshFiles(projectPath)
+  return () => {
+    const next = (activeSessions.get(projectPath) ?? 1) - 1
+    if (next > 0) activeSessions.set(projectPath, next)
+    else activeSessions.delete(projectPath)
+  }
+}
+
+const LINK_CHECK_COOLDOWN_MS = 1_500
+const checkedLinkMisses = new WeakMap<ProjectFiles, Set<string>>()
+const lastLinkCheckAt = new Map<string, number>()
+
+/**
+ * Triggers a bounded refresh when an unresolved local Markdown link in a reply is not yet in
+ * `byProject[projectPath]` (for example a workbook created mid-turn before `filesChanged` fires).
+ * Tracks checked misses per `ProjectFiles` snapshot so truly missing links never loop.
+ */
+export function ensureLinkChecked(projectPath: string, relativePath: string): void {
+  if (!projectPath || !relativePath) return
+  const current = useFilesStore.getState().byProject[projectPath]
+  if (!current) {
+    ensureFiles(projectPath)
+    return
+  }
+  if (current.error !== null) return
+  let misses = checkedLinkMisses.get(current)
+  if (misses?.has(relativePath)) return
+  if (!misses) {
+    misses = new Set()
+    checkedLinkMisses.set(current, misses)
+  }
+  misses.add(relativePath)
+  const now = Date.now()
+  if (
+    !staleLists.has(projectPath) &&
+    now - (lastLinkCheckAt.get(projectPath) ?? 0) < LINK_CHECK_COOLDOWN_MS
+  ) {
+    return
+  }
+  lastLinkCheckAt.set(projectPath, now)
+  void loadFiles(projectPath, { queue: true })
 }
 
 // A view that goes and comes back at once, as on switching sessions, keeps the host's watch, and
@@ -510,19 +610,27 @@ export function watchFiles(projectPath: string): () => void {
 export function rewatchFiles(hostId: string | null = null): void {
   invalidateAllMedia()
   invalidateFilePreviewCache()
+  const refreshed = new Set<string>()
   for (const projectPath of watchers.keys()) {
     if (hostOfPath(projectPath) === hostId) {
       watchOnHost(projectPath)
+      refreshFiles(projectPath)
+      refreshed.add(projectPath)
+    }
+  }
+  for (const projectPath of activeSessions.keys()) {
+    if (!refreshed.has(projectPath) && hostOfPath(projectPath) === hostId) {
       refreshFiles(projectPath)
     }
   }
 }
 
-/** Refreshes every currently watched project root, for window focus in multi-root or non-git workspaces. */
+/** Refreshes every currently watched or session-active project root on window focus. */
 export function refreshWatchedFiles(): void {
   invalidateAllMedia()
   invalidateFilePreviewCache()
-  for (const projectPath of watchers.keys()) refreshFiles(projectPath)
+  const targets = new Set<string>([...watchers.keys(), ...activeSessions.keys()])
+  for (const projectPath of targets) refreshFiles(projectPath)
 }
 
 function fresh(path: string, line: number | null, content: FileContent | null): OpenFile {
@@ -673,6 +781,11 @@ export function openFile(
   line: number | null = null,
   options: OpenDocOptions & { agent?: OpenFile['agent']; root?: string } = {},
 ): void {
+  const botId = activeBotPageId(useViewStore.getState().main)
+  if (botId) {
+    openFileOnBotPage(botId, projectPath, path, line, options, panelProjects)
+    return
+  }
   const panel = panelIn(projectPath, options.fromPanel === true)
   if (!panel) return
   notePanel(panel, projectPath)
@@ -715,6 +828,11 @@ export function revealFolder(
   path: string,
   options: { fromPanel?: boolean; root?: string } = {},
 ): void {
+  const botId = activeBotPageId(useViewStore.getState().main)
+  if (botId) {
+    revealFolderOnBotPage(botId, projectPath, path, options, panelProjects)
+    return
+  }
   const panel = panelIn(projectPath, options.fromPanel === true)
   if (!panel) return
   const normalized = path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
@@ -1132,23 +1250,31 @@ export function showOpenDiff(projectPath: string, target: DiffTarget): void {
  * `preview` open the preview tab's place, else a new tab.
  */
 export function openDiff(projectPath: string, target: DiffTarget, options?: OpenDocOptions): void {
+  const { path, oldPath, ref, projectFile, repoPath } = target
+  const tab: Extract<DocTab, { kind: 'diff' }> = {
+    kind: 'diff',
+    id: diffId(target),
+    path,
+    oldPath,
+    ref,
+    projectFile,
+    ...(repoPath && { repoPath }),
+    preview: options?.preview ?? false,
+  }
+  const botId = activeBotPageId(useViewStore.getState().main)
+  if (botId) {
+    const routed = openDiffOnBotPage(botId, projectPath, tab)
+    if (routed.kind !== 'work-session') return
+    notePanel(routed.sessionId, routed.projectPath)
+    const replaced = openDoc(routed.sessionId, tab, options)
+    if (replaced) release(routed.sessionId, routed.projectPath, replaced)
+    showOpenDiff(routed.projectPath, target)
+    return
+  }
   const panel = panelIn(projectPath, options?.fromPanel === true)
   if (!panel) return
   notePanel(panel, projectPath)
-  const { path, oldPath, ref, projectFile, repoPath } = target
-  const replaced = openDoc(
-    panel,
-    {
-      kind: 'diff',
-      id: diffId(target),
-      path,
-      oldPath,
-      ref,
-      projectFile,
-      ...(repoPath && { repoPath }),
-    },
-    options,
-  )
+  const replaced = openDoc(panel, tab, options)
   if (replaced) release(panel, projectPath, replaced)
   showOpenDiff(projectPath, target)
 }
@@ -1161,7 +1287,7 @@ const CHANGED_DELAY_MS = 50
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 
 function refreshSoon(projectPath: string, delay: number): void {
-  if (!watchers.has(projectPath)) {
+  if (!isTrackedRoot(projectPath)) {
     if (useFilesStore.getState().byProject[projectPath] || inFlight.has(projectPath)) {
       staleLists.add(projectPath)
     }
@@ -1186,6 +1312,9 @@ function notifyGitPathChanged(repoPath: string): void {
   const targets = new Set<string>([repoPath])
   for (const watched of watchers.keys()) {
     if (isPathWithinRepo(repoPath, watched)) targets.add(watched)
+  }
+  for (const active of activeSessions.keys()) {
+    if (isPathWithinRepo(repoPath, active)) targets.add(active)
   }
   for (const cached of Object.keys(useFilesStore.getState().byProject)) {
     if (isPathWithinRepo(repoPath, cached)) targets.add(cached)

@@ -3,7 +3,7 @@
 // 提供完全独立的组件与 Hook，可直接挂载至 Marketplace 的 Installed › Plugins › This computer
 // 及 ListingPage，零侵入现有 Marketplace 页面文件。
 
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
   ArrowReloadHorizontalIcon,
@@ -21,18 +21,31 @@ import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import {
   DYNAMIC_ISLAND_PLUGIN_ID,
+  PROTOCOL_BRIDGE_PLUGIN_ID,
+  REMOTE_DESKTOP_PLUGIN_ID,
   formatNativePluginBytes,
   nativePluginLocaleText,
   type NativePluginId,
   type NativePluginWhereDescriptor,
 } from '@shared/native-plugins'
+import { acceleratorKeys, defaultStopShortcut } from '@shared/computer-use'
+import { describePermission } from '@shared/plugins'
+import type {
+  RemoteDesktopHostStatus,
+  RemoteDesktopPermissionKind,
+  RemoteDesktopQuality,
+} from '@shared/remote-desktop'
+import type { IslandStyle } from '@shared/settings'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
+import { Kbd, KbdGroup } from '@renderer/components/ui/kbd'
 import { toast } from '@renderer/components/ui/toast'
+import { isWeb, platform } from '@renderer/lib/platform'
 import {
   DangerButton,
   LoadingDots,
   Meter,
+  Segmented,
   SettingSwitch,
 } from '@renderer/features/settings/controls'
 import { errorMessage } from '@renderer/lib/host'
@@ -65,12 +78,283 @@ function localizedField(
   return map[locale] ?? map[short] ?? map.en ?? fallback
 }
 
-/** 灵动岛专属配置卡片：与系统设置真实联动更新与额度提醒开关。 */
+/** Remote Desktop local host configuration card, macOS TCC 2-step guide, quality, shortcut, and auto-lock. */
+function RemoteDesktopSettingsCard({ installed }: { installed: boolean }) {
+  const { t } = useTranslation('marketplace')
+  const rd = useSettingsStore((s) => s.settings.remoteDesktop)
+  const stopShortcut = useSettingsStore((s) => s.settings.computerUse.stopShortcut)
+  const [saving, setSaving] = useState<string | null>(null)
+  const [requestingPerm, setRequestingPerm] = useState<RemoteDesktopPermissionKind | null>(null)
+  const [hostStatus, setHostStatus] = useState<RemoteDesktopHostStatus | null>(null)
+
+  const localOnlyLocked = isWeb
+  const isMac = platform === 'darwin' && !isWeb
+  const effectiveStatus = installed && !isWeb ? hostStatus : null
+  const permissions = effectiveStatus?.permissions ?? {
+    screenRecording: false,
+    accessibility: false,
+  }
+  const waitingPermissions =
+    installed && isMac && (!permissions.screenRecording || !permissions.accessibility)
+
+  // Initial status & permission probe, plus 1.5s polling while waiting for macOS TCC grants.
+  useEffect(() => {
+    if (!installed || isWeb) return
+    let cancelled = false
+    const probe = async (): Promise<void> => {
+      try {
+        const next = await window.kettu.remoteDesktop.request('remoteDesktop.probePermissions', {})
+        if (!cancelled) setHostStatus(next)
+      } catch {
+        try {
+          const fallback = await window.kettu.remoteDesktop.request('remoteDesktop.status', {})
+          if (!cancelled) setHostStatus(fallback)
+        } catch {
+          // Ignore transient startup failures while helper installs.
+        }
+      }
+    }
+    void probe()
+    const unsub = window.kettu.remoteDesktop.onEvent((event) => {
+      if (event.type === 'remoteDesktop.status' && !cancelled) {
+        setHostStatus(event.status)
+      }
+    })
+    return () => {
+      cancelled = true
+      unsub()
+    }
+  }, [installed])
+
+  useEffect(() => {
+    if (!waitingPermissions) return
+    let cancelled = false
+    const timer = setInterval(() => {
+      void window.kettu.remoteDesktop
+        .request('remoteDesktop.probePermissions', {})
+        .then((next) => {
+          if (!cancelled) setHostStatus(next)
+        })
+        .catch(() => {})
+    }, 1_500)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [waitingPermissions])
+
+  const patchRemoteDesktop = async (field: string, patch: Partial<typeof rd>): Promise<void> => {
+    setSaving(field)
+    try {
+      await window.kettu.settings.update({ remoteDesktop: patch })
+    } catch (err) {
+      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
+        tone: 'warning',
+      })
+    } finally {
+      setSaving(null)
+    }
+  }
+
+  const openPermissionSettings = async (permission: RemoteDesktopPermissionKind): Promise<void> => {
+    setRequestingPerm(permission)
+    try {
+      const next = await window.kettu.remoteDesktop.request('remoteDesktop.requestPermission', {
+        permission,
+      })
+      setHostStatus(next)
+    } catch (err) {
+      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
+        tone: 'warning',
+      })
+    } finally {
+      setRequestingPerm(null)
+    }
+  }
+
+  const shortcutKeys = acceleratorKeys(stopShortcut || defaultStopShortcut(platform), platform)
+
+  return (
+    <section className="k-plug-sec">
+      <h3>{t('nativePlugins.sections.settings')}</h3>
+      <div className="ui-sg-card">
+        <div className="k-native-row">
+          <div className="k-native-row__text">
+            <b>{t('nativePlugins.remoteDesktop.enableLabel')}</b>
+            <small>
+              {localOnlyLocked
+                ? t('nativePlugins.remoteDesktop.enableLocalOnly')
+                : t('nativePlugins.remoteDesktop.enableDesc')}
+            </small>
+          </div>
+          <span className="k-native-row__end">
+            <SettingSwitch
+              label={t('nativePlugins.remoteDesktop.enableLabel')}
+              checked={rd.enabled}
+              disabled={!installed || localOnlyLocked || saving === 'enabled'}
+              onChange={(next) => void patchRemoteDesktop('enabled', { enabled: next })}
+            />
+          </span>
+        </div>
+
+        <div className="k-native-row">
+          <div className="k-native-row__text">
+            <b>{t('nativePlugins.remoteDesktop.defaultQuality')}</b>
+            <small>{t('nativePlugins.remoteDesktop.defaultQualityDesc')}</small>
+          </div>
+          <span className="k-native-row__end">
+            <Segmented<RemoteDesktopQuality>
+              size="sm"
+              label={t('nativePlugins.remoteDesktop.defaultQuality')}
+              value={rd.defaultQuality}
+              disabled={!installed || saving === 'defaultQuality'}
+              options={[
+                { value: 'smooth', label: t('nativePlugins.remoteDesktop.qualityOptions.smooth') },
+                { value: 'auto', label: t('nativePlugins.remoteDesktop.qualityOptions.auto') },
+                { value: 'crisp', label: t('nativePlugins.remoteDesktop.qualityOptions.crisp') },
+                { value: 'native', label: t('nativePlugins.remoteDesktop.qualityOptions.native') },
+              ]}
+              onChange={(next) =>
+                void patchRemoteDesktop('defaultQuality', { defaultQuality: next })
+              }
+            />
+          </span>
+        </div>
+
+        <div className="k-native-row">
+          <div className="k-native-row__text">
+            <b>{t('nativePlugins.remoteDesktop.emergencyShortcut')}</b>
+            <small>{t('nativePlugins.remoteDesktop.emergencyShortcutDesc')}</small>
+          </div>
+          <span className="k-native-row__end">
+            <KbdGroup>
+              {shortcutKeys.map((key) => (
+                <Kbd key={key}>{key}</Kbd>
+              ))}
+            </KbdGroup>
+          </span>
+        </div>
+
+        <div className="k-native-row">
+          <div className="k-native-row__text">
+            <b>{t('nativePlugins.remoteDesktop.autoLock')}</b>
+            <small>{t('nativePlugins.remoteDesktop.autoLockDesc')}</small>
+          </div>
+          <span className="k-native-row__end">
+            <SettingSwitch
+              label={t('nativePlugins.remoteDesktop.autoLock')}
+              checked={rd.autoLockOnDisconnect}
+              disabled={!installed || saving === 'autoLockOnDisconnect'}
+              onChange={(next) =>
+                void patchRemoteDesktop('autoLockOnDisconnect', { autoLockOnDisconnect: next })
+              }
+            />
+          </span>
+        </div>
+
+        <div className="k-native-row">
+          <div className="k-native-row__text">
+            <b>{t('nativePlugins.remoteDesktop.smartModifiers')}</b>
+            <small>{t('nativePlugins.remoteDesktop.smartModifiersDesc')}</small>
+          </div>
+          <span className="k-native-row__end">
+            <SettingSwitch
+              label={t('nativePlugins.remoteDesktop.smartModifiers')}
+              checked={rd.smartModifierMap}
+              disabled={!installed || saving === 'smartModifierMap'}
+              onChange={(next) =>
+                void patchRemoteDesktop('smartModifierMap', { smartModifierMap: next })
+              }
+            />
+          </span>
+        </div>
+      </div>
+
+      {installed && isMac && (
+        <div className="ui-sg-card k-rd-tcc-card">
+          <div className="k-rd-tcc-head">
+            <b>{t('nativePlugins.remoteDesktop.permissionsCardTitle')}</b>
+            <small>{t('nativePlugins.remoteDesktop.permissionsCardDesc')}</small>
+          </div>
+
+          <div className="k-native-row">
+            <div className="k-native-row__text">
+              <b>{t('nativePlugins.remoteDesktop.stepScreenTitle')}</b>
+              <small>{t('nativePlugins.remoteDesktop.stepScreenDesc')}</small>
+            </div>
+            <span className="k-native-row__end">
+              {permissions.screenRecording ? (
+                <span className="k-native-badge" data-tone="success">
+                  {t('nativePlugins.remoteDesktop.permissionGranted')}
+                </span>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={requestingPerm === 'screenRecording'}
+                  onClick={() => void openPermissionSettings('screenRecording')}
+                >
+                  {t('nativePlugins.remoteDesktop.openSystemSettings')}
+                </Button>
+              )}
+            </span>
+          </div>
+
+          <div className="k-native-row">
+            <div className="k-native-row__text">
+              <b>{t('nativePlugins.remoteDesktop.stepAccessibilityTitle')}</b>
+              <small>{t('nativePlugins.remoteDesktop.stepAccessibilityDesc')}</small>
+            </div>
+            <span className="k-native-row__end">
+              {permissions.accessibility ? (
+                <span className="k-native-badge" data-tone="success">
+                  {t('nativePlugins.remoteDesktop.permissionGranted')}
+                </span>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={requestingPerm === 'accessibility'}
+                  onClick={() => void openPermissionSettings('accessibility')}
+                >
+                  {t('nativePlugins.remoteDesktop.openSystemSettings')}
+                </Button>
+              )}
+            </span>
+          </div>
+
+          {waitingPermissions && (
+            <div className="k-rd-tcc-poll" role="status" aria-live="polite">
+              <LoadingDots decorative className="size-3 text-(--accent)" />
+              <span>{t('nativePlugins.remoteDesktop.pollingHint')}</span>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  )
+}
+
+/** 灵动岛专属配置卡片：与系统设置真实联动形态偏好、更新与额度提醒开关。 */
 function DynamicIslandSettingsCard({ installed }: { installed: boolean }) {
   const { t } = useTranslation('marketplace')
+  const islandStyle = useSettingsStore((s) => s.settings.notifications.islandStyle)
   const updatesOn = useSettingsStore((s) => s.settings.notifications.updates)
   const planLimitsOn = useSettingsStore((s) => s.settings.notifications.planLimits)
-  const [saving, setSaving] = useState<'updates' | 'planLimits' | null>(null)
+  const [saving, setSaving] = useState<'islandStyle' | 'updates' | 'planLimits' | null>(null)
+
+  const changeStyle = async (next: IslandStyle): Promise<void> => {
+    setSaving('islandStyle')
+    try {
+      await window.kettu.settings.update({ notifications: { islandStyle: next } })
+    } catch (err) {
+      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
+        tone: 'warning',
+      })
+    } finally {
+      setSaving(null)
+    }
+  }
 
   const toggleNotice = async (field: 'updates' | 'planLimits', next: boolean): Promise<void> => {
     setSaving(field)
@@ -89,6 +373,30 @@ function DynamicIslandSettingsCard({ installed }: { installed: boolean }) {
     <section className="k-plug-sec">
       <h3>{t('nativePlugins.sections.settings')}</h3>
       <div className="ui-sg-card">
+        <div className="k-native-row">
+          <div className="k-native-row__text">
+            <b>{t('nativePlugins.islandSettings.cutoutStyle')}</b>
+            <small>{t('nativePlugins.islandSettings.cutoutStyleDesc')}</small>
+          </div>
+          <span className="k-native-row__end">
+            <Segmented<IslandStyle>
+              size="sm"
+              label={t('nativePlugins.islandSettings.cutoutStyle')}
+              value={islandStyle}
+              disabled={!installed || saving === 'islandStyle'}
+              options={[
+                { value: 'auto', label: t('nativePlugins.islandSettings.cutoutStyleOptions.auto') },
+                {
+                  value: 'notch',
+                  label: t('nativePlugins.islandSettings.cutoutStyleOptions.notch'),
+                },
+                { value: 'pill', label: t('nativePlugins.islandSettings.cutoutStyleOptions.pill') },
+              ]}
+              onChange={(next) => void changeStyle(next)}
+            />
+          </span>
+        </div>
+
         <div className="k-native-row">
           <div className="k-native-row__text">
             <b>{t('nativePlugins.islandSettings.replaceNotifications')}</b>
@@ -178,7 +486,9 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
   const { t } = useTranslation('marketplace')
   const locale = currentLocale()
   const { plugin, loading, error } = useNativePlugin(id)
-  const [busy, setBusy] = useState<'install' | 'toggle' | 'restart' | 'uninstall' | null>(null)
+  const [busy, setBusy] = useState<
+    'install' | 'toggle' | 'restart' | 'uninstall' | 'check' | 'update' | 'rollback' | null
+  >(null)
   const [confirmUninstall, setConfirmUninstall] = useState(false)
 
   if (!plugin) {
@@ -194,21 +504,26 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
   const title = texts.title
   const summary = texts.summary ?? texts.description
   const isIsland = plugin.id === DYNAMIC_ISLAND_PLUGIN_ID
+  const isRemoteDesktop = plugin.id === REMOTE_DESKTOP_PLUGIN_ID
+  // Started by the agent host when a session needs it, so it has nothing to switch or restart.
+  const onDemand = plugin.id === PROTOCOL_BRIDGE_PLUGIN_ID
   const installed = installState === 'installed'
   const installing = installState === 'downloading' || installState === 'verifying'
   const sizeLabel = formatNativePluginBytes(plugin.diskBytes ?? manifest.sizeBytes)
 
   const runStatusText = !installed
     ? t('nativePlugins.state.notInstalled')
-    : runState.state === 'running'
-      ? isIsland
-        ? t('nativePlugins.state.running')
-        : t('nativePlugins.state.runningGeneric')
-      : runState.state === 'starting'
-        ? t('nativePlugins.state.starting')
-        : runState.state === 'failed'
-          ? t('nativePlugins.state.failed')
-          : t('nativePlugins.state.off')
+    : onDemand
+      ? t('nativePlugins.state.onDemand')
+      : runState.state === 'running'
+        ? isIsland
+          ? t('nativePlugins.state.running')
+          : t('nativePlugins.state.runningGeneric')
+        : runState.state === 'starting'
+          ? t('nativePlugins.state.starting')
+          : runState.state === 'failed'
+            ? t('nativePlugins.state.failed')
+            : t('nativePlugins.state.off')
 
   const runDataState = !installed ? 'off' : runState.state
 
@@ -253,6 +568,74 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
     }
   }
 
+  const handleCheckUpdates = async (): Promise<void> => {
+    setBusy('check')
+    try {
+      const list = await window.kettu.nativePlugins.checkUpdates(plugin.id)
+      const updated = list.find((item) => item.id === plugin.id)
+      if (updated?.updateAvailable && updated.latestVersion) {
+        toast(
+          t('nativePlugins.toast.updateFound', {
+            name: title,
+            version: updated.latestVersion,
+          }),
+          undefined,
+          { tone: 'success' },
+        )
+      } else {
+        toast(t('nativePlugins.toast.upToDate', { name: title }))
+      }
+    } catch (err) {
+      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
+        tone: 'warning',
+      })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleUpdate = async (): Promise<void> => {
+    setBusy('update')
+    try {
+      const next = await window.kettu.nativePlugins.update(plugin.id)
+      toast(
+        t('nativePlugins.toast.updated', {
+          name: title,
+          version: next.installedVersion ?? next.manifest.version,
+        }),
+        undefined,
+        { tone: 'success' },
+      )
+    } catch (err) {
+      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
+        tone: 'warning',
+      })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleRollback = async (): Promise<void> => {
+    setBusy('rollback')
+    try {
+      const next = await window.kettu.nativePlugins.rollback(plugin.id)
+      toast(
+        t('nativePlugins.toast.rolledBack', {
+          name: title,
+          version: next.installedVersion ?? next.manifest.version,
+        }),
+        undefined,
+        { tone: 'success' },
+      )
+    } catch (err) {
+      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
+        tone: 'warning',
+      })
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const handleUninstall = async (): Promise<void> => {
     setBusy('uninstall')
     try {
@@ -276,10 +659,6 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
 
   const sideRows: { label: string; value: ReactNode }[] = [
     {
-      label: t('nativePlugins.side.runtimeTier'),
-      value: t('nativePlugins.side.runtimeTierValue'),
-    },
-    {
       label: t('nativePlugins.side.scope'),
       value: t('nativePlugins.side.scopeValue', { platform: plugin.platformLabel }),
     },
@@ -298,9 +677,7 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
     },
     {
       label: t('nativePlugins.side.version'),
-      value: t('nativePlugins.side.versionSynced', {
-        version: plugin.installedVersion ?? manifest.version,
-      }),
+      value: `v${plugin.installedVersion ?? manifest.version}`,
     },
     {
       label: t('nativePlugins.side.diskSize'),
@@ -363,10 +740,6 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
           <span className="k-mkt-head__name">
             <h1>{title}</h1>
             <KindTag kind="plugin" />
-            <span className="k-native-tag">
-              <Icon icon={LaptopIcon} size={11} />
-              {t('nativePlugins.tag', { platform: plugin.platformLabel })}
-            </span>
           </span>
           <span className="k-native-meta">
             <span>{manifest.publisher}</span>
@@ -390,21 +763,43 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
         <span className="k-mkt-head__act">
           {installed ? (
             <>
-              <SettingSwitch
-                label={t('listing.switch', { name: title })}
-                checked={plugin.enabled}
-                disabled={busy !== null}
-                onChange={(next) => void handleToggle(next)}
-              />
+              {!onDemand && (
+                <SettingSwitch
+                  label={t('listing.switch', { name: title })}
+                  checked={plugin.enabled}
+                  disabled={busy !== null}
+                  onChange={(next) => void handleToggle(next)}
+                />
+              )}
               <Dropdown
                 align="end"
                 items={[
                   {
-                    label: t('nativePlugins.restart'),
-                    icon: ArrowReloadHorizontalIcon,
-                    disabled: busy !== null,
-                    onSelect: () => void handleRestart(),
+                    label: t('nativePlugins.checkUpdates'),
+                    icon: Download04Icon,
+                    disabled: busy !== null || Boolean(plugin.checkingUpdate),
+                    onSelect: () => void handleCheckUpdates(),
                   },
+                  ...(onDemand
+                    ? []
+                    : [
+                        {
+                          label: t('nativePlugins.restart'),
+                          icon: ArrowReloadHorizontalIcon,
+                          disabled: busy !== null,
+                          onSelect: () => void handleRestart(),
+                        },
+                      ]),
+                  ...(plugin.previousVersion
+                    ? [
+                        {
+                          label: t('nativePlugins.rollback', { version: plugin.previousVersion }),
+                          icon: ArrowReloadHorizontalIcon,
+                          disabled: busy !== null,
+                          onSelect: () => void handleRollback(),
+                        },
+                      ]
+                    : []),
                   {
                     label: t('listing.uninstall'),
                     icon: Delete02Icon,
@@ -452,6 +847,30 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
         </span>
       </header>
 
+      {installed && !installing && plugin.updateAvailable && plugin.latestVersion && (
+        <div className="k-native-progress" role="status" aria-live="polite">
+          <div className="k-native-progress__text">
+            <b>{t('nativePlugins.updateBanner.title', { version: plugin.latestVersion })}</b>
+            <small>
+              {localizedField(
+                t('nativePlugins.updateBanner.fallbackBody'),
+                plugin.updateNotes ?? undefined,
+                locale,
+              )}
+            </small>
+          </div>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={busy !== null}
+            icon={<Icon icon={Download04Icon} size={13} />}
+            onClick={() => void handleUpdate()}
+          >
+            {t('nativePlugins.updateBanner.action')}
+          </Button>
+        </div>
+      )}
+
       {installing && installProgress && (
         <div className="k-native-progress" role="status" aria-live="polite">
           <LoadingDots decorative className="size-4 text-(--accent)" />
@@ -492,6 +911,7 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
       <div className="k-mkt-body">
         <div className="k-mkt-body__main kettu-sd k-plug-home">
           {isIsland && <DynamicIslandSettingsCard installed={installed} />}
+          {isRemoteDesktop && <RemoteDesktopSettingsCard installed={installed} />}
 
           {plugin.where.length > 0 && (
             <section className="k-plug-sec">
@@ -527,7 +947,7 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
                 <div className="k-native-row__lead">
                   <Icon icon={Shield01Icon} size={15} />
                   <div className="k-native-row__text">
-                    <b>{permLocale?.title ?? 'Sandboxed stdio JSON IPC'}</b>
+                    <b>{permLocale?.title ?? t('nativePlugins.permissionsFallbackTitle')}</b>
                     <small>{permLocale?.description ?? permissions.summary}</small>
                   </div>
                 </div>
@@ -545,6 +965,24 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
                   )}
                 </span>
               </div>
+              {(manifest.permissions ?? []).map((perm) => {
+                const desc = describePermission(perm)
+                return (
+                  <div key={perm} className="k-native-row">
+                    <div className="k-native-row__text">
+                      <b>{desc ? t(desc.nameKey, desc.params) : perm}</b>
+                      {desc && <small>{t(desc.descriptionKey, desc.params)}</small>}
+                    </div>
+                    <span className="k-native-row__end">
+                      {desc?.risk === 'high' && (
+                        <span className="k-native-badge" data-tone="danger">
+                          {t('nativePlugins.badge.highRisk')}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                )
+              })}
             </div>
           </section>
 
@@ -553,7 +991,9 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
               <span className="k-native-foot__hint">
                 {isIsland
                   ? t('nativePlugins.uninstallHint', { size: sizeLabel })
-                  : t('nativePlugins.uninstallHintGeneric', { size: sizeLabel })}
+                  : isRemoteDesktop
+                    ? t('nativePlugins.uninstallHintRemoteDesktop', { size: sizeLabel })
+                    : t('nativePlugins.uninstallHintGeneric', { size: sizeLabel })}
               </span>
               <DangerButton
                 busy={busy === 'uninstall'}
@@ -573,7 +1013,9 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
             body={
               isIsland
                 ? t('nativePlugins.remove.bodyIsland', { size: sizeLabel })
-                : t('nativePlugins.remove.bodyGeneric', { name: title, size: sizeLabel })
+                : isRemoteDesktop
+                  ? t('nativePlugins.remove.bodyRemoteDesktop', { size: sizeLabel })
+                  : t('nativePlugins.remove.bodyGeneric', { name: title, size: sizeLabel })
             }
             confirm={t('nativePlugins.remove.confirm')}
             action={handleUninstall}

@@ -1,12 +1,14 @@
 import type { ITheme, Terminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
-import { isBotWorkSession } from '@shared/bots'
+import { isSummaryBotWorkReadOnly } from '@renderer/stores/bots'
+import { isTerminalControlKey, matchesShortcutEvent, resolveShortcut } from '@shared/shortcuts'
 import { TERMINAL_FLOW } from '@shared/terminal-host'
 import { emitAppEvent } from '@renderer/app/events'
 import { openSessionLink } from '@renderer/features/session/open-link'
+import { isShellResizing } from '@renderer/features/shell/shell-resize'
 import { createCssColorResolver } from '@renderer/lib/css-color'
 import { notifyTerminal, terminals } from '@renderer/lib/host'
-import { isMac, isMod, isWeb } from '@renderer/lib/platform'
+import { isMac, isMod, isWeb, platform } from '@renderer/lib/platform'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { holdsTerminalInput, setSink, useTerminalsStore } from '@renderer/stores/terminals'
@@ -147,13 +149,25 @@ function syncFontFamily(): void {
   })
 }
 
+function readCursorStyle(): 'bar' | 'block' | 'underline' {
+  const raw = getComputedStyle(document.documentElement)
+    .getPropertyValue('--terminal-cursor-style')
+    .trim()
+  if (raw === 'block' || raw === 'underline') return raw
+  return 'bar'
+}
+
 /** Follows the colors, the font and removed terminals for every instance. */
 function watchOnce(): void {
   if (watching) return
   watching = true
   onColorsChange(() => {
     const theme = readTheme()
-    for (const instance of ready.values()) instance.term.options.theme = theme
+    const cursorStyle = readCursorStyle()
+    for (const instance of ready.values()) {
+      instance.term.options.theme = theme
+      instance.term.options.cursorStyle = cursorStyle
+    }
     // A theme may name another face for code.
     syncFontFamily()
   })
@@ -187,7 +201,7 @@ function isTerminalReadOnly(id: string): boolean {
   const terminal = useTerminalsStore.getState().byId[id]
   const sessionId = terminal?.sessionId ?? terminal?.owner?.sessionId
   if (!sessionId) return false
-  return isBotWorkSession(useSessionsStore.getState().byId[sessionId])
+  return isSummaryBotWorkReadOnly(useSessionsStore.getState().byId[sessionId])
 }
 
 export function openTerminalLink(
@@ -198,7 +212,9 @@ export function openTerminalLink(
   if (!isMod(event) || !/^https?:\/\//i.test(uri)) return false
   const terminal = useTerminalsStore.getState().byId[terminalId]
   const sessionId = terminal?.sessionId ?? terminal?.owner?.sessionId ?? null
-  const readOnly = sessionId ? isBotWorkSession(useSessionsStore.getState().byId[sessionId]) : false
+  const readOnly = sessionId
+    ? isSummaryBotWorkReadOnly(useSessionsStore.getState().byId[sessionId])
+    : false
   return openSessionLink(uri, readOnly ? null : sessionId, { other: readOnly })
 }
 
@@ -228,7 +244,7 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
     rescaleOverlappingGlyphs: true,
     smoothScrollDuration: 100,
     overviewRuler: { width: 8 },
-    cursorStyle: 'bar',
+    cursorStyle: readCursorStyle(),
     cursorWidth: 2,
     cursorBlink: true,
     cursorInactiveStyle: 'outline',
@@ -282,6 +298,15 @@ async function create(id: string, token: { current: Promise<Instance> | null }):
     },
     openSearch: () => {
       emitAppEvent({ kind: 'find-in-terminal', terminalId: id })
+    },
+    isToggleTerminalKey: (event) => {
+      const binding = resolveShortcut(
+        'toggleTerminal',
+        useSettingsStore.getState().settings.shortcuts?.overrides,
+      )
+      return (
+        !isTerminalControlKey(binding, platform) && matchesShortcutEvent(event, binding, platform)
+      )
     },
     jumpCommand: (direction) => shellIntegration.jump(direction),
     notifyHeld: () => held(instance),
@@ -557,7 +582,14 @@ function isGliding(instance: Instance): boolean {
 }
 
 export function fitNow(instance: Instance): boolean {
-  if (!instance.visible || !instance.element.isConnected || isGliding(instance)) return false
+  if (
+    !instance.visible ||
+    !instance.element.isConnected ||
+    isGliding(instance) ||
+    isShellResizing(instance.element)
+  ) {
+    return false
+  }
   const dims = instance.fit.proposeDimensions()
   if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return false
   const cols = Math.max(2, Math.min(1000, dims.cols))

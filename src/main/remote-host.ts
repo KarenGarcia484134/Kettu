@@ -22,7 +22,8 @@ import type {
 } from '@shared/host-control'
 import type { InboxRecentItem } from '@shared/remote/inbox'
 import type { PluginRemoteAnswer, PluginRemoteCall } from '@shared/plugin-remote'
-import type { ActiveUserForwardTunnel } from '@shared/remote/user-forwards'
+import type { ClientForwardTunnel, RemoteTransferItem } from '@shared/remote/transfers'
+import type { ActiveUserForwardTunnel, DiscoveredLoopbackPort } from '@shared/remote/user-forwards'
 import { pushedAttention } from '@shared/attention'
 import type { BrowserForward } from '@shared/browser'
 import type { DeviceActivity } from '@shared/remote/activity'
@@ -149,14 +150,18 @@ export interface RemoteHostDeps {
   direct(): DirectSettings
   /** Whether devices may use the terminal now. */
   terminal(): boolean
-  /** 当前是否允许已配对设备建立受控回环端口隧道（默认关闭）。 */
+  /** 当前是否允许已配对设备建立受控端口隧道（默认开启）。 */
   allowUserForwards?(): boolean
+  /** 当前是否允许已配对设备经主机转发局域网内非回环地址（默认关闭）。 */
+  allowLanForwards?(): boolean
   /** 当前主机流式文件收件箱设置。 */
   inbox?(): RemoteInboxSettings
   /** 需要屏蔽的 Kettu 内部回环端口列表。 */
   blockedForwardPorts?(): number[]
   /** 受控回环端口转发活跃隧道列表变更通知。 */
   userForwardsChanged?(): void
+  /** 内置双向文件/目录传输进度与终态事件通知。 */
+  fileTransferEvent?(item: RemoteTransferItem): void
   /** 主机收件箱成功接收并校验通过一个文件时的通知。 */
   inboxReceived?(item: InboxRecentItem): void
   /** 收到同账号在线主机热推的配置同步通知。 */
@@ -181,6 +186,15 @@ export interface RemoteHostDeps {
   openTerminalPort(device: PortDevice): MessagePortMain | null
   /** A port to the device host for a device's mobile devices, or null while it cannot run. */
   openDevicePort?(device: PortDevice): MessagePortMain | null
+  /** A port to the Remote Desktop host service in main, or null where unsupported. */
+  openRemoteDesktopPort?(device: PortDevice, via: 'direct' | 'relay'): MessagePortMain | null
+  /** A binary Data Lane bridge port to main for `sh.kettu.remote-desktop`. */
+  openRemoteDesktopLanePort?(params: {
+    device: PortDevice
+    via: 'direct' | 'relay'
+    channel: string
+    meta?: Record<string, unknown>
+  }): MessagePortMain | null
   /** Answers an owner's call beyond its sessions, which a device made through the remote host. */
   admin?(deviceId: unknown, method: unknown, params: unknown): Promise<AdminAnswer>
   /** 以当前登录账号为未登录的 daemon 代签发独立凭证。 */
@@ -252,6 +266,7 @@ export class RemoteHost {
   private terminal: boolean | null = null
   /** 受控回环端口转发开关上次同步给子进程的值。 */
   private allowUserForwardsOn: boolean | null = null
+  private allowLanForwardsOn: boolean | null = null
   /** 文件收件箱配置上次同步给子进程的序列化快照。 */
   private inboxOn: string | null = null
   /** 当前活跃的受控回环端口转发隧道快照列表。 */
@@ -430,19 +445,28 @@ export class RemoteHost {
     if (this.host?.post({ type: 'remote-host:terminal', allowed })) this.terminal = allowed
   }
 
-  /** 将最新的端口隧道开关与内部屏蔽端口列表热同步至 remote-host 子进程。 */
+  /** 将最新的端口隧道开关、局域网转发开关与内部屏蔽端口列表热同步至 remote-host 子进程。 */
   userForwardsChanged(): void {
-    const allowed = this.deps.allowUserForwards?.() === true
+    const allowed = this.deps.allowUserForwards?.() !== false
+    const allowLan = this.deps.allowLanForwards?.() === true
     const blockedPorts = this.deps.blockedForwardPorts?.()
-    if (allowed === this.allowUserForwardsOn && !blockedPorts) return
+    if (
+      allowed === this.allowUserForwardsOn &&
+      allowLan === this.allowLanForwardsOn &&
+      !blockedPorts
+    ) {
+      return
+    }
     if (
       this.host?.post({
         type: 'remote-host:user-forwards',
         allowed,
+        allowLan,
         ...(blockedPorts ? { blockedPorts } : {}),
       })
     ) {
       this.allowUserForwardsOn = allowed
+      this.allowLanForwardsOn = allowLan
     }
     if (!allowed) {
       // 关闭本机入站端口隧道开关时，仅清除入站设备隧道，保留本机插件连往其他主机的出站隧道
@@ -452,6 +476,98 @@ export class RemoteHost {
         this.deps.userForwardsChanged?.()
       }
     }
+  }
+
+  /** 主动探测本机回环监听端口列表（通过 remote-host 子进程执行）。 */
+  async listListeningPorts(): Promise<DiscoveredLoopbackPort[]> {
+    if (!this.host) return []
+    const answer = await this.request(
+      (requestId) => ({ type: 'remote-host:list-ports', requestId }),
+      5_000,
+    )
+    if (answer?.type !== 'remote-host:ports-list' || !Array.isArray(answer.ports)) return []
+    return answer.ports
+  }
+
+  /** 打开一条本机回环端口 -> 已配对远端主机端口的内置隧道。 */
+  async openClientTunnel(params: {
+    hostId: string
+    remoteHost?: string
+    remotePort: number
+    localPort?: number
+  }): Promise<ClientForwardTunnel> {
+    if (!this.host) throw new Error('Remote host is not running')
+    const answer = await this.request(
+      (requestId) => ({
+        type: 'remote-host:client-tunnel-open',
+        requestId,
+        hostId: params.hostId,
+        ...(params.remoteHost ? { remoteHost: params.remoteHost } : {}),
+        remotePort: params.remotePort,
+        ...(params.localPort !== undefined ? { localPort: params.localPort } : {}),
+      }),
+      15_000,
+    )
+    if (answer?.type !== 'remote-host:client-tunnel-result') {
+      throw new Error('Timed out opening port tunnel')
+    }
+    if (!answer.ok || !answer.tunnel) {
+      throw new Error(answer.error || 'Could not open port tunnel')
+    }
+    return answer.tunnel
+  }
+
+  /** 关闭一条内置客户端端口隧道。 */
+  async closeClientTunnel(tunnelId: string): Promise<void> {
+    if (!this.host) return
+    const answer = await this.request(
+      (requestId) => ({ type: 'remote-host:client-tunnel-close', requestId, tunnelId }),
+      5_000,
+    )
+    if (answer?.type === 'remote-host:client-tunnel-result' && !answer.ok) {
+      throw new Error(answer.error || 'Could not close port tunnel')
+    }
+  }
+
+  /** 查询当前打开的内置客户端端口隧道列表。 */
+  async listClientTunnels(hostId?: string): Promise<ClientForwardTunnel[]> {
+    if (!this.host) return []
+    const answer = await this.request(
+      (requestId) => ({
+        type: 'remote-host:client-tunnel-list',
+        requestId,
+        ...(hostId ? { hostId } : {}),
+      }),
+      5_000,
+    )
+    if (answer?.type !== 'remote-host:client-tunnels-list' || !Array.isArray(answer.tunnels)) {
+      return []
+    }
+    return answer.tunnels
+  }
+
+  /** 经数据面探测指定已配对远端主机上的活跃回环监听端口。 */
+  async discoverClientPorts(hostId: string): Promise<DiscoveredLoopbackPort[]> {
+    if (!this.host) return []
+    const answer = await this.request(
+      (requestId) => ({ type: 'remote-host:client-ports-discover', requestId, hostId }),
+      10_000,
+    )
+    if (answer?.type !== 'remote-host:client-ports-result') return []
+    if (!answer.ok) throw new Error(answer.error || 'Could not discover remote ports')
+    return answer.ports ?? []
+  }
+
+  /** 启动一条内置文件/目录流式传输任务（结果与进度通过 `fileTransferEvent` 推送）。 */
+  startFileTransfer(
+    message: Omit<Extract<MainToRemoteHost, { type: 'remote-host:file-transfer-start' }>, 'type'>,
+  ): boolean {
+    return this.host?.post({ type: 'remote-host:file-transfer-start', ...message }) ?? false
+  }
+
+  /** 取消正在进行的内置文件/目录传输任务。 */
+  cancelFileTransfer(transferId: string): void {
+    this.host?.post({ type: 'remote-host:file-transfer-cancel', transferId })
   }
 
   /** 一键断开当前全部活跃的受控回环端口转发隧道（不关闭主开关）。 */
@@ -772,10 +888,18 @@ export class RemoteHost {
     this.host?.post({ type: 'remote-host:resume' })
   }
 
-  /** Renames a device, which its sessions hear; false when it could not. */
+  /** Renames a device, settled once persisted and reported; false when it could not. */
   renameDevice(id: string, name: string): Promise<boolean> {
     return this.withDevices(
-      () => this.toServer({ type: 'remote-host:rename-device', id, name }),
+      async () => {
+        const answer = await this.request((requestId) => ({
+          type: 'remote-host:rename-device',
+          requestId,
+          id,
+          name,
+        }))
+        return answer?.type === 'remote-host:device-renamed' && answer.renamed === true
+      },
       (stored) => stored.rename(id, name),
     )
   }
@@ -1111,7 +1235,7 @@ export class RemoteHost {
    * otherwise; in turn with starting and stopping, which hand the files over.
    */
   private withDevices(
-    served: () => boolean,
+    served: () => boolean | Promise<boolean>,
     stored: (devices: StoredDevices) => Promise<boolean>,
   ): Promise<boolean> {
     const run = this.changes.then(async () => {
@@ -1296,6 +1420,7 @@ export class RemoteHost {
       webRoot: WEB_ROOT,
       terminal: this.initTerminal(),
       allowUserForwards: this.initAllowUserForwards(),
+      allowLanForwards: this.initAllowLanForwards(),
       ...(this.initInbox() ? { inbox: this.initInbox()! } : {}),
       ...(this.deps.blockedForwardPorts
         ? { blockedForwardPorts: this.deps.blockedForwardPorts() }
@@ -1328,8 +1453,13 @@ export class RemoteHost {
   }
 
   private initAllowUserForwards(): boolean {
-    this.allowUserForwardsOn = this.deps.allowUserForwards?.() === true
+    this.allowUserForwardsOn = this.deps.allowUserForwards?.() !== false
     return this.allowUserForwardsOn
+  }
+
+  private initAllowLanForwards(): boolean {
+    this.allowLanForwardsOn = this.deps.allowLanForwards?.() === true
+    return this.allowLanForwardsOn
   }
 
   private initInbox(): RemoteInboxSettings | undefined {
@@ -1589,6 +1719,40 @@ export class RemoteHost {
         if (!host.post(answer, port ? [port] : [])) port?.close()
         break
       }
+      case 'remote-host:open-remote-desktop-port': {
+        const device = parsePortDevice(message.device)
+        if (!Number.isSafeInteger(message.requestId) || !device) {
+          log.warn('Ignored a remote desktop port request that names no device')
+          return
+        }
+        const via = message.via === 'direct' ? 'direct' : 'relay'
+        const port = this.deps.openRemoteDesktopPort?.(device, via) ?? null
+        const answer: MainToRemoteHost = { type: 'remote-host:port', requestId: message.requestId }
+        if (!host.post(answer, port ? [port] : [])) port?.close()
+        break
+      }
+      case 'remote-host:open-remote-desktop-lane-port': {
+        const device = parsePortDevice(message.device)
+        if (
+          !Number.isSafeInteger(message.requestId) ||
+          !device ||
+          typeof message.channel !== 'string'
+        ) {
+          log.warn('Ignored a malformed remote desktop lane port request')
+          return
+        }
+        const via = message.via === 'direct' ? 'direct' : 'relay'
+        const port =
+          this.deps.openRemoteDesktopLanePort?.({
+            device,
+            via,
+            channel: message.channel,
+            ...(message.meta !== undefined ? { meta: message.meta } : {}),
+          }) ?? null
+        const answer: MainToRemoteHost = { type: 'remote-host:port', requestId: message.requestId }
+        if (!host.post(answer, port ? [port] : [])) port?.close()
+        break
+      }
       case 'remote-host:open-host-port':
         if (
           this.host === host &&
@@ -1667,6 +1831,11 @@ export class RemoteHost {
           this.deps.inboxReceived?.(message.item)
         }
         break
+      case 'remote-host:file-transfer-event':
+        if (this.host === host && message.item) {
+          this.deps.fileTransferEvent?.(message.item)
+        }
+        break
       case 'remote-host:sync-peer-notify':
         if (this.host === host && message.notification) {
           this.deps.syncPeerNotified?.(message.notification)
@@ -1694,6 +1863,7 @@ export class RemoteHost {
         break
       case 'remote-host:activity':
       case 'remote-host:discovery-answer':
+      case 'remote-host:device-renamed':
       case 'remote-host:reverse-host':
       case 'remote-host:events-flushed':
       case 'remote-host:relay-measured':
@@ -1702,6 +1872,10 @@ export class RemoteHost {
       case 'remote-host:forwarding':
       case 'remote-host:ssh-managed':
       case 'remote-host:discovered':
+      case 'remote-host:ports-list':
+      case 'remote-host:client-tunnel-result':
+      case 'remote-host:client-tunnels-list':
+      case 'remote-host:client-ports-result':
       case 'remote-host:sync-handoff-result':
       case 'remote-host:plugin-remote-result':
         if (this.host === host) this.requests.get(message.requestId)?.(message)

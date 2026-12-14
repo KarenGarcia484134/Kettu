@@ -10,12 +10,14 @@ import { access, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  compareNativePluginVersions,
   DYNAMIC_ISLAND_PLUGIN_ID,
   isNativePluginCompatible,
   isNativePluginId,
   NATIVE_PLUGIN_HANDSHAKE_TYPE,
   nativePluginPlatformLabel,
   nativePluginUsesStreamBus,
+  REMOTE_DESKTOP_PLUGIN_ID,
   type NativePluginFailureReason,
   type NativePluginHandshakeFrame,
   type NativePluginId,
@@ -28,23 +30,31 @@ import {
   type NativePluginSettingDescriptor,
   type NativePluginsSnapshot,
   type NativePluginWhereDescriptor,
+  type SignedNativePluginChannelManifest,
   type SignedReleaseManifest,
 } from '@shared/native-plugins'
 import {
   PLUGIN_STREAM_BUS_PROTOCOL_VERSION,
   PLUGIN_STREAM_TOKEN_BYTES,
 } from '@shared/plugin-stream-bus'
+import { REMOTE_DESKTOP_IPC_PROTOCOL_VERSION } from '@shared/remote-desktop'
 import { ISLAND_PROTOCOL, MAX_LINE_BYTES } from '../island/protocol'
 import { readJsonFile, quarantineFile, writeFileAtomic } from '../json-file'
 import type { Logger } from '../log'
-import { DOWNLOADS_URL, GITHUB_SOURCE, releaseFileUrl } from '../update-sources'
+import { DOWNLOADS_URL } from '../update-sources'
+import { materializeRemoteDesktopHelperApp } from './helper-app'
 import {
+  canReadFile,
+  fetchSignedChannelManifest,
   fetchSignedReleaseManifest,
+  hashFileSha256,
   installNativePluginBinary,
   NativePluginError,
   pluginBinaryPath,
   pluginRootDir,
+  PLUGINS_GITHUB_RELEASES_URL,
   rollbackNativePluginVersion,
+  selectCompatibleChannelRelease,
   type DownloadRouteOptions,
   type NativePluginFetcher,
 } from './manifest'
@@ -61,6 +71,10 @@ export const NATIVE_PLUGIN_MAX_BAD_LINES = 5
 
 /** 官方 Dynamic Island 原生二进制默认预估体积（实际安装后会更新为磁盘精确大小）。 */
 const DEFAULT_ISLAND_SIZE_BYTES = 1_363_149
+/** Estimated size for the Remote Desktop helper binary prior to download. */
+const DEFAULT_REMOTE_DESKTOP_SIZE_BYTES = 2_400_000
+/** Development environment override pointing to a local Remote Desktop helper binary. */
+export const REMOTE_DESKTOP_BIN_ENV = 'KETTU_REMOTE_DESKTOP_BIN'
 
 /** 受管子进程的最小抽象接口，便于通用守护和单测替换。 */
 export interface ManagedNativeProcess {
@@ -130,17 +144,22 @@ export function sanitizedNativeEnv(
 export function spawnManagedNativeProcess(
   binaryPath: string,
   env: NodeJS.ProcessEnv,
+  args: readonly string[] = [],
 ): ManagedNativeProcess {
-  const child = spawn(binaryPath, [], {
+  const child = spawn(binaryPath, [...args], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env,
   })
   const exits: ((code: number | null, signal: string | null) => void)[] = []
   let exited = false
+  let exitCode: number | null = null
+  let exitSignal: string | null = null
   const emitExit = (code: number | null, signal: string | null): void => {
     if (exited) return
     exited = true
-    for (const listener of exits) listener(code, signal)
+    exitCode = code
+    exitSignal = signal
+    for (const listener of exits.splice(0)) listener(code, signal)
   }
   child.on('exit', (code, signal) => emitExit(code, signal))
   child.on('error', () => emitExit(null, 'error'))
@@ -148,7 +167,7 @@ export function spawnManagedNativeProcess(
   child.stderr.setEncoding('utf8')
   return {
     write: (line) => {
-      if (!child.stdin.destroyed) child.stdin.write(line)
+      if (!exited && !child.stdin.destroyed) child.stdin.write(line)
     },
     onStdout: (listener) => {
       child.stdout.on('data', (chunk: Buffer) => listener(chunk))
@@ -157,6 +176,10 @@ export function spawnManagedNativeProcess(
       child.stderr.on('data', (text: string) => listener(text))
     },
     onExit: (listener) => {
+      if (exited) {
+        queueMicrotask(() => listener(exitCode, exitSignal))
+        return
+      }
       exits.push(listener)
     },
     kill: (signal = 'SIGKILL') => {
@@ -582,6 +605,8 @@ export interface NativePluginDriver {
     binaryPath: string | null
   }): Promise<void> | void
   stop(): Promise<void> | void
+  /** Optional hook run when the plugin is uninstalled, after files are removed. */
+  onUninstall?(): Promise<void> | void
   getPermissions?(record: {
     installed: boolean
     sha256Verified: boolean
@@ -637,10 +662,161 @@ function emptyStoredEntry(): StoredNativePluginEntry {
   }
 }
 
-/** 生成首个官方 Tier 3 插件：Dynamic Island（macOS 灵动岛）的默认内置目录条目。 */
-export function createDynamicIslandManifestEntry(appVersion: string): NativePluginManifestEntry {
+/** Default version for the independent Remote Desktop plugin channel. */
+export const DEFAULT_REMOTE_DESKTOP_VERSION = '1.0.0'
+
+/** Resolves the optional local dev override binary path from `KETTU_REMOTE_DESKTOP_BIN`. */
+export function resolveRemoteDesktopDevBinary(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = env[REMOTE_DESKTOP_BIN_ENV]?.trim()
+  if (!raw) return null
+  return existsSync(raw) ? raw : null
+}
+
+/** Built-in catalog entry for the official Tier 3 Remote Desktop native plugin. */
+export function createRemoteDesktopManifestEntry(
+  pluginVersion: string = DEFAULT_REMOTE_DESKTOP_VERSION,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): NativePluginManifestEntry {
   const version =
-    appVersion && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(appVersion) ? appVersion : '0.1.51'
+    pluginVersion && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(pluginVersion)
+      ? pluginVersion
+      : DEFAULT_REMOTE_DESKTOP_VERSION
+  const isWin = platform === 'win32'
+  const binaryName = isWin ? 'kettu-remote-desktop.exe' : 'kettu-remote-desktop'
+  const assetName = isWin
+    ? `kettu-remote-desktop-win32-${arch === 'arm64' ? 'arm64' : 'x64'}.exe`
+    : 'kettu-remote-desktop-darwin-universal'
+  return {
+    id: REMOTE_DESKTOP_PLUGIN_ID,
+    name: 'Remote Desktop',
+    version,
+    publisher: '@kettu-labs',
+    official: true,
+    runtimeTier: 3,
+    category: 'desktop',
+    headless: false,
+    streamBus: true,
+    permissions: ['remote.hosts', 'remote.stream', 'desktop.control'],
+    platforms: ['darwin', 'win32'],
+    arches: ['arm64', 'x64'],
+    binaryName,
+    sizeBytes: DEFAULT_REMOTE_DESKTOP_SIZE_BYTES,
+    // Placeholder digest for local dev / offline bundled testing; release channels replace it with signed SHA-256.
+    sha256: '0'.repeat(64),
+    urls: {
+      mirror: `${DOWNLOADS_URL}/native-plugins/${encodeURIComponent(REMOTE_DESKTOP_PLUGIN_ID)}/v${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`,
+      github: `${PLUGINS_GITHUB_RELEASES_URL}/download/remote-desktop-v${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`,
+    },
+    minProtocolVersion: REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
+    maxProtocolVersion: REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
+    signingIdentity: 'KettuAI · Team 5PY8L3B2PV',
+    license: 'AGPL-3.0',
+    notarized: true,
+    locales: {
+      en: {
+        title: 'Remote Desktop',
+        summary:
+          'Stream this computer’s screen and control mouse and keyboard from your paired Kettu desktop, web, or mobile devices over end-to-end encryption.',
+        description:
+          'Hardware-accelerated native screen capture and input helper for macOS and Windows. Runs on demand only while you explicitly enable local remote desktop access, shows a non-dismissible top-of-screen indicator during every session, and disconnects instantly with a global emergency shortcut.',
+      },
+      'zh-CN': {
+        title: '远程桌面',
+        summary:
+          '通过端到端加密通道，从你已配对的桌面、网页或移动设备实时查看并操控此电脑的桌面画面。',
+        description:
+          '面向 macOS 与 Windows 的硬件加速原生屏幕采集与键鼠控制辅助程序。仅在你本机明确开启并授权后按需启动，连接期间屏幕顶部始终显示不可隐藏的状态条，并支持全局快捷键一键断开。',
+      },
+    },
+  }
+}
+
+/** Default permissions & security metadata for Remote Desktop. */
+function remoteDesktopPermissions(
+  entry: NativePluginManifestEntry,
+  sha256Verified: boolean,
+  platform: NodeJS.Platform,
+): NativePluginPermissionInfo {
+  const tccPermissions = platform === 'darwin' ? ['Screen Recording', 'Accessibility'] : []
+  return {
+    transport: 'stdio-json',
+    tccPermissions,
+    notarized: entry.notarized ?? true,
+    sha256Verified,
+    signingIdentity: entry.signingIdentity ?? 'KettuAI · Team 5PY8L3B2PV',
+    summary:
+      'Streams your displays and injects mouse and keyboard input only when explicitly enabled on this computer. Isolated in its own helper bundle with an always-visible top indicator.',
+    locales: {
+      en: {
+        title: 'Screen capture & input control · Local opt-in required',
+        description:
+          'Captures displays and injects mouse and keyboard input only while enabled locally on this computer and authorized in system settings. Paired devices cannot turn it on remotely.',
+      },
+      'zh-CN': {
+        title: '屏幕采集与键鼠控制 · 仅限本机手动开启',
+        description:
+          '仅在你本机明确开启并授予系统权限后才采集屏幕与注入键鼠输入；远端已配对设备无法代为开启。',
+      },
+    },
+  }
+}
+
+/** Default "Where it shows up" rows for Remote Desktop. */
+function remoteDesktopWhere(
+  installed: boolean,
+  enabled: boolean,
+  runState: NativePluginRunState,
+): NativePluginWhereDescriptor[] {
+  const active = installed && enabled && runState.state === 'running'
+  return [
+    {
+      id: 'sidebar-host-menu',
+      icon: 'laptop',
+      title: 'Host menu & Remote access',
+      titles: {
+        en: 'Host menu & Remote access',
+        'zh-CN': '侧边栏主机菜单与远程访问',
+      },
+      description:
+        'Adds an "Open Remote Desktop" action on this host for your paired desktop, web, and mobile devices.',
+      descriptions: {
+        en: 'Adds an "Open Remote Desktop" action on this host for your paired desktop, web, and mobile devices.',
+        'zh-CN': '在已配对桌面、网页与移动设备的主机菜单和设置页中展示“打开远程桌面”入口。',
+      },
+      badge: installed && enabled ? 'active' : 'off',
+    },
+    {
+      id: 'top-indicator',
+      icon: 'bell',
+      title: 'Top-of-screen indicator',
+      titles: {
+        en: 'Top-of-screen indicator',
+        'zh-CN': '屏幕顶部常驻状态条',
+      },
+      description:
+        'Always visible while any paired device is viewing or controlling this screen, with one-click Read-only and Disconnect.',
+      descriptions: {
+        en: 'Always visible while any paired device is viewing or controlling this screen, with one-click Read-only and Disconnect.',
+        'zh-CN':
+          '只要有设备正在查看或控制此屏幕，顶部便始终显示不可隐藏的状态条，可一键切换只读或断开。',
+      },
+      badge: active ? 'active' : 'automatic',
+    },
+  ]
+}
+
+/** Dynamic Island 独立发版通道的首个默认版本号（不再绑定 Kettu 主版本号）。 */
+export const DEFAULT_DYNAMIC_ISLAND_VERSION = '1.0.0'
+
+/** 生成首个官方 Tier 3 插件：Dynamic Island（macOS 灵动岛）的默认内置目录条目。 */
+export function createDynamicIslandManifestEntry(
+  pluginVersion: string = DEFAULT_DYNAMIC_ISLAND_VERSION,
+): NativePluginManifestEntry {
+  const version =
+    pluginVersion && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(pluginVersion)
+      ? pluginVersion
+      : DEFAULT_DYNAMIC_ISLAND_VERSION
   const assetName = 'kettu-island-darwin-universal'
   return {
     id: DYNAMIC_ISLAND_PLUGIN_ID,
@@ -652,13 +828,14 @@ export function createDynamicIslandManifestEntry(appVersion: string): NativePlug
     category: 'desktop',
     headless: false,
     platforms: ['darwin'],
+    arches: ['arm64', 'x64'],
     binaryName: 'kettu-island',
     sizeBytes: DEFAULT_ISLAND_SIZE_BYTES,
-    // 占位零哈希仅用于开发/离线本地随包模式；线上安装会由签名清单覆盖真实 SHA-256。
+    // 占位零哈希仅用于开发/离线本地随包模式；线上安装与更新会由独立频道签名清单覆盖真实 SHA-256。
     sha256: '0'.repeat(64),
     urls: {
-      mirror: releaseFileUrl({ id: 'kettu', url: DOWNLOADS_URL }, version, assetName),
-      github: releaseFileUrl(GITHUB_SOURCE, version, assetName),
+      mirror: `${DOWNLOADS_URL}/native-plugins/${encodeURIComponent(DYNAMIC_ISLAND_PLUGIN_ID)}/v${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`,
+      github: `${PLUGINS_GITHUB_RELEASES_URL}/download/dynamic-island-v${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`,
     },
     minProtocolVersion: ISLAND_PROTOCOL,
     maxProtocolVersion: ISLAND_PROTOCOL,
@@ -669,16 +846,16 @@ export function createDynamicIslandManifestEntry(appVersion: string): NativePlug
       en: {
         title: 'Dynamic Island',
         summary:
-          'Shows live turn progress, stuck alerts, quota warnings, and interactive approval cards right in the macOS notch.',
+          'Shows live turn progress, stuck alerts, quota warnings, and interactive approval cards right in the macOS notch or pill cutout.',
         description:
-          'Native Swift HUD anchored to the macOS notch or menu bar center. Displays running turns, stuck alerts, plan limits, updates, and lets you answer permission approvals without switching windows.',
+          'Native Swift HUD anchored to the macOS notch, MacBook Pro floating pill cutout, or menu bar center. Displays running turns, stuck alerts, plan limits, updates, and lets you answer permission approvals without switching windows.',
       },
       'zh-CN': {
         title: '灵动岛',
         summary:
-          '在 macOS 屏幕刘海或菜单栏顶部实时展示会话进度、卡住提醒、套餐额度与交互式审批卡。',
+          '在 macOS 刘海屏、药丸屏或菜单栏顶部实时展示会话进度、卡住提醒、套餐额度与交互式审批卡。',
         description:
-          '基于原生 Swift 编写的 macOS 顶部刘海扩展。无需切换窗口即可实时查看会话状态、处理授权审批、接收更新与套餐额度提醒；卸载后自动彻底清理二进制并恢复系统通知。',
+          '基于原生 Swift 编写的 macOS 顶部刘海与药丸屏扩展。无需切换窗口即可实时查看会话状态、处理授权审批、接收更新与套餐额度提醒；卸载后自动彻底清理二进制并恢复系统通知。',
       },
     },
   }
@@ -696,16 +873,16 @@ function dynamicIslandPermissions(
     sha256Verified,
     signingIdentity: entry.signingIdentity ?? 'KettuAI · Team 5PY8L3B2PV',
     summary:
-      'Receives session summaries and approval options only. Does not read files, keys, or screen.',
+      'Receives session status and approval options only. Does not access your files, keys, or screen.',
     locales: {
       en: {
-        title: 'Sandboxed stdio JSON IPC · No macOS TCC permissions',
+        title: 'Session summaries only · No system permissions required',
         description:
-          'Receives session summaries and approval options only. Does not read files, keys, or screen.',
+          'Receives session status and approval options only. Does not access your files, keys, or screen.',
       },
       'zh-CN': {
-        title: '受限 stdio JSON 通道 · 无需任何 macOS 系统敏感权限',
-        description: '仅通过受限管道接收会话摘要与审批选项，绝不读取本地文件、凭据密钥或屏幕画面。',
+        title: '仅读取会话摘要 · 无需系统敏感权限',
+        description: '只接收会话状态与审批选项，不读取你的本地文件、密钥或屏幕内容。',
       },
     },
   }
@@ -774,6 +951,10 @@ export interface ClientNativePluginHostDeps {
   legacyDynamicIslandEnabled?: () => boolean
   /** 初始预置目录条目（省略时默认包含官方 Dynamic Island）。 */
   initialCatalog?: readonly NativePluginManifestEntry[]
+  /** 通过独立频道清单（schema v2）发版与检更新的插件 ID 列表（默认包含 Dynamic Island）。 */
+  channelPluginIds?: readonly NativePluginId[]
+  /** 返回宿主对指定原生插件支持的本地 IPC 协议版本（默认 Dynamic Island 为 ISLAND_PROTOCOL）。 */
+  hostProtocolVersion?: (id: NativePluginId) => number | null
   /** 仅用于无自定义 driver 的通用原生插件子进程启动器（默认使用 child_process.spawn）。 */
   spawnProcess?: NativeProcessSpawner
   log?: NativePluginLogger | Logger
@@ -807,6 +988,8 @@ export class ClientNativePluginHost {
   private readonly installProgress = new Map<NativePluginId, NativePluginInstallProgress>()
   private readonly installErrors = new Map<NativePluginId, string>()
   private readonly inflightInstalls = new Map<NativePluginId, Promise<NativePluginRecord>>()
+  private readonly checkingUpdates = new Set<NativePluginId>()
+  private readonly channelPluginIds: ReadonlySet<NativePluginId>
   private readonly listeners = new Set<(snapshot: NativePluginsSnapshot) => void>()
   /** 串行化 registry.json 的原子写入，防止并发操作竞争同一个 .tmp 临时文件。 */
   private saveQueue: Promise<void> = Promise.resolve()
@@ -818,10 +1001,23 @@ export class ClientNativePluginHost {
     this.log = deps.log ?? SILENT_LOGGER
     this.now = deps.now ?? (() => Date.now())
     this.registryPath = join(deps.baseDir, REGISTRY_FILE)
+    this.channelPluginIds = new Set(
+      deps.channelPluginIds ??
+        (this.headlessOnly ? [] : [DYNAMIC_ISLAND_PLUGIN_ID, REMOTE_DESKTOP_PLUGIN_ID]),
+    )
 
     const defaults =
       deps.initialCatalog ??
-      (this.headlessOnly ? [] : [createDynamicIslandManifestEntry(deps.appVersion)])
+      (this.headlessOnly
+        ? []
+        : [
+            createDynamicIslandManifestEntry(DEFAULT_DYNAMIC_ISLAND_VERSION),
+            createRemoteDesktopManifestEntry(
+              DEFAULT_REMOTE_DESKTOP_VERSION,
+              this.platform,
+              this.arch,
+            ),
+          ])
     for (const entry of defaults) {
       this.catalog.set(entry.id, entry)
     }
@@ -847,14 +1043,39 @@ export class ClientNativePluginHost {
 
   /** 批量应用经 Ed25519 验签通过的发版清单。 */
   applySignedManifest(manifest: SignedReleaseManifest): void {
+    const byId = new Map<NativePluginId, NativePluginManifestEntry>()
     for (const entry of manifest.plugins) {
+      const picked = byId.get(entry.id)
+      if (!picked || (!this.isEntryCompatible(picked) && this.isEntryCompatible(entry))) {
+        byId.set(entry.id, entry)
+      }
+    }
+    for (const entry of byId.values()) {
       this.catalog.set(entry.id, entry)
       this.signedEntries.add(entry.id)
     }
     this.emitChanged()
   }
 
-  /** 从远端双线路拉取并验签当前版本发版清单。 */
+  /** 应用经 Ed25519 验签通过的独立原生插件频道清单（schema v2），筛选当前协议兼容的最高版本。 */
+  applySignedChannelManifest(
+    manifest: SignedNativePluginChannelManifest,
+  ): NativePluginManifestEntry | null {
+    const selected = selectCompatibleChannelRelease(manifest, {
+      platform: this.platform,
+      arch: this.arch,
+      headlessOnly: this.headlessOnly,
+      hostProtocolVersion: this.hostProtocolVersionOf(manifest.pluginId),
+      appVersion: this.deps.appVersion,
+    })
+    if (!selected) return null
+    this.catalog.set(selected.id, selected)
+    this.signedEntries.add(selected.id)
+    this.emitChanged()
+    return selected
+  }
+
+  /** 从远端双线路拉取并验签独立频道清单或传统发版清单。 */
   async refreshManifest(signal?: AbortSignal): Promise<SignedReleaseManifest> {
     const { manifest } = await fetchSignedReleaseManifest({
       kettuVersion: this.deps.appVersion,
@@ -867,6 +1088,95 @@ export class ClientNativePluginHost {
     })
     this.applySignedManifest(manifest)
     return manifest
+  }
+
+  /**
+   * 独立检查指定原生插件（或全部支持独立频道的兼容插件）的远端更新。
+   * 仅拉取独立频道清单并按宿主协议兼容范围匹配，不依赖 Kettu 主版本号升级。
+   */
+  async checkForUpdates(id?: NativePluginId, signal?: AbortSignal): Promise<NativePluginRecord[]> {
+    const targets: NativePluginId[] = id
+      ? [id]
+      : [...this.channelPluginIds].filter((pluginId) => {
+          const entry = this.catalog.get(pluginId)
+          return entry ? this.isEntryCompatible(entry) : false
+        })
+
+    for (const targetId of targets) {
+      this.checkingUpdates.add(targetId)
+    }
+    if (targets.length > 0) this.emitChanged()
+
+    let untrustedError: NativePluginError | null = null
+    try {
+      for (const targetId of targets) {
+        try {
+          if (this.channelPluginIds.has(targetId)) {
+            const { manifest } = await fetchSignedChannelManifest({
+              pluginId: targetId,
+              appVersion: this.deps.appVersion,
+              route: this.deps.route(),
+              keys: this.deps.keys,
+              platform: this.platform,
+              arch: this.arch,
+              fetcher: this.deps.fetcher,
+              signal,
+            })
+            this.applySignedChannelManifest(manifest)
+          } else {
+            await this.refreshManifest(signal)
+          }
+        } catch (error) {
+          if (error instanceof NativePluginError && error.code === 'untrusted') {
+            untrustedError = error
+            if (id) throw error
+          }
+          this.log.warn(
+            `检查原生插件更新失败 (${targetId}): ${error instanceof Error ? error.message : String(error)}`,
+          )
+          if (id) throw error
+        } finally {
+          this.checkingUpdates.delete(targetId)
+          this.emitChanged()
+        }
+      }
+    } finally {
+      for (const targetId of targets) {
+        this.checkingUpdates.delete(targetId)
+      }
+      this.emitChanged()
+    }
+    if (untrustedError) throw untrustedError
+    return this.list()
+  }
+
+  /**
+   * 原地热升级已安装的原生插件到独立频道的最新兼容版本：
+   * 下载验签 -> 原子落盘 -> 优雅停止旧进程 -> 切换注册表（保留上一版本） -> 重启新进程；
+   * 若新进程启动阶段失败，自动回滚到上一可用版本。
+   */
+  async update(
+    id: NativePluginId,
+    onProgress?: (progress: NativePluginInstallProgress) => void,
+  ): Promise<NativePluginRecord> {
+    if (!isNativePluginId(id)) {
+      throw new NativePluginError('invalid', `非法的原生插件 ID: ${id}`)
+    }
+    const existing = this.inflightInstalls.get(id)
+    if (existing) return existing
+
+    const task = this.runUpdate(id, onProgress).finally(() => {
+      this.inflightInstalls.delete(id)
+    })
+    this.inflightInstalls.set(id, task)
+    return task
+  }
+
+  private hostProtocolVersionOf(id: NativePluginId): number | null {
+    if (this.deps.hostProtocolVersion) return this.deps.hostProtocolVersion(id)
+    if (id === DYNAMIC_ISLAND_PLUGIN_ID) return ISLAND_PROTOCOL
+    if (id === REMOTE_DESKTOP_PLUGIN_ID) return REMOTE_DESKTOP_IPC_PROTOCOL_VERSION
+    return null
   }
 
   /** 注册专用原生插件驱动（例如 Dynamic Island 桥接 IslandBridge）。 */
@@ -888,12 +1198,13 @@ export class ClientNativePluginHost {
     this.emitChanged()
   }
 
-  /** 初始化：加载持久化注册表、探测受管磁盘二进制，并在桌面模式下执行老用户灵动岛平滑迁移。 */
+  /** 初始化：加载持久化注册表、探测受管磁盘二进制，执行老用户灵动岛迁移与随包受管插件自动同步。 */
   async init(): Promise<void> {
     await this.loadRegistry()
     if (!this.headlessOnly) {
       await this.migrateLegacyDynamicIsland()
     }
+    await this.syncBundledInstalledPlugins()
     // 初始化时按已安装且启用的状态同步驱动或通用进程守护。
     for (const entry of this.catalog.values()) {
       if (!this.isEntryCompatible(entry)) continue
@@ -1024,6 +1335,7 @@ export class ClientNativePluginHost {
     await this.saveRegistry()
 
     if (driver) {
+      await driver.onUninstall?.()
       await driver.sync({ installed: false, enabled: false, binaryPath: null })
     }
     this.emitChanged()
@@ -1174,10 +1486,24 @@ export class ClientNativePluginHost {
     onProgress?.(initialProgress)
     this.emitChanged(initialProgress)
 
-    // 如果当前条目仍是未签名的内置占位条目，先尝试拉取并验签发版清单以获取真实下载摘要。
+    // 如果当前条目仍是未签名的内置占位条目，优先拉取独立频道清单（对独立频道插件），否则拉取传统发版清单。
+    let manifestError: unknown = null
     if (!this.signedEntries.has(id) && entry.sha256 === PLACEHOLDER_SHA256) {
       try {
-        await this.refreshManifest()
+        if (this.channelPluginIds.has(id)) {
+          const { manifest } = await fetchSignedChannelManifest({
+            pluginId: id,
+            appVersion: this.deps.appVersion,
+            route: this.deps.route(),
+            keys: this.deps.keys,
+            platform: this.platform,
+            arch: this.arch,
+            fetcher: this.deps.fetcher,
+          })
+          this.applySignedChannelManifest(manifest)
+        } else {
+          await this.refreshManifest()
+        }
         entry = this.requireCompatibleEntry(id)
       } catch (error) {
         // 如果连网拉清单时遇到签名篡改（untrusted），必须严格拒绝，禁止降级到本地随包掩盖风险！
@@ -1185,15 +1511,45 @@ export class ClientNativePluginHost {
           this.markInstallError(id, error.message)
           throw error
         }
-        // 网络不可达或该版本尚未发布远端清单时，继续由下方检查是否存在受信任本地随包文件。
-        this.log.info(
-          `未获取到远端原生插件清单，尝试使用本地随包来源 (${id}): ${error instanceof Error ? error.message : String(error)}`,
-        )
+        manifestError = error
+        // 独立频道拉取失败时，若为老版本过渡期，再尝试回退一次传统发版清单；均失败后由下方检查本地随包。
+        if (this.channelPluginIds.has(id)) {
+          try {
+            await this.refreshManifest()
+            entry = this.requireCompatibleEntry(id)
+            manifestError = null
+          } catch (legacyError) {
+            if (legacyError instanceof NativePluginError && legacyError.code === 'untrusted') {
+              this.markInstallError(id, legacyError.message)
+              throw legacyError
+            }
+          }
+        }
+        if (manifestError) {
+          this.log.info(
+            `未获取到远端原生插件清单，尝试使用本地随包来源 (${id}): ${manifestError instanceof Error ? manifestError.message : String(manifestError)}`,
+          )
+        }
       }
     }
 
-    const bundledSourcePath = this.deps.bundledSource?.(id) ?? null
+    const bundledSourcePath =
+      this.deps.bundledSource?.(id) ??
+      (id === REMOTE_DESKTOP_PLUGIN_ID ? resolveRemoteDesktopDevBinary() : null)
     const isPlaceholderDigest = !this.signedEntries.has(id) && entry.sha256 === PLACEHOLDER_SHA256
+    // Without a signed digest a download could only fail its check, so it is not made at all.
+    if (isPlaceholderDigest && !(bundledSourcePath && (await canReadFile(bundledSourcePath)))) {
+      const error =
+        manifestError instanceof NativePluginError
+          ? manifestError
+          : new NativePluginError(
+              'not_found',
+              `No signed download of ${id} for this version`,
+              manifestError ?? undefined,
+            )
+      this.markInstallError(id, error.message)
+      throw error
+    }
 
     try {
       const installed = await installNativePluginBinary(entry, {
@@ -1248,6 +1604,117 @@ export class ClientNativePluginHost {
         await driver.sync({ installed: true, enabled: true, binaryPath: installed.binaryPath })
       } else {
         await this.ensureGuard(id).start(installed.binaryPath)
+      }
+
+      this.emitChanged()
+      return this.buildRecord(entry)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.markInstallError(id, message)
+      throw error
+    }
+  }
+
+  private async runUpdate(
+    id: NativePluginId,
+    onProgress?: (progress: NativePluginInstallProgress) => void,
+  ): Promise<NativePluginRecord> {
+    let entry = this.requireCompatibleEntry(id)
+    const prev = this.stored.get(id)
+    if (!prev?.installed || !prev.version) {
+      return this.runInstall(id, onProgress)
+    }
+
+    // 若尚未获取签名频道清单，先拉取最新频道清单以拿到真实摘要与新版本号。
+    if (!this.signedEntries.has(id) || entry.sha256 === PLACEHOLDER_SHA256) {
+      await this.checkForUpdates(id)
+      entry = this.requireCompatibleEntry(id)
+    }
+
+    if (compareNativePluginVersions(entry.version, prev.version) <= 0) {
+      return this.buildRecord(entry)
+    }
+
+    this.installStates.set(id, 'downloading')
+    this.installErrors.delete(id)
+    const initialProgress: NativePluginInstallProgress = {
+      id,
+      stage: 'downloading',
+      receivedBytes: 0,
+      totalBytes: entry.sizeBytes,
+      percent: 0,
+    }
+    this.installProgress.set(id, initialProgress)
+    onProgress?.(initialProgress)
+    this.emitChanged(initialProgress)
+
+    try {
+      const installed = await installNativePluginBinary(entry, {
+        baseDir: this.deps.baseDir,
+        route: this.deps.route(),
+        appVersion: this.deps.appVersion,
+        platform: this.platform,
+        arch: this.arch,
+        keys: this.deps.keys,
+        keepPreviousVersion: prev.version,
+        bundledSourcePath: null,
+        trustBundledDigest: false,
+        preferBundled: false,
+        fetcher: this.deps.fetcher,
+        onProgress: (progress) => {
+          this.installStates.set(id, progress.stage)
+          this.installProgress.set(id, progress)
+          onProgress?.(progress)
+          this.emitChanged(progress)
+        },
+      })
+
+      const driver = this.drivers.get(id)
+      const guard = this.guards.get(id)
+      if (driver) await driver.stop()
+      else if (guard) await guard.stop()
+
+      const now = this.now()
+      const next: StoredNativePluginEntry = {
+        installed: true,
+        enabled: prev.enabled,
+        version: installed.version,
+        binaryName: entry.binaryName,
+        sha256: installed.sha256,
+        sizeBytes: installed.sizeBytes,
+        previousVersion: prev.version,
+        previousBinaryName: prev.binaryName,
+        previousSha256: prev.sha256,
+        previousSizeBytes: prev.sizeBytes,
+        installedAt: prev.installedAt ?? now,
+        updatedAt: now,
+        migratedLegacy: prev.migratedLegacy,
+        uninstalledByUser: false,
+      }
+      this.stored.set(id, next)
+      this.installStates.set(id, 'installed')
+      this.installProgress.delete(id)
+      this.installErrors.delete(id)
+      await this.saveRegistry()
+
+      if (next.enabled) {
+        try {
+          if (driver) {
+            await driver.restart({
+              installed: true,
+              enabled: true,
+              binaryPath: installed.binaryPath,
+            })
+          } else {
+            await this.ensureGuard(id).restart(installed.binaryPath)
+          }
+        } catch (startError) {
+          this.log.error(
+            `原生插件 ${id} 升级到 ${installed.version} 后启动失败，自动回滚到 ${prev.version}: ${startError instanceof Error ? startError.message : String(startError)}`,
+          )
+          await this.rollback(id)
+          throw startError
+        }
       }
 
       this.emitChanged()
@@ -1316,13 +1783,128 @@ export class ClientNativePluginHost {
     }
   }
 
+  /**
+   * 随 App 升级自动同步已安装的随包原生插件（如 `sh.kettu.dynamic-island`）：
+   * - 严格尊重 `uninstalledByUser` 与未安装状态，绝不偷偷重装；
+   * - 尊重显式回滚（`state.previousVersion === entry.version` 时不再覆盖回滚目标）；
+   * - 当应用版本变更、受管二进制缺失或同版本随包二进制摘要变化时，通过原子暂存/切换更新受管目录，
+   *   保留 `previousVersion` 用于回滚，并原子写入 `registry.json`；
+   * - 同步失败时保持现有版本完好，回退启动旧版受管二进制。
+   */
+  private async syncBundledInstalledPlugins(): Promise<void> {
+    for (const entry of this.catalog.values()) {
+      if (!this.isEntryCompatible(entry)) continue
+      const state = this.stored.get(entry.id)
+      if (!state?.installed || state.uninstalledByUser) continue
+
+      const bundled = this.deps.bundledSource?.(entry.id) ?? null
+      if (!bundled) continue
+      try {
+        await access(bundled, fsConstants.R_OK)
+        const info = await stat(bundled)
+        if (!info.isFile() || info.size <= 0) continue
+      } catch {
+        continue
+      }
+
+      const versionChanged = state.version !== entry.version
+      if (
+        versionChanged &&
+        state.version &&
+        compareNativePluginVersions(state.version, entry.version) > 0
+      ) {
+        // 已独立升级到高于随包版本的插件绝不降级覆盖。
+        continue
+      }
+      if (versionChanged && state.previousVersion === entry.version) {
+        // 用户已显式从此版本回滚至旧版，保持回滚选择直到下次版本推进。
+        continue
+      }
+
+      const currentBinaryPath = this.getInstalledBinaryPath(entry.id)
+      if (!versionChanged && currentBinaryPath && state.binaryName === entry.binaryName) {
+        try {
+          const bundledHash = await hashFileSha256(bundled)
+          if (state.sha256 && state.sha256.toLowerCase() === bundledHash.sha256.toLowerCase()) {
+            continue
+          }
+        } catch {
+          continue
+        }
+      }
+
+      const trustBundledDigest =
+        !this.signedEntries.has(entry.id) && entry.sha256 === PLACEHOLDER_SHA256
+      const keepPreviousVersion =
+        versionChanged && state.version ? state.version : state.previousVersion
+      try {
+        const installed = await installNativePluginBinary(entry, {
+          baseDir: this.deps.baseDir,
+          route: this.deps.route(),
+          appVersion: this.deps.appVersion,
+          platform: this.platform,
+          arch: this.arch,
+          keys: this.deps.keys,
+          keepPreviousVersion,
+          bundledSourcePath: bundled,
+          trustBundledDigest,
+          preferBundled: true,
+          // 启动阶段随包同步仅允许本地随包来源，禁止因异常意外回退至网络下载阻塞启动。
+          fetcher: async () => {
+            throw new NativePluginError('network', 'bundled sync is offline-only')
+          },
+        })
+        const now = this.now()
+        const preservePrev = Boolean(versionChanged && state.version)
+        const next: StoredNativePluginEntry = {
+          ...state,
+          installed: true,
+          enabled: state.enabled,
+          version: installed.version,
+          binaryName: entry.binaryName,
+          sha256: installed.sha256,
+          sizeBytes: installed.sizeBytes,
+          previousVersion: preservePrev ? state.version : state.previousVersion,
+          previousBinaryName: preservePrev ? state.binaryName : state.previousBinaryName,
+          previousSha256: preservePrev ? state.sha256 : state.previousSha256,
+          previousSizeBytes: preservePrev ? state.sizeBytes : state.previousSizeBytes,
+          installedAt: state.installedAt ?? now,
+          updatedAt: now,
+          uninstalledByUser: false,
+        }
+        this.stored.set(entry.id, next)
+        this.installStates.set(entry.id, 'installed')
+        await this.saveRegistry()
+        this.log.info(
+          `已随应用版本同步受管原生插件 ${entry.id}: ${state.version ?? 'unknown'} -> ${installed.version}`,
+        )
+      } catch (error) {
+        this.log.warn(
+          `随应用版本同步原生插件 ${entry.id} 失败，继续保留现有版本 (${state.version ?? 'unknown'}): ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+  }
+
   private ensureGuard(id: NativePluginId): NativeProcessGuard {
     let guard = this.guards.get(id)
     if (!guard) {
+      const baseSpawn = this.deps.spawnProcess ?? spawnManagedNativeProcess
+      const spawnForPlugin: NativeProcessSpawner =
+        id === REMOTE_DESKTOP_PLUGIN_ID && this.platform === 'darwin'
+          ? async (binaryPath, env) => {
+              const version = this.stored.get(id)?.version ?? this.catalog.get(id)?.version
+              const helper = await materializeRemoteDesktopHelperApp(binaryPath, {
+                version,
+                platform: this.platform,
+              })
+              return baseSpawn(helper.executablePath, env)
+            }
+          : baseSpawn
       guard = new NativeProcessGuard({
         id,
         platform: this.platform,
-        spawnProcess: this.deps.spawnProcess,
+        spawnProcess: spawnForPlugin,
         prepareLaunch: () => this.prepareGuardLaunch(id),
         log: this.log,
         now: this.now,
@@ -1460,14 +2042,16 @@ export class ClientNativePluginHost {
       ? driver.getPermissions({ installed: isInstalledOnDisk, sha256Verified, entry })
       : entry.id === DYNAMIC_ISLAND_PLUGIN_ID
         ? dynamicIslandPermissions(entry, sha256Verified)
-        : {
-            transport: 'stdio-json' as const,
-            tccPermissions: [],
-            notarized: Boolean(entry.notarized),
-            sha256Verified,
-            signingIdentity: entry.signingIdentity ?? null,
-            summary: 'Communicates via sandboxed stdio JSON IPC.',
-          }
+        : entry.id === REMOTE_DESKTOP_PLUGIN_ID
+          ? remoteDesktopPermissions(entry, sha256Verified, this.platform)
+          : {
+              transport: 'stdio-json' as const,
+              tccPermissions: [],
+              notarized: Boolean(entry.notarized),
+              sha256Verified,
+              signingIdentity: entry.signingIdentity ?? null,
+              summary: 'Runs locally with restricted access.',
+            }
 
     const where = driver?.getWhere
       ? driver.getWhere({
@@ -1477,7 +2061,17 @@ export class ClientNativePluginHost {
         })
       : entry.id === DYNAMIC_ISLAND_PLUGIN_ID
         ? dynamicIslandWhere(isInstalledOnDisk, Boolean(state?.enabled), runState)
-        : []
+        : entry.id === REMOTE_DESKTOP_PLUGIN_ID
+          ? remoteDesktopWhere(isInstalledOnDisk, Boolean(state?.enabled), runState)
+          : []
+
+    const installedVersion = isInstalledOnDisk ? (state?.version ?? null) : null
+    const latestVersion = this.signedEntries.has(entry.id) ? entry.version : null
+    const updateAvailable = Boolean(
+      installedVersion &&
+      latestVersion &&
+      compareNativePluginVersions(latestVersion, installedVersion) > 0,
+    )
 
     return {
       id: entry.id,
@@ -1487,8 +2081,12 @@ export class ClientNativePluginHost {
       installState,
       installProgress: this.installProgress.get(entry.id) ?? null,
       installError: this.installErrors.get(entry.id) ?? null,
-      installedVersion: isInstalledOnDisk ? (state?.version ?? null) : null,
+      installedVersion,
       previousVersion: isInstalledOnDisk ? (state?.previousVersion ?? null) : null,
+      latestVersion,
+      updateAvailable,
+      updateNotes: updateAvailable ? (entry.releaseNotes ?? null) : null,
+      checkingUpdate: this.checkingUpdates.has(entry.id),
       installedPath,
       diskBytes: isInstalledOnDisk ? (state?.sizeBytes ?? null) : null,
       enabled: isInstalledOnDisk && Boolean(state?.enabled),

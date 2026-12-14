@@ -1,21 +1,29 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { agent, methods, RequestError } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { PlanLimit, SessionSummary } from '@shared/agent-host'
+import type { AgentStatus, PlanLimit, SessionSummary } from '@shared/agent-host'
 import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import { needsYou } from '@shared/session-groups'
-import type { AgentId, ConfigOption, StopReason, ThreadEntry } from '@shared/thread'
+import {
+  harnessOf,
+  type AgentId,
+  type ConfigOption,
+  type StopReason,
+  type ThreadEntry,
+  type TurnUsage,
+} from '@shared/thread'
 import { AcpConnection, inProcessTransport } from './acp/connection'
 import { agentOptionsFile, AgentOptionsStore } from './agent-options'
-import type { AgentManager } from './agents'
-import { CLAUDE_CODE } from './catalog'
+import type { AgentManager, AgentRuntime } from './agents'
+import { CLAUDE_CODE, DEEPSEEK } from './catalog'
 import { claudeSdkDriver } from './claude/driver'
 import type { SdkMessage } from './claude/sdk'
 import { CodexConnection } from './codex/connection'
+import { DshConnection } from './dsh/connection'
 import {
   AgentRequestError,
   type AgentConnection,
@@ -32,14 +40,22 @@ import type { LastRequest, OutsideReader } from './outside-sessions'
 import { preparedFile, PreparedRecords, type PreparedFile } from './prepared'
 import { ProjectHooksAnswers } from './project-hooks'
 import { ProjectMcpAnswers } from './project-mcp'
-import { folderSettings } from './project-settings'
+import { folderServers, folderSettings } from './project-settings'
 import { Projects } from './projects'
 import { ScratchFolders } from './scratch'
 import { HostError } from './errors'
-import { SessionTools } from './session-tools'
+import { SessionTools, type SessionToolsDeps } from './session-tools'
 import { SYNTHETIC_MODE_ID } from './session-updates'
 import {
+  carriedBoundaryIndex,
+  CONTINUE_COLD_CACHE_IDLE_MS,
+  CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS,
+  CONTINUE_STAGGER_MS,
+  entryHolds,
   fallbackTitle,
+  forkSlice,
+  isolateCopiedEntries,
+  opensWithCommand,
   SessionManager,
   type SessionEvents,
   type SessionManagerDeps,
@@ -90,26 +106,42 @@ function manager(
   projects: Partial<Projects> = {},
   extra: {
     platform?: Platform
+    appVersion?: string
     hostId?: string
     agents?: Record<string, unknown>
     outside?: OutsideReader
     cacheTtl?: SessionManagerDeps['cacheTtl']
     idleRelease?: SessionManagerDeps['idleRelease']
     threads?: Partial<ThreadStore>
+    usage?: SessionManagerDeps['usage']
     settings?: Record<string, unknown>
     options?: AgentOptionsStore
     prepared?: PreparedRecords
     worktrees?: Partial<WorktreeManager>
     timings?: Partial<SessionTimings>
     settingsTargets?: SessionManagerDeps['settingsTargets']
+    plugins?: SessionManagerDeps['plugins']
     memory?: SessionManagerDeps['memory']
     botMainContext?: SessionManagerDeps['botMainContext']
     botMentionTargets?: SessionManagerDeps['botMentionTargets']
+    botWorkSuperseded?: SessionManagerDeps['botWorkSuperseded']
+    botWorkReportsTo?: SessionManagerDeps['botWorkReportsTo']
+    botPaused?: SessionManagerDeps['botPaused']
+    updateAutoResumeConcurrency?: SessionManagerDeps['updateAutoResumeConcurrency']
+    commands?: SessionManagerDeps['commands']
+    botChatAutoTitleEligible?: SessionManagerDeps['botChatAutoTitleEligible']
+    onBotChatTitleChanged?: SessionManagerDeps['onBotChatTitleChanged']
     mcp?: SessionManagerDeps['mcp']
+    toolSkills?: SessionManagerDeps['toolSkills']
+    routine?: SessionManagerDeps['routine']
     task?: SessionManagerDeps['task']
     projectMcp?: SessionManagerDeps['projectMcp']
     projectHooks?: SessionManagerDeps['projectHooks']
     folderDeclared?: SessionManagerDeps['folderDeclared']
+    trustGeminiFolder?: SessionManagerDeps['trustGeminiFolder']
+    onProjectConfigConsentsChanged?: SessionManagerDeps['onProjectConfigConsentsChanged']
+    portDevice?: SessionManagerDeps['portDevice']
+    hasLocalPort?: SessionManagerDeps['hasLocalPort']
     diagnostics?: Diagnostics
     events?: Partial<SessionEvents>
     scratch?: ScratchFolders
@@ -119,6 +151,7 @@ function manager(
   const added: string[] = []
   const deps = {
     platform: extra.platform ?? 'darwin',
+    ...(extra.appVersion !== undefined ? { appVersion: extra.appVersion } : {}),
     ...(extra.hostId ? { hostId: extra.hostId } : {}),
     agents: {
       has: () => true,
@@ -146,6 +179,8 @@ function manager(
     file: sessionsFile(dir, log),
     returned: returnedFile(dir, log),
     portOpen: () => false,
+    ...(extra.portDevice ? { portDevice: extra.portDevice } : {}),
+    ...(extra.hasLocalPort ? { hasLocalPort: extra.hasLocalPort } : {}),
     threads: (extra.threads ?? null) as ThreadStore | null,
     reportsDir: path.join(dir, 'reports'),
     diagnostics: extra.diagnostics ?? new Diagnostics(),
@@ -162,14 +197,33 @@ function manager(
     ...(extra.worktrees ? { worktrees: extra.worktrees as WorktreeManager } : {}),
     ...(extra.timings ? { timings: extra.timings } : {}),
     ...(extra.settingsTargets ? { settingsTargets: extra.settingsTargets } : {}),
+    ...(extra.plugins ? { plugins: extra.plugins } : {}),
     ...(extra.memory ? { memory: extra.memory } : {}),
     ...(extra.botMainContext ? { botMainContext: extra.botMainContext } : {}),
     ...(extra.botMentionTargets ? { botMentionTargets: extra.botMentionTargets } : {}),
+    ...(extra.botWorkSuperseded ? { botWorkSuperseded: extra.botWorkSuperseded } : {}),
+    ...(extra.botWorkReportsTo ? { botWorkReportsTo: extra.botWorkReportsTo } : {}),
+    ...(extra.botPaused ? { botPaused: extra.botPaused } : {}),
+    ...(extra.updateAutoResumeConcurrency !== undefined
+      ? { updateAutoResumeConcurrency: extra.updateAutoResumeConcurrency }
+      : {}),
+    ...(extra.commands ? { commands: extra.commands } : {}),
+    ...(extra.botChatAutoTitleEligible
+      ? { botChatAutoTitleEligible: extra.botChatAutoTitleEligible }
+      : {}),
+    ...(extra.onBotChatTitleChanged ? { onBotChatTitleChanged: extra.onBotChatTitleChanged } : {}),
     ...(extra.mcp ? { mcp: extra.mcp } : {}),
+    ...(extra.toolSkills ? { toolSkills: extra.toolSkills } : {}),
+    ...(extra.routine ? { routine: extra.routine } : {}),
     ...(extra.task ? { task: extra.task } : {}),
     ...(extra.projectMcp ? { projectMcp: extra.projectMcp } : {}),
     ...(extra.projectHooks ? { projectHooks: extra.projectHooks } : {}),
     ...(extra.folderDeclared ? { folderDeclared: extra.folderDeclared } : {}),
+    ...(extra.trustGeminiFolder ? { trustGeminiFolder: extra.trustGeminiFolder } : {}),
+    ...(extra.onProjectConfigConsentsChanged
+      ? { onProjectConfigConsentsChanged: extra.onProjectConfigConsentsChanged }
+      : {}),
+    ...(extra.usage ? { usage: extra.usage } : {}),
     ...(extra.now ? { now: extra.now } : {}),
   } satisfies ConstructorParameters<typeof SessionManager>[0]
   const sessions = new SessionManager(deps)
@@ -943,6 +997,140 @@ describe('archiving a session without its sub-sessions', () => {
       (await index())?.sessions.find((item) => item.id === 'p')?.leftSubSessions,
     ).toBeUndefined()
   })
+
+  it('archives and unarchives an ordinary sub-session on its own while keeping parent and siblings live', async () => {
+    const sessions = await loaded(tree())
+    expect(() => sessions.assertUserArchivable('c1')).not.toThrow()
+
+    await sessions.archive('c1')
+    expect(sessions.summary('p').archivedAt).toBeNull()
+    expect(sessions.summary('c1')).toMatchObject({
+      parentId: 'p',
+      archivedAt: expect.any(Number),
+    })
+    expect(sessions.summary('g')).toMatchObject({ parentId: 'c1', archivedAt: null })
+    expect(sessions.summary('c2').archivedAt).toBeNull()
+
+    // Unarchiving a descendant restores the individually archived sub-session rather than overshooting to the live root.
+    await sessions.unarchive('g')
+    expect(sessions.summary('c1').archivedAt).toBeNull()
+    expect(sessions.summary('c1').parentId).toBe('p')
+    expect(sessions.summary('g').parentId).toBe('c1')
+  })
+
+  it('moves grandchildren up to the parent when archiving a sub-session alone and restores them on unarchive', async () => {
+    const sessions = await loaded(tree())
+    await sessions.archive('c1', false)
+    expect(sessions.summary('c1')).toMatchObject({
+      parentId: 'p',
+      archivedAt: expect.any(Number),
+    })
+    expect(sessions.summary('g')).toMatchObject({ parentId: 'p', archivedAt: null })
+    await sessions.flush()
+    expect((await index())?.sessions.find((item) => item.id === 'c1')?.leftSubSessions).toEqual([
+      'g',
+    ])
+
+    await sessions.unarchive('c1')
+    expect(sessions.summary('c1').archivedAt).toBeNull()
+    expect(sessions.summary('g').parentId).toBe('c1')
+    await sessions.flush()
+    expect(
+      (await index())?.sessions.find((item) => item.id === 'c1')?.leftSubSessions,
+    ).toBeUndefined()
+  })
+
+  it('keeps archive boundaries for subagent, bot_main, task, nested bot_work, and top-level-only pin', async () => {
+    const sessions = await loaded([
+      ...tree(),
+      record('bm', null, { origin: 'bot_main' }),
+      record('tk', null, { origin: 'task' }),
+      record('bw-child', 'p', { origin: 'bot_work' }),
+    ])
+
+    await expect(sessions.archive('a')).rejects.toMatchObject({ code: 'restricted' })
+    expect(() => sessions.assertUserArchivable('a')).toThrowError(HostError)
+    expect(() => sessions.assertUserArchivable('bm')).toThrowError(HostError)
+    expect(() => sessions.assertUserArchivable('tk')).toThrowError(HostError)
+    expect(() => sessions.assertUserArchivable('bw-child')).toThrowError(HostError)
+    expect(() => sessions.pin('c1', true)).toThrowError(HostError)
+  })
+
+  it('supports project-level and global session pinning, scope switching, scratch fallback, and persistence', async () => {
+    const sessions = await loaded([
+      record('proj', null),
+      record('legacy', null, { pinnedAt: 42 }),
+      record('scratch', null, { scratch: true }),
+    ])
+
+    // Legacy pinned records default to global scope.
+    expect(sessions.summary('legacy')).toMatchObject({ pinnedAt: 42, pinScope: 'global' })
+    expect(sessions.summary('proj').pinnedAt).toBeNull()
+    expect(sessions.summary('proj').pinScope).toBeUndefined()
+
+    // Pinning in project persists pinScope: 'project'.
+    sessions.pin('proj', true, 'project')
+    const firstPinAt = sessions.summary('proj').pinnedAt
+    expect(firstPinAt).toEqual(expect.any(Number))
+    expect(sessions.summary('proj').pinScope).toBe('project')
+
+    // Re-pinning in the same scope is a no-op.
+    sessions.pin('proj', true, 'project')
+    expect(sessions.summary('proj').pinnedAt).toBe(firstPinAt)
+
+    await sessions.flush()
+    expect((await index())?.sessions.find((item) => item.id === 'proj')).toMatchObject({
+      pinnedAt: firstPinAt,
+      pinScope: 'project',
+    })
+
+    // Survives reload from disk.
+    const { sessions: reloaded } = manager()
+    await reloaded.load()
+    expect(reloaded.summary('proj')).toMatchObject({ pinnedAt: firstPinAt, pinScope: 'project' })
+    expect(reloaded.summary('legacy')).toMatchObject({ pinnedAt: 42, pinScope: 'global' })
+
+    // Switching project pin -> global pin updates scope and clears disk pinScope.
+    reloaded.pin('proj', true, 'global')
+    expect(reloaded.summary('proj')).toMatchObject({
+      pinnedAt: expect.any(Number),
+      pinScope: 'global',
+    })
+    await reloaded.flush()
+    expect((await index())?.sessions.find((item) => item.id === 'proj')?.pinScope).toBeUndefined()
+
+    // Switching global pin -> project pin sets project scope again, and unpinning clears both.
+    reloaded.pin('proj', true, 'project')
+    expect(reloaded.summary('proj').pinScope).toBe('project')
+    reloaded.pin('proj', false)
+    expect(reloaded.summary('proj').pinnedAt).toBeNull()
+    expect(reloaded.summary('proj').pinScope).toBeUndefined()
+    await reloaded.flush()
+    const savedProj = (await index())?.sessions.find((item) => item.id === 'proj')
+    expect(savedProj?.pinnedAt).toBeUndefined()
+    expect(savedProj?.pinScope).toBeUndefined()
+
+    // Scratch sessions normalize project pin requests to global pin.
+    reloaded.pin('scratch', true, 'project')
+    expect(reloaded.summary('scratch')).toMatchObject({
+      pinnedAt: expect.any(Number),
+      pinScope: 'global',
+    })
+    await reloaded.flush()
+    expect(
+      (await index())?.sessions.find((item) => item.id === 'scratch')?.pinScope,
+    ).toBeUndefined()
+
+    // Archiving a project-pinned session clears both pinnedAt and pinScope.
+    reloaded.pin('proj', true, 'project')
+    await reloaded.archive('proj')
+    expect(reloaded.summary('proj').pinnedAt).toBeNull()
+    expect(reloaded.summary('proj').pinScope).toBeUndefined()
+    await reloaded.flush()
+    const archivedProj = (await index())?.sessions.find((item) => item.id === 'proj')
+    expect(archivedProj?.pinnedAt).toBeUndefined()
+    expect(archivedProj?.pinScope).toBeUndefined()
+  })
 })
 
 describe('answering a problem report', () => {
@@ -1075,6 +1263,60 @@ describe('answering a problem report', () => {
     release()
     await Promise.all([first, second])
     expect(seen.at(-1)).toEqual(['e:1', 'e:2'])
+  })
+
+  it('excludes archived sessions and archived-project sessions from search by default and includes them on demand', async () => {
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        { ...record, id: 'active', projectPath: '/active-proj' },
+        { ...record, id: 'archived-self', projectPath: '/active-proj', archivedAt: 10 },
+        { ...record, id: 'archived-proj', projectPath: '/archived-proj' },
+        { ...record, id: 'subagent-session', projectPath: '/active-proj', origin: 'subagent' },
+      ],
+    })
+    await store.flush()
+    const { sessions } = manager(
+      {
+        find: (p) =>
+          p === '/archived-proj'
+            ? { path: '/archived-proj', name: 'Old', addedAt: 1, lastOpenedAt: 1, archivedAt: 20 }
+            : { path: '/active-proj', name: 'Active', addedAt: 1, lastOpenedAt: 2 },
+      },
+      {
+        threads: {
+          search: async () => ({
+            candidates: [
+              { sessionId: 'active', pos: 0, matches: 1, updatedAt: 10 },
+              { sessionId: 'archived-self', pos: 1, matches: 1, updatedAt: 9 },
+              { sessionId: 'archived-proj', pos: 2, matches: 1, updatedAt: 8 },
+              { sessionId: 'subagent-session', pos: 3, matches: 1, updatedAt: 7 },
+            ],
+            indexing: null,
+          }),
+          snippets: async (_words, picks) =>
+            picks.map((pick) => ({
+              sessionId: pick.sessionId,
+              pos: pick.pos,
+              entryId: `e:${pick.sessionId}`,
+              role: 'user',
+              snippet: `matched ${pick.sessionId}`,
+            })),
+        },
+      },
+    )
+    await sessions.load()
+
+    const activeOnly = await sessions.search('needle')
+    expect(activeOnly.hits.map((h) => h.sessionId)).toEqual(['active'])
+
+    const withArchived = await sessions.search('needle', { includeArchived: true })
+    expect(withArchived.hits.map((h) => h.sessionId)).toEqual([
+      'active',
+      'archived-self',
+      'archived-proj',
+    ])
   })
 
   it('reads a page of a stopped session history without loading its whole thread', async () => {
@@ -2516,7 +2758,7 @@ describe('agent-given session titles', () => {
     const prompt = vi.fn(async (id: string) => {
       const target = targets.get(id)
       if (target && opts.onPrompt) await opts.onPrompt(id, target)
-      return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+      return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
     })
     const connection = {
       closed: new Promise<void>(() => {}),
@@ -2662,6 +2904,83 @@ describe('agent-given session titles', () => {
     sessions.rename(startedId, null)
     expect(sessions.summary(startedId).title).toBe('Agent renamed')
     await sessions.flush()
+  })
+
+  it('updates customTitle and persists sessions.json when rename_session targets the caller own live session (with or without id)', async () => {
+    let releaseWriteTitle!: (title: string) => void
+    const agent = titleAgent({
+      ownTitles: null,
+      holdWrite: () => new Promise<string>((resolve) => (releaseWriteTitle = resolve)),
+    })
+    const { sessions } = manager({}, { agents: agent.agents, settings: titleSettings })
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: 'Investigate session rename persistence on live session' }],
+    })
+    await vi.waitFor(() => expect(agent.collect).toHaveBeenCalledTimes(1))
+
+    // Simulate a session that already has customTitle set (e.g. from fork, takeover, or prior rename).
+    sessions.rename(created.id, 'Pre-existing Custom Title')
+    await sessions.flush()
+    expect(sessions.sessionInfo(created.id)?.title).toBe('Pre-existing Custom Title')
+
+    const tools = new SessionTools({
+      info: (id: string) => sessions.sessionInfo(id),
+      list: (projectPath: string) => sessions.toolSessions(projectPath),
+      listAll: () => sessions.allToolSessions(),
+      rename: (id: string, title: string, options?: { ownSession?: boolean }) =>
+        sessions.renameByAgent(id, title, options),
+    } as unknown as SessionToolsDeps)
+
+    const caller = { sessionId: created.id, project: '/repo' }
+
+    // 1. Omitting `id` immediately updates customTitle, returns the new title, and writes sessions.json.
+    const omittedRes = await tools.call(caller, 'rename_session', { title: '中文新标题 01' })
+    expect(omittedRes.isError).toBeUndefined()
+    expect(omittedRes.structuredContent).toMatchObject({
+      id: created.id,
+      title: '中文新标题 01',
+      is_you: true,
+    })
+    expect(sessions.summary(created.id).title).toBe('中文新标题 01')
+    await sessions.flush()
+    expect((await index())?.sessions.find((r) => r.id === created.id)?.customTitle).toBe(
+      '中文新标题 01',
+    )
+
+    // 2. Passing explicit own `id` with an English title also updates customTitle and persists to sessions.json.
+    const explicitRes = await tools.call(caller, 'rename_session', {
+      id: created.id,
+      title: 'Updated Own Session Title',
+    })
+    expect(explicitRes.isError).toBeUndefined()
+    expect(explicitRes.structuredContent).toMatchObject({
+      id: created.id,
+      title: 'Updated Own Session Title',
+      is_you: true,
+    })
+    await sessions.flush()
+    expect((await index())?.sessions.find((r) => r.id === created.id)?.customTitle).toBe(
+      'Updated Own Session Title',
+    )
+
+    // 3. In-flight auto-titling and late harness title patches cannot clobber the updated customTitle.
+    releaseWriteTitle('Late Auto Generated Title')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const target = agent.targets.get('acp-1')!
+    target.apply({
+      patches: [{ op: 'session.update', changes: { title: 'Late Harness Title' } }],
+      effects: [{ kind: 'title', title: 'Late Harness Title' }],
+    })
+    expect(sessions.summary(created.id).title).toBe('Updated Own Session Title')
+    expect(sessions.sessionInfo(created.id)?.title).toBe('Updated Own Session Title')
+    await sessions.flush()
+    expect((await index())?.sessions.find((r) => r.id === created.id)?.customTitle).toBe(
+      'Updated Own Session Title',
+    )
   })
 
   it('skips Kettu auto-titling and listed-title reads when start_session gives a title', async () => {
@@ -3627,15 +3946,17 @@ describe('agent-given session titles', () => {
   })
 
   it('preserves original title on lightweight model failures, missing models, and empty sessions, and falls back across hidden-capable agents (#3827)', async () => {
-    // 1. Pinned lightweight model unavailable -> clear error and original title kept.
-    const unavailable = titleAgent({ ownTitles: null, hiddenSessions: true })
+    // 1. Pinned lightweight model unavailable with no fallback agent -> clear error and original title kept.
+    const unavailable = titleAgent({ ownTitles: 'sent', hiddenSessions: false })
     const { sessions: noAgentSessions } = manager(
       {},
       {
         agents: {
           ...unavailable.agents,
-          has: (id: AgentId) => id === 'codex',
+          ids: () => ['antigravity', 'pi'] as AgentId[],
+          has: (id: AgentId) => id === 'antigravity',
           isDisabled: (id: AgentId) => id === 'pi',
+          name: (id: AgentId) => (id === 'pi' ? 'Pi' : 'Antigravity'),
         },
         settings: {
           ...titleSettings,
@@ -3646,13 +3967,13 @@ describe('agent-given session titles', () => {
     )
     await noAgentSessions.load()
     const s1 = await noAgentSessions.create({
-      agentId: 'codex',
+      agentId: 'antigravity',
       projectPath: '/repo',
       prompt: [{ type: 'text', text: 'Keep original title on missing light model' }],
     })
     noAgentSessions.rename(s1.id, '保留原标题')
     await expect(noAgentSessions.regenerateTitle(s1.id, 'zh-CN')).rejects.toThrow(
-      /No agent is available to generate a session title/,
+      /Settings › General › Model for lightweight tasks/,
     )
     expect(noAgentSessions.summary(s1.id).title).toBe('保留原标题')
     await noAgentSessions.flush()
@@ -3752,6 +4073,636 @@ describe('agent-given session titles', () => {
     await fallbackSessions.flush()
   })
 
+  it('falls back automatically across auto and manual title flows when pinned lightModel is unavailable or fails ensureReady (#4226)', async () => {
+    // 1. Auto writeTitle, titleTask, and manual regenerateTitle fall back to session agent when pinned ensureReady fails.
+    const codex = titleAgent({
+      ownTitles: null,
+      hiddenSessions: true,
+      writtenTitle: '回退生成会话标题',
+    })
+    const ensureReady = vi.fn(async (id: AgentId) => {
+      if (id === 'claude-code') {
+        throw new Error('Claude Code found claude.cmd, which cannot be run without a shell.')
+      }
+      return await codex.agents.ensureReady()
+    })
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          ...codex.agents,
+          ids: () => ['claude-code', 'codex'] as AgentId[],
+          has: (id: AgentId) => id === 'claude-code' || id === 'codex',
+          isDisabled: () => false,
+          name: (id: AgentId) => (id === 'claude-code' ? 'Claude Code' : 'Codex'),
+          status: (id: AgentId) => ({
+            id,
+            name: id === 'claude-code' ? 'Claude Code' : 'Codex',
+            registered: true,
+            uninstalled: false,
+            hidden: false,
+            state: id === 'claude-code' ? ('available' as const) : ('ready' as const),
+            limits: [],
+          }),
+          runtime: (id: AgentId) => (id === 'codex' ? codex.agents.runtime() : null),
+          ensureReady,
+        },
+        settings: {
+          ...titleSettings,
+          sessionTitles: true,
+          locale: 'zh-CN',
+          lightModel: { mode: 'pinned', agentId: 'claude-code', model: 'claude-haiku-4-5' },
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'codex',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: 'Fix light model fallback for titles' }],
+      language: 'zh-CN',
+    })
+    await vi.waitFor(() => expect(sessions.summary(created.id).title).toBe('回退生成会话标题'))
+
+    const taskTitle = await sessions.titleTask(created.id, 'Verify task title fallback', 'zh-CN')
+    expect(taskTitle).toBe('回退生成会话标题')
+
+    const regenerated = await sessions.regenerateTitle(created.id, 'zh-CN')
+    expect(regenerated).toEqual({
+      title: '回退生成会话标题',
+      agent: 'Codex',
+      fallbackFrom: 'Claude Code',
+    })
+    await sessions.flush()
+
+    // 2. localizeUpstreamTitle falls back to another usable light agent when pinned agent fails ensureReady.
+    const antigravity = titleAgent({
+      ownTitles: 'sent',
+      hiddenSessions: false,
+      onPrompt: (_id, target) => {
+        target.apply({
+          patches: [{ op: 'session.update', changes: { title: 'Debug Light Model Fallback' } }],
+          effects: [{ kind: 'title', title: 'Debug Light Model Fallback' }],
+        })
+      },
+    })
+    const pi = titleAgent({
+      ownTitles: null,
+      hiddenSessions: true,
+      writtenTitle: '排查轻量模型回退',
+    })
+    const { sessions: localizeSessions } = manager(
+      {},
+      {
+        agents: {
+          ...antigravity.agents,
+          ids: () => ['antigravity', 'claude-code', 'pi'] as AgentId[],
+          has: (id: AgentId) => id === 'antigravity' || id === 'claude-code' || id === 'pi',
+          isDisabled: () => false,
+          name: (id: AgentId) =>
+            id === 'claude-code' ? 'Claude Code' : id === 'pi' ? 'Pi' : 'Antigravity',
+          status: (id: AgentId) => ({
+            ...antigravity.agents.status(),
+            id,
+            name: id,
+            registered: true,
+            uninstalled: false,
+            hidden: false,
+            state: id === 'claude-code' ? ('not-installed' as const) : ('ready' as const),
+          }),
+          runtime: (id: AgentId) =>
+            id === 'pi'
+              ? pi.agents.runtime()
+              : id === 'antigravity'
+                ? antigravity.agents.runtime()
+                : null,
+          ensureReady: async (id: AgentId) => {
+            if (id === 'claude-code') throw new Error('should not start statically unusable pinned')
+            return id === 'pi'
+              ? await pi.agents.ensureReady()
+              : await antigravity.agents.ensureReady()
+          },
+        },
+        settings: {
+          ...titleSettings,
+          sessionTitles: true,
+          localizeUpstreamTitles: true,
+          locale: 'zh-CN',
+          lightModel: { mode: 'pinned', agentId: 'claude-code', model: 'claude-haiku-4-5' },
+        },
+      },
+    )
+    await localizeSessions.load()
+    const localized = await localizeSessions.create({
+      agentId: 'antigravity',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: '帮忙排查轻量模型回退问题' }],
+      language: 'zh-CN',
+    })
+    await vi.waitFor(() =>
+      expect(localizeSessions.summary(localized.id).title).toBe('排查轻量模型回退'),
+    )
+    expect(pi.collect).toHaveBeenCalledTimes(1)
+    await localizeSessions.flush()
+
+    // 3. Manual regenerateTitle reports Settings path and underlying reason when pinned ensureReady fails with no fallback.
+    const onlyAgy = titleAgent({ ownTitles: 'sent', hiddenSessions: false })
+    const { sessions: noFallbackSessions } = manager(
+      {},
+      {
+        agents: {
+          ...onlyAgy.agents,
+          ids: () => ['antigravity', 'claude-code'] as AgentId[],
+          has: (id: AgentId) => id === 'antigravity' || id === 'claude-code',
+          isDisabled: () => false,
+          name: (id: AgentId) => (id === 'claude-code' ? 'Claude Code' : 'Antigravity'),
+          status: (id: AgentId) => ({
+            id,
+            name: id,
+            registered: true,
+            uninstalled: false,
+            hidden: false,
+            state: 'available' as const,
+            limits: [],
+          }),
+          runtime: (id: AgentId) => (id === 'antigravity' ? onlyAgy.agents.runtime() : null),
+          ensureReady: async (id: AgentId) => {
+            if (id === 'claude-code') {
+              throw new Error('claude.cmd cannot be run without a shell')
+            }
+            return await onlyAgy.agents.ensureReady()
+          },
+        },
+        settings: {
+          ...titleSettings,
+          sessionTitles: false,
+          lightModel: { mode: 'pinned', agentId: 'claude-code', model: 'claude-haiku-4-5' },
+        },
+      },
+    )
+    await noFallbackSessions.load()
+    const sFail = await noFallbackSessions.create({
+      agentId: 'antigravity',
+      projectPath: '/repo',
+      prompt: [{ type: 'text', text: 'Keep original title when no fallback exists' }],
+    })
+    noFallbackSessions.rename(sFail.id, '原始标题')
+    await expect(noFallbackSessions.regenerateTitle(sFail.id, 'en')).rejects.toThrow(
+      /Settings › General › Model for lightweight tasks.*claude\.cmd cannot be run without a shell/,
+    )
+    expect(noFallbackSessions.summary(sFail.id).title).toBe('原始标题')
+    await noFallbackSessions.flush()
+  })
+
+  it('auto-titles eligible bot_main personal chats after the first turn with constraints and syncs back (#4736)', async () => {
+    const constraint = '始终使用简体中文，12 字以内，保留英文技术词'
+    const makeBot = (id: string, agentId: AgentId = 'codex') => ({
+      id,
+      name: 'Dev Bot',
+      handle: 'devbot',
+      description: '',
+      avatar: { kind: 'preset' as const, preset: 'fox' as const, palette: 'fox' as const },
+      agentId,
+      model: null,
+      effort: null,
+      grants: [],
+      limits: {
+        maxConcurrent: 3,
+        maxDaily: 50,
+        timeLimitMinutes: 60 as const,
+        maxUnattendedRounds: 10,
+      },
+      paused: false,
+      mainSessionId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    })
+
+    // 1. ownTitles: null 智能体（如 Codex）在首轮运行中不提前写标题，首轮结束后按命名约束生成短标题并同步回 Bot 对话。
+    let finishFirstTurn!: () => void
+    const writtenAgent = titleAgent({
+      ownTitles: null,
+      writtenTitle: '排查 WebSocket 重连重复消费',
+      onPrompt: async () => {
+        await new Promise<void>((resolve) => {
+          finishFirstTurn = resolve
+        })
+      },
+    })
+    const synced: { sessionId: string; title: string; source: 'auto' | 'regenerate' }[] = []
+    const { sessions: writtenSessions } = manager(
+      {},
+      {
+        agents: writtenAgent.agents,
+        settings: {
+          ...titleSettings,
+          locale: 'zh-CN',
+          sessionTitleConstraints: constraint,
+        },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (sessionId, title, source) => {
+          synced.push({ sessionId, title, source })
+        },
+      },
+    )
+    await writtenSessions.load()
+    const ws = path.join(dir, 'bot-ws-auto-title')
+    const { sessionId: botMainId } = await writtenSessions.createBotMainSession({
+      bot: makeBot('bot-1', 'codex'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: '请帮我详细分析一下当前项目里 WebSocket 断线重连后为什么会出现消息重复消费的问题',
+      mode: 'default',
+      autoTitle: true,
+    })
+    expect(writtenAgent.newSession.mock.calls[0]?.[1]?.titled).toBeUndefined()
+
+    await writtenSessions.queue(botMainId, [
+      {
+        type: 'text',
+        text: '请帮我详细分析一下当前项目里 WebSocket 断线重连后为什么会出现消息重复消费的问题，并给出排查清单',
+      },
+    ])
+    await vi.waitFor(() => expect(writtenAgent.prompt).toHaveBeenCalledTimes(1))
+    // 首轮尚未结束前不提前触发自动命名，避免与首轮派发任务改名竞态。
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(writtenAgent.collect).not.toHaveBeenCalled()
+    expect(synced).toEqual([])
+
+    finishFirstTurn()
+    await vi.waitFor(() => expect(writtenSessions.summary(botMainId).status).toBe('ready'))
+    await vi.waitFor(() =>
+      expect(writtenSessions.summary(botMainId).title).toBe('排查 WebSocket 重连重复消费'),
+    )
+    expect(writtenAgent.collect).toHaveBeenCalledTimes(1)
+    expect(writtenAgent.collect.mock.calls[0]?.[1]).toContain(JSON.stringify(constraint))
+    expect(synced).toEqual([
+      { sessionId: botMainId, title: '排查 WebSocket 重连重复消费', source: 'auto' },
+    ])
+    await writtenSessions.flush()
+
+    // 2. ownTitles: 'sent' 智能体（如 Claude Code）接收上游短标题、按命名约束本地化并同步回 Bot 对话。
+    const sentAgent = titleAgent({
+      ownTitles: 'sent',
+      writtenTitle: '排查接口超时问题',
+      onPrompt: (_id, target) => {
+        target.apply({
+          patches: [{ op: 'session.update', changes: { title: 'Debug API Timeout Issue' } }],
+          effects: [{ kind: 'title', title: 'Debug API Timeout Issue' }],
+        })
+      },
+    })
+    const sentSynced: { sessionId: string; title: string; source: 'auto' | 'regenerate' }[] = []
+    const { sessions: sentSessions } = manager(
+      {},
+      {
+        agents: sentAgent.agents,
+        settings: {
+          ...titleSettings,
+          localizeUpstreamTitles: true,
+          locale: 'zh-CN',
+          sessionTitleConstraints: constraint,
+        },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (sessionId, title, source) => {
+          sentSynced.push({ sessionId, title, source })
+        },
+      },
+    )
+    await sentSessions.load()
+    const { sessionId: sentBotMainId } = await sentSessions.createBotMainSession({
+      bot: makeBot('bot-2', 'claude-code'),
+      workspaceDir: ws,
+      workspaceScoped: true,
+      title: '帮我查一下线上登录接口频繁超时的原因',
+      mode: 'default',
+      autoTitle: true,
+    })
+    expect(sentAgent.newSession.mock.calls[0]?.[1]?.titled).toBeUndefined()
+    await sentSessions.queue(sentBotMainId, [
+      { type: 'text', text: '帮我查一下线上登录接口频繁超时的原因' },
+    ])
+    await vi.waitFor(() =>
+      expect(sentSessions.summary(sentBotMainId).title).toBe('排查接口超时问题'),
+    )
+    expect(sentAgent.collect).toHaveBeenCalledTimes(1)
+    expect(sentAgent.collect.mock.calls[0]?.[1]).toContain(JSON.stringify(constraint))
+    expect(sentSynced).toEqual([
+      { sessionId: sentBotMainId, title: 'Debug API Timeout Issue', source: 'auto' },
+      { sessionId: sentBotMainId, title: '排查接口超时问题', source: 'auto' },
+    ])
+    await sentSessions.flush()
+
+    // 3. ownTitles: 'listed' 智能体在首轮结束后读取列表标题、同步并本地化。
+    const listedAgent = titleAgent({
+      ownTitles: 'listed',
+      listedTitle: 'Investigate Cache Stampede',
+      writtenTitle: '排查缓存击穿问题',
+    })
+    const listedSynced: { sessionId: string; title: string; source: 'auto' | 'regenerate' }[] = []
+    const { sessions: listedSessions } = manager(
+      {},
+      {
+        agents: listedAgent.agents,
+        settings: {
+          ...titleSettings,
+          localizeUpstreamTitles: true,
+          locale: 'zh-CN',
+          sessionTitleConstraints: constraint,
+        },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (sessionId, title, source) => {
+          listedSynced.push({ sessionId, title, source })
+        },
+      },
+    )
+    await listedSessions.load()
+    const { sessionId: listedBotMainId } = await listedSessions.createBotMainSession({
+      bot: makeBot('bot-3', 'opencode'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: '帮我看下缓存击穿怎么解决',
+      mode: 'default',
+      autoTitle: true,
+    })
+    await listedSessions.queue(listedBotMainId, [
+      { type: 'text', text: '帮我看下缓存击穿怎么解决' },
+    ])
+    await vi.waitFor(() =>
+      expect(listedSessions.summary(listedBotMainId).title).toBe('排查缓存击穿问题'),
+    )
+    expect(listedSynced).toEqual([
+      { sessionId: listedBotMainId, title: 'Investigate Cache Stampede', source: 'auto' },
+      { sessionId: listedBotMainId, title: '排查缓存击穿问题', source: 'auto' },
+    ])
+    await listedSessions.flush()
+  })
+
+  it('blocks bot_main auto-titling for manual rename, disabled setting, external channel, archived, or cancelled turns (#4736)', async () => {
+    const makeBot = (id: string, agentId: AgentId = 'codex') => ({
+      id,
+      name: 'Guard Bot',
+      handle: 'guardbot',
+      description: '',
+      avatar: { kind: 'preset' as const, preset: 'fox' as const, palette: 'fox' as const },
+      agentId,
+      model: null,
+      effort: null,
+      grants: [],
+      limits: {
+        maxConcurrent: 3,
+        maxDaily: 50,
+        timeLimitMinutes: 60 as const,
+        maxUnattendedRounds: 10,
+      },
+      paused: false,
+      mainSessionId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    })
+    const ws = path.join(dir, 'bot-ws-auto-title-guards')
+
+    // 1. 异步生成标题飞行期间用户手动重命名，绝不覆盖手动名称，也不回调同步。
+    let releaseMidFlight!: (title: string) => void
+    const midAgent = titleAgent({
+      ownTitles: null,
+      holdWrite: () => new Promise<string>((resolve) => (releaseMidFlight = resolve)),
+    })
+    const midSynced: string[] = []
+    const { sessions: midSessions } = manager(
+      {},
+      {
+        agents: midAgent.agents,
+        settings: { ...titleSettings, locale: 'zh-CN' },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (_id, title) => midSynced.push(title),
+      },
+    )
+    await midSessions.load()
+    const { sessionId: midId } = await midSessions.createBotMainSession({
+      bot: makeBot('bot-mid'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: '原始长消息占位标题',
+      mode: 'default',
+      autoTitle: true,
+    })
+    await midSessions.queue(midId, [{ type: 'text', text: '原始长消息占位标题，帮我整理方案' }])
+    await vi.waitFor(() => expect(midAgent.collect).toHaveBeenCalledTimes(1))
+    midSessions.rename(midId, '用户手工锁定标题')
+    releaseMidFlight('晚到的自动标题')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(midSessions.summary(midId).title).toBe('用户手工锁定标题')
+    expect(midSynced).toEqual([])
+    await midSessions.flush()
+
+    // 2. 异步生成标题飞行期间对话被归档或 BotManager 撤销资格（如已派发任务），绝不覆盖也不回调。
+    let releaseIneligible!: (title: string) => void
+    const ineligibleAgent = titleAgent({
+      ownTitles: null,
+      holdWrite: () => new Promise<string>((resolve) => (releaseIneligible = resolve)),
+    })
+    let stillEligible = true
+    const ineligibleSynced: string[] = []
+    const { sessions: ineligibleSessions } = manager(
+      {},
+      {
+        agents: ineligibleAgent.agents,
+        settings: { ...titleSettings, locale: 'zh-CN' },
+        botChatAutoTitleEligible: () => stillEligible,
+        onBotChatTitleChanged: (_id, title) => ineligibleSynced.push(title),
+      },
+    )
+    await ineligibleSessions.load()
+    const { sessionId: taskRaceId } = await ineligibleSessions.createBotMainSession({
+      bot: makeBot('bot-race'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: '原始占位标题',
+      mode: 'default',
+      autoTitle: true,
+    })
+    await ineligibleSessions.queue(taskRaceId, [{ type: 'text', text: '请帮我排查问题' }])
+    await vi.waitFor(() => expect(ineligibleAgent.collect).toHaveBeenCalledTimes(1))
+    stillEligible = false
+    releaseIneligible('不应回写的自动标题')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(ineligibleSessions.summary(taskRaceId).title).toBe('原始占位标题')
+    expect(ineligibleSynced).toEqual([])
+    await ineligibleSessions.flush()
+
+    // 3. 关闭「为新会话生成标题」开关时，ownTitles: null 与 ownTitles: 'sent' 均不自动改名且传递 titled: true。
+    const offSent = titleAgent({
+      ownTitles: 'sent',
+      onPrompt: (_id, target) => {
+        target.apply({
+          patches: [
+            { op: 'session.update', changes: { title: 'Upstream Title Should Be Ignored' } },
+          ],
+          effects: [{ kind: 'title', title: 'Upstream Title Should Be Ignored' }],
+        })
+      },
+    })
+    const offSynced: string[] = []
+    const { sessions: offSessions } = manager(
+      {},
+      {
+        agents: offSent.agents,
+        settings: { ...titleSettings, sessionTitles: false, locale: 'zh-CN' },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (_id, title) => offSynced.push(title),
+      },
+    )
+    await offSessions.load()
+    const { sessionId: offId } = await offSessions.createBotMainSession({
+      bot: makeBot('bot-off', 'claude-code'),
+      workspaceDir: ws,
+      workspaceScoped: true,
+      title: '关闭开关时的首条消息原文',
+      mode: 'default',
+      autoTitle: true,
+    })
+    expect(offSent.newSession.mock.calls[0]?.[1]?.titled).toBe(true)
+    await offSessions.queue(offId, [{ type: 'text', text: '关闭开关时的首条消息原文' }])
+    await vi.waitFor(() => expect(offSessions.summary(offId).status).toBe('ready'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(offSessions.summary(offId).title).toBe('关闭开关时的首条消息原文')
+    expect(offSynced).toEqual([])
+    await offSessions.flush()
+
+    // 4. 外部渠道对话（outside: true）、未传 autoTitle 的固定标题对话与已归档对话均不自动起名。
+    const guardAgent = titleAgent({ ownTitles: null, writtenTitle: '不应生成的标题' })
+    const guardSynced: string[] = []
+    const { sessions: guardSessions } = manager(
+      {},
+      {
+        agents: guardAgent.agents,
+        settings: { ...titleSettings, locale: 'zh-CN' },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (_id, title) => guardSynced.push(title),
+      },
+    )
+    await guardSessions.load()
+    const { sessionId: outsideId } = await guardSessions.createBotMainSession({
+      bot: makeBot('bot-outside', 'pi'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: '研发群',
+      outside: true,
+      autoTitle: true,
+    })
+    const { sessionId: fixedId } = await guardSessions.createBotMainSession({
+      bot: makeBot('bot-fixed'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: 'Telegram 私聊',
+      mode: 'default',
+    })
+    const { sessionId: archivedId } = await guardSessions.createBotMainSession({
+      bot: makeBot('bot-arch'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: '待归档个人对话',
+      mode: 'default',
+      autoTitle: true,
+    })
+    await guardSessions.queue(outsideId, [{ type: 'text', text: '群里发一条长消息' }])
+    await guardSessions.queue(fixedId, [{ type: 'text', text: '私聊发一条长消息' }])
+    guardSessions.archive(archivedId, true)
+    await vi.waitFor(() => expect(guardSessions.summary(outsideId).status).toBe('ready'))
+    await vi.waitFor(() => expect(guardSessions.summary(fixedId).status).toBe('ready'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(guardAgent.collect).not.toHaveBeenCalled()
+    expect(guardSessions.summary(outsideId).title).toBe('研发群')
+    expect(guardSessions.summary(fixedId).title).toBe('Telegram 私聊')
+    expect(guardSessions.summary(archivedId).title).toBe('待归档个人对话')
+    expect(guardSynced).toEqual([])
+
+    // 5. 系统 kettu 消息不会抢占首条用户消息的标题生成来源，真实用户首条消息结束后仍正常生成短标题。
+    const kettuAgent = titleAgent({ ownTitles: null, writtenTitle: '真实用户首句标题' })
+    const kettuSynced: string[] = []
+    const { sessions: kettuSessions } = manager(
+      {},
+      {
+        agents: kettuAgent.agents,
+        settings: { ...titleSettings, locale: 'zh-CN' },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (_id, title) => kettuSynced.push(title),
+      },
+    )
+    await kettuSessions.load()
+    const { sessionId: kettuId } = await kettuSessions.createBotMainSession({
+      bot: makeBot('bot-kettu'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: 'Guard Bot',
+      mode: 'default',
+      autoTitle: true,
+    })
+    await kettuSessions.queue(
+      kettuId,
+      [{ type: 'text', text: '[System] Work report delivered' }],
+      undefined,
+      undefined,
+      undefined,
+      { kettu: true },
+    )
+    await vi.waitFor(() => expect(kettuSessions.summary(kettuId).status).toBe('ready'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(kettuAgent.collect).not.toHaveBeenCalled()
+    expect(kettuSynced).toEqual([])
+    await kettuSessions.queue(kettuId, [{ type: 'text', text: '请帮我总结一下刚才的部署清单' }])
+    await vi.waitFor(() => expect(kettuSessions.summary(kettuId).title).toBe('真实用户首句标题'))
+    expect(kettuAgent.collect).toHaveBeenCalledTimes(1)
+    expect(kettuSynced).toEqual(['真实用户首句标题'])
+
+    // 6. 首轮被取消（stopReason === 'cancelled'）时不触发自动命名。
+    let releaseCancelledPrompt!: (res: {
+      stopReason: 'cancelled'
+      tokens: null
+      models: []
+    }) => void
+    const cancelAgent = titleAgent({ ownTitles: null, writtenTitle: '取消回合不应生成标题' })
+    cancelAgent.prompt.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseCancelledPrompt = resolve
+        }),
+    )
+    const cancelSynced: string[] = []
+    const { sessions: cancelSessions } = manager(
+      {},
+      {
+        agents: cancelAgent.agents,
+        settings: { ...titleSettings, locale: 'zh-CN' },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (_id, title) => cancelSynced.push(title),
+      },
+    )
+    await cancelSessions.load()
+    const { sessionId: cancelId } = await cancelSessions.createBotMainSession({
+      bot: makeBot('bot-cancel'),
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: '被取消的首条消息原文',
+      mode: 'default',
+      autoTitle: true,
+    })
+    await cancelSessions.queue(cancelId, [{ type: 'text', text: '被取消的首条消息原文' }])
+    await vi.waitFor(() => expect(cancelAgent.prompt).toHaveBeenCalledTimes(1))
+    releaseCancelledPrompt({ stopReason: 'cancelled', tokens: null, models: [] })
+    await vi.waitFor(() => expect(cancelSessions.summary(cancelId).status).toBe('ready'))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(cancelAgent.collect).not.toHaveBeenCalled()
+    expect(cancelSessions.summary(cancelId).title).toBe('被取消的首条消息原文')
+    expect(cancelSynced).toEqual([])
+
+    await cancelSessions.flush()
+    await kettuSessions.flush()
+    await guardSessions.flush()
+  })
+
   it('keeps an explicit start_session title on a real Claude Code connection', async () => {
     const sdkDir = await mkdtemp(path.join(dir, 'claude-sdk-'))
     const entry = path.join(sdkDir, 'sdk.mjs')
@@ -3828,15 +4779,110 @@ describe('agent-given session titles', () => {
       connection.close()
     }
   })
+
+  it('auto-titles an eligible bot_main personal chat on a real Claude Code connection (#4736)', async () => {
+    const sdkDir = await mkdtemp(path.join(dir, 'claude-sdk-bot-title-'))
+    const entry = path.join(sdkDir, 'sdk.mjs')
+    await writeFile(path.join(sdkDir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
+    const sdk = new FakeClaudeSdk()
+    sdk.generatedTitle = '排查连接超时问题'
+    sdk.script = (query) => {
+      query.running()
+      query.finish()
+    }
+    const connection = claudeSdkDriver(async () => sdk).connect({
+      def: CLAUDE_CODE,
+      hooks: {
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+      },
+      spec: {
+        command: entry,
+        args: [],
+        env: { CLAUDE_CODE_EXECUTABLE: '/opt/claude/bin/claude' },
+        shell: false,
+        display: { command: entry, args: [], env: {} },
+      },
+      env: { PATH: '/usr/bin', HOME: dir },
+      claudeSettingsDir: path.join(sdkDir, 'settings'),
+      spawn: () => new FakeChild() as never,
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'claude-code' as const, kettu: false, init, connection }
+    const agents = {
+      name: () => 'Claude Code',
+      signedIn: () => {},
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const synced: { sessionId: string; title: string; source: 'auto' | 'regenerate' }[] = []
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        settings: { ...titleSettings, locale: 'zh-CN' },
+        botChatAutoTitleEligible: () => true,
+        onBotChatTitleChanged: (sessionId, title, source) => {
+          synced.push({ sessionId, title, source })
+        },
+      },
+    )
+    await sessions.load()
+    const ws = path.join(dir, 'bot-ws-real-claude')
+    const bot = {
+      id: 'bot-claude',
+      name: 'Claude Bot',
+      handle: 'claudebot',
+      description: '',
+      avatar: { kind: 'preset' as const, preset: 'fox' as const, palette: 'fox' as const },
+      agentId: 'claude-code' as const,
+      model: null,
+      effort: null,
+      grants: [],
+      limits: {
+        maxConcurrent: 3,
+        maxDaily: 50,
+        timeLimitMinutes: 60 as const,
+        maxUnattendedRounds: 10,
+      },
+      paused: false,
+      mainSessionId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    try {
+      const { sessionId } = await sessions.createBotMainSession({
+        bot,
+        workspaceDir: ws,
+        workspaceScoped: true,
+        title: '帮我分析一下线上长连接频繁断线重连导致超时的问题根因是什么',
+        autoTitle: true,
+      })
+      await sessions.queue(sessionId, [
+        { type: 'text', text: '帮我分析一下线上长连接频繁断线重连导致超时的问题根因是什么' },
+      ])
+      await vi.waitFor(() => expect(sessions.summary(sessionId).title).toBe('排查连接超时问题'))
+      expect(sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(true)
+      expect(synced).toEqual([{ sessionId, title: '排查连接超时问题', source: 'auto' }])
+      await sessions.flush()
+    } finally {
+      connection.close()
+    }
+  })
 })
 
 describe('agent-started turns and empty turn_end deduplication', () => {
-  async function claudeSetup() {
+  async function claudeSetup(options?: { wakeupHandoffMs?: number }) {
     const sdkDir = await mkdtemp(path.join(dir, 'claude-sdk-turn-end-'))
     const entry = path.join(sdkDir, 'sdk.mjs')
     await writeFile(path.join(sdkDir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
     const sdk = new FakeClaudeSdk()
-    const connection = claudeSdkDriver(async () => sdk).connect({
+    const connection = claudeSdkDriver(async () => sdk, options).connect({
       def: CLAUDE_CODE,
       hooks: {
         traffic: () => {},
@@ -4060,6 +5106,251 @@ describe('agent-started turns and empty turn_end deduplication', () => {
 
       expect(await turnEnds()).toHaveLength(3)
       expect(sessions.summary(created.id).stillRunning).toBeNull()
+      await sessions.flush()
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('keeps bot_work workPending across Claude Code background shell and Monitor tasks until wakeup agentTurn completes', async () => {
+    const { sdk, connection, sessions } = await claudeSetup({ wakeupHandoffMs: 80 })
+    const system = (sessionId: string, fields: Record<string, unknown>): SdkMessage =>
+      ({ type: 'system', session_id: sessionId, ...fields }) as SdkMessage
+    const assistantBlocks = (sessionId: string, id: string, content: unknown[]): SdkMessage =>
+      ({
+        type: 'assistant',
+        uuid: `uuid-${id}`,
+        parent_tool_use_id: null,
+        session_id: sessionId,
+        message: { id, role: 'assistant', content },
+      }) as SdkMessage
+    const resultMsg = (sessionId: string): SdkMessage =>
+      ({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: '',
+        stop_reason: 'end_turn',
+        terminal_reason: 'completed',
+        total_cost_usd: 0,
+        usage: { input_tokens: 10, output_tokens: 5 },
+        modelUsage: {},
+        session_id: sessionId,
+      }) as SdkMessage
+
+    sdk.script = (q) => {
+      q.running()
+      q.emit(
+        system(q.sessionId, { subtype: 'init' }),
+        assistantBlocks(q.sessionId, 'msg_tools', [
+          {
+            type: 'tool_use',
+            id: 'toolu_sh',
+            name: 'Bash',
+            input: { command: 'pnpm build', run_in_background: true },
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu_mon',
+            name: 'Monitor',
+            input: { command: 'tail -f build.log', description: 'Watch build', timeout_ms: 60_000 },
+          },
+        ]),
+        system(q.sessionId, {
+          subtype: 'task_started',
+          task_id: 'bg-shell-1',
+          tool_use_id: 'toolu_sh',
+          description: 'Run build',
+          task_type: 'local_bash',
+          is_backgrounded: true,
+        }),
+        system(q.sessionId, {
+          subtype: 'task_started',
+          task_id: 'bg-mon-1',
+          tool_use_id: 'toolu_mon',
+          description: 'Watch build',
+          task_type: 'local_bash',
+          is_backgrounded: true,
+        }),
+        system(q.sessionId, {
+          subtype: 'background_tasks_changed',
+          tasks: [
+            { task_id: 'bg-shell-1', task_type: 'local_bash', description: 'Run build' },
+            { task_id: 'bg-mon-1', task_type: 'local_bash', description: 'Watch build' },
+          ],
+        }),
+        assistantBlocks(q.sessionId, 'msg_wait', [
+          { type: 'text', text: 'Started background build and monitor, waiting for completion.' },
+        ]),
+        resultMsg(q.sessionId),
+        system(q.sessionId, { subtype: 'session_state_changed', state: 'idle' }),
+      )
+    }
+
+    try {
+      const work = await sessions.createBotWorkSession({
+        projectPath: '/repo',
+        agentId: 'claude-code',
+        model: null,
+        prompt: 'Build and verify',
+        title: 'Bot build',
+        level: 'full',
+        worktree: false,
+        bot: {
+          botId: 'bot-1',
+          botName: 'Ops',
+          botHandle: 'ops',
+          role: 'work',
+          requestId: 'req-4741',
+        },
+      })
+
+      await vi.waitFor(() => expect(sessions.summary(work.sessionId).status).toBe('ready'))
+      // 第一轮结束但仍有后台 shell 与 Monitor 运行：bot_work 必须保持 workPending: true，不得提前向 Bot 报完成。
+      expect(sessions.summary(work.sessionId).workPending).toBe(true)
+      expect(sessions.summary(work.sessionId).stillRunning).toEqual({
+        commands: 1,
+        monitors: 1,
+        subagents: 0,
+        reportsBack: true,
+      })
+
+      const query = sdk.last
+      // 先完成 shell，Monitor 仍在跑，workPending 保持 true。
+      query.emit(
+        system(query.sessionId, {
+          subtype: 'task_notification',
+          task_id: 'bg-shell-1',
+          status: 'completed',
+          summary: 'Build completed',
+          output_file: '',
+        }),
+        system(query.sessionId, {
+          subtype: 'background_tasks_changed',
+          tasks: [{ task_id: 'bg-mon-1', task_type: 'local_bash', description: 'Watch build' }],
+        }),
+      )
+      await vi.waitFor(() =>
+        expect(sessions.summary(work.sessionId).stillRunning).toEqual({
+          commands: 0,
+          monitors: 1,
+          subagents: 0,
+          reportsBack: true,
+        }),
+      )
+      expect(sessions.summary(work.sessionId).workPending).toBe(true)
+
+      // 最后一个 Monitor 完成；在交接保护窗口内 workPending 仍必须保持 true，防止 0ms 竞态误判交付。
+      query.emit(
+        system(query.sessionId, {
+          subtype: 'task_updated',
+          task_id: 'bg-mon-1',
+          patch: { status: 'completed' },
+        }),
+        system(query.sessionId, {
+          subtype: 'task_notification',
+          task_id: 'bg-mon-1',
+          status: 'completed',
+          summary: 'Monitor stream ended',
+          output_file: '',
+        }),
+        system(query.sessionId, { subtype: 'background_tasks_changed', tasks: [] }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      expect(sessions.summary(work.sessionId).workPending).toBe(true)
+
+      // 跨宏任务模拟 Claude Code 推送唤醒回合（无 session_state_changed: running，直接发 system/init + 回复 + result）。
+      query.emit(
+        system(query.sessionId, { subtype: 'init' }),
+        {
+          type: 'user',
+          message: {
+            role: 'user',
+            content: '<task-notification>Build completed</task-notification>',
+          },
+          parent_tool_use_id: null,
+          origin: { kind: 'task-notification' },
+          isReplay: true,
+          session_id: query.sessionId,
+        } as SdkMessage,
+        assistantBlocks(query.sessionId, 'msg_final', [
+          { type: 'text', text: 'Build verified and all checks passed.' },
+        ]),
+      )
+      await vi.waitFor(() => expect(sessions.summary(work.sessionId).status).toBe('running'))
+
+      // 唤醒回合结束且无剩余后台任务：正常回落 ready 且 workPending 归零。
+      query.emit(resultMsg(query.sessionId))
+      await vi.waitFor(() => expect(sessions.summary(work.sessionId).status).toBe('ready'))
+      expect(sessions.summary(work.sessionId).workPending).toBeUndefined()
+      expect(sessions.summary(work.sessionId).stillRunning).toBeNull()
+      await sessions.flush()
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('settles bot_work workPending to undefined after handoff timeout when upstream does not wake', async () => {
+    const { sdk, connection, sessions } = await claudeSetup({ wakeupHandoffMs: 30 })
+    const system = (sessionId: string, fields: Record<string, unknown>): SdkMessage =>
+      ({ type: 'system', session_id: sessionId, ...fields }) as SdkMessage
+
+    sdk.script = (q) => {
+      q.running()
+      q.emit(
+        system(q.sessionId, {
+          subtype: 'task_started',
+          task_id: 'bg-only',
+          description: 'Run check',
+          task_type: 'local_bash',
+          is_backgrounded: true,
+        }),
+        system(q.sessionId, {
+          subtype: 'background_tasks_changed',
+          tasks: [{ task_id: 'bg-only', task_type: 'local_bash', description: 'Run check' }],
+        }),
+      )
+      q.finish()
+    }
+
+    try {
+      const work = await sessions.createBotWorkSession({
+        projectPath: '/repo',
+        agentId: 'claude-code',
+        model: null,
+        prompt: 'Run check in background',
+        title: 'Bot check',
+        level: 'full',
+        worktree: false,
+        bot: {
+          botId: 'bot-1',
+          botName: 'Ops',
+          botHandle: 'ops',
+          role: 'work',
+          requestId: 'req-4741-timeout',
+        },
+      })
+
+      await vi.waitFor(() => expect(sessions.summary(work.sessionId).status).toBe('ready'))
+      expect(sessions.summary(work.sessionId).workPending).toBe(true)
+
+      const query = sdk.last
+      query.emit(
+        system(query.sessionId, {
+          subtype: 'task_notification',
+          task_id: 'bg-only',
+          status: 'completed',
+          summary: 'done',
+          output_file: '',
+        }),
+        system(query.sessionId, { subtype: 'background_tasks_changed', tasks: [] }),
+      )
+
+      // 若上游未在交接保护窗口内推送唤醒回合，超时后 workPending 必须回落，避免 bot_work 永久悬挂。
+      await vi.waitFor(() => expect(sessions.summary(work.sessionId).workPending).toBeUndefined(), {
+        timeout: 500,
+      })
+      expect(sessions.summary(work.sessionId).stillRunning).toBeNull()
       await sessions.flush()
     } finally {
       connection.close()
@@ -5250,6 +6541,288 @@ describe('SessionManager.setConfigOption serialization', () => {
     await optionsStore.flush()
   })
 
+  it('syncs prepared fullAccess after toggling an empty prepared Antigravity session to and from full access (#4652)', async () => {
+    const repo = path.join(dir, 'repo-agy-prepared-full-sync')
+    await mkdir(repo, { recursive: true })
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+    const preparedRecords = new PreparedRecords(preparedFile(dir, log))
+    await preparedRecords.load()
+
+    const readPreparedIndex = async (): Promise<PreparedFile | null> => {
+      await preparedRecords.flush()
+      try {
+        return JSON.parse(await readFile(path.join(dir, 'state', 'prepared-sessions.json'), 'utf8'))
+      } catch {
+        return null
+      }
+    }
+
+    const sent: { method: string; params: Record<string, unknown> }[] = []
+    const sessionState = new Map<
+      string,
+      { model: string; thought_level: string; mode: string; fullFlag: boolean }
+    >()
+    let nextSessionNum = 0
+    const fullOptionsFor = (s: { model: string; thought_level: string; mode: string }) => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: s.model,
+        options: [
+          { value: 'gemini-default', name: 'Gemini Default' },
+          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        currentValue: s.thought_level,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode' as const,
+        type: 'select' as const,
+        currentValue: s.mode,
+        options: [
+          { value: 'default', name: 'Default' },
+          { value: 'accept-edits', name: 'Accept edits' },
+          { value: 'auto', name: 'Auto' },
+          { value: 'plan', name: 'Plan' },
+        ],
+      },
+    ]
+
+    const app = agent({ name: 'agy-4652' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' },
+        authMethods: [],
+        _meta: { 'sh.kettu/session-flag': '--dangerously-skip-permissions' },
+      }))
+      .onRequest(methods.agent.session.new, (ctx) => {
+        sent.push({ method: 'new', params: ctx.params as never })
+        const sessionId = `agy-${++nextSessionNum}`
+        const meta = ctx.params._meta as Record<string, unknown> | undefined
+        const state = {
+          model: 'gemini-default',
+          thought_level: 'high',
+          mode: 'default',
+          fullFlag: meta?.['sh.kettu/session-flag'] === true,
+        }
+        sessionState.set(sessionId, state)
+        return { sessionId, configOptions: fullOptionsFor(state) }
+      })
+      .onRequest(methods.agent.session.resume, (ctx) => {
+        sent.push({ method: 'resume', params: ctx.params as never })
+        return {
+          configOptions: fullOptionsFor({
+            model: 'gemini-default',
+            thought_level: 'high',
+            mode: 'default',
+          }),
+        }
+      })
+      .onRequest(methods.agent.session.close, (ctx) => {
+        sent.push({ method: 'close', params: ctx.params as never })
+        return {}
+      })
+      .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+        const { sessionId, configId, value } = ctx.params as {
+          sessionId: string
+          configId: 'model' | 'thought_level' | 'mode'
+          value: string
+        }
+        sent.push({ method: `set ${configId}=${value}`, params: ctx.params as never })
+        const state = sessionState.get(sessionId)!
+        state[configId] = value
+        return { configOptions: fullOptionsFor(state) }
+      })
+      .onRequest(methods.agent.session.prompt, (ctx) => {
+        sent.push({ method: 'prompt', params: ctx.params as never })
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'antigravity', init, connection }
+    const agents = {
+      name: () => 'Google Antigravity',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => connection.offersFullAccess?.() === true,
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        options: optionsStore,
+        prepared: preparedRecords,
+        settings: { startModes: { antigravity: 'auto' } },
+      },
+    )
+    await sessions.load()
+
+    try {
+      // 1. Toggle an empty prepared session from auto to full-access, then send the first message
+      // without preparedId (implicit adoption with options): must adopt agy-2 with full-access.
+      const prepToFull = await sessions.prepare(
+        { agentId: 'antigravity', projectPath: repo },
+        'win-1',
+      )
+      expect(prepToFull.acpSessionId).toBe('agy-1')
+      expect(prepToFull.prepared?.config.find((o) => o.id === 'mode')?.value).toBe('auto')
+
+      await sessions.setConfigOption(prepToFull.id, 'model', 'gemini-4-hydrogen')
+      await sessions.setConfigOption(prepToFull.id, 'thought_level', 'medium')
+      await sessions.setConfigOption(prepToFull.id, 'mode', 'dangerously-skip-permissions')
+
+      const afterFull = sessions.summary(prepToFull.id)
+      expect(afterFull.acpSessionId).toBe('agy-2')
+      expect(afterFull.prepared?.config.find((o) => o.id === 'mode')?.value).toBe(
+        'dangerously-skip-permissions',
+      )
+      expect(afterFull.prepared?.config.find((o) => o.id === 'model')?.value).toBe(
+        'gemini-4-hydrogen',
+      )
+      expect(afterFull.prepared?.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+      expect((await readPreparedIndex())?.sessions).toEqual([
+        { agentId: 'antigravity', acpSessionId: 'agy-2', cwd: repo },
+      ])
+
+      sent.length = 0
+      const adoptedFull = await sessions.create(
+        {
+          agentId: 'antigravity',
+          projectPath: repo,
+          options: {
+            mode: 'dangerously-skip-permissions',
+            model: 'gemini-4-hydrogen',
+            thought_level: 'medium',
+          },
+          prompt: [{ type: 'text', text: 'first turn full access' }],
+        },
+        'win-1',
+      )
+      await vi.waitFor(() => expect(sent.some((item) => item.method === 'prompt')).toBe(true))
+      expect(adoptedFull.id).toBe(prepToFull.id)
+      expect(adoptedFull.acpSessionId).toBe('agy-2')
+      expect(sent.map((item) => item.method)).toEqual(['prompt'])
+      expect(sent[0]!.params.sessionId).toBe('agy-2')
+      expect(sessionState.get('agy-2')?.fullFlag).toBe(true)
+      const fullSnap = await sessions.snapshot(adoptedFull.id)
+      expect(fullSnap?.session.config.find((o) => o.id === 'mode')?.value).toBe(
+        'dangerously-skip-permissions',
+      )
+      expect(fullSnap?.session.config.find((o) => o.id === 'model')?.value).toBe(
+        'gemini-4-hydrogen',
+      )
+      expect(fullSnap?.session.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+      expect((await readPreparedIndex())?.sessions).toEqual([])
+
+      // 2. Toggle an empty prepared session to full-access and back to auto, then adopt with auto:
+      // prepared.fullAccess must return to false so adoption reuses the recreated non-full session.
+      const prepRoundTrip = await sessions.prepare(
+        {
+          agentId: 'antigravity',
+          projectPath: repo,
+          options: { mode: 'dangerously-skip-permissions' },
+        },
+        'win-1',
+      )
+      expect(prepRoundTrip.acpSessionId).toBe('agy-3')
+      expect(sessionState.get('agy-3')?.fullFlag).toBe(true)
+
+      await sessions.setConfigOption(prepRoundTrip.id, 'mode', 'auto')
+      expect(sessions.summary(prepRoundTrip.id).acpSessionId).toBe('agy-4')
+      expect(sessionState.get('agy-4')?.fullFlag).toBe(false)
+
+      sent.length = 0
+      const adoptedAuto = await sessions.create(
+        {
+          agentId: 'antigravity',
+          projectPath: repo,
+          options: { mode: 'auto' },
+          prompt: [{ type: 'text', text: 'first turn auto' }],
+        },
+        'win-1',
+      )
+      await vi.waitFor(() => expect(sent.some((item) => item.method === 'prompt')).toBe(true))
+      expect(adoptedAuto.id).toBe(prepRoundTrip.id)
+      expect(adoptedAuto.acpSessionId).toBe('agy-4')
+      expect(sent.map((item) => item.method)).toEqual(['prompt'])
+      expect(sent[0]!.params.sessionId).toBe('agy-4')
+      expect(
+        (await sessions.snapshot(adoptedAuto.id))?.session.config.find((o) => o.id === 'mode')
+          ?.value,
+      ).toBe('auto')
+
+      // 3. Reusing a held prepared session via prepare({ options: { mode: full } }) also syncs
+      // prepared.fullAccess, and mismatched non-full create requests decline to adopt it.
+      const prepViaPrepare = await sessions.prepare(
+        { agentId: 'antigravity', projectPath: repo },
+        'win-1',
+      )
+      expect(prepViaPrepare.acpSessionId).toBe('agy-5')
+      const upgraded = await sessions.prepare(
+        {
+          agentId: 'antigravity',
+          projectPath: repo,
+          options: { mode: 'dangerously-skip-permissions' },
+        },
+        'win-1',
+      )
+      expect(upgraded.id).toBe(prepViaPrepare.id)
+      expect(upgraded.acpSessionId).toBe('agy-6')
+      expect(sessionState.get('agy-6')?.fullFlag).toBe(true)
+
+      sent.length = 0
+      const nonFullCreated = await sessions.create(
+        {
+          agentId: 'antigravity',
+          projectPath: repo,
+          options: { mode: 'auto' },
+          prompt: [{ type: 'text', text: 'must stay auto' }],
+        },
+        'win-1',
+      )
+      await vi.waitFor(() => expect(sent.some((item) => item.method === 'prompt')).toBe(true))
+      expect(nonFullCreated.id).not.toBe(prepViaPrepare.id)
+      expect(nonFullCreated.acpSessionId).toBe('agy-7')
+      expect(sessionState.get('agy-7')?.fullFlag).toBe(false)
+      await sessions.discard(prepViaPrepare.id)
+    } finally {
+      connection.close()
+      await sessions.flush()
+      await optionsStore.flush()
+    }
+  })
+
   it('keeps the original prepared Antigravity session intact when full-access session/new refuses the flag (#3387)', async () => {
     const repo = path.join(dir, 'repo-agy-prepared-refused')
     await mkdir(repo, { recursive: true })
@@ -5357,6 +6930,98 @@ describe('SessionManager.setConfigOption serialization', () => {
 
     connection.close()
     await sessions.flush()
+  })
+
+  it('keeps prepared fullAccess false when initial full-access prepare falls back to non-full session (#4652)', async () => {
+    const repo = path.join(dir, 'repo-agy-prepared-fallback')
+    await mkdir(repo, { recursive: true })
+    const sent: { method: string; params: Record<string, unknown> }[] = []
+    let nextSessionNum = 0
+    const modeOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      currentValue: 'default',
+      options: [
+        { value: 'default', name: 'Default' },
+        { value: 'auto', name: 'Auto' },
+      ],
+    }
+    const app = agent({ name: 'agy-prepare-fallback' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' },
+        authMethods: [],
+        _meta: { 'sh.kettu/session-flag': '--dangerously-skip-permissions' },
+      }))
+      .onRequest(methods.agent.session.new, (ctx) => {
+        sent.push({ method: 'new', params: ctx.params as never })
+        const meta = ctx.params._meta as Record<string, unknown> | undefined
+        if (meta?.['sh.kettu/session-flag']) {
+          throw new RequestError(-32603, 'flag refused')
+        }
+        return { sessionId: `agy-${++nextSessionNum}`, configOptions: [modeOption] }
+      })
+      .onRequest(methods.agent.session.close, (ctx) => {
+        sent.push({ method: 'close', params: ctx.params as never })
+        return {}
+      })
+      .onRequest(methods.agent.session.prompt, (ctx) => {
+        sent.push({ method: 'prompt', params: ctx.params as never })
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { agentId: 'antigravity', init, connection }
+    const agents = {
+      name: () => 'Google Antigravity',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => connection.offersFullAccess?.() === true,
+      status: () => ({ capabilities: init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager(
+      {},
+      { agents, settings: { startModes: { antigravity: 'dangerously-skip-permissions' } } },
+    )
+    await sessions.load()
+
+    try {
+      const prep = await sessions.prepare({ agentId: 'antigravity', projectPath: repo }, 'win-1')
+      expect(prep.acpSessionId).toBe('agy-1')
+      expect(prep.prepared?.config.find((o) => o.id === 'mode')?.value).toBe('default')
+
+      sent.length = 0
+      const adopted = await sessions.create(
+        {
+          agentId: 'antigravity',
+          projectPath: repo,
+          options: { mode: 'default' },
+          prompt: [{ type: 'text', text: 'fallback default turn' }],
+        },
+        'win-1',
+      )
+      await vi.waitFor(() => expect(sent.some((item) => item.method === 'prompt')).toBe(true))
+      expect(adopted.id).toBe(prep.id)
+      expect(adopted.acpSessionId).toBe('agy-1')
+      expect(sent.map((item) => item.method)).toEqual(['prompt'])
+    } finally {
+      connection.close()
+      await sessions.flush()
+    }
   })
 
   it('preserves and attempts to restore omitted config options when resuming a stored Antigravity session (#3387)', async () => {
@@ -6131,6 +7796,7 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
       work: (id) => sessions.runningWork([id]),
       archiveAfterTurn: (id, agentName) => sessions.archiveWhenIdle(id, agentName),
       archiveNow: (id, agentName) => sessions.archiveStarted(id, agentName),
+      unarchive: (id) => sessions.unarchive(id),
       markRead: (id, options) => sessions.markReadFromTool(id, options),
       start: (callerId, params) => sessions.startFromTool(callerId, params),
       carried: (callerId, agentId) => sessions.carriedOptions(callerId, agentId),
@@ -6141,7 +7807,7 @@ describe('started-session permission ceiling and applyStartedMode ordering', () 
       send: (id, text, from, now) => sessions.sendFromTool(id, text, from, now),
       stop: (id, cascade) => sessions.stopFromTool(id, cascade),
       started: (callerId) => sessions.startedBy(callerId),
-      limits: () => ({ working: 20, daily: 100, reports: 10 }),
+      limits: () => ({ working: 20, reports: 10, unarchived: null }),
       name: (id) => sessions.toolName(id),
       agentName: (id) => sessions.agentName(id),
       agentLabel: () => 'Claude Code',
@@ -6367,9 +8033,282 @@ describe('SessionManager.usages', () => {
     expect(usagesSpy).toHaveBeenCalledWith(['s-stored', 's-empty'])
     expect(result).toEqual([
       { sessionId: created.id, usage: liveUsage },
-      { sessionId: 's-stored', usage: storedUsage },
+      {
+        sessionId: 's-stored',
+        usage: {
+          ...storedUsage,
+          cost: { amount: 0.25, currency: 'USD', source: 'reported' },
+        },
+      },
       { sessionId: 's-empty', usage: null },
     ])
+  })
+
+  it('在协议费用缺失时汇总 live 线程的 turn_end.usage.costUsd，并对历史存储会话回退查询 sessionTurnUsage', async () => {
+    const storedRecords: SessionRecord[] = [
+      {
+        id: 's-legacy',
+        agentId: 'antigravity',
+        projectPath: '/repo',
+        acpSessionId: 'acp-legacy',
+        title: 'Legacy agy session',
+        createdAt: 10,
+        updatedAt: 20,
+        lastViewedAt: null,
+        parentId: null,
+        origin: 'user',
+        description: null,
+        branch: null,
+      },
+      {
+        id: 's-unpriced',
+        agentId: 'codex',
+        projectPath: '/repo',
+        acpSessionId: 'acp-unpriced',
+        title: 'Unpriced session',
+        createdAt: 15,
+        updatedAt: 25,
+        lastViewedAt: null,
+        parentId: null,
+        origin: 'user',
+        description: null,
+        branch: null,
+      },
+    ]
+    const store = sessionsFile(dir, log)
+    store.save({ version: 1, sessions: storedRecords })
+    await store.flush()
+
+    const legacyStoredUsage = {
+      used: 18_000,
+      size: 1_000_000,
+      cost: null,
+      tokens: {
+        total: 40_000,
+        input: 30_000,
+        output: 10_000,
+        thought: null,
+        cacheRead: null,
+        cacheWrite: null,
+      },
+    }
+    const sessionTurnUsage = vi.fn(
+      async (sessionId: string): Promise<Record<string, TurnUsage>> => {
+        if (sessionId === 's-legacy') {
+          return {
+            'e:1': {
+              models: [
+                {
+                  model: 'gemini-4-neon',
+                  input: 20_000,
+                  output: 5_000,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  costUsd: 0.72,
+                },
+              ],
+              costUsd: 0.72,
+            },
+            'e:2': {
+              models: [
+                {
+                  model: 'gemini-4-neon',
+                  input: 10_000,
+                  output: 5_000,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  costUsd: 0.38,
+                },
+              ],
+              costUsd: 0.38,
+            },
+          }
+        }
+        if (sessionId === 's-unpriced') {
+          return {
+            'e:1': {
+              models: [
+                {
+                  model: 'private-local-model',
+                  input: 5_000,
+                  output: 1_000,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  costUsd: null,
+                },
+              ],
+              costUsd: null,
+            },
+          }
+        }
+        return {}
+      },
+    )
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Antigravity',
+          signedIn: () => {},
+          ensureReady: async () => ({
+            init: { capabilities: {} },
+            connection: {
+              newSession: async () => ({ sessionId: 'acp-live-agy', config: [] }),
+              prompt: () => new Promise(() => {}),
+              register: () => {},
+              unregister: () => {},
+              isClosed: false,
+            },
+          }),
+        },
+        threads: {
+          usages: async (ids: readonly string[]) =>
+            Object.fromEntries(ids.map((id) => [id, id === 's-legacy' ? legacyStoredUsage : null])),
+          write: async () => undefined,
+        },
+        usage: {
+          record: () => {},
+          syncAgents: async () => {},
+          sessionTurnUsage,
+        },
+      },
+    )
+    await sessions.load()
+
+    const liveAgy = await sessions.create({ agentId: 'antigravity', projectPath: '/repo' })
+    const liveReported = await sessions.create({ agentId: 'claude-code', projectPath: '/repo' })
+    const liveMap = (
+      sessions as unknown as {
+        live: Map<
+          string,
+          {
+            thread: {
+              order: string[]
+              byId: Record<string, unknown>
+              session: { usage: unknown }
+            }
+          }
+        >
+      }
+    ).live
+
+    const agyEntry = liveMap.get(liveAgy.id)!
+    agyEntry.thread.session.usage = {
+      used: 50_000,
+      size: 1_000_000,
+      cost: null,
+      tokens: {
+        total: 120_000,
+        input: 90_000,
+        output: 30_000,
+        thought: null,
+        cacheRead: null,
+        cacheWrite: null,
+      },
+    }
+    agyEntry.thread.order.push('e:1', 'e:2')
+    agyEntry.thread.byId['e:1'] = {
+      kind: 'turn_end',
+      id: 'e:1',
+      stopReason: 'end_turn',
+      durationMs: 1_000,
+      usage: {
+        models: [
+          {
+            model: 'gemini-4-neon',
+            input: 60_000,
+            output: 20_000,
+            cacheRead: 0,
+            cacheWrite: 0,
+            costUsd: 0.9,
+          },
+        ],
+        costUsd: 0.9,
+      },
+    }
+    agyEntry.thread.byId['e:2'] = {
+      kind: 'turn_end',
+      id: 'e:2',
+      stopReason: 'end_turn',
+      durationMs: 1_200,
+      usage: {
+        models: [
+          {
+            model: 'custom-unpriced',
+            input: 30_000,
+            output: 10_000,
+            cacheRead: 0,
+            cacheWrite: 0,
+            costUsd: null,
+          },
+        ],
+        costUsd: null,
+      },
+    }
+
+    const reportedEntry = liveMap.get(liveReported.id)!
+    reportedEntry.thread.session.usage = {
+      used: 10_000,
+      size: 200_000,
+      cost: { amount: 0.55, currency: 'USD' },
+      tokens: null,
+    }
+    reportedEntry.thread.order.push('e:1')
+    reportedEntry.thread.byId['e:1'] = {
+      kind: 'turn_end',
+      id: 'e:1',
+      stopReason: 'end_turn',
+      durationMs: 800,
+      usage: {
+        models: [
+          {
+            model: 'claude-sonnet-4-6',
+            input: 5_000,
+            output: 2_000,
+            cacheRead: 0,
+            cacheWrite: 0,
+            costUsd: 1.2,
+          },
+        ],
+        costUsd: 1.2,
+      },
+    }
+
+    const result = await sessions.usages([liveAgy.id, liveReported.id, 's-legacy', 's-unpriced'])
+
+    // live 会话：缺省协议费用时汇总 turn_end 并标 partial；实报存在时优先采用实报且不改写原内存对象
+    expect(result[0]).toEqual({
+      sessionId: liveAgy.id,
+      usage: {
+        ...(agyEntry.thread.session.usage as object),
+        cost: { amount: 0.9, currency: 'USD', source: 'estimated', partial: true },
+      },
+    })
+    expect((agyEntry.thread.session.usage as { cost: unknown }).cost).toBeNull()
+    expect(result[1]).toEqual({
+      sessionId: liveReported.id,
+      usage: {
+        ...(reportedEntry.thread.session.usage as object),
+        cost: { amount: 0.55, currency: 'USD', source: 'reported' },
+      },
+    })
+    // stored 历史会话：通过 usage.sessionTurnUsage 补齐估算费用；全无定价保持 null
+    expect(result[2]).toEqual({
+      sessionId: 's-legacy',
+      usage: {
+        ...legacyStoredUsage,
+        cost: { amount: 0.72 + 0.38, currency: 'USD', source: 'estimated' },
+      },
+    })
+    expect(result[3]).toEqual({
+      sessionId: 's-unpriced',
+      usage: null,
+    })
+    // 已有有效费用的 live 会话不会多余查询 usage.db
+    expect(sessionTurnUsage).toHaveBeenCalledTimes(2)
+    expect(sessionTurnUsage).toHaveBeenCalledWith('s-legacy')
+    expect(sessionTurnUsage).toHaveBeenCalledWith('s-unpriced')
   })
 
   it('passes enforcePermissions only for routine and workflow step sessions, never ordinary user sessions', async () => {
@@ -6437,6 +8376,171 @@ describe('SessionManager.usages', () => {
     expect(seenOptions[1]!.options?.enforcePermissions).toBe(true)
     expect(seenOptions[2]!.options?.enforcePermissions).toBe(true)
   })
+
+  it('attaches per-session directTools to Kettu HTTP MCP server for Pi sessions (#5390)', async () => {
+    let captured: SessionOptions | undefined
+    const { sessions } = manager(
+      {},
+      {
+        mcp: {
+          servers: () => [
+            {
+              type: 'http',
+              name: 'kettu',
+              url: 'http://127.0.0.1:4100/mcp',
+              headers: [{ name: 'Authorization', value: 'Bearer t' }],
+              secret: true,
+            },
+          ],
+          directTools: async () => ['set_plan', 'create_artifact', 'remember'],
+          library: () => [],
+          detached: () => {},
+          turnEnded: () => {},
+          guide: () => '',
+        },
+        agents: {
+          name: () => 'Pi',
+          signedIn: () => {},
+          status: () => ({ capabilities: null, limits: [] }),
+          ensureReady: async () => ({
+            kettu: true,
+            init: { capabilities: { mcpHttp: true } },
+            connection: {
+              newSession: async (_cwd: string, options?: SessionOptions) => {
+                captured = options
+                return { sessionId: 'pi-direct-1', config: [] }
+              },
+              register: () => {},
+              unregister: () => {},
+              closeSession: async () => {},
+              isClosed: false,
+            },
+          }),
+        },
+        threads: {
+          write: async () => undefined,
+          putOrigin: async () => undefined,
+        },
+      },
+    )
+    await sessions.load()
+    await sessions.create({ agentId: 'pi', projectPath: '/repo' })
+    const kettu = captured?.mcpServers?.find((s) => s.type === 'http' && s.name === 'kettu')
+    expect(kettu?.type === 'http' ? kettu.directTools : undefined).toEqual([
+      'set_plan',
+      'create_artifact',
+      'remember',
+    ])
+  })
+
+  it('lazily loads an uncached historical Pi subagent via loadStandaloneSubagent without opening its parent (#5556)', async () => {
+    let parentLoaded = false
+    let standaloneLoaded: string | null = null
+    const targets = new Map<string, SessionTarget>()
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'parent-pi',
+          agentId: 'pi',
+          acpSessionId: 'pi-parent-uuid',
+          projectPath: '/repo',
+          title: 'Parent',
+          createdAt: 1,
+          updatedAt: 1,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        },
+        {
+          id: 'child-pi',
+          agentId: 'pi',
+          acpSessionId: 'pi-subagent:pi-parent-uuid:run-01a2b3c4',
+          projectPath: '/repo',
+          title: 'Map auth flow',
+          createdAt: 2,
+          updatedAt: 2,
+          lastViewedAt: null,
+          parentId: 'parent-pi',
+          origin: 'subagent',
+          description: 'scout',
+          branch: null,
+        },
+      ],
+    })
+    await store.flush()
+
+    const db = ThreadDb.open(path.join(dir, 'threads.db'), log)
+    try {
+      const threads: Partial<ThreadStore> = {
+        page: async (id, before, from, images, digest) =>
+          db.page(id, before ?? null, from ?? null, images, digest),
+        tail: async (id, from, images, digest) => db.tail(id, from, images, digest),
+        entry: async (id, entryId, images) => db.entry(id, entryId, images),
+        write: async (id, change) => db.write(id, change),
+        putOrigin: async () => undefined,
+      }
+      const { sessions } = manager(
+        {},
+        {
+          agents: {
+            has: () => true,
+            name: () => 'Pi',
+            signedIn: () => {},
+            status: () => ({ capabilities: null, limits: [] }),
+            ensureReady: async () => ({
+              init: { capabilities: { loadSession: true, closeSession: true } },
+              connection: {
+                loadSession: async () => {
+                  parentLoaded = true
+                  return { config: [] }
+                },
+                loadStandaloneSubagent: async (acpId: string) => {
+                  standaloneLoaded = acpId
+                  targets.get(acpId)?.apply({
+                    patches: [
+                      {
+                        op: 'entry.add',
+                        entry: {
+                          kind: 'agent',
+                          id: 'e:sub-1',
+                          markdown: 'Loaded offline from local jsonl.',
+                          attachments: [],
+                          streaming: false,
+                        },
+                      },
+                    ],
+                    effects: [],
+                  })
+                  return { config: [] }
+                },
+                register: (id: string, target: SessionTarget) => targets.set(id, target),
+                unregister: (id: string) => targets.delete(id),
+                closeSession: async () => {},
+                isClosed: false,
+              },
+            }),
+          },
+          threads,
+        },
+      )
+      await sessions.load()
+
+      const snap = await sessions.open('child-pi')
+      expect(standaloneLoaded).toBe('pi-subagent:pi-parent-uuid:run-01a2b3c4')
+      expect(parentLoaded).toBe(false)
+      expect(
+        snap.entries.some(
+          (e) => e.kind === 'agent' && e.markdown === 'Loaded offline from local jsonl.',
+        ),
+      ).toBe(true)
+    } finally {
+      db.close()
+    }
+  })
 })
 
 describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
@@ -6499,14 +8603,14 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
       server.notify('turn/started', { threadId: childAThread, turn: codexTurn('turn-a') })
       server.notify('turn/started', { threadId: childBThread, turn: codexTurn('turn-b') })
 
-      // 3. 子会话 A 在只读回合里同时发出一条待审命令和一条用户提问。
+      // 3. 子会话 A 在只读回合里同时发出一条待审普通命令和一条用户提问。
       const pendingCmd = server.request('item/commandExecution/requestApproval', {
         threadId: childAThread,
         turnId: 'turn-a',
         itemId: 'exec-pending-1',
-        command: "/bin/zsh -lc 'echo hello > out.txt'",
+        command: "/bin/zsh -lc 'touch out.txt'",
         cwd: '/repo',
-        commandActions: [{ type: 'unknown', command: 'echo hello > out.txt' }],
+        commandActions: [{ type: 'unknown', command: 'touch out.txt' }],
       })
       const pendingQuestion = server.request('item/tool/requestUserInput', {
         threadId: childAThread,
@@ -6578,6 +8682,13 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
       const nativeSub = sessions
         .list()
         .find((s) => s.origin === 'subagent' && s.parentId === parent.id)!
+      server.notify('turn/started', {
+        threadId: 'native-sub-1',
+        turn: codexTurn('turn-native'),
+      })
+      await vi.waitFor(async () => {
+        expect((await sessions.open(nativeSub.id)).session.status).toBe('running')
+      })
       const nativeSubAsk = server.request('item/commandExecution/requestApproval', {
         threadId: 'native-sub-1',
         turnId: 'turn-native',
@@ -6657,7 +8768,8 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
     const makeToolRequest = (
       toolEntryId: string,
       opts: {
-        toolKind?: 'execute' | 'edit' | 'other'
+        toolKind?: 'execute' | 'edit' | 'delete' | 'other'
+        rawInput?: string
         risk?: 'safe' | 'risky' | 'destructive'
       } = {},
     ) => ({
@@ -6677,6 +8789,7 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
               kind: 'tool' as const,
               title: toolEntryId,
               toolKind: opts.toolKind ?? ('other' as const),
+              ...(opts.rawInput !== undefined ? { rawInput: opts.rawInput } : {}),
               status: 'in_progress' as const,
               locations: [],
               content: [],
@@ -6727,7 +8840,7 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
           signedIn: () => {},
           authRequired: () => {},
           offersFullAccess: () => true,
-          status: () => ({ capabilities: null, limits: [] }),
+          status: () => ({ capabilities: { prompt: {} }, limits: [] }),
           runtime: () => ({
             agentId: 'claude-code',
             init: { capabilities: { resumeSession: true, closeSession: true } },
@@ -6747,12 +8860,14 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
     )
     await sessions.load()
 
-    // 1. 创建主会话并在连接上挂载一个原生子代理（origin: 'subagent'）。
+    // 1. 创建主会话、启动活跃回合并在连接上挂载一个原生子代理（origin: 'subagent'）。
     const parent = await sessions.create({
       agentId: 'claude-code',
       projectPath: repo,
       options: { mode: 'default' },
     })
+    await sessions.prompt(parent.id, [{ type: 'text', text: 'run tools' }])
+    await vi.waitFor(() => expect(connection.prompt).toHaveBeenCalledTimes(1))
     const parentTarget = targets.get('claude-root-4277')!
     expect(parentTarget).toBeDefined()
     parentTarget.apply({
@@ -6772,7 +8887,7 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
     expect(sub).toBeDefined()
     expect(subTarget).toBeDefined()
 
-    // 2. 主会话同时挂起普通安全卡、risky 非高危卡、destructive 高危卡；
+    // 2. 主会话同时挂起普通安全卡、risky 非高危卡（安全命令）、destructive 高危卡；
     //    原生子代理同时挂起普通安全卡、destructive 高危卡。
     let rootDestructiveSettled = false
     let subDestructiveSettled = false
@@ -6781,7 +8896,11 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
       new AbortController().signal,
     )
     const rootRisky = parentTarget.requestPermission(
-      makeToolRequest('root-risky', { toolKind: 'execute', risk: 'risky' }),
+      makeToolRequest('root-risky', {
+        toolKind: 'execute',
+        rawInput: 'echo hello',
+        risk: 'risky',
+      }),
       new AbortController().signal,
     )
     const rootDestructive = parentTarget
@@ -6855,7 +8974,7 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
     })
     expect(await rootDestructive).toEqual({ optionId: 'reject' })
     expect(await subDestructive).toEqual({ optionId: 'allow-once' })
-    expect((await sessions.snapshot(parent.id))?.session.status).toBe('ready')
+    expect((await sessions.snapshot(parent.id))?.session.status).toBe('running')
     expect((await sessions.snapshot(sub.id))?.session.status).toBe('running')
   })
 
@@ -6880,7 +8999,8 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
     const makeToolRequest = (
       toolEntryId: string,
       opts: {
-        toolKind?: 'execute' | 'edit' | 'other'
+        toolKind?: 'execute' | 'edit' | 'delete' | 'other'
+        rawInput?: string
         risk?: 'safe' | 'risky' | 'destructive'
       } = {},
     ) => ({
@@ -6900,6 +9020,7 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
               kind: 'tool' as const,
               title: toolEntryId,
               toolKind: opts.toolKind ?? ('other' as const),
+              ...(opts.rawInput !== undefined ? { rawInput: opts.rawInput } : {}),
               status: 'in_progress' as const,
               locations: [],
               content: [],
@@ -6950,7 +9071,7 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
           signedIn: () => {},
           authRequired: () => {},
           offersFullAccess: () => true,
-          status: () => ({ capabilities: null, limits: [] }),
+          status: () => ({ capabilities: { prompt: {} }, limits: [] }),
           runtime: () => ({
             agentId: 'claude-code',
             init: { capabilities: { resumeSession: true, closeSession: true } },
@@ -6975,6 +9096,8 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
       projectPath: repo,
       options: { mode: 'default' },
     })
+    await sessions.prompt(session.id, [{ type: 'text', text: 'run tools' }])
+    await vi.waitFor(() => expect(connection.prompt).toHaveBeenCalledTimes(1))
     const target = targets.get('claude-session-allow-4277')!
 
     // 同时挂起两张普通工具卡与一张 destructive 高危卡。
@@ -7031,6 +9154,379 @@ describe('SessionManager mid-turn full-access upgrade (#3095)', () => {
       optionId: 'reject',
     })
     expect(await destructiveQueued).toEqual({ optionId: 'reject' })
+  })
+
+  it.each([
+    { agentId: 'claude-code' as const, fullMode: 'bypassPermissions' },
+    { agentId: 'codex' as const, fullMode: 'full-access' },
+    { agentId: 'opencode' as const, fullMode: 'full-access' },
+  ])(
+    'skips heuristic-risky pending approvals when $agentId switches to Full access without request.risk (#5196)',
+    async ({ agentId, fullMode }) => {
+      const repo = path.join(dir, `repo-5196-${agentId}`)
+      await mkdir(repo, { recursive: true })
+      const configs = new Map<string, ConfigOption[]>()
+      const targets = new Map<string, SessionTarget>()
+      const makeMode = (value: string): ConfigOption => ({
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        value,
+        choices: [
+          { value: 'default', name: 'Default' },
+          { value: fullMode, name: 'Full access' },
+        ],
+      })
+      const makeToolRequest = (
+        toolEntryId: string,
+        opts: { toolKind: 'execute' | 'edit' | 'delete'; rawInput?: string },
+      ) => ({
+        toolEntryId,
+        toolCallId: toolEntryId,
+        options: [
+          { id: 'allow-once', name: 'Allow once', kind: 'allow_once' as const },
+          { id: 'reject', name: 'Deny', kind: 'reject_once' as const },
+        ],
+        output: {
+          patches: [
+            {
+              op: 'entry.add' as const,
+              entry: {
+                id: toolEntryId,
+                kind: 'tool' as const,
+                title: toolEntryId,
+                toolKind: opts.toolKind,
+                ...(opts.rawInput !== undefined ? { rawInput: opts.rawInput } : {}),
+                status: 'in_progress' as const,
+                locations: [],
+                content: [],
+                permission: null,
+                permissionResult: null,
+              },
+            },
+          ],
+          effects: [],
+        },
+      })
+
+      const acpId = `${agentId}-root-5196`
+      const connection = {
+        newSession: vi.fn(async () => {
+          const config = [makeMode('default')]
+          configs.set(acpId, config)
+          return { sessionId: acpId, config }
+        }),
+        setConfigOption: vi.fn(async (sessionId: string, optionId: string, value: string) => {
+          const next = (configs.get(sessionId) ?? []).map((o) =>
+            o.id === optionId ? { ...o, value } : o,
+          )
+          configs.set(sessionId, next)
+          return next
+        }),
+        prompt: vi.fn(() => new Promise(() => {})),
+        cancel: async () => {},
+        closeSession: async () => {},
+        deleteSession: async () => {},
+        reopen: () => {},
+        register: (sessionId: string, target: SessionTarget) => {
+          targets.set(sessionId, target)
+        },
+        unregister: (sessionId: string) => {
+          targets.delete(sessionId)
+        },
+        isClosed: false,
+      }
+      const { sessions } = manager(
+        {},
+        {
+          agents: {
+            has: (id: string) => id === agentId,
+            isDisabled: () => false,
+            assertEnabled: () => {},
+            name: () => agentId,
+            signedIn: () => {},
+            authRequired: () => {},
+            offersFullAccess: () => true,
+            status: () => ({ capabilities: { prompt: {} }, limits: [] }),
+            runtime: () => ({
+              agentId,
+              init: { capabilities: { resumeSession: true, closeSession: true } },
+              connection,
+            }),
+            ensureReady: async () => ({
+              agentId,
+              init: { capabilities: { resumeSession: true, closeSession: true } },
+              connection,
+            }),
+          },
+          threads: {
+            write: async () => undefined,
+            putOrigin: async () => undefined,
+          },
+        },
+      )
+      await sessions.load()
+
+      const session = await sessions.create({
+        agentId,
+        projectPath: repo,
+        options: { mode: 'default' },
+      })
+      await sessions.prompt(session.id, [{ type: 'text', text: 'clean workspace' }])
+      await vi.waitFor(() => expect(connection.prompt).toHaveBeenCalledTimes(1))
+      const target = targets.get(acpId)!
+
+      // Mount a running native subagent to verify heuristic-risky commands are skipped there too.
+      target.apply({
+        patches: [],
+        effects: [
+          {
+            kind: 'subagent',
+            sessionId: `${agentId}-sub-5196`,
+            title: 'Subagent',
+            description: 'subagent',
+            state: { kind: 'running' },
+          },
+        ],
+      })
+      const sub = sessions.list().find((s) => s.origin === 'subagent' && s.parentId === session.id)!
+      const subTarget = targets.get(`${agentId}-sub-5196`)!
+
+      let rmSettled = false
+      let deleteSettled = false
+      let opaqueExecSettled = false
+      let subRmSettled = false
+
+      const safeExec = target.requestPermission(
+        makeToolRequest('safe-exec', { toolKind: 'execute', rawInput: 'echo ok' }),
+        new AbortController().signal,
+      )
+      const safeEdit = target.requestPermission(
+        makeToolRequest('safe-edit', { toolKind: 'edit' }),
+        new AbortController().signal,
+      )
+      const rmCmd = target
+        .requestPermission(
+          makeToolRequest('rm-cmd', { toolKind: 'execute', rawInput: 'rm -rf ./tmp-test' }),
+          new AbortController().signal,
+        )
+        .then((answer) => {
+          rmSettled = true
+          return answer
+        })
+      const deleteTool = target
+        .requestPermission(
+          makeToolRequest('delete-tool', { toolKind: 'delete' }),
+          new AbortController().signal,
+        )
+        .then((answer) => {
+          deleteSettled = true
+          return answer
+        })
+      const opaqueExec = target
+        .requestPermission(
+          makeToolRequest('opaque-exec', { toolKind: 'execute' }),
+          new AbortController().signal,
+        )
+        .then((answer) => {
+          opaqueExecSettled = true
+          return answer
+        })
+      const subSafe = subTarget.requestPermission(
+        makeToolRequest('sub-safe', { toolKind: 'execute', rawInput: 'echo sub' }),
+        new AbortController().signal,
+      )
+      const subRm = subTarget
+        .requestPermission(
+          makeToolRequest('sub-rm', { toolKind: 'execute', rawInput: 'rm -rf ./sub-tmp' }),
+          new AbortController().signal,
+        )
+        .then((answer) => {
+          subRmSettled = true
+          return answer
+        })
+
+      await sessions.setConfigOption(session.id, 'mode', fullMode)
+      expect(await safeExec).toEqual({ optionId: 'allow-once' })
+      expect(await safeEdit).toEqual({ optionId: 'allow-once' })
+      expect(await subSafe).toEqual({ optionId: 'allow-once' })
+
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(rmSettled).toBe(false)
+      expect(deleteSettled).toBe(false)
+      expect(opaqueExecSettled).toBe(false)
+      expect(subRmSettled).toBe(false)
+
+      const rootSnap = await sessions.snapshot(session.id)
+      const pendingIds = rootSnap?.entries
+        .filter(
+          (e): e is Extract<ThreadEntry, { kind: 'tool' }> =>
+            e.kind === 'tool' && e.permission !== null,
+        )
+        .map((e) => e.id)
+      expect(pendingIds).toEqual(['rm-cmd', 'delete-tool', 'opaque-exec'])
+      for (const entry of rootSnap?.entries ?? []) {
+        if (entry.kind === 'tool' && entry.permission !== null) {
+          expect(entry.permission.risky).toBe(true)
+          expect(entry.permission.risk).toBeUndefined()
+        }
+      }
+
+      const subSnap = await sessions.snapshot(sub.id)
+      const subPending = subSnap?.entries.filter(
+        (e): e is Extract<ThreadEntry, { kind: 'tool' }> =>
+          e.kind === 'tool' && e.permission !== null,
+      )
+      expect(subPending?.map((e) => e.id)).toEqual(['sub-rm'])
+
+      // Resolve retained cards manually.
+      for (const entry of rootSnap!.entries) {
+        if (entry.kind === 'tool' && entry.permission !== null) {
+          await sessions.respond(session.id, entry.permission.requestId, { optionId: 'reject' })
+        }
+      }
+      await sessions.respond(sub.id, subPending![0]!.permission!.requestId, { optionId: 'reject' })
+      expect(await rmCmd).toEqual({ optionId: 'reject' })
+      expect(await deleteTool).toEqual({ optionId: 'reject' })
+      expect(await opaqueExec).toEqual({ optionId: 'reject' })
+      expect(await subRm).toEqual({ optionId: 'reject' })
+    },
+  )
+
+  it('skips outside-turn pending tool approvals when switching to Full access (#5196)', async () => {
+    const repo = path.join(dir, 'repo-5196-outside-turn')
+    await mkdir(repo, { recursive: true })
+    const configs = new Map<string, ConfigOption[]>()
+    const targets = new Map<string, SessionTarget>()
+    const makeMode = (value: string): ConfigOption => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'bypassPermissions', name: 'Full access' },
+      ],
+    })
+
+    const connection = {
+      newSession: vi.fn(async () => {
+        const config = [makeMode('default')]
+        configs.set('claude-outside-5196', config)
+        return { sessionId: 'claude-outside-5196', config }
+      }),
+      setConfigOption: vi.fn(async (sessionId: string, optionId: string, value: string) => {
+        const next = (configs.get(sessionId) ?? []).map((o) =>
+          o.id === optionId ? { ...o, value } : o,
+        )
+        configs.set(sessionId, next)
+        return next
+      }),
+      prompt: vi.fn(() => new Promise(() => {})),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      reopen: () => {},
+      register: (sessionId: string, target: SessionTarget) => {
+        targets.set(sessionId, target)
+      },
+      unregister: (sessionId: string) => {
+        targets.delete(sessionId)
+      },
+      isClosed: false,
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          has: (id: string) => id === 'claude-code',
+          isDisabled: () => false,
+          assertEnabled: () => {},
+          name: () => 'Claude Code',
+          signedIn: () => {},
+          authRequired: () => {},
+          offersFullAccess: () => true,
+          status: () => ({ capabilities: { prompt: {} }, limits: [] }),
+          runtime: () => ({
+            agentId: 'claude-code',
+            init: { capabilities: { resumeSession: true, closeSession: true } },
+            connection,
+          }),
+          ensureReady: async () => ({
+            agentId: 'claude-code',
+            init: { capabilities: { resumeSession: true, closeSession: true } },
+            connection,
+          }),
+        },
+        threads: {
+          write: async () => undefined,
+          putOrigin: async () => undefined,
+        },
+      },
+    )
+    await sessions.load()
+
+    // Session has NO running turn (`live.turn === null`): the pending request is `outsideTurn`.
+    const session = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'default' },
+    })
+    const target = targets.get('claude-outside-5196')!
+    let outsideSettled = false
+    const outsidePending = target
+      .requestPermission(
+        {
+          toolEntryId: 'outside-plain',
+          toolCallId: 'outside-plain',
+          options: [
+            { id: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            { id: 'reject', name: 'Deny', kind: 'reject_once' },
+          ],
+          output: {
+            patches: [
+              {
+                op: 'entry.add',
+                entry: {
+                  id: 'outside-plain',
+                  kind: 'tool',
+                  title: 'outside-plain',
+                  toolKind: 'edit',
+                  status: 'in_progress',
+                  locations: [],
+                  content: [],
+                  permission: null,
+                  permissionResult: null,
+                },
+              },
+            ],
+            effects: [],
+          },
+        },
+        new AbortController().signal,
+      )
+      .then((answer) => {
+        outsideSettled = true
+        return answer
+      })
+
+    await sessions.setConfigOption(session.id, 'mode', 'bypassPermissions')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(outsideSettled).toBe(false)
+
+    const snap = await sessions.snapshot(session.id)
+    const pending = snap?.entries.filter(
+      (e): e is Extract<ThreadEntry, { kind: 'tool' }> =>
+        e.kind === 'tool' && e.permission !== null,
+    )
+    expect(pending?.map((e) => e.id)).toEqual(['outside-plain'])
+
+    await sessions.respond(session.id, pending![0]!.permission!.requestId, { optionId: 'reject' })
+    expect(await outsidePending).toEqual({ optionId: 'reject' })
   })
 })
 
@@ -8530,6 +11026,432 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
     ])
   })
 
+  it('enables next-message suggestions for personal bot_main chats while keeping channel, bot_work, and delegated sessions excluded (#5497)', async () => {
+    delete process.env.KETTU_AGY_SUGGEST
+    const ws = path.join(dir, 'bot-suggest-ws')
+    await mkdir(ws, { recursive: true })
+
+    const run = agyHarness({
+      version: '1.5.18',
+      mode: 'default',
+      promptResults: [{ markerSuggestion: { text: 'Check failing CI job next', status: 'hit' } }],
+    })
+    await run.sessions.load()
+
+    // 1. Personal bot_main chat gets marker suggestions enabled, pinned, and delivered.
+    const { sessionId: personalId } = await run.sessions.createBotMainSession({
+      bot: {
+        id: 'bot-personal',
+        name: 'Helper',
+        handle: 'helper',
+        description: '',
+        avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+        agentId: 'antigravity',
+        model: null,
+        effort: null,
+        grants: [],
+        limits: {
+          maxConcurrent: null,
+          maxDaily: null,
+          timeLimitMinutes: null,
+          maxUnattendedRounds: null,
+        },
+        paused: false,
+        mainSessionId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: 'Personal chat',
+      mode: 'default',
+    })
+    await vi.waitFor(() => expect(run.mcpCalls.length).toBeGreaterThanOrEqual(2))
+    expect(run.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'marker', plan: false })
+    expect(run.mcpCalls).toContainEqual({ kind: 'guide', suggests: 'marker', plan: false })
+    await run.sessions.queue(personalId, [{ type: 'text', text: 'Summarize status' }])
+    await vi.waitFor(async () =>
+      expect((await run.sessions.snapshot(personalId)).session.suggestion).toBe(
+        'Check failing CI job next',
+      ),
+    )
+    await run.file.flush()
+    const savedPersonal = (await run.file.load()).sessions.find((s) => s.id === personalId)
+    expect(savedPersonal?.suggestRoute).toBe('marker')
+
+    // 2. External channel bot_main chat (outside: true -> sourceKind: 'channel') stays excluded.
+    run.mcpCalls.length = 0
+    const { sessionId: channelId } = await run.sessions.createBotMainSession({
+      bot: {
+        id: 'bot-channel',
+        name: 'Channel Bot',
+        handle: 'chan',
+        description: '',
+        avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+        agentId: 'antigravity',
+        model: null,
+        effort: null,
+        grants: [],
+        limits: {
+          maxConcurrent: null,
+          maxDaily: null,
+          timeLimitMinutes: null,
+          maxUnattendedRounds: null,
+        },
+        paused: false,
+        mainSessionId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: 'Telegram group',
+      mode: 'default',
+      outside: true,
+    })
+    await vi.waitFor(() => expect(run.mcpCalls.length).toBeGreaterThanOrEqual(2))
+    expect(run.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'none', plan: false })
+    expect(run.mcpCalls).toContainEqual({ kind: 'guide', suggests: 'none', plan: false })
+    await run.file.flush()
+    expect((await run.file.load()).sessions.find((s) => s.id === channelId)?.suggestRoute).toBe(
+      'off',
+    )
+
+    // 3. Background bot_work session stays excluded.
+    run.mcpCalls.length = 0
+    const work = await run.sessions.createBotWorkSession({
+      agentId: 'antigravity',
+      model: null,
+      bot: {
+        botId: 'bot-personal',
+        role: 'work',
+        requestId: 'req-1',
+        sourceKind: 'main',
+      },
+      projectPath: ws,
+      title: 'Background work',
+      prompt: 'Inspect logs',
+      level: 'read',
+    })
+    await vi.waitFor(() => expect(run.mcpCalls.length).toBeGreaterThanOrEqual(2))
+    expect(run.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'none', plan: false })
+    expect(work.sessionId).toBeTruthy()
+  })
+
+  it('keeps persisted off suggestRoute when resuming an old Antigravity bot_main session and upgrades to marker when renewing a fresh ACP session (#5497)', async () => {
+    delete process.env.KETTU_AGY_SUGGEST
+    const ws = path.join(dir, 'bot-legacy-agy')
+    await mkdir(ws, { recursive: true })
+
+    let newCount = 0
+    let failResume = false
+    const mcpCalls: { kind: string; suggests: unknown }[] = []
+    const connection = {
+      systemPromptAppend: true,
+      allowsKettuTools: true,
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      async newSession() {
+        newCount++
+        return { sessionId: `agy-new-${newCount}`, config: [] }
+      },
+      async resumeSession(acpSessionId: string) {
+        if (failResume) throw new AgentRequestError('agent_error', 'Session not found', -32002)
+        return { sessionId: acpSessionId, config: [] }
+      },
+      async loadSession() {
+        return { config: [] }
+      },
+      async closeSession() {},
+      async prompt() {
+        return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+      },
+      async cancel() {},
+      async setConfigOption() {
+        return []
+      },
+    }
+    const runtime = {
+      agentId: 'antigravity' as const,
+      kettu: true,
+      init: {
+        version: '1.5.18',
+        capabilities: {
+          loadSession: false,
+          resumeSession: true,
+          forkSession: false,
+          listSessions: false,
+          mcpHttp: true,
+          steering: false,
+          images: false,
+          promptSuggestions: false,
+        },
+      },
+      connection,
+    }
+    const agents = {
+      has: () => true,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: () => 'Antigravity',
+      runningConfig: () => null,
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_id: string, config: unknown[]) => config,
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      whileOpening: (_id: string, p: Promise<unknown>) => p,
+      signedIn: () => {},
+      offersFullAccess: () => true,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const mcp = {
+      servers: (_sid: string, _rec: SessionRecord, _conn: unknown, suggests: unknown) => {
+        mcpCalls.push({ kind: 'servers', suggests })
+        return [
+          { type: 'http' as const, name: 'kettu', url: 'http://127.0.0.1:9999/mcp', headers: [] },
+        ]
+      },
+      library: async () => [],
+      detached: () => {},
+      turnEnded: () => {},
+      guide: (_id: string, suggests: unknown) => {
+        mcpCalls.push({ kind: 'guide', suggests })
+        return `guide:${String(suggests)}`
+      },
+    }
+
+    const legacyRecord: SessionRecord = {
+      id: 'legacy-bot-main',
+      agentId: 'antigravity',
+      acpSessionId: 'agy-old-1',
+      projectPath: ws,
+      title: 'Legacy Bot Chat',
+      createdAt: 1,
+      updatedAt: 1,
+      lastViewedAt: null,
+      parentId: null,
+      origin: 'bot_main',
+      bot: { botId: 'bot-legacy', role: 'main' },
+      description: null,
+      branch: null,
+      systemPromptSentTo: 'agy-old-1',
+      suggestRoute: 'off',
+    }
+    const storedPage = {
+      head: { agentId: 'antigravity' as const, acpSessionId: 'agy-old-1' },
+      session: EMPTY_SESSION,
+      entries: [
+        {
+          kind: 'user' as const,
+          id: 'e:1',
+          content: [{ type: 'text' as const, text: 'Old turn' }],
+          at: 1,
+        },
+        {
+          kind: 'agent' as const,
+          id: 'e:2',
+          markdown: 'Old reply',
+          attachments: [],
+          streaming: false,
+        },
+      ],
+      from: 0,
+      older: null,
+      plan: null,
+    }
+    const storedThreads = {
+      page: async () => storedPage,
+      tail: async () => storedPage,
+      entry: async () => ({ head: storedPage.head, entry: storedPage.entries[0]! }),
+      load: async () => ({
+        head: storedPage.head,
+        session: EMPTY_SESSION,
+        entries: storedPage.entries.map((entry, pos) => ({ pos, entry })),
+        setAside: [],
+      }),
+      write: async () => {},
+      flush: async () => {},
+      close: async () => {},
+    }
+
+    const stored = sessionsFile(dir, log)
+    stored.save({ version: 1, sessions: [legacyRecord] })
+    await stored.flush()
+
+    const { sessions } = manager(
+      {},
+      { agents, mcp, threads: storedThreads, settings: { promptSuggestions: true } },
+    )
+    await sessions.load()
+
+    // Resuming the existing ACP session preserves persisted 'off' to avoid breaking cached prefix.
+    await sessions.prompt('legacy-bot-main', [{ type: 'text', text: 'Resume turn' }])
+    await vi.waitFor(() => expect(mcpCalls.length).toBeGreaterThanOrEqual(2))
+    expect(mcpCalls).toContainEqual({ kind: 'servers', suggests: 'none' })
+    expect(mcpCalls).toContainEqual({ kind: 'guide', suggests: 'none' })
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot('legacy-bot-main')).session.status).toBe('ready'),
+    )
+
+    // Closing and forcing a fresh ACP session (resume fails -> renew with freshPrefix) upgrades to marker.
+    await sessions.flush()
+    sessions.shutdown()
+    const restarted = manager(
+      {},
+      { agents, mcp, threads: storedThreads, settings: { promptSuggestions: true } },
+    )
+    await restarted.sessions.load()
+    mcpCalls.length = 0
+    failResume = true
+    await restarted.sessions.prompt('legacy-bot-main', [{ type: 'text', text: 'Renew turn' }])
+    await vi.waitFor(() => expect(newCount).toBe(1))
+    await vi.waitFor(async () =>
+      expect((await restarted.sessions.snapshot('legacy-bot-main')).session.status).toBe('ready'),
+    )
+    expect(mcpCalls).toContainEqual({ kind: 'servers', suggests: 'marker' })
+    expect(mcpCalls).toContainEqual({ kind: 'guide', suggests: 'marker' })
+    await restarted.file.flush()
+    expect(
+      (await restarted.file.load()).sessions.find((s) => s.id === 'legacy-bot-main')?.suggestRoute,
+    ).toBe('marker')
+  })
+
+  it('defers Codex next-message sampling on background bot_work wakeups in bot_main until shown in front (#5497)', async () => {
+    const ws = path.join(dir, 'bot-codex-bg')
+    await mkdir(ws, { recursive: true })
+    const samples: (string | null | undefined)[] = []
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      async newSession() {
+        return { sessionId: 'codex-bot-1', config: [] }
+      },
+      async resumeSession(id: string) {
+        return { sessionId: id, config: [] }
+      },
+      async prompt() {
+        return { stopReason: 'end_turn' as const, turnId: 'turn-bg-1' }
+      },
+      async sampleNextMessage(
+        _sid: string,
+        _q: string,
+        _sig: AbortSignal,
+        expected?: string | null,
+      ) {
+        samples.push(expected)
+        return { text: 'Review the report details' }
+      },
+      async cancel() {},
+      async setConfigOption() {
+        return []
+      },
+    }
+    const runtime = {
+      agentId: 'codex' as const,
+      kettu: false,
+      init: {
+        version: '1.0.0',
+        capabilities: {
+          loadSession: false,
+          resumeSession: true,
+          forkSession: false,
+          listSessions: false,
+          mcpHttp: true,
+          steering: true,
+          images: false,
+          promptSuggestions: false,
+          nativeSuggestions: true,
+        },
+      },
+      connection,
+    }
+    const agents = {
+      has: () => true,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: () => 'Codex',
+      runningConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_id: string, config: unknown[]) => config,
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      whileOpening: (_id: string, p: Promise<unknown>) => p,
+      signedIn: () => {},
+      offersFullAccess: () => true,
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+    const { sessions } = manager({}, { agents, settings: { promptSuggestions: true } })
+    await sessions.load()
+
+    const { sessionId: botMainId } = await sessions.createBotMainSession({
+      bot: {
+        id: 'bot-codex',
+        name: 'Codex Bot',
+        handle: 'cbot',
+        description: '',
+        avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        grants: [],
+        limits: {
+          maxConcurrent: null,
+          maxDaily: null,
+          timeLimitMinutes: null,
+          maxUnattendedRounds: null,
+        },
+        paused: false,
+        mainSessionId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceDir: ws,
+      workspaceScoped: false,
+      title: 'Codex Bot Chat',
+      mode: 'default',
+    })
+
+    // Background bot_work wakeup turn (byAgent: true) while session is not in front -> deferred (0 requests).
+    await sessions.queue(
+      botMainId,
+      [{ type: 'text', text: '[Bot work report — 1 item finished]' }],
+      undefined,
+      undefined,
+      undefined,
+      {
+        kettu: true,
+        from: {
+          sessionId: 'work-99',
+          title: 'Build check',
+          ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: 100 },
+        },
+      },
+    )
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(botMainId)).session.status).toBe('ready'),
+    )
+    await new Promise((r) => setTimeout(r, 40))
+    expect(samples).toHaveLength(0)
+
+    // Once the user brings the Bot chat to the front, the deferred suggestion samples on demand.
+    sessions.show([botMainId], 'win-1')
+    await vi.waitFor(() => expect(samples).toEqual(['turn-bg-1']))
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(botMainId)).session.suggestion).toBe(
+        'Review the report details',
+      ),
+    )
+  })
+
   it('drops echoed side-chat instruction text from fork and native suggestion routes', async () => {
     const repo = path.join(dir, 'repo-side-echo')
     await mkdir(repo, { recursive: true })
@@ -8780,6 +11702,552 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
     await expect(sessions.fork(created.id)).rejects.toThrow(
       /pi did not answer get_state within 60 s/,
     )
+  })
+
+  it('requests lightweight suggestion forks for Codex and Pi without mutating parent session config', async () => {
+    const repo = path.join(dir, 'repo-lightweight-suggest-fork')
+    await mkdir(repo, { recursive: true })
+
+    // 1. Codex: suggestByFork calls sideQuestion with lightweight: true and keeps parent config intact.
+    const codexSideQuestions: Array<{
+      sessionId: string
+      ask: { question: string; lightweight?: boolean }
+    }> = []
+    const codexParentConfig: ConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'gpt-6.3-ultra',
+        choices: [{ value: 'gpt-6.3-ultra', name: '6.3 Ultra' }],
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Reasoning effort',
+        category: 'thought_level',
+        type: 'select',
+        value: 'high',
+        choices: [
+          { value: 'minimal', name: 'Minimal' },
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      {
+        id: 'service-tier',
+        name: 'Speed',
+        category: 'model_config',
+        type: 'select',
+        value: 'ultrafast',
+        choices: [
+          { value: 'default', name: 'Standard' },
+          { value: 'priority', name: 'Fast' },
+          { value: 'ultrafast', name: 'Ultrafast' },
+        ],
+      },
+    ]
+    const codexSetConfig = vi.fn(async () => codexParentConfig)
+    const codexSampleCalls: Array<{
+      sessionId: string
+      expectedTurnId: string | null | undefined
+    }> = []
+    let codexTurnSeq = 0
+    const codexConnection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      hiddenSessions: true,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'codex-main', config: codexParentConfig }),
+      resumeSession: async () => ({ config: codexParentConfig }),
+      setConfigOption: codexSetConfig,
+      sideQuestion: vi.fn(
+        async (sessionId: string, ask: { question: string; lightweight?: boolean }) => {
+          codexSideQuestions.push({ sessionId, ask })
+          return { text: 'Should not use fork', synthetic: false }
+        },
+      ),
+      sampleNextMessage: vi.fn(
+        async (
+          sessionId: string,
+          _prompt: string,
+          _signal: AbortSignal,
+          expectedTurnId?: string | null,
+        ) => {
+          codexSampleCalls.push({ sessionId, expectedTurnId })
+          return { text: 'Run pnpm typecheck', sourceTurnId: expectedTurnId ?? 'turn-1' }
+        },
+      ),
+      prompt: async () => {
+        codexTurnSeq += 1
+        return {
+          stopReason: 'end_turn' as StopReason,
+          tokens: null,
+          models: [],
+          turnId: `codex-turn-${codexTurnSeq}`,
+        }
+      },
+      cancel: async () => {},
+      closeSession: async () => {},
+    }
+    const codexRuntime = {
+      agentId: 'codex' as const,
+      kettu: true,
+      init: {
+        version: '0.166.0',
+        capabilities: {
+          forkSession: true,
+          resumeSession: true,
+          deleteSession: true,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: codexConnection,
+    }
+
+    // 2. Pi: suggestByFork opens a hidden 'suggest' fork, lowers thought_level on the fork only, and leaves parent untouched.
+    const piParentConfig: ConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'anthropic/claude-sonnet',
+        choices: [{ value: 'anthropic/claude-sonnet', name: 'anthropic/claude-sonnet' }],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level',
+        type: 'select',
+        value: 'high',
+        choices: [
+          { value: 'off', name: 'Thinking: off' },
+          { value: 'low', name: 'Thinking: low' },
+          { value: 'high', name: 'Thinking: high' },
+        ],
+      },
+    ]
+    const piForkCalls: Array<{ sessionId: string; options: SessionOptions | undefined }> = []
+    const piSetConfigCalls: Array<{
+      sessionId: string
+      optionId: string
+      value: string | boolean
+    }> = []
+    const piConnection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      hiddenSessions: true,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'pi-main', config: piParentConfig }),
+      resumeSession: async () => ({ config: piParentConfig }),
+      forkSession: vi.fn(async (sessionId: string, _cwd: string, options?: SessionOptions) => {
+        piForkCalls.push({ sessionId, options })
+        return { sessionId: 'pi-suggest-fork', config: piParentConfig }
+      }),
+      setConfigOption: vi.fn(
+        async (sessionId: string, optionId: string, value: string | boolean) => {
+          piSetConfigCalls.push({ sessionId, optionId, value })
+          return piParentConfig
+        },
+      ),
+      collect: vi.fn(async () => ['Inspect the git diff']),
+      removeHidden: vi.fn(async () => {}),
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+      cancel: async () => {},
+      closeSession: async () => {},
+    }
+    const piRuntime = {
+      agentId: 'pi' as const,
+      kettu: true,
+      init: {
+        version: '1.8.0',
+        capabilities: {
+          forkSession: true,
+          resumeSession: true,
+          deleteSession: true,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: piConnection,
+    }
+
+    const runtimes = { codex: codexRuntime, pi: piRuntime } as const
+    const agents = {
+      has: (id: string) => id === 'codex' || id === 'pi',
+      name: (id: string) => (id === 'codex' ? 'Codex' : 'Pi'),
+      isDisabled: () => false,
+      signedIn: () => {},
+      authRequired: vi.fn(),
+      status: (id: 'codex' | 'pi') => ({
+        capabilities: runtimes[id].init.capabilities,
+        limits: [],
+      }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: (id: 'codex' | 'pi') => runtimes[id],
+      ensureReady: vi.fn(async (id: 'codex' | 'pi') => runtimes[id]),
+    }
+    const { sessions } = manager({}, { agents, settings: { promptSuggestions: true } })
+    await sessions.load()
+
+    const codexSession = await sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Ship feature' }],
+    })
+    await vi.waitFor(async () => {
+      expect((await sessions.snapshot(codexSession.id)).session.suggestion).toBe(
+        'Run pnpm typecheck',
+      )
+    })
+    expect(codexSideQuestions).toHaveLength(0)
+    expect(codexSampleCalls).toEqual([{ sessionId: 'codex-main', expectedTurnId: 'codex-turn-1' }])
+    expect(codexSetConfig).not.toHaveBeenCalled()
+    const codexSnap = await sessions.snapshot(codexSession.id)
+    expect(codexSnap.session.config.find((o) => o.id === 'reasoning_effort')?.value).toBe('high')
+    expect(codexSnap.session.config.find((o) => o.id === 'service-tier')?.value).toBe('ultrafast')
+
+    const piSession = await sessions.create({
+      agentId: 'pi',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Review changes' }],
+    })
+    await vi.waitFor(async () => {
+      expect((await sessions.snapshot(piSession.id)).session.suggestion).toBe(
+        'Inspect the git diff',
+      )
+    })
+    expect(piForkCalls).toHaveLength(1)
+    expect(piForkCalls[0]).toMatchObject({
+      sessionId: 'pi-main',
+      options: { hidden: 'suggest' },
+    })
+    expect(piSetConfigCalls).toEqual([
+      { sessionId: 'pi-suggest-fork', optionId: 'thought_level', value: 'off' },
+    ])
+    expect(piConnection.removeHidden).toHaveBeenCalledWith('pi-suggest-fork', expect.any(Function))
+    const piSnap = await sessions.snapshot(piSession.id)
+    expect(piSnap.session.config.find((o) => o.id === 'thought_level')?.value).toBe('high')
+
+    // Backgrounded Codex session defers thread/sample until a reader returns to view while idle.
+    sessions.show([piSession.id], 'win-1')
+    await sessions.prompt(codexSession.id, [{ type: 'text', text: 'Second Codex turn' }])
+    await vi.waitFor(async () =>
+      expect((await sessions.snapshot(codexSession.id)).session.status).toBe('ready'),
+    )
+    expect(codexSampleCalls).toHaveLength(1)
+    sessions.show([codexSession.id], 'win-1')
+    await vi.waitFor(() => {
+      expect(codexSampleCalls).toEqual([
+        { sessionId: 'codex-main', expectedTurnId: 'codex-turn-1' },
+        { sessionId: 'codex-main', expectedTurnId: 'codex-turn-2' },
+      ])
+    })
+  })
+
+  it('records Pi fork suggestion token usage and logs content-free cache/timing diagnostics (#5296)', async () => {
+    const repo = path.join(dir, 'repo-pi-fork-suggest-observability')
+    await mkdir(repo, { recursive: true })
+    const diagnostics = new Diagnostics()
+    const recordedRows: unknown[] = []
+    const usage = {
+      record: vi.fn((rows: readonly unknown[]) => {
+        recordedRows.push(...rows)
+      }),
+      syncAgents: vi.fn(async () => {}),
+    }
+    const secretSuggestion = 'Inspect private-token-9921 diff'
+    const forkTokens = {
+      total: 4224,
+      input: 200,
+      output: 24,
+      thought: 10,
+      cacheRead: 3600,
+      cacheWrite: 400,
+    }
+    const piConfig: ConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'anthropic/claude-sonnet-4-5',
+        choices: [{ value: 'anthropic/claude-sonnet-4-5', name: 'anthropic/claude-sonnet-4-5' }],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level',
+        type: 'select',
+        value: 'high',
+        choices: [
+          { value: 'off', name: 'off' },
+          { value: 'low', name: 'low' },
+          { value: 'high', name: 'high' },
+        ],
+      },
+    ]
+    let target: SessionTarget | null = null
+    const piConnection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      hiddenSessions: true,
+      register: (_acpId: string, next: SessionTarget) => {
+        target = next
+      },
+      unregister: () => {
+        target = null
+      },
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'pi-obs-main', config: piConfig }),
+      resumeSession: async () => ({ config: piConfig }),
+      forkSession: vi.fn(async () => ({ sessionId: 'pi-obs-fork', config: piConfig })),
+      setConfigOption: vi.fn(async () => piConfig),
+      collect: vi.fn(async () => [secretSuggestion]),
+      collectWithUsage: vi.fn(async () => ({
+        texts: [secretSuggestion],
+        tokens: forkTokens,
+        model: 'anthropic/claude-sonnet-4-5',
+        models: [{ model: 'anthropic/claude-sonnet-4-5', tokens: forkTokens }],
+        durationMs: 310,
+        coldStartMs: 145,
+      })),
+      removeHidden: vi.fn(async () => {}),
+      prompt: async () => {
+        target?.apply({
+          patches: [
+            {
+              op: 'session.update',
+              changes: { usage: { used: 12_500, size: 200_000, cost: null, tokens: null } },
+            },
+          ],
+          effects: [],
+        })
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
+      cancel: async () => {},
+      closeSession: async () => {},
+    }
+    const piRuntime = {
+      agentId: 'pi' as const,
+      kettu: true,
+      init: {
+        version: '1.8.0',
+        capabilities: {
+          forkSession: true,
+          resumeSession: true,
+          deleteSession: true,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection: piConnection,
+    }
+    const agents = {
+      has: (id: string) => id === 'pi',
+      name: () => 'Pi',
+      isDisabled: () => false,
+      signedIn: () => {},
+      authRequired: vi.fn(),
+      status: () => ({ capabilities: piRuntime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => piRuntime,
+      ensureReady: vi.fn(async () => piRuntime),
+    }
+    const { sessions } = manager(
+      {},
+      { agents, diagnostics, usage, settings: { promptSuggestions: true } },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'pi',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Check usage observability' }],
+    })
+    await vi.waitFor(async () => {
+      expect((await sessions.snapshot(created.id)).session.suggestion).toBe(secretSuggestion)
+    })
+
+    // Usage row recorded with full token breakdown (input, output, cacheRead, cacheWrite) and model.
+    expect(piConnection.collectWithUsage).toHaveBeenCalledTimes(1)
+    expect(piConnection.collect).not.toHaveBeenCalled()
+    expect(recordedRows).toHaveLength(1)
+    expect(recordedRows[0]).toMatchObject({
+      agentId: 'pi',
+      sessionId: 'pi-obs-main',
+      input: 200,
+      output: 24,
+      cacheRead: 3600,
+      cacheWrite: 400,
+      turn: 1,
+    })
+    expect((recordedRows[0] as { key: string }).key).toMatch(
+      new RegExp(`^ob:${created.id}:suggest-`),
+    )
+    expect((recordedRows[0] as { model: string }).model).toContain('claude-sonnet-4-5')
+
+    // Structured diagnostics log records route, contextUsed, cacheHitRatio (3600 / 4200 = 0.8571),
+    // coldStartMs, and durationMs without ever logging the suggestion text.
+    const logEntry = diagnostics
+      .logEntries()
+      .find((entry) => entry.message === 'Next-message suggestion usage')
+    expect(logEntry).toBeDefined()
+    expect(logEntry?.level).toBe('info')
+    expect(logEntry?.data).toMatchObject({
+      sessionId: created.id,
+      agentId: 'pi',
+      route: 'fork',
+      model: 'anthropic/claude-sonnet-4-5',
+      contextUsed: 12_500,
+      produced: true,
+      coldStartMs: 145,
+      collectDurationMs: 310,
+      inputTokens: 200,
+      outputTokens: 24,
+      thoughtTokens: 10,
+      cacheReadTokens: 3600,
+      cacheWriteTokens: 400,
+      totalTokens: 4224,
+      cacheHitRatio: 0.8571,
+    })
+    expect(typeof logEntry?.data?.durationMs).toBe('number')
+    expect(typeof logEntry?.data?.forkOpenMs).toBe('number')
+    expect(JSON.stringify(diagnostics.logEntries())).not.toContain('private-token-9921')
+  })
+
+  it('scopes promptSuggestions to foreground user sessions, skips third-party Claude providers, and pauses backgrounded Claude sessions', async () => {
+    const repo = path.join(dir, 'repo-prompt-suggestions-scope')
+    await mkdir(repo, { recursive: true })
+
+    const newSessionCalls: { options: SessionOptions }[] = []
+    const pausedCalls: { sessionId: string; paused: boolean }[] = []
+    let seq = 0
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: vi.fn(async (_cwd: string, options: SessionOptions) => {
+        newSessionCalls.push({ options })
+        seq += 1
+        return { sessionId: `claude-s-${seq}`, config: [] }
+      }),
+      resumeSession: vi.fn(async (id: string) => ({ sessionId: id, config: [] })),
+      prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const, tokens: null, models: [] })),
+      cancel: async () => {},
+      setConfigOption: async () => [],
+      setPromptSuggestionsPaused: vi.fn(async (sessionId: string, paused: boolean) => {
+        pausedCalls.push({ sessionId, paused })
+      }),
+      closeSession: async () => {},
+      close: async () => {},
+      listSessions: async () => [],
+      respondPermission: () => {},
+    } as unknown as AgentConnection
+    const runtime = {
+      agentId: 'claude-code' as const,
+      connection,
+      kettu: true,
+      init: {
+        version: '2.1.337',
+        capabilities: {
+          loadSession: false,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: true,
+          forkSession: true,
+          forkAtMessage: true,
+          mcpHttp: true,
+          mcpSse: false,
+          promptSuggestions: true,
+          prompt: { image: true, audio: false, embeddedContext: false },
+        },
+      },
+    }
+    const agents = {
+      has: (id: string) => id === 'claude-code',
+      name: () => 'Claude Code',
+      isDisabled: () => false,
+      signedIn: () => {},
+      authRequired: vi.fn(),
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: vi.fn(async () => runtime),
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        settings: { promptSuggestions: true },
+      },
+    )
+    await sessions.load()
+
+    // 1. Interactive foreground user session on official Claude gets suggestions: true.
+    const userA = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'First interactive session' }],
+    })
+    expect(newSessionCalls[0]!.options.suggestions).toBe(true)
+
+    // 2. Subsession (startedBy) and bot work session never enable promptSuggestions.
+    await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Subsession work' }],
+      startedBy: userA.id,
+    })
+    expect(newSessionCalls[1]!.options.suggestions).toBeUndefined()
+
+    await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Bot work' }],
+      bot: { botId: 'bot-1', role: 'work', sourceKind: 'main' },
+    })
+    expect(newSessionCalls[2]!.options.suggestions).toBeUndefined()
+
+    // 3. Claude Code session pinned to a third-party custom provider disables promptSuggestions.
+    await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Third-party provider session' }],
+      provider: { providerId: 'custom-proxy', model: 'deepseek-chat', protocol: 'anthropic' },
+    })
+    expect(newSessionCalls[3]!.options.suggestions).toBeUndefined()
+
+    // 4. Switching active shown session pauses prompt suggestions on the backgrounded session
+    // and resumes them on the foreground session.
+    const userB = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Second interactive session' }],
+    })
+    pausedCalls.length = 0
+    sessions.show([userA.id], 'win-1')
+    await vi.waitFor(() => {
+      expect(pausedCalls).toContainEqual({ sessionId: 'claude-s-1', paused: false })
+      expect(pausedCalls).toContainEqual({ sessionId: 'claude-s-5', paused: true })
+    })
+    pausedCalls.length = 0
+    sessions.show([userB.id], 'win-1')
+    await vi.waitFor(() => {
+      expect(pausedCalls).toContainEqual({ sessionId: 'claude-s-1', paused: true })
+      expect(pausedCalls).toContainEqual({ sessionId: 'claude-s-5', paused: false })
+    })
   })
 })
 
@@ -9383,6 +12851,7 @@ describe('sessions.retry error recovery and subagent guard', () => {
       ],
       setAside: [],
     }
+    const origins: unknown[] = []
     const threads: Partial<ThreadStore> = {
       page: async () => ({
         head: stored.head,
@@ -9395,6 +12864,9 @@ describe('sessions.retry error recovery and subagent guard', () => {
       }),
       load: async () => stored,
       write: async () => undefined,
+      putOrigin: async (_sessionId, origin) => {
+        origins.push(origin)
+      },
     }
 
     const seed = manager({}, { threads })
@@ -9451,6 +12923,357 @@ describe('sessions.retry error recovery and subagent guard', () => {
         text: 'The previous turn failed before finishing. Continue the work from where you left off without repeating completed work.',
       },
     ])
+    const snapshot = await sessions.open('sess-wakeup-retry')
+    const retryEntry = snapshot.entries.find(
+      (entry): entry is Extract<ThreadEntry, { kind: 'user' }> =>
+        entry.kind === 'user' && entry.id !== 'u:1',
+    )
+    expect(retryEntry).toMatchObject({
+      kind: 'user',
+      kettu: true,
+      from: {
+        sessionId: '',
+        title: '',
+        report: false,
+        event: { kind: 'retried' },
+      },
+      content: [
+        {
+          type: 'text',
+          text: 'The previous turn failed before finishing. Continue the work from where you left off without repeating completed work.',
+        },
+      ],
+    })
+    expect(origins).toEqual([
+      {
+        text: 'The previous turn failed before finishing. Continue the work from where you left off without repeating completed work.',
+        origin: {
+          kettu: true,
+          from: { sessionId: '', title: '', report: false, event: { kind: 'retried' } },
+        },
+      },
+    ])
+  })
+
+  it('records a Kettu retried divider on trailingRetryableNotice and reuses it without interSession on a second retry', async () => {
+    const repo = path.join(dir, 'repo-trailing-retry')
+    await mkdir(repo, { recursive: true })
+
+    const promptCalls: Array<{ prompt: unknown; options?: unknown }> = []
+    let failNext = true
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      resumeSession: async () => ({ config: [] }),
+      prompt: async (_acpId: string, prompt: unknown, _onSent?: unknown, options?: unknown) => {
+        promptCalls.push({ prompt, options })
+        if (failNext) {
+          failNext = false
+          throw new Error('temporary network drop')
+        }
+        return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const failedNotice: ThreadEntry = {
+      kind: 'notice',
+      id: 'n:1',
+      severity: 'error',
+      title: 'The turn failed',
+      description: 'stream ended',
+      cause: 'turn_failed',
+    }
+    const stored: StoredThread = {
+      head: { agentId: 'antigravity', acpSessionId: 'acp-trailing-1' },
+      session: EMPTY_SESSION,
+      entries: [{ pos: 0, entry: failedNotice }],
+      setAside: [],
+    }
+    const threads: Partial<ThreadStore> = {
+      page: async () => ({
+        head: stored.head,
+        session: stored.session,
+        entries: [failedNotice],
+        from: 50,
+        older: 50,
+        plan: null,
+      }),
+      load: async () => stored,
+      write: async () => undefined,
+      putOrigin: async () => undefined,
+    }
+
+    const seed = manager({}, { threads })
+    const now = Date.now()
+    seed.file.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-trailing-retry',
+          agentId: 'antigravity',
+          acpSessionId: 'acp-trailing-1',
+          projectPath: repo,
+          title: 'Trailing failed notice',
+          createdAt: now,
+          updatedAt: now,
+          lastViewedAt: now,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        } satisfies SessionRecord,
+      ],
+    })
+    await seed.file.flush()
+
+    const { sessions } = manager(
+      {},
+      {
+        threads,
+        agents: {
+          name: () => 'Google Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    await sessions.retry('sess-trailing-retry')
+    await vi.waitFor(() => {
+      expect(promptCalls).toHaveLength(1)
+    })
+    await vi.waitFor(async () => {
+      const snap = await sessions.open('sess-trailing-retry')
+      expect(snap.session.status).toBe('ready')
+    })
+
+    const afterFirst = await sessions.open('sess-trailing-retry')
+    const firstRetryEntries = afterFirst.entries.filter(
+      (entry): entry is Extract<ThreadEntry, { kind: 'user' }> => entry.kind === 'user',
+    )
+    expect(firstRetryEntries).toHaveLength(1)
+    expect(firstRetryEntries[0]).toMatchObject({
+      kettu: true,
+      from: { sessionId: '', title: '', report: false, event: { kind: 'retried' } },
+    })
+
+    // A second retry reuses the recorded divider entry and does not treat it as inter-session.
+    await sessions.retry('sess-trailing-retry')
+    await vi.waitFor(() => {
+      expect(promptCalls).toHaveLength(2)
+    })
+    expect(promptCalls[1]?.options).toBeUndefined()
+    const afterSecond = await sessions.open('sess-trailing-retry')
+    const secondRetryEntries = afterSecond.entries.filter(
+      (entry): entry is Extract<ThreadEntry, { kind: 'user' }> => entry.kind === 'user',
+    )
+    expect(secondRetryEntries).toHaveLength(1)
+  })
+
+  it('records Kettu resumed divider metadata and version on resumeInterrupted while keeping the prompt unchanged', async () => {
+    const repo = path.join(dir, 'repo-interrupted-divider')
+    await mkdir(repo, { recursive: true })
+
+    const cases = [
+      {
+        id: 'sess-update-ver',
+        appVersion: '0.1.58',
+        interrupted: { at: Date.now() - 1000, reason: 'update' as const, fromVersion: '0.1.57' },
+        expectedEvent: { kind: 'resumed' as const, reason: 'update' as const, version: '0.1.58' },
+        expectedText:
+          'Kettu restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.',
+      },
+      {
+        id: 'sess-update-no-ver',
+        appVersion: undefined,
+        interrupted: { at: Date.now() - 1000, reason: 'update' as const },
+        expectedEvent: { kind: 'resumed' as const, reason: 'update' as const },
+        expectedText:
+          'Kettu restarted to install an update while you were working. Review the current workspace state to avoid repeating any already-completed side effects, then continue the task from where you left off.',
+      },
+      {
+        id: 'sess-restart-bg',
+        appVersion: '0.1.58',
+        interrupted: {
+          at: Date.now() - 1000,
+          reason: 'restart' as const,
+          waitingBackground: true,
+        },
+        expectedEvent: {
+          kind: 'resumed' as const,
+          reason: 'restart' as const,
+          waiting: 'background' as const,
+          version: '0.1.58',
+        },
+        expectedText:
+          'Kettu restarted while this session was waiting on background tasks or subagents. Check the current workspace and background work state, avoid repeating any already-completed side effects, and restart or continue any unfinished work.',
+      },
+      {
+        id: 'sess-crash-user',
+        appVersion: '0.1.58',
+        interrupted: {
+          at: Date.now() - 1000,
+          reason: 'crash' as const,
+          waitingForUser: true,
+        },
+        expectedEvent: {
+          kind: 'resumed' as const,
+          reason: 'crash' as const,
+          waiting: 'user' as const,
+          version: '0.1.58',
+        },
+        expectedText:
+          'Kettu restarted while this session was waiting for user approval or input. Review the current workspace state, avoid repeating any already-completed side effects, and tell me what still needs confirmation or continue from where you left off.',
+      },
+    ]
+
+    for (const item of cases) {
+      const promptCalls: unknown[] = []
+      const connection = {
+        isClosed: false,
+        register: () => {},
+        unregister: () => {},
+        reopen: () => {},
+        resumeSession: async () => ({ config: [] }),
+        prompt: async (_acpId: string, prompt: unknown) => {
+          promptCalls.push(prompt)
+          return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+        },
+        cancel: async () => {},
+        close: () => {},
+      }
+      const runtime = {
+        init: {
+          capabilities: {
+            resumeSession: true,
+            loadSession: false,
+            prompt: { image: false, audio: false, embeddedContext: false },
+          },
+        },
+        connection,
+      }
+
+      const initialUser: ThreadEntry = {
+        kind: 'user',
+        id: 'u:1',
+        content: [{ type: 'text', text: 'Original task' }],
+      }
+      const stored: StoredThread = {
+        head: { agentId: 'antigravity', acpSessionId: `acp-${item.id}` },
+        session: EMPTY_SESSION,
+        entries: [{ pos: 0, entry: initialUser }],
+        setAside: [],
+      }
+      const threads: Partial<ThreadStore> = {
+        page: async () => ({
+          head: stored.head,
+          session: stored.session,
+          entries: [initialUser],
+          from: 0,
+          older: null,
+          plan: null,
+        }),
+        load: async () => stored,
+        write: async () => undefined,
+        putOrigin: async () => undefined,
+      }
+
+      const seed = manager({}, { threads })
+      const now = Date.now()
+      seed.file.save({
+        version: 1,
+        sessions: [
+          {
+            id: item.id,
+            agentId: 'antigravity',
+            acpSessionId: `acp-${item.id}`,
+            projectPath: repo,
+            title: item.id,
+            createdAt: now,
+            updatedAt: now,
+            lastViewedAt: now,
+            parentId: null,
+            origin: 'user',
+            description: null,
+            branch: null,
+            interrupted: item.interrupted,
+          } satisfies SessionRecord,
+        ],
+      })
+      await seed.file.flush()
+
+      const { sessions } = manager(
+        {},
+        {
+          ...(item.appVersion !== undefined ? { appVersion: item.appVersion } : {}),
+          threads,
+          agents: {
+            name: () => 'Google Antigravity',
+            has: () => true,
+            isDisabled: () => false,
+            status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+            runtime: () => runtime,
+            ensureReady: async () => runtime,
+            runningConfig: () => ({ folder: null, chosen: null }),
+            environmentConfig: () => null,
+            signedIn: () => {},
+            sessionsChanged: () => {},
+            restoreConfig: (_agentId: string, config: unknown) => config,
+          },
+        },
+      )
+      await sessions.load()
+
+      const res = await sessions.resumeInterrupted(item.id)
+      expect(res).toEqual({ resumed: true })
+      await vi.waitFor(() => {
+        expect(promptCalls).toHaveLength(1)
+      })
+      expect(promptCalls[0]).toEqual([{ type: 'text', text: item.expectedText }])
+
+      const snap = await sessions.open(item.id)
+      const resumedEntry = snap.entries.find(
+        (entry): entry is Extract<ThreadEntry, { kind: 'user' }> =>
+          entry.kind === 'user' && entry.id !== 'u:1',
+      )
+      expect(resumedEntry).toMatchObject({
+        kind: 'user',
+        kettu: true,
+        from: {
+          sessionId: '',
+          title: '',
+          report: false,
+          event: item.expectedEvent,
+        },
+        content: [{ type: 'text', text: item.expectedText }],
+      })
+      if (item.appVersion === undefined) {
+        expect(resumedEntry?.from?.event).not.toHaveProperty('version')
+      }
+    }
   })
 
   it('断网/缺模型非限额报错绝不跨模型池或全局误判为用量限额，且拒绝调度自动继续 (#4556)', async () => {
@@ -11137,11 +14960,13 @@ describe('Antigravity full-access switching under prompts, background work, and 
     } | null = null
     let holdNextPrompt = false
     let holdNextClose = false
+    let holdNextResume = false
     const heldPrompts: {
       resolve: (reason?: 'end_turn' | 'cancelled') => void
       reject: (error: Error) => void
     }[] = []
     let resolveClose: (() => void) | null = null
+    let resolveResume: (() => void) | null = null
     let ignoreCancel = false
     const sent: { method: string; params: Record<string, unknown> }[] = []
 
@@ -11175,9 +15000,16 @@ describe('Antigravity full-access switching under prompts, background work, and 
         sessionMode = 'default'
         return { sessionId: 'agy-s1', configOptions: [modeOption()] }
       })
-      .onRequest(methods.agent.session.resume, (ctx) => {
+      .onRequest(methods.agent.session.resume, async (ctx) => {
         const params = ctx.params as Record<string, unknown>
         sent.push({ method: 'resume', params })
+        if (holdNextResume) {
+          holdNextResume = false
+          await new Promise<void>((resolve) => {
+            resolveResume = resolve
+          })
+          resolveResume = null
+        }
         const meta = params._meta as Record<string, unknown> | undefined
         fullAccessProcess = meta?.['sh.kettu/session-flag'] === true
         sessionMode = 'default'
@@ -11229,11 +15061,12 @@ describe('Antigravity full-access switching under prompts, background work, and 
         if (!ignoreCancel) heldPrompts.at(-1)?.resolve('cancelled')
       })
 
+    const diagnostics = new Diagnostics()
     const connection = AcpConnection.connect(inProcessTransport(app), {
       traffic: () => {},
       account: () => {},
       ignored: () => {},
-      log: () => {},
+      log: (level, message, data) => diagnostics.log(level, message, data),
       agentId: 'antigravity',
       name: 'Google Antigravity',
       ...(opts.agyStore ? { agyStore: opts.agyStore } : {}),
@@ -11249,7 +15082,7 @@ describe('Antigravity full-access switching under prompts, background work, and 
       runtime: () => runtime,
       ensureReady: async () => runtime,
     }
-    const { sessions } = manager({}, { agents, threads, timings: opts.timings })
+    const { sessions } = manager({}, { agents, threads, diagnostics, timings: opts.timings })
     await sessions.load()
 
     const created = await sessions.create({
@@ -11266,6 +15099,7 @@ describe('Antigravity full-access switching under prompts, background work, and 
     return {
       sessions,
       connection,
+      diagnostics,
       db,
       sessionId: created.id,
       acpSessionId: 'agy-s1',
@@ -11278,6 +15112,9 @@ describe('Antigravity full-access switching under prompts, background work, and 
       holdClose: () => {
         holdNextClose = true
       },
+      holdResume: () => {
+        holdNextResume = true
+      },
       setIgnoreCancel: (value: boolean) => {
         ignoreCancel = value
       },
@@ -11289,7 +15126,11 @@ describe('Antigravity full-access switching under prompts, background work, and 
         vi.waitFor(() => expect(heldPrompts.length).toBeGreaterThanOrEqual(minCount)),
       finishClose: () => resolveClose?.(),
       hasPendingClose: () => resolveClose !== null,
+      finishResume: () => resolveResume?.(),
+      hasPendingResume: () => resolveResume !== null,
+      waitForPendingResume: () => vi.waitFor(() => expect(resolveResume).not.toBeNull()),
       cleanup: async () => {
+        resolveResume?.()
         resolveClose?.()
         while (heldPrompts.length > 0) heldPrompts.shift()?.resolve('cancelled')
         connection.close()
@@ -11812,6 +15653,138 @@ describe('Antigravity full-access switching under prompts, background work, and 
       // Once cancelled and idle, switching to Full access succeeds immediately.
       await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
       expect(fx.isFullAccessProcess()).toBe(true)
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('ends turn immediately on cancel with pending Full access switch without cancelFallbackMs detach, and logs cancel timings (#4722)', async () => {
+    const fx = await setupAgyFixture({ timings: { cancelFallbackMs: 80 } })
+    try {
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'running turn' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+
+      // 回合中途切换完全访问（挂起等待当前回合结束），并模拟新进程重启耗时超过 cancelFallbackMs。
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toEqual({ value: AGY_FULL, wait: 'turn' })
+
+      fx.holdResume()
+      await fx.sessions.cancel(fx.sessionId)
+
+      // agy 响应 cancel 后，本轮必须立即 endTurn 收敛为 ready，不等后台 session/resume。
+      await vi.waitFor(async () => {
+        const snap = await fx.sessions.snapshot(fx.sessionId)
+        expect(snap?.session.status).toBe('ready')
+      })
+      await fx.waitForPendingResume()
+      expect(
+        (await fx.sessions.snapshot(fx.sessionId))?.session.config.find((o) => o.id === 'mode')
+          ?.pending,
+      ).toEqual({ value: AGY_FULL, wait: 'restarting' })
+
+      // 超过 cancelFallbackMs（80ms）后，绝不误触发取消未确认警告或 detachStale 强关重启。
+      await new Promise((resolve) => setTimeout(resolve, 130))
+      const duringRestart = await fx.sessions.snapshot(fx.sessionId)
+      expect(duringRestart?.entries.some((entry) => entry.kind === 'notice')).toBe(false)
+      expect(fx.sent.map((m) => m.method)).not.toContain('close')
+      expect(fx.hasPendingResume()).toBe(true)
+
+      // 放行后台 session/resume，完全访问切换顺利完成。
+      fx.finishResume()
+      await vi.waitFor(async () => {
+        const settled = await fx.sessions.snapshot(fx.sessionId)
+        const mode = settled?.session.config.find((o) => o.id === 'mode')
+        expect(mode?.value).toBe(AGY_FULL)
+        expect(mode?.pending).toBeUndefined()
+      })
+      expect(fx.isFullAccessProcess()).toBe(true)
+
+      // 验证取消链路关键阶段结构化耗时打点已完整记录。
+      const entries = fx.diagnostics.logEntries()
+      const acpLog = entries.find((entry) => entry.message === 'acp cancel timing')
+      const sessionLog = entries.find((entry) => entry.message === 'session cancel completed')
+      expect(acpLog?.data).toMatchObject({
+        sessionId: fx.acpSessionId,
+        stopReason: 'cancelled',
+        failed: false,
+        pendingSwitch: true,
+      })
+      expect(typeof acpLog?.data?.acpResponseMs).toBe('number')
+      expect(typeof acpLog?.data?.promptExitMs).toBe('number')
+      expect(typeof acpLog?.data?.postResponseMs).toBe('number')
+
+      expect(sessionLog?.data).toMatchObject({
+        sessionId: fx.sessionId,
+        acpSessionId: fx.acpSessionId,
+        agentId: 'antigravity',
+        stopReason: 'cancelled',
+        fallbackTriggered: false,
+      })
+      expect(typeof sessionLog?.data?.promptExitMs).toBe('number')
+      expect(typeof sessionLog?.data?.convergeMs).toBe('number')
+      expect(typeof sessionLog?.data?.endTurnMs).toBe('number')
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('serializes next prompt and setConfigOption after fast cancel while background Full access restart is in flight (#4722)', async () => {
+    const fx = await setupAgyFixture({ timings: { cancelFallbackMs: 5_000 } })
+    try {
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'turn 1' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', AGY_FULL)
+      fx.holdResume()
+      await fx.sessions.cancel(fx.sessionId)
+
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+      await fx.waitForPendingResume()
+
+      // 重启尚未完成时立即发下一轮 prompt，必须等待后台重启完成并在完全访问进程上执行。
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'turn 2 after cancel' }])
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(fx.sent.map((m) => m.method)).toEqual(['prompt', 'cancel', 'resume'])
+
+      fx.finishResume()
+      await vi.waitFor(async () => {
+        expect(fx.sent.map((m) => m.method)).toEqual(['prompt', 'cancel', 'resume', 'prompt'])
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+      expect(fx.isFullAccessProcess()).toBe(true)
+
+      // 再次在回合中挂起切回默认模式并取消秒停，在后台重启期间立刻调用 setConfigOption 切至 plan。
+      fx.sent.length = 0
+      fx.holdPrompt()
+      await fx.sessions.prompt(fx.sessionId, [{ type: 'text', text: 'turn 3' }])
+      await vi.waitFor(() => expect(fx.sent.map((m) => m.method)).toEqual(['prompt']))
+
+      await fx.sessions.setConfigOption(fx.sessionId, 'mode', 'default')
+      fx.holdResume()
+      await fx.sessions.cancel(fx.sessionId)
+
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(fx.sessionId))?.session.status).toBe('ready')
+      })
+      await fx.waitForPendingResume()
+
+      const switchToPlan = fx.sessions.setConfigOption(fx.sessionId, 'mode', 'plan')
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(fx.sent.map((m) => m.method)).toEqual(['prompt', 'cancel', 'resume'])
+
+      fx.finishResume()
+      await switchToPlan
+      expect(fx.isFullAccessProcess()).toBe(false)
+      const finalSnap = await fx.sessions.snapshot(fx.sessionId)
+      expect(finalSnap?.session.config.find((o) => o.id === 'mode')?.value).toBe('plan')
+      expect(finalSnap?.session.config.find((o) => o.id === 'mode')?.pending).toBeUndefined()
     } finally {
       await fx.cleanup()
     }
@@ -12736,6 +16709,150 @@ describe('sub-session permission inheritance and per-agent mode memory (#3400)',
       expect((await sessions.toolMode(cappedExternalWork.sessionId))?.id).toBe('default'),
     )
 
+    // Personal owner bot_work at commands/write launches directly in native auto / acceptEdits (NOT default).
+    const ownerAutoWork = await sessions.createBotWorkSession({
+      projectPath: repo,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'owner auto dispatch',
+      title: 'Owner Auto Work',
+      level: 'commands',
+      worktree: false,
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-owner-auto',
+        homeHostId: null,
+        botName: 'Ops',
+        botHandle: 'ops',
+        sourceKind: 'main',
+      },
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(ownerAutoWork.sessionId))?.id).toBe('auto'),
+    )
+
+    // Remote sessions.create with owner bot permissionMode ('auto' / 'accept-edits' / 'ask') maps
+    // directly to native modes and derives worktree accurately (read-only 'ask' skips worktree).
+    const remoteAuto = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      title: 'Remote Auto Work',
+      scope: { level: 'commands', web: true },
+      permissionMode: 'auto',
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-remote-auto',
+        homeHostId: null,
+        botName: 'Ops',
+        botHandle: 'ops',
+        sourceKind: 'main',
+      },
+    })
+    await vi.waitFor(async () => expect((await sessions.toolMode(remoteAuto.id))?.id).toBe('auto'))
+
+    const remoteAsk = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      title: 'Remote Ask Work',
+      scope: { level: 'read', web: true },
+      permissionMode: 'ask',
+      bot: {
+        botId: 'bot-1',
+        role: 'work',
+        requestId: 'req-remote-ask',
+        homeHostId: null,
+        botName: 'Ops',
+        botHandle: 'ops',
+        sourceKind: 'main',
+      },
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(remoteAsk.id))?.id).toBe('default'),
+    )
+    expect(remoteAsk.branch).toBeNull()
+
+    // Personal Full-access bot_main inherits Full access directly into a local child sub-session
+    // via resolveStarterGrant, while an external group chat bot_main stays cross-scope.
+    const personalMain = await sessions.createBotMainSession({
+      bot: {
+        id: 'bot-1',
+        name: 'Ops',
+        handle: 'ops',
+        description: '',
+        avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+        agentId: 'claude-code',
+        model: null,
+        effort: null,
+        grants: [],
+        limits: {
+          maxConcurrent: 3,
+          maxDaily: 50,
+          timeLimitMinutes: 60,
+          maxUnattendedRounds: 10,
+        },
+        paused: false,
+        mainSessionId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceDir: repo,
+      workspaceScoped: true,
+      title: 'Personal Full Main',
+      level: 'full',
+    })
+    expect(sessions.inheritanceScope(personalMain.sessionId)).toBe('same-scope')
+    const mainChild = await sessions.startFromTool(personalMain.sessionId, {
+      agentId: 'codex',
+      prompt: 'sub-session from personal bot_main',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(mainChild))?.id).toBe('agent-full-access'),
+    )
+
+    const outsideMain = await sessions.createBotMainSession({
+      bot: {
+        id: 'bot-1',
+        name: 'Ops',
+        handle: 'ops',
+        description: '',
+        avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+        agentId: 'claude-code',
+        model: null,
+        effort: null,
+        grants: [],
+        limits: {
+          maxConcurrent: 3,
+          maxDaily: 50,
+          timeLimitMinutes: 60,
+          maxUnattendedRounds: 10,
+        },
+        paused: false,
+        mainSessionId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceDir: repo,
+      workspaceScoped: true,
+      title: 'Outside Group Main',
+      level: 'commands',
+      outside: true,
+    })
+    expect(sessions.inheritanceScope(outsideMain.sessionId)).toBe('cross-scope')
+    const outsideChild = await sessions.startFromTool(outsideMain.sessionId, {
+      agentId: 'codex',
+      mode: 'agent-full-access',
+      prompt: 'sub-session attempt from outside group chat',
+      options: {},
+      report: false,
+    })
+    await vi.waitFor(async () =>
+      expect((await sessions.toolMode(outsideChild))?.id).not.toBe('agent-full-access'),
+    )
+
     await sessions.flush()
     await optionsStore.flush()
     db.close()
@@ -12860,6 +16977,7 @@ describe('stop_session cascade teardown (#3505)', () => {
       work: (id) => sessions.runningWork([id]),
       archiveAfterTurn: (id, agentName) => sessions.archiveWhenIdle(id, agentName),
       archiveNow: (id, agentName) => sessions.archiveStarted(id, agentName),
+      unarchive: (id) => sessions.unarchive(id),
       markRead: (id, options) => sessions.markReadFromTool(id, options),
       start: (callerId, params) => sessions.startFromTool(callerId, params),
       carried: (callerId, agentId) => sessions.carriedOptions(callerId, agentId),
@@ -12870,7 +16988,7 @@ describe('stop_session cascade teardown (#3505)', () => {
       send: (id, text, from, now) => sessions.sendFromTool(id, text, from, now),
       stop: (id, cascade) => sessions.stopFromTool(id, cascade),
       started: (callerId) => sessions.startedBy(callerId),
-      limits: () => ({ working: 20, daily: 100, reports: 10 }),
+      limits: () => ({ working: 20, reports: 10, unarchived: null }),
       name: (id) => sessions.toolName(id),
       agentName: (id) => sessions.agentName(id),
       agentLabel: () => 'Codex',
@@ -13236,7 +17354,7 @@ describe('stop_session cascade teardown (#3505)', () => {
 
     it('stays pending while its started session runs, until that session reported back', async () => {
       const fx = await setupStopHarness('repo-bot-done-rule', {
-        startedSessions: { working: 3, reports: 10 },
+        startedSessions: { working: null, reports: null, unarchived: null },
       })
       const work = await fx.sessions.createBotWorkSession({
         projectPath: fx.repo,
@@ -13368,6 +17486,7 @@ describe('workflow step permissions and session-scoped always-allow (#3312)', ()
       toolKind?: 'execute' | 'edit' | 'other'
       rawInput?: string
       risk?: 'safe' | 'risky' | 'destructive'
+      locations?: { path: string }[]
     } = {},
   ) {
     return {
@@ -13388,7 +17507,7 @@ describe('workflow step permissions and session-scoped always-allow (#3312)', ()
               title: 'Run MCP tool',
               toolKind: extra.toolKind ?? ('other' as const),
               status: 'in_progress' as const,
-              locations: [],
+              locations: extra.locations ?? [],
               content: [],
               permission: null,
               permissionResult: null,
@@ -13565,6 +17684,232 @@ describe('workflow step permissions and session-scoped always-allow (#3312)', ()
     await optionsStore.flush()
   })
 
+  it('inherits parent session mode or falls back to Settings startModes for workflow steps and child sessions without capping Full access (#4994)', async () => {
+    const repo = path.join(dir, 'repo-wf-4994')
+    await mkdir(repo, { recursive: true })
+    let seq = 0
+    const configs = new Map<string, ConfigOption[]>()
+    const newSessionCalls: { agentId: string; fullAccess?: boolean }[] = []
+    const connectionFor = (agentId: 'claude-code' | 'codex' | 'opencode') => ({
+      newSession: vi.fn(async (_cwd: string, opts?: SessionOptions) => {
+        newSessionCalls.push({ agentId, fullAccess: opts?.fullAccess })
+        const sessionId = `${agentId}-${++seq}`
+        const config: ConfigOption[] =
+          agentId === 'opencode'
+            ? [
+                {
+                  id: 'mode',
+                  name: 'Mode',
+                  category: 'mode',
+                  type: 'select',
+                  value: 'build',
+                  choices: [{ value: 'build', name: 'Build' }],
+                },
+              ]
+            : [
+                agentId === 'claude-code'
+                  ? makeClaudeMode(opts?.fullAccess ? 'bypassPermissions' : 'default')
+                  : makeCodexMode(opts?.fullAccess ? 'agent-full-access' : 'agent'),
+              ]
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      }),
+      setConfigOption: vi.fn(async (sessionId: string, optionId: string, value: string) => {
+        const next = (configs.get(sessionId) ?? []).map((o) =>
+          o.id === optionId ? { ...o, value } : o,
+        )
+        configs.set(sessionId, next)
+        return next
+      }),
+      prompt: vi.fn(async () => ({
+        stopReason: 'end_turn' as StopReason,
+        tokens: null,
+        models: null,
+      })),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      register: () => {},
+      unregister: () => {},
+      isClosed: false,
+    })
+    const connections = {
+      'claude-code': connectionFor('claude-code'),
+      codex: connectionFor('codex'),
+      opencode: connectionFor('opencode'),
+    }
+    const agents = {
+      has: (id: string) => id === 'claude-code' || id === 'codex' || id === 'opencode',
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: (id: string) =>
+        id === 'codex' ? 'Codex' : id === 'opencode' ? 'OpenCode' : 'Claude Code',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => true,
+      status: () => ({ capabilities: null, limits: [] }),
+      runtime: (id: 'claude-code' | 'codex' | 'opencode') => ({
+        agentId: id,
+        init: { capabilities: { closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+      ensureReady: async (id: 'claude-code' | 'codex' | 'opencode') => ({
+        agentId: id,
+        init: { capabilities: { closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+    }
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    const storedThreads = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      write: async (id, change) => {
+        const prev = storedThreads.get(id)
+        const session = change.session ?? prev?.session
+        if (!session) return
+        storedThreads.set(id, {
+          head: structuredClone(change.head),
+          session: structuredClone(session),
+          entries: structuredClone(change.entries),
+          setAside: structuredClone(change.setAside ?? prev?.setAside ?? []),
+        })
+      },
+      load: async (id) => structuredClone(storedThreads.get(id) ?? null),
+      putOrigin: async () => undefined,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        settings: {
+          startModes: {
+            codex: 'agent-full-access',
+            'claude-code': 'bypassPermissions',
+          },
+        },
+        agents,
+        options: optionsStore,
+        threads,
+      },
+    )
+    await sessions.load()
+
+    // 1. Workflow step with no explicit/parent policy falls back to Settings > Harness > New session
+    // mode (Full access) instead of capping at cross-scope Auto, and does not cache Full access as
+    // Codex's default option.
+    const stepFromSettings = await sessions.createStep({
+      agentId: 'codex',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      prompt: 'Click browser button',
+      title: 'Task - Browser',
+      task: { taskId: 't-4994-1', stepId: 'browse', roundId: 'r1' },
+    })
+    expect((await sessions.toolMode(stepFromSettings.id))?.id).toBe('agent-full-access')
+    expect(newSessionCalls.at(-1)).toEqual({ agentId: 'codex', fullAccess: true })
+    expect(optionsStore.rememberedOf('codex')).toEqual({})
+    expect(optionsStore.get('codex')?.config.find((o) => o.id === 'mode')?.value).toBe('agent')
+
+    // 2. A child session spawned from that Full-access workflow step via start_session also inherits
+    // Full access across both Codex and Claude Code.
+    const childCodex = await sessions.startFromTool(stepFromSettings.id, {
+      prompt: 'Inspect page',
+      agentId: 'codex',
+      options: {},
+      report: true,
+    })
+    expect((await sessions.toolMode(childCodex))?.id).toBe('agent-full-access')
+    expect(newSessionCalls.at(-1)).toEqual({ agentId: 'codex', fullAccess: true })
+
+    const childClaude = await sessions.startFromTool(stepFromSettings.id, {
+      prompt: 'Review patch',
+      agentId: 'claude-code',
+      options: {},
+      report: true,
+    })
+    expect((await sessions.toolMode(childClaude))?.id).toBe('bypassPermissions')
+    expect(newSessionCalls.at(-1)).toEqual({ agentId: 'claude-code', fullAccess: true })
+
+    // 3. Ranked parent policy (accept-edits) takes precedence over Settings startModes (Full access).
+    const stepNarrowed = await sessions.createStep({
+      agentId: 'codex',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: {
+        source: 'inherited',
+        level: 'accept-edits',
+        agentId: 'claude-code',
+        mode: 'acceptEdits',
+      },
+      prompt: 'Edit carefully',
+      title: 'Task - Edit',
+      task: { taskId: 't-4994-2', stepId: 'edit', roundId: 'r1' },
+    })
+    expect((await sessions.toolMode(stepNarrowed.id))?.id).toBe('workspace-write')
+    expect(newSessionCalls.at(-1)?.fullAccess).toBeUndefined()
+
+    // 4. Unranked parent policy stepping onto ranked Codex falls back to Settings startModes.
+    const stepFromUnranked = await sessions.createStep({
+      agentId: 'codex',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: {
+        source: 'inherited',
+        level: null,
+        agentId: 'opencode',
+        mode: 'build',
+      },
+      prompt: 'Run browser check',
+      title: 'Task - Check',
+      task: { taskId: 't-4994-3', stepId: 'check', roundId: 'r1' },
+    })
+    expect((await sessions.toolMode(stepFromUnranked.id))?.id).toBe('agent-full-access')
+    expect(newSessionCalls.at(-1)).toEqual({ agentId: 'codex', fullAccess: true })
+
+    // 5. workflowPermission recovers persisted record.config on closed sessions even with cold
+    // optionsStore cache and missing stored thread head.
+    const mainCodex = await sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      options: { mode: 'agent-full-access' },
+    })
+    sessions.shutdown()
+    await sessions.flush()
+    const coldOptions = new AgentOptionsStore({
+      file: agentOptionsFile(path.join(dir, 'cold-opts'), log),
+      changed: () => {},
+    })
+    await coldOptions.load()
+    const { sessions: coldReloaded } = manager(
+      {},
+      {
+        settings: { startModes: {} },
+        agents,
+        options: coldOptions,
+        threads: { load: async () => null, write: async () => {}, putOrigin: async () => {} },
+      },
+    )
+    await coldReloaded.load()
+    expect(await coldReloaded.workflowPermission(mainCodex.id)).toEqual({
+      source: 'inherited',
+      level: 'full-access',
+      agentId: 'codex',
+      mode: 'agent-full-access',
+    })
+    await optionsStore.flush()
+    await coldOptions.flush()
+  })
+
   it('persists session-scoped Always allow on Kettu-gated Pi workflow steps across pending requests and revivals, while still guarding destructive calls', async () => {
     const repo = path.join(dir, 'repo-pi-allow')
     await mkdir(repo, { recursive: true })
@@ -13600,7 +17945,7 @@ describe('workflow step permissions and session-scoped always-allow (#3312)', ()
       signedIn: () => {},
       authRequired: () => {},
       offersFullAccess: () => true,
-      status: () => ({ capabilities: null, limits: [] }),
+      status: () => ({ capabilities: { prompt: {} }, limits: [] }),
       runtime: () => ({
         agentId: 'pi',
         init: { capabilities: { resumeSession: true, closeSession: true } },
@@ -13734,6 +18079,363 @@ describe('workflow step permissions and session-scoped always-allow (#3312)', ()
         new AbortController().signal,
       ),
     ).toEqual({ optionId: 'allow-once' })
+  })
+
+  it('enforces unified 4-tier workflow permission policies across harnesses, reloads, manual overrides, surfaces, and cross-harness sub-session aliases', async () => {
+    const repo = path.join(dir, 'repo-unified-wf-perm')
+    await mkdir(repo, { recursive: true })
+    let seq = 0
+    const configs = new Map<string, ConfigOption[]>()
+    const targets = new Map<string, SessionTarget>()
+    const resumeCalls: { agentId: string; sessionId: string; fullAccess?: boolean }[] = []
+
+    const connectionFor = (agentId: 'claude-code' | 'codex' | 'opencode') => ({
+      newSession: vi.fn(async (_cwd: string, opts?: SessionOptions) => {
+        const sessionId = `${agentId}-${++seq}`
+        const config: ConfigOption[] =
+          agentId === 'opencode'
+            ? [
+                {
+                  id: 'mode',
+                  name: 'Mode',
+                  category: 'mode',
+                  type: 'select',
+                  value: 'build',
+                  choices: [{ value: 'build', name: 'Build' }],
+                },
+              ]
+            : [
+                agentId === 'claude-code'
+                  ? makeClaudeMode(opts?.fullAccess ? 'bypassPermissions' : 'default')
+                  : makeCodexMode(opts?.fullAccess ? 'agent-full-access' : 'agent'),
+              ]
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      }),
+      resumeSession: vi.fn(async (sessionId: string, _cwd: string, opts?: SessionOptions) => {
+        resumeCalls.push({ agentId, sessionId, fullAccess: opts?.fullAccess })
+        const config =
+          configs.get(sessionId) ??
+          (agentId === 'opencode'
+            ? [
+                {
+                  id: 'mode',
+                  name: 'Mode',
+                  category: 'mode',
+                  type: 'select',
+                  value: 'build',
+                  choices: [{ value: 'build', name: 'Build' }],
+                },
+              ]
+            : [
+                agentId === 'claude-code'
+                  ? makeClaudeMode(opts?.fullAccess ? 'bypassPermissions' : 'default')
+                  : makeCodexMode(opts?.fullAccess ? 'agent-full-access' : 'agent'),
+              ])
+        configs.set(sessionId, config)
+        return { sessionId, config }
+      }),
+      setConfigOption: vi.fn(async (sessionId: string, optionId: string, value: string) => {
+        const next = (configs.get(sessionId) ?? []).map((o) =>
+          o.id === optionId ? { ...o, value } : o,
+        )
+        configs.set(sessionId, next)
+        return next
+      }),
+      prompt: vi.fn(() => new Promise(() => {})),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      reopen: () => {},
+      register: (sessionId: string, target: SessionTarget) => {
+        targets.set(sessionId, target)
+      },
+      unregister: (sessionId: string) => {
+        targets.delete(sessionId)
+      },
+      isClosed: false,
+    })
+
+    const connections = {
+      'claude-code': connectionFor('claude-code'),
+      codex: connectionFor('codex'),
+      opencode: connectionFor('opencode'),
+    }
+    const agents = {
+      has: (id: string) => id === 'claude-code' || id === 'codex' || id === 'opencode',
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: (id: string) =>
+        id === 'codex' ? 'Codex' : id === 'opencode' ? 'OpenCode' : 'Claude Code',
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => true,
+      status: () => ({ capabilities: null, limits: [] }),
+      runtime: (id: 'claude-code' | 'codex' | 'opencode') => ({
+        agentId: id,
+        init: { capabilities: { resumeSession: true, closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+      ensureReady: async (id: 'claude-code' | 'codex' | 'opencode') => ({
+        agentId: id,
+        init: { capabilities: { resumeSession: true, closeSession: true, deleteSession: true } },
+        connection: connections[id],
+      }),
+    }
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    await optionsStore.load()
+
+    const storedThreads = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      write: async (id, change) => {
+        const prev = storedThreads.get(id)
+        const session = change.session ?? prev?.session
+        if (!session) return
+        storedThreads.set(id, {
+          head: structuredClone(change.head),
+          session: structuredClone(session),
+          entries: structuredClone(change.entries),
+          setAside: structuredClone(change.setAside ?? prev?.setAside ?? []),
+        })
+      },
+      load: async (id) => structuredClone(storedThreads.get(id) ?? null),
+      putOrigin: async () => undefined,
+    }
+
+    const { sessions } = manager({}, { agents, options: optionsStore, threads })
+    await sessions.load()
+
+    // 1. 'ask' policy prompts on edits & commands (never silently auto-approved by legacy STEP_SCOPE).
+    const askStep = await sessions.createStep({
+      agentId: 'opencode',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'ask' },
+      prompt: 'Ask before actions',
+      title: 'Task · Ask',
+      task: { taskId: 't-u-1', stepId: 'ask', roundId: 'r1' },
+    })
+    const askTarget = targets.get((await sessions.open(askStep.id)).session.acpSessionId!)!
+    const askPending = askTarget.requestPermission(
+      toolRequest('ask-cmd', { toolKind: 'execute' }),
+      new AbortController().signal,
+    )
+    const askSnap = await sessions.snapshot(askStep.id)
+    const askEntry = askSnap?.entries.find((e) => e.id === 'ask-cmd')
+    expect(askEntry?.kind === 'tool' && askEntry.permission !== null).toBe(true)
+    if (askEntry?.kind !== 'tool' || !askEntry.permission) throw new Error('Expected ask prompt')
+    await sessions.respond(askStep.id, askEntry.permission.requestId, { optionId: 'reject' })
+    expect(await askPending).toEqual({ optionId: 'reject' })
+
+    // 2. 'accept-edits' on unranked harness allows non-risky in-workspace edits, prompts on commands.
+    const editStep = await sessions.createStep({
+      agentId: 'opencode',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'accept-edits' },
+      prompt: 'Edit only',
+      title: 'Task · Edit',
+      task: { taskId: 't-u-2', stepId: 'edit', roundId: 'r1' },
+    })
+    const editTarget = targets.get((await sessions.open(editStep.id)).session.acpSessionId!)!
+    expect(
+      await editTarget.requestPermission(
+        toolRequest('edit-ok', {
+          toolKind: 'edit',
+          locations: [{ path: path.join(repo, 'src/app.ts') }],
+        }),
+        new AbortController().signal,
+      ),
+    ).toEqual({ optionId: 'allow-once' })
+    const editCmdPending = editTarget.requestPermission(
+      toolRequest('edit-cmd', { toolKind: 'execute' }),
+      new AbortController().signal,
+    )
+    const editCmdSnap = await sessions.snapshot(editStep.id)
+    const editCmdEntry = editCmdSnap?.entries.find((e) => e.id === 'edit-cmd')
+    expect(editCmdEntry?.kind === 'tool' && editCmdEntry.permission !== null).toBe(true)
+    if (editCmdEntry?.kind !== 'tool' || !editCmdEntry.permission) {
+      throw new Error('Expected execute prompt under accept-edits')
+    }
+    await sessions.respond(editStep.id, editCmdEntry.permission.requestId, { optionId: 'reject' })
+    expect(await editCmdPending).toEqual({ optionId: 'reject' })
+
+    // 3. 'auto' on unranked harness allows non-risky in-workspace commands, prompts on destructive.
+    const autoStep = await sessions.createStep({
+      agentId: 'opencode',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'auto' },
+      prompt: 'Run tests',
+      title: 'Task · Auto',
+      task: { taskId: 't-u-3', stepId: 'auto', roundId: 'r1' },
+    })
+    const autoTarget = targets.get((await sessions.open(autoStep.id)).session.acpSessionId!)!
+    expect(
+      await autoTarget.requestPermission(
+        toolRequest('auto-cmd', { toolKind: 'execute', rawInput: 'pnpm test' }),
+        new AbortController().signal,
+      ),
+    ).toEqual({ optionId: 'allow-once' })
+    const autoDestPending = autoTarget.requestPermission(
+      toolRequest('auto-dest', { toolKind: 'execute', risk: 'destructive' }),
+      new AbortController().signal,
+    )
+    const autoDestSnap = await sessions.snapshot(autoStep.id)
+    const autoDestEntry = autoDestSnap?.entries.find((e) => e.id === 'auto-dest')
+    expect(autoDestEntry?.kind === 'tool' && autoDestEntry.permission !== null).toBe(true)
+    if (autoDestEntry?.kind !== 'tool' || !autoDestEntry.permission) {
+      throw new Error('Expected destructive prompt under auto')
+    }
+    await sessions.respond(autoStep.id, autoDestEntry.permission.requestId, { optionId: 'reject' })
+    expect(await autoDestPending).toEqual({ optionId: 'reject' })
+
+    // 4. 'full-access' on unranked OpenCode auto-approves plain tools (even MCP/external/risky),
+    //    grants full surface/SSH access, AND still prompts on plan approvals.
+    const fullOpenCode = await sessions.createStep({
+      agentId: 'opencode',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'full-access' },
+      prompt: 'Overnight automation',
+      title: 'Task · Full OpenCode',
+      task: { taskId: 't-u-4', stepId: 'ship', roundId: 'r1' },
+    })
+    const fullOcTarget = targets.get((await sessions.open(fullOpenCode.id)).session.acpSessionId!)!
+    expect(sessions.surfaceAccessOf(fullOpenCode.id)).toEqual({ fullAccess: true, planning: false })
+    expect(sessions.sshSessionMode(fullOpenCode.id).mode).toBe('full_access')
+    expect(
+      await fullOcTarget.requestPermission(
+        toolRequest('full-mcp', { toolKind: 'other', risk: 'risky' }),
+        new AbortController().signal,
+      ),
+    ).toEqual({ optionId: 'allow-once' })
+    const planReq = {
+      ...toolRequest('full-plan', { toolKind: 'other' }),
+      plan: '1. Do stuff',
+    }
+    const planPending = fullOcTarget.requestPermission(planReq, new AbortController().signal)
+    const planSnap = await sessions.snapshot(fullOpenCode.id)
+    const planEntry = planSnap?.entries.find((e) => e.id === 'full-plan')
+    expect(planEntry?.kind === 'tool' && planEntry.permission !== null).toBe(true)
+    if (planEntry?.kind !== 'tool' || !planEntry.permission) {
+      throw new Error('Expected plan approval prompt even in full-access')
+    }
+    await sessions.respond(fullOpenCode.id, planEntry.permission.requestId, { optionId: 'reject' })
+    expect(await planPending).toEqual({ optionId: 'reject' })
+
+    // 5. Full-access workflow step on Claude -> user manually downgrades mode to 'default' ->
+    //    taskPermission updates so subsequent requests prompt, AND full-access parent spawning
+    //    cross-harness 'auto' child on Codex via startFromTool translates 'auto' -> 'agent'.
+    const fullClaude = await sessions.createStep({
+      agentId: 'claude-code',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'full-access' },
+      prompt: 'Ship with Claude',
+      title: 'Task · Full Claude',
+      task: { taskId: 't-u-5', stepId: 'claude', roundId: 'r1' },
+    })
+    const narrowedChildId = await sessions.startFromTool(fullClaude.id, {
+      prompt: 'Narrowed auto sub-session',
+      agentId: 'codex',
+      mode: 'auto',
+      options: {},
+      report: true,
+    })
+    expect((await sessions.toolMode(narrowedChildId))?.id).toBe('agent')
+
+    await sessions.setConfigOption(fullClaude.id, 'mode', 'default')
+    const fullClaudeTarget = targets.get(
+      (await sessions.open(fullClaude.id)).session.acpSessionId!,
+    )!
+    const downgradedPending = fullClaudeTarget.requestPermission(
+      toolRequest('after-downgrade', { toolKind: 'execute' }),
+      new AbortController().signal,
+    )
+    const downgradedSnap = await sessions.snapshot(fullClaude.id)
+    const downgradedEntry = downgradedSnap?.entries.find((e) => e.id === 'after-downgrade')
+    expect(downgradedEntry?.kind === 'tool' && downgradedEntry.permission !== null).toBe(true)
+    if (downgradedEntry?.kind !== 'tool' || !downgradedEntry.permission) {
+      throw new Error('Expected prompt after manual downgrade from full-access to default')
+    }
+    await sessions.respond(fullClaude.id, downgradedEntry.permission.requestId, {
+      optionId: 'reject',
+    })
+    expect(await downgradedPending).toEqual({ optionId: 'reject' })
+
+    // 6. Remote-dispatched session with permissionMode does not pollute remembered mode and
+    //    preserves full-access enforcement on unranked harnesses.
+    const rememberedBefore = { ...optionsStore.rememberedOf('codex') }
+    const remoteStep = await sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      options: { mode: 'agent-full-access' },
+      permissionMode: 'full-access',
+      remoteStartedBy: { hostId: 'host-other', hostName: 'Studio', sessionId: 'parent-1' },
+    })
+    expect((await sessions.toolMode(remoteStep.id))?.id).toBe('agent-full-access')
+    expect(optionsStore.rememberedOf('codex')).toEqual(rememberedBefore)
+
+    // 7. workflowDefaultPermission falls back to remembered non-plan mode when startModes is unset.
+    await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      options: { mode: 'auto' },
+    })
+    expect(sessions.workflowDefaultPermission('claude-code')).toEqual({
+      source: 'inherited',
+      level: 'auto',
+      agentId: 'claude-code',
+      mode: 'auto',
+    })
+
+    // 8. Reloading restores persisted permissionPolicy and resumes full-access cleanly.
+    const fullClaude2 = await sessions.createStep({
+      agentId: 'claude-code',
+      projectPath: repo,
+      worktree: null,
+      prepare: false,
+      options: {},
+      permission: { source: 'explicit', level: 'full-access' },
+      prompt: 'Persist full-access across reload',
+      title: 'Task · Reload Full',
+      task: { taskId: 't-u-6', stepId: 'reload', roundId: 'r1' },
+    })
+    const fullOcId = fullOpenCode.id
+    const fullClaude2Id = fullClaude2.id
+    sessions.shutdown()
+    await sessions.flush()
+    targets.clear()
+    resumeCalls.length = 0
+
+    const { sessions: reloaded2 } = manager({}, { agents, options: optionsStore, threads })
+    await reloaded2.load()
+    // Cold surfaceAccessOf and sshSessionMode still honor persisted permissionPolicy.
+    expect(reloaded2.surfaceAccessOf(fullOcId)).toEqual({ fullAccess: true, planning: false })
+    expect(reloaded2.sshSessionMode(fullOcId).mode).toBe('full_access')
+
+    // Reviving the closed full-access Claude step resumes with fullAccess: true.
+    await reloaded2.sendFromKettu(fullClaude2Id, 'Continue after reload')
+    await vi.waitFor(() => {
+      expect(resumeCalls.some((c) => c.agentId === 'claude-code' && c.fullAccess === true)).toBe(
+        true,
+      )
+    })
+    await optionsStore.flush()
   })
 
   it('upgrades ranked-harness session mode on Always allow without remembering globally, and falls back truthfully when mode switch fails', async () => {
@@ -15097,6 +19799,238 @@ describe('listImportable cwd filtering (#4047) and Pi outside JSONL replay (#409
     }
   })
 
+  it('matches Windows Antigravity URL-pathname cwd in current-project and all-folders import (#4987)', async () => {
+    const project =
+      'D:\\projects\\datago-frontend-repository-v2\\apps\\datago-twin-isotope-separation'
+    const cjkProject = 'D:\\projects\\my app\\中文'
+    const agents = {
+      name: () => 'Google Antigravity',
+      ensureReady: async () => ({
+        init: { capabilities: { listSessions: true, listAllSessions: true } },
+        connection: {
+          listSessions: async () => ({
+            sessions: [
+              {
+                sessionId: 'agy-current-encoded',
+                title: 'Encoded Windows cwd',
+                updatedAt: '2026-12-10T01:00:00.000Z',
+                cwd: '/d%3A/projects/datago-frontend-repository-v2/apps/datago-twin-isotope-separation',
+              },
+              {
+                sessionId: 'agy-current-plain',
+                title: 'Leading slash Windows cwd',
+                updatedAt: '2026-12-10T02:00:00.000Z',
+                cwd: '/D:/projects/datago-frontend-repository-v2/apps/datago-twin-isotope-separation',
+              },
+              {
+                sessionId: 'agy-current-uri',
+                title: 'File URI Windows cwd',
+                updatedAt: '2026-12-10T03:00:00.000Z',
+                cwd: 'file:///d%3A/projects/datago-frontend-repository-v2/apps/datago-twin-isotope-separation',
+              },
+              {
+                sessionId: 'agy-other-cjk',
+                title: 'Other CJK folder',
+                updatedAt: '2026-12-10T04:00:00.000Z',
+                cwd: '/d%3A/projects/my%20app/%E4%B8%AD%E6%96%87',
+              },
+            ],
+            nextCursor: null,
+          }),
+        },
+      }),
+    }
+
+    const { sessions } = manager(
+      { resolveDirectory: async (value: string) => value },
+      { platform: 'win32', agents },
+    )
+    try {
+      const current = await sessions.listImportable('antigravity', project, null, false)
+      expect(current.sessions.map((s) => ({ id: s.acpSessionId, cwd: s.cwd }))).toEqual([
+        { id: 'agy-current-encoded', cwd: project },
+        { id: 'agy-current-plain', cwd: project },
+        { id: 'agy-current-uri', cwd: project },
+      ])
+
+      const all = await sessions.listImportable('antigravity', project, null, true)
+      expect(all.sessions.map((s) => ({ id: s.acpSessionId, cwd: s.cwd }))).toEqual([
+        { id: 'agy-current-encoded', cwd: project },
+        { id: 'agy-current-plain', cwd: project },
+        { id: 'agy-current-uri', cwd: project },
+        { id: 'agy-other-cjk', cwd: cjkProject },
+      ])
+
+      const cjk = await sessions.listImportable('antigravity', cjkProject, null, false)
+      expect(cjk.sessions.map((s) => ({ id: s.acpSessionId, cwd: s.cwd }))).toEqual([
+        { id: 'agy-other-cjk', cwd: cjkProject },
+      ])
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('lists, imports, and loads Antigravity Desktop sessions across AGY_APP_DATA_DIRS without -32002 (#4986)', async () => {
+    const repo = path.join(dir, 'repo-agy-desktop-current')
+    const other = path.join(dir, 'repo-agy-desktop-other')
+    const agyHome = path.join(dir, 'agy-home-4986')
+    await mkdir(repo, { recursive: true })
+    await mkdir(other, { recursive: true })
+    await mkdir(path.join(agyHome, '.gemini', 'antigravity-cli', 'conversations'), {
+      recursive: true,
+    })
+    await mkdir(path.join(agyHome, '.gemini', 'antigravity', 'conversations'), { recursive: true })
+    await writeFile(
+      path.join(agyHome, '.gemini', 'antigravity-cli', 'conversations', 'cli-cur.db'),
+      'trajectory',
+    )
+    await writeFile(
+      path.join(agyHome, '.gemini', 'antigravity', 'conversations', 'desk-cur.db'),
+      'trajectory',
+    )
+    await writeFile(
+      path.join(agyHome, '.gemini', 'antigravity', 'conversations', 'desk-other.db'),
+      'trajectory',
+    )
+
+    const probedStores: string[] = []
+    const loadedStores: Array<{ sessionId: string; store: string }> = []
+    const storeOf = (meta: unknown): string =>
+      (
+        (meta as Record<string, unknown> | undefined)?.['sh.kettu/session-args'] as
+          Record<string, string> | undefined
+      )?.['--app-data-dir'] ?? 'antigravity-cli'
+
+    // Mimics agy 1.5.27: session/list hides other stores and session/load rejects wrong store with -32002.
+    const app = agent({ name: 'agy-1.5.27-import' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.27' },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { list: {}, load: {}, resume: {} },
+        },
+        authMethods: [],
+        _meta: { 'sh.kettu/session-args': ['--app-data-dir'] },
+      }))
+      .onRequest(methods.agent.session.list, ({ params }) => {
+        const store = storeOf(params._meta)
+        probedStores.push(store)
+        if (store === 'antigravity') {
+          return {
+            sessions: [
+              {
+                sessionId: 'desk-cur',
+                title: 'Desktop current project',
+                updatedAt: '2026-12-10T12:00:00.000Z',
+                cwd: repo,
+              },
+              {
+                sessionId: 'desk-other',
+                title: 'Desktop other project',
+                updatedAt: '2026-12-10T11:00:00.000Z',
+                cwd: other,
+              },
+            ],
+            nextCursor: null,
+          }
+        }
+        return {
+          sessions: [
+            {
+              sessionId: 'cli-cur',
+              title: 'CLI current project',
+              updatedAt: '2026-12-10T10:00:00.000Z',
+              cwd: repo,
+            },
+          ],
+          nextCursor: null,
+        }
+      })
+      .onRequest(methods.agent.session.load, async ({ params, client }) => {
+        const store = storeOf(params._meta)
+        loadedStores.push({ sessionId: params.sessionId, store })
+        const expected = params.sessionId.startsWith('desk-') ? 'antigravity' : 'antigravity-cli'
+        if (store !== expected) {
+          throw new RequestError(-32002, 'Resource not found')
+        }
+        await client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: 'hello from desktop' },
+          },
+        })
+        await client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'replayed reply' },
+          },
+        })
+        return {}
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      home: agyHome,
+    })
+    const init = await connection.initialize('1.0.0')
+    const runtime = { init, connection } as unknown as AgentRuntime
+    const agents = {
+      has: () => true,
+      hasContext: () => false,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      name: () => 'Google Antigravity',
+      status: () => ({ state: 'ready', capabilities: init.capabilities, limits: [] }),
+      ensureReady: async () => runtime,
+      runtime: () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+
+    const { sessions } = manager({}, { agents })
+    try {
+      const current = await sessions.listImportable('antigravity', repo, null, false)
+      expect(current.sessions.map((s) => s.acpSessionId)).toEqual(['desk-cur', 'cli-cur'])
+
+      const all = await sessions.listImportable('antigravity', repo, null, true)
+      expect(all.sessions.map((s) => s.acpSessionId)).toEqual(['desk-cur', 'desk-other', 'cli-cur'])
+      // Absent antigravity-ide and antigravity-idea stores are never probed.
+      expect(new Set(probedStores)).toEqual(new Set(['antigravity-cli', 'antigravity']))
+
+      const imported = await sessions.importSession({
+        agentId: 'antigravity',
+        projectPath: repo,
+        acpSessionId: 'desk-cur',
+      })
+      const opened = await sessions.open(imported.id)
+      expect(opened.session.status).toBe('ready')
+      expect(loadedStores).toEqual([{ sessionId: 'desk-cur', store: 'antigravity' }])
+      const texts = opened.entries.map((entry) =>
+        entry.kind === 'user'
+          ? entry.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
+          : entry.kind === 'agent'
+            ? entry.markdown
+            : '',
+      )
+      expect(texts).toEqual(['hello from desktop', 'replayed reply'])
+    } finally {
+      sessions.shutdown()
+      connection.close()
+    }
+  })
+
   it('导入的 Pi 会话归档释放后若外部 CLI 追加了新条目，恢复再打开时自动重放最新 JSONL (#4097)', async () => {
     const repo = path.join(dir, 'repo-pi-outside-replay')
     await mkdir(repo, { recursive: true })
@@ -15512,6 +20446,458 @@ describe('OpenCode 项目级 skill 授权与实例切换', () => {
     } finally {
       sessions.shutdown()
       openCode.close()
+    }
+  })
+
+  it('跳过项目配置后展示未加载提示，支持列表查看、会话一键允许重载与设置页重置 (#4367)', async () => {
+    const repo = path.join(dir, 'repo-skipped-skill')
+    const allowedRepo = path.join(dir, 'repo-allowed')
+    await mkdir(path.join(repo, '.git'), { recursive: true })
+    await mkdir(path.join(repo, '.agents', 'skills', 'team-release'), { recursive: true })
+    await writeFile(
+      path.join(repo, '.agents', 'skills', 'team-release', 'SKILL.md'),
+      '---\nname: team-release\ndescription: release helper\n---\n',
+    )
+    await mkdir(path.join(allowedRepo, '.git'), { recursive: true })
+
+    const started: { env: Record<string, string | undefined>; server: FakeServer }[] = []
+    const openCode = new OpenCodeFolders(
+      {
+        def: { id: 'opencode', name: 'OpenCode' },
+        env: { PATH: '/usr/bin' },
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      } as unknown as HostedContext,
+      async (given) => {
+        const server = new FakeServer()
+        const disabled = given.env.OPENCODE_DISABLE_PROJECT_CONFIG === '1'
+        server.on('GET', /^\/api\/skill\?/, () => ({
+          data: disabled
+            ? []
+            : [{ id: 'team-release', name: 'team-release', description: 'release helper' }],
+        }))
+        started.push({ env: { ...given.env }, server })
+        const running: RunningServer = {
+          api: server.api,
+          version: '2.4.2',
+          exited: new Promise(() => {}),
+          stop: () => {},
+        }
+        return running
+      },
+    )
+    const init = await openCode.initialize('0.0.0')
+    const runtime = {
+      agentId: 'opencode' as const,
+      connection: openCode,
+      init,
+      kettu: false,
+    }
+    const agents = {
+      name: () => 'OpenCode',
+      ensureReady: async () => runtime,
+      runtime: () => runtime,
+      signedIn: () => {},
+      sessionActivityChanged: () => {},
+    }
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+    const consentEvents: Array<{ folder?: string; action?: string }> = []
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        projectHooks,
+        onProjectConfigConsentsChanged: (change) => consentEvents.push(change ?? {}),
+        folderDeclared: async (cwd) => ({
+          servers: [],
+          settings: await folderSettings('opencode', cwd, 'darwin', dir),
+          harnessServers: [],
+          harnessDigests: [],
+          turnsOff: false,
+        }),
+      },
+    )
+
+    try {
+      await sessions.load()
+      // 预置一个已允许项目，验证正常项目零提示且列表排序将已跳过排在前面。
+      const repoReal = await realpath(repo).catch(() => repo)
+      const allowedKey = await realpath(allowedRepo).catch(() => allowedRepo)
+      projectHooks.answer(allowedKey, 'digest-ok', 'use', 'opencode')
+
+      const normal = await sessions.create({ agentId: 'opencode', projectPath: allowedRepo })
+      const normalOpen = await sessions.open(normal.id)
+      expect(normalOpen.session.projectConfigSkipped ?? null).toBeNull()
+
+      const first = await sessions.create({ agentId: 'opencode', projectPath: repo })
+      const firstOpen = await sessions.open(first.id)
+      // 尚未回答时弹出授权卡片，不显示「曾跳过」轻提示。
+      expect(firstOpen.session.projectConfigSkipped ?? null).toBeNull()
+      const card = firstOpen.entries.find((entry) => entry.kind === 'project_mcp')
+      expect(card).toBeDefined()
+
+      // 用户点选跳过后：会话立即可见未加载提示，且设置页清单列出已跳过与已允许项目。
+      sessions.answerProjectMcp(first.id, card!.id, 'skip')
+      await vi.waitFor(async () => {
+        expect((await sessions.snapshot(first.id)).session.projectConfigSkipped?.settings).toBe(
+          true,
+        )
+      })
+      expect(consentEvents.at(-1)?.action).toBe('answer')
+
+      const consents = sessions.listProjectConfigConsents([
+        { path: repoReal, name: 'Web App' },
+        { path: allowedKey, name: 'Allowed Repo' },
+      ])
+      expect(consents.map((row) => `${row.name}:${row.status}`)).toEqual([
+        'Web App:skipped',
+        'Allowed Repo:allowed',
+      ])
+
+      // 在同目录再新建会话：不会重复弹卡片，直接给出未加载轻提示；点击「允许并重新加载」后恢复加载技能。
+      const second = await sessions.create({ agentId: 'opencode', projectPath: repo })
+      const secondOpen = await sessions.open(second.id)
+      expect(secondOpen.entries.some((entry) => entry.kind === 'project_mcp')).toBe(false)
+      expect(secondOpen.session.projectConfigSkipped?.settings).toBe(true)
+      expect(secondOpen.session.commands.some((command) => command.name === 'team-release')).toBe(
+        false,
+      )
+
+      const reloadResult = await sessions.allowSessionProjectConfig(second.id)
+      expect(reloadResult).toEqual({ reloaded: true })
+      const reloadedSecond = await sessions.snapshot(second.id)
+      expect(reloadedSecond.session.projectConfigSkipped ?? null).toBeNull()
+      expect(
+        reloadedSecond.session.commands.some((command) => command.name === 'team-release'),
+      ).toBe(true)
+      expect(started.some((item) => item.env.OPENCODE_DISABLE_PROJECT_CONFIG === undefined)).toBe(
+        true,
+      )
+      expect(consentEvents.at(-1)?.action).toBe('allow')
+
+      // 设置页重置授权后：记录移除，再次打开新会话重新弹出授权卡片。
+      const repoRow = sessions
+        .listProjectConfigConsents([{ path: repoReal, name: 'Web App' }])
+        .find((row) => row.name === 'Web App')
+      expect(repoRow?.status).toBe('allowed')
+      sessions.resetProjectConfigFolder(repoRow!.folder)
+      expect(consentEvents.at(-1)?.action).toBe('reset')
+      expect(
+        sessions
+          .listProjectConfigConsents([{ path: repoReal, name: 'Web App' }])
+          .some((row) => row.name === 'Web App'),
+      ).toBe(false)
+
+      const third = await sessions.create({ agentId: 'opencode', projectPath: repo })
+      const thirdOpen = await sessions.open(third.id)
+      expect(thirdOpen.entries.some((entry) => entry.kind === 'project_mcp')).toBe(true)
+      expect(thirdOpen.session.projectConfigSkipped ?? null).toBeNull()
+    } finally {
+      sessions.shutdown()
+      openCode.close()
+    }
+  })
+
+  it('inspects project .mcp.json servers without secrets and tracks #4367 consent state (#4418)', async () => {
+    const repo = path.join(dir, 'mcp-project')
+    await mkdir(repo, { recursive: true })
+    await writeFile(
+      path.join(repo, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          'playwright-local': {
+            command: 'npx',
+            args: ['-y', '@playwright/mcp'],
+            env: { API_TOKEN: 'sk-top-secret-value' },
+          },
+        },
+      }),
+    )
+
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const projectHooks = new ProjectHooksAnswers(projectHooksFile(dir, log))
+    const { sessions } = manager({}, { projectMcp, projectHooks })
+
+    try {
+      await sessions.load()
+      const pending = await sessions.inspectProjectMcp(repo)
+      expect(pending.consentStatus).toBeNull()
+      expect(pending.declared).toHaveLength(1)
+      expect(pending.declared[0]).toEqual({
+        name: 'playwright-local',
+        target: 'npx -y @playwright/mcp',
+        files: ['.mcp.json'],
+        filePath: path.join(path.resolve(repo), '.mcp.json'),
+        consent: 'pending',
+      })
+      // Secret values from `.mcp.json` must never leak into the inspect result.
+      expect(JSON.stringify(pending)).not.toContain('sk-top-secret-value')
+
+      // Mark the server skipped, then flip via `#4367` allowProjectConfigFolder, then reset.
+      const scanned = await folderServers(repo, process.platform === 'win32' ? 'win32' : 'darwin')
+      projectMcp.answer(pending.folder, scanned, 'skip')
+      const skipped = await sessions.inspectProjectMcp(repo)
+      expect(skipped.consentStatus).toBe('skipped')
+      expect(skipped.declared[0]?.consent).toBe('skipped')
+
+      sessions.allowProjectConfigFolder(pending.folder)
+      const allowed = await sessions.inspectProjectMcp(repo)
+      expect(allowed.consentStatus).toBe('allowed')
+      expect(allowed.declared[0]?.consent).toBe('allowed')
+
+      sessions.resetProjectConfigFolder(pending.folder)
+      const reset = await sessions.inspectProjectMcp(repo)
+      expect(reset.consentStatus).toBeNull()
+      expect(reset.declared[0]?.consent).toBe('pending')
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('trusts a Gemini CLI folder, reattaches as trusted, and retries switching permission mode', async () => {
+    const repo = path.join(dir, 'dmp')
+    await mkdir(repo, { recursive: true })
+    let trusted = false
+    const trustCalls: string[] = []
+    const seenProjectTrusted: boolean[] = []
+    let modeValue = 'default'
+    let currentTrusted = false
+
+    const modeOption = () => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode' as const,
+      type: 'select' as const,
+      value: modeValue,
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'autoEdit', name: 'Auto Edit' },
+        { value: 'yolo', name: 'YOLO' },
+      ],
+    })
+
+    const connection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      close: () => {},
+      initialize: async () => ({ capabilities: { loadSession: true } }),
+      authenticate: async () => {},
+      logout: async () => {},
+      register: () => {},
+      unregister: () => {},
+      rootOf: (id: string) => id,
+      reopen: () => {},
+      listSessions: async () => ({ sessions: [], nextCursor: null }),
+      newSession: async (_cwd: string, options?: { projectTrusted?: boolean }) => {
+        currentTrusted = options?.projectTrusted === true
+        seenProjectTrusted.push(currentTrusted)
+        return {
+          sessionId: `gem-${seenProjectTrusted.length}`,
+          config: [modeOption()],
+          commands: [],
+        }
+      },
+      loadSession: async (_sid: string, _cwd: string, options?: { projectTrusted?: boolean }) => {
+        currentTrusted = options?.projectTrusted === true
+        seenProjectTrusted.push(currentTrusted)
+        return { config: [modeOption()], commands: [] }
+      },
+      resumeSession: async () => ({ config: [modeOption()], commands: [] }),
+      forkSession: async () => ({ sessionId: 'gem-fork', config: [modeOption()], commands: [] }),
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      removeHidden: async () => {},
+      prompt: async () => ({ stopReason: 'end_turn' as const }),
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async (_sid: string, optionId: string, value: string | boolean) => {
+        if (optionId === 'mode' && value !== 'default' && !currentTrusted) {
+          throw new Error('Cannot enable privileged approval modes in an untrusted folder.')
+        }
+        modeValue = String(value)
+        return [modeOption()]
+      },
+    }
+    const runtime = {
+      agentId: 'gemini' as const,
+      connection,
+      init: {
+        capabilities: {
+          loadSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      kettu: false,
+    }
+    const agents = {
+      name: () => 'Gemini CLI',
+      ensureReady: async () => runtime,
+      runtime: () => runtime,
+      signedIn: () => {},
+      sessionActivityChanged: () => {},
+    }
+
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        folderDeclared: async () => ({
+          servers: [],
+          settings: null,
+          harnessServers: [],
+          harnessDigests: [],
+          turnsOff: true,
+          ownTrust: trusted,
+        }),
+        trustGeminiFolder: async (_agentId, cwd) => {
+          trusted = true
+          trustCalls.push(cwd)
+          return cwd
+        },
+      },
+    )
+
+    try {
+      await sessions.load()
+      const created = await sessions.create({ agentId: 'gemini', projectPath: repo })
+      await sessions.open(created.id)
+      expect(seenProjectTrusted).toEqual([false])
+
+      await expect(sessions.setConfigOption(created.id, 'mode', 'yolo')).rejects.toThrow(
+        'Cannot enable privileged approval modes in an untrusted folder.',
+      )
+
+      const result = await sessions.trustGeminiFolder(created.id, {
+        optionId: 'mode',
+        value: 'yolo',
+      })
+      expect(result).toEqual({ folder: repo, reloaded: true, modeApplied: true })
+      expect(trustCalls).toEqual([repo])
+      expect(seenProjectTrusted).toEqual([false, true])
+      expect(modeValue).toBe('yolo')
+      const snap = await sessions.snapshot(created.id)
+      expect(snap.session.config.find((item) => item.id === 'mode')?.value).toBe('yolo')
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('queues Gemini folder reload when trusting mid-turn and rejects non-Gemini sessions', async () => {
+    const repo = path.join(dir, 'dmp-busy')
+    await mkdir(repo, { recursive: true })
+    let releasePrompt!: () => void
+    let markStarted!: () => void
+    const startedPromise = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    let trusted = false
+
+    const connection = {
+      closed: new Promise<void>(() => {}),
+      isClosed: false,
+      hiddenSessions: false,
+      unpromptedSessions: false,
+      close: () => {},
+      initialize: async () => ({ capabilities: { loadSession: true } }),
+      authenticate: async () => {},
+      logout: async () => {},
+      register: () => {},
+      unregister: () => {},
+      rootOf: (id: string) => id,
+      reopen: () => {},
+      listSessions: async () => ({ sessions: [], nextCursor: null }),
+      newSession: async () => ({ sessionId: 'gem-busy', config: [], commands: [] }),
+      loadSession: async () => ({ config: [], commands: [] }),
+      resumeSession: async () => ({ config: [], commands: [] }),
+      forkSession: async () => ({ sessionId: 'gem-fork', config: [], commands: [] }),
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      removeHidden: async () => {},
+      prompt: async () => {
+        markStarted()
+        await new Promise<void>((resolve) => {
+          releasePrompt = resolve
+        })
+        return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+      },
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+    }
+    const runtime = {
+      agentId: 'gemini' as const,
+      connection,
+      init: {
+        capabilities: {
+          loadSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      kettu: false,
+    }
+    const agents = {
+      name: () => 'Gemini CLI',
+      ensureReady: async () => runtime,
+      runtime: (id: string) => (id === 'gemini' ? runtime : null),
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      signedIn: () => {},
+      sessionActivityChanged: () => {},
+    }
+
+    const projectMcp = new ProjectMcpAnswers(projectMcpFile(dir, log))
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        projectMcp,
+        folderDeclared: async () => ({
+          servers: [],
+          settings: null,
+          harnessServers: [],
+          harnessDigests: [],
+          turnsOff: true,
+          ownTrust: trusted,
+        }),
+        trustGeminiFolder: async (_agentId, cwd) => {
+          trusted = true
+          return cwd
+        },
+      },
+    )
+
+    try {
+      await sessions.load()
+      const geminiSession = await sessions.create({ agentId: 'gemini', projectPath: repo })
+      await sessions.open(geminiSession.id)
+      const turn = sessions.prompt(geminiSession.id, [{ type: 'text', text: '111' }])
+      await startedPromise
+
+      const res = await sessions.trustGeminiFolder(geminiSession.id, {
+        optionId: 'mode',
+        value: 'yolo',
+      })
+      expect(res).toEqual({
+        folder: repo,
+        reloaded: false,
+        pending: true,
+        modeApplied: false,
+      })
+      expect(trusted).toBe(true)
+
+      releasePrompt()
+      await turn
+
+      const claudeSession = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+      await expect(sessions.trustGeminiFolder(claudeSession.id)).rejects.toThrow(
+        'Folder trust is only supported for Gemini CLI.',
+      )
+    } finally {
+      sessions.shutdown()
     }
   })
 })
@@ -16134,6 +21520,16 @@ describe('Antigravity duplicated/forked session approval & config mutations (#42
       omitNonModeOnFork?: boolean
       /** 是否模拟未发过消息的空会话尚未落盘（独立进程 fork/resume 返回 -32002）。 */
       unpersistedUntilPrompt?: boolean
+      /** 模拟上游声明的 Antigravity CLI 版本号。 */
+      version?: string
+      /** 模拟 `sessionCapabilities.fork` 声明（null 表示未声明）。 */
+      forkCapability?: Record<string, unknown> | null
+      /** 是否在每轮 prompt 时发出一条助手回复 chunk。 */
+      emitReplies?: boolean
+      /** 回复 chunk 是否携带 `messageId`（模拟未来原生消息点分叉）。 */
+      replyWithMessageId?: boolean
+      /** Reject fork requests carrying a fork point with JSON-RPC -32602. */
+      rejectForkPoint?: boolean
     } = {},
   ) {
     const repo = path.join(dir, `repo-agy-fork-${Math.random().toString(36).slice(2, 8)}`)
@@ -16206,9 +21602,13 @@ describe('Antigravity duplicated/forked session approval & config mutations (#42
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: true,
-          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+          sessionCapabilities: {
+            resume: {},
+            close: {},
+            ...(opts.forkCapability === null ? {} : { fork: opts.forkCapability ?? {} }),
+          },
         },
-        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+        agentInfo: { name: 'Antigravity ACP Server', version: opts.version ?? '1.5.25' },
         authMethods: [],
         _meta: { 'sh.kettu/session-flag': '--dangerously-skip-permissions' },
       }))
@@ -16231,6 +21631,16 @@ describe('Antigravity duplicated/forked session approval & config mutations (#42
         sent.push({ method: 'fork', params: params as unknown as Record<string, unknown> })
         if (opts.unpersistedUntilPrompt && !persisted.has(params.sessionId)) {
           throw new RequestError(-32002, `Session not found: ${params.sessionId}`)
+        }
+        if (
+          opts.rejectForkPoint &&
+          (params._meta as { jetbrains?: { air?: { fork?: unknown } } } | undefined)?.jetbrains?.air
+            ?.fork
+        ) {
+          throw new RequestError(
+            -32602,
+            'fork point message "step-1" is not a message of this agent',
+          )
         }
         const sessionId = `agy-fork-${++nextId}`
         const state: State = {
@@ -16258,6 +21668,16 @@ describe('Antigravity duplicated/forked session approval & config mutations (#42
         }
         if (opts.unpersistedUntilPrompt && !persisted.has(params.sessionId)) {
           throw new RequestError(-32002, `Session not found: ${params.sessionId}`)
+        }
+        if (
+          opts.rejectForkPoint &&
+          (params._meta as { jetbrains?: { air?: { fork?: unknown } } } | undefined)?.jetbrains?.air
+            ?.fork
+        ) {
+          throw new RequestError(
+            -32602,
+            'fork point message "step-1" is not a message of this agent',
+          )
         }
         const state: State = {
           model: 'gemini-default',
@@ -16291,13 +21711,30 @@ describe('Antigravity duplicated/forked session approval & config mutations (#42
         liveSessions.delete(sessionId)
         return {}
       })
-      .onRequest(methods.agent.session.prompt, (ctx) => {
-        const { sessionId } = ctx.params as { sessionId: string }
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        const { sessionId, prompt } = ctx.params as {
+          sessionId: string
+          prompt?: Array<{ type: string; text?: string }>
+        }
         sent.push({ method: 'prompt', params: ctx.params as Record<string, unknown> })
         if (!liveSessions.has(sessionId)) {
           throw new RequestError(-32602, `Unknown session ${sessionId}`)
         }
         persisted.add(sessionId)
+        if (opts.emitReplies) {
+          const text = (prompt ?? [])
+            .map((block) => (block.type === 'text' ? (block.text ?? '') : ''))
+            .join('')
+          const replyIndex = sent.filter((item) => item.method === 'prompt').length
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              ...(opts.replyWithMessageId ? { messageId: `agy-msg-${replyIndex}` } : {}),
+              content: { type: 'text', text: `Reply #${replyIndex}: ${text.slice(-24)}` },
+            },
+          })
+        }
         return { stopReason: 'end_turn' as const }
       })
 
@@ -16452,6 +21889,84 @@ describe('Antigravity duplicated/forked session approval & config mutations (#42
     }
   })
 
+  it('clears startedBy/remoteStartedBy when forking a derived session or detaching a Bot work session so full session tools and own rename work', async () => {
+    const fx = await setupAgyForkFixture()
+    try {
+      const parent = await fx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: fx.repo,
+        prompt: [{ type: 'text', text: 'parent turn' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(parent.id)).session.status).toBe('ready')
+      })
+
+      const derived = await fx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: fx.repo,
+        parentId: parent.id,
+        startedBy: parent.id,
+        title: 'Derived Worker',
+        prompt: [{ type: 'text', text: 'child turn' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(derived.id)).session.status).toBe('ready')
+      })
+      expect(fx.sessions.sessionInfo(derived.id)?.startedBy).toBe(parent.id)
+
+      // Forking a derived session produces a top-level user session with startedBy cleared.
+      const forked = await fx.sessions.fork(derived.id)
+      const forkedInfo = fx.sessions.sessionInfo(forked.id)
+      expect(forkedInfo?.origin).toBe('user')
+      expect(forkedInfo?.startedBy).toBeNull()
+
+      // Fork sets customTitle from source, yet rename_session on the forked own session still updates it.
+      const tools = new SessionTools({
+        info: (id: string) => fx.sessions.sessionInfo(id),
+        list: (projectPath: string) => fx.sessions.toolSessions(projectPath),
+        listAll: () => fx.sessions.allToolSessions(),
+        rename: (id: string, title: string, options?: { ownSession?: boolean }) =>
+          fx.sessions.renameByAgent(id, title, options),
+      } as unknown as SessionToolsDeps)
+      const renamed = await tools.call(
+        { sessionId: forked.id, project: fx.repo },
+        'rename_session',
+        { title: 'Forked Custom Renamed' },
+      )
+      expect(renamed.isError).toBeUndefined()
+      expect(renamed.structuredContent).toMatchObject({
+        id: forked.id,
+        title: 'Forked Custom Renamed',
+        is_you: true,
+      })
+
+      // Detaching a Bot work session clears startedBy so promoted user sessions are not restricted.
+      const botWork = await fx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: fx.repo,
+        startedBy: parent.id,
+        bot: {
+          botId: 'bot-1',
+          botName: 'Helper',
+          botHandle: 'helper',
+          role: 'work',
+          sourceKind: 'main',
+          requestId: 'req-1',
+        },
+        prompt: [{ type: 'text', text: 'bot work turn' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(botWork.id)).session.status).toBe('ready')
+      })
+      expect(fx.sessions.sessionInfo(botWork.id)?.startedBy).toBe(parent.id)
+      expect(fx.sessions.detachSession(botWork.id)).toBe(true)
+      expect(fx.sessions.sessionInfo(botWork.id)?.origin).toBe('user')
+      expect(fx.sessions.sessionInfo(botWork.id)?.startedBy).toBeNull()
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
   it('detaches to closed when both Full Access restart and rollback fail so the next approval change reattaches instead of failing with Unknown session', async () => {
     const fx = await setupAgyForkFixture({ unpersistedUntilPrompt: true })
     try {
@@ -16482,6 +21997,219 @@ describe('Antigravity duplicated/forked session approval & config mutations (#42
       expect(recovered.session.status).toBe('ready')
       expect(recovered.session.config.find((o) => o.id === 'mode')?.value).toBe('accept-edits')
       expect(fx.liveSessions.has(forkedAcpId!)).toBe(true)
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('支持 Antigravity 末尾原生分叉与较早历史消息点降级分叉，保留配置、注入截断上下文且拒绝虚假 Rewind (#4296)', async () => {
+    const fx = await setupAgyForkFixture({ emitReplies: true, unpersistedUntilPrompt: true })
+    try {
+      const source = await fx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: fx.repo,
+        options: { model: 'gemini-4-hydrogen', thought_level: 'medium' },
+        prompt: [{ type: 'text', text: 'turn one question' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+      await fx.sessions.prompt(source.id, [{ type: 'text', text: 'turn two question' }])
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+
+      const sourceSnap = await fx.sessions.snapshot(source.id)
+      const agentEntries = sourceSnap.entries.filter((entry) => entry.kind === 'agent')
+      const userEntries = sourceSnap.entries.filter((entry) => entry.kind === 'user')
+      expect(agentEntries).toHaveLength(2)
+      const [firstReply, latestReply] = agentEntries
+
+      // 1. 最新回复点分叉：直接走原生 session/fork。
+      fx.sent.length = 0
+      const latestFork = await fx.sessions.fork(source.id, latestReply!.id)
+      expect(fx.sent.map((item) => item.method)).toContain('fork')
+      const latestForkSnap = await fx.sessions.snapshot(latestFork.id)
+      expect(latestForkSnap.session.status).toBe('ready')
+      expect(latestForkSnap.entries.filter((entry) => entry.kind === 'agent')).toHaveLength(2)
+
+      // 2. 较早历史回复点分叉（无 messageId）：优雅降级为携带截断上下文的新会话，并保留源配置。
+      fx.sent.length = 0
+      const earlierFork = await fx.sessions.fork(source.id, firstReply!.id)
+      expect(fx.sent.map((item) => item.method)).not.toContain('fork')
+      const earlierSnap = await fx.sessions.snapshot(earlierFork.id)
+      expect(earlierSnap.session.status).toBe('closed')
+      expect(earlierSnap.session.acpSessionId).toBe('')
+      expect(earlierSnap.session.config.find((o) => o.id === 'model')?.value).toBe(
+        'gemini-4-hydrogen',
+      )
+      expect(earlierSnap.session.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+      expect(earlierSnap.entries.filter((entry) => entry.kind === 'user')).toHaveLength(1)
+      expect(earlierSnap.entries.filter((entry) => entry.kind === 'agent')).toHaveLength(1)
+      const notices = earlierSnap.entries.filter((entry) => entry.kind === 'notice')
+      expect(notices).toHaveLength(1)
+
+      // 3. 对尚未发送首条消息的降级分叉再次分叉：不报错且不重复堆积降级提示。
+      const secondEarlierFork = await fx.sessions.fork(earlierFork.id)
+      const secondSnap = await fx.sessions.snapshot(secondEarlierFork.id)
+      expect(secondSnap.entries.filter((entry) => entry.kind === 'notice')).toHaveLength(1)
+      expect(secondSnap.entries.filter((entry) => entry.kind === 'agent')).toHaveLength(1)
+
+      // 4. 在降级分叉发送首条消息前切换至 Full Access，走 session/new 而不触发 session/resume。
+      fx.sent.length = 0
+      await fx.sessions.setConfigOption(earlierFork.id, 'mode', AGY_FULL)
+      expect(fx.sent.map((item) => item.method)).toContain('new')
+      expect(fx.sent.map((item) => item.method)).not.toContain('resume')
+      const fullEarlierSnap = await fx.sessions.snapshot(earlierFork.id)
+      expect(fullEarlierSnap.session.config.find((o) => o.id === 'mode')?.value).toBe(AGY_FULL)
+
+      // 5. 发送新消息时携带截至分叉点的历史上下文（包含第一轮，不含第二轮，也不含降级提示 notice 本身）。
+      fx.sent.length = 0
+      await fx.sessions.prompt(earlierFork.id, [{ type: 'text', text: 'explore branch B' }])
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(earlierFork.id)).session.status).toBe('ready')
+      })
+      const promptCall = fx.sent.find((item) => item.method === 'prompt')
+      const promptBlocks = (promptCall?.params.prompt ?? []) as Array<{ text?: string }>
+      const wireText = promptBlocks.map((block) => block.text ?? '').join('\n')
+      expect(wireText).toContain('<earlier_conversation>')
+      expect(wireText).toContain('turn one question')
+      expect(wireText).not.toContain('turn two question')
+      expect(wireText).not.toContain(notices[0]!.title)
+      expect(wireText).toContain('explore branch B')
+
+      // 6. Rewind 保持清晰边界：上游尚未开放接口前严格拒绝。
+      await expect(fx.sessions.rewind(source.id, userEntries[0]!.id, [])).rejects.toThrow()
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('当上游 Antigravity 声明原生 forkAtMessage 时直接走原生带 ForkPoint 的 session/fork (#4296)', async () => {
+    const fx = await setupAgyForkFixture({
+      version: '1.6.0',
+      forkCapability: { atMessage: true },
+      emitReplies: true,
+      replyWithMessageId: true,
+    })
+    try {
+      const source = await fx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: fx.repo,
+        prompt: [{ type: 'text', text: 'first prompt' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+      await fx.sessions.prompt(source.id, [{ type: 'text', text: 'second prompt' }])
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+
+      const firstReply = (await fx.sessions.snapshot(source.id)).entries.find(
+        (entry) => entry.kind === 'agent',
+      )!
+      fx.sent.length = 0
+      const nativeFork = await fx.sessions.fork(source.id, firstReply.id)
+      const forkCall = fx.sent.find((item) => item.method === 'fork')
+      expect(forkCall).toBeDefined()
+      expect(forkCall?.params._meta).toMatchObject({
+        jetbrains: { air: { fork: { version: 1, messageId: 'agy-msg-1', messageOccurrence: 1 } } },
+      })
+      const nativeSnap = await fx.sessions.snapshot(nativeFork.id)
+      expect(nativeSnap.session.status).toBe('ready')
+      expect(nativeSnap.entries.filter((entry) => entry.kind === 'agent')).toHaveLength(1)
+      expect(nativeSnap.entries.filter((entry) => entry.kind === 'notice')).toHaveLength(0)
+    } finally {
+      await fx.cleanup()
+    }
+  })
+
+  it('uses native turn-level session/fork on agy 1.5.28 with standard fork: {} and falls back on -32602', async () => {
+    const fx = await setupAgyForkFixture({
+      version: '1.5.28',
+      forkCapability: {},
+      emitReplies: true,
+      replyWithMessageId: true,
+    })
+    try {
+      const source = await fx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: fx.repo,
+        prompt: [{ type: 'text', text: 'first prompt' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+      await fx.sessions.prompt(source.id, [{ type: 'text', text: 'second prompt' }])
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+
+      const firstReply = (await fx.sessions.snapshot(source.id)).entries.find(
+        (entry) => entry.kind === 'agent',
+      )!
+      fx.sent.length = 0
+      const nativeFork = await fx.sessions.fork(source.id, firstReply.id)
+      const forkCall = fx.sent.find((item) => item.method === 'fork')
+      expect(forkCall).toBeDefined()
+      expect(forkCall?.params._meta).toMatchObject({
+        jetbrains: { air: { fork: { version: 1, messageId: 'agy-msg-1', messageOccurrence: 1 } } },
+      })
+      const nativeSnap = await fx.sessions.snapshot(nativeFork.id)
+      expect(nativeSnap.session.status).toBe('ready')
+      expect(nativeSnap.entries.filter((entry) => entry.kind === 'notice')).toHaveLength(0)
+    } finally {
+      await fx.cleanup()
+    }
+
+    // When agy rejects an unknown/stale messageId with JSON-RPC -32602, fall back cleanly to carried fork.
+    const rejectedFx = await setupAgyForkFixture({
+      version: '1.5.28',
+      forkCapability: {},
+      emitReplies: true,
+      replyWithMessageId: true,
+      rejectForkPoint: true,
+    })
+    try {
+      const source = await rejectedFx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: rejectedFx.repo,
+        prompt: [{ type: 'text', text: 'turn one' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await rejectedFx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+      await rejectedFx.sessions.prompt(source.id, [{ type: 'text', text: 'turn two' }])
+      await vi.waitFor(async () => {
+        expect((await rejectedFx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+
+      const firstReply = (await rejectedFx.sessions.snapshot(source.id)).entries.find(
+        (entry) => entry.kind === 'agent',
+      )!
+      const fallbackFork = await rejectedFx.sessions.fork(source.id, firstReply.id)
+      const fallbackSnap = await rejectedFx.sessions.snapshot(fallbackFork.id)
+      expect(fallbackSnap.session.status).toBe('closed')
+      expect(fallbackSnap.entries.filter((entry) => entry.kind === 'agent')).toHaveLength(1)
+      expect(fallbackSnap.entries.filter((entry) => entry.kind === 'notice')).toHaveLength(1)
+    } finally {
+      await rejectedFx.cleanup()
+    }
+  })
+
+  it('旧版 Antigravity CLI (< 1.5.23) 未声明 fork 能力时给出明确升级版本提示 (#4296)', async () => {
+    const fx = await setupAgyForkFixture({ version: '1.5.22', forkCapability: null })
+    try {
+      const source = await fx.sessions.create({
+        agentId: 'antigravity',
+        projectPath: fx.repo,
+        prompt: [{ type: 'text', text: 'hello' }],
+      })
+      await vi.waitFor(async () => {
+        expect((await fx.sessions.snapshot(source.id)).session.status).toBe('ready')
+      })
+      await expect(fx.sessions.fork(source.id)).rejects.toThrow(/1\.5\.22.*1\.5\.23/)
     } finally {
       await fx.cleanup()
     }
@@ -18245,5 +23973,7998 @@ describe('workflowToolCalled backfill and reportDrafted replay anchor (#4614)', 
     } finally {
       await rm(workspace, { recursive: true, force: true })
     }
+  })
+})
+
+describe('Swarm 摘要聚合与 Worker 直连私信安全放行', () => {
+  it('基于 thread.session.swarm 填充 SessionSummary.swarm 并聚合子会话待审批数，仅放行未移除 Swarm Worker 私信', async () => {
+    const repo = path.join(dir, 'swarm-repo')
+    await mkdir(repo, { recursive: true })
+    const targets = new Map<string, SessionTarget>()
+    const ensureLoadedCalls: Array<{ childId: string; parentId: string; quiet?: boolean }> = []
+    const promptedCalls: Array<{ sessionId: string; text: string }> = []
+
+    const connection: Partial<AgentConnection> = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      close: () => {},
+      register: (id, target) => targets.set(id, target),
+      unregister: (id) => targets.delete(id),
+      reopen: () => {},
+      rootOf: (id) => id,
+      newSession: async () => ({ sessionId: 'agy-coord-1', config: [] }),
+      loadSession: async () => ({ config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      closeSession: async () => {},
+      ensureSubagentLoaded: async (childId, parentId, quiet) => {
+        ensureLoadedCalls.push({ childId, parentId, quiet })
+      },
+      prompt: async (sessionId, blocks) => {
+        const text = blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+        promptedCalls.push({ sessionId, text })
+        targets.get(sessionId)?.apply({
+          patches: [
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'agent',
+                id: `reply-${promptedCalls.length}`,
+                markdown: `ack:${sessionId}`,
+                attachments: [],
+                streaming: false,
+              },
+            },
+          ],
+          effects: [],
+        })
+        return { stopReason: 'end_turn', tokens: null, models: [] }
+      },
+      cancel: async () => {},
+    }
+
+    const { sessions } = manager(
+      {
+        list: () => [
+          { path: repo, name: 'swarm-repo', addedAt: 1, missing: false, lastOpenedAt: 1 },
+        ],
+      },
+      {
+        agents: {
+          name: () => 'Google Antigravity',
+          signedIn: () => {},
+          status: () => ({
+            state: 'ready',
+            capabilities: { loadSession: true, resumeSession: true, closeSession: true },
+          }),
+          runtime: () => ({
+            init: {
+              capabilities: { loadSession: true, resumeSession: true, closeSession: true },
+            },
+            connection,
+          }),
+          ensureReady: async () => ({
+            init: {
+              capabilities: { loadSession: true, resumeSession: true, closeSession: true },
+            },
+            connection,
+          }),
+        },
+        threads: {
+          write: async () => undefined,
+          putOrigin: async () => undefined,
+        },
+      },
+    )
+    await sessions.load()
+
+    // 1. 创建 Coordinator 会话，并挂入 3 类子代理：活跃 Swarm Worker、已移除 Swarm Worker、普通子代理。
+    const coord = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+    })
+    const coordTarget = targets.get('agy-coord-1')!
+    expect(coordTarget).toBeDefined()
+
+    coordTarget.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            swarm: {
+              swarmId: 'agy-coord-1',
+              title: 'Auth Overhaul',
+              status: 'active',
+              createdAt: '2026-12-08T20:00:00Z',
+              source: 'disk',
+              members: [
+                {
+                  name: 'coordinator',
+                  conversationId: 'agy-coord-1',
+                  sessionId: coord.id,
+                  role: 'coordinator',
+                  state: 'waiting',
+                  model: 'gemini-4-neon',
+                  workspaceMode: 'inherit',
+                  channels: ['general'],
+                  lastReadSeq: 1,
+                  lastPostSeq: 1,
+                },
+                {
+                  name: 'worker-a',
+                  conversationId: 'agy-worker-a',
+                  role: 'worker',
+                  state: 'working',
+                  model: 'gemini-4-neon',
+                  workspaceMode: 'share',
+                  channels: ['general'],
+                  lastReadSeq: 1,
+                  lastPostSeq: 0,
+                },
+                {
+                  name: 'worker-killed',
+                  conversationId: 'agy-worker-killed',
+                  role: 'worker',
+                  state: 'killed',
+                  model: 'gemini-4-neon',
+                  workspaceMode: 'inherit',
+                  channels: ['general'],
+                  lastReadSeq: 1,
+                  lastPostSeq: 0,
+                },
+              ],
+              posts: [
+                {
+                  seq: 1,
+                  agent: 'coordinator',
+                  text: '@worker-a 请检查登录逻辑',
+                  time: '2026-12-08 12:00:00',
+                  kind: 'brief',
+                  channel: 'general',
+                  mentions: ['worker-a'],
+                  refs: [],
+                },
+              ],
+              channels: ['general'],
+              overview: {
+                doneCount: 0,
+                totalCount: 1,
+                streams: [
+                  {
+                    id: 'worker-a',
+                    title: 'worker-a',
+                    members: ['worker-a'],
+                    doneCount: 0,
+                    totalCount: 1,
+                    status: 'active',
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ],
+      effects: [
+        {
+          kind: 'subagent',
+          sessionId: 'agy-worker-a',
+          title: '@worker-a',
+          description: '活跃 Worker',
+          state: { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null },
+          swarmMember: {
+            coordinatorSessionId: coord.id,
+            name: 'worker-a',
+            role: 'worker',
+            model: 'gemini-4-neon',
+            workspaceMode: 'share',
+            killed: false,
+            directPromptable: true,
+          },
+        },
+        {
+          kind: 'subagent',
+          sessionId: 'agy-worker-killed',
+          title: '@worker-killed',
+          description: '已移除 Worker',
+          state: { kind: 'idle', stopReason: 'cancelled', error: null, tokens: null },
+          swarmMember: {
+            coordinatorSessionId: coord.id,
+            name: 'worker-killed',
+            role: 'worker',
+            model: 'gemini-4-neon',
+            workspaceMode: 'inherit',
+            killed: true,
+            directPromptable: false,
+          },
+        },
+        {
+          kind: 'subagent',
+          sessionId: 'agy-plain-sub',
+          title: 'Plain Subagent',
+          description: '普通只读子代理',
+          state: { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null },
+        },
+      ],
+    })
+
+    const children = sessions
+      .list()
+      .filter((s) => s.origin === 'subagent' && s.parentId === coord.id)
+    const activeWorker = children.find((s) => s.acpSessionId === 'agy-worker-a')!
+    const killedWorker = children.find((s) => s.acpSessionId === 'agy-worker-killed')!
+    const plainSub = children.find((s) => s.acpSessionId === 'agy-plain-sub')!
+    expect(activeWorker).toBeDefined()
+    expect(killedWorker).toBeDefined()
+    expect(plainSub).toBeDefined()
+
+    // 2. 验证 SessionSummary.swarm 基础字段与聚合子会话待审批数量。
+    const summaryBefore = sessions.summary(coord.id)
+    expect(summaryBefore.swarm).toEqual({
+      title: 'Auth Overhaul',
+      activeCount: 1,
+      totalCount: 2,
+      postCount: 1,
+      waitingApprovalCount: 0,
+      latestPost: {
+        seq: 1,
+        agent: 'coordinator',
+        preview: '@worker-a 请检查登录逻辑',
+      },
+    })
+
+    const workerTarget = targets.get('agy-worker-a')!
+    const permAc = new AbortController()
+    const permPromise = workerTarget.requestPermission(
+      {
+        toolCallId: 'perm-worker-1',
+        toolEntryId: 't:perm-worker-1',
+        output: {
+          patches: [
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'tool',
+                id: 't:perm-worker-1',
+                title: 'Run tests',
+                toolKind: 'execute',
+                status: 'pending',
+                content: [],
+                locations: [],
+                permission: null,
+                permissionResult: null,
+              },
+            },
+          ],
+          effects: [],
+        },
+        options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+      permAc.signal,
+    )
+    expect(sessions.summary(coord.id).swarm?.waitingApprovalCount).toBe(1)
+    permAc.abort()
+    await permPromise.catch(() => {})
+    expect(sessions.summary(coord.id).swarm?.waitingApprovalCount).toBe(0)
+
+    // 3. 普通子代理与已 killed 的 Worker 必须严格拒绝 prompt() 与 queue()。
+    await expect(
+      sessions.prompt(plainSub.id, [{ type: 'text', text: 'hello plain' }]),
+    ).rejects.toThrow(HostError)
+    await expect(
+      sessions.queue(plainSub.id, [{ type: 'text', text: 'hello plain' }]),
+    ).rejects.toThrow(HostError)
+    await expect(
+      sessions.prompt(killedWorker.id, [{ type: 'text', text: 'hello killed' }]),
+    ).rejects.toThrow(HostError)
+    await expect(
+      sessions.queue(killedWorker.id, [{ type: 'text', text: 'hello killed' }]),
+    ).rejects.toThrow(HostError)
+
+    // 4. 未移除的 Swarm Worker 放行直连私信：在父进程上按需 ensureSubagentLoaded 并直接执行 prompt。
+    await sessions.queue(activeWorker.id, [{ type: 'text', text: '优先排查 token 刷新' }])
+    await vi.waitFor(() => expect(promptedCalls).toHaveLength(1))
+    expect(ensureLoadedCalls).toEqual([
+      { childId: 'agy-worker-a', parentId: 'agy-coord-1', quiet: true },
+    ])
+    expect(promptedCalls[0]).toEqual({
+      sessionId: 'agy-worker-a',
+      text: '优先排查 token 刷新',
+    })
+
+    // 4b. Queued direct messages while the worker is running drain automatically once it becomes idle.
+    coordTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'subagent',
+          sessionId: 'agy-worker-a',
+          state: { kind: 'running' },
+        },
+      ],
+    })
+    const queued = await sessions.queue(activeWorker.id, [
+      { type: 'text', text: 'queued follow-up' },
+    ])
+    expect(queued.itemId).toBeTruthy()
+    expect(promptedCalls).toHaveLength(1)
+    coordTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'subagent',
+          sessionId: 'agy-worker-a',
+          state: { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(promptedCalls).toHaveLength(2))
+    expect(promptedCalls[1]).toEqual({
+      sessionId: 'agy-worker-a',
+      text: 'queued follow-up',
+    })
+
+    // 5. Worker 被标记 killed 后，再次私信与恢复队列必须立即拒绝。
+    coordTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'subagent',
+          sessionId: 'agy-worker-a',
+          swarmMember: {
+            coordinatorSessionId: coord.id,
+            name: 'worker-a',
+            role: 'worker',
+            model: 'gemini-4-neon',
+            workspaceMode: 'share',
+            killed: true,
+            directPromptable: false,
+          },
+        },
+      ],
+    })
+    await expect(
+      sessions.prompt(activeWorker.id, [{ type: 'text', text: 'killed 后再发' }]),
+    ).rejects.toThrow(HostError)
+    await expect(sessions.resumeQueue(activeWorker.id)).rejects.toThrow(HostError)
+  })
+})
+
+describe('Routine readRoots and full-access outside reads (#3821)', () => {
+  async function createRoutinePermFixture() {
+    const base = await mkdtemp(path.join(tmpdir(), 'kettu-routine-roots-'))
+    const repo = path.join(base, 'project')
+    const extra = path.join(base, 'extra-docs')
+    const outside = path.join(base, 'outside-secret')
+    await mkdir(repo, { recursive: true })
+    await mkdir(extra, { recursive: true })
+    await mkdir(outside, { recursive: true })
+
+    let seq = 0
+    const targets = new Map<string, SessionTarget>()
+    const waitingEvents: Array<{ sessionId: string; waiting: boolean }> = []
+    const makeConn = (prefix: string, withMode: boolean) => ({
+      newSession: vi.fn(async () => {
+        const sessionId = `${prefix}-${++seq}`
+        const config: ConfigOption[] = withMode
+          ? [
+              {
+                id: 'mode',
+                name: 'Mode',
+                category: 'mode',
+                type: 'select',
+                value: 'default',
+                choices: [
+                  { value: 'default', name: 'Ask' },
+                  { value: 'acceptEdits', name: 'Accept edits' },
+                  { value: 'auto', name: 'Auto' },
+                  { value: 'bypassPermissions', name: 'Full access' },
+                ],
+              },
+            ]
+          : []
+        return { sessionId, config }
+      }),
+      setConfigOption: vi.fn(async (_sessionId: string, optionId: string, value: string) => [
+        {
+          id: optionId,
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          value,
+          choices: [
+            { value: 'default', name: 'Ask' },
+            { value: 'acceptEdits', name: 'Accept edits' },
+            { value: 'auto', name: 'Auto' },
+            { value: 'bypassPermissions', name: 'Full access' },
+          ],
+        },
+      ]),
+      prompt: vi.fn(() => new Promise(() => {})),
+      cancel: async () => {},
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      reopen: () => {},
+      register: (sessionId: string, target: SessionTarget) => {
+        targets.set(sessionId, target)
+      },
+      unregister: (sessionId: string) => {
+        targets.delete(sessionId)
+      },
+      isClosed: false,
+    })
+    const conns = {
+      'claude-code': makeConn('claude', true),
+      opencode: makeConn('opencode', false),
+      pi: makeConn('pi', false),
+    }
+    const agents = {
+      has: (id: string) => id in conns,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      name: (id: string) => id,
+      signedIn: () => {},
+      authRequired: () => {},
+      offersFullAccess: () => true,
+      status: () => ({ capabilities: { prompt: {} }, limits: [] }),
+      runtime: (id: keyof typeof conns) => ({
+        agentId: id,
+        init: { capabilities: { resumeSession: true, closeSession: true } },
+        connection: conns[id],
+      }),
+      ensureReady: async (id: keyof typeof conns) => ({
+        agentId: id,
+        init: { capabilities: { resumeSession: true, closeSession: true } },
+        connection: conns[id],
+      }),
+    }
+    const routineHooks = {
+      current: {
+        sessionCreated: () => {},
+        turnStarted: () => {},
+        waiting: (sessionId: string, waiting: boolean) => {
+          waitingEvents.push({ sessionId, waiting })
+        },
+        turnEnded: () => {},
+        sessionGone: () => {},
+      },
+    }
+    const { sessions } = manager(
+      {},
+      {
+        agents,
+        routine: routineHooks,
+        threads: {
+          write: async () => undefined,
+          putOrigin: async () => undefined,
+        },
+      },
+    )
+    await sessions.load()
+
+    const makeToolReq = (
+      id: string,
+      toolKind: 'read' | 'search' | 'edit' | 'other',
+      locations: string[],
+      extraFields?: {
+        questions?: [
+          {
+            header: string
+            question: string
+            options: []
+            multiSelect: boolean
+            allowsText: boolean
+            secret: boolean
+          },
+        ]
+      },
+    ) => ({
+      toolEntryId: id,
+      toolCallId: id,
+      ...(extraFields?.questions ? { questions: extraFields.questions } : {}),
+      options: [
+        { id: 'allow-once', name: 'Allow once', kind: 'allow_once' as const },
+        { id: 'reject', name: 'Deny', kind: 'reject_once' as const },
+      ],
+      output: {
+        patches: [
+          {
+            op: 'entry.add' as const,
+            entry: {
+              id,
+              kind: 'tool' as const,
+              title: `${toolKind} tool`,
+              toolKind,
+              status: 'in_progress' as const,
+              locations: locations.map((p) => ({ path: p })),
+              content: [],
+              permission: null,
+              permissionResult: null,
+              after: null,
+            },
+          },
+        ],
+        effects: [],
+      },
+    })
+
+    return {
+      sessions,
+      targets,
+      waitingEvents,
+      repo,
+      extra,
+      outside,
+      makeToolReq,
+      cleanup: () => rm(base, { recursive: true, force: true }),
+    }
+  }
+
+  it('allows reads and searches under readRoots and blocks writes or paths outside readRoots', async () => {
+    const f = await createRoutinePermFixture()
+    try {
+      const scoped = await f.sessions.createRun({
+        agentId: 'claude-code',
+        projectPath: f.repo,
+        options: {},
+        prompt: 'Sync tracker',
+        routine: { routineId: 'r-1', runId: 'run-1', trigger: 'manual', scheduledFor: null },
+        scope: { level: 'commands', web: false },
+        readRoots: [f.extra],
+        mode: 'default',
+      })
+      const scopedTarget = f.targets.get((await f.sessions.open(scoped.id)).session.acpSessionId!)!
+      expect(
+        await scopedTarget.requestPermission(
+          f.makeToolReq('t-read-extra', 'read', [path.join(f.extra, 'PAPER_TRACKER.md')]),
+          new AbortController().signal,
+        ),
+      ).toEqual({ optionId: 'allow-once' })
+      expect(
+        await scopedTarget.requestPermission(
+          f.makeToolReq('t-search-extra', 'search', [f.extra]),
+          new AbortController().signal,
+        ),
+      ).toEqual({ optionId: 'allow-once' })
+      expect(f.waitingEvents).toEqual([])
+
+      // readRoots 内禁止编辑，必须进入 waiting 等待人工审批。
+      const editExtraPending = scopedTarget.requestPermission(
+        f.makeToolReq('t-edit-extra', 'edit', [path.join(f.extra, 'PAPER_TRACKER.md')]),
+        new AbortController().signal,
+      )
+      await vi.waitFor(() =>
+        expect(f.waitingEvents).toContainEqual({ sessionId: scoped.id, waiting: true }),
+      )
+      const editSnap = await f.sessions.snapshot(scoped.id)
+      const editEntry = editSnap?.entries.find((e) => e.id === 't-edit-extra')
+      if (editEntry?.kind !== 'tool' || !editEntry.permission) {
+        throw new Error('Expected pending permission for edit in readRoots')
+      }
+      await f.sessions.respond(scoped.id, editEntry.permission.requestId, { optionId: 'reject' })
+      expect(await editExtraPending).toEqual({ optionId: 'reject' })
+
+      // readRoots 之外的读取同样拦截进入 waiting。
+      f.waitingEvents.length = 0
+      const readOutsidePending = scopedTarget.requestPermission(
+        f.makeToolReq('t-read-outside', 'read', [path.join(f.outside, 'secret.md')]),
+        new AbortController().signal,
+      )
+      await vi.waitFor(() =>
+        expect(f.waitingEvents).toContainEqual({ sessionId: scoped.id, waiting: true }),
+      )
+      const outsideSnap = await f.sessions.snapshot(scoped.id)
+      const outsideEntry = outsideSnap?.entries.find((e) => e.id === 't-read-outside')
+      if (outsideEntry?.kind !== 'tool' || !outsideEntry.permission) {
+        throw new Error('Expected pending permission for read outside readRoots')
+      }
+      await f.sessions.respond(scoped.id, outsideEntry.permission.requestId, {
+        optionId: 'reject',
+      })
+      expect(await readOutsidePending).toEqual({ optionId: 'reject' })
+    } finally {
+      await f.cleanup()
+    }
+  })
+
+  it('covers outside reads and searches under permissionMode full-access while still asking questions', async () => {
+    const f = await createRoutinePermFixture()
+    try {
+      const fullAccess = await f.sessions.createRun({
+        agentId: 'opencode',
+        projectPath: f.repo,
+        options: {},
+        prompt: 'Full access outside read',
+        routine: { routineId: 'r-2', runId: 'run-2', trigger: 'manual', scheduledFor: null },
+        scope: { level: 'commands', web: false },
+        mode: null,
+        permissionMode: 'full-access',
+      })
+      const fullTarget = f.targets.get(
+        (await f.sessions.open(fullAccess.id)).session.acpSessionId!,
+      )!
+      expect(
+        await fullTarget.requestPermission(
+          f.makeToolReq('t-full-read', 'read', [path.join(f.outside, 'PAPER_TRACKER.md')]),
+          new AbortController().signal,
+        ),
+      ).toEqual({ optionId: 'allow-once' })
+      expect(
+        await fullTarget.requestPermission(
+          f.makeToolReq('t-full-search', 'search', [f.outside]),
+          new AbortController().signal,
+        ),
+      ).toEqual({ optionId: 'allow-once' })
+      expect(f.waitingEvents).toEqual([])
+
+      // 提问卡片在 full-access 下仍保留给用户确认，绝不自动放行。
+      const questionPending = fullTarget.requestPermission(
+        f.makeToolReq('t-full-question', 'read', [path.join(f.outside, 'PAPER_TRACKER.md')], {
+          questions: [
+            {
+              header: 'Confirm',
+              question: 'Proceed?',
+              options: [],
+              multiSelect: false,
+              allowsText: true,
+              secret: false,
+            },
+          ],
+        }),
+        new AbortController().signal,
+      )
+      await vi.waitFor(() =>
+        expect(f.waitingEvents).toContainEqual({ sessionId: fullAccess.id, waiting: true }),
+      )
+      const qSnap = await f.sessions.snapshot(fullAccess.id)
+      const qEntry = qSnap?.entries.find((e) => e.id === 't-full-question')
+      if (qEntry?.kind !== 'tool' || !qEntry.permission) {
+        throw new Error('Expected pending question card in full-access routine')
+      }
+      await f.sessions.respond(fullAccess.id, qEntry.permission.requestId, { optionId: 'reject' })
+      expect(await questionPending).toEqual({ optionId: 'reject' })
+    } finally {
+      await f.cleanup()
+    }
+  })
+
+  it('auto-allows Pi full-access routine tool calls via sessionAlwaysAllow', async () => {
+    const f = await createRoutinePermFixture()
+    try {
+      const fullPi = await f.sessions.createRun({
+        agentId: 'pi',
+        projectPath: f.repo,
+        options: {},
+        prompt: 'Pi full access',
+        routine: { routineId: 'r-3', runId: 'run-3', trigger: 'manual', scheduledFor: null },
+        scope: { level: 'commands', web: false },
+        mode: null,
+        permissionMode: 'full-access',
+      })
+      const piTarget = f.targets.get((await f.sessions.open(fullPi.id)).session.acpSessionId!)!
+      expect(
+        await piTarget.requestPermission(
+          f.makeToolReq('t-pi-full-read', 'read', [path.join(f.outside, 'PAPER_TRACKER.md')]),
+          new AbortController().signal,
+        ),
+      ).toEqual({ optionId: 'allow-once' })
+      expect(
+        await piTarget.requestPermission(
+          f.makeToolReq('t-pi-full-other', 'other', []),
+          new AbortController().signal,
+        ),
+      ).toEqual({ optionId: 'allow-once' })
+      expect(f.waitingEvents).toEqual([])
+    } finally {
+      await f.cleanup()
+    }
+  })
+
+  it('honors readRoots alongside explicit permissionMode auto without allowing writes', async () => {
+    const f = await createRoutinePermFixture()
+    try {
+      const autoWithRoots = await f.sessions.createRun({
+        agentId: 'claude-code',
+        projectPath: f.repo,
+        options: {},
+        prompt: 'Auto with readRoots',
+        routine: { routineId: 'r-4', runId: 'run-4', trigger: 'manual', scheduledFor: null },
+        scope: { level: 'read', web: false },
+        readRoots: [f.extra],
+        mode: 'default',
+        permissionMode: 'auto',
+      })
+      const autoTarget = f.targets.get(
+        (await f.sessions.open(autoWithRoots.id)).session.acpSessionId!,
+      )!
+      expect(
+        await autoTarget.requestPermission(
+          f.makeToolReq('t-auto-read-extra', 'read', [path.join(f.extra, 'PAPER_TRACKER.md')]),
+          new AbortController().signal,
+        ),
+      ).toEqual({ optionId: 'allow-once' })
+      expect(f.waitingEvents).toEqual([])
+
+      const autoEditPending = autoTarget.requestPermission(
+        f.makeToolReq('t-auto-edit-extra', 'edit', [path.join(f.extra, 'PAPER_TRACKER.md')]),
+        new AbortController().signal,
+      )
+      await vi.waitFor(() =>
+        expect(f.waitingEvents).toContainEqual({ sessionId: autoWithRoots.id, waiting: true }),
+      )
+      const autoSnap = await f.sessions.snapshot(autoWithRoots.id)
+      const autoEntry = autoSnap?.entries.find((e) => e.id === 't-auto-edit-extra')
+      if (autoEntry?.kind !== 'tool' || !autoEntry.permission) {
+        throw new Error('Expected pending permission for edit under auto+readRoots')
+      }
+      await f.sessions.respond(autoWithRoots.id, autoEntry.permission.requestId, {
+        optionId: 'reject',
+      })
+      expect(await autoEditPending).toEqual({ optionId: 'reject' })
+    } finally {
+      await f.cleanup()
+    }
+  })
+})
+
+describe('report_problem 草稿卡保活与释放落盘保护 (#4621)', () => {
+  it('未发送的 problem_report 草稿卡阻止空闲释放，且在强制释放时等待 checkpoint 写盘完成后再清理内存态', async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), 'kettu-report-hold-'))
+    let registeredTarget: SessionTarget | null = null
+    const storedById = new Map<string, StoredThread>()
+    const pendingWrites: Array<() => void> = []
+    let deferWrites = false
+
+    const runtime = {
+      kettu: true,
+      init: {
+        version: '1.5.26',
+        capabilities: { mcpHttp: true, loadSession: true },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' },
+      },
+      connection: {
+        ownInstructions: false,
+        newSession: vi.fn(async () => ({ sessionId: 'acp-report-hold-1', config: [] })),
+        loadSession: vi.fn(async () => ({ config: [] })),
+        prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
+        register: (_sid: string, target: SessionTarget) => {
+          registeredTarget = target
+        },
+        unregister: (_sid: string, target: SessionTarget) => {
+          if (registeredTarget === target) registeredTarget = null
+        },
+        reopen: () => {},
+        isClosed: false,
+      },
+      harnessVersion: '1.5.26',
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        timings: {
+          releaseHiddenMs: 40,
+          releaseShownMs: 60_000,
+          releaseUnusedMs: 40,
+          checkpointMs: 60_000,
+        },
+        threads: {
+          load: async (id) => storedById.get(id) ?? null,
+          origins: async () => [],
+          page: async (id) => {
+            const stored = storedById.get(id)
+            if (!stored) return null
+            return {
+              head: stored.head,
+              session: stored.session,
+              entries: stored.entries.map((item) => item.entry),
+              from: stored.entries[0]?.pos ?? 0,
+              older: null,
+              plan: null,
+            }
+          },
+          write: async (id, change) => {
+            if (deferWrites) {
+              await new Promise<void>((resolve) => {
+                pendingWrites.push(resolve)
+              })
+            }
+            const prev = storedById.get(id)
+            const map = new Map<string, { pos: number; entry: ThreadEntry }>()
+            if (!change.replace && prev) {
+              for (const item of prev.entries) map.set(item.entry.id, item)
+            }
+            for (const item of change.entries) map.set(item.entry.id, item)
+            storedById.set(id, {
+              head: change.head,
+              session: change.session ??
+                prev?.session ?? {
+                  title: null,
+                  config: [],
+                  commands: [],
+                  usage: null,
+                  subagent: null,
+                  context: null,
+                  sideChat: null,
+                  speed: null,
+                  lastRequest: null,
+                },
+              entries: [...map.values()].sort((a, b) => a.pos - b.pos),
+              setAside: change.setAside ?? prev?.setAside ?? [],
+            })
+          },
+        },
+        agents: {
+          name: () => 'Google Antigravity',
+          signedIn: () => {},
+          ensureReady: async () => runtime,
+          runtime: () => runtime,
+          status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+        },
+      },
+    )
+
+    try {
+      await sessions.load()
+      const created = await sessions.create({
+        agentId: 'antigravity',
+        projectPath: workspace,
+        prompt: [{ type: 'text', text: 'Check report draft persistence' }],
+      })
+      sessions.show([created.id], 'win:1')
+      await vi.waitFor(() => expect(registeredTarget).not.toBeNull())
+      await vi.waitFor(async () => {
+        const snap = await sessions.snapshot(created.id)
+        expect(snap.session.status).toBe('ready')
+      })
+
+      // 1. 生成未发送的 problem_report 草稿卡：会话应立即纳入保活（不被空闲超时释放），且立即落盘。
+      expect(
+        sessions.reportDrafted(created.id, {
+          title: 'Web draft should stay',
+          details: 'Switching to overview must not lose this card',
+          error: null,
+        }),
+      ).toBe('added')
+
+      const internal = sessions as unknown as {
+        live: Map<string, unknown>
+        release(live: unknown, why: string): void
+        releasing: Map<string, Promise<void>>
+      }
+      await vi.waitFor(() => {
+        const stored = storedById.get(created.id)
+        expect(stored?.entries.some((item) => item.entry.kind === 'problem_report')).toBe(true)
+      })
+
+      // 模拟切去总览（从当前视图移出）并等待远超 releaseHiddenMs（40ms），草稿卡保活应阻止释放。
+      sessions.show([], 'win:1')
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      expect(internal.live.has(created.id)).toBe(true)
+
+      // 2. 用户回答第一张草稿卡后解除保活，再模拟第二张草稿卡异步写盘尚未落盘时遭遇强制释放：
+      //    closeOne 必须 await live.lastWrite 写盘完成后再 dropLive，避免随即 revive 丢卡。
+      const firstSnap = await sessions.snapshot(created.id)
+      const firstDraft = firstSnap.entries.find((e) => e.kind === 'problem_report')!
+      sessions.show([created.id], 'win:1')
+      await sessions.answerReport(created.id, firstDraft.id, { kind: 'skipped' })
+
+      const liveBeforeRelease = internal.live.get(created.id)!
+      deferWrites = true
+      expect(
+        sessions.reportDrafted(created.id, {
+          title: 'Second draft in-flight write',
+          details: 'Must finish checkpoint write before live is dropped',
+          error: null,
+        }),
+      ).toBe('added')
+      await vi.waitFor(() => expect(pendingWrites.length).toBeGreaterThan(0))
+
+      internal.release(liveBeforeRelease, 'test slow write')
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      // 落盘未完成前，live 尚未被清掉。
+      expect(internal.live.has(created.id)).toBe(true)
+
+      deferWrites = false
+      while (pendingWrites.length > 0) pendingWrites.shift()!()
+      await internal.releasing.get(created.id)
+
+      // 落盘完成后释放内存态，随即重新打开会话（revive）仍完整保留未发送的第二张草稿卡。
+      expect(internal.live.has(created.id)).toBe(false)
+      sessions.show([], 'win:1')
+      const reopened = await sessions.open(created.id)
+      const draft = reopened.entries.find(
+        (e) => e.kind === 'problem_report' && e.title === 'Second draft in-flight write',
+      )
+      expect(draft).toMatchObject({
+        kind: 'problem_report',
+        title: 'Second draft in-flight write',
+        outcome: null,
+      })
+
+      // 3. 用户回答第二张草稿卡后解除保活，会话可正常走空闲释放。
+      await sessions.answerReport(created.id, draft!.id, { kind: 'saved' })
+      await vi.waitFor(
+        () => {
+          expect(internal.live.has(created.id)).toBe(false)
+        },
+        { timeout: 2_000 },
+      )
+      expect(
+        storedById.get(created.id)?.entries.find((item) => item.entry.id === draft!.id)?.entry,
+      ).toMatchObject({
+        kind: 'problem_report',
+        outcome: { kind: 'saved' },
+      })
+    } finally {
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('recreate gone worktree on user send (#4503)', () => {
+  const OLD_OID = '1'.repeat(40)
+  const NEW_OID = '2'.repeat(40)
+
+  function storedHistoryThread(acpSessionId: string, config: ConfigOption[] = []): StoredThread {
+    return {
+      head: {
+        agentId: 'codex',
+        acpSessionId,
+      },
+      session: {
+        ...EMPTY_SESSION,
+        config,
+      },
+      entries: [
+        {
+          pos: 0,
+          entry: {
+            kind: 'user',
+            id: 'e1',
+            content: [{ type: 'text', text: 'First question on old branch' }],
+            at: 10,
+          },
+        },
+        {
+          pos: 1,
+          entry: {
+            kind: 'agent',
+            id: 'e2',
+            markdown: 'First answer from old worktree',
+            attachments: [],
+            streaming: false,
+          },
+        },
+        {
+          pos: 2,
+          entry: {
+            kind: 'turn_end',
+            id: 'e3',
+            stopReason: 'end_turn',
+            durationMs: 10,
+          },
+        },
+      ],
+      setAside: [],
+    }
+  }
+
+  function memoryThreadStore(initial: Map<string, StoredThread>): Partial<ThreadStore> {
+    const map = new Map(initial)
+    return {
+      load: async (id: string) => map.get(id) ?? null,
+      page: async (id: string) => {
+        const stored = map.get(id)
+        if (!stored) return null
+        return {
+          head: stored.head,
+          session: stored.session,
+          entries: stored.entries.map((item) => item.entry),
+          from: 0,
+          older: null,
+          plan: null,
+        }
+      },
+      write: async (sessionId: string, w: ThreadWrite) => {
+        const prev = map.get(sessionId)
+        const byPos = new Map<number, ThreadEntry>()
+        if (prev && !w.replace) {
+          for (const item of prev.entries) byPos.set(item.pos, item.entry)
+        }
+        for (const item of w.entries) byPos.set(item.pos, item.entry)
+        const entries: PositionedEntry[] = [...byPos.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([pos, entry]) => ({ pos, entry }))
+        map.set(sessionId, {
+          head: w.head,
+          session: w.session ?? prev?.session ?? EMPTY_SESSION,
+          entries,
+          setAside: w.setAside ?? prev?.setAside ?? [],
+        })
+      },
+      putOrigin: async () => {},
+      origins: async () => [],
+    }
+  }
+
+  function makeInteractiveAgent(
+    options: {
+      id?: AgentId
+      resumeSession?: boolean
+      loadSession?: boolean
+      initialConfig?: ConfigOption[]
+    } = {},
+  ) {
+    const id = options.id ?? 'codex'
+    const caps = {
+      resumeSession: options.resumeSession ?? true,
+      loadSession: options.loadSession ?? false,
+      forkSession: true,
+      closeSession: true,
+    }
+    const newCalls: Array<{ cwd: string; attach: SessionOptions }> = []
+    const resumeCalls: Array<{ sessionId: string; cwd: string }> = []
+    const loadCalls: Array<{ sessionId: string; cwd: string }> = []
+    const promptCalls: Array<{ sessionId: string; text: string }> = []
+    const configCalls: Array<{ sessionId: string; optionId: string; value: string | boolean }> = []
+    const targets = new Map<string, SessionTarget>()
+    let seq = 0
+
+    const configList = (): ConfigOption[] =>
+      (
+        options.initialConfig ?? [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            value: 'gpt-5',
+            choices: [
+              { value: 'gpt-5', name: 'GPT-5' },
+              { value: 'gpt-5-pro', name: 'GPT-5 Pro' },
+            ],
+          },
+        ]
+      ).map((item) => ({ ...item }))
+
+    const connection = {
+      isClosed: false,
+      ownInstructions: true,
+      reopen: vi.fn(),
+      register: vi.fn((sid: string, target: SessionTarget) => {
+        targets.set(sid, target)
+      }),
+      unregister: vi.fn((sid: string) => {
+        targets.delete(sid)
+      }),
+      closeSession: vi.fn(async () => {}),
+      newSession: vi.fn(async (cwd: string, attach: SessionOptions) => {
+        seq += 1
+        const sessionId = `${id}-new-${seq}`
+        newCalls.push({ cwd, attach })
+        return { sessionId, config: configList() }
+      }),
+      resumeSession: vi.fn(async (sessionId: string, cwd: string) => {
+        resumeCalls.push({ sessionId, cwd })
+        return { config: configList() }
+      }),
+      loadSession: vi.fn(async (sessionId: string, cwd: string) => {
+        loadCalls.push({ sessionId, cwd })
+        return { config: configList() }
+      }),
+      setConfigOption: vi.fn(
+        async (sessionId: string, optionId: string, value: string | boolean) => {
+          configCalls.push({ sessionId, optionId, value })
+          return configList().map((item) => (item.id === optionId ? { ...item, value } : item))
+        },
+      ),
+      prompt: vi.fn(async (sessionId: string, wire: Array<{ type: string; text?: string }>) => {
+        const text = wire
+          .filter((b) => b.type === 'text' && typeof b.text === 'string')
+          .map((b) => b.text!)
+          .join('\n')
+        promptCalls.push({ sessionId, text })
+        const target = targets.get(sessionId)
+        target?.apply({
+          patches: [
+            {
+              op: 'entry.add',
+              entry: {
+                kind: 'agent',
+                id: `reply-${seq}`,
+                markdown: 'Continued!',
+                attachments: [],
+                streaming: false,
+              },
+            },
+          ],
+          effects: [],
+        })
+        return { stopReason: 'end_turn' as StopReason }
+      }),
+    }
+
+    const runtime = {
+      connection: connection as unknown as AgentConnection,
+      init: { capabilities: caps },
+    }
+
+    const agents = {
+      has: () => true,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      hasContext: () => false,
+      signedIn: () => {},
+      authRequired: () => {},
+      name: (agentId: string) => agentId,
+      status: () => ({
+        state: 'ready',
+        capabilities: {
+          ...caps,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+        limits: [],
+      }),
+      ensureReady: vi.fn(async () => runtime),
+      runtime: () => runtime,
+      runningConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: ConfigOption[]) => config,
+      whileOpening: (_agentId: string, start: Promise<unknown>) => start,
+    }
+
+    return { agents, connection, newCalls, resumeCalls, loadCalls, promptCalls, configCalls }
+  }
+
+  it('仅查看历史或修改配置不提前建树；用户发消息时基于最新默认分支自动新建单仓工作树并携带历史上下文继续', async () => {
+    const repo = path.join(dir, 'repo-single-gone')
+    const oldWt = path.join(dir, 'wt-old')
+    const newWt = path.join(dir, 'wt-new-latest')
+    await mkdir(repo, { recursive: true })
+
+    const modelConfig: ConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'gpt-5',
+        choices: [
+          { value: 'gpt-5', name: 'GPT-5' },
+          { value: 'gpt-5-pro', name: 'GPT-5 Pro' },
+        ],
+      },
+    ]
+
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'gone-single',
+          agentId: 'codex',
+          acpSessionId: 'acp-old-1',
+          projectPath: repo,
+          title: 'Old feature',
+          createdAt: 1,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/old-feature',
+          worktree: {
+            path: oldWt,
+            branch: 'kettu/old-feature',
+            base: 'old-base',
+            baseOid: OLD_OID,
+            removed: 'branch',
+          },
+        },
+      ],
+    })
+    await store.flush()
+
+    const createCalls: Array<{ projectPath: string; request: Record<string, unknown> }> = []
+    const copyCalls: Array<{ projectPath: string; worktreePath: string }> = []
+    const worktrees: Partial<WorktreeManager> = {
+      create: vi.fn(async (projectPath, request) => {
+        createCalls.push({ projectPath, request: request as Record<string, unknown> })
+        await mkdir(newWt, { recursive: true })
+        return {
+          path: newWt,
+          branch: 'kettu/continue-on-latest',
+          base: 'origin/main',
+          baseOid: NEW_OID,
+        }
+      }),
+      copyLocalFiles: vi.fn(async (projectPath, record) => {
+        copyCalls.push({ projectPath, worktreePath: record.path })
+      }),
+    }
+
+    const agent = makeInteractiveAgent({ initialConfig: modelConfig })
+    const threads = memoryThreadStore(
+      new Map([['gone-single', storedHistoryThread('acp-old-1', modelConfig)]]),
+    )
+    const { sessions } = manager({}, { agents: agent.agents, threads, worktrees })
+    await sessions.load()
+
+    // 1. 仅查看历史：绝不提前创建工作树，状态仍为 gone 且可读。
+    const opened = await sessions.open('gone-single')
+    expect(opened.entries.some((e) => e.kind === 'user')).toBe(true)
+    expect(sessions.summary('gone-single').worktree?.state).toBe('gone')
+    expect(createCalls).toHaveLength(0)
+
+    // 2. 发消息前切换模型：仅就地更新配置，绝不提前创建工作树或附着旧目录。
+    await sessions.setConfigOption('gone-single', 'model', 'gpt-5-pro')
+    expect(createCalls).toHaveLength(0)
+    expect(agent.resumeCalls).toHaveLength(0)
+    expect(agent.newCalls).toHaveLength(0)
+
+    // 3. 用户通过 Composer（queue）发出下一条消息：基于最新默认分支自动新建工作树并携带历史上下文。
+    const queued = await sessions.queue('gone-single', [
+      { type: 'text', text: 'Continue on latest default' },
+    ])
+    expect(queued).toEqual({ itemId: null })
+    await vi.waitFor(() => expect(agent.promptCalls).toHaveLength(1))
+    await vi.waitFor(() => expect(sessions.summary('gone-single').status).toBe('ready'))
+
+    expect(createCalls).toHaveLength(1)
+    expect(createCalls[0]!.projectPath).toBe(repo)
+    // 单仓工作树省略 base 以使用最新默认分支，并设置 singleRepository 防止误扩为多仓。
+    expect(createCalls[0]!.request).toMatchObject({
+      singleRepository: true,
+      text: 'Continue on latest default',
+    })
+    expect(createCalls[0]!.request.base).toBeUndefined()
+    expect(copyCalls).toEqual([{ projectPath: repo, worktreePath: newWt }])
+
+    // 不按旧目录 resumeSession，而是以新工作树目录开启全新会话并恢复发消息前修改的模型配置。
+    expect(agent.resumeCalls).toHaveLength(0)
+    expect(agent.newCalls).toHaveLength(1)
+    expect(agent.newCalls[0]!.cwd).toBe(newWt)
+    expect(agent.configCalls).toContainEqual({
+      sessionId: 'codex-new-1',
+      optionId: 'model',
+      value: 'gpt-5-pro',
+    })
+
+    // 完整历史上下文随首轮发送带入，且不重复拼入当前消息本身。
+    const sentText = agent.promptCalls[0]!.text
+    expect(sentText).toContain('First question on old branch')
+    expect(sentText).toContain('First answer from old worktree')
+    expect(sentText).toContain('Continue on latest default')
+    expect(sentText.indexOf('Continue on latest default')).toBe(
+      sentText.lastIndexOf('Continue on latest default'),
+    )
+
+    // 会话摘要与工作树状态立即更新为新工作树与新分支。
+    const updated = sessions.summary('gone-single')
+    expect(updated.branch).toBe('kettu/continue-on-latest')
+    expect(updated.worktree).toMatchObject({
+      path: newWt,
+      branch: 'kettu/continue-on-latest',
+      base: 'origin/main',
+      baseOid: NEW_OID,
+      state: 'ready',
+    })
+  })
+
+  it('多仓任务目录工作树和分支删除后，用户发消息按原仓库集合基于各自最新默认分支重建并沿用 cwd', async () => {
+    const workspace = path.join(dir, 'multi-ws')
+    const repoA = path.join(workspace, 'repo-a')
+    const repoB = path.join(workspace, 'repo-b')
+    const oldContainer = path.join(dir, 'wt-multi-old')
+    const newContainer = path.join(dir, 'wt-multi-new')
+    const newCwd = path.join(newContainer, 'repo-a')
+    await mkdir(repoA, { recursive: true })
+    await mkdir(repoB, { recursive: true })
+
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'gone-multi',
+          agentId: 'codex',
+          acpSessionId: 'acp-multi-old',
+          projectPath: repoA,
+          projectOwner: workspace,
+          title: 'Multi repo task',
+          createdAt: 1,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/multi-old',
+          worktree: {
+            path: oldContainer,
+            cwd: path.join(oldContainer, 'repo-a'),
+            branch: 'kettu/multi-old',
+            base: 'main',
+            baseOid: OLD_OID,
+            removed: 'branch',
+            repositories: [
+              {
+                repo: repoA,
+                path: path.join(oldContainer, 'repo-a'),
+                base: 'main',
+                baseOid: OLD_OID,
+              },
+              {
+                repo: repoB,
+                path: path.join(oldContainer, 'repo-b'),
+                base: 'dev',
+                baseOid: OLD_OID,
+              },
+            ],
+          },
+        },
+      ],
+    })
+    await store.flush()
+
+    const createCalls: Array<Record<string, unknown>> = []
+    const worktrees: Partial<WorktreeManager> = {
+      create: vi.fn(async (_projectPath, request) => {
+        createCalls.push(request as Record<string, unknown>)
+        await mkdir(newCwd, { recursive: true })
+        await mkdir(path.join(newContainer, 'repo-b'), { recursive: true })
+        return {
+          path: newContainer,
+          cwd: newCwd,
+          branch: 'kettu/multi-new',
+          base: 'origin/main',
+          baseOid: NEW_OID,
+          repositories: [
+            { repo: repoA, path: newCwd, base: 'origin/main', baseOid: NEW_OID },
+            {
+              repo: repoB,
+              path: path.join(newContainer, 'repo-b'),
+              base: 'origin/dev',
+              baseOid: NEW_OID,
+            },
+          ],
+        }
+      }),
+      copyLocalFiles: vi.fn(async () => {}),
+    }
+
+    const agent = makeInteractiveAgent()
+    const threads = memoryThreadStore(
+      new Map([['gone-multi', storedHistoryThread('acp-multi-old')]]),
+    )
+    const { sessions } = manager({}, { agents: agent.agents, threads, worktrees })
+    await sessions.load()
+
+    await sessions.prompt('gone-multi', [{ type: 'text', text: 'Follow up in both repos' }])
+    await vi.waitFor(() => expect(agent.promptCalls).toHaveLength(1))
+    await vi.waitFor(() => expect(sessions.summary('gone-multi').status).toBe('ready'))
+
+    expect(createCalls).toHaveLength(1)
+    expect(createCalls[0]).toEqual({
+      repositories: [repoA, repoB],
+      projectRoot: workspace,
+      text: 'Follow up in both repos',
+    })
+    expect(agent.newCalls[0]!.cwd).toBe(newCwd)
+    expect(sessions.summary('gone-multi').worktree).toMatchObject({
+      path: newContainer,
+      cwd: newCwd,
+      branch: 'kettu/multi-new',
+      state: 'ready',
+    })
+    expect(sessions.summary('gone-multi').worktree?.repositories).toHaveLength(2)
+  })
+
+  it('外部删目录与分支触发 recreate not_found 时，发送会话自动重建且不污染共享旧工作树的其他会话', async () => {
+    const repo = path.join(dir, 'repo-ext-del')
+    const sharedOldWt = path.join(dir, 'wt-shared-ext')
+    const freshWt = path.join(dir, 'wt-s1-fresh')
+    await mkdir(repo, { recursive: true })
+
+    const sharedWorktree = {
+      path: sharedOldWt,
+      branch: 'kettu/shared-old',
+      base: 'main',
+      baseOid: OLD_OID,
+    }
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        {
+          id: 's1',
+          agentId: 'codex',
+          acpSessionId: 'acp-s1',
+          projectPath: repo,
+          title: 'Session 1',
+          createdAt: 1,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/shared-old',
+          worktree: { ...sharedWorktree },
+        },
+        {
+          id: 's2',
+          agentId: 'codex',
+          acpSessionId: 'acp-s2',
+          projectPath: repo,
+          title: 'Session 2',
+          createdAt: 2,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/shared-old',
+          worktree: { ...sharedWorktree },
+        },
+      ],
+    })
+    await store.flush()
+
+    const worktrees: Partial<WorktreeManager> = {
+      recreate: vi.fn(async () => {
+        throw new HostError('not_found', 'Branch kettu/shared-old no longer exists')
+      }),
+      create: vi.fn(async () => {
+        await mkdir(freshWt, { recursive: true })
+        return {
+          path: freshWt,
+          branch: 'kettu/s1-fresh',
+          base: 'main',
+          baseOid: NEW_OID,
+        }
+      }),
+      copyLocalFiles: vi.fn(async () => {}),
+    }
+
+    const agent = makeInteractiveAgent()
+    const threads = memoryThreadStore(
+      new Map([
+        ['s1', storedHistoryThread('acp-s1')],
+        ['s2', storedHistoryThread('acp-s2')],
+      ]),
+    )
+    const { sessions } = manager({}, { agents: agent.agents, threads, worktrees })
+    await sessions.load()
+
+    await sessions.prompt('s1', [{ type: 'text', text: 'Keep going on s1' }])
+    await vi.waitFor(() => expect(agent.promptCalls).toHaveLength(1))
+    await vi.waitFor(() => expect(sessions.summary('s1').status).toBe('ready'))
+
+    expect(sessions.summary('s1').worktree).toMatchObject({
+      path: freshWt,
+      branch: 'kettu/s1-fresh',
+      state: 'ready',
+    })
+    // s2 仍保持原工作树记录并正确标记为 gone，不会被强行绑定到 s1 的新工作树。
+    expect(sessions.summary('s2').worktree).toMatchObject({
+      path: sharedOldWt,
+      branch: 'kettu/shared-old',
+      state: 'gone',
+    })
+  })
+
+  it('严格保留安全护栏：resumeInterrupted、系统/工具发送与损坏记录一律拒绝，新建失败不破坏原状态且可重试', async () => {
+    const repo = path.join(dir, 'repo-guards')
+    const oldWt = path.join(dir, 'wt-guard-old')
+    const retryWt = path.join(dir, 'wt-guard-retry')
+    await mkdir(repo, { recursive: true })
+
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'interrupted-gone',
+          agentId: 'codex',
+          acpSessionId: 'acp-int',
+          projectPath: repo,
+          title: 'Interrupted gone',
+          createdAt: 1,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/int-gone',
+          interrupted: { reason: 'update', at: 99, waitingForUser: false },
+          worktree: {
+            path: oldWt,
+            branch: 'kettu/int-gone',
+            base: 'main',
+            baseOid: OLD_OID,
+            removed: 'branch',
+          },
+        },
+        {
+          id: 'interrupted-ext-del',
+          agentId: 'codex',
+          acpSessionId: 'acp-int-ext',
+          projectPath: repo,
+          title: 'Interrupted external deleted branch',
+          createdAt: 2,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/ext-gone',
+          interrupted: { reason: 'restart', at: 99, waitingForUser: false },
+          worktree: {
+            path: path.join(dir, 'wt-ext-missing'),
+            branch: 'kettu/ext-gone',
+            base: 'main',
+            baseOid: OLD_OID,
+          },
+        },
+        {
+          id: 'corrupted-wt',
+          agentId: 'codex',
+          acpSessionId: 'acp-bad',
+          projectPath: repo,
+          title: 'Corrupted',
+          createdAt: 3,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          worktree: { path: '', branch: '', base: '', baseOid: '', removed: 'branch' },
+        },
+      ],
+    })
+    await store.flush()
+
+    let failCreate = true
+    const createMock = vi.fn(async () => {
+      if (failCreate) throw new HostError('git_error', 'disk full during worktree add')
+      await mkdir(retryWt, { recursive: true })
+      return {
+        path: retryWt,
+        branch: 'kettu/retry-ok',
+        base: 'main',
+        baseOid: NEW_OID,
+      }
+    })
+    const worktrees: Partial<WorktreeManager> = {
+      recreate: vi.fn(async () => {
+        throw new HostError('not_found', 'Branch kettu/ext-gone no longer exists')
+      }),
+      create: createMock,
+      copyLocalFiles: vi.fn(async () => {}),
+    }
+
+    const agent = makeInteractiveAgent()
+    const threads = memoryThreadStore(
+      new Map([
+        ['interrupted-gone', storedHistoryThread('acp-int')],
+        ['interrupted-ext-del', storedHistoryThread('acp-int-ext')],
+        ['corrupted-wt', storedHistoryThread('acp-bad')],
+      ]),
+    )
+    const { sessions } = manager({}, { agents: agent.agents, threads, worktrees })
+    await sessions.load()
+
+    // 1. resumeInterrupted 拒绝已标记 removed: 'branch' 的会话，且不调 create。
+    await expect(sessions.resumeInterrupted('interrupted-gone')).rejects.toMatchObject({
+      code: 'restricted',
+      data: { worktreeGone: true },
+    })
+    expect(createMock).not.toHaveBeenCalled()
+
+    // 2. 即使分支在外部被删、尚未标 removed: 'branch'，resumeInterrupted 也绝不自动新建工作树。
+    const resExt = await sessions.resumeInterrupted('interrupted-ext-del')
+    expect(resExt).toEqual({ resumed: true })
+    await vi.waitFor(() => expect(sessions.summary('interrupted-ext-del').status).toBe('failed'))
+    expect(sessions.summary('interrupted-ext-del').worktree?.state).toBe('gone')
+    expect(createMock).not.toHaveBeenCalled()
+
+    // 3. 系统提醒（kettu: true）与 sendFromTool 仍拒绝 gone 工作树。
+    await expect(
+      sessions.queue(
+        'interrupted-gone',
+        [{ type: 'text', text: 'auto' }],
+        undefined,
+        undefined,
+        undefined,
+        {
+          kettu: true,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'restricted', data: { worktreeGone: true } })
+    await expect(
+      sessions.sendFromTool('interrupted-gone', 'tool ping', undefined, false),
+    ).rejects.toMatchObject({ code: 'restricted', data: { worktreeGone: true } })
+
+    // 4. 损坏不可读的 UNREADABLE_WORKTREE 绝不允许通过用户发消息自动恢复。
+    await expect(
+      sessions.queue('corrupted-wt', [{ type: 'text', text: 'try send' }]),
+    ).rejects.toMatchObject({ code: 'restricted', data: { worktreeGone: true } })
+    expect(createMock).not.toHaveBeenCalled()
+
+    // 5. 新建工作树失败时不破坏原有 worktree/acpSessionId 状态，修复后 retry 成功重建并继续。
+    await sessions.queue('interrupted-gone', [{ type: 'text', text: 'User continues' }])
+    await vi.waitFor(() => expect(sessions.summary('interrupted-gone').status).toBe('failed'))
+    expect(sessions.summary('interrupted-gone').error).toContain('disk full during worktree add')
+    expect(sessions.summary('interrupted-gone').worktree).toMatchObject({
+      path: oldWt,
+      branch: 'kettu/int-gone',
+      state: 'gone',
+    })
+    expect(sessions.summary('interrupted-gone').acpSessionId).toBe('acp-int')
+
+    failCreate = false
+    await sessions.retry('interrupted-gone')
+    await vi.waitFor(() => expect(sessions.summary('interrupted-gone').status).toBe('ready'))
+    expect(sessions.summary('interrupted-gone').worktree).toMatchObject({
+      path: retryWt,
+      branch: 'kettu/retry-ok',
+      state: 'ready',
+    })
+    expect(agent.promptCalls).toHaveLength(1)
+  })
+
+  it('无本地缓存的已删分支空会话打开不报 failed，且仅支持 loadSession 的 Agent 也能安全新建工作树续聊', async () => {
+    const repo = path.join(dir, 'repo-load-only')
+    const oldWt = path.join(dir, 'wt-load-old')
+    const newWt = path.join(dir, 'wt-load-new')
+    const emptyNewWt = path.join(dir, 'wt-empty-new')
+    await mkdir(repo, { recursive: true })
+
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'empty-gone',
+          agentId: 'codex',
+          acpSessionId: 'acp-empty-old',
+          projectPath: repo,
+          title: 'Empty gone session',
+          createdAt: 1,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/empty-old',
+          worktree: {
+            path: oldWt,
+            branch: 'kettu/empty-old',
+            base: 'main',
+            baseOid: OLD_OID,
+            removed: 'branch',
+          },
+        },
+        {
+          id: 'load-only-gone',
+          agentId: 'codex',
+          acpSessionId: 'acp-load-old',
+          projectPath: repo,
+          title: 'Load-only agent session',
+          createdAt: 2,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/load-old',
+          worktree: {
+            path: path.join(dir, 'wt-load-old-2'),
+            branch: 'kettu/load-old',
+            base: 'main',
+            baseOid: OLD_OID,
+            removed: 'branch',
+          },
+        },
+      ],
+    })
+    await store.flush()
+
+    let idx = 0
+    const worktrees: Partial<WorktreeManager> = {
+      create: vi.fn(async () => {
+        idx += 1
+        const target = idx === 1 ? emptyNewWt : newWt
+        await mkdir(target, { recursive: true })
+        return {
+          path: target,
+          branch: `kettu/recovered-${idx}`,
+          base: 'main',
+          baseOid: NEW_OID,
+        }
+      }),
+      copyLocalFiles: vi.fn(async () => {}),
+    }
+
+    const agent = makeInteractiveAgent({ resumeSession: false, loadSession: true })
+    const threads = memoryThreadStore(
+      new Map([['load-only-gone', storedHistoryThread('acp-load-old')]]),
+    )
+    const { sessions } = manager({}, { agents: agent.agents, threads, worktrees })
+    await sessions.load()
+
+    // 1. 无本地缓存的已删分支空会话：open() 保持 closed 不进入 failed，也不提前建树。
+    const emptySnap = await sessions.open('empty-gone')
+    expect(emptySnap.session.status).toBe('closed')
+    expect(worktrees.create).not.toHaveBeenCalled()
+    await sessions.queue('empty-gone', [{ type: 'text', text: 'First real message' }])
+    await vi.waitFor(() => expect(sessions.summary('empty-gone').status).toBe('ready'))
+    expect(agent.loadCalls).toHaveLength(0)
+    expect(agent.newCalls[0]!.cwd).toBe(emptyNewWt)
+
+    // 2. 仅支持 loadSession 的 Agent：不调用旧目录 loadSession，直接新开会话并携带历史上下文。
+    await sessions.queue('load-only-gone', [
+      { type: 'text', text: 'Continue with loadSession agent' },
+    ])
+    await vi.waitFor(() => expect(sessions.summary('load-only-gone').status).toBe('ready'))
+    expect(agent.loadCalls).toHaveLength(0)
+    expect(agent.newCalls[1]!.cwd).toBe(newWt)
+    expect(agent.promptCalls[1]!.text).toContain('First question on old branch')
+    expect(agent.promptCalls[1]!.text).toContain('Continue with loadSession agent')
+  })
+
+  it('已删工作树会话通过 switchAgent 切换智能体发消息时，新建工作树并保留交接上下文', async () => {
+    const repo = path.join(dir, 'repo-switch-gone')
+    const oldWt = path.join(dir, 'wt-switch-old')
+    const newWt = path.join(dir, 'wt-switch-new')
+    await mkdir(repo, { recursive: true })
+
+    const store = sessionsFile(dir, log)
+    store.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'switch-gone',
+          agentId: 'codex',
+          acpSessionId: 'acp-codex-old',
+          projectPath: repo,
+          title: 'Switch agent gone',
+          createdAt: 1,
+          updatedAt: 100,
+          lastViewedAt: 100,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: 'kettu/switch-old',
+          worktree: {
+            path: oldWt,
+            branch: 'kettu/switch-old',
+            base: 'main',
+            baseOid: OLD_OID,
+            removed: 'branch',
+          },
+        },
+      ],
+    })
+    await store.flush()
+
+    const worktrees: Partial<WorktreeManager> = {
+      create: vi.fn(async () => {
+        await mkdir(newWt, { recursive: true })
+        return {
+          path: newWt,
+          branch: 'kettu/switch-new',
+          base: 'origin/main',
+          baseOid: NEW_OID,
+        }
+      }),
+      copyLocalFiles: vi.fn(async () => {}),
+    }
+
+    const agent = makeInteractiveAgent({ id: 'claude-code' })
+    const threads = memoryThreadStore(
+      new Map([['switch-gone', storedHistoryThread('acp-codex-old')]]),
+    )
+    const { sessions } = manager({}, { agents: agent.agents, threads, worktrees })
+    await sessions.load()
+
+    await sessions.switchAgent({
+      sessionId: 'switch-gone',
+      agentId: 'claude-code',
+      content: [{ type: 'text', text: 'Take over on fresh worktree' }],
+    })
+    await vi.waitFor(() => expect(agent.promptCalls).toHaveLength(1))
+    await vi.waitFor(() => expect(sessions.summary('switch-gone').status).toBe('ready'))
+
+    expect(agent.newCalls[0]!.cwd).toBe(newWt)
+    expect(agent.promptCalls[0]!.text).toContain('First question on old branch')
+    expect(agent.promptCalls[0]!.text).toContain('Take over on fresh worktree')
+    expect(sessions.summary('switch-gone')).toMatchObject({
+      agentId: 'claude-code',
+      branch: 'kettu/switch-new',
+      worktree: {
+        path: newWt,
+        branch: 'kettu/switch-new',
+        state: 'ready',
+      },
+    })
+  })
+})
+
+describe('custom scratch session root (#4565)', () => {
+  function makeScratchAgent() {
+    let seq = 0
+    const connection = {
+      isClosed: false,
+      ownInstructions: true,
+      reopen: vi.fn(),
+      register: vi.fn(),
+      unregister: vi.fn(),
+      closeSession: vi.fn(async () => {}),
+      newSession: vi.fn(async () => {
+        seq += 1
+        return { sessionId: `claude-scratch-${seq}`, config: [] }
+      }),
+      prompt: vi.fn(async () => ({ stopReason: 'end_turn' as StopReason })),
+      cancel: vi.fn(async () => {}),
+      setConfigOption: vi.fn(async () => []),
+      deleteSession: vi.fn(async () => {}),
+      resumeSession: vi.fn(async () => ({ config: [] })),
+      loadSession: vi.fn(async () => ({ config: [] })),
+    } as unknown as AgentConnection
+    const runtime = {
+      agentId: 'claude-code' as const,
+      connection,
+      init: {
+        agent: { name: 'Claude Code', version: '1.0.0' },
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          forkSession: true,
+          closeSession: true,
+        },
+        authMethods: [],
+      },
+      account: null,
+    } as unknown as AgentRuntime
+    return {
+      has: () => true,
+      isDisabled: () => false,
+      assertEnabled: () => {},
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown[]) => config,
+    } as unknown as Partial<AgentManager>
+  }
+
+  it('routes only new no-project sessions to custom root, drops stale prepared scratch drafts, and keeps legacy sessions compatible across restarts', async () => {
+    const defaultRoot = path.join(dir, 'scratch')
+    const customRoot = path.join(dir, 'custom-scratch')
+    const fakeHome = path.join(dir, 'fake-home')
+    const scratch = new ScratchFolders(defaultRoot, process.platform, undefined, {
+      homedir: fakeHome,
+    })
+    await scratch.ready()
+
+    const agents = makeScratchAgent()
+    const { sessions, added } = manager({}, { agents, scratch })
+    await sessions.load()
+
+    // 1. 默认根下创建老无项目会话 S1。
+    const legacy = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: null,
+      prompt: [{ type: 'text', text: 'Legacy scratch session' }],
+    })
+    await vi.waitFor(() => expect(sessions.summary(legacy.id).status).toBe('ready'))
+    const realDefault = await realpath(defaultRoot)
+    expect(legacy.scratch).toBe(true)
+    expect(legacy.projectPath.startsWith(realDefault + path.sep)).toBe(true)
+
+    // 2. 预热一个默认根下的无项目草稿会话，然后切换自定义根目录并丢弃旧草稿。
+    const prepared = await sessions.prepare({ agentId: 'claude-code', projectPath: null }, 'port-1')
+    expect(prepared.projectPath.startsWith(realDefault + path.sep)).toBe(true)
+
+    await scratch.setCustomRoot(customRoot)
+    await sessions.dropPreparedScratch()
+    await expect(access(prepared.projectPath)).rejects.toThrow()
+
+    // 3. 切换自定义根后新建无项目会话 S2 落在 customRoot，且 S1 保持原路径与 scratch 标记。
+    const custom = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: null,
+      prompt: [{ type: 'text', text: 'Custom root scratch session' }],
+    })
+    await vi.waitFor(() => expect(sessions.summary(custom.id).status).toBe('ready'))
+    const realCustom = await realpath(customRoot)
+    expect(custom.scratch).toBe(true)
+    expect(custom.projectPath.startsWith(realCustom + path.sep)).toBe(true)
+    expect(sessions.summary(legacy.id).projectPath).toBe(legacy.projectPath)
+    expect(sessions.summary(legacy.id).scratch).toBe(true)
+    expect(added).toHaveLength(0)
+
+    await sessions.flush()
+
+    // 4. 恢复默认目录并模拟宿主重启：S1（默认根）与 S2（旧自定义根）均仍识别为 scratch 且不注册项目。
+    const restartedScratch = new ScratchFolders(defaultRoot, process.platform, undefined, {
+      customRoot: null,
+      homedir: fakeHome,
+    })
+    await restartedScratch.ready()
+    const restarted = manager({}, { agents, scratch: restartedScratch })
+    await restarted.sessions.load()
+
+    expect(restarted.sessions.summary(legacy.id)).toMatchObject({
+      projectPath: legacy.projectPath,
+      scratch: true,
+    })
+    expect(restarted.sessions.summary(custom.id)).toMatchObject({
+      projectPath: custom.projectPath,
+      scratch: true,
+    })
+    expect(restartedScratch.contains(legacy.projectPath)).toBe(true)
+    expect(restartedScratch.contains(custom.projectPath)).toBe(true)
+    expect(restarted.added).toHaveLength(0)
+  })
+})
+
+describe('limit cancelContinue and byAgent wakeup (#4766)', () => {
+  const LIMIT_ERR_5H = "You've hit your 5-hour limit · resets 7pm (Asia/Shanghai)"
+  const LIMIT_ERR_NEXT_5H = "You've hit your 5-hour limit · resets 12am (Asia/Shanghai)"
+  const LIMIT_ERR_7D = "You've hit your weekly limit · resets Mon 9am (Asia/Shanghai)"
+
+  function createLimitHarness(initialNow: number) {
+    let clock = initialNow
+    let acpSeq = 0
+    const targets = new Map<string, SessionTarget>()
+    let agentLimits: PlanLimit[] = []
+    let promptHandler: (
+      acpId: string,
+      blocks: unknown,
+    ) => Promise<{
+      stopReason: StopReason
+      tokens: null
+    }> = async () => {
+      throw new AgentRequestError('agent_error', LIMIT_ERR_5H)
+    }
+
+    // 使用内存 ThreadStore 保存快照，支持模拟宿主机重启后完整恢复线程条目。
+    const storedThreads = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      load: async (sessionId: string) => storedThreads.get(sessionId) ?? null,
+      page: async (sessionId: string) => {
+        const stored = storedThreads.get(sessionId)
+        if (!stored) return null
+        return {
+          head: stored.head,
+          session: stored.session,
+          entries: stored.entries.map((item) => item.entry),
+          from: stored.entries[0]?.pos ?? 0,
+          older: null,
+          plan: null,
+        }
+      },
+      write: async (sessionId: string, write: ThreadWrite) => {
+        const prev = storedThreads.get(sessionId)
+        const byPos = new Map<number, ThreadEntry>(
+          (prev?.entries ?? []).map((item) => [item.pos, item.entry]),
+        )
+        if (write.replace) byPos.clear()
+        if (write.cut !== undefined) {
+          for (const pos of [...byPos.keys()]) {
+            if (pos >= write.cut) byPos.delete(pos)
+          }
+        }
+        for (const item of write.entries) byPos.set(item.pos, item.entry)
+        const entries = [...byPos.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([pos, entry]) => ({ pos, entry }))
+        storedThreads.set(sessionId, {
+          head: write.head,
+          session: write.session ?? prev?.session ?? EMPTY_SESSION,
+          entries,
+          setAside: write.setAside ?? prev?.setAside ?? [],
+        })
+      },
+      remove: async (sessionIds: readonly string[]) => {
+        for (const sessionId of sessionIds) storedThreads.delete(sessionId)
+      },
+      putOrigin: async () => {},
+    }
+
+    const capabilities = {
+      resumeSession: true,
+      loadSession: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const connection = {
+      isClosed: false,
+      register: (acpId: string, target: SessionTarget) => {
+        targets.set(acpId, target)
+      },
+      unregister: (acpId: string) => {
+        targets.delete(acpId)
+      },
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-limit-${++acpSeq}`, config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      prompt: (acpId: string, blocks: unknown) => promptHandler(acpId, blocks),
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: { capabilities },
+      connection,
+    }
+    const agentStatus = () => ({
+      id: 'claude-code' as const,
+      name: 'Claude Code',
+      state: 'ready' as const,
+      capabilities,
+      account: { kind: 'account' as const, label: 'Claude Pro', email: 'me@example.com' },
+      limits: agentLimits,
+    })
+    const makeManager = (continueAfterLimit = true) =>
+      manager(
+        {},
+        {
+          now: () => clock,
+          threads,
+          settings: { continueAfterLimit },
+          agents: {
+            name: () => 'Claude Code',
+            has: () => true,
+            isDisabled: () => false,
+            status: agentStatus,
+            runtime: () => runtime,
+            ensureReady: async () => runtime,
+            refreshLimits: async () => {},
+            runningConfig: () => ({ folder: null, chosen: null }),
+            environmentConfig: () => null,
+            signedIn: () => {},
+            sessionsChanged: () => {},
+            restoreConfig: (_agentId: string, config: unknown) => config,
+          },
+        },
+      )
+
+    return {
+      makeManager,
+      targets,
+      storedThreads,
+      setClock: (next: number) => {
+        clock = next
+      },
+      getClock: () => clock,
+      setLimits: (next: PlanLimit[]) => {
+        agentLimits = next
+      },
+      setPromptHandler: (next: typeof promptHandler) => {
+        promptHandler = next
+      },
+      agentStatus,
+    }
+  }
+
+  it('点过「不自动继续」后，byAgent 后台唤醒再次撞上同一限额窗口不会重排期也不会叠出重复失败卡', async () => {
+    const repo = path.join(dir, 'repo-limit-cancel-by-agent')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_000_000_000
+    const resetsAt5h = baseNow + 2 * 3_600_000
+    const harness = createLimitHarness(baseNow)
+    harness.setLimits([
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: resetsAt5h,
+        state: 'reached',
+        observedAt: baseNow,
+      },
+    ])
+
+    const { sessions } = harness.makeManager(true)
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Run background build' }],
+    })
+    const sid = created.id
+
+    // 主回合撞上 5 小时限额，生成第 1 张带 cause: 'turn_failed' 的失败卡并排期自动继续。
+    await vi.waitFor(() => {
+      const lastTurn = sessions.summary(sid).lastTurn
+      expect(lastTurn?.reason).toBe('limit')
+      expect(lastTurn?.continuesAt).toBe(resetsAt5h)
+    })
+    const afterFirst = await sessions.open(sid)
+    const firstNotices = afterFirst.entries.filter((entry) => entry.kind === 'notice')
+    expect(firstNotices).toHaveLength(1)
+    expect(firstNotices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'error',
+      cause: 'turn_failed',
+      description: LIMIT_ERR_5H,
+    })
+    const firstNoticeId = firstNotices[0]!.id
+    const acpId = afterFirst.session.acpSessionId!
+    const target = harness.targets.get(acpId)!
+    expect(target).toBeDefined()
+
+    // 用户点击「不自动继续」：continuesAt 置为 null，同时记下已取消的限额窗口签名。
+    await sessions.cancelContinue(sid)
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+
+    // 模拟后台命令退出触发 byAgent 唤醒回合，并带入 12 秒精度的同一 5h 重置时间戳（兼容 /usage 与事件差异）。
+    harness.setClock(baseNow + 90_000)
+    harness.setLimits([
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: resetsAt5h + 12_000,
+        state: 'reached',
+        observedAt: baseNow + 90_000,
+      },
+    ])
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    expect(sessions.summary(sid).status).toBe('running')
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_5H),
+        },
+      ],
+    })
+
+    // 不重新开启自动继续，保持 continuesAt: null。
+    expect(sessions.summary(sid).status).toBe('ready')
+    expect(sessions.summary(sid).lastTurn?.reason).toBe('limit')
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+
+    // 线程中依然只有原失败卡，不叠出第二张无 cause 的割裂卡片。
+    const afterWakeup = await sessions.open(sid)
+    const wakeupNotices = afterWakeup.entries.filter((entry) => entry.kind === 'notice')
+    expect(wakeupNotices).toHaveLength(1)
+    expect(wakeupNotices[0]).toMatchObject({
+      id: firstNoticeId,
+      kind: 'notice',
+      severity: 'error',
+      cause: 'turn_failed',
+      description: LIMIT_ERR_5H,
+    })
+
+    // 连续第二次后台唤醒再次撞上同一限额窗口，依旧不重排期、不叠卡。
+    harness.setClock(baseNow + 180_000)
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_5H),
+        },
+      ],
+    })
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+    const afterSecondWakeup = await sessions.open(sid)
+    expect(afterSecondWakeup.entries.filter((entry) => entry.kind === 'notice')).toHaveLength(1)
+  })
+
+  it('用户主动点击重试或发送新消息会清除已取消的限额窗口标记', async () => {
+    const repo = path.join(dir, 'repo-limit-cancel-user-retry')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_000_000_000
+    const resetsAt5h = baseNow + 2 * 3_600_000
+    const harness = createLimitHarness(baseNow)
+    harness.setLimits([
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: resetsAt5h,
+        state: 'reached',
+        observedAt: baseNow,
+      },
+    ])
+
+    const { sessions } = harness.makeManager(true)
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'First attempt' }],
+    })
+    const sid = created.id
+    await vi.waitFor(() => expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h))
+
+    // 取消自动继续。
+    await sessions.cancelContinue(sid)
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+
+    // 用户主动点击重试：清除取消态，若再次撞上限额则恢复按全局设置排期自动继续。
+    await sessions.retry(sid)
+    await vi.waitFor(() => {
+      expect(sessions.summary(sid).status).toBe('ready')
+      expect(sessions.summary(sid).lastTurn?.reason).toBe('limit')
+      expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h)
+    })
+
+    // 再次取消后，用户主动发送新消息同样清除取消态。
+    await sessions.cancelContinue(sid)
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+    await sessions.prompt(sid, [{ type: 'text', text: 'Manual follow-up' }])
+    await vi.waitFor(() => {
+      expect(sessions.summary(sid).status).toBe('ready')
+      expect(sessions.summary(sid).lastTurn?.reason).toBe('limit')
+      expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h)
+    })
+  })
+
+  it('进入新限额窗口或切换不同限额窗口后清除旧取消态，恢复正常自动继续排期', async () => {
+    const repo = path.join(dir, 'repo-limit-new-window')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_000_000_000
+    const resetsAt5h = baseNow + 2 * 3_600_000
+    const resetsAtNext5h = resetsAt5h + 5 * 3_600_000
+    const resetsAt7d = baseNow + 3 * 24 * 3_600_000
+    const harness = createLimitHarness(baseNow)
+    harness.setLimits([
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: resetsAt5h,
+        state: 'reached',
+        observedAt: baseNow,
+      },
+    ])
+
+    const { sessions } = harness.makeManager(true)
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Long running job' }],
+    })
+    const sid = created.id
+    await vi.waitFor(() => expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h))
+
+    await sessions.cancelContinue(sid)
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+
+    const snap = await sessions.open(sid)
+    const target = harness.targets.get(snap.session.acpSessionId!)!
+
+    // 进入新的 5 小时限额窗口：清除旧窗口取消态并正常排期新重置时间，同时新增新窗口失败卡。
+    const later = resetsAt5h + 30 * 60_000
+    harness.setClock(later)
+    harness.setLimits([
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: resetsAtNext5h,
+        state: 'reached',
+        observedAt: later,
+      },
+    ])
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_NEXT_5H),
+        },
+      ],
+    })
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAtNext5h)
+    expect((await sessions.open(sid)).entries.filter((e) => e.kind === 'notice')).toHaveLength(2)
+
+    // 取消该 5h 窗口后，如果切换撞上 7 天限额窗口，同样属于新窗口并正常排期。
+    await sessions.cancelContinue(sid)
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+    harness.setLimits([
+      {
+        window: 'seven_day',
+        label: 'Weekly',
+        usedPercent: 100,
+        resetsAt: resetsAt7d,
+        state: 'reached',
+        observedAt: later + 60_000,
+      },
+    ])
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_7D),
+        },
+      ],
+    })
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt7d)
+  })
+
+  it('用户未点击「不自动继续」时，byAgent 撞上同一限额窗口仍保持正常自动继续排期且不叠卡', async () => {
+    const repo = path.join(dir, 'repo-limit-normal-by-agent')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_000_000_000
+    const resetsAt5h = baseNow + 2 * 3_600_000
+    const harness = createLimitHarness(baseNow)
+    harness.setLimits([
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: resetsAt5h,
+        state: 'reached',
+        observedAt: baseNow,
+      },
+    ])
+
+    const { sessions } = harness.makeManager(true)
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Watch build' }],
+    })
+    const sid = created.id
+    await vi.waitFor(() => expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h))
+
+    const snap = await sessions.open(sid)
+    const firstNoticeId = snap.entries.find((e) => e.kind === 'notice')!.id
+    const target = harness.targets.get(snap.session.acpSessionId!)!
+
+    // 用户没有取消自动继续；后台唤醒撞上同一未重置限额窗口时，继续保留自动续跑排期，且复用原卡不叠出割裂卡片。
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_5H),
+        },
+      ],
+    })
+
+    expect(sessions.summary(sid).lastTurn?.reason).toBe('limit')
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h)
+    const notices = (await sessions.open(sid)).entries.filter((e) => e.kind === 'notice')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ id: firstNoticeId, cause: 'turn_failed' })
+  })
+
+  it('byAgent 产生可见输出后失败不误复用旧卡，且延迟到达的 turnLimited 同样尊重已取消窗口', async () => {
+    const repo = path.join(dir, 'repo-limit-visible-output-and-delayed')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_000_000_000
+    const resetsAt5h = baseNow + 2 * 3_600_000
+    const limit5h: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 100,
+      resetsAt: resetsAt5h,
+      state: 'reached',
+      observedAt: baseNow,
+    }
+    const harness = createLimitHarness(baseNow)
+    harness.setLimits([limit5h])
+
+    const { sessions } = harness.makeManager(true)
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Run job' }],
+    })
+    const sid = created.id
+    await vi.waitFor(() => expect(sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h))
+
+    await sessions.cancelContinue(sid)
+    const snap = await sessions.open(sid)
+    const target = harness.targets.get(snap.session.acpSessionId!)!
+
+    // 场景 A：byAgent 先输出了新的可见 agent 回复，再撞上同一限额——不重排期，但正常新增失败卡不吞掉中间内容。
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'm:bg-reply',
+            markdown: '后台任务已完成，准备汇总结果',
+            attachments: [],
+            streaming: false,
+          },
+        },
+      ],
+      effects: [],
+    })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_5H),
+        },
+      ],
+    })
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+    expect((await sessions.open(sid)).entries.filter((e) => e.kind === 'notice')).toHaveLength(2)
+
+    // 场景 B：byAgent 失败瞬间 limits 尚未到达（先落为 failed），随后 turnLimited 延迟升级为同一已取消窗口。
+    harness.setLimits([])
+    target.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_5H),
+        },
+      ],
+    })
+    expect(sessions.summary(sid).lastTurn?.reason).toBe('failed')
+
+    harness.setLimits([limit5h])
+    sessions.turnLimited(sid, harness.agentStatus() as never, limit5h)
+    expect(sessions.summary(sid).lastTurn?.reason).toBe('limit')
+    expect(sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+  })
+
+  it('持久化重启后保留已取消窗口签名，且兼容旧版仅保存 continuesAt: null 的持久化记录', async () => {
+    const repo = path.join(dir, 'repo-limit-persist-compat')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_000_000_000
+    const resetsAt5h = baseNow + 2 * 3_600_000
+    const limit5h: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 100,
+      resetsAt: resetsAt5h,
+      state: 'reached',
+      observedAt: baseNow,
+    }
+    const harness = createLimitHarness(baseNow)
+    harness.setLimits([limit5h])
+
+    // 1. 新版流程：撞限额 → 取消自动继续 → flush 落盘 → 模拟宿主机重启。
+    const first = harness.makeManager(true)
+    await first.sessions.load()
+    const created = await first.sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Persist cancel' }],
+    })
+    const sid = created.id
+    await vi.waitFor(() =>
+      expect(first.sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt5h),
+    )
+    const firstSnap = await first.sessions.open(sid)
+    const firstNoticeId = firstSnap.entries.find((e) => e.kind === 'notice')!.id
+    await first.sessions.cancelContinue(sid)
+    await first.sessions.flush()
+    first.sessions.shutdown()
+
+    // 验证磁盘 sessions.json 已持久化 cancelledLimit。
+    const persisted = await first.file.load()
+    const saved = persisted.sessions.find((item) => item.id === sid)
+    expect(saved?.cancelledLimit).toEqual({ window: 'five_hour', resetsAt: resetsAt5h })
+
+    // 2. 同时向 sessions.json 注入一条旧版记录（无 cancelledLimit，仅保留 lastTurn.continuesAt: null）。
+    const legacyId = 'sess-legacy-cancelled-limit'
+    const legacyAcpId = 'acp-legacy-limit'
+    const legacyNotice: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:legacy-fail',
+      severity: 'error',
+      title: 'The turn failed',
+      description: LIMIT_ERR_5H,
+      cause: 'turn_failed',
+    }
+    harness.storedThreads.set(legacyId, {
+      head: { agentId: 'claude-code', acpSessionId: legacyAcpId },
+      session: EMPTY_SESSION,
+      entries: [
+        {
+          pos: 0,
+          entry: { kind: 'user', id: 'e:legacy-u', content: [{ type: 'text', text: 'hi' }] },
+        },
+        { pos: 1, entry: legacyNotice },
+      ],
+      setAside: [],
+    })
+    first.file.save({
+      version: 1,
+      sessions: [
+        ...persisted.sessions,
+        {
+          id: legacyId,
+          agentId: 'claude-code',
+          acpSessionId: legacyAcpId,
+          projectPath: repo,
+          title: 'Legacy cancelled session',
+          createdAt: baseNow,
+          updatedAt: baseNow,
+          lastViewedAt: baseNow,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+          lastTurn: {
+            reason: 'limit',
+            endedAt: baseNow,
+            error: LIMIT_ERR_5H,
+            limit: {
+              window: 'five_hour',
+              label: '5-hour',
+              account: 'Claude Pro',
+              resetsAt: resetsAt5h,
+            },
+            continuesAt: null,
+          },
+        } satisfies SessionRecord,
+      ],
+    })
+    await first.file.flush()
+
+    // 3. 启动全新 SessionManager（模拟重启后恢复），通过 attachEarly 恢复底层连接但不发用户消息，
+    // 验证新旧两条记录在重启后遇到 byAgent 同窗口限额失败时，均不会重排期也不会叠出重复失败卡。
+    const restarted = harness.makeManager(true)
+    await restarted.sessions.load()
+    expect(restarted.sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+    expect(restarted.sessions.summary(legacyId).lastTurn?.continuesAt).toBeNull()
+
+    // 3a. 新版持久化恢复（带 cancelledLimit）
+    await restarted.sessions.attachEarly(sid)
+    const restartedSnap = await restarted.sessions.open(sid)
+    const restartedTarget = harness.targets.get(restartedSnap.session.acpSessionId!)!
+    expect(restartedTarget).toBeDefined()
+    restartedTarget.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    restartedTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_5H),
+        },
+      ],
+    })
+    expect(restarted.sessions.summary(sid).lastTurn?.reason).toBe('limit')
+    expect(restarted.sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+    const restartedNotices = (await restarted.sessions.open(sid)).entries.filter(
+      (entry) => entry.kind === 'notice',
+    )
+    expect(restartedNotices).toHaveLength(1)
+    expect(restartedNotices[0]).toMatchObject({ id: firstNoticeId, cause: 'turn_failed' })
+
+    // 3b. 旧版持久化升级兼容（无 cancelledLimit，仅带 lastTurn.continuesAt: null）
+    await restarted.sessions.attachEarly(legacyId)
+    const legacyTarget = harness.targets.get(legacyAcpId)!
+    expect(legacyTarget).toBeDefined()
+    legacyTarget.apply({ patches: [], effects: [{ kind: 'agentTurn', phase: 'started' }] })
+    legacyTarget.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'agentTurn',
+          phase: 'failed',
+          error: new AgentRequestError('agent_error', LIMIT_ERR_5H),
+        },
+      ],
+    })
+    expect(restarted.sessions.summary(legacyId).lastTurn?.reason).toBe('limit')
+    expect(restarted.sessions.summary(legacyId).lastTurn?.continuesAt).toBeNull()
+    const legacyNotices = (await restarted.sessions.open(legacyId)).entries.filter(
+      (entry) => entry.kind === 'notice',
+    )
+    expect(legacyNotices).toHaveLength(1)
+    expect(legacyNotices[0]).toMatchObject({ id: 'e:legacy-fail', cause: 'turn_failed' })
+    await restarted.sessions.flush()
+    const upgraded = (await restarted.file.load()).sessions.find((item) => item.id === legacyId)
+    expect(upgraded?.cancelledLimit).toEqual({ window: 'five_hour', resetsAt: resetsAt5h })
+  })
+})
+
+describe('ACP v1 跨目录导入列表与缺少 cwd 时的优雅降级 (#4778)', () => {
+  it('支持跨目录的 ACP v1 Agent 在 allFolders=true 时请求无 cwd 并支持分页透传', async () => {
+    const repo = path.join(dir, 'repo-kimi-current')
+    const other = path.join(dir, 'repo-kimi-other')
+    await mkdir(repo, { recursive: true })
+    await mkdir(other, { recursive: true })
+    const calls: Array<{ cwd: string | null; cursor: string | null }> = []
+    const runtime = {
+      init: { capabilities: { listSessions: true, listAllSessions: true } },
+      connection: {
+        listSessions: async (cwd: string | null, cursor: string | null) => {
+          calls.push({ cwd, cursor })
+          if (cwd === null && cursor === null) {
+            return {
+              sessions: [
+                { sessionId: 'kimi-1', title: '其他目录会话 1', updatedAt: null, cwd: other },
+              ],
+              nextCursor: '50',
+            }
+          }
+          if (cwd === null && cursor === '50') {
+            return {
+              sessions: [
+                { sessionId: 'kimi-2', title: '其他目录会话 2', updatedAt: null, cwd: other },
+              ],
+              nextCursor: null,
+            }
+          }
+          return { sessions: [], nextCursor: null }
+        },
+      },
+    }
+    const agents = {
+      name: () => 'Kimi Code',
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager({}, { agents })
+    try {
+      const page1 = await sessions.listImportable('kimi', repo, null, true)
+      expect(page1.sessions.map((item) => item.acpSessionId)).toEqual(['kimi-1'])
+      expect(page1.nextCursor).toBe('50')
+
+      const page2 = await sessions.listImportable('kimi', repo, '50', true)
+      expect(page2.sessions.map((item) => item.acpSessionId)).toEqual(['kimi-2'])
+      expect(page2.nextCursor).toBeNull()
+
+      expect(calls).toEqual([
+        { cwd: null, cursor: null },
+        { cwd: null, cursor: '50' },
+      ])
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('上游拒绝无 cwd 的 session/list 时优雅降级回当前项目目录并关闭 listAllSessions', async () => {
+    const repo = path.join(dir, 'repo-strict-current')
+    const other = path.join(dir, 'repo-strict-other')
+    await mkdir(repo, { recursive: true })
+    await mkdir(other, { recursive: true })
+    const calls: Array<{ cwd: string | null; cursor: string | null }> = []
+    const markedUnsupported: string[] = []
+    const runtime = {
+      init: { capabilities: { listSessions: true, listAllSessions: true } },
+      connection: {
+        listSessions: async (cwd: string | null, cursor: string | null) => {
+          calls.push({ cwd, cursor })
+          if (cwd === null) {
+            throw new AgentRequestError('agent_error', 'Invalid params: cwd is required', -32602)
+          }
+          return {
+            sessions: [
+              { sessionId: 'other-ignored', title: '其他目录', updatedAt: null, cwd: other },
+              { sessionId: 'local-1', title: '当前项目会话', updatedAt: null, cwd: repo },
+            ],
+            nextCursor: null,
+          }
+        },
+      },
+    }
+    const agents = {
+      name: () => 'Strict ACP',
+      ensureReady: async () => runtime,
+      markListAllSessionsUnsupported: (agentId: string) => {
+        markedUnsupported.push(agentId)
+        runtime.init.capabilities.listAllSessions = false
+      },
+    }
+
+    const { sessions } = manager({}, { agents })
+    try {
+      // 首次请求 allFolders=true：无 cwd 报 -32602 后自动降级回当前项目目录并过滤无关目录。
+      const first = await sessions.listImportable('omp', repo, null, true)
+      expect(first.sessions.map((item) => item.acpSessionId)).toEqual(['local-1'])
+      expect(first.nextCursor).toBeNull()
+      expect(markedUnsupported).toEqual(['omp'])
+      expect(runtime.init.capabilities.listAllSessions).toBe(false)
+
+      // 降级后再次请求 allFolders=true，直接按当前项目目录查询，不再重复发无 cwd 请求。
+      const second = await sessions.listImportable('omp', repo, null, true)
+      expect(second.sessions.map((item) => item.acpSessionId)).toEqual(['local-1'])
+      expect(calls).toEqual([
+        { cwd: null, cursor: null },
+        { cwd: repo, cursor: null },
+        { cwd: repo, cursor: null },
+      ])
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('无 cwd 与带 cwd 双双失败，或遇到 auth_required / closed 时不误关 listAllSessions 并透传原错', async () => {
+    const repo = path.join(dir, 'repo-error-cases')
+    await mkdir(repo, { recursive: true })
+
+    // 场景 A：无 cwd 与带 cwd 都失败 -> 属于真实故障，透传原错且不标记不支持全部目录。
+    let markedCount = 0
+    const brokenRuntime = {
+      init: { capabilities: { listSessions: true, listAllSessions: true } },
+      connection: {
+        listSessions: async () => {
+          throw new AgentRequestError('agent_error', 'Storage corrupted', -32603)
+        },
+      },
+    }
+    const brokenAgents = {
+      name: () => 'Broken ACP',
+      ensureReady: async () => brokenRuntime,
+      markListAllSessionsUnsupported: () => {
+        markedCount++
+      },
+    }
+    const { sessions: brokenSessions } = manager({}, { agents: brokenAgents })
+    try {
+      await expect(brokenSessions.listImportable('kimi', repo, null, true)).rejects.toMatchObject({
+        code: 'agent_error',
+        message: 'Storage corrupted',
+      })
+      expect(markedCount).toBe(0)
+      expect(brokenRuntime.init.capabilities.listAllSessions).toBe(true)
+    } finally {
+      brokenSessions.shutdown()
+    }
+
+    // 场景 B：未登录（auth_required）-> 直接透传，不重复回退调用当前项目目录。
+    const authCalls: Array<string | null> = []
+    const authRuntime = {
+      init: { capabilities: { listSessions: true, listAllSessions: true } },
+      connection: {
+        listSessions: async (cwd: string | null) => {
+          authCalls.push(cwd)
+          throw new AgentRequestError('auth_required', 'Authentication required', -32000)
+        },
+      },
+    }
+    const authAgents = {
+      name: () => 'Auth ACP',
+      ensureReady: async () => authRuntime,
+      markListAllSessionsUnsupported: () => {
+        markedCount++
+      },
+    }
+    const { sessions: authSessions } = manager({}, { agents: authAgents })
+    try {
+      await expect(authSessions.listImportable('kimi', repo, null, true)).rejects.toMatchObject({
+        code: 'auth_required',
+      })
+      expect(authCalls).toEqual([null])
+      expect(markedCount).toBe(0)
+      expect(authRuntime.init.capabilities.listAllSessions).toBe(true)
+    } finally {
+      authSessions.shutdown()
+    }
+
+    // 场景 C：连接已关闭（closed）-> 直接透传 agent_unavailable，不误关 listAllSessions。
+    const closedCalls: Array<string | null> = []
+    const closedRuntime = {
+      init: { capabilities: { listSessions: true, listAllSessions: true } },
+      connection: {
+        listSessions: async (cwd: string | null) => {
+          closedCalls.push(cwd)
+          throw new AgentRequestError('closed', 'The agent connection closed')
+        },
+      },
+    }
+    const closedAgents = {
+      name: () => 'Closed ACP',
+      ensureReady: async () => closedRuntime,
+      markListAllSessionsUnsupported: () => {
+        markedCount++
+      },
+    }
+    const { sessions: closedSessions } = manager({}, { agents: closedAgents })
+    try {
+      await expect(closedSessions.listImportable('kimi', repo, null, true)).rejects.toMatchObject({
+        code: 'agent_unavailable',
+      })
+      expect(closedCalls).toEqual([null])
+      expect(markedCount).toBe(0)
+      expect(closedRuntime.init.capabilities.listAllSessions).toBe(true)
+    } finally {
+      closedSessions.shutdown()
+    }
+  })
+
+  it('assertListed 在未知会话遇到上游拒绝无 cwd 时优雅降级为 not_found，且原目录报错时可回退全量检索导入', async () => {
+    const repo = path.join(dir, 'repo-assert-listed')
+    const movedFrom = path.join(dir, 'repo-moved-away')
+    await mkdir(repo, { recursive: true })
+
+    // 场景 A：未知会话在当前目录查无结果后，无 cwd 报 -32602 -> 降级标记并返回 not_found。
+    const marked: string[] = []
+    const strictRuntime = {
+      init: { capabilities: { listSessions: true, listAllSessions: true } },
+      connection: {
+        listSessions: async (cwd: string | null) => {
+          if (cwd === null) {
+            throw new AgentRequestError('agent_error', 'Invalid params: cwd required', -32602)
+          }
+          return { sessions: [], nextCursor: null }
+        },
+      },
+    }
+    const { sessions: strictSessions } = manager(
+      {},
+      {
+        agents: {
+          has: () => true,
+          assertEnabled: () => {},
+          name: () => 'Strict ACP',
+          ensureReady: async () => strictRuntime,
+          markListAllSessionsUnsupported: (agentId: string) => {
+            marked.push(agentId)
+            strictRuntime.init.capabilities.listAllSessions = false
+          },
+        },
+      },
+    )
+    try {
+      await expect(
+        strictSessions.importSession({
+          agentId: 'minimax',
+          projectPath: repo,
+          acpSessionId: 'non-existent',
+        }),
+      ).rejects.toMatchObject({ code: 'not_found' })
+      expect(marked).toEqual(['minimax'])
+      expect(strictRuntime.init.capabilities.listAllSessions).toBe(false)
+    } finally {
+      strictSessions.shutdown()
+    }
+
+    // 场景 B：通过全部目录列出的会话其原目录已不存在、按原 cwd 检索报错 -> 容错回退到无 cwd 检索并成功导入。
+    const movedRuntime = {
+      init: { capabilities: { listSessions: true, listAllSessions: true } },
+      connection: {
+        listSessions: async (cwd: string | null) => {
+          if (cwd === movedFrom) {
+            throw new AgentRequestError('agent_error', 'cwd directory does not exist', -32602)
+          }
+          if (cwd === null) {
+            return {
+              sessions: [
+                { sessionId: 'moved-1', title: '已移动项目会话', updatedAt: null, cwd: movedFrom },
+              ],
+              nextCursor: null,
+            }
+          }
+          return { sessions: [], nextCursor: null }
+        },
+      },
+    }
+    const { sessions: movedSessions } = manager(
+      {},
+      {
+        agents: {
+          has: () => true,
+          assertEnabled: () => {},
+          name: () => 'Kimi Code',
+          ensureReady: async () => movedRuntime,
+        },
+      },
+    )
+    try {
+      await movedSessions.listImportable('kimi', repo, null, true)
+      const imported = await movedSessions.importSession({
+        agentId: 'kimi',
+        projectPath: repo,
+        acpSessionId: 'moved-1',
+      })
+      expect(imported).toMatchObject({
+        agentId: 'kimi',
+        projectPath: repo,
+        title: '已移动项目会话',
+      })
+    } finally {
+      movedSessions.shutdown()
+    }
+  })
+})
+
+describe('entryHolds', () => {
+  const readTool: ThreadEntry = {
+    kind: 'tool',
+    id: 't-read',
+    title: 'Read file',
+    toolKind: 'read',
+    status: 'completed',
+    content: [{ type: 'markdown', markdown: 'Showing binary file of type image/jpeg' }],
+    locations: [{ path: '/Users/me/.gemini-agy/brain/s1/shot.jpg' }],
+    permission: null,
+    permissionResult: null,
+  }
+
+  it('matches exact tool locations and diff paths while keeping deletions, carried images and text out', () => {
+    expect(entryHolds(readTool, '/Users/me/.gemini-agy/brain/s1/shot.jpg')).toBe(true)
+    expect(entryHolds(readTool, '/Users/me/.gemini-agy/brain/s1/')).toBe(false)
+    expect(entryHolds(readTool, 'shot.jpg')).toBe(false)
+    expect(entryHolds(readTool, 'Showing binary file of type image/jpeg')).toBe(false)
+    expect(entryHolds(readTool, '')).toBe(false)
+
+    const diffTool: ThreadEntry = {
+      ...readTool,
+      id: 't-edit',
+      toolKind: 'edit',
+      locations: [],
+      content: [{ type: 'diff', path: '/tmp/out.svg', oldText: null, newText: '<svg/>' }],
+    }
+    expect(entryHolds(diffTool, '/tmp/out.svg')).toBe(true)
+    expect(entryHolds(diffTool, '/tmp/')).toBe(false)
+
+    const deleteTool: ThreadEntry = { ...readTool, id: 't-del', toolKind: 'delete' }
+    expect(entryHolds(deleteTool, '/Users/me/.gemini-agy/brain/s1/shot.jpg')).toBe(false)
+
+    const carriedTool: ThreadEntry = {
+      ...readTool,
+      id: 't-carried',
+      content: [{ type: 'ref', ref: { kind: 'image', mimeType: 'image/png', data: 'AA' } }],
+    }
+    expect(entryHolds(carriedTool, '/Users/me/.gemini-agy/brain/s1/shot.jpg')).toBe(false)
+  })
+})
+
+describe('sessions.retry switchAgent & auto-switch backup account on plan limit (#4627)', () => {
+  const LIMIT_ERR = "You've hit your 5-hour limit · resets 7pm (Asia/Shanghai)"
+
+  function createMultiAccountHarness(initialNow: number) {
+    let clock = initialNow
+    let acpSeq = 0
+    const targets = new Map<string, SessionTarget>()
+    const acpOwner = new Map<string, AgentId>()
+    const promptCalls: { agentId: AgentId; acpId: string; blocks: unknown }[] = []
+    const setConfigCalls: { agentId: AgentId; optionId: string; value: string | boolean }[] = []
+
+    const capabilities = {
+      resumeSession: true,
+      loadSession: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+
+    const agyModels: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gemini-4-neon',
+      choices: [
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon', modelId: 'gemini-4-neon' },
+        { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', modelId: 'gemini-4-hydrogen' },
+      ],
+    }
+
+    const agentNames: Record<string, string> = {
+      antigravity: 'Antigravity',
+      'antigravity~2': 'Antigravity 2nd',
+      'antigravity~3': 'Antigravity 3rd',
+      'claude-code': 'Claude Code',
+    }
+    const agentLimits: Record<string, PlanLimit[]> = {
+      antigravity: [],
+      'antigravity~2': [],
+      'antigravity~3': [],
+      'claude-code': [],
+    }
+    const agentOptionsMap: Record<string, ConfigOption[]> = {
+      antigravity: [agyModels],
+      'antigravity~2': [agyModels],
+      'antigravity~3': [agyModels],
+      'claude-code': [agyModels],
+    }
+    const agentStates: Record<string, AgentStatus['state']> = {
+      antigravity: 'ready',
+      'antigravity~2': 'ready',
+      'antigravity~3': 'ready',
+      'claude-code': 'ready',
+    }
+    const disabledAgents = new Set<AgentId>()
+    let registeredAgents: AgentId[] = ['antigravity', 'antigravity~2']
+
+    let msgSeq = 0
+    const emitReply = (target: SessionTarget | undefined, markdown: string) => {
+      target?.apply({
+        patches: [
+          {
+            op: 'entry.add',
+            entry: {
+              kind: 'agent',
+              id: `m:reply-${++msgSeq}`,
+              markdown,
+              attachments: [],
+              streaming: false,
+            },
+          },
+        ],
+        effects: [],
+      })
+    }
+
+    let promptHandler: (
+      agentId: AgentId,
+      acpId: string,
+      blocks: unknown,
+      target: SessionTarget | undefined,
+    ) => Promise<{ stopReason: StopReason; tokens: null }> = async (
+      _agentId,
+      _acpId,
+      _blocks,
+      target,
+    ) => {
+      emitReply(target, 'Done.')
+      return { stopReason: 'end_turn', tokens: null }
+    }
+
+    const storedThreads = new Map<string, StoredThread>()
+    const threads: Partial<ThreadStore> = {
+      load: async (sessionId: string) => storedThreads.get(sessionId) ?? null,
+      page: async (sessionId: string) => {
+        const stored = storedThreads.get(sessionId)
+        if (!stored) return null
+        return {
+          head: stored.head,
+          session: stored.session,
+          entries: stored.entries.map((item) => item.entry),
+          from: stored.entries[0]?.pos ?? 0,
+          older: null,
+          plan: null,
+        }
+      },
+      write: async (sessionId: string, write: ThreadWrite) => {
+        const prev = storedThreads.get(sessionId)
+        const byPos = new Map<number, ThreadEntry>(
+          (prev?.entries ?? []).map((item) => [item.pos, item.entry]),
+        )
+        if (write.replace) byPos.clear()
+        if (write.cut !== undefined) {
+          for (const pos of [...byPos.keys()]) {
+            if (pos >= write.cut) byPos.delete(pos)
+          }
+        }
+        for (const item of write.entries) byPos.set(item.pos, item.entry)
+        const entries = [...byPos.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([pos, entry]) => ({ pos, entry }))
+        storedThreads.set(sessionId, {
+          head: write.head,
+          session: write.session ?? prev?.session ?? EMPTY_SESSION,
+          entries,
+          setAside: write.setAside ?? prev?.setAside ?? [],
+        })
+      },
+      remove: async (sessionIds: readonly string[]) => {
+        for (const sessionId of sessionIds) storedThreads.delete(sessionId)
+      },
+      putOrigin: async () => {},
+    }
+
+    const runtimeFor = (agentId: AgentId) => {
+      const connection = {
+        isClosed: false,
+        register: (acpId: string, target: SessionTarget) => {
+          targets.set(acpId, target)
+        },
+        unregister: (acpId: string) => {
+          targets.delete(acpId)
+        },
+        reopen: () => {},
+        newSession: async () => {
+          const acpId = `acp-${agentId}-${++acpSeq}`
+          acpOwner.set(acpId, agentId)
+          return {
+            sessionId: acpId,
+            config: structuredClone(agentOptionsMap[agentId] ?? [agyModels]),
+          }
+        },
+        resumeSession: async (acpId: string) => {
+          acpOwner.set(acpId, agentId)
+          return { config: structuredClone(agentOptionsMap[agentId] ?? [agyModels]) }
+        },
+        setConfigOption: async (_acpId: string, optionId: string, value: string | boolean) => {
+          setConfigCalls.push({ agentId, optionId, value })
+          const base = structuredClone(agentOptionsMap[agentId] ?? [agyModels])
+          return base.map((o) => (o.id === optionId ? { ...o, value } : o))
+        },
+        prompt: (acpId: string, blocks: unknown) => {
+          promptCalls.push({ agentId, acpId, blocks })
+          return promptHandler(agentId, acpId, blocks, targets.get(acpId))
+        },
+        cancel: async () => {},
+        close: () => {},
+      }
+      return { init: { capabilities }, connection }
+    }
+
+    const runtimes = new Map<AgentId, ReturnType<typeof runtimeFor>>()
+    const getRuntime = (agentId: AgentId) => {
+      let rt = runtimes.get(agentId)
+      if (!rt) {
+        rt = runtimeFor(agentId)
+        runtimes.set(agentId, rt)
+      }
+      return rt
+    }
+
+    const statusOf = (agentId: AgentId) => ({
+      id: agentId,
+      name: agentNames[agentId] ?? agentId,
+      harnessId: harnessOf(agentId),
+      harnessName: harnessOf(agentId),
+      isDefault: !agentId.includes('~'),
+      registered: true,
+      hidden: false,
+      disabled: disabledAgents.has(agentId),
+      state: agentStates[agentId] ?? 'ready',
+      signIn: 'signed-in' as const,
+      capabilities,
+      account: { kind: 'account' as const, label: agentNames[agentId] ?? agentId },
+      limits: agentLimits[agentId] ?? [],
+    })
+
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, () => {}),
+      changed: () => {},
+    })
+    const syncOptionsStore = () => {
+      for (const [id, config] of Object.entries(agentOptionsMap)) {
+        optionsStore.started(id as AgentId, structuredClone(config))
+      }
+    }
+
+    const makeManager = (
+      opts: { continueAfterLimit?: boolean; autoSwitchAccountOnLimit?: boolean } = {},
+    ) => {
+      syncOptionsStore()
+      return manager(
+        {},
+        {
+          now: () => clock,
+          threads,
+          options: optionsStore,
+          settings: {
+            continueAfterLimit: opts.continueAfterLimit ?? true,
+            autoSwitchAccountOnLimit: opts.autoSwitchAccountOnLimit ?? false,
+          },
+          agents: {
+            name: (id: AgentId) => agentNames[id] ?? id,
+            has: (id: AgentId) => registeredAgents.includes(id),
+            isDisabled: (id: AgentId) => disabledAgents.has(id),
+            assertEnabled: (id: AgentId) => {
+              if (disabledAgents.has(id)) throw new HostError('agent_unavailable', `${id} disabled`)
+            },
+            status: statusOf,
+            statuses: () => registeredAgents.map((id) => statusOf(id)),
+            runtime: (id: AgentId) => getRuntime(id),
+            ensureReady: async (id: AgentId) => getRuntime(id),
+            refreshLimits: async () => {},
+            runningConfig: () => ({ folder: null, chosen: null }),
+            environmentConfig: () => null,
+            signedIn: () => {},
+            sessionsChanged: () => {},
+            restoreConfig: (_agentId: string, config: unknown) => config,
+          },
+        },
+      )
+    }
+
+    return {
+      makeManager,
+      emitReply,
+      promptCalls,
+      setConfigCalls,
+      agentLimits,
+      agentOptionsMap,
+      agentStates,
+      disabledAgents,
+      setRegisteredAgents: (next: AgentId[]) => {
+        registeredAgents = next
+      },
+      setPromptHandler: (next: typeof promptHandler) => {
+        promptHandler = next
+      },
+      statusOf,
+      setClock: (next: number) => {
+        clock = next
+      },
+    }
+  }
+
+  it('sessions.retry 携带 switchAgent 时先交接上下文到新账号并重跑失败回合，且不把失败消息重复塞进 earlier_conversation', async () => {
+    const repo = path.join(dir, 'repo-retry-switch-account')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+    const h = createMultiAccountHarness(now)
+    let turnCount = 0
+    h.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
+      turnCount += 1
+      if (agentId === 'antigravity' && turnCount === 2) {
+        h.agentLimits.antigravity = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 100,
+            resetsAt,
+            state: 'reached',
+            observedAt: now,
+          },
+        ]
+        throw new AgentRequestError('agent_error', LIMIT_ERR)
+      }
+      h.emitReply(target, `Reply from ${agentId}`)
+      return { stopReason: 'end_turn', tokens: null }
+    })
+
+    const { sessions } = h.makeManager({ autoSwitchAccountOnLimit: false })
+    try {
+      await sessions.load()
+      const created = await sessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'First turn prompt' }],
+      })
+      const sid = created.id
+
+      await vi.waitFor(() => {
+        expect(sessions.summary(sid).status).toBe('ready')
+        expect(sessions.summary(sid).lastTurn?.reason).toBe('end_turn')
+      })
+
+      await sessions.prompt(sid, [{ type: 'text', text: 'Second turn that hits limit' }])
+      await vi.waitFor(() => {
+        expect(sessions.summary(sid).lastTurn?.reason).toBe('limit')
+      })
+
+      // 模拟用户在底栏切到 antigravity~2 后点击「重试」（消费 pendingSwitch）
+      await sessions.retry(sid, undefined, {
+        agentId: 'antigravity~2',
+        options: { model: 'gemini-4-neon' },
+        provider: null,
+      })
+
+      await vi.waitFor(() => {
+        expect(sessions.summary(sid).agentId).toBe('antigravity~2')
+        expect(sessions.summary(sid).status).toBe('ready')
+        expect(sessions.summary(sid).lastTurn?.reason).toBe('end_turn')
+      })
+
+      const backupCall = h.promptCalls.find((call) => call.agentId === 'antigravity~2')
+      expect(backupCall).toBeDefined()
+      const texts = (backupCall!.blocks as { type: string; text?: string }[])
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text ?? '')
+      const joined = texts.join('\n')
+      // 携带第 1 轮历史上下文，且第 2 轮待重跑消息只作为当前 prompt 发送一次（未被重复塞进 earlier_conversation）。
+      expect(joined).toContain('First turn prompt')
+      expect(joined.match(/Second turn that hits limit/g)?.length).toBe(1)
+
+      const snap = await sessions.open(sid)
+      expect(snap.entries.some((e) => e.kind === 'takeover' && e.agentId === 'antigravity~2')).toBe(
+        true,
+      )
+      expect(snap.entries.filter((e) => e.kind === 'user')).toHaveLength(2)
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('sessions.retry 携带 switchAgent 且失败前已有部分输出时，携带该轮已做进展并通过续跑提示让新账号接力', async () => {
+    const repo = path.join(dir, 'repo-retry-switch-partial')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+    const h = createMultiAccountHarness(now)
+    h.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
+      if (agentId === 'antigravity') {
+        h.emitReply(target, 'Partial progress before limit...')
+        h.agentLimits.antigravity = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 100,
+            resetsAt,
+            state: 'reached',
+            observedAt: now,
+          },
+        ]
+        throw new AgentRequestError('agent_error', LIMIT_ERR)
+      }
+      h.emitReply(target, 'Finished by backup.')
+      return { stopReason: 'end_turn', tokens: null }
+    })
+
+    const { sessions } = h.makeManager({ autoSwitchAccountOnLimit: false })
+    try {
+      await sessions.load()
+      const created = await sessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Refactor module B' }],
+      })
+      const sid = created.id
+
+      await vi.waitFor(() => {
+        expect(sessions.summary(sid).lastTurn?.reason).toBe('limit')
+      })
+
+      await sessions.retry(sid, undefined, {
+        agentId: 'antigravity~2',
+        options: { model: 'gemini-4-neon' },
+        provider: null,
+      })
+
+      await vi.waitFor(() => {
+        expect(sessions.summary(sid).agentId).toBe('antigravity~2')
+        expect(sessions.summary(sid).lastTurn?.reason).toBe('end_turn')
+      })
+
+      const backupCall = h.promptCalls.find((call) => call.agentId === 'antigravity~2')
+      expect(backupCall).toBeDefined()
+      const joined = (backupCall!.blocks as { type: string; text?: string }[])
+        .map((b) => b.text ?? '')
+        .join('\n')
+      expect(joined).toContain('Partial progress before limit...')
+    } finally {
+      sessions.shutdown()
+    }
+  })
+
+  it('autoSwitchAccountOnLimit 默认关闭时不自动切号；开启后严格同 Harness + 同模型自动接力并写入透明系统提示', async () => {
+    const repo = path.join(dir, 'repo-auto-switch-limit')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+
+    // 1) 默认关闭：即使有就绪同模型备用号，也留在原号并走常规限额等待继续。
+    const hOff = createMultiAccountHarness(now)
+    hOff.agentLimits.antigravity = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      },
+    ]
+    hOff.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hOff.setPromptHandler(async (agentId) => {
+      if (agentId === 'antigravity') throw new AgentRequestError('agent_error', LIMIT_ERR)
+      return { stopReason: 'end_turn', tokens: null }
+    })
+    const { sessions: offSessions } = hOff.makeManager({ autoSwitchAccountOnLimit: false })
+    try {
+      await offSessions.load()
+      const sOff = await offSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Default off test' }],
+      })
+      await vi.waitFor(() => {
+        expect(offSessions.summary(sOff.id).lastTurn?.reason).toBe('limit')
+      })
+      expect(offSessions.summary(sOff.id).agentId).toBe('antigravity')
+      expect(offSessions.summary(sOff.id).lastTurn?.continuesAt).toBe(resetsAt)
+      expect(hOff.promptCalls.some((c) => c.agentId === 'antigravity~2')).toBe(false)
+    } finally {
+      offSessions.shutdown()
+    }
+
+    // 2) 开启开关：同 Harness + 同模型就绪备用号自动接力，并写入 info 透明提示与 takeover 分隔线。
+    const hOn = createMultiAccountHarness(now)
+    hOn.agentLimits.antigravity = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      },
+    ]
+    hOn.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 6,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hOn.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
+      if (agentId === 'antigravity') throw new AgentRequestError('agent_error', LIMIT_ERR)
+      hOn.emitReply(target, 'Relayed ok!')
+      return { stopReason: 'end_turn', tokens: null }
+    })
+    const { sessions: onSessions } = hOn.makeManager({ autoSwitchAccountOnLimit: true })
+    try {
+      await onSessions.load()
+      const sOn = await onSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Auto switch on test' }],
+      })
+      await vi.waitFor(() => {
+        expect(onSessions.summary(sOn.id).agentId).toBe('antigravity~2')
+        expect(onSessions.summary(sOn.id).lastTurn?.reason).toBe('end_turn')
+      })
+      const snap = await onSessions.open(sOn.id)
+      const infoNotices = snap.entries.filter((e) => e.kind === 'notice' && e.severity === 'info')
+      expect(infoNotices).toHaveLength(1)
+      expect(infoNotices[0]).toMatchObject({ kind: 'notice', severity: 'info' })
+      expect(infoNotices[0]!.kind === 'notice' && infoNotices[0]!.description).toContain(
+        'Antigravity',
+      )
+      expect(infoNotices[0]!.kind === 'notice' && infoNotices[0]!.description).toContain(
+        'Antigravity 2nd',
+      )
+      expect(snap.entries.some((e) => e.kind === 'takeover' && e.agentId === 'antigravity~2')).toBe(
+        true,
+      )
+    } finally {
+      onSessions.shutdown()
+    }
+  })
+
+  it('autoSwitchAccountOnLimit 严格排除跨 Harness 与不同模型候选，并在连续限额时防止 A -> B -> A 循环', async () => {
+    const repo = path.join(dir, 'repo-auto-switch-guards')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+
+    // 场景 A：仅存在跨 Harness (claude-code) 或同 Harness 不含同模型的账号 -> 绝不自动切换。
+    const hMismatch = createMultiAccountHarness(now)
+    hMismatch.setRegisteredAgents(['antigravity', 'antigravity~2', 'claude-code'])
+    hMismatch.agentOptionsMap['antigravity~2'] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'gemini-4-carbon',
+        choices: [
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon', modelId: 'gemini-4-carbon' },
+        ],
+      },
+    ]
+    hMismatch.agentLimits.antigravity = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      },
+    ]
+    hMismatch.setPromptHandler(async () => {
+      throw new AgentRequestError('agent_error', LIMIT_ERR)
+    })
+    const { sessions: mismatchSessions } = hMismatch.makeManager({ autoSwitchAccountOnLimit: true })
+    try {
+      await mismatchSessions.load()
+      const s = await mismatchSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'No matching backup' }],
+      })
+      await vi.waitFor(() => {
+        expect(mismatchSessions.summary(s.id).lastTurn?.reason).toBe('limit')
+      })
+      expect(mismatchSessions.summary(s.id).agentId).toBe('antigravity')
+      expect(hMismatch.promptCalls).toHaveLength(1)
+    } finally {
+      mismatchSessions.shutdown()
+    }
+
+    // 场景 B：A 撞限额切到 B 后，B 同样撞限额（且 A 缓存看似恢复），绝不反向回切 A 造成死循环。
+    const hLoop = createMultiAccountHarness(now)
+    hLoop.agentLimits.antigravity = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      },
+    ]
+    hLoop.setPromptHandler(async (agentId) => {
+      if (agentId === 'antigravity~2') {
+        // 即使把 A 的限额读数人为清成 ok，也必须被防循环链拦截不再切回 A。
+        hLoop.agentLimits.antigravity = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 10,
+            resetsAt,
+            state: 'ok',
+            observedAt: now,
+          },
+        ]
+        hLoop.agentLimits['antigravity~2'] = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 100,
+            resetsAt,
+            state: 'reached',
+            observedAt: now,
+          },
+        ]
+      }
+      throw new AgentRequestError('agent_error', LIMIT_ERR)
+    })
+    const { sessions: loopSessions } = hLoop.makeManager({ autoSwitchAccountOnLimit: true })
+    try {
+      await loopSessions.load()
+      const s = await loopSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Anti loop test' }],
+      })
+      await vi.waitFor(() => {
+        expect(loopSessions.summary(s.id).agentId).toBe('antigravity~2')
+        expect(loopSessions.summary(s.id).lastTurn?.reason).toBe('limit')
+        expect(loopSessions.summary(s.id).lastTurn?.continuesAt).toBe(resetsAt)
+      })
+      // 仅调用 A 一次、B 一次，未回切 A。
+      expect(hLoop.promptCalls.map((c) => c.agentId)).toEqual(['antigravity', 'antigravity~2'])
+    } finally {
+      loopSessions.shutdown()
+    }
+  })
+
+  it('限额读数延迟通过 turnLimited 到达时，autoSwitchAccountOnLimit 开启也会自动接力至同模型备用账号', async () => {
+    const repo = path.join(dir, 'repo-auto-switch-delayed')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+    const h = createMultiAccountHarness(now)
+    h.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 15,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    h.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
+      if (agentId === 'antigravity') {
+        throw new AgentRequestError('agent_error', LIMIT_ERR)
+      }
+      h.emitReply(target, 'Delayed relay succeeded.')
+      return { stopReason: 'end_turn', tokens: null }
+    })
+
+    const { sessions } = h.makeManager({ autoSwitchAccountOnLimit: true })
+    try {
+      await sessions.load()
+      const created = await sessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Delayed limit detection test' }],
+      })
+      const sid = created.id
+
+      // 初始失败瞬间尚无限额读数，先落为 failed。
+      await vi.waitFor(() => {
+        expect(sessions.summary(sid).lastTurn?.reason).toBe('failed')
+      })
+
+      const reached5h: PlanLimit = {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      }
+      h.agentLimits.antigravity = [reached5h]
+      sessions.turnLimited(sid, h.statusOf('antigravity') as never, reached5h)
+
+      await vi.waitFor(() => {
+        expect(sessions.summary(sid).agentId).toBe('antigravity~2')
+        expect(sessions.summary(sid).lastTurn?.reason).toBe('end_turn')
+      })
+      const snap = await sessions.open(sid)
+      expect(snap.entries.some((e) => e.kind === 'notice' && e.severity === 'info')).toBe(true)
+      expect(snap.entries.some((e) => e.kind === 'takeover' && e.agentId === 'antigravity~2')).toBe(
+        true,
+      )
+    } finally {
+      sessions.shutdown()
+    }
+  })
+})
+
+describe('toolSkills and dsh slash commands', () => {
+  it('populates DSH built-in commands, DSH disk skills, and Kettu read_skill skills on prepare', async () => {
+    const repo = path.join(dir, 'repo-dsh-commands')
+    const dshHome = path.join(dir, 'dsh-home')
+    const agentsHome = path.join(dir, 'agents-home')
+    await mkdir(path.join(repo, '.dsh', 'skills', 'repo-helper'), { recursive: true })
+    await writeFile(
+      path.join(repo, '.dsh', 'skills', 'repo-helper', 'SKILL.md'),
+      '---\nname: repo-helper\ndescription: Repo helper skill\n---\n',
+      'utf8',
+    )
+    await mkdir(dshHome, { recursive: true })
+    await writeFile(
+      path.join(dshHome, 'cordis.patch.yml'),
+      '- id: llm-pi-ai\n  config:\n    providers:\n      custom:\n        displayName: Custom\n        models:\n          - id: deepseek-chat\n            name: DeepSeek Chat\n',
+      'utf8',
+    )
+
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: [],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: [], env: {} },
+      },
+      env: { HOME: dir, DSH_HOME: dshHome, DSH_AGENTS_HOME: agentsHome },
+      spawn: () => {
+        throw new Error('should not spawn dsh process during prepare')
+      },
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+
+    const runtime = {
+      connection,
+      init: {
+        name: 'DeepSeek Harness',
+        version: '0.2.2-rc.5',
+        capabilities: {
+          loadSession: false,
+          listSessions: false,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: false,
+          forkSession: false,
+          forkAtMessage: false,
+          ownTitles: null,
+          logout: false,
+          steering: false,
+          mcpHttp: true,
+          mcpSse: false,
+          mcpStdio: true,
+          prompt: { image: true, audio: false, embeddedContext: true },
+        },
+        authMethods: [],
+        raw: {},
+      },
+      kettu: true,
+    } as unknown as AgentRuntime
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          ensureReady: async () => runtime,
+          start: async () => runtime,
+          runtime: () => runtime,
+          name: () => 'DeepSeek Harness',
+          signedIn: () => {},
+          status: () => ({ capabilities: runtime.init.capabilities }),
+        },
+        toolSkills: () => [
+          {
+            name: 'kettu-market-skill',
+            description: 'Installed from Kettu Marketplace',
+            dir: path.join(dir, 'skills', 'kettu-market-skill'),
+          },
+          {
+            name: 'repo-helper',
+            description: 'Duplicate shadowed by native DSH skill',
+            dir: path.join(dir, 'skills', 'repo-helper'),
+          },
+        ],
+      },
+    )
+    try {
+      await sessions.load()
+      const prepared = await sessions.prepare({ agentId: 'deepseek', projectPath: repo }, 'port-1')
+      expect(prepared.prepared?.commands?.map((c) => c.name)).toEqual([
+        'compact',
+        'plan',
+        'goal',
+        'permission',
+        'repo-helper',
+        'kettu-market-skill',
+      ])
+      expect(prepared.prepared?.commands?.find((c) => c.name === 'kettu-market-skill')).toEqual({
+        name: 'kettu-market-skill',
+        description: 'Installed from Kettu Marketplace',
+        kind: 'skill',
+        source: { kind: 'kettu' },
+      })
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('seeds Kettu toolSkills on attach even when a connection never emits a commands update', async () => {
+    const repo = path.join(dir, 'repo-silent-commands')
+    await mkdir(repo, { recursive: true })
+    const silentConnection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      hiddenSessions: false,
+      unpromptedSessions: true,
+      newSession: async () => ({ sessionId: 'silent-1', config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      loadSession: async () => ({ config: [] }),
+      forkSession: async () => ({ sessionId: 'silent-fork', config: [] }),
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      listSessions: async () => ({ sessions: [], nextCursor: null }),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+      collect: async () => [],
+      steer: async () => 'promptRequired' as const,
+      injectHistory: async () => false,
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      authenticate: async () => {},
+      logout: async () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+    const runtime = {
+      connection: silentConnection,
+      init: {
+        name: 'Silent Agent',
+        version: '1.0.0',
+        capabilities: {
+          loadSession: false,
+          listSessions: false,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: false,
+          forkSession: false,
+          forkAtMessage: false,
+          ownTitles: null,
+          logout: false,
+          steering: false,
+          mcpHttp: true,
+          mcpSse: false,
+          mcpStdio: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+        authMethods: [],
+        raw: {},
+      },
+      kettu: true,
+    } as unknown as AgentRuntime
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          ensureReady: async () => runtime,
+          start: async () => runtime,
+          runtime: () => runtime,
+          name: () => 'DeepSeek Harness',
+          signedIn: () => {},
+          status: () => ({ capabilities: runtime.init.capabilities }),
+        },
+        toolSkills: () => [
+          {
+            name: 'my-kettu-skill',
+            description: 'Loaded via read_skill',
+            dir: path.join(dir, 'skills', 'my-kettu-skill'),
+          },
+        ],
+      },
+    )
+    await sessions.load()
+    const prepared = await sessions.prepare({ agentId: 'deepseek', projectPath: repo }, 'port-1')
+    expect(prepared.prepared?.commands).toEqual([
+      {
+        name: 'my-kettu-skill',
+        description: 'Loaded via read_skill',
+        kind: 'skill',
+        source: { kind: 'kettu' },
+      },
+    ])
+  })
+})
+
+describe('session.beforeSend slash command handling', () => {
+  it('classifies agent control commands vs skills and task-bearing slash prompts in opensWithCommand', () => {
+    const commands = [
+      { name: 'compact', description: 'Compact context' },
+      { name: 'permission', description: 'Set permission mode' },
+      { name: 'dsh-team', description: 'Team skill', kind: 'skill' as const },
+      { name: 'skill:lint', description: 'Pi lint skill', kind: 'skill' as const },
+      {
+        name: 'kettu-skill',
+        description: 'Kettu read_skill skill',
+        kind: 'skill' as const,
+        source: { kind: 'kettu' as const },
+      },
+    ]
+
+    // Plain text, non-text first blocks, paths, and comments are not control commands.
+    expect(opensWithCommand([{ type: 'text', text: 'Inspect the repository' }], commands)).toBe(
+      false,
+    )
+    expect(
+      opensWithCommand(
+        [
+          { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+          { type: 'text', text: '/compact' },
+        ],
+        commands,
+      ),
+    ).toBe(false)
+    expect(opensWithCommand([{ type: 'text', text: '/Users/me/app.ts' }], commands)).toBe(false)
+    expect(opensWithCommand([{ type: 'text', text: '// keep this note' }], commands)).toBe(false)
+    expect(opensWithCommand([{ type: 'text', text: '/ only slash' }], commands)).toBe(false)
+
+    // Registered skills (`kind === 'skill'`) always allow session.beforeSend, bare or with args.
+    expect(opensWithCommand([{ type: 'text', text: '/dsh-team' }], commands)).toBe(false)
+    expect(
+      opensWithCommand([{ type: 'text', text: '/dsh-team inspect project structure' }], commands),
+    ).toBe(false)
+    expect(
+      opensWithCommand([{ type: 'text', text: '/dsh-team\u67e5\u770b\u9879\u76ee' }], commands),
+    ).toBe(false)
+    expect(
+      opensWithCommand(
+        [{ type: 'text', text: '/dsh-team\uff0c\u67e5\u770b\u9879\u76ee' }],
+        commands,
+      ),
+    ).toBe(false)
+    expect(opensWithCommand([{ type: 'text', text: '/skill:lint check src' }], commands)).toBe(
+      false,
+    )
+    expect(opensWithCommand([{ type: 'text', text: '/kettu-skill' }], commands)).toBe(false)
+
+    // Unlisted slash prompts carrying a real task body or attachment also allow session.beforeSend.
+    expect(
+      opensWithCommand([{ type: 'text', text: '/team-workflow audit src/agent-host' }], []),
+    ).toBe(false)
+    expect(opensWithCommand([{ type: 'text', text: '/team-workflow\nCheck all tests' }], [])).toBe(
+      false,
+    )
+    expect(
+      opensWithCommand(
+        [
+          { type: 'text', text: '/review-ui' },
+          { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+        ],
+        [],
+      ),
+    ).toBe(false)
+
+    // Bare agent control commands, parameterized control commands, and bare unknown commands skip.
+    for (const control of [
+      '/clear',
+      '/compact',
+      '  /compact  ',
+      '/COMPACT',
+      '/compact focus on auth',
+      '/login',
+      '/model',
+      '/model claude-opus-4-6',
+      '/permission',
+      '/permission read-only',
+      '/cost',
+      '/status',
+      '/exit',
+      '/autocompact on',
+      '/name My Session',
+      '/rename My Session',
+      '/\u538b\u7f29',
+      '/\u6743\u9650 workspace-write',
+      '/recall',
+      '/unknown-bare',
+    ]) {
+      expect(opensWithCommand([{ type: 'text', text: control }], commands), control).toBe(true)
+    }
+
+    // Trailing whitespace-only text block does not turn a bare command into a task prompt.
+    expect(
+      opensWithCommand(
+        [
+          { type: 'text', text: '/unknown-bare' },
+          { type: 'text', text: '   ' },
+        ],
+        commands,
+      ),
+    ).toBe(true)
+  })
+
+  it('fires session.beforeSend on /skill and task-bearing slash prompts while skipping control commands', async () => {
+    const repo = path.join(dir, 'repo-before-send')
+    await mkdir(repo, { recursive: true })
+    const sentPrompts: Array<Array<{ type: string; text?: string }>> = []
+    const sessionCommands = [
+      { name: 'compact', description: 'Compact conversation history' },
+      { name: 'permission', description: 'Change permission mode' },
+      { name: 'status', description: 'Show session status' },
+      {
+        name: 'dsh-team',
+        description: 'Inspect project structure as a team',
+        kind: 'skill' as const,
+      },
+    ]
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      hiddenSessions: false,
+      unpromptedSessions: true,
+      newSession: async () => ({ sessionId: 'before-send-1', config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      loadSession: async () => ({ config: [] }),
+      forkSession: async () => ({ sessionId: 'before-send-fork', config: [] }),
+      closeSession: async () => {},
+      deleteSession: async () => {},
+      listSessions: async () => ({ sessions: [], nextCursor: null }),
+      register: (_id: string, target: SessionTarget) => {
+        target.apply({
+          patches: [{ op: 'session.update', changes: { commands: sessionCommands } }],
+          effects: [],
+        })
+      },
+      unregister: () => {},
+      reopen: () => {},
+      rootOf: (id: string) => id,
+      prompt: async (_id: string, blocks: readonly { type: string; text?: string }[]) => {
+        sentPrompts.push(blocks.map((block) => ({ ...block })))
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
+      collect: async () => [],
+      steer: async () => 'promptRequired' as const,
+      injectHistory: async () => false,
+      cancel: async () => {},
+      setMode: async () => {},
+      setConfigOption: async () => [],
+      authenticate: async () => {},
+      logout: async () => {},
+      close: () => {},
+    } as unknown as AgentConnection
+    const runtime = {
+      connection,
+      init: {
+        name: 'Test Agent',
+        version: '1.0.0',
+        capabilities: {
+          loadSession: false,
+          listSessions: false,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: false,
+          forkSession: false,
+          forkAtMessage: false,
+          ownTitles: null,
+          logout: false,
+          steering: false,
+          mcpHttp: false,
+          mcpSse: false,
+          mcpStdio: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+        authMethods: [],
+        raw: {},
+      },
+      kettu: false,
+    } as unknown as AgentRuntime
+
+    const seenBeforeSend: string[] = []
+    const { sessions } = manager(
+      { find: () => undefined },
+      {
+        agents: {
+          ensureReady: async () => runtime,
+          start: async () => runtime,
+          runtime: () => runtime,
+          name: () => 'Test Agent',
+          signedIn: () => {},
+          status: () => ({ capabilities: runtime.init.capabilities }),
+        },
+        memory: {
+          enabled: true,
+          index: async () => '<kettu-memory>shared memory</kettu-memory>',
+          save: async () => {
+            throw new Error('unused')
+          },
+          remove: async () => {
+            throw new Error('unused')
+          },
+          undo: async () => 'gone',
+        },
+        plugins: {
+          wants: (event) => event === 'session.beforeSend',
+          emit: () => {},
+          attachments: async (_summary, text) => {
+            seenBeforeSend.push(text)
+            return [
+              {
+                pluginId: 'p-title',
+                plugin: 'session-title',
+                title: 'Title instruction',
+                text: 'Pick a concise session title.',
+              },
+            ]
+          },
+          mentions: async () => [],
+          check: async () => null,
+        },
+      },
+    )
+
+    await sessions.load()
+    const created = await sessions.create({ agentId: 'claude-code', projectPath: repo }, 'port-1')
+    await vi.waitFor(async () => {
+      const opened = await sessions.open(created.id)
+      expect(opened.session.commands.some((c) => c.name === 'dsh-team')).toBe(true)
+    })
+
+    const sendAndWait = async (text: string): Promise<Array<{ type: string; text?: string }>> => {
+      const expected = sentPrompts.length + 1
+      await sessions.prompt(created.id, [{ type: 'text', text }])
+      await vi.waitFor(() => expect(sentPrompts).toHaveLength(expected))
+      await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+      return sentPrompts.at(-1)!
+    }
+
+    // 1. Registered skill with task prompt fires session.beforeSend and keeps /skill at block 0
+    // without prepending memory preamble ahead of the slash command.
+    const skillWithTask = await sendAndWait('/dsh-team inspect project layout and stack')
+    expect(skillWithTask).toHaveLength(2)
+    expect(skillWithTask[0]).toEqual({
+      type: 'text',
+      text: '/dsh-team inspect project layout and stack',
+    })
+    expect(skillWithTask[1]?.text).toContain('Added by the plugin "session-title"')
+    expect(skillWithTask[1]?.text).toContain('Pick a concise session title.')
+
+    // 2. Registered bare skill (kind === 'skill') also fires session.beforeSend.
+    const bareSkill = await sendAndWait('/dsh-team')
+    expect(bareSkill).toHaveLength(2)
+    expect(bareSkill[0]).toEqual({ type: 'text', text: '/dsh-team' })
+    expect(bareSkill[1]?.text).toContain('Pick a concise session title.')
+
+    // 3. Unlisted slash invocation carrying a real task prompt fires session.beforeSend.
+    const unlistedWithTask = await sendAndWait('/custom-workflow analyze src/agent-host')
+    expect(unlistedWithTask).toHaveLength(2)
+    expect(unlistedWithTask[0]).toEqual({
+      type: 'text',
+      text: '/custom-workflow analyze src/agent-host',
+    })
+    expect(unlistedWithTask[1]?.text).toContain('Pick a concise session title.')
+
+    // 4. Bare control commands and parameterized control commands skip session.beforeSend.
+    for (const control of [
+      '/clear',
+      '/compact',
+      '/compact focus on auth',
+      '/login',
+      '/model',
+      '/model opus',
+      '/permission',
+      '/permission read-only',
+      '/cost',
+      '/status',
+      '/exit',
+    ]) {
+      const blocks = await sendAndWait(control)
+      expect(blocks, control).toEqual([{ type: 'text', text: control }])
+    }
+
+    expect(seenBeforeSend).toEqual([
+      '/dsh-team inspect project layout and stack',
+      '/dsh-team',
+      '/custom-workflow analyze src/agent-host',
+    ])
+
+    const snap = await sessions.open(created.id)
+    const firstUser = snap.entries.find((entry) => entry.kind === 'user')
+    expect(firstUser).toMatchObject({
+      kind: 'user',
+      attached: [
+        {
+          pluginId: 'p-title',
+          plugin: 'session-title',
+          items: [{ title: 'Title instruction', text: 'Pick a concise session title.' }],
+        },
+      ],
+    })
+  })
+})
+
+describe('message & external ID isolation across carried forks, boundaries, and windows (#5221)', () => {
+  it('isolateCopiedEntries remaps external IDs, preserves host IDs, rewrites after, settles entries, and drops agentRef', () => {
+    let seq = 10
+    const nextId = () => `e:${++seq}`
+    const isolated = isolateCopiedEntries(
+      [
+        {
+          kind: 'user',
+          id: 'e:1',
+          content: [{ type: 'text', text: 'hello' }],
+          agentRef: 'old-ref',
+        },
+        {
+          kind: 'agent',
+          id: 'm:step-1',
+          markdown: 'reply',
+          attachments: [],
+          streaming: true,
+        },
+        {
+          kind: 'notice',
+          id: 'e:2',
+          severity: 'info',
+          title: 'Note',
+          after: 'm:step-1',
+        },
+        {
+          kind: 'tool',
+          id: 't:call_1',
+          title: 'Run',
+          toolKind: 'execute',
+          status: 'in_progress',
+          content: [],
+          locations: [],
+          permission: null,
+          permissionResult: null,
+        },
+      ],
+      nextId,
+    )
+
+    expect(isolated.map((e) => e.id)).toEqual(['e:1', 'e:11', 'e:2', 'e:12'])
+    expect(isolated[0]).not.toHaveProperty('agentRef')
+    expect(isolated[1]).toMatchObject({ kind: 'agent', id: 'e:11', streaming: false })
+    expect(isolated[2]).toMatchObject({ kind: 'notice', id: 'e:2', after: 'e:11' })
+    expect(isolated[3]).toMatchObject({ kind: 'tool', id: 'e:12', status: 'cancelled' })
+  })
+
+  it('isolates carried fork entries and avoids native fork before carried/takeover boundaries', async () => {
+    const repo = path.join(dir, 'repo-5221-fork')
+    await mkdir(repo, { recursive: true })
+    const targets = new Map<string, SessionTarget>()
+    let sessionSeq = 0
+    const forkPoints: Array<unknown> = []
+
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: (acpId: string, target: SessionTarget) => {
+        targets.set(acpId, target)
+      },
+      unregister: (acpId: string) => {
+        targets.delete(acpId)
+      },
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `agy-${++sessionSeq}`, config: [] }),
+      forkSession: async (
+        _sessionId: string,
+        _cwd: string,
+        _options?: SessionOptions,
+        point?: unknown,
+      ) => {
+        forkPoints.push(point)
+        return { sessionId: `agy-fork-${++sessionSeq}`, config: [] }
+      },
+      prompt: async (acpSessionId: string, prompt: readonly { type: string; text?: string }[]) => {
+        const target = targets.get(acpSessionId)
+        if (target) {
+          const body = prompt
+            .filter((b) => b.type === 'text')
+            .map((b) => b.text ?? '')
+            .join('\n')
+          const reply = body.includes('fork follow-up')
+            ? 'forked new reply'
+            : body.includes('turn 2')
+              ? 'turn 2 reply'
+              : 'turn 1 reply'
+          const ctx = target.context()
+          // Simulate agy 1.5.28+ starting each underlying session from local step-0.
+          const out = {
+            patches: [
+              {
+                op: 'entry.add' as const,
+                entry: {
+                  kind: 'agent' as const,
+                  id:
+                    ctx.hasEntry?.('m:step-0') || 'm:step-0' in ctx.thread.byId
+                      ? 'm:step-0#agent'
+                      : 'm:step-0',
+                  markdown: reply,
+                  attachments: [],
+                  streaming: false,
+                },
+              },
+            ],
+            effects: [],
+          }
+          target.apply(out)
+        }
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
+      cancel: async () => {},
+      closeSession: async () => {},
+    }
+
+    const runtime = {
+      agentId: 'antigravity' as const,
+      kettu: true,
+      init: {
+        version: '1.5.28',
+        capabilities: {
+          forkSession: true,
+          forkAtMessage: false,
+          deleteSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents = {
+      has: () => true,
+      name: () => 'Antigravity',
+      isDisabled: () => false,
+      signedIn: () => {},
+      authRequired: () => {},
+      status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+      hasContext: () => false,
+      refreshLimits: async () => {},
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+    }
+
+    const { sessions } = manager({}, { agents })
+    await sessions.load()
+    const created = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'turn 1' }],
+    })
+    await vi.waitFor(async () => {
+      expect((await sessions.snapshot(created.id)).session.status).toBe('ready')
+    })
+    await sessions.prompt(created.id, [{ type: 'text', text: 'turn 2' }])
+    await vi.waitFor(async () => {
+      expect((await sessions.snapshot(created.id)).session.status).toBe('ready')
+    })
+
+    const sourceSnap = await sessions.snapshot(created.id)
+    const firstReply = sourceSnap.entries.find((e) => e.kind === 'agent')!
+    expect(firstReply.id).toBe('m:step-0')
+
+    // Fork at the first reply -> triggers forkAntigravityCarried since forkAtMessage is false.
+    const forked = await sessions.fork(created.id, firstReply.id, 'same')
+    const forkedBeforePrompt = await sessions.snapshot(forked.id)
+    // Copied external m:step-0 must be remapped to a host e:<n> ID.
+    expect(forkedBeforePrompt.entries.some((e) => e.id.startsWith('m:'))).toBe(false)
+    expect(forkedBeforePrompt.entries.find((e) => e.kind === 'agent')).toMatchObject({
+      markdown: 'turn 1 reply',
+    })
+
+    // Sending a new prompt in the carried fork opens a fresh underlying session starting at step-0
+    // and never collides with or overwrites the copied historical reply.
+    await sessions.prompt(forked.id, [{ type: 'text', text: 'fork follow-up' }])
+    await vi.waitFor(async () => {
+      expect((await sessions.snapshot(forked.id)).session.status).toBe('ready')
+    })
+    const forkedAfterPrompt = await sessions.snapshot(forked.id)
+    const replies = forkedAfterPrompt.entries.filter((e) => e.kind === 'agent')
+    expect(replies.map((e) => e.markdown)).toEqual(['turn 1 reply', 'forked new reply'])
+
+    // Verify boundary detection prevents native fork on replies before a carried boundary.
+    const boundary = carriedBoundaryIndex(
+      {
+        order: forkedAfterPrompt.entries.map((e) => e.id),
+        byId: Object.fromEntries(forkedAfterPrompt.entries.map((e) => [e.id, e])),
+      },
+      {},
+    )
+    expect(boundary).toBeGreaterThan(0)
+    const slice = forkSlice(
+      {
+        order: forkedAfterPrompt.entries.map((e) => e.id),
+        byId: Object.fromEntries(forkedAfterPrompt.entries.map((e) => [e.id, e])),
+      },
+      replies[0]!.id,
+      true,
+      boundary + 1,
+    )
+    expect(slice?.point).toBeNull()
+    expect(forkPoints).toEqual([])
+  })
+
+  it('exposes trimmed sliding-window positions via MapperContext.hasEntry (#5221)', async () => {
+    const repo = path.join(dir, 'repo-5221-window')
+    await mkdir(repo, { recursive: true })
+    const log = (): void => {}
+    const record: SessionRecord = {
+      id: 's-win',
+      agentId: 'antigravity',
+      projectPath: repo,
+      acpSessionId: 'agy-win',
+      title: null,
+      createdAt: 1,
+      updatedAt: 1,
+      lastViewedAt: 1,
+      parentId: null,
+      origin: 'user',
+      description: null,
+      branch: null,
+    }
+    const file = sessionsFile(dir, log)
+    file.save({ version: 1, sessions: [record] })
+    await file.flush()
+    const db = ThreadDb.open(path.join(dir, 'threads.db'), log, () => Date.UTC(2026, 11, 7))
+    const entries: PositionedEntry[] = []
+    let pos = 0
+    for (let i = 0; i < 300; i++) {
+      entries.push(
+        {
+          pos: pos++,
+          entry: { kind: 'user', id: `u:${i}`, content: [{ type: 'text', text: `q${i}` }] },
+        },
+        {
+          pos: pos++,
+          entry: {
+            kind: 'agent',
+            id: `m:step-${i}`,
+            markdown: `reply ${i}`,
+            attachments: [],
+            streaming: false,
+          },
+        },
+      )
+    }
+    db.write('s-win', {
+      head: { agentId: 'antigravity', acpSessionId: 'agy-win' },
+      entries,
+    })
+    const { sessions } = manager(
+      {},
+      {
+        threads: {
+          load: async (id) => db.load(id),
+          window: async (id, linkless) => {
+            const encoded = db.windowEncoded(id, linkless ?? false)
+            if (!encoded) return null
+            const read =
+              encoded.kind === 'parsed'
+                ? encoded.thread
+                : await decodeThreadLoad(encoded.payload, () => {})
+            return read as StoredWindow | null
+          },
+          page: async (id, before, from, images, digest) =>
+            db.page(id, before ?? null, from ?? null, images, digest),
+          tail: async (id, from, images, digest) => db.tail(id, from, images, digest),
+          entry: async (id, entryId, images) => db.entry(id, entryId, images),
+          write: async (id, change) => db.write(id, change),
+          find: async () => ({ matches: [], capped: false, indexing: null }),
+        },
+      },
+    )
+    await sessions.load()
+    const internals = sessions as unknown as {
+      revive(id: string): Promise<{
+        windowFrom: number
+        thread: { byId: Record<string, ThreadEntry> }
+        target: SessionTarget
+      }>
+    }
+    const live = await internals.revive('s-win')
+    expect(live.windowFrom).toBeGreaterThan(0)
+    // m:step-0 was trimmed out of live.thread.byId, yet hasEntry must still report it occupied.
+    expect('m:step-0' in live.thread.byId).toBe(false)
+    expect(live.target.context().hasEntry?.('m:step-0')).toBe(true)
+    expect(live.target.context().hasEntry?.('m:step-9999')).toBe(false)
+    db.close()
+  })
+})
+
+describe('evict poisoned agy acp subprocess on empty model table or model lookup failure (#5190)', () => {
+  it('evicts poisoned agy subprocess when resuming a stored session fails to restore omitted model with Unknown model ID', async () => {
+    const repo = path.join(dir, 'repo-5190-resume')
+    await mkdir(repo, { recursive: true })
+
+    const modeOption = (): ConfigOption => ({
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'default',
+      choices: [{ value: 'default', name: 'Default' }],
+    })
+    const modelOption = (value: string): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value,
+      choices: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+    })
+
+    let poisoned = true
+    const closedSessions: string[] = []
+    const resumeCalls: number[] = []
+    const promptCalls: string[] = []
+    let resumeSeq = 0
+
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({
+        sessionId: 'acp-unexpected',
+        config: [modeOption(), modelOption('gemini-4-neon')],
+      }),
+      resumeSession: async () => {
+        resumeSeq += 1
+        resumeCalls.push(resumeSeq)
+        return {
+          config: poisoned ? [modeOption()] : [modeOption(), modelOption('gemini-4-neon')],
+        }
+      },
+      setConfigOption: async (_acpId: string, id: string, value: string | boolean) => {
+        if (poisoned && id === 'model') {
+          throw new Error('Unknown model ID')
+        }
+        return [modeOption(), modelOption(String(value))]
+      },
+      closeSession: async (acpId: string) => {
+        closedSessions.push(acpId)
+      },
+      prompt: async (acpId: string) => {
+        promptCalls.push(acpId)
+        if (poisoned) throw new Error('unknown model key MODEL_PLACEHOLDER_M532: model not found')
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const storedEntries: ThreadEntry[] = [
+      { kind: 'user', id: 'u:1', content: [{ type: 'text', text: 'Earlier turn' }] },
+      { kind: 'agent', id: 'a:2', markdown: 'Earlier reply', attachments: [], streaming: false },
+      { kind: 'turn_end', id: 'te:3', stopReason: 'end_turn', durationMs: 500 },
+    ]
+    const stored: StoredThread = {
+      head: { agentId: 'antigravity', acpSessionId: 'acp-agy-stored' },
+      session: {
+        ...EMPTY_SESSION,
+        config: [modeOption(), modelOption('gemini-4-neon')],
+      },
+      entries: storedEntries.map((entry, pos) => ({ pos, entry })),
+      setAside: [],
+    }
+    const threads: Partial<ThreadStore> = {
+      page: async () => ({
+        head: stored.head,
+        session: stored.session,
+        entries: storedEntries,
+        from: 0,
+        older: null,
+        plan: null,
+      }),
+      load: async () => stored,
+      write: async () => undefined,
+    }
+
+    const seed = manager({}, { threads })
+    const now = Date.now()
+    seed.file.save({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-5190-resume',
+          agentId: 'antigravity',
+          acpSessionId: 'acp-agy-stored',
+          projectPath: repo,
+          title: 'Stored agy session',
+          model: 'gemini-4-neon',
+          config: { model: 'gemini-4-neon', mode: 'default' },
+          createdAt: now,
+          updatedAt: now,
+          lastViewedAt: now,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        } satisfies SessionRecord,
+      ],
+    })
+    await seed.file.flush()
+
+    const { sessions } = manager(
+      {},
+      {
+        threads,
+        agents: {
+          name: () => 'Google Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    // Reattaching while agy subprocess has an empty model table triggers omitted-model restore
+    // failure and immediately evicts the poisoned subprocess via closeSession.
+    await sessions.open('sess-5190-resume')
+    await sessions.setConfigOption('sess-5190-resume', 'mode', 'default')
+    await vi.waitFor(() => {
+      expect(closedSessions).toEqual(['acp-agy-stored'])
+    })
+    expect(resumeCalls).toEqual([1])
+
+    // Once network recovers, the next user prompt reattaches on a fresh subprocess and succeeds.
+    poisoned = false
+    await sessions.prompt('sess-5190-resume', [{ type: 'text', text: 'continue after recovery' }])
+    await vi.waitFor(() => {
+      expect(sessions.summary('sess-5190-resume').lastTurn?.reason).toBe('end_turn')
+    })
+    expect(resumeCalls).toEqual([1, 2])
+    expect(promptCalls).toEqual(['acp-agy-stored'])
+  })
+
+  it('evicts poisoned agy subprocess on unknown model key turn failure even with record.model set, so retry succeeds', async () => {
+    const repo = path.join(dir, 'repo-5190-retry')
+    await mkdir(repo, { recursive: true })
+
+    const healthyConfig: ConfigOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'gemini-4-neon',
+        choices: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+      },
+    ]
+
+    let processPoisoned = true
+    const closedSessions: string[] = []
+    let resumeCount = 0
+    let promptCount = 0
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-agy-live', config: healthyConfig }),
+      resumeSession: async () => {
+        resumeCount += 1
+        return { config: healthyConfig }
+      },
+      closeSession: async (acpId: string) => {
+        closedSessions.push(acpId)
+      },
+      prompt: async () => {
+        promptCount += 1
+        if (processPoisoned) {
+          throw new Error('unknown model key MODEL_PLACEHOLDER_M532: model not found')
+        }
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Google Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'trigger unknown model key' }],
+    })
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).lastTurn?.reason).toBe('failed')
+    })
+    // Record already had a model, yet unknown model key must still evict the poisoned subprocess.
+    expect(sessions.summary(created.id).model).toBe('gemini-4-neon')
+    await vi.waitFor(() => {
+      expect(closedSessions).toEqual(['acp-agy-live'])
+    })
+
+    // Retrying attaches a fresh subprocess via resumeSession and succeeds.
+    processPoisoned = false
+    await sessions.retry(created.id)
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+    })
+    expect(resumeCount).toBe(1)
+    expect(promptCount).toBe(2)
+  })
+
+  it('calls agents.recycleUnhealthy for single-process Antigravity without closeSession on poisoned model failure', async () => {
+    const repo = path.join(dir, 'repo-5190-single-proc')
+    await mkdir(repo, { recursive: true })
+
+    const recycleUnhealthy = vi.fn(async () => {})
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-agy-single', config: [] }),
+      prompt: async () => {
+        throw new Error(
+          'failed to construct executor: plan model not specified; you must specify a valid model',
+        )
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          closeSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Google Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          recycleUnhealthy,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'run' }],
+    })
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).lastTurn?.reason).toBe('failed')
+    })
+    await vi.waitFor(() => {
+      expect(recycleUnhealthy).toHaveBeenCalledWith('antigravity', expect.any(String))
+    })
+  })
+})
+
+describe('create_bot confirmation card survives normal turn end (#5220)', () => {
+  function makeCreateBotAsk() {
+    return {
+      action: 'create' as const,
+      botId: null,
+      bot: {
+        name: 'Helper Bot',
+        handle: 'helper-bot',
+        description: 'Assists with repo tasks',
+        avatar: { kind: 'preset' as const, preset: 'fox' as const, palette: 'fox' as const },
+        agentId: 'claude-code' as const,
+        model: null,
+        effort: null,
+        targets: [],
+        scope: { level: 'read' as const, web: false },
+        limits: {
+          maxConcurrent: null,
+          maxDaily: null,
+          timeLimitMinutes: null,
+          maxUnattendedRounds: null,
+        },
+      },
+      before: null,
+      sessions: null,
+    }
+  }
+
+  function createBotCardFixture() {
+    const pendingTurns = new Map<string, () => void>()
+    let acpSeq = 0
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-bot-card-${++acpSeq}`, config: [] }),
+      resumeSession: async (acpSessionId: string) => ({ sessionId: acpSessionId, config: [] }),
+      closeSession: async () => {},
+      prompt: async (acpSessionId: string) => {
+        await new Promise<void>((resolve) => {
+          pendingTurns.set(acpSessionId, resolve)
+        })
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async (acpSessionId: string) => {
+        pendingTurns.get(acpSessionId)?.()
+        pendingTurns.delete(acpSessionId)
+      },
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          loadSession: true,
+          resumeSession: true,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents = {
+      name: () => 'Claude Code',
+      has: () => true,
+      isDisabled: () => false,
+      status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      signedIn: () => {},
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+    const finishTurn = async (acpSessionId: string) => {
+      await vi.waitFor(() => expect(pendingTurns.has(acpSessionId)).toBe(true))
+      const done = pendingTurns.get(acpSessionId)!
+      pendingTurns.delete(acpSessionId)
+      done()
+    }
+    return { agents, finishTurn }
+  }
+
+  it('keeps an unexpired create_bot card open past normal turn end and accepts late confirmation', async () => {
+    const repo = path.join(dir, 'repo-5220-confirm')
+    await mkdir(repo, { recursive: true })
+    const fixture = createBotCardFixture()
+    const { sessions } = manager({}, { agents: fixture.agents })
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'create a bot for me' }],
+    })
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).status).toBe('running')
+    })
+
+    const asked = sessions.botAsked(created.id, makeCreateBotAsk(), 600_000)
+    expect(asked).not.toBeNull()
+
+    // Turn finishes normally while user is still reading the card.
+    const acpId = (await sessions.snapshot(created.id)).session.acpSessionId!
+    await fixture.finishTurn(acpId)
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).status).toBe('ready')
+    })
+
+    // Card must NOT be prematurely settled as ended.
+    const afterTurn = (await sessions.snapshot(created.id)).entries.find(
+      (e) => e.id === asked!.entryId,
+    )
+    expect(afterTurn?.kind).toBe('bot_change')
+    if (afterTurn?.kind === 'bot_change') {
+      expect(afterTurn.outcome).toBeNull()
+    }
+
+    // Clicking Confirm after turn end resolves the waiter cleanly.
+    sessions.answerBotChange(created.id, asked!.entryId, 'confirm', undefined, undefined, 'bot-1')
+    await expect(asked!.answer).resolves.toEqual({
+      decision: 'confirm',
+      keepSessions: undefined,
+      createdBotId: 'bot-1',
+    })
+  })
+
+  it('expires an unanswered create_bot card after its timer elapses past turn end, and ends on stop/close', async () => {
+    const repo = path.join(dir, 'repo-5220-expire-end')
+    await mkdir(repo, { recursive: true })
+    const fixture = createBotCardFixture()
+    const db = ThreadDb.open(path.join(dir, 'bot-card-5220.db'), log)
+    const threads: Partial<ThreadStore> = {
+      page: async (sessionId, before, from, images) =>
+        db.page(sessionId, before ?? null, from, images),
+      tail: async (sessionId, from, images) => db.tail(sessionId, from, images),
+      entry: async (sessionId, entryId, images) => db.entry(sessionId, entryId, images),
+      load: async (sessionId) => db.load(sessionId),
+      write: async (sessionId, change) => db.write(sessionId, change),
+    }
+    try {
+      const { sessions } = manager(
+        {},
+        { agents: fixture.agents, threads, timings: { checkpointMs: 10 } },
+      )
+      await sessions.load()
+
+      // 1. Timer expiry after normal turn end settles as expired.
+      const s1 = await sessions.create({
+        agentId: 'claude-code',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'create bot 1' }],
+      })
+      await vi.waitFor(() => expect(sessions.summary(s1.id).status).toBe('running'))
+      const ask1 = sessions.botAsked(s1.id, makeCreateBotAsk(), 80)!
+      await fixture.finishTurn((await sessions.snapshot(s1.id)).session.acpSessionId!)
+      await vi.waitFor(() => expect(sessions.summary(s1.id).status).toBe('ready'))
+
+      await expect(ask1.answer).resolves.toEqual({ decision: 'expired' })
+      const expiredEntry = (await sessions.snapshot(s1.id)).entries.find(
+        (e) => e.id === ask1.entryId,
+      )
+      expect(expiredEntry).toMatchObject({ kind: 'bot_change', outcome: { kind: 'expired' } })
+
+      // 2. Closing the session settles an unanswered create_bot card as ended and persists it.
+      const s2 = await sessions.create({
+        agentId: 'claude-code',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'create bot 2' }],
+      })
+      await vi.waitFor(() => expect(sessions.summary(s2.id).status).toBe('running'))
+      const ask2 = sessions.botAsked(s2.id, makeCreateBotAsk(), 600_000)!
+      await fixture.finishTurn((await sessions.snapshot(s2.id)).session.acpSessionId!)
+      await vi.waitFor(() => expect(sessions.summary(s2.id).status).toBe('ready'))
+      await sessions.close(s2.id)
+      await expect(ask2.answer).resolves.toEqual({ decision: 'ended' })
+      const storedAfterClose = db.load(s2.id)
+      expect(storedAfterClose).not.toBeNull()
+      const endedEntry = storedAfterClose?.entries.find((e) => e.entry.id === ask2.entryId)?.entry
+      expect(endedEntry).toMatchObject({ kind: 'bot_change', outcome: { kind: 'ended' } })
+    } finally {
+      db.close()
+    }
+  })
+})
+
+describe('manual retry re-failure reuses trailing turn_failed notice (#5152)', () => {
+  it('reuses or updates the trailing turn_failed notice on output-free retry failures and appends a fresh notice when output was emitted', async () => {
+    const repo = path.join(dir, 'repo-5152-retry')
+    await mkdir(repo, { recursive: true })
+
+    let registeredTarget: SessionTarget | null = null
+    let nextError = 'temporary upstream 503'
+    let emitBeforeFail = false
+
+    const connection = {
+      isClosed: false,
+      register: (_id: string, target: SessionTarget) => {
+        registeredTarget = target
+      },
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-5152', config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      prompt: async () => {
+        if (emitBeforeFail && registeredTarget) {
+          const id = registeredTarget.context().nextId()
+          registeredTarget.apply({
+            patches: [
+              {
+                op: 'entry.add',
+                entry: {
+                  kind: 'agent',
+                  id,
+                  markdown: 'Partial assistant progress',
+                  attachments: [],
+                  streaming: false,
+                },
+              },
+            ],
+            effects: [],
+          })
+        }
+        throw new Error(nextError)
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Claude Code',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'do the task' }],
+    })
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).lastTurn?.reason).toBe('failed')
+    })
+
+    const initialNotices = (await sessions.snapshot(created.id)).entries.filter(
+      (e) => e.kind === 'notice',
+    )
+    expect(initialNotices).toHaveLength(1)
+    const firstNoticeId = initialNotices[0]!.id
+    expect(initialNotices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'error',
+      cause: 'turn_failed',
+      description: 'temporary upstream 503',
+    })
+
+    // 1. Manual retry failing with the same error and no output reuses the exact notice without stacking.
+    await sessions.retry(created.id)
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).status).toBe('ready')
+    })
+    const afterSameRetry = (await sessions.snapshot(created.id)).entries.filter(
+      (e) => e.kind === 'notice',
+    )
+    expect(afterSameRetry).toHaveLength(1)
+    expect(afterSameRetry[0]!.id).toBe(firstNoticeId)
+
+    // 2. Manual retry failing with a different ordinary error and no output updates the same notice in place.
+    nextError = 'gateway timeout 504'
+    await sessions.retry(created.id)
+    await vi.waitFor(() => {
+      const notices = sessions.summary(created.id).lastTurn?.error
+      expect(notices).toBe('gateway timeout 504')
+    })
+    const afterChangedRetry = (await sessions.snapshot(created.id)).entries.filter(
+      (e) => e.kind === 'notice',
+    )
+    expect(afterChangedRetry).toHaveLength(1)
+    expect(afterChangedRetry[0]!.id).toBe(firstNoticeId)
+    expect(afterChangedRetry[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'error',
+      cause: 'turn_failed',
+      description: 'gateway timeout 504',
+    })
+
+    // 3. Manual retry that emits new assistant output before failing appends a fresh turn_failed notice.
+    emitBeforeFail = true
+    nextError = 'stream interrupted mid-reply'
+    await sessions.retry(created.id)
+    await vi.waitFor(() => {
+      expect(sessions.summary(created.id).lastTurn?.error).toBe('stream interrupted mid-reply')
+    })
+    const afterOutputRetry = (await sessions.snapshot(created.id)).entries.filter(
+      (e) => e.kind === 'notice',
+    )
+    expect(afterOutputRetry).toHaveLength(2)
+    expect(afterOutputRetry[0]!.id).toBe(firstNoticeId)
+    expect(afterOutputRetry[1]).toMatchObject({
+      kind: 'notice',
+      severity: 'error',
+      cause: 'turn_failed',
+      description: 'stream interrupted mid-reply',
+    })
+  })
+})
+
+describe('planProgress turn boundary filtering (#5236)', () => {
+  it('stops at non-steered user boundaries on new turns while preserving current-turn plans across steered messages', async () => {
+    const repo = path.join(dir, 'repo-5236-plan')
+    await mkdir(repo, { recursive: true })
+
+    let registeredTarget: SessionTarget | null = null
+    let finishCurrentTurn: (() => void) | null = null
+    let turnNumber = 0
+
+    const connection = {
+      isClosed: false,
+      register: (_id: string, target: SessionTarget) => {
+        registeredTarget = target
+      },
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: 'acp-5236', config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      prompt: async () => {
+        turnNumber += 1
+        await new Promise<void>((resolve) => {
+          finishCurrentTurn = resolve
+        })
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async () => {
+        finishCurrentTurn?.()
+      },
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Claude Code',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Turn 1 with plan' }],
+    })
+    await vi.waitFor(() => expect(turnNumber).toBe(1))
+
+    // Emit an active 3-step plan during Turn 1.
+    const planId = registeredTarget!.context().nextId()
+    registeredTarget!.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'plan',
+            id: planId,
+            items: [
+              { content: 'Step 1', status: 'completed', priority: 'medium' },
+              { content: 'Step 2', status: 'in_progress', priority: 'medium' },
+              { content: 'Step 3', status: 'pending', priority: 'medium' },
+            ],
+          },
+        },
+      ],
+      effects: [],
+    })
+    expect(sessions.summary(created.id).plan).toMatchObject({ done: 1, total: 3 })
+
+    // A steered user message mid-turn stays in the same turn and preserves active plan progress.
+    const steeredId = registeredTarget!.context().nextId()
+    registeredTarget!.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'user',
+            id: steeredId,
+            content: [{ type: 'text', text: 'mid-turn steer' }],
+            steered: true,
+          },
+        },
+      ],
+      effects: [],
+    })
+    expect(sessions.summary(created.id).plan).toMatchObject({ done: 1, total: 3 })
+
+    // Mark all 3 steps completed and end Turn 1 -> Turn 1's completed summary stays intact until Turn 2 starts.
+    registeredTarget!.apply({
+      patches: [
+        {
+          op: 'entry.update',
+          id: planId,
+          changes: {
+            items: [
+              { content: 'Step 1', status: 'completed', priority: 'medium' },
+              { content: 'Step 2', status: 'completed', priority: 'medium' },
+              { content: 'Step 3', status: 'completed', priority: 'medium' },
+            ],
+          },
+        },
+      ],
+      effects: [],
+    })
+    finishCurrentTurn!()
+    finishCurrentTurn = null
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+    expect(sessions.summary(created.id).plan).toMatchObject({ done: 3, total: 3 })
+
+    // Start Turn 2 (non-steered user message) without a new plan -> must clear Turn 1's completed plan immediately.
+    await sessions.prompt(created.id, [{ type: 'text', text: 'Turn 2 without plan' }])
+    await vi.waitFor(() => expect(turnNumber).toBe(2))
+    expect(sessions.summary(created.id).plan).toBeNull()
+
+    // Emit an INCOMPLETE plan in Turn 2, finish Turn 2, then start Turn 3 without a plan:
+    // Turn 2's incomplete plan remains visible until Turn 3 starts, then clears at the new user boundary.
+    const plan2Id = registeredTarget!.context().nextId()
+    registeredTarget!.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'plan',
+            id: plan2Id,
+            items: [
+              { content: 'Task A', status: 'completed', priority: 'medium' },
+              { content: 'Task B', status: 'in_progress', priority: 'medium' },
+            ],
+          },
+        },
+      ],
+      effects: [],
+    })
+    expect(sessions.summary(created.id).plan).toMatchObject({ done: 1, total: 2 })
+
+    finishCurrentTurn!()
+    finishCurrentTurn = null
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+    expect(sessions.summary(created.id).plan).toMatchObject({ done: 1, total: 2 })
+
+    await sessions.prompt(created.id, [{ type: 'text', text: 'Turn 3 fresh question' }])
+    await vi.waitFor(() => expect(turnNumber).toBe(3))
+    expect(sessions.summary(created.id).plan).toBeNull()
+
+    finishCurrentTurn!()
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+  })
+})
+
+describe('Managed SSH approval card lifecycle across turn end (#5225)', () => {
+  it('keeps ssh_exec cards alive in lateCards past normal turn end, isolates concurrent sessions, and settles on close', async () => {
+    const repo = path.join(dir, 'repo-5225-ssh')
+    await mkdir(repo, { recursive: true })
+
+    let acpCounter = 0
+    const finishByAcp = new Map<string, () => void>()
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-5225-${++acpCounter}`, config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      prompt: async (acpSessionId: string) => {
+        await new Promise<void>((resolve) => {
+          finishByAcp.set(acpSessionId, resolve)
+        })
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async (acpSessionId: string) => {
+        finishByAcp.get(acpSessionId)?.()
+      },
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    let clock = 10_000
+    const { sessions } = manager(
+      {},
+      {
+        now: () => clock,
+        agents: {
+          name: () => 'Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const s1 = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Run high-risk command 1' }],
+    })
+    const s2 = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Run high-risk command 2' }],
+    })
+    await vi.waitFor(() => {
+      expect(finishByAcp.has(sessions.summary(s1.id).acpSessionId!)).toBe(true)
+      expect(finishByAcp.has(sessions.summary(s2.id).acpSessionId!)).toBe(true)
+    })
+
+    const draft = {
+      targets: [
+        {
+          id: 'prod-1',
+          alias: 'prod-web-01',
+          endpoint: 'ops@10.0.0.10:22',
+          tier: 'production' as const,
+        },
+      ],
+      command: 'systemctl restart nginx',
+      hasProduction: true,
+      highRiskMatches: [{ id: 'service_restart', label: 'service restart' }],
+      defaultCanary: false,
+      canaryTargetAlias: 'prod-web-01',
+      fullAccessOverride: false,
+    }
+
+    const asked1 = sessions.sshExecAsked(s1.id, draft, 10 * 60_000)!
+    const asked2 = sessions.sshExecAsked(s2.id, draft, 10 * 60_000)!
+    // Both sessions generate the same local entryId (e.g. e:2); wait keys must stay isolated.
+    expect(asked1.entryId).toBe(asked2.entryId)
+    expect(sessions.summary(s1.id).status).toBe('awaiting_permission')
+    expect(sessions.summary(s2.id).status).toBe('awaiting_permission')
+
+    // Normal turn end moves SSH approval cards to lateCards instead of cancelling them.
+    finishByAcp.get(sessions.summary(s1.id).acpSessionId!)?.()
+    finishByAcp.get(sessions.summary(s2.id).acpSessionId!)?.()
+    await vi.waitFor(() => {
+      expect(sessions.summary(s1.id).status).toBe('ready')
+      expect(sessions.summary(s2.id).status).toBe('ready')
+    })
+    expect(sessions.isSessionWaiting(s1.id)).toBe(true)
+    expect(sessions.isSessionWaiting(s2.id)).toBe(true)
+    expect(sessions.summary(s1.id).permissionCount).toBe(1)
+    expect(sessions.summary(s2.id).permissionCount).toBe(1)
+    expect(needsYou(sessions.summary(s1.id))).toBe(true)
+
+    // Closing session 2 settles only session 2 as ended without touching session 1's card.
+    await sessions.close(s2.id)
+    await expect(asked2.answer).resolves.toEqual({ decision: 'ended' })
+    expect(sessions.isSessionWaiting(s2.id)).toBe(false)
+    expect(sessions.isSessionWaiting(s1.id)).toBe(true)
+
+    // Answering session 1's card after turn end still works cleanly.
+    sessions.answerSshExec(s1.id, asked1.entryId, 'run', false)
+    await expect(asked1.answer).resolves.toMatchObject({ decision: 'run', canary: false })
+    expect(sessions.isSessionWaiting(s1.id)).toBe(false)
+    expect(sessions.summary(s1.id).permissionCount).toBe(0)
+    expect(needsYou(sessions.summary(s1.id))).toBe(false)
+
+    // Wall-clock expiry check settles an overdue SSH card as expired instead of executing it.
+    const expAsked = sessions.sshExecAsked(s1.id, draft, 5_000)!
+    clock += 10_000
+    expect(() => sessions.answerSshExec(s1.id, expAsked.entryId, 'run', false)).toThrow()
+    await expect(expAsked.answer).resolves.toEqual({ decision: 'expired' })
+    expect(sessions.isSessionWaiting(s1.id)).toBe(false)
+  })
+})
+
+describe('show() unread reconciliation (#5238)', () => {
+  it('clears unread state when show() is called again with the same shown set or an unchanged split pane', async () => {
+    const repo = path.join(dir, 'repo-5238-unread')
+    await mkdir(repo, { recursive: true })
+
+    let acpCounter = 0
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-5238-${++acpCounter}`, config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null }),
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: {
+          name: () => 'Claude Code',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+    const s1 = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const s2 = await sessions.create({ agentId: 'claude-code', projectPath: repo })
+
+    // 1. Show s1 in front, then force unread (simulating remote desync / Side Chat race).
+    sessions.show([s1.id], 'port-1')
+    sessions.markUnread(s1.id, true)
+    expect(sessions.summary(s1.id).attention).toBe('unread')
+
+    // Re-calling show() with the exact same set must reconcile and clear unread instead of returning early.
+    sessions.show([s1.id], 'port-1')
+    expect(sessions.summary(s1.id).attention).toBe('none')
+
+    // 2. In a split-pane update where s1 remains shown while s2 enters, unread on s1 is also reconciled.
+    sessions.markUnread(s1.id, true)
+    expect(sessions.summary(s1.id).attention).toBe('unread')
+    sessions.show([s1.id, s2.id], 'port-1')
+    expect(sessions.summary(s1.id).attention).toBe('none')
+    expect(sessions.summary(s2.id).attention).toBe('none')
+  })
+})
+
+describe('multi-device inFront() unread protection (#5160)', () => {
+  it('marks unread when local desktop blurs even if a stale remote mobile port still holds shown, and preserves unread when mobile leaves or disconnects', async () => {
+    const repo = path.join(dir, 'repo-5160-multi-device')
+    await mkdir(repo, { recursive: true })
+
+    let acpCounter = 0
+    const finishTurn = new Map<string, () => void>()
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-5160-${++acpCounter}`, config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      prompt: async (acpSessionId: string) =>
+        await new Promise<{ stopReason: StopReason; tokens: null }>((resolve) => {
+          finishTurn.set(acpSessionId, () => resolve({ stopReason: 'end_turn', tokens: null }))
+        }),
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+
+    const devices = new Map<string, { id: string; name: string }>([
+      ['phone-port', { id: 'phone-1', name: 'iPhone' }],
+      ['mac-remote-port', { id: 'mac-1', name: 'MacBook' }],
+    ])
+    let localConnected = true
+
+    const { sessions } = manager(
+      {},
+      {
+        portDevice: (portId) => (devices.get(portId) as never) ?? null,
+        hasLocalPort: () => localConnected,
+        agents: {
+          name: () => 'Claude Code',
+          has: () => true,
+          isDisabled: () => false,
+          status: () => ({ state: 'ready', capabilities: runtime.init.capabilities, limits: [] }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    // Scenario A: Local desktop sends turn, then blurs (clears its shown), while mobile still holds shown.
+    const sLocal = await sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Run local desktop turn' }],
+      },
+      'local-win-1',
+    )
+    sessions.show([sLocal.id], 'local-win-1')
+    sessions.show([sLocal.id], 'phone-port')
+
+    // Local desktop blurs past grace -> clears its front session; mobile still holds stale shown.
+    sessions.show([], 'local-win-1')
+    expect(sessions.showing(sLocal.id)).toEqual(['phone-port'])
+
+    const localAcpId = sessions.summary(sLocal.id).acpSessionId!
+    await vi.waitFor(() => expect(finishTurn.has(localAcpId)).toBe(true))
+    finishTurn.get(localAcpId)?.()
+    finishTurn.delete(localAcpId)
+    await vi.waitFor(() => expect(sessions.summary(sLocal.id).status).toBe('ready'))
+    expect(sessions.summary(sLocal.id).attention).toBe('unread')
+
+    // Stale mobile port clearing its shown or disconnecting must NOT wipe out desktop's unread.
+    sessions.show([], 'phone-port')
+    expect(sessions.summary(sLocal.id).attention).toBe('unread')
+
+    // Local desktop regains focus and re-reports shown -> clears unread immediately.
+    sessions.show([sLocal.id], 'local-win-1')
+    expect(sessions.summary(sLocal.id).attention).toBe('none')
+
+    // Also verify portClosed() on a stale remote port preserves unread.
+    sessions.show([sLocal.id], 'phone-port')
+    sessions.show([], 'local-win-1')
+    await sessions.prompt(sLocal.id, [{ type: 'text', text: 'Second desktop turn' }], 'local-win-1')
+    await vi.waitFor(() => expect(finishTurn.has(localAcpId)).toBe(true))
+    finishTurn.get(localAcpId)?.()
+    finishTurn.delete(localAcpId)
+    await vi.waitFor(() => expect(sessions.summary(sLocal.id).status).toBe('ready'))
+    expect(sessions.summary(sLocal.id).attention).toBe('unread')
+    sessions.portClosed('phone-port')
+    expect(sessions.showing(sLocal.id)).toEqual([])
+    expect(sessions.summary(sLocal.id).attention).toBe('unread')
+
+    // Scenario B: Headless daemon (no local port) — Mac desktop sends turn and blurs while mobile holds stale shown.
+    localConnected = false
+    const sDaemon = await sessions.create(
+      {
+        agentId: 'claude-code',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Run remote daemon turn' }],
+      },
+      'mac-remote-port',
+    )
+    sessions.show([sDaemon.id], 'mac-remote-port')
+    sessions.show([sDaemon.id], 'phone-port')
+    sessions.show([], 'mac-remote-port')
+
+    const daemonAcpId = sessions.summary(sDaemon.id).acpSessionId!
+    await vi.waitFor(() => expect(finishTurn.has(daemonAcpId)).toBe(true))
+    finishTurn.get(daemonAcpId)?.()
+    finishTurn.delete(daemonAcpId)
+    await vi.waitFor(() => expect(sessions.summary(sDaemon.id).status).toBe('ready'))
+    expect(sessions.summary(sDaemon.id).attention).toBe('unread')
+
+    // Scenario C: Mobile itself sends a turn while actively showing it -> NOT falsely marked unread.
+    sessions.show([sDaemon.id], 'phone-port')
+    expect(sessions.summary(sDaemon.id).attention).toBe('none')
+    await sessions.prompt(sDaemon.id, [{ type: 'text', text: 'Mobile active turn' }], 'phone-port')
+    await vi.waitFor(() => expect(finishTurn.has(daemonAcpId)).toBe(true))
+    finishTurn.get(daemonAcpId)?.()
+    finishTurn.delete(daemonAcpId)
+    await vi.waitFor(() => expect(sessions.summary(sDaemon.id).status).toBe('ready'))
+    expect(sessions.summary(sDaemon.id).attention).toBe('none')
+  })
+})
+
+describe('continueAfterLimit cold-cache protection and staggered wake-up (#3598)', () => {
+  const LIMIT_ERR = "You've hit your limit · resets 5pm"
+
+  function createContinueHarness(initialNow: number) {
+    let clock = initialNow
+    let acpCounter = 0
+    const targets = new Map<string, SessionTarget>()
+    const storedThreads = new Map<string, StoredThread>()
+    const promptCalls: Array<{ acpId: string; agentId: AgentId; at: number; text: string }> = []
+    const limitsByAgent = new Map<AgentId, PlanLimit[]>()
+    const shouldFailLimit = new Map<string, boolean>()
+    const deferredLimit = new Map<string, () => void>()
+
+    const capabilities = {
+      resumeSession: true,
+      loadSession: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+
+    const makeRuntime = (agentId: AgentId) => ({
+      init: { capabilities },
+      connection: {
+        isClosed: false,
+        register: (acpId: string, target: SessionTarget) => targets.set(acpId, target),
+        unregister: (acpId: string) => targets.delete(acpId),
+        reopen: () => {},
+        newSession: async () => ({ sessionId: `acp-3598-${agentId}-${++acpCounter}`, config: [] }),
+        resumeSession: async () => ({ config: [] }),
+        prompt: async (acpId: string, content: Array<{ type: string; text?: string }>) => {
+          const text = content.map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('')
+          promptCalls.push({ acpId, agentId, at: clock, text })
+          if (deferredLimit.has(acpId)) {
+            await new Promise<void>((resolve) => {
+              deferredLimit.set(acpId, resolve)
+            })
+            deferredLimit.delete(acpId)
+            throw new AgentRequestError('agent_error', LIMIT_ERR)
+          }
+          if (shouldFailLimit.get(acpId)) {
+            shouldFailLimit.set(acpId, false)
+            throw new AgentRequestError('agent_error', LIMIT_ERR)
+          }
+          return { stopReason: 'end_turn' as StopReason, tokens: null }
+        },
+        cancel: async () => {},
+        close: () => {},
+      },
+    })
+
+    const runtimes = new Map<AgentId, ReturnType<typeof makeRuntime>>([
+      ['claude-code', makeRuntime('claude-code')],
+      ['codex', makeRuntime('codex')],
+    ])
+
+    const threads: Partial<ThreadStore> = {
+      load: async (sessionId: string) => storedThreads.get(sessionId) ?? null,
+      page: async (sessionId: string) => {
+        const stored = storedThreads.get(sessionId)
+        if (!stored) return null
+        return {
+          head: stored.head,
+          session: stored.session,
+          entries: stored.entries.map((item) => item.entry),
+          from: stored.entries[0]?.pos ?? 0,
+          older: null,
+          plan: null,
+        }
+      },
+      write: async (sessionId: string, write: ThreadWrite) => {
+        const prev = storedThreads.get(sessionId)
+        const byPos = new Map<number, ThreadEntry>(
+          (prev?.entries ?? []).map((item) => [item.pos, item.entry]),
+        )
+        if (write.replace) byPos.clear()
+        if (write.cut !== undefined) {
+          for (const pos of [...byPos.keys()]) {
+            if (pos >= write.cut) byPos.delete(pos)
+          }
+        }
+        for (const item of write.entries) byPos.set(item.pos, item.entry)
+        const entries = [...byPos.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([pos, entry]) => ({ pos, entry }))
+        storedThreads.set(sessionId, {
+          head: write.head,
+          session: write.session ?? prev?.session ?? EMPTY_SESSION,
+          entries,
+          setAside: write.setAside ?? prev?.setAside ?? [],
+        })
+      },
+      remove: async (sessionIds: readonly string[]) => {
+        for (const sessionId of sessionIds) storedThreads.delete(sessionId)
+      },
+      putOrigin: async () => {},
+    }
+
+    const { sessions } = manager(
+      {},
+      {
+        now: () => clock,
+        threads,
+        settings: { continueAfterLimit: true },
+        agents: {
+          name: (id: AgentId) => (id === 'codex' ? 'Codex' : 'Claude Code'),
+          has: () => true,
+          isDisabled: () => false,
+          status: (id: AgentId) => ({
+            id,
+            name: id === 'codex' ? 'Codex' : 'Claude Code',
+            state: 'ready' as const,
+            capabilities,
+            account: { kind: 'account' as const, label: 'Pro', email: 'me@example.com' },
+            limits: limitsByAgent.get(id) ?? [],
+          }),
+          runtime: (id: AgentId) => runtimes.get(id) ?? runtimes.get('claude-code')!,
+          ensureReady: async (id: AgentId) => runtimes.get(id) ?? runtimes.get('claude-code')!,
+          refreshLimits: async () => {},
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+
+    return {
+      sessions,
+      targets,
+      promptCalls,
+      shouldFailLimit,
+      deferredLimit,
+      setClock: (next: number) => {
+        clock = next
+      },
+      advanceClock: (ms: number) => {
+        clock += ms
+      },
+      setLimits: (agentId: AgentId, limits: PlanLimit[]) => {
+        limitsByAgent.set(agentId, limits)
+      },
+    }
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('pauses auto-resume with a warning notice, keeps queued messages paused, and marks unread when cache expired on heavy context', async () => {
+    vi.useFakeTimers()
+    const repo = path.join(dir, 'repo-3598-cold-pause')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_000_000_000
+    const resetsAt = baseNow + CONTINUE_COLD_CACHE_IDLE_MS + 60_000
+    const h = createContinueHarness(baseNow)
+    h.setLimits('claude-code', [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: baseNow,
+      },
+    ])
+    await h.sessions.load()
+
+    // Create a session and seed heavy context usage (>= 150k tokens) before hitting the limit.
+    const created = await h.sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const sid = created.id
+    const acpId = created.acpSessionId!
+    h.targets.get(acpId)!.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            usage: {
+              used: CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS + 30_000,
+              size: 200_000,
+              cost: null,
+              tokens: null,
+              cache: { lastRequestAt: baseNow, ttl: 5 * 60_000 },
+            },
+          },
+        },
+      ],
+      effects: [],
+    })
+
+    // First turn starts running, user queues a follow-up mid-turn, then the turn hits the plan limit.
+    h.deferredLimit.set(acpId, () => {})
+    await h.sessions.prompt(sid, [{ type: 'text', text: 'Work on big task' }])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.promptCalls).toHaveLength(1)
+    await h.sessions.queue(sid, [{ type: 'text', text: 'Follow-up after reset' }])
+    expect((await h.sessions.open(sid)).session.queue).toHaveLength(1)
+
+    // Complete the first turn with a plan-limit failure.
+    h.deferredLimit.get(acpId)?.()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.sessions.summary(sid).lastTurn?.reason).toBe('limit')
+    expect(h.sessions.summary(sid).lastTurn?.continuesAt).toBe(resetsAt)
+    expect((await h.sessions.open(sid)).session.queue).toHaveLength(1)
+
+    // Mark viewed before the reset so we can verify the cold-cache pause flags unread.
+    h.sessions.show([sid], 'win-1')
+    h.sessions.show([], 'win-1')
+    expect(h.sessions.summary(sid).attention).toBe('none')
+
+    // Quota resets after > 10 minutes idle (prompt cache expired).
+    const wakeDelay = resetsAt - baseNow + 30_000
+    h.setLimits('claude-code', [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 0,
+        resetsAt: resetsAt + 5 * 3_600_000,
+        state: 'ok',
+        observedAt: baseNow + wakeDelay,
+      },
+    ])
+    h.advanceClock(wakeDelay)
+    await vi.advanceTimersByTimeAsync(wakeDelay)
+
+    // Auto-resume was paused: NO new prompt was sent, continuesAt cleared, queue preserved paused, unread marked, warning notice added.
+    expect(h.promptCalls).toHaveLength(1)
+    expect(h.sessions.summary(sid).lastTurn?.continuesAt).toBeNull()
+    expect(h.sessions.summary(sid).attention).toBe('unread')
+    const reopened = await h.sessions.open(sid)
+    expect(reopened.session.queue).toHaveLength(1)
+    expect(reopened.session.queuePaused).toBe(true)
+    const coldNotice = reopened.entries.find(
+      (entry) => entry.kind === 'notice' && entry.severity === 'warning',
+    )
+    expect(coldNotice).toBeDefined()
+    expect(coldNotice?.kind === 'notice' ? coldNotice.description : '').toContain('180k')
+  })
+
+  it('continues automatically when context is light (< 150k) or cache is still fresh', async () => {
+    vi.useFakeTimers()
+    const repo = path.join(dir, 'repo-3598-allow-continue')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_100_000_000
+    const h = createContinueHarness(baseNow)
+    await h.sessions.load()
+
+    // Case 1: Light context (< 150k) after long idle (> 10m) -> continues automatically.
+    const lightResetsAt = baseNow + CONTINUE_COLD_CACHE_IDLE_MS + 60_000
+    h.setLimits('claude-code', [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: lightResetsAt,
+        state: 'reached',
+        observedAt: baseNow,
+      },
+    ])
+    const sLight = await h.sessions.create({ agentId: 'claude-code', projectPath: repo })
+    h.targets.get(sLight.acpSessionId!)!.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            usage: {
+              used: CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS - 10_000,
+              size: 200_000,
+              cost: null,
+              tokens: null,
+            },
+          },
+        },
+      ],
+      effects: [],
+    })
+    h.shouldFailLimit.set(sLight.acpSessionId!, true)
+    await h.sessions.prompt(sLight.id, [{ type: 'text', text: 'Light context task' }])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.promptCalls).toHaveLength(1)
+
+    const lightDelay = lightResetsAt - baseNow + 30_000
+    h.setLimits('claude-code', [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 0,
+        resetsAt: lightResetsAt + 5 * 3_600_000,
+        state: 'ok',
+        observedAt: baseNow + lightDelay,
+      },
+    ])
+    h.advanceClock(lightDelay)
+    await vi.advanceTimersByTimeAsync(lightDelay)
+    expect(h.promptCalls).toHaveLength(2)
+
+    // Case 2: Heavy context (>= 150k) but short idle (< 10m) -> cache still fresh, continues automatically.
+    const freshNow = baseNow + lightDelay + 1_000
+    h.setClock(freshNow)
+    const freshResetsAt = freshNow + 60_000
+    h.setLimits('claude-code', [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt: freshResetsAt,
+        state: 'reached',
+        observedAt: freshNow,
+      },
+    ])
+    const sFresh = await h.sessions.create({ agentId: 'claude-code', projectPath: repo })
+    h.targets.get(sFresh.acpSessionId!)!.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            usage: {
+              used: CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS + 25_000,
+              size: 200_000,
+              cost: null,
+              tokens: null,
+            },
+          },
+        },
+      ],
+      effects: [],
+    })
+    h.shouldFailLimit.set(sFresh.acpSessionId!, true)
+    await h.sessions.prompt(sFresh.id, [{ type: 'text', text: 'Fresh heavy task' }])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.promptCalls).toHaveLength(3)
+
+    const freshDelay = freshResetsAt - freshNow + 30_000
+    h.setLimits('claude-code', [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 0,
+        resetsAt: freshResetsAt + 5 * 3_600_000,
+        state: 'ok',
+        observedAt: freshNow + freshDelay,
+      },
+    ])
+    h.advanceClock(freshDelay)
+    await vi.advanceTimersByTimeAsync(freshDelay)
+    expect(h.promptCalls).toHaveLength(4)
+  })
+
+  it('staggers wake-up delays across multiple sessions sharing the same agentId and resetsAt', async () => {
+    vi.useFakeTimers()
+    const repo = path.join(dir, 'repo-3598-stagger')
+    await mkdir(repo, { recursive: true })
+
+    const baseNow = 1_800_200_000_000
+    const resetsAt = baseNow + 60_000
+    const h = createContinueHarness(baseNow)
+    const reachedLimit: PlanLimit[] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: baseNow,
+      },
+    ]
+    h.setLimits('claude-code', reachedLimit)
+    h.setLimits('codex', reachedLimit)
+    await h.sessions.load()
+
+    const c1 = await h.sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const c2 = await h.sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const c3 = await h.sessions.create({ agentId: 'claude-code', projectPath: repo })
+    const x1 = await h.sessions.create({ agentId: 'codex', projectPath: repo })
+
+    for (const s of [c1, c2, c3, x1]) {
+      h.shouldFailLimit.set(s.acpSessionId!, true)
+      await h.sessions.prompt(s.id, [{ type: 'text', text: `Start ${s.id}` }])
+    }
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.promptCalls).toHaveLength(4)
+    h.promptCalls.length = 0
+
+    // Quota resets for both agents.
+    const okLimit: PlanLimit[] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 0,
+        resetsAt: resetsAt + 5 * 3_600_000,
+        state: 'ok',
+        observedAt: resetsAt + 30_000,
+      },
+    ]
+    h.setLimits('claude-code', okLimit)
+    h.setLimits('codex', okLimit)
+
+    // Advance to the base wake-up time (resetsAt + 30s): first claude-code session and codex session wake up.
+    const baseDelay = resetsAt - baseNow + 30_000
+    h.advanceClock(baseDelay)
+    await vi.advanceTimersByTimeAsync(baseDelay)
+    expect(h.promptCalls.map((call) => call.acpId).sort()).toEqual(
+      [c1.acpSessionId!, x1.acpSessionId!].sort(),
+    )
+
+    // Advance 4.9s: second claude-code session has NOT woken yet.
+    h.advanceClock(CONTINUE_STAGGER_MS - 100)
+    await vi.advanceTimersByTimeAsync(CONTINUE_STAGGER_MS - 100)
+    expect(h.promptCalls).toHaveLength(2)
+
+    // Cross the +5s stagger mark: c2 wakes up.
+    h.advanceClock(100)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.promptCalls).toHaveLength(3)
+    expect(h.promptCalls[2]?.acpId).toBe(c2.acpSessionId)
+
+    // Cross the +10s stagger mark: c3 wakes up.
+    h.advanceClock(CONTINUE_STAGGER_MS)
+    await vi.advanceTimersByTimeAsync(CONTINUE_STAGGER_MS)
+    expect(h.promptCalls).toHaveLength(4)
+    expect(h.promptCalls[3]?.acpId).toBe(c3.acpSessionId)
+  })
+})
+
+describe('lazy archived sessions metadata, bots, and multi-folder projects', () => {
+  it('tracks bot_main, bot_work, and multi-folder project counts accurately in archivedStats and listArchived', async () => {
+    const rootA = path.join(dir, 'repo-main')
+    const extraFolder = path.join(dir, 'repo-extra')
+    const botWorkspace = path.join(dir, 'bot-ws')
+    await mkdir(rootA, { recursive: true })
+    await mkdir(extraFolder, { recursive: true })
+    await mkdir(botWorkspace, { recursive: true })
+
+    const projectRecord = {
+      path: rootA,
+      name: 'MultiRepo',
+      folders: [rootA, extraFolder],
+      addedAt: 100,
+      lastOpenedAt: 100,
+      missing: false,
+    }
+    const projectsStub: Partial<Projects> = {
+      list: () => [projectRecord],
+      find: (p: string) => (p === rootA || p === extraFolder ? projectRecord : undefined),
+    }
+
+    const base = {
+      agentId: 'codex' as const,
+      acpSessionId: 'acp-seed',
+      title: null,
+      parentId: null,
+      lastViewedAt: null,
+      description: null,
+      branch: null,
+      createdAt: 1_000,
+      updatedAt: 2_000,
+    }
+    const records: SessionRecord[] = [
+      {
+        ...base,
+        id: 'active-1',
+        projectPath: rootA,
+        origin: 'user',
+        title: 'Active session',
+        createdAt: 1_000,
+        updatedAt: 2_000,
+      },
+      {
+        ...base,
+        id: 'arch-folder-b',
+        projectPath: extraFolder,
+        origin: 'user',
+        title: 'Extra folder fix',
+        createdAt: 3_000,
+        updatedAt: 3_500,
+        archivedAt: 4_000,
+      },
+      {
+        ...base,
+        id: 'arch-bot-main-full',
+        projectPath: botWorkspace,
+        origin: 'bot_main',
+        title: 'Bot chat',
+        createdAt: 1_500,
+        updatedAt: 4_500,
+        archivedAt: 5_000,
+        hasMessages: true,
+        bot: { botId: 'bot-1', role: 'main', botName: 'Helper', botHandle: 'helper' },
+      },
+      {
+        ...base,
+        id: 'arch-bot-main-empty',
+        projectPath: botWorkspace,
+        origin: 'bot_main',
+        title: null,
+        createdAt: 1_600,
+        updatedAt: 1_600,
+        archivedAt: 5_100,
+        bot: { botId: 'bot-1', role: 'main', botName: 'Helper', botHandle: 'helper' },
+      },
+      {
+        ...base,
+        id: 'arch-bot-work',
+        projectPath: extraFolder,
+        origin: 'bot_work',
+        title: 'Bot work item',
+        createdAt: 2_500,
+        updatedAt: 5_500,
+        archivedAt: 6_000,
+        bot: { botId: 'bot-1', role: 'work', botName: 'Helper', botHandle: 'helper' },
+      },
+    ]
+
+    const store = sessionsFile(dir, log)
+    store.save({ version: 1, sessions: records })
+    await store.flush()
+
+    const { sessions } = manager(projectsStub)
+    await sessions.load()
+
+    expect(sessions.list(undefined, { excludeArchived: true }).map((s) => s.id)).toEqual([
+      'active-1',
+    ])
+    expect(sessions.list().map((s) => s.id)).toHaveLength(5)
+
+    // listDelta full fallback also respects excludeArchived.
+    const delta = sessions.listDelta(0, undefined, { excludeArchived: true })
+    expect(delta.full).toBe(true)
+    expect(delta.changed.map((s) => s.id)).toEqual(['active-1'])
+
+    const stats = sessions.archivedStats()
+    expect(stats.total).toBe(4)
+    expect(stats.topLevel).toBe(3) // excludes empty bot_main
+    expect(stats.lastUserStartedAt).toBe(3_000)
+    expect(stats.byProject[rootA]).toBe(2) // arch-folder-b + arch-bot-work mapped to owner rootA
+    expect(stats.byProjectTopLevel[rootA]).toBe(2)
+    expect(stats.byBot['bot-1']).toEqual({ mainChats: 1, workSessions: 1 })
+
+    // Filtering by secondary folder matches owning project rootA.
+    const byProject = sessions.listArchived({ projectPath: extraFolder })
+    expect(byProject.items.map((item) => item.summary.id)).toEqual([
+      'arch-bot-work',
+      'arch-folder-b',
+    ])
+
+    // Bot main thread appears under projectPath: null (No project), empty bot_main excluded.
+    const noProject = sessions.listArchived({ projectPath: null })
+    expect(noProject.items.map((item) => item.summary.id)).toEqual(['arch-bot-main-full'])
+
+    // Searching by @handle finds bot sessions.
+    const byBotHandle = sessions.listArchived({ query: '@helper' })
+    expect(byBotHandle.items.map((item) => item.summary.id)).toEqual([
+      'arch-bot-work',
+      'arch-bot-main-full',
+    ])
+  })
+})
+
+describe('outside-session follow interval and window focus (#5571)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('slows follow pass to 10s when unfocused, catches up immediately on refocus, and respects multi-port focus', async () => {
+    vi.useFakeTimers()
+    const repo = path.join(dir, 'repo-5571-follow')
+    await mkdir(repo, { recursive: true })
+
+    let held = false
+    let holderCalls = 0
+    let tailCalls = 0
+    const outside: OutsideReader = {
+      lastRequest: async () => null,
+      holder: async () => {
+        holderCalls += 1
+        return held ? { pid: 9999, entrypoint: 'cli', busy: true } : null
+      },
+      tail: async () => {
+        tailCalls += 1
+        return null
+      },
+    }
+
+    const { sessions } = manager({}, { outside, agents: lists(['cli-1']) })
+    try {
+      const imported = await sessions.importSession({
+        agentId: 'claude-code',
+        projectPath: repo,
+        acpSessionId: 'cli-1',
+      })
+      const sid = imported.id
+      const snap = await sessions.open(sid)
+      expect(snap.session.heldOutside).toBeFalsy()
+      holderCalls = 0
+      tailCalls = 0
+
+      // Showing while focused (default) runs immediately and polls every 3s.
+      sessions.show([sid], 'win-1')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(holderCalls).toBe(1)
+      expect(tailCalls).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(holderCalls).toBe(2)
+
+      // Blurring the window slows the interval to 10s without an immediate extra pass.
+      sessions.show([sid], 'win-1', false)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(holderCalls).toBe(2)
+
+      await vi.advanceTimersByTimeAsync(9_000)
+      expect(holderCalls).toBe(2)
+
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(holderCalls).toBe(3)
+
+      // A second focused port showing the session restores 3s cadence immediately.
+      sessions.show([sid], 'win-2', true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(holderCalls).toBe(4)
+
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(holderCalls).toBe(5)
+
+      // Closing the focused port falls back to 10s while win-1 remains unfocused.
+      sessions.portClosed('win-2')
+      await vi.advanceTimersByTimeAsync(9_000)
+      expect(holderCalls).toBe(5)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(holderCalls).toBe(6)
+
+      // Refocusing win-1 runs an immediate catch-up pass (detecting outside takeover) and restores 3s.
+      held = true
+      sessions.show([sid], 'win-1', true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(holderCalls).toBe(7)
+      expect((await sessions.open(sid)).session.heldOutside).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(holderCalls).toBe(8)
+
+      // Closing the last port stops the timer cleanly.
+      sessions.portClosed('win-1')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(holderCalls).toBe(8)
+    } finally {
+      sessions.shutdown()
+    }
+  })
+})
+
+describe('Bot lifecycle protections (#5441, #5539, #5479)', () => {
+  const LIMIT_ERR_5H = "You've hit your 5-hour limit · resets 7pm (Asia/Shanghai)"
+
+  it('drops plan-limit auto-continuation for superseded bot_work sessions while continuing non-superseded ones (#5441)', async () => {
+    vi.useFakeTimers()
+    try {
+      const repo = path.join(dir, 'repo-bot-superseded-limit')
+      await mkdir(repo, { recursive: true })
+      const baseNow = 1_800_000_000_000
+      let clock = baseNow
+      const resetsAt = baseNow + 60_000
+      let agentLimits: PlanLimit[] = [
+        {
+          window: 'five_hour',
+          label: '5-hour',
+          usedPercent: 100,
+          resetsAt,
+          state: 'reached',
+          observedAt: baseNow,
+        },
+      ]
+      const superseded = new Set<string>()
+      const promptCounts = new Map<string, number>()
+      let acpSeq = 0
+      const targets = new Map<string, SessionTarget>()
+      const capabilities = {
+        resumeSession: true,
+        loadSession: false,
+        prompt: { image: false, audio: false, embeddedContext: false },
+      }
+      const connection = {
+        isClosed: false,
+        register: (acpId: string, target: SessionTarget) => {
+          targets.set(acpId, target)
+        },
+        unregister: (acpId: string) => {
+          targets.delete(acpId)
+        },
+        reopen: () => {},
+        newSession: async () => ({ sessionId: `acp-sup-${++acpSeq}`, config: [] }),
+        resumeSession: async () => ({ config: [] }),
+        prompt: async (acpId: string) => {
+          const count = (promptCounts.get(acpId) ?? 0) + 1
+          promptCounts.set(acpId, count)
+          if (count === 1) throw new AgentRequestError('agent_error', LIMIT_ERR_5H)
+          return { stopReason: 'end_turn' as StopReason, tokens: null }
+        },
+        cancel: async () => {},
+        close: () => {},
+      }
+      const runtime = { init: { capabilities }, connection }
+      const { sessions } = manager(
+        {},
+        {
+          now: () => clock,
+          settings: { continueAfterLimit: true },
+          botWorkSuperseded: (sid) => superseded.has(sid),
+          agents: {
+            name: () => 'Claude Code',
+            has: () => true,
+            isDisabled: () => false,
+            status: () => ({
+              id: 'claude-code' as const,
+              name: 'Claude Code',
+              state: 'ready' as const,
+              capabilities,
+              account: { kind: 'account' as const, label: 'Claude Pro', email: 'me@example.com' },
+              limits: agentLimits,
+            }),
+            runtime: () => runtime,
+            ensureReady: async () => runtime,
+            refreshLimits: async () => {},
+            runningConfig: () => ({ folder: null, chosen: null }),
+            environmentConfig: () => null,
+            signedIn: () => {},
+            sessionsChanged: () => {},
+            restoreConfig: (_agentId: string, config: unknown) => config,
+          },
+        },
+      )
+      await sessions.load()
+
+      const w1 = await sessions.createBotWorkSession({
+        projectPath: repo,
+        agentId: 'claude-code',
+        model: null,
+        prompt: 'Attempt 1',
+        title: 'Attempt 1',
+        level: 'read',
+        worktree: false,
+        bot: { botId: 'bot-1', role: 'work', homeHostId: null, requestId: 'req-1' },
+      })
+      const w2 = await sessions.createBotWorkSession({
+        projectPath: repo,
+        agentId: 'claude-code',
+        model: null,
+        prompt: 'Active work',
+        title: 'Active work',
+        level: 'read',
+        worktree: false,
+        bot: { botId: 'bot-1', role: 'work', homeHostId: null, requestId: 'req-2' },
+      })
+      await vi.advanceTimersByTimeAsync(50)
+
+      // Both failed on plan limit and scheduled auto-continuation.
+      expect(sessions.summary(w1.sessionId).lastTurn?.continuesAt).toBe(resetsAt)
+      expect(sessions.summary(w2.sessionId).lastTurn?.continuesAt).toBe(resetsAt)
+
+      // Mark w1 superseded without calling cancelContinue to verify fire-time re-check too.
+      superseded.add(w1.sessionId)
+      agentLimits = []
+      clock = resetsAt + 120_000
+      await vi.advanceTimersByTimeAsync(150_000)
+
+      // w1 must NOT resume (still 1 prompt); w2 MUST auto-continue (2 prompts).
+      expect(promptCounts.get('acp-sup-1')).toBe(1)
+      expect(promptCounts.get('acp-sup-2')).toBe(2)
+      expect(sessions.summary(w1.sessionId).lastTurn?.continuesAt).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('defers accountChanged release during Bot opening hold and queue command preparation so prompt never hits an unsubscribing thread (#5539)', async () => {
+    const workspace = path.join(dir, 'bot-space-account-race')
+    await mkdir(workspace, { recursive: true })
+
+    let acpSeq = 0
+    const rpcLog: string[] = []
+    const closedThreads = new Set<string>()
+    const capabilities = {
+      resumeSession: true,
+      loadSession: false,
+      closeSession: true,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: (acpId: string) => {
+        closedThreads.delete(acpId)
+      },
+      newSession: async () => {
+        const id = `codex-thread-${++acpSeq}`
+        rpcLog.push(`thread/start:${id}`)
+        return { sessionId: id, config: [] }
+      },
+      resumeSession: async (acpId: string) => {
+        rpcLog.push(`thread/resume:${acpId}`)
+        return { config: [] }
+      },
+      closeSession: async (acpId: string) => {
+        rpcLog.push(`thread/unsubscribe:${acpId}`)
+        closedThreads.add(acpId)
+      },
+      prompt: async (acpId: string) => {
+        rpcLog.push(`turn/start:${acpId}`)
+        if (closedThreads.has(acpId)) {
+          throw new Error(`turn/start sent to unsubscribed thread ${acpId}`)
+        }
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = { init: { capabilities }, connection }
+
+    let releaseCommandExpand!: () => void
+    let commandStarted!: () => void
+    const commandStartedPromise = new Promise<void>((resolve) => {
+      commandStarted = resolve
+    })
+    let pauseCommandExpand = false
+
+    const { sessions, agents } = manager(
+      {},
+      {
+        commands: {
+          expand: async () => {
+            if (pauseCommandExpand) {
+              pauseCommandExpand = false
+              commandStarted()
+              await new Promise<void>((resolve) => {
+                releaseCommandExpand = resolve
+              })
+            }
+            return null
+          },
+          extra: () => ({ skills: [], mcp: [] }),
+        } as unknown as SessionManagerDeps['commands'],
+        agents: {
+          name: () => 'Codex',
+          has: () => true,
+          isDisabled: () => false,
+          assertEnabled: () => {},
+          status: () => ({
+            id: 'codex' as const,
+            name: 'Codex',
+            state: 'ready' as const,
+            capabilities,
+          }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const bot = {
+      id: 'bot-codex',
+      name: 'Codex Bot',
+      handle: 'codex-bot',
+      agentId: 'codex' as const,
+      model: null,
+      effort: null,
+      description: '',
+      instructions: '',
+      grants: [],
+      limits: { maxConcurrent: 2, maxDaily: null, maxUnattendedRounds: 6 },
+      paused: false,
+      mainSessionId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+
+    // Case 1: accountChanged fires between createBotMainSession({ holdOpening: true }) and queue().
+    const { sessionId } = await sessions.createBotMainSession({
+      bot: bot as never,
+      workspaceDir: workspace,
+      workspaceScoped: false,
+      title: 'Race chat',
+      holdOpening: true,
+    })
+    expect(rpcLog).toEqual(['thread/start:codex-thread-1'])
+
+    // While held, accountChanged must NOT release/unsubscribe immediately.
+    await agents.hooks?.accountChanged?.('codex')
+    expect(rpcLog).toEqual(['thread/start:codex-thread-1'])
+
+    // Submitting the first message detaches cleanly, resumes/reopens, and only then sends turn/start.
+    try {
+      await sessions.queue(sessionId, [{ type: 'text', text: 'Hello Codex' }])
+    } finally {
+      sessions.releaseBotMainOpening(sessionId)
+    }
+    await vi.waitFor(() => {
+      expect(rpcLog).toContain('turn/start:codex-thread-1')
+    })
+    const unsubIdx = rpcLog.indexOf('thread/unsubscribe:codex-thread-1')
+    const resumeIdx = rpcLog.indexOf('thread/resume:codex-thread-1')
+    const turnIdx = rpcLog.indexOf('turn/start:codex-thread-1')
+    expect(unsubIdx).toBeGreaterThan(-1)
+    expect(resumeIdx).toBeGreaterThan(unsubIdx)
+    expect(turnIdx).toBeGreaterThan(resumeIdx)
+
+    // Wait for first turn to settle cleanly.
+    await vi.waitFor(() => {
+      expect(sessions.summary(sessionId).status).toBe('ready')
+    })
+
+    // Case 2: accountChanged fires while queue() is suspended inside withCommand().
+    rpcLog.length = 0
+    pauseCommandExpand = true
+    const queued = sessions.queue(sessionId, [{ type: 'text', text: '/unknown-cmd check' }])
+    await commandStartedPromise
+    await agents.hooks?.accountChanged?.('codex')
+    // Held by queue()'s promptSubmitHolds: must not unsubscribe during withCommand.
+    expect(rpcLog).toEqual([])
+    releaseCommandExpand()
+    await queued
+    await vi.waitFor(() => {
+      expect(rpcLog).toContain('turn/start:codex-thread-1')
+    })
+    expect(rpcLog.indexOf('thread/resume:codex-thread-1')).toBeGreaterThan(
+      rpcLog.indexOf('thread/unsubscribe:codex-thread-1'),
+    )
+    expect(rpcLog.indexOf('turn/start:codex-thread-1')).toBeGreaterThan(
+      rpcLog.indexOf('thread/resume:codex-thread-1'),
+    )
+  })
+
+  it('suppresses duplicate reportTurn delivery when BotManager already reports local bot_work completion to the caller (#5479)', async () => {
+    const repo = path.join(dir, 'repo-bot-single-report')
+    await mkdir(repo, { recursive: true })
+    const workspace = path.join(dir, 'bot-space-single-report')
+    await mkdir(workspace, { recursive: true })
+
+    let acpSeq = 0
+    const promptsByAcp = new Map<string, string[]>()
+    const capabilities = {
+      resumeSession: true,
+      loadSession: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({ sessionId: `acp-rep-${++acpSeq}`, config: [] }),
+      resumeSession: async () => ({ config: [] }),
+      prompt: async (acpId: string, blocks: Array<{ type: string; text?: string }>) => {
+        const text = blocks.map((b) => b.text ?? '').join('\n')
+        promptsByAcp.set(acpId, [...(promptsByAcp.get(acpId) ?? []), text])
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = { init: { capabilities }, connection }
+
+    let botReportedPair: { workId: string; callerId: string } | null = null
+    const { sessions } = manager(
+      {},
+      {
+        botWorkReportsTo: (workId, callerId) =>
+          botReportedPair !== null &&
+          botReportedPair.workId === workId &&
+          botReportedPair.callerId === callerId,
+        agents: {
+          name: () => 'Claude Code',
+          has: () => true,
+          isDisabled: () => false,
+          assertEnabled: () => {},
+          status: () => ({
+            id: 'claude-code' as const,
+            name: 'Claude Code',
+            state: 'ready' as const,
+            capabilities,
+          }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const bot = {
+      id: 'bot-single',
+      name: 'Single Report Bot',
+      handle: 'single-bot',
+      agentId: 'claude-code' as const,
+      model: null,
+      effort: null,
+      description: '',
+      instructions: '',
+      grants: [],
+      limits: { maxConcurrent: 2, maxDaily: null, maxUnattendedRounds: 6 },
+      paused: false,
+      mainSessionId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    const { sessionId: mainId } = await sessions.createBotMainSession({
+      bot: bot as never,
+      workspaceDir: workspace,
+      workspaceScoped: false,
+      title: 'Main chat',
+    })
+    const { sessionId: workId } = await sessions.createBotWorkSession({
+      projectPath: repo,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Initial job',
+      title: 'Job A',
+      level: 'read',
+      worktree: false,
+      bot: { botId: 'bot-single', role: 'work', homeHostId: null, requestId: 'req-a' },
+    })
+    await vi.waitFor(() => {
+      expect(sessions.summary(workId).status).toBe('ready')
+    })
+
+    // Simulate a follow-up prompt carrying `from.sessionId = mainId` without `report: false`:
+    // reportTurn must still skip deliverReport because BotManager owns reporting for (workId -> mainId).
+    botReportedPair = { workId, callerId: mainId }
+    await sessions.sendFromTool(
+      workId,
+      'Rework step',
+      { sessionId: mainId, title: 'Main chat' },
+      false,
+    )
+    await vi.waitFor(() => {
+      expect(promptsByAcp.get('acp-rep-2')?.length).toBe(2)
+      expect(sessions.summary(workId).status).toBe('ready')
+    })
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    expect(promptsByAcp.get('acp-rep-1') ?? []).toEqual([])
+    const mainThread = await sessions.open(mainId)
+    expect(mainThread.session.queue).toEqual([])
+    expect(mainThread.entries).toEqual([])
+  })
+})
+
+describe('Non-interactive startup option failures and agy session/new self-healing (#5510)', () => {
+  const modeOption: ConfigOption = {
+    id: 'mode',
+    name: 'Mode',
+    category: 'mode',
+    type: 'select',
+    value: 'dangerously-skip-permissions',
+    choices: [
+      { value: 'default', name: 'Default' },
+      { value: 'dangerously-skip-permissions', name: 'Full access' },
+    ],
+  }
+  const modelOption: ConfigOption = {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    value: 'gemini-4-neon',
+    choices: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+  }
+
+  it('recycles and retries once when Antigravity session/new returns mode-only config, recovering bot_work cleanly (#5510)', async () => {
+    const repo = path.join(dir, 'repo-agy-self-heal')
+    await mkdir(repo, { recursive: true })
+
+    let newCalls = 0
+    const recycled: string[] = []
+    const prompted: string[] = []
+    const capabilities = {
+      resumeSession: true,
+      loadSession: false,
+      closeSession: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => {
+        newCalls += 1
+        return {
+          sessionId: `agy-s-${newCalls}`,
+          config: newCalls === 1 ? [modeOption] : [modeOption, modelOption],
+        }
+      },
+      setConfigOption: async (_sid: string, id: string, value: string | boolean) =>
+        [modeOption, modelOption].map((o) => (o.id === id ? { ...o, value } : o)),
+      prompt: async (acpId: string) => {
+        prompted.push(acpId)
+        return { stopReason: 'end_turn' as StopReason, tokens: null }
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = { init: { capabilities }, connection }
+    const options = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    options.started('antigravity', [modeOption, modelOption], repo)
+
+    const { sessions } = manager(
+      {},
+      {
+        options,
+        agents: {
+          name: () => 'Google Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          assertEnabled: () => {},
+          offersFullAccess: () => true,
+          recycleUnhealthy: async (_agentId: AgentId, reason: string) => {
+            recycled.push(reason)
+          },
+          status: () => ({
+            id: 'antigravity' as const,
+            name: 'Google Antigravity',
+            state: 'ready' as const,
+            capabilities,
+          }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.createBotWorkSession({
+      projectPath: repo,
+      agentId: 'antigravity',
+      model: 'gemini-4-neon',
+      prompt: 'Run task after self-heal',
+      title: 'Self-heal task',
+      level: 'full',
+      worktree: false,
+      bot: { botId: 'bot-heal', role: 'work', homeHostId: null, requestId: 'req-heal' },
+    })
+
+    expect(newCalls).toBe(2)
+    expect(recycled).toEqual(['empty model table on session/new'])
+    await vi.waitFor(() => {
+      expect(prompted).toEqual(['agy-s-2'])
+      expect(sessions.summary(created.sessionId).status).toBe('ready')
+    })
+    const opened = await sessions.open(created.sessionId)
+    expect(opened.session.queuePaused).toBe(false)
+    expect(opened.session.queue).toEqual([])
+  })
+
+  it('fails fast instead of deadlocking queuePaused for non-interactive starts while keeping interactive hold behavior (#5510)', async () => {
+    const repo = path.join(dir, 'repo-noninteractive-failfast')
+    await mkdir(repo, { recursive: true })
+
+    let seq = 0
+    const recycled: string[] = []
+    const capabilities = {
+      resumeSession: true,
+      loadSession: false,
+      closeSession: false,
+      prompt: { image: false, audio: false, embeddedContext: false },
+    }
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      // Always returns mode-only config (missing model option), even after retry.
+      newSession: async () => ({ sessionId: `agy-broken-${++seq}`, config: [modeOption] }),
+      setConfigOption: async (_sid: string, id: string, value: string | boolean) =>
+        [modeOption].map((o) => (o.id === id ? { ...o, value } : o)),
+      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null }),
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = { init: { capabilities }, connection }
+    const options = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    options.started('antigravity', [modeOption, modelOption], repo)
+
+    const { sessions } = manager(
+      {},
+      {
+        options,
+        agents: {
+          name: () => 'Google Antigravity',
+          has: () => true,
+          isDisabled: () => false,
+          assertEnabled: () => {},
+          offersFullAccess: () => true,
+          recycleUnhealthy: async (_agentId: AgentId, reason: string) => {
+            recycled.push(reason)
+          },
+          status: () => ({
+            id: 'antigravity' as const,
+            name: 'Google Antigravity',
+            state: 'ready' as const,
+            capabilities,
+          }),
+          runtime: () => runtime,
+          ensureReady: async () => runtime,
+          runningConfig: () => ({ folder: null, chosen: null }),
+          environmentConfig: () => null,
+          signedIn: () => {},
+          sessionsChanged: () => {},
+          restoreConfig: (_agentId: string, config: unknown) => config,
+        },
+      },
+    )
+    await sessions.load()
+
+    // 1. bot_work fails fast instead of returning a zombie queuePaused session.
+    await expect(
+      sessions.createBotWorkSession({
+        projectPath: repo,
+        agentId: 'antigravity',
+        model: 'gemini-4-neon',
+        prompt: 'Deadlock check',
+        title: 'Bot work',
+        level: 'full',
+        worktree: false,
+        bot: { botId: 'bot-deadlock', role: 'work', homeHostId: null, requestId: 'req-dl' },
+      }),
+    ).rejects.toThrow(/Model/i)
+    expect(sessions.list()).toEqual([])
+    expect(recycled.length).toBeGreaterThanOrEqual(1)
+
+    // 2. Agent-started cross-session start_session (`startedBy`) also fails fast.
+    await expect(
+      sessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Sub-task' }],
+        options: { model: 'gemini-4-neon' },
+        startedBy: 'parent-session',
+      }),
+    ).rejects.toThrow(/Model/i)
+    expect(sessions.list()).toEqual([])
+
+    // 3. Routine run fails fast instead of hanging in running with queuePaused.
+    await expect(
+      sessions.createRun({
+        routine: {
+          routineId: 'r-000000000001',
+          runId: 'run-1',
+          trigger: 'manual',
+          scheduledFor: null,
+        },
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: 'Check nightly',
+        mode: 'default',
+        scope: { level: 'read', web: false },
+        options: { model: 'gemini-4-neon' },
+      }),
+    ).rejects.toThrow(/Model/i)
+    expect(sessions.list()).toEqual([])
+
+    // 4. Interactive user session still keeps the composer warning + queuePaused hold behavior.
+    const interactive = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Interactive check' }],
+      options: { model: 'gemini-4-neon' },
+    })
+    const opened = await sessions.open(interactive.id)
+    expect(opened.session.queuePaused).toBe(true)
+    expect(opened.session.queue).toHaveLength(1)
+  })
+})
+
+describe('post-update auto-resume with startup concurrency throttling (#3710)', () => {
+  type PromptResolver = (result: { stopReason: StopReason; tokens: null; models: [] }) => void
+
+  async function seedSessions(records: SessionRecord[]) {
+    const initialUser: ThreadEntry = {
+      kind: 'user',
+      id: 'u:1',
+      content: [{ type: 'text', text: 'Original task' }],
+    }
+    const storedById = new Map<string, StoredThread>()
+    for (const rec of records) {
+      storedById.set(rec.id, {
+        head: { agentId: rec.agentId, acpSessionId: rec.acpSessionId },
+        session: EMPTY_SESSION,
+        entries: [{ pos: 0, entry: initialUser }],
+        setAside: [],
+      })
+    }
+    const threads: Partial<ThreadStore> = {
+      page: async (id) => {
+        const stored = storedById.get(id)!
+        return {
+          head: stored.head,
+          session: stored.session,
+          entries: [initialUser],
+          from: 0,
+          older: null,
+          plan: null,
+        }
+      },
+      load: async (id) => storedById.get(id)!,
+      write: async () => undefined,
+      putOrigin: async () => undefined,
+    }
+    const seed = manager({}, { threads })
+    seed.file.save({ version: 1, sessions: records })
+    await seed.file.flush()
+    return { threads }
+  }
+
+  function makeRecord(
+    id: string,
+    projectPath: string,
+    overrides: Partial<SessionRecord> = {},
+  ): SessionRecord {
+    const now = Date.now()
+    return {
+      id,
+      agentId: 'antigravity',
+      acpSessionId: `acp-${id}`,
+      projectPath,
+      title: id,
+      createdAt: now - 10_000,
+      updatedAt: now - 1_000,
+      lastViewedAt: now - 1_000,
+      parentId: null,
+      origin: 'user',
+      description: null,
+      branch: null,
+      ...overrides,
+    }
+  }
+
+  function makeControllableAgents(opts?: {
+    disabledAgents?: Set<string>
+    signInRequiredAgents?: Set<string>
+    failResumeAcpIds?: Set<string>
+    autoFinish?: boolean
+  }) {
+    const startedAcpIds: string[] = []
+    const promptPayloads = new Map<string, unknown>()
+    const pendingTurns = new Map<string, PromptResolver>()
+    const connection = {
+      isClosed: false,
+      register: () => {},
+      unregister: () => {},
+      reopen: () => {},
+      resumeSession: async (acpId: string) => {
+        if (opts?.failResumeAcpIds?.has(acpId)) {
+          throw new Error(`resume failed for ${acpId}`)
+        }
+        return { config: [] }
+      },
+      prompt: async (acpId: string, prompt: unknown) => {
+        startedAcpIds.push(acpId)
+        promptPayloads.set(acpId, prompt)
+        if (opts?.autoFinish) {
+          return { stopReason: 'end_turn' as const, tokens: null, models: [] }
+        }
+        return await new Promise<{ stopReason: StopReason; tokens: null; models: [] }>(
+          (resolve) => {
+            pendingTurns.set(acpId, resolve)
+          },
+        )
+      },
+      cancel: async () => {},
+      close: () => {},
+    }
+    const runtime = {
+      init: {
+        capabilities: {
+          resumeSession: true,
+          loadSession: false,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const agents = {
+      name: (id: string) => id,
+      has: () => true,
+      isDisabled: (id: string) => opts?.disabledAgents?.has(id) === true,
+      status: (id: string) => ({
+        state: 'ready',
+        signIn: opts?.signInRequiredAgents?.has(id) ? 'required' : 'signed-in',
+        capabilities: runtime.init.capabilities,
+        limits: [],
+      }),
+      runtime: () => runtime,
+      ensureReady: async () => runtime,
+      runningConfig: () => ({ folder: null, chosen: null }),
+      environmentConfig: () => null,
+      signedIn: () => {},
+      sessionsChanged: () => {},
+      restoreConfig: (_agentId: string, config: unknown) => config,
+    }
+    const finishTurn = (acpId: string, stopReason: StopReason = 'end_turn') => {
+      const resolve = pendingTurns.get(acpId)
+      expect(resolve).toBeDefined()
+      pendingTurns.delete(acpId)
+      resolve!({ stopReason, tokens: null, models: [] })
+    }
+    return { agents, startedAcpIds, promptPayloads, pendingTurns, finishTurn }
+  }
+
+  it('auto-resumes eligible update-interrupted sessions by default and skips waitingForUser, non-update reasons, bot_work, paused bots, and unsafe sessions', async () => {
+    const repo = path.join(dir, 'repo-auto-resume-scope')
+    await mkdir(repo, { recursive: true })
+    const missingRepo = path.join(dir, 'repo-does-not-exist')
+    const now = Date.now()
+
+    const records: SessionRecord[] = [
+      makeRecord('user-update', repo, {
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('user-update-bg', repo, {
+        interrupted: { at: now, reason: 'update', waitingBackground: true, fromVersion: '0.1.57' },
+      }),
+      makeRecord('bot-main-active', repo, {
+        origin: 'bot_main',
+        bot: { botId: 'bot-active', role: 'main' },
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('bot-main-paused', repo, {
+        origin: 'bot_main',
+        bot: { botId: 'bot-paused', role: 'main' },
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('bot-work-update', repo, {
+        origin: 'bot_work',
+        bot: { botId: 'bot-active', role: 'work' },
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('user-waiting-approval', repo, {
+        interrupted: { at: now, reason: 'update', waitingForUser: true, fromVersion: '0.1.57' },
+      }),
+      makeRecord('user-restart', repo, {
+        interrupted: { at: now, reason: 'restart' },
+      }),
+      makeRecord('user-crash', repo, {
+        interrupted: { at: now, reason: 'crash' },
+      }),
+      makeRecord('user-missing-dir', missingRepo, {
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('user-gone-worktree', repo, {
+        worktree: {
+          path: path.join(dir, 'gone-wt'),
+          branch: 'feat/gone',
+          base: 'dev',
+          baseOid: '0000000000000000000000000000000000000000',
+          removed: 'branch',
+        },
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('user-disabled-agent', repo, {
+        agentId: 'codex',
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('user-signin-agent', repo, {
+        agentId: 'claude-code',
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+      makeRecord('user-attach-fail', repo, {
+        interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' },
+      }),
+    ]
+
+    const { threads } = await seedSessions(records)
+    const harness = makeControllableAgents({
+      disabledAgents: new Set(['codex']),
+      signInRequiredAgents: new Set(['claude-code']),
+      failResumeAcpIds: new Set(['acp-user-attach-fail']),
+      autoFinish: true,
+    })
+
+    const { sessions } = manager(
+      {},
+      {
+        appVersion: '0.1.58',
+        threads,
+        agents: harness.agents,
+        botPaused: (botId) => botId === 'bot-paused',
+        updateAutoResumeConcurrency: 4,
+      },
+    )
+    await sessions.load()
+    await sessions.autoResumeAfterUpdate(records.map((r) => r.id))
+
+    await vi.waitFor(() => {
+      expect(harness.startedAcpIds).toHaveLength(3)
+    })
+    expect(new Set(harness.startedAcpIds)).toEqual(
+      new Set(['acp-user-update', 'acp-user-update-bg', 'acp-bot-main-active']),
+    )
+
+    // Eligible sessions cleared `interrupted` and recorded the Kettu resumed divider.
+    for (const id of ['user-update', 'user-update-bg', 'bot-main-active']) {
+      expect(sessions.summary(id).interrupted).toBeUndefined()
+      const snap = await sessions.open(id)
+      const divider = snap.entries.find(
+        (entry): entry is Extract<ThreadEntry, { kind: 'user' }> =>
+          entry.kind === 'user' && entry.id !== 'u:1',
+      )
+      expect(divider?.from?.event).toMatchObject({
+        kind: 'resumed',
+        reason: 'update',
+        version: '0.1.58',
+      })
+    }
+
+    // Skipped or failed sessions keep `interrupted` intact with no bogus divider written.
+    for (const id of [
+      'bot-main-paused',
+      'bot-work-update',
+      'user-waiting-approval',
+      'user-restart',
+      'user-crash',
+      'user-missing-dir',
+      'user-gone-worktree',
+      'user-disabled-agent',
+      'user-signin-agent',
+      'user-attach-fail',
+    ]) {
+      expect(sessions.summary(id).interrupted).toBeDefined()
+    }
+    const failedSnap = await sessions.open('user-attach-fail')
+    expect(failedSnap.entries).toHaveLength(1)
+  })
+
+  it('respects autoResumeAfterUpdate: false and preserves manual recovery', async () => {
+    const repo = path.join(dir, 'repo-auto-resume-off')
+    await mkdir(repo, { recursive: true })
+    const now = Date.now()
+    const records = [
+      makeRecord('s1', repo, { interrupted: { at: now, reason: 'update', fromVersion: '0.1.57' } }),
+    ]
+    const { threads } = await seedSessions(records)
+    const harness = makeControllableAgents({ autoFinish: true })
+
+    const { sessions } = manager(
+      {},
+      {
+        appVersion: '0.1.58',
+        threads,
+        agents: harness.agents,
+        settings: { autoResumeAfterUpdate: false },
+      },
+    )
+    await sessions.load()
+    await sessions.autoResumeAfterUpdate(['s1'])
+
+    expect(harness.startedAcpIds).toEqual([])
+    expect(sessions.summary('s1').interrupted?.reason).toBe('update')
+
+    // Manual recovery still works when auto-resume is disabled.
+    const manual = await sessions.resumeInterrupted('s1')
+    expect(manual).toEqual({ resumed: true })
+    await vi.waitFor(() => {
+      expect(harness.startedAcpIds).toEqual(['acp-s1'])
+    })
+  })
+
+  it('throttles concurrency by recency, drains on turn end, backfills skipped waves, and lets manual actions preempt or cancel queued sessions', async () => {
+    const repo = path.join(dir, 'repo-auto-resume-throttle')
+    await mkdir(repo, { recursive: true })
+    const now = Date.now()
+
+    // Order by updatedAt desc: s-disabled (skip/backfill), s-newest, s-second, s-third, s-fourth, s-dismiss
+    const records = [
+      makeRecord('s-dismiss', repo, {
+        updatedAt: now - 5_000,
+        interrupted: { at: now - 5_000, reason: 'update' },
+      }),
+      makeRecord('s-fourth', repo, {
+        updatedAt: now - 4_000,
+        interrupted: { at: now - 4_000, reason: 'update' },
+      }),
+      makeRecord('s-third', repo, {
+        updatedAt: now - 3_000,
+        interrupted: { at: now - 3_000, reason: 'update' },
+      }),
+      makeRecord('s-second', repo, {
+        updatedAt: now - 2_000,
+        interrupted: { at: now - 2_000, reason: 'update' },
+      }),
+      makeRecord('s-newest', repo, {
+        updatedAt: now - 1_000,
+        interrupted: { at: now - 1_000, reason: 'update' },
+      }),
+      makeRecord('s-disabled', repo, {
+        agentId: 'codex',
+        updatedAt: now - 500,
+        interrupted: { at: now - 500, reason: 'update' },
+      }),
+    ]
+    const { threads } = await seedSessions(records)
+    const harness = makeControllableAgents({ disabledAgents: new Set(['codex']) })
+    const settingsState: Record<string, unknown> = { autoResumeAfterUpdate: true }
+
+    const { sessions } = manager(
+      {},
+      {
+        appVersion: '0.1.58',
+        threads,
+        agents: harness.agents,
+        settings: settingsState,
+        updateAutoResumeConcurrency: 2,
+      },
+    )
+    await sessions.load()
+    await sessions.autoResumeAfterUpdate(records.map((r) => r.id))
+
+    // Wave 1 skips `s-disabled` and immediately backfills so the top 2 healthy sessions run.
+    await vi.waitFor(() => {
+      expect(harness.startedAcpIds).toHaveLength(2)
+    })
+    expect(harness.startedAcpIds).toEqual(['acp-s-newest', 'acp-s-second'])
+    expect(sessions.summary('s-disabled').interrupted?.reason).toBe('update')
+    expect(sessions.summary('s-third').interrupted?.reason).toBe('update')
+    expect(sessions.summary('s-fourth').interrupted?.reason).toBe('update')
+    expect(sessions.summary('s-dismiss').interrupted?.reason).toBe('update')
+
+    // Dismissing a queued session cancels its queued auto-resume.
+    sessions.dismissInterrupted('s-dismiss')
+    expect(sessions.summary('s-dismiss').interrupted).toBeUndefined()
+
+    // Manually resuming a queued session bypasses startup throttling immediately.
+    const manual = await sessions.resumeInterrupted('s-fourth')
+    expect(manual).toEqual({ resumed: true })
+    await vi.waitFor(() => {
+      expect(harness.startedAcpIds).toEqual(['acp-s-newest', 'acp-s-second', 'acp-s-fourth'])
+    })
+
+    // Finishing one throttled turn immediately drains `s-third` (and never re-sends `s-fourth` or `s-dismiss`).
+    harness.finishTurn('acp-s-newest')
+    await vi.waitFor(() => {
+      expect(harness.startedAcpIds).toEqual([
+        'acp-s-newest',
+        'acp-s-second',
+        'acp-s-fourth',
+        'acp-s-third',
+      ])
+    })
+
+    // Finish remaining active turns cleanly.
+    harness.finishTurn('acp-s-second')
+    harness.finishTurn('acp-s-fourth')
+    harness.finishTurn('acp-s-third')
+  })
+
+  it('cancels still-queued startup auto-resumes when autoResumeAfterUpdate is turned off live', async () => {
+    const repo = path.join(dir, 'repo-auto-resume-toggle-off')
+    await mkdir(repo, { recursive: true })
+    const now = Date.now()
+    const records = [
+      makeRecord('s-first', repo, {
+        updatedAt: now - 1_000,
+        interrupted: { at: now - 1_000, reason: 'update' },
+      }),
+      makeRecord('s-queued', repo, {
+        updatedAt: now - 2_000,
+        interrupted: { at: now - 2_000, reason: 'update' },
+      }),
+    ]
+    const { threads } = await seedSessions(records)
+    const harness = makeControllableAgents()
+    const settingsState: Record<string, unknown> = { autoResumeAfterUpdate: true }
+
+    const { sessions } = manager(
+      {},
+      {
+        appVersion: '0.1.58',
+        threads,
+        agents: harness.agents,
+        settings: settingsState,
+        updateAutoResumeConcurrency: 1,
+      },
+    )
+    await sessions.load()
+    await sessions.autoResumeAfterUpdate(['s-first', 's-queued'])
+
+    await vi.waitFor(() => {
+      expect(harness.startedAcpIds).toEqual(['acp-s-first'])
+    })
+
+    // User turns the setting off before `s-first` finishes.
+    settingsState.autoResumeAfterUpdate = false
+    sessions.autoResumeAfterUpdateSettingChanged(false)
+    harness.finishTurn('acp-s-first')
+
+    // Give any microtasks a chance to settle; `s-queued` must NOT start.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(harness.startedAcpIds).toEqual(['acp-s-first'])
+    expect(sessions.summary('s-queued').interrupted?.reason).toBe('update')
+  })
+})
+
+describe('detached Codex model catalog sync and shared refresh (#5520)', () => {
+  function modelConfig(
+    selected: string,
+    effort: string,
+    models: readonly string[],
+  ): ConfigOption[] {
+    return [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: selected,
+        choices: models.map((m) => ({ value: m, name: m })),
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Reasoning',
+        category: 'thought_level',
+        type: 'select',
+        value: effort,
+        choices: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ]
+  }
+
+  async function seedSavedCodexSessions(
+    entries: Array<{
+      id: string
+      projectPath: string
+      selectedModel: string
+      effort: string
+      models: string[]
+      provider?: SessionRecord['provider']
+    }>,
+  ) {
+    const now = 1_764_300_000_000
+    const records: SessionRecord[] = entries.map((item) => ({
+      id: item.id,
+      agentId: 'codex',
+      acpSessionId: `acp-${item.id}`,
+      projectPath: item.projectPath,
+      title: `Session ${item.id}`,
+      origin: 'user',
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+      lastViewedAt: now - 5_000,
+      parentId: null,
+      description: null,
+      branch: null,
+      ...(item.provider ? { provider: item.provider } : {}),
+    }))
+    const storedById = new Map<string, StoredThread>()
+    for (const item of entries) {
+      const userEntry: ThreadEntry = {
+        kind: 'user',
+        id: 'u1',
+        content: [{ type: 'text', text: 'hello' }],
+        at: now - 6_000,
+      }
+      const agentEntry: ThreadEntry = {
+        kind: 'agent',
+        id: 'a1',
+        markdown: 'hi',
+        attachments: [],
+        streaming: false,
+      }
+      storedById.set(item.id, {
+        head: { agentId: 'codex', acpSessionId: `acp-${item.id}` },
+        session: {
+          ...EMPTY_SESSION,
+          title: `Session ${item.id}`,
+          config: modelConfig(item.selectedModel, item.effort, item.models),
+        },
+        entries: [
+          { pos: 0, entry: userEntry },
+          { pos: 1, entry: agentEntry },
+        ],
+        setAside: [],
+      })
+    }
+    const threads: Partial<ThreadStore> = {
+      page: async (id) => {
+        const stored = storedById.get(id)
+        if (!stored) return null
+        return {
+          head: stored.head,
+          session: stored.session,
+          entries: stored.entries.map((item) => item.entry),
+          from: 0,
+          older: null,
+          plan: null,
+        }
+      },
+      head: async (id) => {
+        const stored = storedById.get(id)
+        return stored ? { ...stored.head, session: stored.session } : null
+      },
+      load: async (id) => storedById.get(id) ?? null,
+      write: async (id, change) => {
+        const prev = storedById.get(id)
+        if (!prev || !change.session) return
+        storedById.set(id, { ...prev, session: change.session })
+      },
+      putOrigin: async () => undefined,
+    }
+    const file = sessionsFile(dir, log)
+    file.save({ version: 1, sessions: records })
+    await file.flush()
+    return threads
+  }
+
+  it('surfaces updated agent-wide Codex catalog on first open of detached sessions while keeping picks and skipping provider sessions', async () => {
+    const repoA = path.join(dir, 'repo-a')
+    const repoB = path.join(dir, 'repo-b')
+    await mkdir(repoA, { recursive: true })
+    await mkdir(repoB, { recursive: true })
+
+    const db = await seedSavedCodexSessions([
+      {
+        id: 'codex-a',
+        projectPath: repoA,
+        selectedModel: 'gpt-5-old',
+        effort: 'low',
+        models: ['gpt-5-old', 'gpt-5-base'],
+      },
+      {
+        id: 'codex-b',
+        projectPath: repoB,
+        selectedModel: 'gpt-5-base',
+        effort: 'high',
+        models: ['gpt-5-old', 'gpt-5-base'],
+      },
+      {
+        id: 'codex-custom',
+        projectPath: repoA,
+        selectedModel: 'custom-v1',
+        effort: 'low',
+        models: ['custom-v1'],
+        provider: {
+          providerId: 'prov-1',
+          model: 'custom-v1',
+        },
+      },
+    ])
+
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+    })
+    // Agent-wide catalog already has the newly added models (and removed gpt-5-old).
+    optionsStore.started('codex', modelConfig('gpt-5-base', 'high', ['gpt-5-base', 'gpt-5-new']))
+
+    const setConfigCalls: Array<{ acpId: string; optionId: string; value: string | boolean }> = []
+    const readConfig = vi.fn(async () =>
+      modelConfig('gpt-5-base', 'high', ['gpt-5-base', 'gpt-5-new']),
+    )
+    const { sessions } = manager(
+      {},
+      {
+        threads: db,
+        options: optionsStore,
+        agents: {
+          readConfig,
+          signedIn: () => {},
+          ensureReady: async () => ({
+            init: { capabilities: { resumeSession: true, loadSession: true } },
+            connection: {
+              register: () => {},
+              unregister: () => {},
+              reopen: () => {},
+              resumeSession: async () => ({
+                config: modelConfig('gpt-5-base', 'high', ['gpt-5-base', 'gpt-5-new']),
+                commands: [],
+              }),
+              setConfigOption: async (acpId: string, optionId: string, value: string | boolean) => {
+                setConfigCalls.push({ acpId, optionId, value })
+                return modelConfig(String(value), 'high', ['gpt-5-base', 'gpt-5-new'])
+              },
+            },
+          }),
+        },
+      },
+    )
+    await sessions.load()
+
+    const snapA = await sessions.open('codex-a')
+    const modelA = snapA.session.config.find((o) => o.category === 'model')
+    const effortA = snapA.session.config.find((o) => o.category === 'thought_level')
+    // Retains A's removed selected model alongside the fresh catalog, and keeps A's effort.
+    expect(modelA?.value).toBe('gpt-5-old')
+    expect(modelA?.choices?.map((c) => c.value)).toEqual(['gpt-5-base', 'gpt-5-new', 'gpt-5-old'])
+    expect(effortA?.value).toBe('low')
+
+    // Sibling session B (even in another folder) immediately sees gpt-5-new on first open with 0 RPCs.
+    const snapB = await sessions.open('codex-b')
+    const modelB = snapB.session.config.find((o) => o.category === 'model')
+    const effortB = snapB.session.config.find((o) => o.category === 'thought_level')
+    expect(modelB?.value).toBe('gpt-5-base')
+    expect(modelB?.choices?.map((c) => c.value)).toEqual(['gpt-5-base', 'gpt-5-new'])
+    expect(effortB?.value).toBe('high')
+    expect(readConfig).not.toHaveBeenCalled()
+
+    // Selecting the new model in B succeeds immediately without a prior per-session refresh.
+    await sessions.setConfigOption('codex-b', 'model', 'gpt-5-new')
+    expect(setConfigCalls).toEqual([
+      { acpId: 'acp-codex-b', optionId: 'model', value: 'gpt-5-new' },
+    ])
+
+    // Custom-provider session keeps its own model list untouched.
+    const snapCustom = await sessions.open('codex-custom')
+    const modelCustom = snapCustom.session.config.find((o) => o.category === 'model')
+    expect(modelCustom?.choices?.map((c) => c.value)).toEqual(['custom-v1'])
+  })
+
+  it('propagates refreshModels across detached Codex sessions, avoids redundant lookups within 60s, and re-reads on stale config or expiry', async () => {
+    const repo = path.join(dir, 'repo-shared-refresh')
+    await mkdir(repo, { recursive: true })
+
+    const db = await seedSavedCodexSessions([
+      {
+        id: 'sess-a',
+        projectPath: repo,
+        selectedModel: 'm-1',
+        effort: 'low',
+        models: ['m-1'],
+      },
+      {
+        id: 'sess-b',
+        projectPath: repo,
+        selectedModel: 'm-1',
+        effort: 'high',
+        models: ['m-1'],
+      },
+    ])
+
+    let clock = 1_764_300_100_000
+    let catalog = ['m-1', 'm-2']
+    let stale = false
+    const optionsStore = new AgentOptionsStore({
+      file: agentOptionsFile(dir, log),
+      changed: () => {},
+      now: () => clock,
+    })
+    optionsStore.started('codex', modelConfig('m-1', 'low', ['m-1']))
+
+    const readConfig = vi.fn(async () => {
+      const fresh = modelConfig('m-1', 'low', catalog)
+      optionsStore.started('codex', fresh)
+      stale = false
+      return fresh
+    })
+    const hasStaleConfigOptions = vi.fn(async () => stale)
+
+    const { sessions } = manager(
+      {},
+      {
+        threads: db,
+        options: optionsStore,
+        now: () => clock,
+        agents: { readConfig, hasStaleConfigOptions },
+      },
+    )
+    await sessions.load()
+
+    // Refresh A once: B immediately receives m-2 on first open and refreshModels(B) issues 0 new RPCs.
+    await sessions.refreshModels('sess-a')
+    expect(readConfig).toHaveBeenCalledTimes(1)
+
+    const openB = await sessions.open('sess-b')
+    expect(
+      openB.session.config.find((o) => o.category === 'model')?.choices?.map((c) => c.value),
+    ).toEqual(['m-1', 'm-2'])
+    expect(openB.session.config.find((o) => o.category === 'thought_level')?.value).toBe('high')
+
+    await sessions.refreshModels('sess-b')
+    expect(readConfig).toHaveBeenCalledTimes(1)
+
+    // At 59s with unchanged catalog, refreshing A again issues 0 RPCs.
+    clock += 59_000
+    await sessions.refreshModels('sess-a')
+    expect(readConfig).toHaveBeenCalledTimes(1)
+
+    // Adding a new entry right away (stale = true) triggers a fresh lookup on B and propagates back to A.
+    catalog = ['m-1', 'm-2', 'm-3']
+    stale = true
+    await sessions.refreshModels('sess-b')
+    expect(readConfig).toHaveBeenCalledTimes(2)
+    expect(
+      (await sessions.open('sess-a')).session.config
+        .find((o) => o.category === 'model')
+        ?.choices?.map((c) => c.value),
+    ).toEqual(['m-1', 'm-2', 'm-3'])
+
+    // At 60s without external stale flag, expiry triggers a fresh lookup.
+    catalog = ['m-1', 'm-2', 'm-3', 'm-4']
+    clock += 60_000
+    await sessions.refreshModels('sess-a')
+    expect(readConfig).toHaveBeenCalledTimes(3)
+    expect(
+      (await sessions.open('sess-b')).session.config
+        .find((o) => o.category === 'model')
+        ?.choices?.map((c) => c.value),
+    ).toEqual(['m-1', 'm-2', 'm-3', 'm-4'])
+  })
+})
+
+describe('waitingBackground completion notification and unread state (#5478)', () => {
+  function swarmSnapshot(workerState: 'working' | 'waiting') {
+    return {
+      swarmId: 'swarm-1',
+      title: 'UI Variants',
+      status: workerState === 'working' ? ('active' as const) : ('idle' as const),
+      createdAt: null,
+      source: 'disk' as const,
+      members: [
+        {
+          name: 'coordinator',
+          conversationId: 'coord-1',
+          role: 'coordinator' as const,
+          state: 'working' as const,
+          model: 'gemini',
+          workspaceMode: 'inherit' as const,
+          channels: ['general'],
+          lastReadSeq: 1,
+          lastPostSeq: 1,
+        },
+        {
+          name: 'worker-1',
+          conversationId: 'worker-1',
+          role: 'worker' as const,
+          state: workerState,
+          model: 'gemini',
+          workspaceMode: 'share' as const,
+          channels: ['general'],
+          lastReadSeq: 1,
+          lastPostSeq: 1,
+        },
+      ],
+      posts: [],
+      channels: ['general'],
+      overview: {
+        goal: 'Build variants',
+        doneCount: workerState === 'waiting' ? 1 : 0,
+        totalCount: 1,
+        streams: [],
+        timeline: [],
+      },
+    }
+  }
+
+  function makeHoldAgent() {
+    const targets = new Map<string, SessionTarget>()
+    const prompts: Array<{
+      acpSessionId: string
+      resolve: (outcome: { stopReason: StopReason; tokens: null; models: [] }) => void
+    }> = []
+    let seq = 0
+    const agents = {
+      name: () => 'Antigravity',
+      signedIn: () => {},
+      status: () => ({
+        capabilities: {
+          steering: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+        limits: [],
+      }),
+      refreshLimits: async () => {},
+      ensureReady: async () => ({
+        init: {
+          capabilities: {
+            steering: true,
+            prompt: { image: false, audio: false, embeddedContext: false },
+          },
+        },
+        connection: {
+          isClosed: false,
+          register: (acpId: string, target: SessionTarget) => targets.set(acpId, target),
+          unregister: (acpId: string) => targets.delete(acpId),
+          reopen: () => {},
+          newSession: async () => ({
+            sessionId: `acp-swarm-${++seq}`,
+            config: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                value: 'gemini-3-pro',
+                choices: [{ value: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+              },
+            ],
+            commands: [],
+          }),
+          prompt: async (acpSessionId: string) =>
+            new Promise<{ stopReason: StopReason; tokens: null; models: [] }>((resolve) => {
+              prompts.push({ acpSessionId, resolve })
+            }),
+          steer: async () => 'injected' as const,
+          cancel: async () => {},
+          closeSession: async () => {},
+        },
+      }),
+    }
+    return { agents, targets, prompts }
+  }
+
+  it('marks unread and emits turn-ended attention when Swarm finishes into waitingBackground without active workers, and avoids double-notify on endTurn', async () => {
+    const repo = path.join(dir, 'repo-swarm-wait')
+    await mkdir(repo, { recursive: true })
+
+    const attentions: Array<{ sessionId: string; kind: string; title: string; body: string }> = []
+    const hold = makeHoldAgent()
+    let clock = 1_764_400_000_000
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: hold.agents,
+        now: () => clock,
+        events: {
+          attention: (sessionId, kind, title, body) => {
+            attentions.push({ sessionId, kind, title, body })
+          },
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: '/swarm Build 3 UI variants' }],
+    })
+    await vi.waitFor(() => expect(hold.prompts).toHaveLength(1))
+    const target = hold.targets.get(hold.prompts[0]!.acpSessionId)!
+
+    // Phase 1: Kickoff reply while worker-1 is still actively working -> MUST NOT mark unread or notify.
+    target.apply({
+      patches: [
+        { op: 'session.update', changes: { swarm: swarmSnapshot('working') } },
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'a-kickoff',
+            markdown: 'Spawned worker-1 to build the UI variants.',
+            attachments: [],
+            streaming: false,
+          },
+        },
+      ],
+      effects: [{ kind: 'waitingBackground', waiting: true }],
+    })
+    expect(sessions.summary(created.id).attention).toBe('none')
+    expect(attentions).toEqual([])
+
+    // Phase 2: Worker finishes (waiting), preview dev server shell runs, coordinator wakes up and delivers summary.
+    clock += 5_000
+    target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            swarm: swarmSnapshot('waiting'),
+            background: [
+              {
+                id: 'dev-server',
+                kind: 'shell',
+                title: 'Preview server',
+                status: 'running',
+                startedAt: clock - 2_000,
+                endedAt: null,
+                summary: null,
+              },
+            ],
+          },
+        },
+      ],
+      effects: [{ kind: 'waitingBackground', waiting: false }],
+    })
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'a-final',
+            markdown: 'All 3 UI variants are ready for review.',
+            attachments: [],
+            streaming: false,
+          },
+        },
+      ],
+      effects: [{ kind: 'waitingBackground', waiting: true }],
+    })
+
+    // Session is not in foreground -> marked unread and emits turn-ended attention once.
+    expect(sessions.summary(created.id).attention).toBe('unread')
+    expect(attentions).toHaveLength(1)
+    expect(attentions[0]).toMatchObject({
+      sessionId: created.id,
+      kind: 'turn-ended',
+      body: 'All 3 UI variants are ready for review.',
+    })
+
+    // User opens and views the session -> unread clears.
+    clock += 1_000
+    sessions.watch(created.id, 'win-1')
+    sessions.show([created.id], 'win-1')
+    expect(sessions.summary(created.id).attention).toBe('none')
+    sessions.show([], 'win-1')
+
+    // Phase 3: Underlying prompt later resolves with no new assistant output -> NO duplicate attention or unread!
+    clock += 2_000
+    hold.prompts[0]!.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+    expect(attentions).toHaveLength(1)
+    expect(sessions.summary(created.id).attention).toBe('none')
+  })
+
+  it('notifies again after a wakeup produces a new reply, and suppresses notification for active non-Swarm background tasks or silent waits', async () => {
+    const repo = path.join(dir, 'repo-bg-wait-wakeup')
+    await mkdir(repo, { recursive: true })
+
+    const attentions: Array<{ sessionId: string; kind: string; body: string }> = []
+    const hold = makeHoldAgent()
+    let clock = 1_764_400_100_000
+
+    const { sessions } = manager(
+      {},
+      {
+        agents: hold.agents,
+        now: () => clock,
+        events: {
+          attention: (sessionId, kind, _title, body) => {
+            attentions.push({ sessionId, kind, body })
+          },
+        },
+      },
+    )
+    await sessions.load()
+
+    const created = await sessions.create({
+      agentId: 'antigravity',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Run build and report back' }],
+    })
+    await vi.waitFor(() => expect(hold.prompts).toHaveLength(1))
+    const target = hold.targets.get(hold.prompts[0]!.acpSessionId)!
+
+    // Active non-daemon shell job in a non-Swarm session -> must NOT prematurely fire turn-ended.
+    target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            background: [
+              {
+                id: 'cmd-1',
+                kind: 'shell',
+                title: 'pnpm test',
+                status: 'running',
+                startedAt: clock,
+                endedAt: null,
+                summary: null,
+              },
+            ],
+          },
+        },
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'a-1',
+            markdown: 'Tests are running...',
+            attachments: [],
+            streaming: false,
+          },
+        },
+      ],
+      effects: [{ kind: 'waitingBackground', waiting: true }],
+    })
+    expect(attentions).toEqual([])
+    expect(sessions.summary(created.id).attention).toBe('none')
+
+    // Command finishes, agent wakes up, writes first delivery, enters idle waitingBackground -> notifies.
+    clock += 3_000
+    target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            background: [
+              {
+                id: 'cmd-1',
+                kind: 'shell',
+                title: 'pnpm test',
+                status: 'completed',
+                startedAt: clock - 3_000,
+                endedAt: clock,
+                summary: 'ok',
+              },
+            ],
+          },
+        },
+      ],
+      effects: [{ kind: 'waitingBackground', waiting: false }],
+    })
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'a-2',
+            markdown: 'Tests passed.',
+            attachments: [],
+            streaming: false,
+          },
+        },
+      ],
+      effects: [{ kind: 'waitingBackground', waiting: true }],
+    })
+    expect(attentions).toHaveLength(1)
+    expect(attentions[0]!.body).toBe('Tests passed.')
+    expect(sessions.summary(created.id).attention).toBe('unread')
+
+    // Another wakeup produces a second reply and then finishes via endTurn -> notifies for the new reply!
+    clock += 3_000
+    target.apply({
+      patches: [],
+      effects: [{ kind: 'waitingBackground', waiting: false }],
+    })
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'a-3',
+            markdown: 'Follow-up summary ready.',
+            attachments: [],
+            streaming: false,
+          },
+        },
+      ],
+      effects: [],
+    })
+    hold.prompts[0]!.resolve({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(() => expect(sessions.summary(created.id).status).toBe('ready'))
+    expect(attentions).toHaveLength(2)
+    expect(attentions[1]!.body).toBe('Follow-up summary ready.')
   })
 })

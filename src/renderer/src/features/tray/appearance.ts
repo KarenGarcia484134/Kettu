@@ -2,8 +2,10 @@
 // reduce motion, written on <html> as the window writes them.
 
 import type { SettingsFile } from '@shared/settings'
+import { resolveEffectiveTheme } from '@shared/theme-tweaks'
 import type { Theme, ThemesState } from '@shared/themes'
 import { showColorMode } from '@renderer/lib/color-mode'
+import { invalidateThemeNoMotion } from '@renderer/lib/theme-no-motion'
 import { applyThemeStyle } from '@renderer/lib/theme-style'
 import { applyUserFonts } from '@renderer/lib/user-fonts'
 
@@ -17,12 +19,12 @@ export function applyAppearance(settings: SettingsFile): void {
   showColorMode(dark ? 'dark' : 'light', false)
   const root = document.documentElement
   root.dataset.reduceMotion = reduceMotion
+  invalidateThemeNoMotion()
   applyUserFonts(root, fonts)
 }
 
 export function applyTheme(state: ThemesState): void {
-  const chosen = state.failed ? undefined : state.installed.find(({ id }) => id === state.chosen)
-  const theme: Theme | null = chosen?.theme ?? null
+  const theme: Theme | null = resolveEffectiveTheme(state, state.chosen)
   // Main's answers are new objects each time; a theme that stays the same is not written again.
   const key = JSON.stringify(theme)
   if (key === shownTheme) return

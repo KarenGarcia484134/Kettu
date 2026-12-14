@@ -10,11 +10,7 @@ import type {
 } from '@shared/agent-host'
 import type { BotHostTarget } from '@shared/bots'
 import type { HostBridgeTarget } from '@shared/host-dispatch'
-import {
-  DEFAULT_STARTED_LIMITS,
-  DEFAULT_UNARCHIVED_CHILD_LIMIT,
-  type StartedSessionLimits,
-} from '@shared/started-sessions'
+import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from '@shared/started-sessions'
 import type { ConfigOption, SessionUsage, ThreadEntry } from '@shared/thread'
 import type { Caller } from './artifacts/tools'
 import { historyPage, threadTurns, type RenderedTurn } from './carried-context'
@@ -25,6 +21,7 @@ import {
   reportText,
   SESSION_TOOLS,
   SessionTools,
+  sessionRoleRestrictionNote,
   sessionToolsForRole,
   sliceReply,
   startLimit,
@@ -315,6 +312,129 @@ describe("send_message to a Bot's job", () => {
     expect(remoteFail.isError).toBe(true)
     expect(order).toEqual(['rearm:devbox:remote-own', 'rollback'])
   })
+
+  it('suppresses generic inter-session reports on send_message when BotManager already reports work completion (#5479)', async () => {
+    const send = vi.fn<SessionToolsDeps['send']>(async () => ({ delivered: 'sent' }))
+    const sendFromBot = vi.fn<NonNullable<SessionToolsDeps['sendFromBot']>>(async () => ({
+      delivered: 'sent',
+    }))
+    const sendRemoteFromTool = vi.fn(async () => ({ delivered: 'sent' as const }))
+    const rearmBotWork = vi.fn<NonNullable<SessionToolsDeps['rearmBotWork']>>(async () => ({
+      rollback: async () => {},
+    }))
+    const botReportsWorkTo = vi.fn<NonNullable<SessionToolsDeps['botReportsWorkTo']>>(
+      (hostId, sessionId, callerId) =>
+        callerId === 'bot-main' &&
+        ((hostId === null && (sessionId === 'job-priv' || sessionId === 'job-collab')) ||
+          (hostId === 'devbox' && sessionId === 'remote-own')),
+    )
+
+    const sessions: ToolSession[] = [
+      { ...session('bot-main', null), origin: 'bot_main', botId: 'bot-a' },
+      { ...session('bot-side', null), origin: 'bot_main', botId: 'bot-a' },
+      { ...session('job-priv', null), origin: 'bot_work', botId: 'bot-a' },
+      {
+        ...session('job-collab', null),
+        origin: 'bot_work',
+        botId: 'bot-a',
+        botVisibility: 'project',
+        projectPath: '/granted',
+      },
+    ]
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'devbox',
+      name: 'DevBox',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/granted', name: 'granted' }],
+      agents: [],
+      load: { cpuPct: 10, memPct: 20, workingSessions: 0 },
+    }
+    const inspectRemoteSession = vi.fn(async (_hostId: string, sessionId: string) => ({
+      summary: {
+        id: sessionId,
+        title: sessionId,
+        agentId: 'codex' as const,
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'bot_work' as ToolSessionOrigin,
+        routine: null,
+        bot: { botId: 'bot-a', role: 'work' as const, requestId: 'req-r1', homeHostId: null },
+        description: null,
+        missing: false,
+        projectPath: '/granted',
+        archivedAt: null,
+        worktree: null,
+      },
+      mode: null,
+      choices: { model: null, effort: null },
+    }))
+
+    const t = new SessionTools({
+      info: (sid: string) => sessions.find((item) => item.id === sid) ?? null,
+      name: (sid: string) => sid,
+      send,
+      sendFromBot,
+      rearmBotWork,
+      botReportsWorkTo,
+      starterRank: () => null,
+      botIdOfSession: (sid: string) => sessions.find((item) => item.id === sid)?.botId ?? null,
+      botUserSessionLevel: (_caller: string, target: { projectPath: string }) =>
+        target.projectPath === '/granted' ? 'commands' : null,
+      botSender: () => ({ name: 'Dev Bot' }),
+      dispatcher: {
+        resolveHost: async (ref: string) => (ref === 'devbox' ? remoteHost : null),
+        inspectRemoteSession,
+        isRemoteStartedBy: () => false,
+        sendRemoteFromTool,
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    const botMain: Caller = { sessionId: 'bot-main', project: '/repo' }
+    const botSide: Caller = { sessionId: 'bot-side', project: '/repo' }
+
+    // 1. Local private bot_work owned by bot-main suppresses generic report.
+    await t.call(botMain, 'send_message', { id: 'job-priv', text: 'Continue privately' })
+    expect(send).toHaveBeenLastCalledWith(
+      'job-priv',
+      'Continue privately',
+      expect.objectContaining({ sessionId: 'bot-main', report: false }),
+      false,
+    )
+
+    // 2. Local collaborative project-visible bot_work owned by bot-main suppresses generic report.
+    await t.call(botMain, 'send_message', { id: 'job-collab', text: 'Continue collaboratively' })
+    expect(sendFromBot).toHaveBeenLastCalledWith(
+      'job-collab',
+      'Continue collaboratively',
+      expect.objectContaining({ sessionId: 'bot-main', report: false }),
+    )
+
+    // 3. Remote bot_work reported back to bot-main suppresses cross-host report.
+    await t.call(botMain, 'send_message', {
+      host: 'devbox',
+      id: 'remote-own',
+      text: 'Continue remotely',
+    })
+    expect(sendRemoteFromTool).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        originSessionId: 'bot-main',
+        targetSessionId: 'remote-own',
+        report: false,
+      }),
+    )
+
+    // 4. Another chat not targeted by BotManager still keeps generic reporting enabled.
+    await t.call(botSide, 'send_message', { id: 'job-priv', text: 'Side follow-up' })
+    const sideFrom = send.mock.calls.at(-1)?.[2]
+    expect(sideFrom?.sessionId).toBe('bot-side')
+    expect(sideFrom?.report).toBeUndefined()
+  })
 })
 
 function work(sessionId: string, running: Partial<RunningWork> = {}): RunningWork {
@@ -421,6 +541,59 @@ describe('archive_session', () => {
     expect(out.isError).toBeUndefined()
     expect(archiveNow).toHaveBeenCalledWith('started', 'Claude Code')
   })
+
+  it('respects Settings > Conversation toggles for top-level user and bot_work auto-archiving (#4923)', async () => {
+    const sessions: ToolSession[] = [
+      { ...session('starter', null), status: 'running', origin: 'user' },
+      { ...session('started', 'starter'), status: 'ready', origin: 'user' },
+      {
+        ...session('bot-work-1', 'starter'),
+        parentId: null,
+        status: 'ready',
+        origin: 'bot_work',
+      },
+    ]
+    let finishedSessions = false
+    let finishedBotWork = false
+    const archiveAfterTurn = vi.fn<SessionToolsDeps['archiveAfterTurn']>()
+    const archiveNow = vi.fn<SessionToolsDeps['archiveNow']>(async () => {})
+    const t = new SessionTools({
+      info: (id: string) => sessions.find((item) => item.id === id) ?? null,
+      agentName: () => 'Claude Code',
+      work: () => [],
+      archiveAfterTurn,
+      archiveNow,
+      autoArchiveSettings: () => ({ finishedSessions, finishedBotWork }),
+    } as unknown as SessionToolsDeps)
+
+    // Both off: blocks top-level user self-archive and bot_work, allows delegated child
+    const selfBlocked = await t.call(caller, 'archive_session', {})
+    expect(selfBlocked.isError).toBe(true)
+    expect(text(selfBlocked)).toContain('Settings > Conversation')
+
+    const botBlocked = await t.call(caller, 'archive_session', { id: 'bot-work-1' })
+    expect(botBlocked.isError).toBe(true)
+    expect(text(botBlocked)).toContain('Bot work')
+
+    const childAllowed = await t.call(caller, 'archive_session', { id: 'started' })
+    expect(childAllowed.isError).toBeUndefined()
+    expect(archiveNow).toHaveBeenCalledWith('started', 'Claude Code')
+
+    // Turn on bot_work only -> bot_work succeeds while top-level user stays blocked
+    finishedBotWork = true
+    const botAllowed = await t.call(caller, 'archive_session', { id: 'bot-work-1' })
+    expect(botAllowed.isError).toBeUndefined()
+    expect(archiveNow).toHaveBeenCalledWith('bot-work-1', 'Claude Code')
+
+    const stillBlocked = await t.call(caller, 'archive_session', {})
+    expect(stillBlocked.isError).toBe(true)
+
+    // Turn on finishedSessions -> top-level user self-archive succeeds
+    finishedSessions = true
+    const selfAllowed = await t.call(caller, 'archive_session', {})
+    expect(selfAllowed.isError).toBeUndefined()
+    expect(archiveAfterTurn).toHaveBeenCalledWith('starter', 'Claude Code')
+  })
 })
 
 function select(
@@ -465,6 +638,7 @@ function starting(
     starterRank?: ModeRank | null
     inheritanceScope?: StartedScope
     offersFullAccess?: boolean | Record<string, boolean>
+    piPermissionModes?: boolean
     mode?: ToolMode
     roles?: KettuRole[]
     others?: { id: string; name: string }[]
@@ -544,6 +718,9 @@ function starting(
               : opts.offersFullAccess!,
         }
       : {}),
+    ...(opts.piPermissionModes !== undefined
+      ? { piPermissionModes: () => opts.piPermissionModes === true }
+      : {}),
     carried: () => ({ ...(opts.carried ?? {}) }),
     agentOptions: () => cache,
     readOptions,
@@ -584,6 +761,22 @@ describe('start_session limits', () => {
     ...change,
   })
 
+  it('leaves concurrent working and unarchived child counts unlimited by default', async () => {
+    const manyWorking = working(12)
+    const allowedWorking = starting({ started: manyWorking })
+    const okWorking = await allowedWorking.tools.call(caller, 'start_session', { prompt: 'x' })
+    expect(okWorking.isError).toBeUndefined()
+    expect(allowedWorking.start).toHaveBeenCalled()
+
+    const manyUnarchived = Array.from({ length: 12 }, (_, i) => child(`u${i}`))
+    const allowedUnarchived = starting({ started: manyUnarchived })
+    const okUnarchived = await allowedUnarchived.tools.call(caller, 'start_session', {
+      prompt: 'x',
+    })
+    expect(okUnarchived.isError).toBeUndefined()
+    expect(allowedUnarchived.start).toHaveBeenCalled()
+  })
+
   it('stops at the number working at once the settings set, naming it', async () => {
     const held = starting({ started: working(5), limits: limits({ working: 5 }) })
     const out = await held.tools.call(caller, 'start_session', { prompt: 'x' })
@@ -605,7 +798,8 @@ describe('start_session limits', () => {
     expect(allowed.start).toHaveBeenCalled()
   })
 
-  it('caps unarchived child sessions at the default limit and returns idle summaries with context usage', async () => {
+  it('caps unarchived child sessions when configured and returns idle summaries with context usage', async () => {
+    const unarchivedCap = 8
     const children: ToolSession[] = [
       child('c-old', {
         title: 'Old closed task',
@@ -671,6 +865,7 @@ describe('start_session limits', () => {
 
     const capped = starting({
       started: children,
+      limits: limits({ unarchived: unarchivedCap }),
       usages: {
         'c-new': usageOf(48_000, 200_000),
         'c-pending': usageOf(0, 200_000, true),
@@ -685,7 +880,7 @@ describe('start_session limits', () => {
     expect(capped.start).not.toHaveBeenCalled()
 
     const msg = text(out)
-    expect(msg).toContain(`8 unarchived child sessions (limit: ${DEFAULT_UNARCHIVED_CHILD_LIMIT}`)
+    expect(msg).toContain(`8 unarchived child sessions (limit: ${unarchivedCap}`)
     expect(msg).toContain('send_message')
     expect(msg).toContain('archive_session')
     expect(msg).toContain(
@@ -725,7 +920,7 @@ describe('start_session limits', () => {
       }[]
     }
     expect(payload.code).toBe('limit')
-    expect(payload.limit).toBe(DEFAULT_UNARCHIVED_CHILD_LIMIT)
+    expect(payload.limit).toBe(unarchivedCap)
     expect(payload.unarchived_count).toBe(8)
     // Ordered newest first, excluding working, archived, subagent, and foreign sessions.
     expect(payload.idle_children.map((item) => item.id)).toEqual([
@@ -751,24 +946,29 @@ describe('start_session limits', () => {
     })
   })
 
-  it('allows starting once unarchived children drop below the cap via archiving', async () => {
+  it('allows starting once unarchived children drop below the configured cap via archiving', async () => {
+    const unarchivedCap = 8
     const sevenUnarchived = [
-      ...Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT - 1 }, (_, i) => child(`u${i}`)),
+      ...Array.from({ length: unarchivedCap - 1 }, (_, i) => child(`u${i}`)),
       ...Array.from({ length: 4 }, (_, i) => child(`a${i}`, { archived: true })),
     ]
-    const allowed = starting({ started: sevenUnarchived })
+    const allowed = starting({
+      started: sevenUnarchived,
+      limits: limits({ unarchived: unarchivedCap }),
+    })
     const ok = await allowed.tools.call(caller, 'start_session', { prompt: 'x' })
     expect(ok.isError).toBeUndefined()
     expect(allowed.start).toHaveBeenCalled()
   })
 
   it('handles all unarchived children currently working and tolerates usage lookup errors', async () => {
-    const allWorking = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, i) =>
+    const unarchivedCap = 8
+    const allWorking = Array.from({ length: unarchivedCap }, (_, i) =>
       child(`w${i}`, { status: 'running' }),
     )
     const busy = starting({
       started: allWorking,
-      limits: limits({ working: DEFAULT_UNARCHIVED_CHILD_LIMIT + 2 }),
+      limits: limits({ working: unarchivedCap + 2, unarchived: unarchivedCap }),
     })
     const busyOut = await busy.tools.call(caller, 'start_session', { prompt: 'x' })
     expect(busyOut.isError).toBe(true)
@@ -776,16 +976,15 @@ describe('start_session limits', () => {
     expect(text(busyOut)).toContain('stop_session')
     expect(busyOut.structuredContent).toMatchObject({
       code: 'limit',
-      limit: DEFAULT_UNARCHIVED_CHILD_LIMIT,
-      unarchived_count: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+      limit: unarchivedCap,
+      unarchived_count: unarchivedCap,
       idle_children: [],
     })
 
-    const eightIdle = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, i) =>
-      child(`i${i}`),
-    )
+    const eightIdle = Array.from({ length: unarchivedCap }, (_, i) => child(`i${i}`))
     const failingUsage = starting({
       started: eightIdle,
+      limits: limits({ unarchived: unarchivedCap }),
       usages: async () => {
         throw new Error('db unavailable')
       },
@@ -796,24 +995,24 @@ describe('start_session limits', () => {
     const fallbackPayload = fallbackOut.structuredContent as {
       idle_children: { context_usage: unknown }[]
     }
-    expect(fallbackPayload.idle_children).toHaveLength(DEFAULT_UNARCHIVED_CHILD_LIMIT)
+    expect(fallbackPayload.idle_children).toHaveLength(unarchivedCap)
     expect(fallbackPayload.idle_children.every((item) => item.context_usage === null)).toBe(true)
   })
 
-  it('only enforces the unarchived cap in startLimit when configured', () => {
-    const eightIdle = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, i) =>
-      child(`i${i}`),
-    )
+  it('only enforces working and unarchived caps in startLimit when configured', () => {
+    const unarchivedCap = 8
+    const eightIdle = Array.from({ length: unarchivedCap }, (_, i) => child(`i${i}`))
     expect(startLimit('starter', eightIdle, DEFAULT_STARTED_LIMITS)).toBeNull()
+    expect(startLimit('starter', working(10), DEFAULT_STARTED_LIMITS)).toBeNull()
     expect(
       startLimit('starter', eightIdle, {
         ...DEFAULT_STARTED_LIMITS,
-        unarchived: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+        unarchived: unarchivedCap,
       }),
     ).toEqual({
       kind: 'unarchived',
-      limit: DEFAULT_UNARCHIVED_CHILD_LIMIT,
-      count: DEFAULT_UNARCHIVED_CHILD_LIMIT,
+      limit: unarchivedCap,
+      count: unarchivedCap,
     })
   })
 })
@@ -1180,7 +1379,7 @@ describe('start_session mode', () => {
     )
   })
 
-  it('refuses explicit mode on unranked harnesses like OpenCode, Pi, Gemini, and Cursor', async () => {
+  it('refuses explicit mode on unranked harnesses and native Pi by default, while accepting ranked Pi modes when opted in', async () => {
     const { tools: t, start } = starting({
       agent: { id: 'codex', name: 'Codex' },
       others: [
@@ -1200,6 +1399,27 @@ describe('start_session mode', () => {
       expect(text(out)).toContain('cannot be chosen here')
     }
     expect(start).not.toHaveBeenCalled()
+
+    const listedDefault = await t.call(caller, 'list_agents', { agent: 'pi' })
+    expect(
+      (listedDefault.structuredContent as { agents: { modes: unknown[] }[] }).agents[0]!.modes,
+    ).toEqual([])
+
+    const optedIn = starting({
+      agent: { id: 'codex', name: 'Codex' },
+      others: [{ id: 'pi', name: 'Pi' }],
+      piPermissionModes: true,
+    })
+    const piStarted = await optedIn.tools.call(caller, 'start_session', {
+      prompt: 'x',
+      agent: 'pi',
+      mode: 'accept-edits',
+    })
+    expect(piStarted.isError).toBeUndefined()
+    expect(optedIn.start).toHaveBeenCalledWith(
+      'starter',
+      expect.objectContaining({ agentId: 'pi', mode: 'accept-edits' }),
+    )
   })
 })
 
@@ -1223,6 +1443,150 @@ describe('list_agents models', () => {
     expect(readOptions).toHaveBeenCalledWith('codex')
     const agents = (out.structuredContent as { agents: { models: unknown[] }[] }).agents
     expect(agents[0]!.models).toHaveLength(2)
+  })
+
+  it('probes Cursor options during unfiltered list_agents when Cursor cache is empty', async () => {
+    const cursorOptions: AgentOptions = {
+      agentId: 'cursor',
+      config: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'composer-2-fast',
+          choices: [
+            { value: 'auto', name: 'Auto' },
+            { value: 'composer-2-fast', name: 'Composer 2 Fast' },
+          ],
+        },
+      ],
+      levels: {},
+      remembered: {},
+      observedAt: 1,
+    }
+    let cached: AgentOptions | null = null
+    const readOptions = vi.fn(async (id: string) => {
+      if (id === 'cursor') cached = cursorOptions
+    })
+    const tools = new SessionTools({
+      agents: () => [
+        {
+          id: 'cursor',
+          name: 'Cursor',
+          harnessId: 'cursor',
+          harnessName: 'Cursor',
+          state: 'available',
+          signIn: 'signed-in',
+        } as AgentStatus,
+      ],
+      agentOptions: (id: string) => (id === 'cursor' ? cached : null),
+      readOptions,
+      offersFullAccess: () => true,
+      info: () => ({
+        sessionId: 'parent',
+        agentId: 'codex',
+        projectPath: '/repo',
+        worktree: null,
+        origin: 'user',
+        startedBy: null,
+      }),
+      starterRank: () => 4,
+      roles: async () => [],
+      start: async () => {
+        throw new Error('unused')
+      },
+      sessions: () => [],
+      get: async () => {
+        throw new Error('unused')
+      },
+      send: async () => {
+        throw new Error('unused')
+      },
+      stop: async () => {
+        throw new Error('unused')
+      },
+      archive: async () => {
+        throw new Error('unused')
+      },
+      unarchive: async () => {
+        throw new Error('unused')
+      },
+      history: async () => {
+        throw new Error('unused')
+      },
+    } as unknown as SessionToolsDeps)
+    const out = await tools.call(caller, 'list_agents', {})
+    expect(readOptions).toHaveBeenCalledWith('cursor')
+    const listed = (out.structuredContent as { agents: { id: string; models: unknown[] }[] }).agents
+    expect(listed[0]).toMatchObject({
+      id: 'cursor',
+      models: [
+        { id: 'auto', name: 'Auto' },
+        { id: 'composer-2-fast', name: 'Composer 2 Fast' },
+      ],
+    })
+  })
+
+  it('documents that start_session mode should be omitted in Full access and avoid intermediate modes', () => {
+    const startTool = SESSION_TOOLS.find((tool) => tool.name === 'start_session')
+    const modeDesc = (
+      startTool?.inputSchema.properties as Record<string, { description?: string }> | undefined
+    )?.mode?.description
+    expect(modeDesc).toContain('Omit to inherit')
+    expect(modeDesc).toContain('Full access')
+    expect(modeDesc).toContain('workspace-write')
+    expect(modeDesc).toContain('agent')
+  })
+
+  it('exposes effort levels for Claude aliases even when cached levels only recorded default', async () => {
+    const claudeCached: AgentOptions = {
+      agentId: 'claude-code',
+      config: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'default',
+          choices: [
+            {
+              value: 'default',
+              name: 'Default (recommended)',
+              modelId: 'claude-opus-5-5',
+              shownAs: 'opus',
+            },
+            { value: 'opus', name: 'Opus 5.5', modelId: 'claude-opus-5-5' },
+            { value: 'sonnet', name: 'Sonnet 5.5', modelId: 'claude-sonnet-5-5' },
+            { value: 'haiku', name: 'Haiku 5.5', modelId: 'claude-haiku-5-5' },
+            { value: 'claude-haiku-4-5', name: 'Haiku 4.5', modelId: 'claude-haiku-4-5' },
+          ],
+        },
+        select('effort', 'thought_level', 'medium', ['low', 'medium', 'high']),
+      ],
+      levels: {
+        default: select('effort', 'thought_level', 'medium', ['low', 'medium', 'high']),
+      },
+      remembered: {},
+      observedAt: 0,
+    }
+    const { tools: t } = starting({
+      agent: { id: 'claude-code', name: 'Claude Code' },
+      cached: claudeCached,
+    })
+    const out = await t.call(caller, 'list_agents', { agent: 'claude-code' })
+    const agents = (out.structuredContent as { agents: unknown[] }).agents
+    expect(agents[0]).toMatchObject({
+      models: [
+        { id: 'default', efforts: ['low', 'medium', 'high'] },
+        // `opus` inherits `default`'s observed levels via `shownAs` rather than widening past SDK cap.
+        { id: 'opus', efforts: ['low', 'medium', 'high'] },
+        { id: 'sonnet', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'haiku', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'claude-haiku-4-5', efforts: [] },
+      ],
+      efforts: null,
+    })
   })
 
   it('refuses an agent that cannot be started here', async () => {
@@ -1889,6 +2253,7 @@ describe('stop_session', () => {
       work: () => [],
       archiveAfterTurn: () => {},
       archiveNow: async () => {},
+      unarchive: async () => {},
       markRead: () => ({ cleared: false, attention: 'none', when: 'now' }),
       start: async () => 'x',
       carried: () => ({}),
@@ -2271,6 +2636,108 @@ describe('unified hop limit, cross-project listing, and Bot main dispatch', () =
       expect(refused.isError).toBe(true)
       expect(refused.structuredContent).toMatchObject({ code: 'not_allowed' })
     }
+    expect(botDispatch).not.toHaveBeenCalled()
+  })
+
+  it('routes non-project bot_main start_session to Bot workspace locally and blocks silent remote first-project fallback (#5016)', async () => {
+    const botMain = { ...session('bot-main-ops', null), origin: 'bot_main' as const }
+    const localHost = {
+      hostId: null,
+      name: 'MacBook',
+      platform: 'darwin' as const,
+      online: true,
+      self: true,
+      projects: [
+        { path: '/Users/dev/unrelated-first', name: 'unrelated-first' },
+        { path: '/Users/dev/second', name: 'second' },
+      ],
+      agents: [],
+      load: null,
+    }
+    const remoteSingleProject = {
+      hostId: 'host-linux',
+      name: 'Office Linux',
+      platform: 'linux' as const,
+      online: true,
+      self: false,
+      projects: [{ path: '/srv/unrelated-only', name: 'unrelated-only' }],
+      agents: [],
+      load: null,
+    }
+    const resolveProject = vi.fn(() => ({
+      path: '/Users/dev/unrelated-first',
+      name: 'unrelated-first',
+    }))
+    const botDispatch = vi.fn<NonNullable<SessionToolsDeps['botDispatch']>>(async (params) => ({
+      requestId: 'req-ops-1',
+      sessionId: 'work-ops-1',
+      status: 'running',
+      targetHostName: 'MacBook',
+      projectName: 'Ops Bot',
+      projectPath: '/bots/bot-ops/workspace',
+      workspace: params.workspace === true,
+      branch: null,
+      error: null,
+    }))
+    const t = new SessionTools({
+      info: (id: string) => (id === 'bot-main-ops' ? botMain : null),
+      botIdOfSession: (id: string) => (id === 'bot-main-ops' ? 'bot-ops' : null),
+      botDispatch,
+      dispatcher: {
+        listTargets: async () => [localHost, remoteSingleProject],
+        resolveHost: async (ref?: string | null) =>
+          ref === 'Office Linux' ? remoteSingleProject : localHost,
+        resolveProject,
+      },
+    } as unknown as SessionToolsDeps)
+
+    const caller = { sessionId: 'bot-main-ops', project: '/bots/bot-ops/workspace' }
+
+    // 1. Omitted project, null project, and blank project on local host dispatch to Bot workspace without touching sidebar projects.
+    for (const projectArg of [undefined, null, '   ']) {
+      const out = await t.call(caller, 'start_session', {
+        prompt: 'Check Docker containers via SSH',
+        ...(projectArg === undefined ? {} : { project: projectArg }),
+      })
+      expect(out.isError).toBeUndefined()
+      expect(botDispatch).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          botId: 'bot-ops',
+          hostId: null,
+          projectPath: '',
+          workspace: true,
+          sourceSessionId: 'bot-main-ops',
+        }),
+      )
+      expect(out.structuredContent).toMatchObject({
+        id: 'work-ops-1',
+        request_id: 'req-ops-1',
+        project: '/bots/bot-ops/workspace',
+      })
+    }
+    expect(resolveProject).not.toHaveBeenCalled()
+
+    // 2. repositories without a project is rejected rather than silently picking a project.
+    botDispatch.mockClear()
+    const badRepos = await t.call(caller, 'start_session', {
+      prompt: 'Check repos',
+      repositories: ['api'],
+    })
+    expect(badRepos.isError).toBe(true)
+    expect(badRepos.structuredContent).toMatchObject({ code: 'invalid' })
+    expect(botDispatch).not.toHaveBeenCalled()
+
+    // 3. Targeting a remote computer without project MUST NOT silently fall back to its first/only project.
+    for (const projectArg of [undefined, null]) {
+      const remoteNoProject = await t.call(caller, 'start_session', {
+        host: 'Office Linux',
+        prompt: 'Run docker ps',
+        ...(projectArg === undefined ? {} : { project: projectArg }),
+      })
+      expect(remoteNoProject.isError).toBe(true)
+      expect(remoteNoProject.structuredContent).toMatchObject({ code: 'invalid' })
+    }
+    expect(resolveProject).not.toHaveBeenCalled()
     expect(botDispatch).not.toHaveBeenCalled()
   })
 
@@ -2860,6 +3327,7 @@ describe("a Bot's reach into the user's sessions", () => {
       starterRank: () => 4,
       send,
       stop,
+      unarchive: async () => {},
       markRead: () => ({ cleared: true, attention: 'none', when: 'now' }),
       sendFromBot,
       requestBotGrant,
@@ -2920,6 +3388,7 @@ describe("a Bot's reach into the user's sessions", () => {
     for (const [name, input] of [
       ['stop_session', { id: 'user-a' }],
       ['archive_session', { id: 'user-a' }],
+      ['unarchive_session', { id: 'user-a' }],
       ['rename_session', { id: 'user-a', title: 'mine now' }],
       ['mark_session_read', { id: 'user-a' }],
     ] as const) {
@@ -3195,12 +3664,17 @@ describe('SESSION_TOOLS outputSchema validation', () => {
 
   it('validates remaining SESSION_TOOLS structured outputs against their declared outputSchemas', async () => {
     const startedChild: ToolSession = { ...session('child-1', 'starter'), status: 'ready' }
-    const idleChildren = Array.from({ length: DEFAULT_UNARCHIVED_CHILD_LIMIT }, (_, idx) => ({
+    const archivedChild: ToolSession = {
+      ...session('child-archived', 'starter'),
+      status: 'ready',
+      archived: true,
+    }
+    const idleChildren = Array.from({ length: 8 }, (_, idx) => ({
       ...session(`idle-${idx + 1}`, 'starter'),
       status: 'ready' as const,
       updatedAt: 1_000 + idx,
     }))
-    const allSessions: ToolSession[] = [session('starter', null), startedChild]
+    const allSessions: ToolSession[] = [session('starter', null), startedChild, archivedChild]
     const lastReplies = new Map<string, string | null>([
       ['starter', null],
       ['child-1', 'short reply'],
@@ -3220,6 +3694,10 @@ describe('SESSION_TOOLS outputSchema validation', () => {
       work: () => [],
       archiveAfterTurn: () => {},
       archiveNow: async () => {},
+      unarchive: async (id: string) => {
+        const target = allSessions.find((s) => s.id === id)
+        if (target) target.archived = false
+      },
       markRead: (id: string, options?: { deferIfRunning?: boolean }) => ({
         cleared: id === 'child-1',
         attention: 'none',
@@ -3280,6 +3758,18 @@ describe('SESSION_TOOLS outputSchema validation', () => {
     )
     expectValidOutput('archive_session', await t.call(caller, 'archive_session', {}))
     expectValidOutput('archive_session', await t.call(caller, 'archive_session', { id: 'child-1' }))
+    expectValidOutput(
+      'unarchive_session',
+      await t.call(caller, 'unarchive_session', { id: 'child-archived' }),
+    )
+    expectValidOutput(
+      'unarchive_session',
+      await t.call(caller, 'unarchive_session', { id: 'child-1' }),
+    )
+    expectValidOutput(
+      'unarchive_session',
+      await t.call(caller, 'unarchive_session', { id: 'missing-session' }),
+    )
     expectValidOutput('mark_session_read', await t.call(caller, 'mark_session_read', {}))
     expectValidOutput(
       'mark_session_read',
@@ -3296,22 +3786,35 @@ describe('SESSION_TOOLS outputSchema validation', () => {
     )
     expectValidOutput('stop_session', await t.call(caller, 'stop_session', { id: 'child-1' }))
 
-    // Unarchived child limit error matches UNARCHIVED_LIMIT_ERROR branch of start_session.
+    // Unarchived child limit error matches UNARCHIVED_LIMIT_ERROR branch of start_session and unarchive_session.
+    const archivedExtraChild: ToolSession = {
+      ...session('archived-extra', 'starter'),
+      status: 'ready',
+      archived: true,
+    }
     const limited = new SessionTools({
       info: (id: string) =>
         id === 'starter'
           ? session('starter', null)
-          : (idleChildren.find((c) => c.id === id) ?? null),
-      started: () => idleChildren,
+          : id === archivedExtraChild.id
+            ? archivedExtraChild
+            : (idleChildren.find((c) => c.id === id) ?? null),
+      started: () => [...idleChildren, archivedExtraChild],
       usages: async (): Promise<SessionUsageItem[]> => [
         { sessionId: 'idle-1', usage: { used: 1000, size: 10000, cost: null, tokens: null } },
       ],
-      limits: () => DEFAULT_STARTED_LIMITS,
+      unarchive: async () => {},
+      limits: () => ({ ...DEFAULT_STARTED_LIMITS, unarchived: 8 }),
       now: () => 1_700_000_000_000,
     } as unknown as SessionToolsDeps)
     const limitErr = await limited.call(caller, 'start_session', { prompt: 'another' })
     expect(limitErr.isError).toBe(true)
     expectValidOutput('start_session', limitErr)
+    const unarchiveLimitErr = await limited.call(caller, 'unarchive_session', {
+      id: archivedExtraChild.id,
+    })
+    expect(unarchiveLimitErr.isError).toBe(true)
+    expectValidOutput('unarchive_session', unarchiveLimitErr)
   })
 })
 
@@ -3407,6 +3910,7 @@ describe('mark_session_read (#4309)', () => {
     sessions?: ToolSession[]
     markRead?: SessionToolsDeps['markRead']
     dispatcher?: Partial<SessionDispatcher>
+    limits?: StartedSessionLimits
     botIdOfSession?: SessionToolsDeps['botIdOfSession']
     botUserSessionLevel?: SessionToolsDeps['botUserSessionLevel']
   }) {
@@ -3731,6 +4235,7 @@ describe('get_session and send_message failure reason surfacing (#4623)', () => 
       work: () => [],
       archiveAfterTurn: () => {},
       archiveNow: async () => {},
+      unarchive: async () => {},
       markRead: () => ({ cleared: false, attention: 'none', when: 'now' }),
       start: async () => 'new',
       send,
@@ -3850,5 +4355,2188 @@ describe('get_session and send_message failure reason surfacing (#4623)', () => 
     })
     validate('send_message', sendErr)
     expect(rollback).not.toHaveBeenCalled()
+  })
+
+  it('start_session 校验并透传 repositories 给 Bot 派发与普通会话，且拦截与 worktree: false 的冲突 (#4476)', async () => {
+    const botDispatchCalls: unknown[] = []
+    const localStartCalls: unknown[] = []
+    const botMain: ToolSession = {
+      ...session('bot-main', null),
+      origin: 'bot_main',
+    }
+    const plainParent = session('starter', null)
+    const createdChild = session('child-repo', 'starter')
+
+    const tools = new SessionTools({
+      info: (id: string) =>
+        id === 'bot-main'
+          ? botMain
+          : id === 'starter'
+            ? plainParent
+            : id === 'child-repo'
+              ? createdChild
+              : null,
+      agents: () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      started: () => [],
+      limits: () => ({ working: 3, reports: 10 }),
+      carried: () => ({}),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      botIdOfSession: (id: string) => (id === 'bot-main' ? 'b1' : null),
+      botDispatch: async (params: unknown) => {
+        botDispatchCalls.push(params)
+        return {
+          status: 'running',
+          requestId: 'req-repos-1',
+          sessionId: 'work-repos-1',
+          targetHostName: 'This Mac',
+          projectName: 'Projects',
+        }
+      },
+      start: async (_ownerId: string, params: unknown) => {
+        localStartCalls.push(params)
+        return 'child-repo'
+      },
+      dispatcher: {
+        listTargets: async () => [
+          {
+            hostId: null,
+            name: 'This Mac',
+            platform: 'darwin',
+            online: true,
+            projects: [{ path: '/work/Projects', name: 'Projects' }],
+            agents: [],
+          },
+        ],
+        resolveProject: () => ({ path: '/work/Projects', name: 'Projects' }),
+        remoteStartedCandidates: () => [],
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    // 1. Bot 主对话传入 repositories 时去重并透传给 botDispatch。
+    const botRes = await tools.call({ sessionId: 'bot-main', project: '/bot' }, 'start_session', {
+      prompt: 'Fix kettu bug',
+      project: '/work/Projects',
+      repositories: ['kettu', ' relay ', 'kettu'],
+    })
+    expect(botRes.isError).toBeUndefined()
+    expect(botDispatchCalls).toHaveLength(1)
+    expect(botDispatchCalls[0]).toMatchObject({
+      projectPath: '/work/Projects',
+      repositories: ['kettu', 'relay'],
+    })
+
+    // 2. 普通会话传 repositories（省略 worktree）自动启用 worktree 并透传 repositories。
+    const localRes = await tools.call(caller, 'start_session', {
+      prompt: 'Review kettu',
+      project: '/work/Projects',
+      repositories: ['kettu'],
+    })
+    expect(localRes.isError).toBeUndefined()
+    expect(localStartCalls).toHaveLength(1)
+    expect(localStartCalls[0]).toMatchObject({
+      projectPath: '/work/Projects',
+      worktree: true,
+      repositories: ['kettu'],
+    })
+
+    // 3. 非法空数组与 worktree: false 冲突均返回清晰 invalid 错误。
+    const emptyRes = await tools.call(caller, 'start_session', {
+      prompt: 'Bad',
+      repositories: [],
+    })
+    expect(emptyRes.isError).toBe(true)
+    expect(emptyRes.structuredContent).toMatchObject({ code: 'invalid' })
+
+    const conflictRes = await tools.call(caller, 'start_session', {
+      prompt: 'Bad',
+      worktree: false,
+      repositories: ['kettu'],
+    })
+    expect(conflictRes.isError).toBe(true)
+    expect(text(conflictRes)).toContain('worktree: false')
+
+    // 4. Bot 主对话组合 repositories 与 worktree: false 同样被拦截，不会派发。
+    botDispatchCalls.length = 0
+    const botConflictRes = await tools.call(
+      { sessionId: 'bot-main', project: '/bot' },
+      'start_session',
+      {
+        prompt: 'Bad bot',
+        project: '/work/Projects',
+        worktree: false,
+        repositories: ['kettu'],
+      },
+    )
+    expect(botConflictRes.isError).toBe(true)
+    expect(botConflictRes.structuredContent).toMatchObject({ code: 'invalid' })
+    expect(text(botConflictRes)).toContain('worktree: false')
+    expect(botDispatchCalls).toHaveLength(0)
+  })
+
+  it('Bot start_session 显式传 worktree: false 命中写权限强制隔离时返回明确说明与 worktree_forced 标记 (#4942)', async () => {
+    const botMain: ToolSession = {
+      ...session('bot-main', null),
+      origin: 'bot_main',
+    }
+    const schemaValidator = new AjvJsonSchemaValidator()
+    const startSchema = SESSION_TOOLS.find((t) => t.name === 'start_session')?.outputSchema
+    const validateStart = schemaValidator.getValidator(startSchema as Record<string, unknown>)
+
+    let nextOutcome = {
+      status: 'running',
+      requestId: 'req-wt-1',
+      sessionId: 'work-wt-1' as string | null,
+      targetHostName: 'This PC',
+      projectName: 'agent',
+      branch: 'kettu/fix-skills' as string | null,
+      worktree: true,
+      error: null as string | null,
+    }
+
+    const tools = new SessionTools({
+      info: (id: string) => (id === 'bot-main' ? botMain : null),
+      agents: () => [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          harnessId: 'antigravity',
+          harnessName: 'Antigravity',
+          state: 'ready',
+          signIn: 'signed-in',
+        } as unknown as AgentStatus,
+      ],
+      started: () => [],
+      limits: () => ({ working: 3, reports: 10 }),
+      carried: () => ({}),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      botIdOfSession: (id: string) => (id === 'bot-main' ? 'b1' : null),
+      botDispatch: async () => nextOutcome,
+      dispatcher: {
+        listTargets: async () => [
+          {
+            hostId: null,
+            name: 'This PC',
+            platform: 'win32',
+            online: true,
+            projects: [{ path: 'C:\\work\\agent', name: 'agent' }],
+            agents: [],
+          },
+        ],
+        resolveProject: () => ({ path: 'C:\\work\\agent', name: 'agent' }),
+        remoteStartedCandidates: () => [],
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    const botCaller: Caller = { sessionId: 'bot-main', project: 'C:\\bot' }
+
+    // 1. 写权限工作会话已进入 git worktree 时，显式 worktree: false 必须返回清晰说明与 worktree_forced: true。
+    const forcedRes = await tools.call(botCaller, 'start_session', {
+      prompt: 'Check project skills',
+      project: 'agent',
+      worktree: false,
+    })
+    expect(forcedRes.isError).toBeUndefined()
+    expect(text(forcedRes)).toContain('worktree: false was overridden')
+    expect(text(forcedRes)).toContain('kettu/fix-skills')
+    expect(text(forcedRes)).toContain('read-only grant')
+    expect(forcedRes.structuredContent).toMatchObject({ worktree_forced: true })
+    expect(validateStart(forcedRes.structuredContent).valid).toBe(true)
+
+    // 2. 离线等待或排队中的写权限工作会话（branch 尚为 null 但 worktree: true）同样返回说明。
+    nextOutcome = {
+      ...nextOutcome,
+      requestId: 'req-wt-2',
+      sessionId: null,
+      status: 'waiting_host',
+      branch: null,
+      worktree: true,
+    }
+    const pendingRes = await tools.call(botCaller, 'start_session', {
+      prompt: 'Offline task',
+      project: 'agent',
+      worktree: false,
+    })
+    expect(pendingRes.isError).toBeUndefined()
+    expect(text(pendingRes)).toContain('worktree: false was overridden')
+    expect(pendingRes.structuredContent).toMatchObject({ worktree_forced: true })
+    expect(validateStart(pendingRes.structuredContent).valid).toBe(true)
+
+    // 3. 实际未隔离（只读授权、额外目录或无 Git 仓普通目录：running 且 branch 为 null）时不误报覆盖。
+    nextOutcome = {
+      ...nextOutcome,
+      requestId: 'req-wt-3',
+      sessionId: 'work-wt-3',
+      status: 'running',
+      branch: null,
+      worktree: false,
+    }
+    const inPlaceRes = await tools.call(botCaller, 'start_session', {
+      prompt: 'Read-only inspect',
+      project: 'agent',
+      worktree: false,
+    })
+    expect(inPlaceRes.isError).toBeUndefined()
+    expect(text(inPlaceRes)).not.toContain('worktree: false was overridden')
+    expect(inPlaceRes.structuredContent).not.toHaveProperty('worktree_forced')
+    expect(validateStart(inPlaceRes.structuredContent).valid).toBe(true)
+
+    // 4. 调用方未显式传 worktree: false 时不附加覆盖提示。
+    nextOutcome = {
+      ...nextOutcome,
+      requestId: 'req-wt-4',
+      sessionId: 'work-wt-4',
+      status: 'running',
+      branch: 'kettu/default-wt',
+      worktree: true,
+    }
+    const omittedRes = await tools.call(botCaller, 'start_session', {
+      prompt: 'Regular Bot task',
+      project: 'agent',
+    })
+    expect(omittedRes.isError).toBeUndefined()
+    expect(text(omittedRes)).not.toContain('worktree: false was overridden')
+    expect(omittedRes.structuredContent).not.toHaveProperty('worktree_forced')
+    expect(validateStart(omittedRes.structuredContent).valid).toBe(true)
+  })
+})
+
+describe('unarchive_session (#4647)', () => {
+  const remoteTarget: HostBridgeTarget = {
+    hostId: 'remote-linux',
+    name: 'Build Linux',
+    platform: 'linux',
+    online: true,
+    self: false,
+    projects: [{ path: '/srv/app', name: 'app' }],
+    agents: [],
+    load: null,
+  }
+
+  function setup(options?: {
+    sessions?: ToolSession[]
+    unarchive?: SessionToolsDeps['unarchive']
+    usages?: SessionToolsDeps['usages']
+    dispatcher?: Partial<SessionDispatcher>
+    limits?: StartedSessionLimits
+    botIdOfSession?: SessionToolsDeps['botIdOfSession']
+    botUserSessionLevel?: SessionToolsDeps['botUserSessionLevel']
+  }) {
+    const list: ToolSession[] = options?.sessions ?? [
+      { ...session('starter', null), status: 'running' },
+      {
+        ...session('child-archived', 'starter'),
+        status: 'ready',
+        title: 'Child archived',
+        archived: true,
+      },
+      {
+        ...session('child-active', 'starter'),
+        status: 'ready',
+        title: 'Child active',
+        archived: false,
+      },
+      {
+        ...session('top-archived', null),
+        status: 'ready',
+        title: 'Top archived',
+        archived: true,
+      },
+      {
+        ...session('bot-main', null),
+        origin: 'bot_main',
+        botId: 'bot-1',
+        title: 'Bot main',
+        archived: true,
+      },
+      {
+        ...session('bot-work-own', null),
+        origin: 'bot_work',
+        botId: 'bot-1',
+        title: 'Bot own work',
+        archived: true,
+      },
+      {
+        ...session('bot-work-other', null),
+        origin: 'bot_work',
+        botId: 'bot-2',
+        title: 'Other bot work',
+        archived: true,
+      },
+    ]
+    const unarchive = vi.fn<SessionToolsDeps['unarchive']>(
+      options?.unarchive ??
+        (async (sessionId: string) => {
+          const found = list.find((item) => item.id === sessionId)
+          if (!found) throw new HostError('not_found', `Session ${sessionId} not found.`)
+          found.archived = false
+        }),
+    )
+    const deps = {
+      info: (id: string) => list.find((item) => item.id === id) ?? null,
+      list: () => list,
+      started: (callerId: string) => list.filter((item) => item.startedBy === callerId),
+      limits: () => options?.limits ?? DEFAULT_STARTED_LIMITS,
+      unarchive,
+      ...(options?.usages ? { usages: options.usages } : {}),
+      ...(options?.dispatcher ? { dispatcher: options.dispatcher as SessionDispatcher } : {}),
+      ...(options?.botIdOfSession ? { botIdOfSession: options.botIdOfSession } : {}),
+      ...(options?.botUserSessionLevel ? { botUserSessionLevel: options.botUserSessionLevel } : {}),
+    } as unknown as SessionToolsDeps
+    return { tools: new SessionTools(deps), unarchive, list }
+  }
+
+  it('恢复本机已归档会话，并在目标本就未归档时幂等返回而不触发底层 unarchive', async () => {
+    const { tools, unarchive } = setup()
+
+    const restored = await tools.call(caller, 'unarchive_session', { id: 'child-archived' })
+    expect(restored.isError).toBeUndefined()
+    expect(restored.structuredContent).toEqual({ id: 'child-archived', unarchived: true })
+    expect(text(restored)).toContain('Unarchived "Child archived" (id: child-archived).')
+    expect(unarchive).toHaveBeenCalledTimes(1)
+    expect(unarchive).toHaveBeenCalledWith('child-archived')
+
+    // 再次调用应幂等返回 unarchived: false 且不再调用底层 unarchive。
+    const again = await tools.call(caller, 'unarchive_session', { id: 'child-archived' })
+    expect(again.isError).toBeUndefined()
+    expect(again.structuredContent).toEqual({ id: 'child-archived', unarchived: false })
+    expect(text(again)).toContain('already unarchived')
+    expect(unarchive).toHaveBeenCalledTimes(1)
+
+    // 缺少 id 报 invalid，不存在或已删除会话报 not_found，受限 HostError 映射为 not_allowed。
+    const missingId = await tools.call(caller, 'unarchive_session', {})
+    expect(missingId.isError).toBe(true)
+    expect(missingId.structuredContent).toMatchObject({ code: 'invalid' })
+
+    const missing = await tools.call(caller, 'unarchive_session', { id: 'deleted-id' })
+    expect(missing.isError).toBe(true)
+    expect(missing.structuredContent).toMatchObject({ code: 'not_found' })
+
+    const restricted = setup({
+      unarchive: async () => {
+        throw new HostError('restricted', 'This session cannot be restored.')
+      },
+    })
+    const denied = await restricted.tools.call(caller, 'unarchive_session', {
+      id: 'child-archived',
+    })
+    expect(denied.isError).toBe(true)
+    expect(denied.structuredContent).toMatchObject({ code: 'not_allowed' })
+  })
+
+  it('强制执行权限与归属边界：拦截派生叶节点、祖先、Bot 主会话、跨 Bot 及用户会话，并放行 Bot 自身工作会话', async () => {
+    const { tools, unarchive } = setup({
+      sessions: [
+        { ...session('root', null), status: 'running', origin: 'user' },
+        { ...session('leaf-child', 'root'), status: 'running', origin: 'user' },
+        { ...session('sibling-arch', 'root'), status: 'ready', origin: 'user', archived: true },
+        {
+          ...session('bot-main-active', null),
+          status: 'running',
+          origin: 'bot_main',
+          botId: 'bot-1',
+          archived: false,
+        },
+        {
+          ...session('bot-main-arch', null),
+          status: 'ready',
+          origin: 'bot_main',
+          botId: 'bot-1',
+          archived: true,
+        },
+        {
+          ...session('bot-work-own-arch', null),
+          parentId: 'bot-main-active',
+          status: 'ready',
+          origin: 'bot_work',
+          botId: 'bot-1',
+          archived: true,
+        },
+        {
+          ...session('bot-work-under-arch-main', null),
+          parentId: 'bot-main-arch',
+          status: 'ready',
+          origin: 'bot_work',
+          botId: 'bot-1',
+          archived: true,
+        },
+        {
+          ...session('bot-work-parent', null),
+          status: 'ready',
+          origin: 'bot_work',
+          botId: 'bot-1',
+          archived: true,
+        },
+        {
+          ...session('bot-work-child', null),
+          parentId: 'bot-work-parent',
+          status: 'running',
+          origin: 'bot_work',
+          botId: 'bot-1',
+          archived: false,
+        },
+        {
+          ...session('other-bot-work', null),
+          status: 'ready',
+          origin: 'bot_work',
+          botId: 'bot-2',
+          archived: true,
+        },
+        {
+          ...session('user-arch', null),
+          status: 'ready',
+          origin: 'user',
+          botId: null,
+          archived: true,
+        },
+        {
+          ...session('user-active', null),
+          status: 'ready',
+          origin: 'user',
+          botId: null,
+          archived: false,
+        },
+      ],
+      botIdOfSession: (id) =>
+        id === 'bot-main-active' || id === 'bot-work-child' ? 'bot-1' : null,
+      botUserSessionLevel: () => 'commands',
+    })
+
+    // 1. 派生叶节点子会话不允许调用 unarchive_session。
+    const leafDenied = await tools.call(
+      { sessionId: 'leaf-child', project: '/repo' },
+      'unarchive_session',
+      { id: 'sibling-arch' },
+    )
+    expect(leafDenied.isError).toBe(true)
+    expect(leafDenied.structuredContent).toMatchObject({ code: 'not_allowed' })
+
+    // 2. 普通会话不能恢复 bot_main 或位于已归档 bot_main 子树下的会话。
+    const rootCaller: Caller = { sessionId: 'root', project: '/repo' }
+    for (const targetId of ['bot-main-arch', 'bot-work-under-arch-main']) {
+      const denied = await tools.call(rootCaller, 'unarchive_session', { id: targetId })
+      expect(denied.isError).toBe(true)
+      expect(denied.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+
+    // 3. Bot 不能恢复用户的已归档会话、用户的活跃会话（即便已未归档也不得绕过权限检查）、他人 Bot 会话或 bot_main。
+    const botMainCaller: Caller = { sessionId: 'bot-main-active', project: '/repo' }
+    for (const targetId of ['user-arch', 'user-active', 'other-bot-work', 'bot-main-arch']) {
+      const denied = await tools.call(botMainCaller, 'unarchive_session', { id: targetId })
+      expect(denied.isError).toBe(true)
+      expect(denied.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+
+    // 4. Bot work 子会话不能恢复自己的祖先会话。
+    const ancestorDenied = await tools.call(
+      { sessionId: 'bot-work-child', project: '/repo' },
+      'unarchive_session',
+      { id: 'bot-work-parent' },
+    )
+    expect(ancestorDenied.isError).toBe(true)
+    expect(ancestorDenied.structuredContent).toMatchObject({ code: 'not_allowed' })
+
+    // 5. Bot 主会话可以恢复属于自己的已归档 bot_work 会话。
+    const ownWork = await tools.call(botMainCaller, 'unarchive_session', {
+      id: 'bot-work-own-arch',
+    })
+    expect(ownWork.isError).toBeUndefined()
+    expect(ownWork.structuredContent).toEqual({ id: 'bot-work-own-arch', unarchived: true })
+    expect(unarchive).toHaveBeenCalledTimes(1)
+    expect(unarchive).toHaveBeenCalledWith('bot-work-own-arch')
+  })
+
+  it('默认不限制恢复父会话子会话，仅在配置 startedSessions.unarchived 上限时拦截（已未归档与非子会话不受限）', async () => {
+    const unarchivedCap = 8
+    const activeChildren: ToolSession[] = Array.from({ length: unarchivedCap }, (_, idx) => ({
+      ...session(`child-${idx + 1}`, 'starter'),
+      status: 'ready',
+      updatedAt: 1_000 + idx,
+      archived: false,
+    }))
+    const archivedChild: ToolSession = {
+      ...session('child-archived-9', 'starter'),
+      status: 'ready',
+      archived: true,
+    }
+    const archivedTopLevel: ToolSession = {
+      ...session('top-level-archived', null),
+      status: 'ready',
+      archived: true,
+    }
+
+    // 默认未配置 unarchived 上限时，可直接恢复第 9 个子会话。
+    const unlimited = setup({
+      sessions: [
+        { ...session('starter', null), status: 'running' },
+        ...activeChildren.map((item) => ({ ...item })),
+        { ...archivedChild },
+      ],
+    })
+    const unlimitedRes = await unlimited.tools.call(caller, 'unarchive_session', {
+      id: 'child-archived-9',
+    })
+    expect(unlimitedRes.isError).toBeUndefined()
+    expect(unlimitedRes.structuredContent).toEqual({ id: 'child-archived-9', unarchived: true })
+
+    const { tools, unarchive } = setup({
+      sessions: [
+        { ...session('starter', null), status: 'running' },
+        ...activeChildren,
+        archivedChild,
+        archivedTopLevel,
+      ],
+      limits: { ...DEFAULT_STARTED_LIMITS, unarchived: unarchivedCap },
+      usages: async () => [
+        { sessionId: 'child-8', usage: { used: 2048, size: 10000, cost: null, tokens: null } },
+      ],
+    })
+
+    // 配置上限为 8 且已有 8 个未归档子会话时，恢复第 9 个已归档子会话被 limit 拒绝并返回空闲子会话摘要。
+    const refused = await tools.call(caller, 'unarchive_session', { id: 'child-archived-9' })
+    expect(refused.isError).toBe(true)
+    expect(refused.structuredContent).toMatchObject({
+      code: 'limit',
+      limit: unarchivedCap,
+      unarchived_count: unarchivedCap,
+    })
+    expect(text(refused)).toContain('before calling unarchive_session again')
+    expect(unarchive).not.toHaveBeenCalled()
+
+    // 对已经未归档的子会话调用仍保持幂等成功，不误报超限。
+    const alreadyActive = await tools.call(caller, 'unarchive_session', { id: 'child-1' })
+    expect(alreadyActive.isError).toBeUndefined()
+    expect(alreadyActive.structuredContent).toEqual({ id: 'child-1', unarchived: false })
+
+    // 恢复非子会话（top-level）不受父会话子会话上限限制。
+    const topRestored = await tools.call(caller, 'unarchive_session', {
+      id: 'top-level-archived',
+    })
+    expect(topRestored.isError).toBeUndefined()
+    expect(topRestored.structuredContent).toEqual({ id: 'top-level-archived', unarchived: true })
+
+    // 归档掉 1 个活跃子会话后，第 9 个子会话即可恢复。
+    activeChildren[0]!.archived = true
+    const allowed = await tools.call(caller, 'unarchive_session', { id: 'child-archived-9' })
+    expect(allowed.isError).toBeUndefined()
+    expect(allowed.structuredContent).toEqual({ id: 'child-archived-9', unarchived: true })
+    expect(unarchive).toHaveBeenCalledWith('child-archived-9')
+  })
+
+  it('支持已配对远端主机取消归档，校验幂等、离线/未知主机、外部 MCP 与 Bot 权限及远端上限', async () => {
+    const unarchiveRemoteSession = vi.fn(async (_hostId: string, sessionId: string) => {
+      if (sessionId === 'remote-missing') {
+        throw new HostError('not_found', 'Session remote-missing not found.')
+      }
+      if (sessionId === 'remote-active') {
+        return { unarchived: false }
+      }
+      return { unarchived: true }
+    })
+    const inspectRemoteSession = vi.fn(async (_hostId: string, sessionId: string) => ({
+      summary: {
+        id: sessionId,
+        agentId: 'codex',
+        projectPath: '/srv/app',
+        title: sessionId,
+        status: 'ready',
+        attention: 'none',
+        permissionCount: 0,
+        createdAt: 1,
+        updatedAt: 2,
+        parentId: null,
+        origin:
+          sessionId === 'remote-bot-main'
+            ? 'bot_main'
+            : sessionId === 'remote-bot-own'
+              ? 'bot_work'
+              : 'user',
+        bot: sessionId === 'remote-bot-own' ? { botId: 'bot-1', role: 'work' } : null,
+        archivedAt: sessionId === 'remote-active' ? null : 123,
+      },
+      lastReply: null,
+      mode: null,
+      choices: { model: null, effort: null },
+      held: false,
+    }))
+    const resolveHost = vi.fn(async (host: string) => {
+      if (host === 'offline-box') {
+        return { ...remoteTarget, hostId: 'offline-box', name: 'Offline Box', online: false }
+      }
+      if (host === 'unknown-box') {
+        throw new HostError('not_found', 'Unknown host "unknown-box".')
+      }
+      return remoteTarget
+    })
+    const { tools } = setup({
+      sessions: [
+        { ...session('starter', null), status: 'running' },
+        { ...session('bot-main', null), status: 'running', origin: 'bot_main', botId: 'bot-1' },
+      ],
+      dispatcher: {
+        resolveHost,
+        unarchiveRemoteSession,
+        inspectRemoteSession:
+          inspectRemoteSession as unknown as SessionDispatcher['inspectRemoteSession'],
+        isRemoteStartedBy: (ownerId, _hostId, sessionId) =>
+          (ownerId === 'starter' && sessionId === 'remote-owned-arch') ||
+          (ownerId === 'external:mcp' && sessionId === 'remote-ext-owned'),
+      },
+      botIdOfSession: (id) => (id === 'bot-main' ? 'bot-1' : null),
+      botUserSessionLevel: () => 'commands',
+    })
+
+    // 1. 远端已归档恢复 + 远端已未归档幂等。
+    const ok = await tools.call(caller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-archived',
+    })
+    expect(ok.isError).toBeUndefined()
+    expect(ok.structuredContent).toEqual({ id: 'remote-archived', unarchived: true })
+    expect(text(ok)).toContain('Build Linux')
+
+    const idempotent = await tools.call(caller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-active',
+    })
+    expect(idempotent.isError).toBeUndefined()
+    expect(idempotent.structuredContent).toEqual({ id: 'remote-active', unarchived: false })
+    expect(text(idempotent)).toContain('already unarchived')
+
+    // 2. 缺 id、远端 not_found、离线主机、未知主机。
+    const missingId = await tools.call(caller, 'unarchive_session', { host: 'remote-linux' })
+    expect(missingId.isError).toBe(true)
+    expect(missingId.structuredContent).toMatchObject({ code: 'invalid' })
+
+    const missingRemote = await tools.call(caller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-missing',
+    })
+    expect(missingRemote.isError).toBe(true)
+    expect(missingRemote.structuredContent).toMatchObject({ code: 'not_found' })
+
+    const offline = await tools.call(caller, 'unarchive_session', {
+      host: 'offline-box',
+      id: 'remote-archived',
+    })
+    expect(offline.isError).toBe(true)
+    expect(offline.structuredContent).toMatchObject({ code: 'not_allowed' })
+
+    const unknownHost = await tools.call(caller, 'unarchive_session', {
+      host: 'unknown-box',
+      id: 'remote-archived',
+    })
+    expect(unknownHost.isError).toBe(true)
+    expect(unknownHost.structuredContent).toMatchObject({ code: 'not_found' })
+
+    // 3. 外部 MCP 远端归属校验：禁止操作非自己创建的远端会话，放行自己创建的远端会话。
+    unarchiveRemoteSession.mockClear()
+    const extCaller: Caller = {
+      sessionId: 'external:conn-1',
+      project: '/repo',
+      external: { starterId: 'external:mcp', label: 'Cursor', transport: 'http' },
+    }
+    const extDenied = await tools.call(extCaller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-archived',
+    })
+    expect(extDenied.isError).toBe(true)
+    expect(extDenied.structuredContent).toMatchObject({ code: 'not_allowed' })
+    expect(unarchiveRemoteSession).not.toHaveBeenCalled()
+
+    const extAllowed = await tools.call(extCaller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-ext-owned',
+    })
+    expect(extAllowed.isError).toBeUndefined()
+    expect(extAllowed.structuredContent).toEqual({ id: 'remote-ext-owned', unarchived: true })
+
+    // 4. Bot 远端权限校验：拒绝用户会话与远端 bot_main，放行自己拥有的远端 bot_work。
+    unarchiveRemoteSession.mockClear()
+    const botMainCaller: Caller = { sessionId: 'bot-main', project: '/repo' }
+    for (const remoteId of ['remote-user-1', 'remote-bot-main']) {
+      const botDenied = await tools.call(botMainCaller, 'unarchive_session', {
+        host: 'remote-linux',
+        id: remoteId,
+      })
+      expect(botDenied.isError).toBe(true)
+      expect(botDenied.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+    expect(unarchiveRemoteSession).not.toHaveBeenCalled()
+
+    const botOwn = await tools.call(botMainCaller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-bot-own',
+    })
+    expect(botOwn.isError).toBeUndefined()
+    expect(botOwn.structuredContent).toEqual({ id: 'remote-bot-own', unarchived: true })
+
+    // 5. 本地已达配置的未归档子会话上限时，禁止再恢复自己发起的已归档远端子会话；默认不限制时放行。
+    const unarchivedCap = 8
+    const fullChildren = Array.from({ length: unarchivedCap }, (_, idx) => ({
+      ...session(`local-${idx + 1}`, 'starter'),
+      status: 'ready' as const,
+      archived: false,
+    }))
+    unarchiveRemoteSession.mockClear()
+    const unlimitedRemote = setup({
+      sessions: [{ ...session('starter', null), status: 'running' }, ...fullChildren],
+      dispatcher: {
+        resolveHost,
+        unarchiveRemoteSession,
+        inspectRemoteSession:
+          inspectRemoteSession as unknown as SessionDispatcher['inspectRemoteSession'],
+        isRemoteStartedBy: (_ownerId, _hostId, sessionId) => sessionId === 'remote-owned-arch',
+      },
+    })
+    const unlimitedRemoteRes = await unlimitedRemote.tools.call(caller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-owned-arch',
+    })
+    expect(unlimitedRemoteRes.isError).toBeUndefined()
+    expect(unlimitedRemoteRes.structuredContent).toEqual({
+      id: 'remote-owned-arch',
+      unarchived: true,
+    })
+
+    unarchiveRemoteSession.mockClear()
+    const capped = setup({
+      sessions: [{ ...session('starter', null), status: 'running' }, ...fullChildren],
+      limits: { ...DEFAULT_STARTED_LIMITS, unarchived: unarchivedCap },
+      dispatcher: {
+        resolveHost,
+        unarchiveRemoteSession,
+        inspectRemoteSession:
+          inspectRemoteSession as unknown as SessionDispatcher['inspectRemoteSession'],
+        isRemoteStartedBy: (_ownerId, _hostId, sessionId) => sessionId === 'remote-owned-arch',
+      },
+    })
+    const cappedRes = await capped.tools.call(caller, 'unarchive_session', {
+      host: 'remote-linux',
+      id: 'remote-owned-arch',
+    })
+    expect(cappedRes.isError).toBe(true)
+    expect(cappedRes.structuredContent).toMatchObject({
+      code: 'limit',
+      limit: unarchivedCap,
+      unarchived_count: unarchivedCap,
+    })
+    expect(unarchiveRemoteSession).not.toHaveBeenCalled()
+  })
+})
+
+describe('acpSessionId fallback resolution (#5232)', () => {
+  function setupLocal(options?: {
+    sessions?: ToolSession[]
+    listAll?: () => ToolSession[]
+    botIdOfSession?: SessionToolsDeps['botIdOfSession']
+    botUserSessionLevel?: SessionToolsDeps['botUserSessionLevel']
+    requestBotGrant?: SessionToolsDeps['requestBotGrant']
+  }) {
+    const sessions: ToolSession[] = options?.sessions ?? [
+      { ...session('starter', null), acpSessionId: 'acp-starter', title: 'Starter Chat' },
+      {
+        ...session('peer-1', null),
+        acpSessionId: 'acp-peer-1',
+        title: 'Peer Session',
+        agentId: 'antigravity',
+        status: 'ready',
+        projectPath: '/other-repo',
+        updatedAt: 200,
+      },
+      {
+        ...session('arch-1', null),
+        acpSessionId: 'acp-arch-1',
+        title: 'Archived Session',
+        status: 'closed',
+        archived: true,
+        updatedAt: 150,
+      },
+    ]
+    const lastReply = vi.fn<SessionToolsDeps['lastReply']>(async (id) => `reply:${id}`)
+    const history = vi.fn<SessionToolsDeps['history']>(async () => ({ turns: [], total: 0 }))
+    const send = vi.fn<SessionToolsDeps['send']>(async () => ({ delivered: 'sent' }))
+    const sendFromBot = vi.fn<NonNullable<SessionToolsDeps['sendFromBot']>>(async () => ({
+      delivered: 'sent',
+    }))
+    const stop = vi.fn<SessionToolsDeps['stop']>(async () => ({
+      stoppedTurn: true,
+      clearedQueue: 0,
+      stoppedSubagents: [],
+      stoppedSessions: [],
+      stoppedTasks: [],
+      alreadyIdle: false,
+    }))
+    const rename = vi.fn<SessionToolsDeps['rename']>((id, title) => {
+      const target = sessions.find((item) => item.id === id)
+      if (target) target.title = title
+    })
+    const archiveNow = vi.fn<SessionToolsDeps['archiveNow']>(async () => {})
+    const archiveAfterTurn = vi.fn<SessionToolsDeps['archiveAfterTurn']>()
+    const unarchive = vi.fn<SessionToolsDeps['unarchive']>(async (id) => {
+      const target = sessions.find((item) => item.id === id)
+      if (target) target.archived = false
+    })
+    const markRead = vi.fn<SessionToolsDeps['markRead']>(() => ({
+      cleared: true,
+      attention: 'none',
+      when: 'now',
+    }))
+
+    const deps = {
+      info: (id: string) =>
+        sessions.find((item) => item.id === id && item.origin !== 'subagent') ?? null,
+      list: (projectPath: string) =>
+        sessions.filter((item) => item.projectPath === projectPath && item.origin !== 'subagent'),
+      listAll: options?.listAll ?? (() => sessions.filter((item) => item.origin !== 'subagent')),
+      lastReply,
+      history,
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      send,
+      sendFromBot,
+      stop,
+      rename,
+      work: () => [],
+      archiveNow,
+      archiveAfterTurn,
+      unarchive,
+      markRead,
+      started: (callerId: string) => sessions.filter((item) => item.startedBy === callerId),
+      limits: () => DEFAULT_STARTED_LIMITS,
+      name: (id: string) => sessions.find((item) => item.id === id)?.title ?? 'Untitled session',
+      agentName: () => 'Codex',
+      agentLabel: () => 'Codex',
+      starterRank: () => null,
+      botSender: () => ({ name: 'Dev Bot' }),
+      ...(options?.botIdOfSession ? { botIdOfSession: options.botIdOfSession } : {}),
+      ...(options?.botUserSessionLevel ? { botUserSessionLevel: options.botUserSessionLevel } : {}),
+      ...(options?.requestBotGrant ? { requestBotGrant: options.requestBotGrant } : {}),
+    } as unknown as SessionToolsDeps
+
+    return {
+      tools: new SessionTools(deps),
+      lastReply,
+      history,
+      send,
+      sendFromBot,
+      stop,
+      rename,
+      archiveNow,
+      archiveAfterTurn,
+      unarchive,
+      markRead,
+    }
+  }
+
+  it('gives direct Kettu session.id precedence over another session matching by acpSessionId', async () => {
+    const fx = setupLocal({
+      sessions: [
+        { ...session('starter', null), title: 'Starter' },
+        { ...session('shared-uuid', null), acpSessionId: 'acp-direct', title: 'Direct Session' },
+        { ...session('other-kettu', null), acpSessionId: 'shared-uuid', title: 'Fallback Session' },
+      ],
+    })
+
+    const out = await fx.tools.call(caller, 'get_session', { id: 'shared-uuid' })
+    expect(out.isError).toBeUndefined()
+    expect(out.structuredContent).toMatchObject({
+      id: 'shared-uuid',
+      title: 'Direct Session',
+      last_reply: 'reply:shared-uuid',
+    })
+    expect(fx.lastReply).toHaveBeenCalledWith('shared-uuid')
+  })
+
+  it('resolves unique acpSessionId fallback across all local session tools', async () => {
+    const fx = setupLocal()
+
+    const got = await fx.tools.call(caller, 'get_session', { id: 'acp-peer-1' })
+    expect(got.isError).toBeUndefined()
+    expect(got.structuredContent).toMatchObject({
+      id: 'peer-1',
+      title: 'Peer Session',
+      last_reply: 'reply:peer-1',
+    })
+
+    const hist = await fx.tools.call(caller, 'read_session_history', { id: 'acp-peer-1' })
+    expect(hist.isError).toBeUndefined()
+    expect(fx.history).toHaveBeenCalledWith('peer-1', undefined, 5)
+
+    const sent = await fx.tools.call(caller, 'send_message', {
+      id: 'acp-peer-1',
+      text: 'follow up',
+    })
+    expect(sent.isError).toBeUndefined()
+    expect(sent.structuredContent).toEqual({ id: 'peer-1', delivered: 'sent' })
+    expect(fx.send).toHaveBeenCalledWith('peer-1', 'follow up', expect.anything(), false)
+
+    const stopped = await fx.tools.call(caller, 'stop_session', { id: 'acp-peer-1' })
+    expect(stopped.isError).toBeUndefined()
+    expect(stopped.structuredContent).toMatchObject({ id: 'peer-1', stopped_turn: true })
+    expect(fx.stop).toHaveBeenCalledWith('peer-1', true)
+
+    const renamed = await fx.tools.call(caller, 'rename_session', {
+      id: 'acp-peer-1',
+      title: 'Renamed Peer',
+    })
+    expect(renamed.isError).toBeUndefined()
+    expect(renamed.structuredContent).toMatchObject({ id: 'peer-1', title: 'Renamed Peer' })
+    expect(fx.rename).toHaveBeenCalledWith('peer-1', 'Renamed Peer')
+
+    const marked = await fx.tools.call(caller, 'mark_session_read', { id: 'acp-peer-1' })
+    expect(marked.isError).toBeUndefined()
+    expect(marked.structuredContent).toMatchObject({ id: 'peer-1', cleared: true })
+    expect(fx.markRead).toHaveBeenCalledWith('peer-1', { deferIfRunning: false })
+
+    const markedSelf = await fx.tools.call(caller, 'mark_session_read', { id: 'acp-starter' })
+    expect(markedSelf.isError).toBeUndefined()
+    expect(fx.markRead).toHaveBeenCalledWith('starter', { deferIfRunning: true })
+
+    const archived = await fx.tools.call(caller, 'archive_session', { id: 'acp-peer-1' })
+    expect(archived.isError).toBeUndefined()
+    expect(archived.structuredContent).toEqual({ id: 'peer-1', archived: 'now' })
+    expect(fx.archiveNow).toHaveBeenCalledWith('peer-1', 'Codex')
+
+    const archivedSelf = await fx.tools.call(caller, 'archive_session', { id: 'acp-starter' })
+    expect(archivedSelf.isError).toBeUndefined()
+    expect(archivedSelf.structuredContent).toEqual({ id: 'starter', archived: 'after_turn' })
+    expect(fx.archiveAfterTurn).toHaveBeenCalledWith('starter', 'Codex')
+
+    const unarchived = await fx.tools.call(caller, 'unarchive_session', { id: 'acp-arch-1' })
+    expect(unarchived.isError).toBeUndefined()
+    expect(unarchived.structuredContent).toEqual({ id: 'arch-1', unarchived: true })
+    expect(fx.unarchive).toHaveBeenCalledWith('arch-1')
+  })
+
+  it('returns a clear disambiguation error when multiple visible sessions share the same acpSessionId', async () => {
+    const fx = setupLocal({
+      sessions: [
+        { ...session('starter', null), title: 'Starter' },
+        {
+          ...session('kettu-old', null),
+          acpSessionId: 'acp-dup',
+          title: 'Original Copy',
+          agentId: 'antigravity',
+          updatedAt: 100,
+        },
+        {
+          ...session('kettu-new', null),
+          acpSessionId: 'acp-dup',
+          title: 'Forked Copy',
+          agentId: 'antigravity',
+          updatedAt: 300,
+        },
+      ],
+    })
+
+    const out = await fx.tools.call(caller, 'get_session', { id: 'acp-dup' })
+    expect(out.isError).toBe(true)
+    expect(out.structuredContent).toMatchObject({ code: 'invalid' })
+    const message = (out.structuredContent as { message: string }).message
+    expect(message).toContain('acp-dup')
+    expect(message).toContain('kettu-new')
+    expect(message).toContain('Forked Copy')
+    expect(message).toContain('kettu-old')
+    expect(message).toContain('Original Copy')
+    expect(message.indexOf('kettu-new')).toBeLessThan(message.indexOf('kettu-old'))
+    expect(fx.lastReply).not.toHaveBeenCalled()
+
+    // Ensure the error structuredContent conforms to the declared outputSchema.
+    const schemaValidator = new AjvJsonSchemaValidator()
+    const getSchema = SESSION_TOOLS.find((tool) => tool.name === 'get_session')!.outputSchema!
+    const validate = schemaValidator.getValidator(getSchema as Record<string, unknown>)
+    expect(validate(out.structuredContent).valid).toBe(true)
+
+    // Unknown ID still returns the existing not_found error.
+    const missing = await fx.tools.call(caller, 'get_session', { id: 'acp-missing' })
+    expect(missing.isError).toBe(true)
+    expect(missing.structuredContent).toEqual({
+      code: 'not_found',
+      message: 'No session acp-missing found. list_sessions shows the ones you can use.',
+    })
+  })
+
+  it('enforces Bot, subagent, self/ancestor, bot_main, and external MCP scope boundaries during acpSessionId fallback', async () => {
+    const requestBotGrant = vi.fn<NonNullable<SessionToolsDeps['requestBotGrant']>>(
+      async () => 'denied',
+    )
+    const sessions: ToolSession[] = [
+      { ...session('bot-a-main', null), origin: 'bot_main', botId: 'bot-a', title: 'Bot A Main' },
+      {
+        ...session('bot-a-work', null),
+        origin: 'bot_work',
+        botId: 'bot-a',
+        acpSessionId: 'acp-shared-bots',
+        title: 'Bot A Work',
+        status: 'ready',
+      },
+      {
+        ...session('bot-b-work', null),
+        origin: 'bot_work',
+        botId: 'bot-b',
+        acpSessionId: 'acp-shared-bots',
+        title: 'Bot B Secret Work',
+        status: 'ready',
+      },
+      {
+        ...session('bot-b-only', null),
+        origin: 'bot_work',
+        botId: 'bot-b',
+        acpSessionId: 'acp-bot-b-only',
+        title: 'Bot B Private',
+        status: 'ready',
+      },
+      {
+        ...session('user-ungranted', null),
+        origin: 'user',
+        projectPath: '/secret-repo',
+        acpSessionId: 'acp-secret-user',
+        title: 'Secret Repo Chat',
+        status: 'ready',
+      },
+      {
+        ...session('user-archived', null),
+        origin: 'user',
+        projectPath: '/granted-repo',
+        acpSessionId: 'acp-archived-user',
+        title: 'Archived User Chat',
+        archived: true,
+        status: 'closed',
+      },
+      {
+        ...session('user-granted', null),
+        origin: 'user',
+        projectPath: '/granted-repo',
+        acpSessionId: 'acp-granted-user',
+        title: 'Granted User Chat',
+        status: 'ready',
+      },
+      {
+        ...session('hidden-subagent', 'bot-a-main'),
+        origin: 'subagent',
+        acpSessionId: 'acp-subagent',
+        title: 'Internal Subagent',
+      },
+      {
+        ...session('ext-owned', 'external:mcp'),
+        origin: 'user',
+        projectPath: '/granted-repo',
+        acpSessionId: 'acp-ext-owned',
+        title: 'External Session',
+        status: 'ready',
+      },
+      {
+        ...session('parent-user', null),
+        origin: 'user',
+        projectPath: '/granted-repo',
+        acpSessionId: 'acp-parent',
+        title: 'Parent Chat',
+      },
+      {
+        ...session('child-user', 'parent-user'),
+        origin: 'user',
+        projectPath: '/granted-repo',
+        acpSessionId: 'acp-child',
+        title: 'Child Chat',
+      },
+    ]
+
+    const fx = setupLocal({
+      sessions,
+      // Include subagent in listAll intentionally to prove fallback filters it out.
+      listAll: () => sessions,
+      botIdOfSession: (id) => sessions.find((item) => item.id === id)?.botId ?? null,
+      botUserSessionLevel: (_callerId, target) =>
+        target.projectPath === '/granted-repo' ? 'commands' : null,
+      requestBotGrant,
+    })
+
+    const botACaller: Caller = { sessionId: 'bot-a-main', project: '/granted-repo' }
+
+    // 1. Inaccessible sessions (other Bot, ungranted project, archived user, subagent) are NOT matched or leaked.
+    for (const secretAcpId of [
+      'acp-bot-b-only',
+      'acp-secret-user',
+      'acp-archived-user',
+      'acp-subagent',
+    ]) {
+      const denied = await fx.tools.call(botACaller, 'get_session', { id: secretAcpId })
+      expect(denied.isError).toBe(true)
+      expect(denied.structuredContent).toEqual({
+        code: 'not_found',
+        message: `No session ${secretAcpId} found. list_sessions shows the ones you can use.`,
+      })
+    }
+    expect(requestBotGrant).not.toHaveBeenCalled()
+
+    // 2. Shared acpSessionId between Bot A and Bot B resolves cleanly to Bot A's own session without leaking Bot B.
+    const ownResolved = await fx.tools.call(botACaller, 'get_session', { id: 'acp-shared-bots' })
+    expect(ownResolved.isError).toBeUndefined()
+    expect(ownResolved.structuredContent).toMatchObject({ id: 'bot-a-work', title: 'Bot A Work' })
+
+    // 3. Granted user session resolves for read/send (via sendFromBot), while manage actions are still refused by guardBot.
+    const grantedRead = await fx.tools.call(botACaller, 'get_session', { id: 'acp-granted-user' })
+    expect(grantedRead.isError).toBeUndefined()
+    expect(grantedRead.structuredContent).toMatchObject({ id: 'user-granted' })
+
+    const grantedSend = await fx.tools.call(botACaller, 'send_message', {
+      id: 'acp-granted-user',
+      text: 'hello from bot',
+    })
+    expect(grantedSend.isError).toBeUndefined()
+    expect(fx.sendFromBot).toHaveBeenCalledWith('user-granted', 'hello from bot', expect.anything())
+
+    const grantedStop = await fx.tools.call(botACaller, 'stop_session', { id: 'acp-granted-user' })
+    expect(grantedStop.isError).toBe(true)
+    expect(grantedStop.structuredContent).toMatchObject({ code: 'not_allowed' })
+    expect(fx.stop).not.toHaveBeenCalled()
+
+    // 4. Child session still cannot stop itself or its parent via acpSessionId.
+    const childCaller: Caller = { sessionId: 'child-user', project: '/granted-repo' }
+    const stopSelf = await fx.tools.call(childCaller, 'stop_session', { id: 'acp-child' })
+    expect(stopSelf.isError).toBe(true)
+    expect(stopSelf.structuredContent).toMatchObject({ code: 'not_allowed' })
+
+    const stopParent = await fx.tools.call(childCaller, 'stop_session', { id: 'acp-parent' })
+    expect(stopParent.isError).toBe(true)
+    expect(stopParent.structuredContent).toMatchObject({ code: 'not_allowed' })
+    expect(fx.stop).not.toHaveBeenCalled()
+
+    // 5. External MCP can read user session by acpSessionId, is denied mutating it, and can mutate its own started session.
+    const extCaller: Caller = {
+      sessionId: 'external:conn-1',
+      project: '/granted-repo',
+      external: { starterId: 'external:mcp', label: 'Cursor', transport: 'http' },
+    }
+    const extRead = await fx.tools.call(extCaller, 'get_session', { id: 'acp-granted-user' })
+    expect(extRead.isError).toBeUndefined()
+    expect(extRead.structuredContent).toMatchObject({ id: 'user-granted' })
+
+    const extSendUser = await fx.tools.call(extCaller, 'send_message', {
+      id: 'acp-granted-user',
+      text: 'hijack',
+    })
+    expect(extSendUser.isError).toBe(true)
+    expect(extSendUser.structuredContent).toMatchObject({ code: 'not_allowed' })
+    expect(fx.send).not.toHaveBeenCalled()
+
+    const extSendOwn = await fx.tools.call(extCaller, 'send_message', {
+      id: 'acp-ext-owned',
+      text: 'continue',
+    })
+    expect(extSendOwn.isError).toBeUndefined()
+    expect(fx.send).toHaveBeenCalledWith('ext-owned', 'continue', expect.anything(), false)
+  })
+
+  it('resolves unique remote acpSessionId fallback with precedence, disambiguation, and Bot/external scoping', async () => {
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'devbox',
+      name: 'DevBox',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/granted', name: 'granted' }],
+      agents: [],
+      load: { cpuPct: 5, memPct: 10, workingSessions: 0 },
+    }
+    const remoteSummaries = [
+      {
+        id: 'rem-1',
+        acpSessionId: 'acp-rem-1',
+        title: 'Remote One',
+        agentId: 'antigravity' as const,
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 100,
+        updatedAt: 200,
+        parentId: null,
+        origin: 'user' as const,
+        routine: null,
+        bot: null,
+        description: null,
+        missing: false,
+        projectPath: '/granted',
+        archivedAt: null,
+        worktree: null,
+      },
+      {
+        id: 'rem-secret',
+        acpSessionId: 'acp-rem-secret',
+        title: 'Remote Ungranted',
+        agentId: 'codex' as const,
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 100,
+        updatedAt: 250,
+        parentId: null,
+        origin: 'user' as const,
+        routine: null,
+        bot: null,
+        description: null,
+        missing: false,
+        projectPath: '/secret',
+        archivedAt: null,
+        worktree: null,
+      },
+      {
+        id: 'rem-dup-1',
+        acpSessionId: 'acp-rem-dup',
+        title: 'Remote Dup A',
+        agentId: 'codex' as const,
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 100,
+        updatedAt: 150,
+        parentId: null,
+        origin: 'user' as const,
+        routine: null,
+        bot: null,
+        description: null,
+        missing: false,
+        projectPath: '/granted',
+        archivedAt: null,
+        worktree: null,
+      },
+      {
+        id: 'rem-dup-2',
+        acpSessionId: 'acp-rem-dup',
+        title: 'Remote Dup B',
+        agentId: 'codex' as const,
+        status: 'ready' as const,
+        attention: 'none' as const,
+        permissionCount: 0,
+        createdAt: 100,
+        updatedAt: 350,
+        parentId: null,
+        origin: 'user' as const,
+        routine: null,
+        bot: null,
+        description: null,
+        missing: false,
+        projectPath: '/granted',
+        archivedAt: null,
+        worktree: null,
+      },
+    ]
+
+    const byId = new Map(remoteSummaries.map((s) => [s.id, s]))
+    const listRemoteSessions = vi.fn(async () => remoteSummaries)
+    const inspectRemoteSession = vi.fn(async (_hostId: string, sessionId: string) => {
+      const summary = byId.get(sessionId)
+      if (!summary) throw new HostError('not_found', `No session ${sessionId} found.`)
+      return {
+        summary,
+        lastReply: `remote-reply:${summary.id}`,
+        mode: null,
+        choices: { model: null, effort: null },
+        held: false,
+      }
+    })
+    const readRemoteHistory = vi.fn(async (_hostId: string, sessionId: string) => {
+      if (!byId.has(sessionId)) throw new HostError('not_found', `No session ${sessionId} found.`)
+      return [{ number: 1, agentName: 'Antigravity', text: `turn:${sessionId}` }]
+    })
+    const sendRemoteFromTool = vi.fn(async (params: { targetSessionId: string }) => {
+      if (!byId.has(params.targetSessionId)) {
+        throw new HostError('not_found', `No session ${params.targetSessionId} found.`)
+      }
+      return { delivered: 'sent' as const }
+    })
+    const stopRemoteSession = vi.fn(async (_hostId: string, sessionId: string) => {
+      if (!byId.has(sessionId)) throw new HostError('not_found', `No session ${sessionId} found.`)
+      return {
+        stoppedTurn: true,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [],
+        stoppedTasks: [],
+        alreadyIdle: false,
+      }
+    })
+    const renameRemoteSession = vi.fn(async (_hostId: string, sessionId: string, title: string) => {
+      const summary = byId.get(sessionId)
+      if (!summary) throw new HostError('not_found', `No session ${sessionId} found.`)
+      summary.title = title
+    })
+    const archiveRemoteSession = vi.fn(
+      async (_ownerId: string, _hostId: string, sessionId: string) => {
+        if (!byId.has(sessionId)) {
+          throw new HostError('not_found', `No session ${sessionId} found.`)
+        }
+      },
+    )
+    const unarchiveRemoteSession = vi.fn(async (_hostId: string, sessionId: string) => {
+      if (!byId.has(sessionId)) throw new HostError('not_found', `No session ${sessionId} found.`)
+      return { unarchived: true }
+    })
+    const markRemoteSessionRead = vi.fn(async (_hostId: string, sessionId: string) => {
+      if (!byId.has(sessionId)) throw new HostError('not_found', `No session ${sessionId} found.`)
+      return { cleared: true, attention: 'none' as const, when: 'now' as const }
+    })
+
+    const localSessions: ToolSession[] = [
+      { ...session('starter', null), title: 'Starter' },
+      { ...session('bot-main', null), origin: 'bot_main', botId: 'bot-a', title: 'Bot A' },
+    ]
+    const t = new SessionTools({
+      info: (id: string) => localSessions.find((s) => s.id === id) ?? null,
+      list: () => localSessions,
+      listAll: () => localSessions,
+      started: () => [],
+      limits: () => DEFAULT_STARTED_LIMITS,
+      agentName: () => 'Codex',
+      name: () => 'Starter',
+      botIdOfSession: (id: string) => localSessions.find((s) => s.id === id)?.botId ?? null,
+      botUserSessionLevel: (_callerId: string, target: { projectPath: string }) =>
+        target.projectPath === '/granted' ? 'read' : null,
+      dispatcher: {
+        resolveHost: async (ref: string) => (ref === 'devbox' ? remoteHost : null),
+        listRemoteSessions,
+        inspectRemoteSession,
+        readRemoteHistory,
+        sendRemoteFromTool,
+        stopRemoteSession,
+        renameRemoteSession,
+        archiveRemoteSession,
+        unarchiveRemoteSession,
+        markRemoteSessionRead,
+        isRemoteStartedBy: (ownerId: string, _hostId: string, sessionId: string) =>
+          ownerId === 'external:mcp' && sessionId === 'rem-1',
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    // Direct Kettu ID avoids extra listRemoteSessions call.
+    const direct = await t.call(caller, 'get_session', { host: 'devbox', id: 'rem-1' })
+    expect(direct.isError).toBeUndefined()
+    expect(direct.structuredContent).toMatchObject({
+      id: 'rem-1',
+      last_reply: 'remote-reply:rem-1',
+    })
+    expect(listRemoteSessions).not.toHaveBeenCalled()
+
+    // Unique remote acpSessionId works across remote tools.
+    const got = await t.call(caller, 'get_session', { host: 'devbox', id: 'acp-rem-1' })
+    expect(got.isError).toBeUndefined()
+    expect(got.structuredContent).toMatchObject({ id: 'rem-1', last_reply: 'remote-reply:rem-1' })
+
+    const hist = await t.call(caller, 'read_session_history', { host: 'devbox', id: 'acp-rem-1' })
+    expect(hist.isError).toBeUndefined()
+    expect(readRemoteHistory).toHaveBeenCalledWith('devbox', 'rem-1')
+
+    const sent = await t.call(caller, 'send_message', {
+      host: 'devbox',
+      id: 'acp-rem-1',
+      text: 'ping',
+    })
+    expect(sent.isError).toBeUndefined()
+    expect(sent.structuredContent).toMatchObject({ id: 'rem-1', delivered: 'sent' })
+
+    const stopped = await t.call(caller, 'stop_session', { host: 'devbox', id: 'acp-rem-1' })
+    expect(stopped.isError).toBeUndefined()
+    expect(stopped.structuredContent).toMatchObject({ id: 'rem-1', stopped_turn: true })
+
+    const renamed = await t.call(caller, 'rename_session', {
+      host: 'devbox',
+      id: 'acp-rem-1',
+      title: 'Remote One Updated',
+    })
+    expect(renamed.isError).toBeUndefined()
+    expect(renamed.structuredContent).toMatchObject({ id: 'rem-1', title: 'Remote One Updated' })
+
+    const archived = await t.call(caller, 'archive_session', { host: 'devbox', id: 'acp-rem-1' })
+    expect(archived.isError).toBeUndefined()
+    expect(archived.structuredContent).toEqual({ id: 'rem-1', archived: 'now' })
+
+    const unarchived = await t.call(caller, 'unarchive_session', {
+      host: 'devbox',
+      id: 'acp-rem-1',
+    })
+    expect(unarchived.isError).toBeUndefined()
+    expect(unarchived.structuredContent).toEqual({ id: 'rem-1', unarchived: true })
+
+    const marked = await t.call(caller, 'mark_session_read', { host: 'devbox', id: 'acp-rem-1' })
+    expect(marked.isError).toBeUndefined()
+    expect(marked.structuredContent).toMatchObject({ id: 'rem-1', cleared: true })
+
+    // Ambiguous remote acpSessionId returns disambiguation error.
+    const dup = await t.call(caller, 'get_session', { host: 'devbox', id: 'acp-rem-dup' })
+    expect(dup.isError).toBe(true)
+    expect(dup.structuredContent).toMatchObject({ code: 'invalid' })
+    expect((dup.structuredContent as { message: string }).message).toContain('rem-dup-2')
+    expect((dup.structuredContent as { message: string }).message).toContain('rem-dup-1')
+
+    // Bot caller cannot resolve or leak an ungranted remote session by acpSessionId.
+    const botCaller: Caller = { sessionId: 'bot-main', project: '/granted' }
+    const botHidden = await t.call(botCaller, 'get_session', {
+      host: 'devbox',
+      id: 'acp-rem-secret',
+    })
+    expect(botHidden.isError).toBe(true)
+    expect(botHidden.structuredContent).toMatchObject({ code: 'not_found' })
+
+    // External MCP can stop its own remote session by acpSessionId, and is denied stopping a user remote session.
+    const extCaller: Caller = {
+      sessionId: 'external:conn-1',
+      project: '/granted',
+      external: { starterId: 'external:mcp', label: 'Cursor', transport: 'http' },
+    }
+    stopRemoteSession.mockClear()
+    const extStopOwn = await t.call(extCaller, 'stop_session', {
+      host: 'devbox',
+      id: 'acp-rem-1',
+    })
+    expect(extStopOwn.isError).toBeUndefined()
+    expect(stopRemoteSession).toHaveBeenCalledWith('devbox', 'rem-1', true, 'external:mcp')
+
+    stopRemoteSession.mockClear()
+    const extStopOther = await t.call(extCaller, 'stop_session', {
+      host: 'devbox',
+      id: 'acp-rem-secret',
+    })
+    expect(extStopOther.isError).toBe(true)
+    expect(extStopOther.structuredContent).toMatchObject({ code: 'not_allowed' })
+    expect(stopRemoteSession).not.toHaveBeenCalled()
+  })
+
+  it('passes ownSession when renaming caller session (with or without id) and reports preserved user title on other sessions', async () => {
+    const own: ToolSession = {
+      ...session('starter', null),
+      acpSessionId: 'acp-starter',
+      title: 'Old Custom Title',
+      status: 'running',
+    }
+    const other: ToolSession = {
+      ...session('other-1', null),
+      title: 'User Locked Title',
+      status: 'ready',
+    }
+    const all = [own, other]
+    const renameCalls: Array<{
+      id: string
+      title: string
+      options?: { ownSession?: boolean }
+    }> = []
+    const t = new SessionTools({
+      info: (id: string) => all.find((item) => item.id === id) ?? null,
+      list: () => all,
+      listAll: () => all,
+      rename: (id: string, value: string, options?: { ownSession?: boolean }) => {
+        renameCalls.push({ id, title: value, ...(options ? { options } : {}) })
+        if (options?.ownSession) {
+          const found = all.find((item) => item.id === id)
+          if (found) found.title = value
+        }
+      },
+    } as unknown as SessionToolsDeps)
+
+    // 1. Omitting `id` renames the caller's own session with `ownSession: true`.
+    const withoutId = await t.call(caller, 'rename_session', { title: '  中文   标题  ' })
+    expect(withoutId.isError).toBeUndefined()
+    expect(text(withoutId)).toContain('中文 标题')
+    expect(withoutId.structuredContent).toMatchObject({
+      id: 'starter',
+      title: '中文 标题',
+      is_you: true,
+    })
+    expect(renameCalls[0]).toEqual({
+      id: 'starter',
+      title: '中文 标题',
+      options: { ownSession: true },
+    })
+
+    // 2. Passing explicit own `id` also sets `ownSession: true`.
+    const withOwnId = await t.call(caller, 'rename_session', {
+      id: 'starter',
+      title: 'English Own Title',
+    })
+    expect(withOwnId.isError).toBeUndefined()
+    expect(text(withOwnId)).toContain('English Own Title')
+    expect(withOwnId.structuredContent).toMatchObject({
+      id: 'starter',
+      title: 'English Own Title',
+      is_you: true,
+    })
+    expect(renameCalls[1]).toEqual({
+      id: 'starter',
+      title: 'English Own Title',
+      options: { ownSession: true },
+    })
+
+    // 3. Passing own `acpSessionId` resolves to own session and sets `ownSession: true`.
+    const withOwnAcp = await t.call(caller, 'rename_session', {
+      id: 'acp-starter',
+      title: 'Resolved Own ACP Title',
+    })
+    expect(withOwnAcp.isError).toBeUndefined()
+    expect(withOwnAcp.structuredContent).toMatchObject({
+      id: 'starter',
+      title: 'Resolved Own ACP Title',
+      is_you: true,
+    })
+    expect(renameCalls[2]).toEqual({
+      id: 'starter',
+      title: 'Resolved Own ACP Title',
+      options: { ownSession: true },
+    })
+
+    // 4. Renaming another session does not pass `ownSession`, and honestly reports when the
+    // existing user title takes precedence.
+    const otherRes = await t.call(caller, 'rename_session', {
+      id: 'other-1',
+      title: 'Attempted Override',
+    })
+    expect(otherRes.isError).toBeUndefined()
+    expect(renameCalls[3]).toEqual({ id: 'other-1', title: 'Attempted Override' })
+    expect(otherRes.structuredContent).toMatchObject({
+      id: 'other-1',
+      title: 'User Locked Title',
+      is_you: false,
+    })
+    expect(text(otherRes)).toContain('User Locked Title')
+    expect(text(otherRes)).not.toContain('Renamed session other-1 to "Attempted Override"')
+  })
+
+  it('exposes start_session, list_targets, list_agents for top-level user sessions and explains restricted roles', () => {
+    const topUserNames = sessionToolsForRole({ origin: 'user', isDerived: false }).map(
+      (tool) => tool.name,
+    )
+    expect(topUserNames).toEqual(
+      expect.arrayContaining([
+        'start_session',
+        'list_targets',
+        'list_agents',
+        'get_session',
+        'read_session_history',
+        'list_sessions',
+      ]),
+    )
+    expect(sessionRoleRestrictionNote({ origin: 'user', isDerived: false })).toBeNull()
+
+    const derivedNames = sessionToolsForRole({ origin: 'user', isDerived: true }).map(
+      (tool) => tool.name,
+    )
+    expect(derivedNames).toEqual(
+      expect.arrayContaining(['get_session', 'read_session_history', 'list_sessions']),
+    )
+    expect(derivedNames).not.toContain('start_session')
+    expect(derivedNames).not.toContain('list_targets')
+    expect(derivedNames).not.toContain('list_agents')
+    const derivedNote = sessionRoleRestrictionNote({ origin: 'user', isDerived: true })
+    expect(derivedNote).toContain('start_session')
+    expect(derivedNote).toContain('list_targets')
+    expect(derivedNote).toContain('list_agents')
+
+    const routineNames = sessionToolsForRole({
+      origin: 'routine',
+      isDerived: false,
+      routineAllowSubsessions: false,
+    }).map((tool) => tool.name)
+    expect(routineNames).toContain('list_targets')
+    expect(routineNames).toContain('list_agents')
+    expect(routineNames).not.toContain('start_session')
+    const routineNote = sessionRoleRestrictionNote({
+      origin: 'routine',
+      isDerived: false,
+      routineAllowSubsessions: false,
+    })
+    expect(routineNote).toContain('start_session')
+    expect(routineNote).toContain('Allow sub-sessions')
+  })
+})
+
+describe('Modules 1 & 2: Bot work visibility, unified authorized Project session management, and security redlines', () => {
+  function makeBotProjectHarness(
+    options: {
+      ownerDirect?: boolean
+      grants?: Record<string, 'read' | 'write' | 'commands' | 'full'>
+      sendFromBotImpl?: SessionToolsDeps['sendFromBot']
+      requestBotGrantImpl?: SessionToolsDeps['requestBotGrant']
+    } = {},
+  ) {
+    const grants: Record<string, 'read' | 'write' | 'commands' | 'full'> = {
+      '/granted-rw': 'commands',
+      '/granted-ro': 'read',
+      ...options.grants,
+    }
+    const sessions = new Map<string, ToolSession>([
+      [
+        'bot-main',
+        {
+          id: 'bot-main',
+          title: 'Dev main',
+          agentId: 'claude-code',
+          projectPath: '/bot-space',
+          status: 'running',
+          origin: 'bot_main',
+          botId: 'b1',
+          archived: false,
+          parentId: null,
+          startedBy: null,
+          createdAt: 1,
+          updatedAt: 100,
+        },
+      ],
+      [
+        'own-work-private',
+        {
+          id: 'own-work-private',
+          title: 'Private Task',
+          agentId: 'claude-code',
+          projectPath: '/granted-rw',
+          status: 'ready',
+          origin: 'bot_work',
+          botId: 'b1',
+          botVisibility: 'bot_private',
+          archived: false,
+          parentId: null,
+          startedBy: 'bot-main',
+          createdAt: 2,
+          updatedAt: 200,
+        },
+      ],
+      [
+        'own-work-project',
+        {
+          id: 'own-work-project',
+          title: 'Shared Task',
+          agentId: 'claude-code',
+          projectPath: '/granted-rw',
+          status: 'ready',
+          origin: 'bot_work',
+          botId: 'b1',
+          botVisibility: 'project',
+          archived: false,
+          parentId: null,
+          startedBy: 'bot-main',
+          createdAt: 3,
+          updatedAt: 210,
+        },
+      ],
+      [
+        'user-rw',
+        {
+          id: 'user-rw',
+          title: 'User RW Session',
+          agentId: 'claude-code',
+          projectPath: '/granted-rw',
+          status: 'running',
+          origin: 'user',
+          archived: false,
+          parentId: null,
+          startedBy: null,
+          createdAt: 4,
+          updatedAt: 300,
+        },
+      ],
+      [
+        'user-rw-archived',
+        {
+          id: 'user-rw-archived',
+          title: 'Archived User RW',
+          agentId: 'claude-code',
+          projectPath: '/granted-rw',
+          status: 'closed',
+          origin: 'user',
+          archived: true,
+          parentId: null,
+          startedBy: null,
+          createdAt: 5,
+          updatedAt: 250,
+        },
+      ],
+      [
+        'user-ro',
+        {
+          id: 'user-ro',
+          title: 'User RO Session',
+          agentId: 'claude-code',
+          projectPath: '/granted-ro',
+          status: 'running',
+          origin: 'user',
+          archived: false,
+          parentId: null,
+          startedBy: null,
+          createdAt: 6,
+          updatedAt: 260,
+        },
+      ],
+      [
+        'user-ro-archived',
+        {
+          id: 'user-ro-archived',
+          title: 'Archived User RO',
+          agentId: 'claude-code',
+          projectPath: '/granted-ro',
+          status: 'closed',
+          origin: 'user',
+          archived: true,
+          parentId: null,
+          startedBy: null,
+          createdAt: 7,
+          updatedAt: 240,
+        },
+      ],
+      [
+        'user-scratch',
+        {
+          id: 'user-scratch',
+          title: 'Scratch Chat',
+          agentId: 'claude-code',
+          projectPath: '/tmp/scratch-1',
+          scratch: true,
+          status: 'ready',
+          origin: 'user',
+          archived: false,
+          parentId: null,
+          startedBy: null,
+          createdAt: 8,
+          updatedAt: 220,
+        },
+      ],
+      [
+        'other-bot-work',
+        {
+          id: 'other-bot-work',
+          title: 'Other Bot Private Work',
+          agentId: 'claude-code',
+          projectPath: '/granted-rw',
+          status: 'ready',
+          origin: 'bot_work',
+          botId: 'b2',
+          botVisibility: 'bot_private',
+          archived: false,
+          parentId: null,
+          startedBy: 'other-bot-main',
+          createdAt: 9,
+          updatedAt: 230,
+        },
+      ],
+      [
+        'other-bot-main',
+        {
+          id: 'other-bot-main',
+          title: 'Other Bot Main',
+          agentId: 'claude-code',
+          projectPath: '/other-bot-space',
+          status: 'ready',
+          origin: 'bot_main',
+          botId: 'b2',
+          archived: false,
+          parentId: null,
+          startedBy: null,
+          createdAt: 10,
+          updatedAt: 150,
+        },
+      ],
+      [
+        'workflow-step',
+        {
+          id: 'workflow-step',
+          title: 'Workflow Step',
+          agentId: 'claude-code',
+          projectPath: '/granted-rw',
+          status: 'ready',
+          origin: 'task',
+          archived: false,
+          parentId: null,
+          startedBy: null,
+          createdAt: 11,
+          updatedAt: 140,
+        },
+      ],
+      [
+        'routine-run',
+        {
+          id: 'routine-run',
+          title: 'Routine Run',
+          agentId: 'claude-code',
+          projectPath: '/granted-rw',
+          status: 'ready',
+          origin: 'routine',
+          archived: false,
+          parentId: null,
+          startedBy: null,
+          createdAt: 12,
+          updatedAt: 130,
+        },
+      ],
+    ])
+
+    const stop = vi.fn(async () => ({
+      stopped: true,
+      stoppedSessions: [],
+      stoppedSubagents: [],
+      stoppedTasks: [],
+      clearedQueue: 0,
+      remaining: [],
+    }))
+    const rename = vi.fn((sessionId: string, title: string) => {
+      const s = sessions.get(sessionId)
+      if (s) s.title = title
+    })
+    const archive = vi.fn(async (sessionId: string) => {
+      const s = sessions.get(sessionId)
+      if (s) s.archived = true
+    })
+    const unarchive = vi.fn(async (sessionId: string) => {
+      const s = sessions.get(sessionId)
+      if (s) s.archived = false
+    })
+    const setBotWorkVisibility = vi.fn(
+      (sessionId: string, visibility: 'bot_private' | 'project') => {
+        const s = sessions.get(sessionId)
+        if (s) s.botVisibility = visibility
+      },
+    )
+    const botDispatch = vi.fn(
+      async (params: { title: string; visibility?: 'bot_private' | 'project' }) => ({
+        sessionId: 'dispatched-1',
+        title: params.title,
+        agentId: 'claude-code' as const,
+        status: 'running' as const,
+        queued: false,
+        requestId: 'req-1',
+        visibility: params.visibility ?? 'bot_private',
+      }),
+    )
+    const sendFromBot = vi.fn(
+      options.sendFromBotImpl ?? (async () => ({ delivered: 'sent' as const })),
+    )
+    const requestBotGrant = vi.fn(options.requestBotGrantImpl ?? (async () => 'Denied by user'))
+    const deps = {
+      list: () => [...sessions.values()],
+      info: (id: string) => sessions.get(id) ?? null,
+      name: (id: string) => sessions.get(id)?.title ?? id,
+      agentName: () => 'Claude Code',
+      work: () => [],
+      limits: () => ({ working: null, unarchived: null }),
+      projects: () => ['/granted-rw', '/granted-ro'],
+      agents: () => [{ id: 'claude-code', name: 'Claude Code', state: 'ready', capabilities: {} }],
+      dispatcher: {
+        listTargets: async () => [
+          {
+            hostId: null,
+            name: 'This Mac',
+            platform: 'darwin',
+            online: true,
+            projects: [
+              { path: '/granted-rw', name: 'granted-rw' },
+              { path: '/granted-ro', name: 'granted-ro' },
+            ],
+          },
+        ],
+        resolveProject: (_host: unknown, param: string) => ({ path: param }),
+      },
+      agentOptions: () => null,
+      readOptions: async () => {},
+      startMode: () => undefined,
+      starterRank: () => 4,
+      readReply: async () => null,
+      readHistory: async () => ({ total: 0, entries: [], truncated: false }),
+      start: vi.fn(),
+      send: vi.fn(async () => ({ delivered: 'sent' as const })),
+      stop,
+      rename,
+      archiveNow: archive,
+      unarchive,
+      markRead: () => ({ cleared: true, attention: 'none', when: 'now' }),
+      sendFromBot,
+      requestBotGrant,
+      botDispatch,
+      setBotWorkVisibility,
+      isOwnerDirectBot: () => options.ownerDirect ?? true,
+      botIdOfSession: (id: string) => sessions.get(id)?.botId ?? null,
+      botUserSessionLevel: (_caller: string, target: { projectPath: string }) =>
+        grants[target.projectPath] ?? null,
+      botSender: () => ({ name: 'Dev' }),
+    } as unknown as SessionToolsDeps
+    return {
+      tools: new SessionTools(deps),
+      grants,
+      sessions,
+      stop,
+      rename,
+      archive,
+      unarchive,
+      setBotWorkVisibility,
+      botDispatch,
+      sendFromBot,
+      requestBotGrant,
+    }
+  }
+
+  const botCaller: Caller = { sessionId: 'bot-main', project: '/bot-space' }
+  const userCaller: Caller = { sessionId: 'user-rw', project: '/granted-rw' }
+
+  it('defaults bot_main list_sessions (without project) to all granted projects + own work sessions (including bot_private), while hiding bot_private from user sessions', async () => {
+    const h = makeBotProjectHarness({ ownerDirect: true })
+
+    // Bot calls list_sessions with NO project arg: sees own private/project work + granted project user sessions (NOT scratch, other Bots, workflow, routine).
+    const botList = await h.tools.call(botCaller, 'list_sessions', {})
+    expect(botList.isError).toBeUndefined()
+    const botIds = (botList.structuredContent as { sessions: Array<{ id: string }> }).sessions.map(
+      (s) => s.id,
+    )
+    expect(botIds).toEqual(
+      expect.arrayContaining(['own-work-private', 'own-work-project', 'user-rw', 'user-ro']),
+    )
+    expect(botIds).not.toContain('user-scratch')
+    expect(botIds).not.toContain('other-bot-work')
+    expect(botIds).not.toContain('other-bot-main')
+    expect(botIds).not.toContain('workflow-step')
+    expect(botIds).not.toContain('routine-run')
+
+    // With include_archived: true, owner-direct Bot sees archived user sessions in non-read granted projects, NOT in read-only projects.
+    const botArchived = await h.tools.call(botCaller, 'list_sessions', { include_archived: true })
+    const archivedIds = (
+      botArchived.structuredContent as { sessions: Array<{ id: string }> }
+    ).sessions.map((s) => s.id)
+    expect(archivedIds).toContain('user-rw-archived')
+    expect(archivedIds).not.toContain('user-ro-archived')
+
+    // Ordinary user session in /granted-rw sees project-visible bot_work, NEVER bot_private bot_work.
+    const userList = await h.tools.call(userCaller, 'list_sessions', {})
+    const userIds = (
+      userList.structuredContent as { sessions: Array<{ id: string }> }
+    ).sessions.map((s) => s.id)
+    expect(userIds).toContain('own-work-project')
+    expect(userIds).not.toContain('own-work-private')
+    expect(userIds).not.toContain('other-bot-work')
+  })
+
+  it('allows owner-direct non-read Bot to manage granted user sessions (stop/rename/archive/unarchive/send now: true)', async () => {
+    const h = makeBotProjectHarness({ ownerDirect: true })
+
+    expect(
+      (await h.tools.call(botCaller, 'stop_session', { id: 'user-rw' })).isError,
+    ).toBeUndefined()
+    expect(h.stop).toHaveBeenCalledWith('user-rw', true)
+
+    expect(
+      (await h.tools.call(botCaller, 'rename_session', { id: 'user-rw', title: 'Renamed By Bot' }))
+        .isError,
+    ).toBeUndefined()
+    expect(h.rename).toHaveBeenCalledWith('user-rw', 'Renamed By Bot')
+
+    // Archive requires non-running session
+    h.sessions.get('user-rw')!.status = 'ready'
+    expect(
+      (await h.tools.call(botCaller, 'archive_session', { id: 'user-rw' })).isError,
+    ).toBeUndefined()
+    expect(h.archive).toHaveBeenCalledWith('user-rw', 'Claude Code')
+
+    expect(
+      (await h.tools.call(botCaller, 'unarchive_session', { id: 'user-rw-archived' })).isError,
+    ).toBeUndefined()
+    expect(h.unarchive).toHaveBeenCalledWith('user-rw-archived')
+
+    // Owner-direct non-read Bot can send with now: true (interruption/steering)
+    h.sessions.get('user-rw')!.archived = false
+    h.sessions.get('user-rw')!.status = 'running'
+    const sentNow = await h.tools.call(botCaller, 'send_message', {
+      id: 'user-rw',
+      text: 'Switch branch now',
+      now: true,
+    })
+    expect(sentNow.isError).toBeUndefined()
+    expect(h.sendFromBot).toHaveBeenCalledWith(
+      'user-rw',
+      'Switch branch now',
+      expect.objectContaining({ sessionId: 'bot-main' }),
+      { now: true },
+    )
+  })
+
+  it('triggers requestBotGrant upgrade card automatically when sendFromBot fails with botGrantTooNarrow', async () => {
+    let calls = 0
+    const h = makeBotProjectHarness({
+      ownerDirect: true,
+      grants: { '/granted-rw': 'write' },
+      sendFromBotImpl: async (_id, _text, from) => {
+        calls++
+        if (calls === 1) {
+          throw new HostError('invalid_params', 'narrow grant', { botGrantTooNarrow: true })
+        }
+        expect(from.bot?.level).toBe('full')
+        return { delivered: 'sent' }
+      },
+      requestBotGrantImpl: async () => {
+        h.grants['/granted-rw'] = 'full'
+        return null
+      },
+    })
+
+    const res = await h.tools.call(botCaller, 'send_message', {
+      id: 'user-rw',
+      text: 'Proceed after upgrade',
+    })
+    expect(res.isError).toBeUndefined()
+    expect(h.requestBotGrant).toHaveBeenCalledWith(
+      'bot-main',
+      { hostId: null, projectPath: '/granted-rw' },
+      'full',
+      expect.stringContaining('Upgrade access'),
+    )
+    expect(calls).toBe(2)
+  })
+
+  it('enforces ALL Module 2 security redlines: read-only project, external entry, scratch, other Bots, workflow, routine', async () => {
+    // Redline 1: read-only project forbids manage actions, archived user access, and now: true interruption
+    const hReadOnly = makeBotProjectHarness({ ownerDirect: true })
+    for (const [tool, args] of [
+      ['stop_session', { id: 'user-ro' }],
+      ['rename_session', { id: 'user-ro', title: 'Nope' }],
+      ['archive_session', { id: 'user-ro' }],
+      ['unarchive_session', { id: 'user-ro-archived' }],
+      ['get_session', { id: 'user-ro-archived' }],
+    ] as const) {
+      const out = await hReadOnly.tools.call(botCaller, tool, args)
+      expect(out.isError).toBe(true)
+      expect(out.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+    const roNow = await hReadOnly.tools.call(botCaller, 'send_message', {
+      id: 'user-ro',
+      text: 'try interrupt',
+      now: true,
+    })
+    expect(roNow.isError).toBeUndefined()
+    // Must NOT pass { now: true } on a read-only grant
+    expect(hReadOnly.sendFromBot).toHaveBeenCalledWith(
+      'user-ro',
+      'try interrupt',
+      expect.objectContaining({ sessionId: 'bot-main' }),
+    )
+
+    // Redline 2: external / untrusted entry (ownerDirect: false) cannot manage user sessions or interrupt with now: true
+    const hExternal = makeBotProjectHarness({ ownerDirect: false })
+    for (const [tool, args] of [
+      ['stop_session', { id: 'user-rw' }],
+      ['rename_session', { id: 'user-rw', title: 'Nope' }],
+      ['archive_session', { id: 'user-rw' }],
+      ['unarchive_session', { id: 'user-rw-archived' }],
+      ['get_session', { id: 'user-rw-archived' }],
+    ] as const) {
+      const out = await hExternal.tools.call(botCaller, tool, args)
+      expect(out.isError).toBe(true)
+      expect(out.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+    const extNow = await hExternal.tools.call(botCaller, 'send_message', {
+      id: 'user-rw',
+      text: 'try interrupt',
+      now: true,
+    })
+    expect(extNow.isError).toBeUndefined()
+    expect(hExternal.sendFromBot).toHaveBeenCalledWith(
+      'user-rw',
+      'try interrupt',
+      expect.objectContaining({ sessionId: 'bot-main' }),
+    )
+
+    // Redline 3 & 4: scratch, other Bots, workflow steps, and routine runs remain isolated
+    for (const targetId of [
+      'user-scratch',
+      'other-bot-work',
+      'other-bot-main',
+      'workflow-step',
+      'routine-run',
+    ]) {
+      const out = await hReadOnly.tools.call(botCaller, 'stop_session', { id: targetId })
+      expect(out.isError).toBe(true)
+      expect(out.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+  })
+
+  it('supports start_session(visibility) and set_session_visibility with strict ownership and owner-direct guards (Module 1)', async () => {
+    const h = makeBotProjectHarness({ ownerDirect: true })
+
+    // Only bot_main sees set_session_visibility in tool catalog
+    expect(
+      sessionToolsForRole({ origin: 'bot_main', isDerived: false }).map((t) => t.name),
+    ).toContain('set_session_visibility')
+    expect(
+      sessionToolsForRole({ origin: 'user', isDerived: false }).map((t) => t.name),
+    ).not.toContain('set_session_visibility')
+    expect(
+      sessionToolsForRole({ origin: 'bot_work', isDerived: false }).map((t) => t.name),
+    ).not.toContain('set_session_visibility')
+
+    // start_session forwards visibility override to botDispatch
+    const started = await h.tools.call(botCaller, 'start_session', {
+      project: '/granted-rw',
+      title: 'Visible Task',
+      prompt: 'Run tests',
+      visibility: 'project',
+    })
+    expect(started.isError).toBeUndefined()
+    expect(h.botDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ visibility: 'project', projectPath: '/granted-rw' }),
+    )
+
+    // Owner-direct bot_main can toggle its own bot_work session both ways
+    const toProject = await h.tools.call(botCaller, 'set_session_visibility', {
+      id: 'own-work-private',
+      visibility: 'project',
+    })
+    expect(toProject.isError).toBeUndefined()
+    expect(h.setBotWorkVisibility).toHaveBeenCalledWith('own-work-private', 'project')
+
+    const backPrivate = await h.tools.call(botCaller, 'set_session_visibility', {
+      id: 'own-work-private',
+      visibility: 'bot_private',
+    })
+    expect(backPrivate.isError).toBeUndefined()
+    expect(h.setBotWorkVisibility).toHaveBeenCalledWith('own-work-private', 'bot_private')
+
+    // Refuses non-bot_work (user session) and other Bot's work session
+    const onUser = await h.tools.call(botCaller, 'set_session_visibility', {
+      id: 'user-rw',
+      visibility: 'project',
+    })
+    expect(onUser.isError).toBe(true)
+    expect(onUser.structuredContent).toMatchObject({ code: 'not_allowed' })
+
+    const onOtherBot = await h.tools.call(botCaller, 'set_session_visibility', {
+      id: 'other-bot-work',
+      visibility: 'project',
+    })
+    expect(onOtherBot.isError).toBe(true)
+    expect(onOtherBot.structuredContent).toMatchObject({ code: 'not_allowed' })
+
+    // External/untrusted caller cannot toggle visibility even for its own bot_work
+    const hExt = makeBotProjectHarness({ ownerDirect: false })
+    const extToggle = await hExt.tools.call(botCaller, 'set_session_visibility', {
+      id: 'own-work-private',
+      visibility: 'project',
+    })
+    expect(extToggle.isError).toBe(true)
+    expect(extToggle.structuredContent).toMatchObject({ code: 'not_allowed' })
   })
 })

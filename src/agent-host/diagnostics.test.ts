@@ -1,200 +1,215 @@
 import { describe, expect, it } from 'vitest'
-import { Diagnostics } from './diagnostics'
+import { Diagnostics, MESSAGE_PREVIEW_CHARS, serializeBoundedTraffic } from './diagnostics'
 
-function recorded(message: unknown): string {
-  const diagnostics = new Diagnostics()
-  diagnostics.traffic('fake-agent', 'out', message)
-  const [record] = diagnostics.agentRecords('fake-agent').traffic
-  return JSON.stringify(record!.message)
-}
-
-describe('Diagnostics traffic', () => {
-  it("masks the session's bearer of a server reached through Kettu's proxy", () => {
-    const proxied = {
-      type: 'http',
-      name: 'linear',
-      url: 'http://127.0.0.1:4567/proxy/0123456789abcdef01234567',
-      headers: [{ name: 'Authorization', value: 'Bearer proxy-session-token' }],
-    }
-    const acp = recorded({
-      id: 1,
-      method: 'session/new',
-      params: { cwd: '/r', mcpServers: [proxied] },
-    })
-    const codex = recorded({
-      id: 2,
-      method: 'thread/start',
-      params: {
-        config: {
-          mcp_servers: {
-            linear: {
-              url: proxied.url,
-              http_headers: { Authorization: 'Bearer proxy-session-token' },
-            },
-          },
-        },
+describe('serializeBoundedTraffic', () => {
+  it('matches JSON.stringify exactly for small messages with special values', () => {
+    const cases: unknown[] = [
+      null,
+      true,
+      false,
+      0,
+      -0,
+      42,
+      3.14159,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      'hello "world"\n\t\\u0000',
+      [1, undefined, () => {}, Symbol('s'), null, 'x'],
+      {
+        a: 1,
+        b: undefined,
+        c: () => {},
+        d: 'ok',
+        e: [true, { f: new Date('2026-01-01T00:00:00Z') }],
       },
-    })
-    for (const text of [acp, codex]) {
-      expect(text).not.toContain('proxy-session-token')
-      expect(text).toContain('/proxy/0123456789abcdef01234567')
+      { boxed: [new Number(7), new String('hi'), new Boolean(false)] },
+      { custom: { toJSON: () => ({ ok: true }) }, omitted: { toJSON: () => undefined } },
+      Buffer.from([1, 2, 3, 255]),
+    ]
+    for (const value of cases) {
+      const result = serializeBoundedTraffic(value, 1024)
+      const expected = JSON.stringify(value) ?? 'null'
+      expect(result.truncated).toBe(false)
+      expect(result.stored).toBe(expected)
+      expect(result.size).toBe(expected.length)
     }
+    expect(serializeBoundedTraffic(undefined, 1024)).toEqual({
+      stored: 'null',
+      size: 4,
+      truncated: false,
+    })
   })
 
-  it("masks every header and environment value of ACP's MCP servers", () => {
-    const text = recorded({
+  it('redacts MCP server headers and env values for both small and truncated messages', () => {
+    const small = {
       jsonrpc: '2.0',
       id: 1,
       method: 'session/new',
       params: {
-        cwd: '/repo',
         mcpServers: [
           {
-            type: 'http',
             name: 'kettu',
-            url: 'http://127.0.0.1:9/mcp',
-            headers: [{ name: 'Authorization', value: 'Bearer kettu-token' }],
-          },
-          {
-            name: 'context7',
-            command: 'npx',
-            args: ['-y', '@upstash/context7-mcp@4.6.0'],
-            env: [{ name: 'CONTEXT7_API_KEY', value: 'c7-secret' }],
-          },
-          {
-            type: 'sse',
-            name: 'acme',
-            url: 'https://mcp.acme.dev/sse',
-            headers: [{ name: 'X-Plain-Looking', value: 'abc' }],
+            headers: [{ name: 'Authorization', value: 'Bearer secret-token-1' }],
+            env: [{ name: 'API_KEY', value: 'sk-secret-2' }],
           },
         ],
-      },
-    })
-    for (const secret of ['kettu-token', 'c7-secret', 'abc']) expect(text).not.toContain(secret)
-    expect(JSON.parse(text).params.mcpServers).toEqual([
-      expect.objectContaining({ headers: [{ name: 'Authorization', value: '<redacted>' }] }),
-      expect.objectContaining({
-        args: ['-y', '@upstash/context7-mcp@4.6.0'],
-        env: [{ name: 'CONTEXT7_API_KEY', value: '<redacted>' }],
-      }),
-      expect.objectContaining({ headers: [{ name: 'X-Plain-Looking', value: '<redacted>' }] }),
-    ])
-  })
-
-  it.each(['thread/start', 'thread/resume', 'thread/fork'])(
-    "masks every header and environment value of Codex's MCP servers in %s",
-    (method) => {
-      const text = recorded({
-        id: 7,
-        method,
-        params: {
-          cwd: '/repo',
-          config: {
-            projects: { '/repo': { trust_level: 'trusted' } },
-            mcp_servers: {
-              github: {
-                url: 'https://api.githubcopilot.com/mcp/',
-                http_headers: { Authorization: 'Bearer ghp_secret' },
-              },
-              context7: {
-                command: 'npx',
-                args: ['-y', 'ctx'],
-                env: { CONTEXT7_API_KEY: 'c7-secret', PLAIN: 'xyz' },
-              },
+        config: {
+          mcp_servers: {
+            market: {
+              http_headers: { 'X-Api-Key': 'secret-header-3' },
+              env: { SECRET_ENV: 'secret-env-4' },
             },
           },
         },
-      })
-      for (const secret of ['ghp_secret', 'c7-secret', 'xyz']) expect(text).not.toContain(secret)
-      const { config } = JSON.parse(text).params
-      expect(config.projects).toEqual({ '/repo': { trust_level: 'trusted' } })
-      expect(config.mcp_servers).toEqual({
-        github: {
-          url: 'https://api.githubcopilot.com/mcp/',
-          http_headers: { Authorization: '<redacted>' },
-        },
-        context7: {
-          command: 'npx',
-          args: ['-y', 'ctx'],
-          env: { CONTEXT7_API_KEY: '<redacted>', PLAIN: '<redacted>' },
-        },
-      })
-    },
-  )
+      },
+    }
 
-  it('keeps a message without servers as it was', () => {
-    const message = { id: 2, method: 'turn/start', params: { input: [{ text: 'hi' }] } }
-    expect(JSON.parse(recorded(message))).toEqual(message)
+    const smallOut = serializeBoundedTraffic(small, 4096)
+    expect(smallOut.truncated).toBe(false)
+    expect(smallOut.stored).not.toContain('secret-token-1')
+    expect(smallOut.stored).not.toContain('sk-secret-2')
+    expect(smallOut.stored).not.toContain('secret-header-3')
+    expect(smallOut.stored).not.toContain('secret-env-4')
+    expect(smallOut.stored).toContain('<redacted>')
+
+    const large = {
+      ...small,
+      params: {
+        ...small.params,
+        payload: 'x'.repeat(2_000_000),
+      },
+    }
+    const largeOut = serializeBoundedTraffic(large, 512)
+    expect(largeOut.truncated).toBe(true)
+    expect(largeOut.stored).not.toContain('secret-token-1')
+    expect(largeOut.stored).not.toContain('sk-secret-2')
+    expect(largeOut.stored).not.toContain('secret-header-3')
+    expect(largeOut.stored).not.toContain('secret-env-4')
+    const parsed = JSON.parse(largeOut.stored) as {
+      truncated: boolean
+      size: number
+      preview: string
+    }
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.preview).toHaveLength(512)
+    expect(parsed.preview).toContain('<redacted>')
+    expect(parsed.size).toBeGreaterThan(2_000_000)
   })
 
-  it('coalesces consecutive streaming delta messages when verbose and mirrorTraffic are off', () => {
-    let time = 1_000
-    const diagnostics = new Diagnostics({ now: () => ++time })
-    diagnostics.traffic('claude-code', 'out', { method: 'query', sessionId: 's1' })
-    for (let i = 0; i < 50; i++) {
-      diagnostics.traffic('claude-code', 'in', {
-        type: 'stream_event',
-        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'abcd' } },
-      })
+  it('truncates multi-megabyte payloads with an exact preview prefix without full serialization', () => {
+    const bigText = `prefix "line1"\nline2\t${'A'.repeat(3_000_000)}`
+    const message = {
+      jsonrpc: '2.0',
+      id: 99,
+      result: { content: [{ type: 'text', text: bigText }] },
     }
-    diagnostics.traffic('claude-code', 'in', { type: 'result', subtype: 'success' })
+    const limit = 256
+    const out = serializeBoundedTraffic(message, limit)
+    expect(out.truncated).toBe(true)
+    const parsed = JSON.parse(out.stored) as { truncated: boolean; size: number; preview: string }
+    const expectedFull = JSON.stringify(message)
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.preview).toBe(expectedFull.slice(0, limit))
+    expect(parsed.size).toBe(expectedFull.length)
+  })
+
+  it('preserves UTF-16 surrogate pairs across the truncation boundary', () => {
+    const emoji = '\u{1F680}'
+    const message = { text: `${'a'.repeat(20)}${emoji}${'b'.repeat(500)}` }
+    const expected = JSON.stringify(message)
+    // Slice right between the high and low surrogate of the emoji inside the serialized JSON.
+    const boundary = expected.indexOf(emoji) + 1
+    const out = serializeBoundedTraffic(message, boundary)
+    expect(out.truncated).toBe(true)
+    const parsed = JSON.parse(out.stored) as { preview: string; size: number }
+    expect(parsed.preview).toBe(expected.slice(0, boundary))
+    expect(parsed.size).toBe(expected.length)
+  })
+
+  it('handles huge arrays and Buffers within bounded time and preview length', () => {
+    const hugeArray = Array.from({ length: 100_000 }, (_, i) => i)
+    const outArray = serializeBoundedTraffic({ items: hugeArray }, 128)
+    expect(outArray.truncated).toBe(true)
+    const parsedArray = JSON.parse(outArray.stored) as { preview: string; size: number }
+    expect(parsedArray.preview).toHaveLength(128)
+    expect(parsedArray.preview.startsWith('{"items":[0,1,2,3,')).toBe(true)
+    expect(parsedArray.size).toBeGreaterThan(100_000)
+
+    const hugeBuffer = Buffer.alloc(1_000_000, 65)
+    const outBuf = serializeBoundedTraffic({ data: hugeBuffer }, 128)
+    expect(outBuf.truncated).toBe(true)
+    const parsedBuf = JSON.parse(outBuf.stored) as { preview: string; size: number }
+    expect(parsedBuf.preview).toHaveLength(128)
+    expect(parsedBuf.preview.startsWith('{"data":{"type":"Buffer","data":[65,65,')).toBe(true)
+    expect(parsedBuf.size).toBeGreaterThan(1_000_000)
+  })
+
+  it('falls back to unserializable marker for circular references and BigInt', () => {
+    const circular: Record<string, unknown> = { a: 1 }
+    circular.self = circular
+    expect(serializeBoundedTraffic(circular, 256)).toEqual({
+      stored: '"<unserializable message>"',
+      size: '"<unserializable message>"'.length,
+      truncated: false,
+    })
+
+    expect(serializeBoundedTraffic({ n: 10n }, 256)).toEqual({
+      stored: '"<unserializable message>"',
+      size: '"<unserializable message>"'.length,
+      truncated: false,
+    })
+  })
+})
+
+describe('Diagnostics.traffic', () => {
+  it('stores truncated envelope for large messages and mirrors bounded output', () => {
+    const mirrored: string[] = []
+    let clock = 1000
+    const diagnostics = new Diagnostics({
+      mirrorTraffic: true,
+      write: (line) => mirrored.push(line),
+      now: () => clock++,
+    })
+
+    const huge = {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tool/result',
+      result: { text: 'z'.repeat(MESSAGE_PREVIEW_CHARS + 50_000) },
+    }
+    diagnostics.traffic('claude-code', 'in', huge)
 
     const records = diagnostics.agentRecords('claude-code').traffic
-    expect(records).toHaveLength(3)
-    expect(records[0]!.message).toEqual({ method: 'query', sessionId: 's1' })
-    expect(records[1]!.message).toEqual({
-      coalesced: true,
-      kind: 'stream_event/text_delta',
-      count: 50,
-      chars: 200,
-      startedAt: 1_002,
-      endedAt: 1_051,
+    expect(records).toHaveLength(1)
+    expect(records[0]!.method).toBe('tool/result')
+    expect(records[0]!.size).toBeGreaterThan(MESSAGE_PREVIEW_CHARS)
+    expect(records[0]!.message).toMatchObject({
+      truncated: true,
+      size: records[0]!.size,
     })
-    expect(records[2]!.message).toEqual({ type: 'result', subtype: 'success' })
+    expect((records[0]!.message as { preview: string }).preview).toHaveLength(MESSAGE_PREVIEW_CHARS)
+    expect(mirrored).toHaveLength(1)
+    expect(mirrored[0]!.startsWith('[acp claude-code] <- {"truncated":true,')).toBe(true)
   })
 
-  it('coalesces ACP and Codex streaming deltas and flushes them on export', () => {
-    let time = 2_000
-    const diagnostics = new Diagnostics({ now: () => ++time })
-    for (let i = 0; i < 4; i++) {
-      diagnostics.traffic('codex', 'in', {
-        method: 'item/agentMessage/delta',
-        params: { delta: 'hi!' },
-      })
-    }
-    for (let i = 0; i < 3; i++) {
-      diagnostics.traffic('codex', 'in', {
-        method: 'session/update',
-        params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'xy' } } },
-      })
-    }
+  it('coalesces adjacent streaming text deltas when mirrorTraffic is off', () => {
+    let clock = 5000
+    const diagnostics = new Diagnostics({ now: () => (clock += 10) })
+    const chunk = (text: string) => ({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'agent_message_chunk', content: { text } } },
+    })
 
+    diagnostics.traffic('codex', 'in', chunk('hel'))
+    diagnostics.traffic('codex', 'in', chunk('lo'))
     const records = diagnostics.agentRecords('codex').traffic
-    expect(records).toHaveLength(2)
+    expect(records).toHaveLength(1)
     expect(records[0]!.message).toMatchObject({
       coalesced: true,
-      kind: 'item/agentMessage/delta',
-      count: 4,
-      chars: 12,
-    })
-    expect(records[1]!.message).toMatchObject({
-      coalesced: true,
       kind: 'session/update/agent_message_chunk',
-      count: 3,
-      chars: 6,
+      count: 2,
+      chars: 5,
     })
-  })
-
-  it('preserves individual streaming deltas when mirrorTraffic is enabled', () => {
-    const lines: string[] = []
-    const diagnostics = new Diagnostics({ mirrorTraffic: true, write: (line) => lines.push(line) })
-    const delta = {
-      type: 'stream_event',
-      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'a' } },
-    }
-    diagnostics.traffic('claude-code', 'in', delta)
-    diagnostics.traffic('claude-code', 'in', delta)
-    expect(lines).toHaveLength(2)
-    expect(diagnostics.agentRecords('claude-code').traffic).toHaveLength(2)
   })
 })

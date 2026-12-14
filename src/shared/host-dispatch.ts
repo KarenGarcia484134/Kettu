@@ -3,7 +3,9 @@
 
 import type { SessionAttention, SessionSummary } from './agent-host'
 import type { AgentId, HarnessId } from './agents'
+import type { BotWorkVisibility } from './bots'
 import type { Platform } from './platform'
+import type { WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
 
 /** The session on another host that started this one, so the target allows no further hop. */
@@ -55,6 +57,8 @@ export interface RemoteAgentCatalogEntry {
   harnessName: string
   status: 'ready' | 'needs_sign_in' | 'installing' | 'not_installed' | 'failed'
   offersFullAccess: boolean
+  /** Whether optional Kettu-managed permission modes are turned on for this agent (Pi). */
+  permissionModes?: boolean
   startMode?: string
   defaultMode?: string | null
   /** Optional native mode choices for unranked harnesses that expose a select mode option. */
@@ -134,6 +138,11 @@ export interface RemoteToolMarkReadResult {
   when: 'now' | 'after_turn'
 }
 
+/** 跨机取消归档会话的返回结果（对应 `sessions.unarchive`）。 */
+export interface RemoteToolUnarchiveResult {
+  unarchived: boolean
+}
+
 /** Parameters of `sessions.dispatchRemote`, manual cross-host delegation run on the host. */
 export interface RemoteDispatchParams {
   originSessionId: string
@@ -176,6 +185,8 @@ export interface HostBridgeCreateSessionParams {
   language?: string
   from?: FromSession
   remoteStartedBy?: RemoteStarterRef
+  /** Optional cross-harness permission mode propagated to the remote session. */
+  permissionMode?: WorkflowPermissionMode | null
 }
 
 /** A cross-host bridge call from the agent host to main or the daemon. */
@@ -196,7 +207,14 @@ export type HostBridgeCall =
     }
   | { kind: 'stop_session'; hostId: string; sessionId: string; cascade: boolean }
   | { kind: 'archive_session'; hostId: string; sessionId: string; byAgent?: string }
+  | { kind: 'unarchive_session'; hostId: string; sessionId: string }
   | { kind: 'rename_session'; hostId: string; sessionId: string; title: string }
+  | {
+      kind: 'set_session_visibility'
+      hostId: string
+      sessionId: string
+      visibility: BotWorkVisibility
+    }
   | { kind: 'mark_session_read'; hostId: string; sessionId: string }
 
 /** The answer to a cross-host bridge call. */

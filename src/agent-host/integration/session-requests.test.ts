@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest'
+import { ALREADY_ANSWERED } from '@shared/agent-host'
 import { startTestHost, type TestHost, type TestPort } from '../testing/harness'
 import { tempFolder } from '../testing/temp'
 
@@ -391,6 +392,294 @@ it('其他模型池耗尽或明确非限额失败时，sendLimitNotice 绝不误
   expect(window.summary(id)?.lastTurn?.reason).toBe('failed')
   expect(window.summary(id)?.lastTurn?.limit).toBeUndefined()
   expect(window.summary(id)?.lastTurn?.continuesAt).toBeUndefined()
+}, 20_000)
+
+it('allows inline permissions.respond on bot_work with bidirectional sync and idempotency (#4603)', async () => {
+  const host = await startTestHost()
+  hosts.push(host)
+  const window = host.connect()
+  await window.request('projects.add', { path: host.project })
+  const bot = await window.request('bots.create', {
+    name: 'Ops',
+    handle: 'ops',
+    agentId: 'fake-agent',
+    grants: [{ kind: 'project', hostId: null, path: host.project, level: 'read' }],
+  })
+  const { sessionId: mainId } = await window.request('bots.sendMain', {
+    botId: bot.id,
+    text: 'Ready',
+  })
+  await window.open(mainId)
+  await window.untilStatus(mainId, 'ready')
+
+  // 1. 从 bot_work 会话内直接就地审批：work 与 main 双向同步消卡，并保护重复审批幂等。
+  const firstWork = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Scheduled test run',
+    prompt: '/permission',
+    agentId: 'fake-agent',
+  })
+  const firstWorkId = firstWork.sessionId!
+  await window.open(firstWorkId)
+  await window.until(
+    () =>
+      window.summary(firstWorkId)?.permissionCount === 1 &&
+      window.summary(mainId)?.permissionCount === 1,
+  )
+
+  const workRequests = await window.request('sessions.requests', { sessionId: firstWorkId })
+  const workTool = workRequests.entries.find((e) => e.kind === 'tool' && e.permission)
+  if (workTool?.kind !== 'tool' || !workTool.permission) {
+    throw new Error('Expected pending permission in bot_work session')
+  }
+  const firstRequestId = workTool.permission.requestId
+
+  await window.request('permissions.respond', {
+    sessionId: firstWorkId,
+    requestId: firstRequestId,
+    optionId: 'allow-once',
+  })
+
+  await window.until(
+    () =>
+      window.summary(firstWorkId)?.permissionCount === 0 &&
+      window.summary(mainId)?.permissionCount === 0 &&
+      window.summary(firstWorkId)?.status === 'ready',
+  )
+  expect((await window.request('bots.get', { botId: bot.id })).needsYouCount).toBe(0)
+
+  await expect(
+    window.request('permissions.respond', {
+      sessionId: mainId,
+      requestId: firstRequestId,
+      optionId: 'allow-once',
+    }),
+  ).rejects.toMatchObject({
+    code: 'not_found',
+    data: { reason: ALREADY_ANSWERED },
+  })
+  await expect(
+    window.request('permissions.respond', {
+      sessionId: firstWorkId,
+      requestId: firstRequestId,
+      optionId: 'allow-once',
+    }),
+  ).rejects.toMatchObject({
+    code: 'not_found',
+    data: { reason: ALREADY_ANSWERED },
+  })
+
+  // 2. 反向验证：从 bot_main 上报卡审批后，bot_work 同步消卡且再次在 bot_work 点击返回 ALREADY_ANSWERED。
+  const secondWork = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Second scheduled run',
+    prompt: '/permission',
+    agentId: 'fake-agent',
+  })
+  const secondWorkId = secondWork.sessionId!
+  await window.open(secondWorkId)
+  await window.until(
+    () =>
+      window.summary(secondWorkId)?.permissionCount === 1 &&
+      window.summary(mainId)?.permissionCount === 1,
+  )
+
+  const mainRequests = await window.request('sessions.requests', { sessionId: mainId })
+  const mainCard = mainRequests.entries.find((e) => e.kind === 'bot_work_request' && e.permission)
+  if (mainCard?.kind !== 'bot_work_request' || !mainCard.permission) {
+    throw new Error('Expected escalated bot_work_request in bot_main')
+  }
+  const secondRequestId = mainCard.permission.requestId
+
+  await window.request('permissions.respond', {
+    sessionId: mainId,
+    requestId: secondRequestId,
+    optionId: 'reject-once',
+  })
+
+  await window.until(
+    () =>
+      window.summary(secondWorkId)?.permissionCount === 0 &&
+      window.summary(mainId)?.permissionCount === 0 &&
+      window.summary(secondWorkId)?.status === 'ready',
+  )
+  await expect(
+    window.request('permissions.respond', {
+      sessionId: secondWorkId,
+      requestId: secondRequestId,
+      optionId: 'allow-once',
+    }),
+  ).rejects.toMatchObject({
+    code: 'not_found',
+    data: { reason: ALREADY_ANSWERED },
+  })
+}, 20_000)
+
+it('routes notification answerPermission for bot_work through BotManager and surfaces bot_work direct browser_origin waits', async () => {
+  const host = await startTestHost()
+  hosts.push(host)
+  const window = host.connect()
+  await window.request('projects.add', { path: host.project })
+  const bot = await window.request('bots.create', {
+    name: 'Reviewer',
+    handle: 'reviewer',
+    agentId: 'fake-agent',
+    grants: [{ kind: 'project', hostId: null, path: host.project, level: 'read' }],
+  })
+  const { sessionId: mainId } = await window.request('bots.sendMain', {
+    botId: bot.id,
+    text: 'Ready',
+  })
+  await window.open(mainId)
+  await window.untilStatus(mainId, 'ready')
+
+  // 1. OS 通知快捷审批直接传入 bot_work 的 sessionId 时，同样经 BotManager 走双向消卡链路。
+  const work = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Check PR',
+    prompt: '/permission',
+    agentId: 'fake-agent',
+  })
+  const workId = work.sessionId!
+  await window.open(workId)
+  await window.until(
+    () =>
+      window.summary(workId)?.permissionCount === 1 &&
+      window.summary(mainId)?.permissionCount === 1,
+  )
+  // 普通工具权限已由 Bot 接管/上报，不应计入 bot_work 的 directPermissionCount。
+  expect(window.summary(workId)?.directPermissionCount).toBeUndefined()
+
+  const workReq = (await window.request('sessions.requests', { sessionId: workId })).entries.find(
+    (e) => e.kind === 'tool' && e.permission,
+  )
+  if (workReq?.kind !== 'tool' || !workReq.permission) {
+    throw new Error('Expected pending tool permission on bot_work')
+  }
+  host.host.answerPermission(workId, workReq.permission.requestId, 'allow-once')
+
+  await window.until(
+    () =>
+      window.summary(workId)?.permissionCount === 0 &&
+      window.summary(mainId)?.permissionCount === 0 &&
+      window.summary(workId)?.status === 'ready',
+  )
+  expect((await window.request('bots.get', { botId: bot.id })).needsYouCount).toBe(0)
+
+  // 2. bot_work 触发非工具直审请求（browser_origin）时，directPermissionCount 计 1 且计入 badge，应答后归零。
+  host.host.browserOriginAsked(42, workId, 'https://devops.aliyun.com')
+  await window.until(
+    () =>
+      window.summary(workId)?.permissionCount === 1 &&
+      window.summary(workId)?.directPermissionCount === 1,
+  )
+  const originEntry = (
+    await window.request('sessions.requests', { sessionId: workId })
+  ).entries.find((e) => e.kind === 'browser_origin' && e.decision === null)
+  if (originEntry?.kind !== 'browser_origin') {
+    throw new Error('Expected pending browser_origin entry on bot_work')
+  }
+  const latestBadge = [...host.sent].reverse().find((m) => m.type === 'host:badge')
+  expect(latestBadge).toEqual({ type: 'host:badge', count: 1 })
+
+  await window.request('browser.answerOrigin', {
+    sessionId: workId,
+    entryId: originEntry.id,
+    decision: 'session',
+  })
+  expect(host.sent).toContainEqual({
+    type: 'host:browser-origin-decide',
+    sessionId: workId,
+    requestId: 42,
+    decision: 'session',
+  })
+  host.host.browserOriginSettled(42, 'session')
+  await window.until(
+    () =>
+      window.summary(workId)?.permissionCount === 0 &&
+      window.summary(workId)?.directPermissionCount === undefined,
+  )
+
+  // 3. addBotWorkRequestEntry 复用了 allowOnceOption：对表单/多行复杂命令不发无效 allowOnce 通知按钮。
+  const beforeNotices = host.sent.length
+  const sessions = (
+    host.host as unknown as {
+      sessions: {
+        addBotWorkRequestEntry: (
+          mainSessionId: string,
+          draft: Record<string, unknown>,
+        ) => Promise<string | null>
+      }
+    }
+  ).sessions
+  await sessions.addBotWorkRequestEntry(mainId, {
+    kind: 'bot_work_request',
+    workSessionId: workId,
+    workSessionTitle: 'Check PR',
+    workAgentId: 'fake-agent',
+    workHostId: null,
+    workHostName: 'Mac',
+    toolTitle: 'Fill credentials',
+    toolKind: 'other',
+    locations: [],
+    permission: {
+      requestId: 'req-form-no-allow-once',
+      options: [
+        { id: 'allow-once', name: 'Submit', kind: 'allow_once' },
+        { id: 'reject-once', name: 'Cancel', kind: 'reject_once' },
+      ],
+      elicitation: { kind: 'form', server: 'yunxiao', message: 'Token required', fields: [] },
+    },
+    permissionResult: null,
+  })
+  const formAttention = host.sent
+    .slice(beforeNotices)
+    .find((m) => m.type === 'host:attention' && m.kind === 'permission')
+  expect(formAttention).toBeDefined()
+  expect(
+    formAttention && 'allowOnce' in formAttention ? formAttention.allowOnce : undefined,
+  ).toBeUndefined()
+
+  // 4. bot_work 触发控制交接（control_ask）时，允许用户直接调用 control.answerAsk 放行，不再被 assertUserWritable 误拦。
+  const controlSessions = (
+    host.host as unknown as {
+      sessions: {
+        controlAsked: (
+          sessionId: string,
+          ask: { surface: 'browser'; step: 'sign_in'; target: string | null; reason: string },
+        ) => void
+      }
+    }
+  ).sessions
+  controlSessions.controlAsked(workId, {
+    surface: 'browser',
+    step: 'sign_in',
+    target: 'devops.aliyun.com',
+    reason: '需要登录后继续评审',
+  })
+  await window.until(() => window.summary(workId)?.directPermissionCount === 1)
+  const askEntry = (await window.request('sessions.requests', { sessionId: workId })).entries.find(
+    (e) => e.kind === 'control_ask' && e.outcome === null,
+  )
+  if (askEntry?.kind !== 'control_ask') {
+    throw new Error('Expected pending control_ask entry on bot_work')
+  }
+  await window.request('control.answerAsk', {
+    sessionId: workId,
+    entryId: askEntry.id,
+    outcome: 'done',
+  })
+  expect(host.sent).toContainEqual({
+    type: 'host:browser-ask-answer',
+    sessionId: workId,
+    outcome: 'done',
+  })
 }, 20_000)
 
 const WORKFLOW = `format: 1

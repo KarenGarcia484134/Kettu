@@ -10,25 +10,32 @@ import {
   type HarnessId,
 } from '@shared/agents'
 import type { Bot, BotAvatar } from '@shared/bots'
-import type { HostSyncInstalledPlugin, SyncUnavailableScope } from '@shared/config-sync-bridge'
+import type {
+  HostSyncInstalledPlugin,
+  HostSyncMemoryEntry,
+  HostSyncProjectMetaItem,
+  SyncUnavailableScope,
+} from '@shared/config-sync-bridge'
 import {
   DEFAULT_SYNC_OPTIONAL_DOMAINS,
   type ConfigSyncDomain,
   type SyncOptionalDomains,
 } from '@shared/config-sync'
 import type { KettuBuiltinGroup } from '@shared/kettu-builtin'
+import { HANDLE, LISTING_ID, VERSION } from '@shared/market-publish'
 import type { MarketServer, MarketSkill, McpRun, McpSpec, McpValue } from '@shared/marketplace'
 import type { McpProjects } from '@shared/mcp-insight'
 import type { InstalledKettuPlugin, PluginSettingValue } from '@shared/plugins'
-import type {
-  ModelPrice,
-  ModelProvider,
-  ProviderAuthKind,
-  ProviderBudget,
-  ProviderEndpoints,
-  ProviderKind,
-  ProviderModel,
-  ProviderProtocol,
+import {
+  PROVIDER_PROTOCOLS,
+  type ModelPrice,
+  type ModelProvider,
+  type ProviderAuthKind,
+  type ProviderBudget,
+  type ProviderEndpoints,
+  type ProviderKind,
+  type ProviderModel,
+  type ProviderProtocol,
 } from '@shared/providers'
 import type {
   PermissionScope,
@@ -38,14 +45,39 @@ import type {
   TimeLimitMinutes,
 } from '@shared/routines'
 import type { SettingsFile } from '@shared/settings'
-import type { ManagedSshServer, SshHostKey, SshServerTier } from '@shared/ssh-vault'
+import type {
+  ManagedSshServer,
+  SshCredentialSecret,
+  SshHostKey,
+  SshServerTier,
+} from '@shared/ssh-vault'
 import {
   BUILTIN_THEME_ID,
   parseThemeFile,
-  THEME_FORMAT,
+  serializeThemeManifest,
   THEME_ID,
+  THEME_PACKAGE_MAX_BYTES,
+  THEME_PACKAGE_MAX_FILES,
+  themeField,
   type Theme,
+  type ThemeMarketplaceSource,
 } from '@shared/themes'
+import type { ThemeAssetKind } from '@shared/theme-css'
+import {
+  validateThemeAssetBytes,
+  validateThemePackage,
+  type ThemePackageFile,
+} from '@shared/theme-package'
+import { isThemeTweakAssetPath } from '@shared/theme-protocol'
+import {
+  collectTweakAssetRefs,
+  isEmptyThemeTweak,
+  pruneEmptyThemeTweak,
+  validateThemeTweak,
+  type ThemeBackgroundsTweak,
+  type ThemeIconsTweak,
+  type ThemeTweak,
+} from '@shared/theme-tweaks'
 import type { WorkflowDefaultStepAgent } from '@shared/workflow'
 
 /** 单个自定义 Skill 文件的体积上限（128 KB）。 */
@@ -56,6 +88,10 @@ export const MAX_SKILL_TOTAL_BYTES = 512 * 1024
 export const MAX_COMMAND_ROLE_BYTES = 128 * 1024
 /** 单条 Workflow 定义体积上限（256 KB）。 */
 export const MAX_WORKFLOW_SYNC_BYTES = 256 * 1024
+/** Per-theme tweak sync payload cap (matches format 2 theme package budget). */
+export const MAX_THEME_TWEAK_SYNC_BYTES = THEME_PACKAGE_MAX_BYTES
+/** Item id prefix used for per-theme tweaks inside the `themes` sync domain. */
+export const THEME_TWEAK_SYNC_PREFIX = 'tweak:'
 
 /** 允许跨机同步的 settings 白名单字段（采用点分键以便字段级 LWW 合并）。 */
 export const PORTABLE_SETTINGS_KEYS = [
@@ -67,9 +103,14 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.newSessionList',
   'general.confirmQuitWhileRunning',
   'general.background',
+  'general.trayIcon',
   'general.sessionTitles',
   'general.promptSuggestions',
   'general.continueAfterLimit',
+  'general.autoResumeAfterUpdate',
+  'general.autoSwitchAccountOnLimit',
+  'general.autoArchiveFinishedSessions',
+  'general.autoArchiveFinishedBotWork',
   'general.documentProjectFiles',
   'general.lightModel',
   'general.localizeUpstreamTitles',
@@ -77,7 +118,12 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.thinkingTranslationModel',
   'appearance.theme',
   'appearance.colorTheme',
+  'appearance.themeMix',
   'appearance.appIcon',
+  // Note: appearance.trayIconStyle and appearance.trayIconColor stay local-only so a Windows
+  // colored tray choice does not overwrite a macOS monochrome template preference across machines.
+  'appearance.effortStyle',
+  'appearance.effortGlow',
   'appearance.textSize',
   'appearance.codeSize',
   'appearance.conversationWidth',
@@ -87,15 +133,20 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.zoom',
   'appearance.alwaysOnTop',
   'appearance.sidebarHover',
+  'appearance.sidebarAutoFollow',
   'appearance.closeSidePanelWithLastTab',
+  'appearance.thisComputerName',
   'appearance.sidebarOrder',
   'appearance.sidebarHidden',
   'appearance.trayWidgets',
   'appearance.fonts',
-  'appearance.effortControl',
   'thread.outlineSummaries',
+  'thread.promptCacheExpiryNotice',
   'thread.promptCacheDropNotice',
   'thread.guidedQuestions',
+  'thread.autoHideFloatingBoard',
+  'thread.restorePromptOnCancel',
+  'thread.restoreAttachmentsOnCancel',
   'thread.autoExpandTools',
   'thread.autoExpandDepth',
   'thread.thoughtExpand',
@@ -119,6 +170,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'terminal.fontFamily',
   'terminal.ctrlCopyPaste',
   'git.backgroundFetch',
+  'git.newSessionWorkspace',
   'git.autoFixMaxFailures',
   'browser.defaultEngine',
   'browser.isolateTabs',
@@ -135,6 +187,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'usage.sidebar',
   'usage.limits',
   'usage.tokenUnit',
+  'usage.indicators',
   'updates.automatic',
   'updates.source',
 ] as const
@@ -251,6 +304,11 @@ export interface PortableProjectScope {
 
 export type ProjectPathNormalizer = (absolutePath: string) => PortableProjectRef | null
 
+export interface PortableThemePackageFile {
+  path: string
+  dataBase64: string
+}
+
 export interface LocalThemeInput {
   id: string
   catalogVersion?: string | null
@@ -259,11 +317,34 @@ export interface LocalThemeInput {
   /** 自定义主题的原始 JSON 文本或对象。 */
   rawJson?: string
   theme?: Theme
+  packageFiles?: PortableThemePackageFile[]
+  /** Marketplace origin when installed from the Kettu Marketplace. */
+  marketplace?: ThemeMarketplaceSource
+}
+
+export interface LocalThemeTweakInput {
+  themeId: string
+  tweak: ThemeTweak
+  cssText?: string | null
+  assets?: PortableThemePackageFile[]
 }
 
 export type PortableThemeItem =
   | { kind: 'catalog'; id: string; catalogVersion: string }
-  | { kind: 'custom'; id: string; theme: Theme }
+  | {
+      kind: 'custom'
+      id: string
+      theme: Theme
+      packageFiles?: PortableThemePackageFile[]
+      marketplace?: ThemeMarketplaceSource
+    }
+  | {
+      kind: 'tweak'
+      themeId: string
+      tweak: ThemeTweak
+      cssText?: string
+      assets?: PortableThemePackageFile[]
+    }
 
 export interface LocalSkillFileInput {
   relativePath: string
@@ -402,6 +483,7 @@ export interface PortableBotPersonaItem {
   chatLevel?: Bot['chatLevel']
   notify?: Bot['notify']
   collab?: Bot['collab']
+  showWorkInProjects?: Bot['showWorkInProjects']
 }
 
 export interface PortableRoutineItem {
@@ -470,10 +552,106 @@ export interface PortableModelProviderItem {
 export type PortableOptionalItem =
   PortableBotPersonaItem | PortableRoutineItem | PortableSshBookmarkItem | PortableModelProviderItem
 
+/** 轻量跨端客户端偏好键白名单（Desktop / Web / Mobile 共享，单对象解密即用）。 */
+export const CLIENT_PREFS_KEYS = [
+  'general.language',
+  'general.defaultAgent',
+  'general.sendKey',
+  'appearance.theme',
+  'appearance.colorTheme',
+  'appearance.themeMix',
+  'appearance.effortStyle',
+  'appearance.effortGlow',
+  'appearance.textSize',
+  'appearance.codeSize',
+  'appearance.conversationWidth',
+  'appearance.zoom',
+  'appearance.reduceMotion',
+  'usage.tokenUnit',
+  'usage.indicators',
+] as const
+
+export type PortableMemoryItem = HostSyncMemoryEntry
+
+export type PortableSecretItem =
+  | { kind: 'provider_key'; providerId: string; apiKey: string }
+  | { kind: 'mcp_values'; serverId: string; values: Record<string, string> }
+  | { kind: 'mcp_oauth'; serverId: string; state: string }
+  | { kind: 'agent_env'; agentId: string; env: Record<string, string> }
+  | { kind: 'plugin_secret'; pluginId: string; values: Record<string, string> }
+  | { kind: 'bot_webhook_secret'; entryId: string; secret: string }
+  | { kind: 'bot_channel_secret'; connectionId: string; values: Record<string, string> }
+  | { kind: 'ssh_secret'; credentialId: string; secret: SshCredentialSecret }
+  | { kind: 'own_relay_key'; accessKey: string }
+  | { kind: 'cloudflare_token'; apiToken: string }
+
+export type PortableHostsNetworkItem =
+  | PortableSshBookmarkItem
+  | {
+      kind: 'relay_prefs'
+      relayRegions?: string[] | null
+      ownRelayEnabled?: boolean
+      ownRelayUrl?: string | null
+      ownRelayPin?: string | null
+      allowUserForwards?: boolean
+      allowLanForwards?: boolean
+      inboxRequireConfirm?: boolean
+      inboxMinFreeBytes?: number
+    }
+  | {
+      kind: 'host_alias'
+      hostId: string
+      displayName?: string | null
+      relayRoute?: 'auto' | 'official' | 'own'
+    }
+
+export type PortableTasksBoardItem = HostSyncProjectMetaItem
+
+export interface PortableClientPrefsItem {
+  kind: 'client_prefs'
+  fields: Record<string, unknown>
+}
+
+/** 仅允许经显式 `secrets` 域端到端加密（HKDF 独立子密钥）的凭据库输入。 */
+export interface LocalSecretsVaultInput {
+  providerKeys?: Record<string, string>
+  mcpValues?: Record<string, Record<string, string>>
+  mcpOauth?: Record<string, string>
+  agentEnv?: Record<string, Record<string, string>>
+  pluginSecrets?: Record<string, Record<string, string>>
+  botWebhookSecrets?: Record<string, string>
+  botChannelSecrets?: Record<string, Record<string, string>>
+  sshSecrets?: Record<string, SshCredentialSecret>
+  ownRelayKey?: string | null
+  cloudflareToken?: string | null
+}
+
+/** 跨机可移植主机/网络/中继偏好输入（严禁含主机/设备私钥或中继密钥）。 */
+export interface LocalHostsNetworkInput {
+  sshBookmarks?: ManagedSshServer[]
+  relayPrefs?: {
+    relayRegions?: string[] | null
+    ownRelayEnabled?: boolean
+    ownRelayUrl?: string | null
+    ownRelayPin?: string | null
+    allowUserForwards?: boolean
+    allowLanForwards?: boolean
+    inboxRequireConfirm?: boolean
+    inboxMinFreeBytes?: number
+  }
+  hostAliases?: Array<{
+    hostId: string
+    displayName?: string | null
+    relayRoute?: 'auto' | 'official' | 'own'
+  }>
+}
+
 /** 本机待同步的原始输入集合（允许混入非白名单字段，提供器负责全部剥离）。 */
 export interface LocalSyncInput {
   settings?: Partial<SettingsFile> | Record<string, unknown>
   themes?: LocalThemeInput[]
+  /** Per-theme user tweaks (including built-in `kettu`) synced under the `themes` domain. */
+  themeTweaks?: LocalThemeTweakInput[]
   skills?: {
     disabledBuiltinSkills?: string[]
     refs?: MarketSkill[]
@@ -497,8 +675,18 @@ export interface LocalSyncInput {
     sshBookmarks?: ManagedSshServer[]
     modelProviders?: ModelProvider[]
   }
-  /** 当前轮次未能从 agent-host 成功读取的子域列表（用于阻止误删云端对象）。 */
+  /** 结构化全量记忆输入（Global / Project / Bot），导出至 `memory` 域。 */
+  memories?: HostSyncMemoryEntry[]
+  /** 结构化 E2EE 凭据库输入，仅导出至独立 HKDF 子密钥加密的 `secrets` 域。 */
+  secretsVault?: LocalSecretsVaultInput
+  /** 结构化主机/SSH/中继偏好输入，导出至 `hosts-network` 域。 */
+  hostsNetwork?: LocalHostsNetworkInput
+  /** 结构化项目元数据与看板排序输入，导出至 `tasks-board` 域。 */
+  tasksBoard?: HostSyncProjectMetaItem[]
+  /** 当前轮次未能从 agent-host 或本地密钥库成功读取的子域列表（用于阻止误删云端对象）。 */
   unavailableScopes?: readonly SyncUnavailableScope[]
+  /** 本地主题目录中存在文件但解析/读取失败的主题 ID 列表（阻止下次同步误推删除墓碑）。 */
+  failedThemeIds?: readonly string[]
   /** 以下红线数据即使意外传入也必须被彻底忽略。 */
   memory?: unknown
   conversations?: unknown
@@ -515,6 +703,7 @@ export interface SyncProviderOptions {
   maxSkillTotalBytes?: number
   maxCommandRoleBytes?: number
   maxWorkflowBytes?: number
+  maxThemeTweakBytes?: number
 }
 
 export interface ExportedSyncItems {
@@ -526,9 +715,16 @@ export interface ExportedSyncItems {
   'commands-roles': Record<string, PortableCommandRoleItem>
   plugins: Record<string, PortablePluginItem>
   optional: Record<string, PortableOptionalItem>
+  memory: Record<string, PortableMemoryItem>
+  secrets: Record<string, PortableSecretItem>
+  'hosts-network': Record<string, PortableHostsNetworkItem>
+  'tasks-board': Record<string, PortableTasksBoardItem>
+  'client-prefs': Record<string, PortableClientPrefsItem>
   warnings: string[]
   /** 仅当存在未能读取的托管子域时附带，用于提醒同步管理器跳过对应子域的删除检测。 */
   unavailableScopes?: SyncUnavailableScope[]
+  /** 仅当本地存在加载失败的主题文件时附带，用于跳过对应主题的删除墓碑判定。 */
+  failedThemeIds?: string[]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -855,20 +1051,247 @@ export function sanitizeMcpServer(
   }
 }
 
-/** 校验并导出单条主题条目（自定义主题必须通过现有主题规范与色值安全过滤）。 */
-export function sanitizeThemeItem(input: LocalThemeInput): PortableThemeItem | null {
+function sanitizeMarketplaceSource(
+  raw: ThemeMarketplaceSource | undefined,
+): ThemeMarketplaceSource | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  if (
+    typeof raw.listingId !== 'string' ||
+    !LISTING_ID.test(raw.listingId) ||
+    typeof raw.version !== 'string' ||
+    !VERSION.test(raw.version)
+  ) {
+    return undefined
+  }
+  const handle = typeof raw.handle === 'string' && HANDLE.test(raw.handle) ? raw.handle : undefined
+  return {
+    listingId: raw.listingId,
+    version: raw.version,
+    ...(handle ? { handle } : {}),
+    ...(raw.official === true ? { official: true } : {}),
+  }
+}
+
+/** Validates and exports a portable theme entry (catalog reference, format 1 file, or format 2 package). */
+export function sanitizeThemeItem(
+  input: LocalThemeInput,
+): Exclude<PortableThemeItem, { kind: 'tweak' }> | null {
   if (input.pluginId) return null
   if (!THEME_ID.test(input.id) || input.id === BUILTIN_THEME_ID) return null
-  if (input.catalogVersion && !input.rawJson && !input.theme) {
-    return { kind: 'catalog', id: input.id, catalogVersion: input.catalogVersion }
+  if (input.catalogVersion && !input.rawJson && !input.theme && !input.packageFiles?.length) {
+    const version = themeField('version', input.catalogVersion)
+    if (version === null) return null
+    return { kind: 'catalog', id: input.id, catalogVersion: version }
   }
-  const rawSource =
-    input.rawJson ??
-    (input.theme ? JSON.stringify({ kettuTheme: THEME_FORMAT, ...input.theme }) : null)
+  const marketplace = sanitizeMarketplaceSource(input.marketplace)
+  if (input.packageFiles && input.packageFiles.length > 0) {
+    if (input.packageFiles.length > THEME_PACKAGE_MAX_FILES) return null
+    let totalBytes = 0
+    const files: ThemePackageFile[] = []
+    for (const file of input.packageFiles) {
+      if (typeof file.path !== 'string' || typeof file.dataBase64 !== 'string') return null
+      const estimated = Math.floor((file.dataBase64.length * 3) / 4)
+      if (totalBytes + estimated > THEME_PACKAGE_MAX_BYTES + 4) return null
+      const data = Buffer.from(file.dataBase64, 'base64')
+      totalBytes += data.byteLength
+      if (totalBytes > THEME_PACKAGE_MAX_BYTES) return null
+      files.push({ path: file.path, data })
+    }
+    const checked = validateThemePackage(files)
+    if (!checked.ok) return null
+    return {
+      kind: 'custom',
+      id: input.id,
+      theme: checked.pkg.theme,
+      packageFiles: checked.pkg.files.map((f) => ({
+        path: f.path,
+        dataBase64: Buffer.from(f.data).toString('base64'),
+      })),
+      ...(marketplace ? { marketplace } : {}),
+    }
+  }
+  const rawSource = input.rawJson ?? (input.theme ? serializeThemeManifest(input.theme) : null)
   if (!rawSource) return null
   const parsed = parseThemeFile(rawSource)
-  if (!parsed.ok) return null
-  return { kind: 'custom', id: input.id, theme: parsed.theme }
+  if (!parsed.ok || parsed.assetRefs.length > 0) return null
+  return {
+    kind: 'custom',
+    id: input.id,
+    theme: parsed.theme,
+    ...(marketplace ? { marketplace } : {}),
+  }
+}
+
+function stripDroppedAssetsFromBackgrounds(
+  backgrounds: ThemeBackgroundsTweak | undefined,
+  dropped: ReadonlySet<string>,
+): ThemeBackgroundsTweak | undefined {
+  if (!backgrounds) return undefined
+  const out: ThemeBackgroundsTweak = {}
+  for (const [region, patch] of Object.entries(backgrounds)) {
+    if (patch === null) {
+      out[region as keyof ThemeBackgroundsTweak] = null
+      continue
+    }
+    if (!patch) continue
+    if (patch.src && dropped.has(patch.src)) continue
+    out[region as keyof ThemeBackgroundsTweak] = { ...patch }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function stripDroppedAssetsFromIcons(
+  icons: ThemeIconsTweak | undefined,
+  dropped: ReadonlySet<string>,
+): ThemeIconsTweak | undefined {
+  if (!icons) return undefined
+  const out: ThemeIconsTweak = {}
+  if (icons.app !== undefined && (icons.app === null || !dropped.has(icons.app))) {
+    out.app = icons.app
+  }
+  if (icons.tray !== undefined && (icons.tray === null || !dropped.has(icons.tray))) {
+    out.tray = icons.tray
+  }
+  for (const group of ['ui', 'files', 'folders'] as const) {
+    const map = icons[group]
+    if (!map) continue
+    const next: Record<string, string | null> = {}
+    for (const [k, v] of Object.entries(map)) {
+      if (v === null || !dropped.has(v)) next[k] = v
+    }
+    if (Object.keys(next).length > 0) out[group] = next
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function stripDroppedTweakAssets(tweak: ThemeTweak, dropped: ReadonlySet<string>): ThemeTweak {
+  if (dropped.size === 0) return tweak
+  const copy = cloneJson(tweak)
+  if (copy.fonts?.faces) {
+    const removedFamilies = new Set<string>()
+    copy.fonts.faces = copy.fonts.faces.filter((face) => {
+      if (!dropped.has(face.src)) return true
+      removedFamilies.add(face.family)
+      return false
+    })
+    if (copy.fonts.faces.length === 0) delete copy.fonts.faces
+    for (const role of ['ui', 'prose', 'code', 'heading'] as const) {
+      const val = copy.fonts[role]
+      if (val && removedFamilies.has(val)) delete copy.fonts[role]
+    }
+  }
+  copy.backgrounds = stripDroppedAssetsFromBackgrounds(copy.backgrounds, dropped)
+  copy.icons = stripDroppedAssetsFromIcons(copy.icons, dropped)
+  if (copy.sounds) {
+    for (const [scenario, val] of Object.entries(copy.sounds)) {
+      if (typeof val === 'string' && dropped.has(val)) {
+        delete copy.sounds[scenario as keyof typeof copy.sounds]
+      }
+    }
+  }
+  for (const mode of ['light', 'dark'] as const) {
+    const variant = copy[mode]
+    if (!variant) continue
+    if (typeof variant.code === 'string' && dropped.has(variant.code)) {
+      delete variant.code
+    }
+    variant.backgrounds = stripDroppedAssetsFromBackgrounds(variant.backgrounds, dropped)
+    variant.icons = stripDroppedAssetsFromIcons(variant.icons, dropped)
+  }
+  return pruneEmptyThemeTweak(copy)
+}
+
+/** Validates and exports a portable per-theme tweak entry, gracefully bounding oversized assets. */
+export function sanitizeThemeTweakItem(
+  input: LocalThemeTweakInput,
+  options: { maxBytes?: number; warnings?: string[] } = {},
+): Extract<PortableThemeItem, { kind: 'tweak' }> | null {
+  if (!THEME_ID.test(input.themeId)) return null
+  if (!isRecord(input.tweak)) return null
+
+  const maxBytes = Math.min(THEME_PACKAGE_MAX_BYTES, options.maxBytes ?? MAX_THEME_TWEAK_SYNC_BYTES)
+  const rawCss =
+    typeof input.cssText === 'string' && input.cssText.trim().length > 0 ? input.cssText : undefined
+  const baseTextBytes =
+    Buffer.byteLength(JSON.stringify(input.tweak), 'utf8') +
+    (rawCss ? Buffer.byteLength(rawCss, 'utf8') : 0)
+  if (baseTextBytes > maxBytes) {
+    options.warnings?.push(`Skipped oversized theme tweak for ${input.themeId}`)
+    return null
+  }
+
+  let totalBytes = baseTextBytes
+  const keptAssets: PortableThemePackageFile[] = []
+  const tweakAssetsMap = new Map<string, ThemeAssetKind>()
+  const droppedAssets = new Set<string>()
+  const rawAssets = Array.isArray(input.assets) ? input.assets : []
+
+  for (const file of rawAssets) {
+    if (!file || typeof file.path !== 'string' || typeof file.dataBase64 !== 'string') return null
+    if (!isThemeTweakAssetPath(file.path)) return null
+    if (keptAssets.length >= THEME_PACKAGE_MAX_FILES - 2) {
+      droppedAssets.add(file.path)
+      options.warnings?.push(`Skipped theme tweak asset over file limit: ${file.path}`)
+      continue
+    }
+    const estimated = Math.floor((file.dataBase64.length * 3) / 4)
+    if (totalBytes + estimated > maxBytes + 4) {
+      droppedAssets.add(file.path)
+      options.warnings?.push(
+        `Skipped oversized theme tweak asset for ${input.themeId}: ${file.path}`,
+      )
+      continue
+    }
+    const data = Buffer.from(file.dataBase64, 'base64')
+    if (totalBytes + data.byteLength > maxBytes) {
+      droppedAssets.add(file.path)
+      options.warnings?.push(
+        `Skipped oversized theme tweak asset for ${input.themeId}: ${file.path}`,
+      )
+      continue
+    }
+    const checkedAsset = validateThemeAssetBytes(file.path, data)
+    if (!checkedAsset.ok) return null
+    totalBytes += data.byteLength
+    tweakAssetsMap.set(file.path, checkedAsset.kind)
+    keptAssets.push({ path: file.path, dataBase64: data.toString('base64') })
+  }
+
+  const candidateTweak = stripDroppedTweakAssets(input.tweak, droppedAssets)
+  let candidateCss = rawCss
+  if (candidateCss && droppedAssets.size > 0) {
+    const cssRefs = collectTweakAssetRefs({ version: 1 }, candidateCss)
+    if ([...cssRefs].some((asset) => droppedAssets.has(asset))) {
+      options.warnings?.push(
+        `Skipped tweak CSS for ${input.themeId} because it references an oversized asset`,
+      )
+      candidateCss = undefined
+    }
+  }
+
+  const checked = validateThemeTweak(candidateTweak, {
+    file: 'tweak.json',
+    ...(input.themeId === BUILTIN_THEME_ID
+      ? { availableAssets: tweakAssetsMap }
+      : { tweakAssets: tweakAssetsMap }),
+    cssText: candidateCss ?? null,
+  })
+  if (!checked.ok) return null
+
+  const cleanCss = candidateCss && candidateCss.trim().length > 0 ? candidateCss : undefined
+  if (isEmptyThemeTweak(checked.tweak) && !cleanCss) return null
+
+  // Keep only tweak assets actually referenced by the sanitized tweak or CSS.
+  const referenced = collectTweakAssetRefs(checked.tweak, cleanCss)
+  const finalAssets = keptAssets.filter((file) => referenced.has(file.path))
+
+  return {
+    kind: 'tweak',
+    themeId: input.themeId,
+    tweak: checked.tweak,
+    ...(cleanCss ? { cssText: cleanCss } : {}),
+    ...(finalAssets.length > 0 ? { assets: finalAssets } : {}),
+  }
 }
 
 function normalizeSafeRelativePath(rawPath: string): string | null {
@@ -1021,6 +1444,7 @@ export function sanitizeBotPersona(input: LocalBotPersonaInput): PortableBotPers
     ...(bot.chatLevel !== undefined ? { chatLevel: bot.chatLevel } : {}),
     ...(bot.notify !== undefined ? { notify: cloneJson(bot.notify) } : {}),
     ...(bot.collab !== undefined ? { collab: cloneJson(bot.collab) } : {}),
+    ...(bot.showWorkInProjects === true ? { showWorkInProjects: true } : {}),
   }
 }
 
@@ -1084,7 +1508,7 @@ export function sanitizeSshBookmark(server: ManagedSshServer): PortableSshBookma
 /** 导出模型服务商结构（仅在用户显式开启可选开关时调用；仅保留端点/模型/价格，绝不携带 API Key）。 */
 export function sanitizeModelProviderStructure(provider: ModelProvider): PortableModelProviderItem {
   const endpoints: ProviderEndpoints = {}
-  for (const protocol of ['anthropic', 'chat', 'responses'] as const) {
+  for (const protocol of PROVIDER_PROTOCOLS) {
     const raw = provider.endpoints[protocol]
     if (typeof raw === 'string' && raw.trim()) {
       endpoints[protocol] = sanitizeUrlSecrets(raw).url
@@ -1160,6 +1584,57 @@ export function scanForSensitiveLeaks(payload: unknown, basePath = '$'): string[
   return findings
 }
 
+const ALLOWED_SECRET_VAULT_KINDS = new Set([
+  'provider_key',
+  'mcp_values',
+  'mcp_oauth',
+  'agent_env',
+  'plugin_secret',
+  'bot_webhook_secret',
+  'bot_channel_secret',
+  'ssh_secret',
+  'own_relay_key',
+  'cloudflare_token',
+])
+
+const FORBIDDEN_VAULT_KEYS = new Set([
+  'hostidentitykey',
+  'host_identity_key',
+  'deviceprivatekey',
+  'device_private_key',
+  'noiseprivatekey',
+  'noise_private_key',
+  'ed25519privatekey',
+  'x25519privatekey',
+  'backupkey',
+  'backup_key',
+  'masterkey',
+  'master_key',
+  'kettuaccesstoken',
+  'ketturefreshtoken',
+])
+
+/** 校验 `secrets` 域单条 E2EE 凭据库载荷合法，严禁混入主机/设备身份私钥或同步主密钥。 */
+export function assertSafeSecretsVaultItem(payload: unknown, context = 'secrets item'): void {
+  if (!isRecord(payload)) {
+    throw new Error(`Refusing to serialize ${context}: vault item must be an object`)
+  }
+  const kind = payload.kind
+  if (typeof kind !== 'string' || !ALLOWED_SECRET_VAULT_KINDS.has(kind)) {
+    throw new Error(`Refusing to serialize ${context}: unsupported vault kind "${String(kind)}"`)
+  }
+  const visit = (node: unknown, path: string): void => {
+    if (!isRecord(node)) return
+    for (const [k, v] of Object.entries(node)) {
+      if (FORBIDDEN_VAULT_KEYS.has(k.toLowerCase())) {
+        throw new Error(`Refusing to serialize ${context}: forbidden identity key at ${path}.${k}`)
+      }
+      if (isRecord(v)) visit(v, `${path}.${k}`)
+    }
+  }
+  visit(payload, '$')
+}
+
 /** 断言待加密载荷零敏感泄漏；若检出红线内容立即阻断序列化。 */
 export function assertNoSensitiveLeak(payload: unknown, context = 'sync payload'): void {
   const leaks = scanForSensitiveLeaks(payload)
@@ -1196,6 +1671,17 @@ export function exportPortableWorkspace(
       continue
     }
     themes[clean.id] = clean
+  }
+  for (const tweak of input.themeTweaks ?? []) {
+    const clean = sanitizeThemeTweakItem(tweak, {
+      maxBytes: options.maxThemeTweakBytes,
+      warnings,
+    })
+    if (!clean) {
+      warnings.push(`Skipped invalid or empty theme tweak: ${tweak.themeId}`)
+      continue
+    }
+    themes[`${THEME_TWEAK_SYNC_PREFIX}${clean.themeId}`] = clean
   }
 
   // 3. skills 域
@@ -1334,9 +1820,142 @@ export function exportPortableWorkspace(
     }
   }
 
+  // 9. memory 域（Global / Project / Bot 三层跨机记忆）
+  const memory: Record<string, PortableMemoryItem> = {}
+  for (const entry of input.memories ?? []) {
+    if (!entry || typeof entry.id !== 'string' || !entry.id.trim()) continue
+    const itemId =
+      entry.layer === 'global'
+        ? `global:${entry.id}`
+        : entry.layer === 'project'
+          ? `project:${entry.projectKey || 'default'}:${entry.id}`
+          : `bot:${entry.botId || 'default'}:${entry.id}`
+    memory[itemId] = cloneJson(entry)
+  }
+
+  // 10. secrets 域（E2EE 凭据库，由独立 HKDF 子密钥加密，绝不含主机/设备身份私钥）
+  const secrets: Record<string, PortableSecretItem> = {}
+  if (input.secretsVault) {
+    const vault = input.secretsVault
+    for (const [providerId, apiKey] of Object.entries(vault.providerKeys ?? {})) {
+      if (providerId && apiKey) {
+        secrets[`provider-key:${providerId}`] = { kind: 'provider_key', providerId, apiKey }
+      }
+    }
+    for (const [serverId, values] of Object.entries(vault.mcpValues ?? {})) {
+      if (serverId && Object.keys(values).length > 0) {
+        secrets[`mcp-values:${serverId}`] = {
+          kind: 'mcp_values',
+          serverId,
+          values: { ...values },
+        }
+      }
+    }
+    for (const [serverId, state] of Object.entries(vault.mcpOauth ?? {})) {
+      if (serverId && state) {
+        secrets[`mcp-oauth:${serverId}`] = { kind: 'mcp_oauth', serverId, state }
+      }
+    }
+    for (const [agentId, env] of Object.entries(vault.agentEnv ?? {})) {
+      if (agentId && Object.keys(env).length > 0) {
+        secrets[`agent-env:${agentId}`] = { kind: 'agent_env', agentId, env: { ...env } }
+      }
+    }
+    for (const [pluginId, values] of Object.entries(vault.pluginSecrets ?? {})) {
+      if (pluginId && Object.keys(values).length > 0) {
+        secrets[`plugin-secret:${pluginId}`] = {
+          kind: 'plugin_secret',
+          pluginId,
+          values: { ...values },
+        }
+      }
+    }
+    for (const [entryId, secret] of Object.entries(vault.botWebhookSecrets ?? {})) {
+      if (entryId && secret) {
+        secrets[`bot-webhook-secret:${entryId}`] = {
+          kind: 'bot_webhook_secret',
+          entryId,
+          secret,
+        }
+      }
+    }
+    for (const [connectionId, values] of Object.entries(vault.botChannelSecrets ?? {})) {
+      if (connectionId && Object.keys(values).length > 0) {
+        secrets[`bot-channel-secret:${connectionId}`] = {
+          kind: 'bot_channel_secret',
+          connectionId,
+          values: { ...values },
+        }
+      }
+    }
+    for (const [credentialId, secret] of Object.entries(vault.sshSecrets ?? {})) {
+      if (credentialId && (secret.privateKey || secret.passphrase || secret.password)) {
+        secrets[`ssh-secret:${credentialId}`] = {
+          kind: 'ssh_secret',
+          credentialId,
+          secret: { ...secret },
+        }
+      }
+    }
+    if (vault.ownRelayKey) {
+      secrets['service:own-relay-key'] = { kind: 'own_relay_key', accessKey: vault.ownRelayKey }
+    }
+    if (vault.cloudflareToken) {
+      secrets['service:cloudflare-token'] = {
+        kind: 'cloudflare_token',
+        apiToken: vault.cloudflareToken,
+      }
+    }
+  }
+
+  // 11. hosts-network 域（SSH 书签、中继偏好与主机别名，不含任何私钥）
+  const hostsNetwork: Record<string, PortableHostsNetworkItem> = {}
+  for (const server of input.hostsNetwork?.sshBookmarks ?? []) {
+    const clean = sanitizeSshBookmark(server)
+    if (clean) hostsNetwork[`ssh-bookmark:${clean.id}`] = clean
+  }
+  if (input.hostsNetwork?.relayPrefs) {
+    hostsNetwork['relay-prefs:default'] = {
+      kind: 'relay_prefs',
+      ...cloneJson(input.hostsNetwork.relayPrefs),
+    }
+  }
+  for (const alias of input.hostsNetwork?.hostAliases ?? []) {
+    if (!alias.hostId) continue
+    hostsNetwork[`host-alias:${alias.hostId}`] = {
+      kind: 'host_alias',
+      hostId: alias.hostId,
+      ...(alias.displayName !== undefined ? { displayName: alias.displayName } : {}),
+      ...(alias.relayRoute !== undefined ? { relayRoute: alias.relayRoute } : {}),
+    }
+  }
+
+  // 12. tasks-board 域（跨机项目元数据、脚本、图标与置顶顺序）
+  const tasksBoard: Record<string, PortableTasksBoardItem> = {}
+  for (const meta of input.tasksBoard ?? []) {
+    if (!meta.key) continue
+    tasksBoard[`project:${meta.key}`] = cloneJson(meta)
+  }
+
+  // 13. client-prefs 域（跨端轻量 UI 偏好，供 Web/移动端单对象快速解密读取）
+  const clientPrefs: Record<string, PortableClientPrefsItem> = {}
+  const clientPrefFields: Record<string, unknown> = {}
+  for (const key of CLIENT_PREFS_KEYS) {
+    if (Object.hasOwn(settings, key)) {
+      clientPrefFields[key] = settings[key]
+    }
+  }
+  if (Object.keys(clientPrefFields).length > 0) {
+    clientPrefs['prefs:default'] = { kind: 'client_prefs', fields: clientPrefFields }
+  }
+
   const unavailableScopes =
     input.unavailableScopes && input.unavailableScopes.length > 0
       ? [...new Set(input.unavailableScopes)]
+      : undefined
+  const failedThemeIds =
+    input.failedThemeIds && input.failedThemeIds.length > 0
+      ? [...new Set(input.failedThemeIds.filter((id) => THEME_ID.test(id)))]
       : undefined
 
   const bundle: ExportedSyncItems = {
@@ -1348,12 +1967,18 @@ export function exportPortableWorkspace(
     'commands-roles': commandsRoles,
     plugins,
     optional,
+    memory,
+    secrets,
+    'hosts-network': hostsNetwork,
+    'tasks-board': tasksBoard,
+    'client-prefs': clientPrefs,
     warnings,
     ...(unavailableScopes ? { unavailableScopes } : {}),
+    ...(failedThemeIds && failedThemeIds.length > 0 ? { failedThemeIds } : {}),
   }
 
-  // 第二道纵深安全防线：断言导出结果中不存在任何敏感泄漏
-  const domainPayloads: Record<ConfigSyncDomain, unknown> = {
+  // 第二道纵深安全防线：断言非凭据域零敏感泄漏，并对 secrets 域执行身份私钥隔离检查
+  const nonSecretPayloads: Record<Exclude<ConfigSyncDomain, 'secrets' | 'memory'>, unknown> = {
     settings: bundle.settings,
     themes: bundle.themes,
     skills: bundle.skills,
@@ -1362,8 +1987,15 @@ export function exportPortableWorkspace(
     'commands-roles': bundle['commands-roles'],
     plugins: bundle.plugins,
     optional: bundle.optional,
+    'hosts-network': bundle['hosts-network'],
+    'tasks-board': bundle['tasks-board'],
+    'client-prefs': bundle['client-prefs'],
   }
-  assertNoSensitiveLeak(domainPayloads, 'exported sync bundle')
+  assertNoSensitiveLeak(nonSecretPayloads, 'exported sync bundle')
+  assertNoSensitiveLeak(bundle.memory, 'exported memory items')
+  for (const [itemId, item] of Object.entries(bundle.secrets)) {
+    assertSafeSecretsVaultItem(item, `secrets/${itemId}`)
+  }
 
   return bundle
 }

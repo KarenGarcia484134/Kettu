@@ -4,25 +4,29 @@
 
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentAccount } from '@shared/agent-host'
-import { WORKFLOW_CARD_TOOLS, workflowToolOfTitle } from '@shared/mcp-call'
-import type {
-  ConfigOption,
-  ContentRef,
-  EntryChanges,
-  Patch,
-  PendingPermission,
-  PermissionKind,
-  PlanItem,
-  SlashCommand,
-  ThreadEntry,
-  TokenTotals,
-  ToolContent,
-  ToolEntry,
-  ToolKind,
-  UserContent,
+import { compactDiffItem } from '@shared/diff-hunks'
+import { WORKFLOW_CARD_TOOLS, workflowToolOfCall } from '@shared/mcp-call'
+import {
+  isToolContent,
+  type ConfigOption,
+  type ContentRef,
+  type DiffContent,
+  type EntryChanges,
+  type Patch,
+  type PendingPermission,
+  type PermissionKind,
+  type PlanItem,
+  type SlashCommand,
+  type ThreadEntry,
+  type TokenTotals,
+  type ToolContent,
+  type ToolEntry,
+  type ToolKind,
+  type UserContent,
 } from '@shared/thread'
 import type { ModelTokens } from '../connection'
 import { currentLocale, t } from '../i18n'
+import { parseAutoReview } from './agy-auto-review'
 import {
   appendContent,
   attachmentCount,
@@ -37,6 +41,8 @@ import {
   addEntry,
   closeThoughts,
   commandDescription,
+  compactionEntryId,
+  findMessageEntryId,
   firstUserMessage,
   isPreambleSummaryTitle,
   lastEntry,
@@ -45,10 +51,12 @@ import {
   rateLimitEffects,
   rawInputText,
   repeatsFirstMessage,
+  sessionMessageEntryId,
   SYNTHETIC_MODE_ID,
   titleWithoutAhead,
   toLf,
   toolEffects,
+  toolEntryId,
   withoutAhead,
   type MapperContext,
   type MapperEffect,
@@ -240,13 +248,42 @@ export function toolContent(item: acp.ToolCallContent): ToolContent {
       return item.content.type === 'text'
         ? { type: 'markdown', markdown: toLf(item.content.text) }
         : { type: 'ref', ref: contentRef(item.content) }
-    case 'diff':
-      return {
-        type: 'diff',
-        path: item.path,
-        oldText: item.oldText == null ? null : toLf(item.oldText),
-        newText: toLf(item.newText),
+    case 'diff': {
+      const raw = item as acp.ToolCallContent & Partial<DiffContent>
+      const oldText = raw.oldText == null ? null : toLf(raw.oldText)
+      const newText = toLf(raw.newText)
+      const plain: DiffContent = { type: 'diff', path: raw.path, oldText, newText }
+      const hasStructured =
+        raw.oldStart !== undefined ||
+        raw.newStart !== undefined ||
+        raw.atStart !== undefined ||
+        raw.atEnd !== undefined ||
+        raw.hunks !== undefined ||
+        raw.oldLineCount !== undefined ||
+        raw.newLineCount !== undefined
+      if (!hasStructured) return plain
+      const hunks = Array.isArray(raw.hunks)
+        ? raw.hunks.map((hunk) =>
+            typeof hunk === 'object' &&
+            hunk !== null &&
+            typeof hunk.oldText === 'string' &&
+            typeof hunk.newText === 'string'
+              ? { ...hunk, oldText: toLf(hunk.oldText), newText: toLf(hunk.newText) }
+              : hunk,
+          )
+        : raw.hunks
+      const candidate: Record<string, unknown> = {
+        ...plain,
+        ...(raw.oldStart !== undefined ? { oldStart: raw.oldStart } : {}),
+        ...(raw.newStart !== undefined ? { newStart: raw.newStart } : {}),
+        ...(raw.atStart !== undefined ? { atStart: raw.atStart } : {}),
+        ...(raw.atEnd !== undefined ? { atEnd: raw.atEnd } : {}),
+        ...(hunks !== undefined ? { hunks } : {}),
+        ...(raw.oldLineCount !== undefined ? { oldLineCount: raw.oldLineCount } : {}),
+        ...(raw.newLineCount !== undefined ? { newLineCount: raw.newLineCount } : {}),
       }
+      return isToolContent(candidate) ? candidate : plain
+    }
     case 'terminal':
       // Cannot occur while the terminal capability is off; shown rather than dropped.
       return {
@@ -331,11 +368,12 @@ function mapMessageChunk(
   kind: 'agent' | 'thought',
   chunk: acp.ContentChunk,
 ): void {
-  const byId = messageEntryId(ctx, kind, chunk.messageId)
   // During a live turn, never append across tool/user boundaries or to an already-finalized reply
   // (e.g. after pausing to wait for background tasks); merge only within the active message run.
-  const targetId = byId ?? findContiguousMessageEntry(ctx, kind)?.id ?? null
-  const existing = targetId ? ctx.thread.byId[targetId] : undefined
+  const existingId = chunk.messageId
+    ? findMessageEntryId(ctx, kind, chunk.messageId)
+    : (findContiguousMessageEntry(ctx, kind)?.id ?? null)
+  const existing = existingId ? ctx.thread.byId[existingId] : undefined
   const isText = chunk.content.type === 'text'
   const text = chunk.content.type === 'text' ? chunk.content.text : ''
 
@@ -377,8 +415,16 @@ function mapMessageChunk(
   // Drop leading whitespace-only text chunks (e.g. bare "\n" between agy tool steps) so they do
   // not materialize blank bubbles or prematurely close an active thought block.
   if (isText && text.trim() === '') return
+  if (kind === 'thought' && !isText) {
+    out.effects.push({
+      kind: 'ignored',
+      variant: 'agent_thought_chunk',
+      detail: `${chunk.content.type} content in a thought`,
+    })
+    return
+  }
 
-  const id = targetId ?? ctx.nextId()
+  const id = messageEntryId(ctx, kind, chunk.messageId) ?? ctx.nextId()
   const streaming = !ctx.replaying
   if (kind === 'agent') {
     addEntry(ctx, out, {
@@ -390,14 +436,6 @@ function mapMessageChunk(
       ...(streaming ? { at: ctx.now } : {}),
     })
   } else {
-    if (!isText) {
-      out.effects.push({
-        kind: 'ignored',
-        variant: 'agent_thought_chunk',
-        detail: `${chunk.content.type} content in a thought`,
-      })
-      return
-    }
     addEntry(ctx, out, { kind: 'thought', id, markdown: text, streaming })
     if (streaming) {
       ctx.scope.thoughts.set(id, ctx.now)
@@ -409,10 +447,10 @@ function mapMessageChunk(
 function mapUserChunk(ctx: MapperContext, out: Output, chunk: acp.ContentChunk): void {
   // In a live turn the host already added the user entry when it sent the prompt.
   if (!ctx.replaying) return
-  const byId = messageEntryId(ctx, 'user', chunk.messageId)
+  const existingId = findMessageEntryId(ctx, 'user', chunk.messageId)
   const last = lastEntry(ctx.thread)
-  const target = byId
-    ? ctx.thread.byId[byId]
+  const target = existingId
+    ? ctx.thread.byId[existingId]
     : last?.kind === 'user' && !chunk.messageId
       ? last
       : undefined
@@ -447,7 +485,7 @@ function mapUserChunk(ctx: MapperContext, out: Output, chunk: acp.ContentChunk):
   }
   // Each replayed user message starts a turn, which scopes "current" plans.
   ctx.scope.planId = null
-  const id = byId ?? ctx.nextId()
+  const id = messageEntryId(ctx, 'user', chunk.messageId) ?? ctx.nextId()
   const parts =
     content.type === 'text'
       ? parseReplayedText(content.text, id, [], out)
@@ -482,15 +520,28 @@ function startsBackgroundWork(update: acp.ToolCallUpdate): boolean {
 function acpWorkflowStructured(
   title: string | undefined,
   rawOutput: unknown,
+  rawInput?: unknown,
 ): Record<string, unknown> | undefined {
   if (!title || rawOutput == null) return undefined
-  const cardTool = workflowToolOfTitle(title)
+  const cardTool = workflowToolOfCall(title, rawInput)
   if (!cardTool) return undefined
   const toolName = WORKFLOW_CARD_TOOLS[cardTool]
-  const raw =
-    typeof rawOutput === 'object' && rawOutput !== null && !Array.isArray(rawOutput)
-      ? (rawOutput as Record<string, unknown>)
-      : null
+  let raw: Record<string, unknown> | null = null
+  if (typeof rawOutput === 'object' && rawOutput !== null && !Array.isArray(rawOutput)) {
+    raw = rawOutput as Record<string, unknown>
+  } else if (typeof rawOutput === 'string') {
+    const trimmed = rawOutput.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          raw = parsed as Record<string, unknown>
+        }
+      } catch {
+        // 忽略非 JSON 文本输出。
+      }
+    }
+  }
   if (raw && 'structuredContent' in raw && raw.structuredContent !== undefined) {
     return workflowToolStructured(toolName, raw.structuredContent)
   }
@@ -513,27 +564,42 @@ function mapToolCall(
   update: acp.ToolCallUpdate,
   question?: string,
 ): string {
-  const id = `t:${update.toolCallId}`
+  const id = toolEntryId(ctx, update.toolCallId)
   const existing = ctx.thread.byId[id]
   const changes: Partial<Omit<ToolEntry, 'kind' | 'id'>> = {}
   if (update.title != null) changes.title = update.title
   if (update.kind != null) changes.toolKind = toolKind(update.kind)
   if (update.status != null) changes.status = update.status
-  if (update.content != null) changes.content = update.content.map(toolContent)
+  if (update.content != null) {
+    const effectiveToolKind =
+      changes.toolKind ?? (existing?.kind === 'tool' ? existing.toolKind : undefined)
+    changes.content = update.content.map((item) => {
+      const mapped = toolContent(item)
+      return mapped.type === 'diff'
+        ? compactDiffItem(mapped, { toolKind: effectiveToolKind })
+        : mapped
+    })
+  }
   if (update.locations != null) changes.locations = toolLocations(update.locations)
   const raw = rawInputText(update.rawInput)
   if (raw !== undefined) changes.rawInput = raw
   const description = commandDescription(update.rawInput)
   if (description !== undefined) changes.description = description
+  const autoReview = parseAutoReview(update._meta)
+  if (autoReview) changes.autoReview = autoReview
   if (question !== undefined) changes.question = question
   const effectiveTitle = changes.title ?? (existing?.kind === 'tool' ? existing.title : undefined)
   const effectiveStatus =
     changes.status ?? (existing?.kind === 'tool' ? existing.status : undefined)
+  const effectiveRawInput =
+    update.rawInput ??
+    changes.rawInput ??
+    (existing?.kind === 'tool' ? existing.rawInput : undefined)
   if (
     (effectiveStatus === 'completed' || effectiveStatus === 'failed') &&
     update.rawOutput != null
   ) {
-    const own = acpWorkflowStructured(effectiveTitle, update.rawOutput)
+    const own = acpWorkflowStructured(effectiveTitle, update.rawOutput, effectiveRawInput)
     if (own) changes.structured = own
   }
   if (!ctx.replaying && startsBackgroundWork(update)) out.effects.push({ kind: 'background' })
@@ -557,6 +623,7 @@ function mapToolCall(
     permissionResult: null,
     ...(raw !== undefined ? { rawInput: raw } : {}),
     ...(description !== undefined ? { description } : {}),
+    ...(autoReview ? { autoReview } : {}),
     ...(question !== undefined ? { question } : {}),
     ...(changes.structured ? { structured: changes.structured } : {}),
   }
@@ -942,7 +1009,7 @@ const COMPACTION_STATUSES: ReadonlySet<string> = new Set([
   'cancelled',
 ])
 function mapCompaction(ctx: MapperContext, out: Output, update: acp.CompactionUpdate): void {
-  const id = `c:${update.compactionId}`
+  const id = compactionEntryId(ctx, update.compactionId)
   const existing = ctx.thread.byId[id]
   const known = COMPACTION_STATUSES.has(update.status)
   const summary = update.summary != null ? blocksText(update.summary) : null
@@ -1002,7 +1069,7 @@ function mapSessionMessage(
   },
   chunk: acp.ContentBlock | null,
 ): void {
-  const id = `sm:${update.messageId}`
+  const id = sessionMessageEntryId(ctx, update.messageId)
   const existing = ctx.thread.byId[id]
   const sender = update.senderSessionId ? ctx.sessionIdFor(update.senderSessionId) : undefined
   if (existing?.kind === 'session_message') {
@@ -1160,7 +1227,7 @@ export function mapSessionUpdate(
       mapCompaction(ctx, out, update)
       break
     case 'compaction_summary_chunk': {
-      const id = `c:${update.compactionId}`
+      const id = compactionEntryId(ctx, update.compactionId)
       const text = update.content.type === 'text' ? update.content.text : ''
       if (ctx.thread.byId[id]?.kind === 'compaction') {
         if (text !== '') out.patches.push({ op: 'entry.appendText', id, text })

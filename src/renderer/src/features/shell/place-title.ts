@@ -59,6 +59,10 @@ export function placeTitle(place: HistoryPlace): string {
       return useTasksStore.getState().summaries[place.taskId]?.title ?? t('history.places.task')
     case 'workflow-editor':
       return place.workflowId ?? i18n.t('session:newSession.workflow.label')
+    case 'remote-desktop':
+      return place.hostName
+        ? `${i18n.t('remoteDesktop:title')} · ${place.hostName}`
+        : i18n.t('remoteDesktop:title')
     case 'artifact': {
       const { list, deleted } = useArtifactsStore.getState()
       const found = [...(list ?? []), ...(deleted ?? [])].find((a) => a.id === place.id)
@@ -111,6 +115,10 @@ function sectionName(section: SettingsPlace['section']): string {
 /** The name of the item a Settings page shows, where the stores know it. */
 function itemName({ section, item }: SettingsPlace): string | null {
   if (!item) return null
+  // A part gathered into a section names its items `part:item` there.
+  const at = item.indexOf(':')
+  const part = at > 0 ? item.slice(0, at) : null
+  const own = at > 0 ? item.slice(at + 1) : item
   switch (section) {
     case 'agents':
       return agentName(item as AgentId)
@@ -118,10 +126,10 @@ function itemName({ section, item }: SettingsPlace): string | null {
       return AGENT_NAMES[item as HarnessId] ?? null
     case 'providers':
       return providerName(item)
-    case 'hosts':
-      return otherHosts(useHostsStore.getState()).find((host) => host.id === item)?.name ?? null
     case 'remote':
-      return useRemoteStore.getState().status?.devices.find((d) => d.id === item)?.name ?? null
+      return part === 'hosts'
+        ? (otherHosts(useHostsStore.getState()).find((host) => host.id === own)?.name ?? null)
+        : (useRemoteStore.getState().status?.devices.find((d) => d.id === item)?.name ?? null)
     default:
       return null
   }

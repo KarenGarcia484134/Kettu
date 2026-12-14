@@ -1,15 +1,42 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
+import {
+  Alert02Icon,
+  ArrowTurnDownIcon,
   Cancel01Icon,
   Copy01Icon,
   Delete02Icon,
+  Download04Icon,
   File01Icon,
+  Image01Icon,
+  LeftToRightListNumberIcon,
+  PencilEdit02Icon,
   QuoteDownIcon,
   Search01Icon,
 } from '@hugeicons/core-free-icons'
+import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import type { AgentId, SideChatEntry, SideChatSaw, SideChatView } from '@shared/thread'
-import type { SideChatAgent } from '@shared/agent-host'
+import { PROMPT_BYTES, SIDE_IMAGE_LIMIT, sentBytes } from '@shared/attachments'
+import type {
+  AgentId,
+  ConfigOption,
+  SideChatEntry,
+  SideChatImage,
+  SideChatQueuedItem,
+  SideChatSaw,
+  SideChatView,
+} from '@shared/thread'
+import type { SideChatAgent, SideChatImageInput } from '@shared/agent-host'
 import { emitAppEvent } from '@renderer/app/events'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
@@ -20,30 +47,64 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@renderer/components/ui/select'
+import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { toast } from '@renderer/components/ui/toast'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { GitHostContext } from '@renderer/features/git/gh-reference-data'
 import { Markdown } from '@renderer/features/session/markdown'
-import { SendButton } from '@renderer/features/session/composer/send-button'
+import { pastedImages } from '@renderer/features/session/composer/attachments'
+import { QueueButton, SendButton } from '@renderer/features/session/composer/send-button'
+import { useStoredImage } from '@renderer/features/session/media/stored-image'
+import { isQueueSendNowShortcut } from '@renderer/features/session/queue-send'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { PaneBody, PaneContext, PaneIcon, PanelButton } from '@renderer/features/shell/panel-button'
+import { bytes } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
-import { formatShortcut, isMod } from '@renderer/lib/platform'
-import { agentName } from '@renderer/stores/agents'
+import { formatShortcut, isMac, isMod } from '@renderer/lib/platform'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
+import {
+  loadAgentOptions,
+  optionsLoaded,
+  optionsOn,
+  readHostAgentOptions,
+  useAgentOptionsStore,
+} from '@renderer/stores/agent-options'
+import { agentName, agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { askSide, setSideDraft, useSideChatStore } from '@renderer/stores/side-chat'
+import {
+  askSide,
+  attachSideImages,
+  FOLLOW_SESSION_OVERRIDE,
+  removeSideImage,
+  restoreSideImages,
+  setSideDraft,
+  sideImageInputs,
+  steerSide,
+  storedImageInputs,
+  unqueueSide,
+  useSideChatStore,
+  type SideDraft,
+  type SideDraftImage,
+} from '@renderer/stores/side-chat'
 import { useThreadsStore } from '@renderer/stores/threads'
+import { openViewer } from '@renderer/stores/viewer'
+import { SideChatControls } from './side-chat-controls'
+import { sideModelLabel, sideOverridesDifferFromSession } from './side-chat-options'
 import './side-chat.css'
 
-const NO_DRAFT = { text: '', quote: null }
+const NO_DRAFT: SideDraft = { text: '', quote: null, images: [] }
+const NO_CONFIG: readonly ConfigOption[] = []
 // An answer this close to the bottom keeps the column following it as it grows.
 const FOLLOW_PX = 80
+const carriesFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files')
 
 interface Props {
   sessionId: string
   agentId: AgentId
   hostId: string | null
+  projectPath: string | null
 }
 
 /** What the session's Side chat tab shows in the side panel. */
@@ -51,7 +112,12 @@ export default function SideChatPane({ sessionId }: { sessionId: string }) {
   const summary = useSessionsStore((s) => s.byId[sessionId])
   if (!summary) return null
   return (
-    <SideChat sessionId={sessionId} agentId={summary.agentId} hostId={hostOfSession(summary)} />
+    <SideChat
+      sessionId={sessionId}
+      agentId={summary.agentId}
+      hostId={hostOfSession(summary)}
+      projectPath={summary.projectPath ?? null}
+    />
   )
 }
 
@@ -59,26 +125,111 @@ export default function SideChatPane({ sessionId }: { sessionId: string }) {
  * The session's side chat: questions asked beside the session, answered from its conversation
  * and never part of it. It says how its agent answers and what that costs, since the ways differ.
  */
-function SideChat({ sessionId, agentId, hostId }: Props) {
+function SideChat({ sessionId, agentId, hostId, projectPath }: Props) {
   const { t } = useTranslation('session')
+  const { t: tComposer } = useTranslation('composer')
   const side = useThreadsStore((s) => s.replicas[sessionId]?.state?.session.sideChat ?? null)
+  const sessionConfig = useThreadsStore(
+    (s) => s.replicas[sessionId]?.state?.session.config ?? NO_CONFIG,
+  )
   const draft = useSideChatStore((s) => s.drafts[sessionId] ?? NO_DRAFT)
+  const override = useSideChatStore((s) => s.overrides[sessionId] ?? FOLLOW_SESSION_OVERRIDE)
   const focusAsked = useSideChatStore((s) => s.focus[sessionId] ?? 0)
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
+  const runningSend = useSettingsStore((s) => s.settings.general.runningSend)
+  const sideChatShortcut = useFormattedShortcut('sideChat')
   const input = useRef<HTMLTextAreaElement>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
+  const dragDepth = useRef(0)
+  const [dragOver, setDragOver] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [sending, setSending] = useState(false)
+  const [steeringId, setSteeringId] = useState<string | null>(null)
   // For a session whose agent cannot answer: the one picked here, before the first question.
   const [picked, setPicked] = useState<AgentId | null>(null)
   const [picking, setPicking] = useState(false)
+  const [otherAgents, setOtherAgents] = useState<SideChatAgent[]>([])
+
+  const refreshOtherAgents = useCallback(() => {
+    void host('sessions.sideAgents', { sessionId })
+      .then(({ agents }) => setOtherAgents(agents))
+      .catch(() => {})
+    const state = useAgentOptionsStore.getState()
+    if (!optionsLoaded(state, hostId)) {
+      if (hostId === null) void loadAgentOptions().catch(() => {})
+      else void readHostAgentOptions(hostId).catch(() => {})
+    }
+  }, [sessionId, hostId])
+
+  useEffect(() => {
+    let live = true
+    void host('sessions.sideAgents', { sessionId })
+      .then(({ agents }) => {
+        if (live) setOtherAgents(agents)
+      })
+      .catch(() => {
+        if (live) setOtherAgents([])
+      })
+    const state = useAgentOptionsStore.getState()
+    if (!optionsLoaded(state, hostId)) {
+      if (hostId === null) void loadAgentOptions().catch(() => {})
+      else void readHostAgentOptions(hostId).catch(() => {})
+    }
+    return () => {
+      live = false
+    }
+  }, [sessionId, hostId])
 
   const entries = side?.entries ?? []
+  const queue = side?.queue ?? []
   const answering = entries.some((entry) => entry.status === 'answering')
+  const canSteer = answering && side?.canSteer === true
+  const steerDefault = canSteer && runningSend === 'steer'
+  const primaryKey = sendKey === 'enter' ? 'Enter' : 'Mod+Enter'
+  const secondaryKey = sendKey === 'enter' ? 'Mod+Enter' : 'Mod+Shift+Enter'
+  const queueKey = steerDefault ? secondaryKey : primaryKey
+  const steerKey = steerDefault ? primaryKey : secondaryKey
   const route = side?.route ?? 'none'
   const answerAgent = route === 'none' ? (picked ?? side?.answerAgent ?? null) : null
-  const needsPick = route === 'none' && (side?.answerAgent === null || picking)
+  const needsPick =
+    route === 'none' && (side?.answerAgent === null || picking) && override.agentId === null
   const name = agentName(agentId, hostId)
+  const targetAgent = override.agentId ?? (route === 'none' ? answerAgent : agentId)
+  const targetAgentName = targetAgent ? agentName(targetAgent, hostId) : name
+  const takesImages = useAgentsStore((s) =>
+    targetAgent
+      ? (agentsOn(s, hostId).byId[targetAgent]?.capabilities.prompt?.image ?? null)
+      : null,
+  )
+  const hasText = draft.text.trim() !== ''
+  const hasImages = draft.images.length > 0
+  const hasContent = hasText || hasImages
+  const addingImages = draft.images.some((img) => img.status === 'adding')
+  const failedImages = draft.images.some((img) => img.status === 'failed')
+  const unsupportedImages = hasImages && takesImages === false
+  const draftBytes =
+    new TextEncoder().encode(draft.text).byteLength +
+    (draft.quote ? new TextEncoder().encode(draft.quote).byteLength : 0) +
+    draft.images.reduce(
+      (sum, img) => sum + (img.data ? img.data.length : sentBytes(img.size ?? 0)),
+      0,
+    )
+  const overBytes = hasImages && draftBytes > PROMPT_BYTES
+  const imageBlockMessage = unsupportedImages
+    ? t('sideChat.images.unsupportedHint', { agent: targetAgentName })
+    : failedImages
+      ? tComposer('attachments.removeFailed')
+      : overBytes
+        ? tComposer('attachments.tooLarge')
+        : null
+  const canSubmitDraft =
+    hasContent &&
+    !sending &&
+    !addingImages &&
+    imageBlockMessage === null &&
+    !(needsPick && !answerAgent)
+  const atImageLimit = draft.images.length >= SIDE_IMAGE_LIMIT
 
   useEffect(() => {
     if (focusAsked > 0) input.current?.focus()
@@ -88,6 +239,7 @@ function SideChat({ sessionId, agentId, hostId }: Props) {
   const count = entries.length
   const last = entries[entries.length - 1]
   const lastLength = last?.answer.length ?? 0
+  const lastSteers = last?.steers?.length ?? 0
   // From 0, so the column opens at its newest answer.
   const lastCount = useRef(0)
   useLayoutEffect(() => {
@@ -97,25 +249,211 @@ function SideChat({ sessionId, agentId, hostId }: Props) {
     lastCount.current = count
     const near = box.scrollHeight - box.scrollTop - box.clientHeight < FOLLOW_PX
     if (added || near) box.scrollTop = box.scrollHeight
-  }, [count, lastLength, last?.status])
+  }, [count, lastLength, last?.status, lastSteers])
 
-  const ask = (question: string, quote: string | null) => {
-    if (sending || answering || !question.trim()) return
+  const ask = (
+    question: string,
+    quote: string | null,
+    mode: 'queue' | 'steer' = 'queue',
+    images?: readonly SideChatImageInput[],
+    fromDraft = true,
+  ) => {
+    const trimmed = question.trim()
+    const hasPayload = trimmed !== '' || (images !== undefined && images.length > 0)
+    if (sending || !hasPayload) return
     if (needsPick && !answerAgent) return
+    if (images && images.length > 0 && takesImages === false) {
+      setError(t('sideChat.images.unsupported', { agent: targetAgentName }))
+      return
+    }
+    const runningNow = answering
+    const effectiveAgentId =
+      override.agentId ?? (route === 'none' ? (answerAgent ?? undefined) : undefined)
+    const askOverrides =
+      override.model !== null || override.effort !== null || override.fast !== null
+        ? {
+            ...(override.model !== null ? { model: override.model } : {}),
+            ...(override.effort !== null ? { effort: override.effort } : {}),
+            ...(override.fast !== null ? { fast: override.fast } : {}),
+          }
+        : undefined
     setSending(true)
     setError(null)
     askSide(
       sessionId,
-      question.trim(),
+      trimmed,
       quote,
-      route === 'none' ? (answerAgent ?? undefined) : undefined,
+      effectiveAgentId,
+      runningNow ? mode : undefined,
+      images,
+      askOverrides,
     )
-      .then(() => {
-        setSideDraft(sessionId, { text: '', quote: null })
+      .then((result) => {
+        if (fromDraft) {
+          setSideDraft(sessionId, { text: '', quote: null, images: [] })
+        }
         setPicking(false)
+        if (runningNow && mode === 'steer' && result.outcome === 'queued') {
+          toast(t('sideChat.steerFallbackQueued'), undefined, { tone: 'info' })
+        }
       })
       .catch((reason: unknown) => setError(errorMessage(reason)))
       .finally(() => setSending(false))
+  }
+
+  const askFromDraft = (mode: 'queue' | 'steer' = 'queue') => {
+    if (!canSubmitDraft) return
+    const inputs = sideImageInputs(draft.images)
+    ask(draft.text, draft.quote, mode, inputs.length > 0 ? inputs : undefined, true)
+  }
+
+  const addFiles = (files: readonly File[], options?: { pasted?: boolean }) => {
+    if (files.length === 0) return
+    if (takesImages === false) {
+      setError(t('sideChat.images.unsupported', { agent: targetAgentName }))
+      return
+    }
+    const { added, skippedNonImages, overflow } = attachSideImages(sessionId, files, options)
+    if (added === 0 && skippedNonImages > 0) {
+      setError(t('sideChat.images.onlyImages'))
+    } else if (overflow > 0) {
+      setError(t('sideChat.images.limit', { max: SIDE_IMAGE_LIMIT }))
+    } else {
+      setError(null)
+      if (skippedNonImages > 0) {
+        toast(t('sideChat.images.onlyImages'), undefined, { tone: 'info' })
+      }
+    }
+  }
+
+  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const data = event.clipboardData
+    if (!data) return
+    const images = pastedImages(data)
+    if (images.length === 0) return
+    event.preventDefault()
+    addFiles(images, { pasted: true })
+  }
+
+  const onPickFiles = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = [...(event.target.files ?? [])]
+    event.target.value = ''
+    if (files.length > 0) {
+      addFiles(files)
+      input.current?.focus()
+    }
+  }
+
+  const onDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFiles(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    dragDepth.current += 1
+    setDragOver(true)
+  }
+
+  const onDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFiles(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.dataTransfer.dropEffect = takesImages === false ? 'none' : 'copy'
+  }
+
+  const onDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFiles(event)) return
+    event.stopPropagation()
+    dragDepth.current = Math.max(0, dragDepth.current - 1)
+    if (dragDepth.current === 0) setDragOver(false)
+  }
+
+  const onDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFiles(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    dragDepth.current = 0
+    setDragOver(false)
+    const files = [...event.dataTransfer.files]
+    if (files.length > 0) {
+      addFiles(files)
+      input.current?.focus()
+    }
+  }
+
+  const steerQueued = (item: SideChatQueuedItem) => {
+    if (steeringId !== null) return
+    setSteeringId(item.id)
+    setError(null)
+    steerSide(sessionId, item.id)
+      .then((result) => {
+        if (result.outcome === 'queued') {
+          toast(t('sideChat.steerFallbackQueued'), undefined, { tone: 'info' })
+        }
+      })
+      .catch((reason: unknown) => setError(errorMessage(reason)))
+      .finally(() => setSteeringId((current) => (current === item.id ? null : current)))
+  }
+
+  const editQueued = (item: SideChatQueuedItem) => {
+    setError(null)
+    unqueueSide(sessionId, item.id)
+      .then(({ removed }) => {
+        if (!removed) return
+        const current = useSideChatStore.getState().drafts[sessionId] ?? NO_DRAFT
+        const text =
+          item.question && current.text.trim()
+            ? `${item.question}\n${current.text}`
+            : item.question || current.text
+        setSideDraft(sessionId, { text, quote: item.quote ?? current.quote })
+        const overflow = restoreSideImages(sessionId, item.images)
+        if (overflow > 0) setError(t('sideChat.images.limit', { max: SIDE_IMAGE_LIMIT }))
+        input.current?.focus()
+      })
+      .catch((reason: unknown) => setError(errorMessage(reason)))
+  }
+
+  const removeQueued = (item: SideChatQueuedItem) => {
+    setError(null)
+    unqueueSide(sessionId, item.id)
+      .then(({ removed }) => {
+        if (!removed) return
+        toast(t('sideChat.queue.removedToast'), {
+          label: t('sideChat.undo'),
+          onClick: () => {
+            const latestSide =
+              useThreadsStore.getState().replicas[sessionId]?.state?.session.sideChat
+            const stillAnswering = latestSide?.entries.some((entry) => entry.status === 'answering')
+            if (stillAnswering) {
+              const itemOverrides =
+                item.model || item.effort || typeof item.fast === 'boolean'
+                  ? {
+                      ...(item.model ? { model: item.model } : {}),
+                      ...(item.effort ? { effort: item.effort } : {}),
+                      ...(typeof item.fast === 'boolean' ? { fast: item.fast } : {}),
+                    }
+                  : undefined
+              void askSide(
+                sessionId,
+                item.question,
+                item.quote,
+                item.agentId ?? undefined,
+                'queue',
+                storedImageInputs(item.images),
+                itemOverrides,
+              ).catch((reason: unknown) => setError(errorMessage(reason)))
+            } else {
+              const current = useSideChatStore.getState().drafts[sessionId] ?? NO_DRAFT
+              const text =
+                item.question && current.text.trim()
+                  ? `${item.question}\n${current.text}`
+                  : item.question || current.text
+              setSideDraft(sessionId, { text, quote: item.quote ?? current.quote })
+              restoreSideImages(sessionId, item.images)
+              input.current?.focus()
+            }
+          },
+        })
+      })
+      .catch((reason: unknown) => setError(errorMessage(reason)))
   }
 
   const back = () => emitAppEvent({ kind: 'focus-composer' })
@@ -129,10 +467,41 @@ function SideChat({ sessionId, agentId, hostId }: Props) {
       return
     }
     if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return
-    const sends = sendKey === 'enter' ? !event.shiftKey : isMod(event)
-    if (!sends) return
+    if (
+      !hasContent &&
+      canSteer &&
+      queue.length > 0 &&
+      steeringId === null &&
+      isQueueSendNowShortcut(
+        {
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+          isComposing: event.nativeEvent.isComposing,
+          keyCode: event.keyCode,
+          repeat: event.repeat,
+        },
+        { sendKey, runningSend, mac: isMac },
+      )
+    ) {
+      event.preventDefault()
+      steerQueued(queue[0]!)
+      return
+    }
+    const primary =
+      sendKey === 'enter' ? !event.shiftKey && !isMod(event) : isMod(event) && !event.shiftKey
+    const secondary =
+      sendKey === 'enter' ? isMod(event) && !event.shiftKey : isMod(event) && event.shiftKey
+    if (answering && canSteer && secondary) {
+      event.preventDefault()
+      askFromDraft(steerDefault ? 'queue' : 'steer')
+      return
+    }
+    if (!primary && !secondary) return
     event.preventDefault()
-    ask(draft.text, draft.quote)
+    askFromDraft(answering && steerDefault ? 'steer' : 'queue')
   }
 
   const clear = () => {
@@ -146,18 +515,42 @@ function SideChat({ sessionId, agentId, hostId }: Props) {
       .catch((reason: unknown) => setError(errorMessage(reason)))
   }
 
-  const note =
-    route === 'none'
-      ? side?.answerAgent
-        ? t('sideChat.note.other', { agent: agentName(side.answerAgent, hostId) })
+  const isCrossAgent = override.agentId !== null && override.agentId !== agentId
+  const claudeForked =
+    !isCrossAgent && route === 'claude' && sideOverridesDifferFromSession(sessionConfig, override)
+  const note = isCrossAgent
+    ? t('sideChat.note.other', { agent: agentName(override.agentId!, hostId) })
+    : route === 'none'
+      ? targetAgent
+        ? t('sideChat.note.other', { agent: agentName(targetAgent, hostId) })
         : ''
-      : t(`sideChat.note.${route}`)
+      : claudeForked
+        ? t('sideChat.note.fork')
+        : t(`sideChat.note.${route}`)
+
+  const attachLabel =
+    takesImages === false
+      ? t('sideChat.images.unsupported', { agent: targetAgentName })
+      : atImageLimit
+        ? t('sideChat.images.limit', { max: SIDE_IMAGE_LIMIT })
+        : t('sideChat.images.add')
 
   return (
-    <PaneBody className="kc-rail" aria-label={t('sideChat.title')}>
+    <PaneBody
+      className="kc-rail"
+      aria-label={t('sideChat.title')}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
       <PaneContext
         tools={
-          <PanelButton label={t('sideChat.clear')} disabled={entries.length === 0} onClick={clear}>
+          <PanelButton
+            label={t('sideChat.clear')}
+            disabled={entries.length === 0 && queue.length === 0}
+            onClick={clear}
+          >
             <PaneIcon icon={Delete02Icon} />
           </PanelButton>
         }
@@ -183,10 +576,14 @@ function SideChat({ sessionId, agentId, hostId }: Props) {
               <SideEntry
                 key={entry.id}
                 sessionId={sessionId}
+                projectPath={projectPath}
                 entry={entry}
                 hostId={hostId}
                 ownAgent={agentId}
-                onRetry={() => ask(entry.question, entry.quote)}
+                sessionConfig={sessionConfig}
+                onRetry={() =>
+                  ask(entry.question, entry.quote, 'queue', storedImageInputs(entry.images), false)
+                }
                 canRetry={!answering && !sending}
               />
             ))}
@@ -199,6 +596,18 @@ function SideChat({ sessionId, agentId, hostId }: Props) {
         )}
       </div>
       <div className="kc-foot">
+        {queue.length > 0 && (
+          <SideQueue
+            sessionId={sessionId}
+            queue={queue}
+            canSteer={canSteer}
+            steeringId={steeringId}
+            steerKey={steerKey}
+            onSteer={steerQueued}
+            onEdit={editQueued}
+            onRemove={removeQueued}
+          />
+        )}
         <div className="kc-box">
           {draft.quote && (
             <div className="kc-box__quote">
@@ -213,46 +622,146 @@ function SideChat({ sessionId, agentId, hostId }: Props) {
               </button>
             </div>
           )}
-          <div className="kc-box__row">
-            <Textarea
-              ref={input}
-              rows={1}
-              value={draft.text}
-              placeholder={
-                entries.length > 0
+          {hasImages && (
+            <SideDraftImages
+              sessionId={sessionId}
+              projectPath={projectPath}
+              images={draft.images}
+              unsupported={takesImages === false}
+              agentName={targetAgentName}
+              onRemove={(key) => {
+                removeSideImage(sessionId, key)
+                setError(null)
+              }}
+            />
+          )}
+          <input
+            ref={fileInput}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={onPickFiles}
+          />
+          <Textarea
+            ref={input}
+            rows={1}
+            value={draft.text}
+            placeholder={
+              answering
+                ? t(
+                    steerDefault
+                      ? 'sideChat.placeholder.runningSteer'
+                      : 'sideChat.placeholder.runningQueue',
+                  )
+                : entries.length > 0
                   ? t('sideChat.placeholder.more')
                   : t('sideChat.placeholder.first')
-              }
-              aria-label={t('sideChat.title')}
-              onChange={(event) => setSideDraft(sessionId, { text: event.target.value })}
-              onKeyDown={onKeyDown}
-              className="kc-box__input"
+            }
+            aria-label={t('sideChat.title')}
+            onChange={(event) => setSideDraft(sessionId, { text: event.target.value })}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            className="kc-box__input"
+          />
+          <div className="kc-box__bar">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    className="kc-box__attach"
+                    aria-label={attachLabel}
+                    disabled={sending || takesImages === false || atImageLimit}
+                    onClick={() => fileInput.current?.click()}
+                  />
+                }
+              >
+                <PaneIcon icon={Image01Icon} size={15} />
+              </TooltipTrigger>
+              <TooltipContent>{attachLabel}</TooltipContent>
+            </Tooltip>
+            <SideChatControls
+              sessionId={sessionId}
+              sessionAgentId={agentId}
+              hostId={hostId}
+              route={route}
+              fallbackAgent={answerAgent}
+              sessionConfig={sessionConfig}
+              override={override}
+              otherAgents={otherAgents}
+              disabled={sending}
+              onOpenModels={refreshOtherAgents}
             />
-            <SendButton
-              disabled={!draft.text.trim() || sending || answering || (needsPick && !answerAgent)}
-              label={
-                needsPick && answerAgent
-                  ? t('sideChat.pick.ask', { agent: agentName(answerAgent, hostId) })
-                  : t('sideChat.send')
-              }
-              onClick={() => ask(draft.text, draft.quote)}
-            />
+            <div className="kc-box__send">
+              {answering && canSubmitDraft ? (
+                <QueueButton
+                  steering={canSteer}
+                  steerDefault={steerDefault}
+                  queueKey={queueKey}
+                  steerKey={steerKey}
+                  onQueue={() => askFromDraft('queue')}
+                  onSteer={() => askFromDraft('steer')}
+                />
+              ) : (
+                <SendButton
+                  disabled={!canSubmitDraft}
+                  busy={sending}
+                  label={
+                    addingImages
+                      ? tComposer('attachments.adding')
+                      : needsPick && answerAgent
+                        ? t('sideChat.pick.ask', { agent: agentName(answerAgent, hostId) })
+                        : t('sideChat.send')
+                  }
+                  onClick={() => askFromDraft(answering && steerDefault ? 'steer' : 'queue')}
+                />
+              )}
+            </div>
           </div>
         </div>
-        {error && (
+        {error ? (
           <p role="alert" className="kc-error">
             {error}
           </p>
-        )}
+        ) : imageBlockMessage ? (
+          <p role="status" className={unsupportedImages ? 'kc-notice' : 'kc-error'}>
+            {imageBlockMessage}
+          </p>
+        ) : null}
         <div className="kc-hint">
           <span>
-            {t('sideChat.hint.keys', {
-              send: sendKey === 'enter' ? 'Enter' : formatShortcut('Mod+Enter'),
-            })}
+            {answering
+              ? canSteer
+                ? t('sideChat.hint.runningSteer', {
+                    queue: formatShortcut(queueKey),
+                    steer: formatShortcut(steerKey),
+                  })
+                : t('sideChat.hint.runningQueue', { queue: formatShortcut(queueKey) })
+              : t('sideChat.hint.keys', {
+                  send: sendKey === 'enter' ? 'Enter' : formatShortcut('Mod+Enter'),
+                })}
           </span>
-          <span>{t('sideChat.hint.close', { keys: formatShortcut('Mod+J') })}</span>
+          <span>{t('sideChat.hint.close', { keys: sideChatShortcut })}</span>
         </div>
       </div>
+      {dragOver && (
+        <div aria-hidden className="kc-drop">
+          <div className="kc-drop__frame" data-unsupported={takesImages === false ? '' : undefined}>
+            <PaneIcon icon={Download04Icon} size={18} />
+            <div className="kc-drop__title">
+              {takesImages === false
+                ? t('sideChat.images.unsupported', { agent: targetAgentName })
+                : t('sideChat.images.dropTitle')}
+            </div>
+            {takesImages !== false && (
+              <div className="kc-drop__hint">
+                {t('sideChat.images.dropHint', { count: SIDE_IMAGE_LIMIT })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </PaneBody>
   )
 }
@@ -391,26 +900,43 @@ const STEP_ICONS = { read: File01Icon, search: Search01Icon, run: File01Icon, ot
 
 function SideEntry({
   sessionId,
+  projectPath,
   entry,
   hostId,
   ownAgent,
+  sessionConfig,
   onRetry,
   canRetry,
 }: {
   sessionId: string
+  projectPath: string | null
   entry: SideChatEntry
   hostId: string | null
   ownAgent: AgentId
+  sessionConfig: readonly ConfigOption[]
   onRetry: () => void
   canRetry: boolean
 }) {
   const { t } = useTranslation('session')
+  const allOptions = useAgentOptionsStore((s) => optionsOn(s, hostId))
   const [copied, setCopied] = useState(false)
   const waiting = entry.status === 'answering'
   const seconds =
     entry.answeredAt !== null ? Math.max(0.1, (entry.answeredAt - entry.askedAt) / 1000) : null
   const step = entry.steps[0]
   const saw = entry.saw
+  const overrideParts = [
+    entry.model
+      ? sideModelLabel(entry.agentId, entry.model, ownAgent, sessionConfig, allOptions)
+      : null,
+    entry.effort ?? null,
+    entry.fast === true
+      ? t('sideChat.controls.fast')
+      : entry.fast === false
+        ? t('sideChat.controls.fastOffBadge')
+        : null,
+  ].filter(Boolean)
+  const overrideLine = overrideParts.join(' · ')
   const sawLabel = (seen: SideChatSaw): string => {
     const compacted = seen.compacted > 0
     if (seen.source === 'agent') {
@@ -453,12 +979,26 @@ function SideEntry({
     <section className="kc-entry">
       <div className="kc-q">
         {entry.quote && <blockquote className="kc-q__quote">{entry.quote}</blockquote>}
-        <p className="kc-q__text">{entry.question}</p>
+        {entry.images && entry.images.length > 0 && (
+          <SideSentImages
+            sessionId={sessionId}
+            projectPath={projectPath}
+            entryId={entry.id}
+            images={entry.images}
+          />
+        )}
+        {entry.question !== '' && <p className="kc-q__text">{entry.question}</p>}
       </div>
-      {entry.agentId !== ownAgent && (
+      {(entry.agentId !== ownAgent || overrideLine !== '') && (
         <p className="kc-meta">
           <AgentMark agent={entry.agentId} hostId={hostId} size={12} />
-          {t('sideChat.by', { agent: agentName(entry.agentId, hostId) })}
+          <span className="truncate">
+            {entry.agentId !== ownAgent
+              ? overrideLine !== ''
+                ? `${t('sideChat.by', { agent: agentName(entry.agentId, hostId) })} · ${overrideLine}`
+                : t('sideChat.by', { agent: agentName(entry.agentId, hostId) })
+              : overrideLine}
+          </span>
         </p>
       )}
       {step && (
@@ -493,6 +1033,35 @@ function SideEntry({
             },
           )}
         </p>
+      )}
+      {entry.steers && entry.steers.length > 0 && (
+        <div className="kc-steers">
+          {entry.steers.map((steer) => (
+            <div key={steer.id} className="kc-steer">
+              <div className="kc-q">
+                {steer.quote && <blockquote className="kc-q__quote">{steer.quote}</blockquote>}
+                {steer.images && steer.images.length > 0 && (
+                  <SideSentImages
+                    sessionId={sessionId}
+                    projectPath={projectPath}
+                    entryId={steer.id}
+                    images={steer.images}
+                  />
+                )}
+                {steer.question !== '' && <p className="kc-q__text">{steer.question}</p>}
+              </div>
+              <span className="kc-steer__meta">
+                <HugeiconsIcon
+                  icon={ArrowTurnDownIcon}
+                  aria-hidden
+                  strokeWidth={1.9}
+                  className="size-3 -scale-x-100"
+                />
+                {t('userActions.steered')}
+              </span>
+            </div>
+          ))}
+        </div>
       )}
       {entry.answer !== '' && (
         <div className="kc-a">
@@ -556,5 +1125,359 @@ function SideEntry({
         </div>
       )}
     </section>
+  )
+}
+
+/** Pending side questions waiting behind the running answer, matching the main composer queue. */
+function SideQueue({
+  sessionId,
+  queue,
+  canSteer,
+  steeringId,
+  steerKey,
+  onSteer,
+  onEdit,
+  onRemove,
+}: {
+  sessionId: string
+  queue: readonly SideChatQueuedItem[]
+  canSteer: boolean
+  steeringId: string | null
+  steerKey: string
+  onSteer: (item: SideChatQueuedItem) => void
+  onEdit: (item: SideChatQueuedItem) => void
+  onRemove: (item: SideChatQueuedItem) => void
+}) {
+  const { t } = useTranslation('session')
+  return (
+    <div
+      className="kc-queue"
+      role="region"
+      aria-label={t('sideChat.queue.label', { count: queue.length })}
+    >
+      <div className="kc-queue__head">
+        <PaneIcon icon={LeftToRightListNumberIcon} size={13} />
+        <b>{t('sideChat.queue.header', { count: queue.length })}</b>
+        <span className="kc-queue__note">{t('sideChat.queue.headerNote')}</span>
+      </div>
+      <div className="kc-queue__list" role="list">
+        {queue.map((item, index) => {
+          const images = item.images ?? []
+          const label =
+            item.question ||
+            (images.length > 0 ? t('sideChat.images.count', { count: images.length }) : '')
+          return (
+            <div key={item.id} className="kc-qi" role="listitem">
+              <span className="kc-qi__n" data-next={index === 0 ? '' : undefined} aria-hidden>
+                {index + 1}
+              </span>
+              <div className="kc-qi__body">
+                {images.length > 0 && (
+                  <div className="kc-qi__images">
+                    {images.slice(0, 3).map((img) => (
+                      <SideMiniThumb key={img.id} sessionId={sessionId} image={img} />
+                    ))}
+                    {images.length > 3 && <span className="kc-qi__more">+{images.length - 3}</span>}
+                  </div>
+                )}
+                <p
+                  className="kc-qi__text"
+                  title={item.quote ? `> ${item.quote}\n\n${label}` : label}
+                >
+                  {label}
+                </p>
+              </div>
+              <span className="kc-qi__acts">
+                {canSteer && (
+                  <SideQueueAction
+                    label={t('queue.sendNow')}
+                    tip={t('queue.steer')}
+                    shortcut={index === 0 ? steerKey : undefined}
+                    disabled={steeringId !== null}
+                    onClick={() => onSteer(item)}
+                  >
+                    <ReturnGlyph />
+                  </SideQueueAction>
+                )}
+                <SideQueueAction label={t('sideChat.queue.edit')} onClick={() => onEdit(item)}>
+                  <PaneIcon icon={PencilEdit02Icon} size={13} />
+                </SideQueueAction>
+                <SideQueueAction label={t('queue.remove')} onClick={() => onRemove(item)}>
+                  <PaneIcon icon={Cancel01Icon} size={13} />
+                </SideQueueAction>
+              </span>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+/** Staged image thumbnails in the side-chat input box, with hover/focus remove and lightbox preview. */
+function SideDraftImages({
+  sessionId,
+  projectPath,
+  images,
+  unsupported,
+  agentName: targetName,
+  onRemove,
+}: {
+  sessionId: string
+  projectPath: string | null
+  images: readonly SideDraftImage[]
+  unsupported: boolean
+  agentName: string
+  onRemove: (key: string) => void
+}) {
+  const { t } = useTranslation('session')
+  const { t: tComposer } = useTranslation('composer')
+
+  const preview = (img: SideDraftImage, from: HTMLElement) => {
+    if (img.status !== 'ready' || !img.mimeType) return
+    if (img.data !== null) {
+      openViewer({
+        sessionId,
+        projectPath,
+        draft: null,
+        item: {
+          key: `side-draft:${sessionId}:${img.key}`,
+          source: { kind: 'bytes', media: 'image', mimeType: img.mimeType, data: img.data },
+          name: img.name,
+          alt: '',
+        },
+        from,
+      })
+    } else if (img.blob !== null) {
+      openViewer({
+        sessionId,
+        projectPath,
+        draft: null,
+        item: {
+          key: `side-draft:${sessionId}:${img.key}`,
+          source: { kind: 'stored', hash: img.blob },
+          name: img.name,
+          alt: '',
+        },
+        from,
+      })
+    }
+  }
+
+  return (
+    <div className="kc-box__images" role="list" aria-label={t('sideChat.images.list')}>
+      {images.map((img) => {
+        const failed = img.status === 'failed'
+        const adding = img.status === 'adding'
+        const facts = [
+          img.name,
+          img.size !== null ? bytes(img.size) : null,
+          img.pixels ? `${img.pixels.width} × ${img.pixels.height}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        const note = failed
+          ? (img.error ?? tComposer('attachments.cannotRead'))
+          : adding
+            ? tComposer('attachments.adding')
+            : unsupported
+              ? t('sideChat.images.unsupported', { agent: targetName })
+              : img.scaled
+                ? tComposer('attachments.sentScaled', {
+                    size: `${img.scaled.width} × ${img.scaled.height}`,
+                  })
+                : tComposer('attachments.sentAsImage')
+        const tooltip = `${facts}\n${note}`
+        return (
+          <div key={img.key} role="listitem" className="kc-img-wrap">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <div
+                    className="kc-img"
+                    data-status={img.status}
+                    data-warn={img.status === 'ready' && unsupported ? '' : undefined}
+                    role={img.status === 'ready' ? 'button' : undefined}
+                    tabIndex={img.status === 'ready' ? 0 : -1}
+                    aria-label={img.name}
+                    onClick={(event) => preview(img, event.currentTarget)}
+                    onKeyDown={(event) => {
+                      if (event.key !== 'Enter' && event.key !== ' ') return
+                      event.preventDefault()
+                      preview(img, event.currentTarget)
+                    }}
+                  />
+                }
+              >
+                {failed ? (
+                  <span className="kc-img__fail">
+                    <PaneIcon icon={Alert02Icon} size={16} />
+                  </span>
+                ) : img.thumb ? (
+                  <img src={img.thumb} alt={img.name} draggable={false} className="kc-img__pic" />
+                ) : img.blob ? (
+                  <SideStoredThumb sessionId={sessionId} blob={img.blob} alt={img.name} />
+                ) : (
+                  <Skeleton className="size-full rounded-[inherit]" />
+                )}
+                {img.status === 'ready' && unsupported && (
+                  <span className="kc-img__warn" aria-hidden>
+                    <PaneIcon icon={Alert02Icon} size={10} />
+                  </span>
+                )}
+              </TooltipTrigger>
+              <TooltipContent className="whitespace-pre-line">{tooltip}</TooltipContent>
+            </Tooltip>
+            <button
+              type="button"
+              className="kc-img__rm"
+              aria-label={t('sideChat.images.remove', { name: img.name })}
+              onClick={() => onRemove(img.key)}
+            >
+              <PaneIcon icon={Cancel01Icon} size={10} />
+            </button>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** Clickable image thumbnails rendered inside a sent side-chat question or steered follow-up. */
+function SideSentImages({
+  sessionId,
+  projectPath,
+  entryId,
+  images,
+}: {
+  sessionId: string
+  projectPath: string | null
+  entryId: string
+  images: readonly SideChatImage[]
+}) {
+  return (
+    <div className="kc-q__images">
+      {images.map((img) => (
+        <button
+          key={img.id}
+          type="button"
+          className="kc-q__img"
+          title={`${img.name} · ${bytes(img.size)}`}
+          aria-label={img.name}
+          onClick={(event) =>
+            openViewer({
+              sessionId,
+              projectPath,
+              draft: null,
+              item: {
+                key: `side:${entryId}:${img.id}`,
+                source: { kind: 'stored', hash: img.blob },
+                name: img.name,
+                alt: '',
+              },
+              from: event.currentTarget,
+            })
+          }
+        >
+          {img.thumb ? (
+            <img src={img.thumb} alt={img.name} draggable={false} className="kc-img__pic" />
+          ) : (
+            <SideStoredThumb sessionId={sessionId} blob={img.blob} alt={img.name} />
+          )}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function SideMiniThumb({ sessionId, image }: { sessionId: string; image: SideChatImage }) {
+  return (
+    <span className="kc-qi__img">
+      {image.thumb ? (
+        <img src={image.thumb} alt={image.name} draggable={false} className="kc-img__pic" />
+      ) : (
+        <SideStoredThumb sessionId={sessionId} blob={image.blob} alt={image.name} />
+      )}
+    </span>
+  )
+}
+
+function SideStoredThumb({
+  sessionId,
+  blob,
+  alt,
+}: {
+  sessionId: string
+  blob: string
+  alt: string
+}) {
+  const loaded = useStoredImage(sessionId, blob, true)
+  if (loaded.state === 'ready') {
+    return <img src={loaded.url} alt={alt} draggable={false} className="kc-img__pic" />
+  }
+  if (loaded.state === 'failed') {
+    return (
+      <span className="kc-img__fail">
+        <PaneIcon icon={Alert02Icon} size={13} />
+      </span>
+    )
+  }
+  return <Skeleton className="size-full rounded-[inherit]" />
+}
+
+function SideQueueAction({
+  label,
+  tip = label,
+  shortcut,
+  disabled = false,
+  onClick,
+  children,
+}: {
+  label: string
+  tip?: string
+  shortcut?: string
+  disabled?: boolean
+  onClick: () => void
+  children: ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            className="kc-qi__btn"
+            aria-label={label}
+            disabled={disabled}
+            onClick={onClick}
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipContent>
+        {tip}
+        {shortcut && <span className="opacity-60"> {formatShortcut(shortcut)}</span>}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+function ReturnGlyph() {
+  return (
+    <svg
+      width={13}
+      height={13}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M20 5v6a4 4 0 0 1-4 4H4" />
+      <path d="m9 10-5 5 5 5" />
+    </svg>
   )
 }

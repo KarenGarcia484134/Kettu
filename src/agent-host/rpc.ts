@@ -11,6 +11,11 @@ import {
   type HostResult,
   type SessionViewer,
 } from '@shared/agent-host'
+import {
+  downgradeEntriesDiffs,
+  downgradeEntryDiffs,
+  downgradePatchBatchDiffs,
+} from '@shared/diff-hunks'
 import { hostRequestLimit } from '@shared/host-request-limits'
 import { PatchPacer } from '@shared/patch-pacer'
 import type { PortChannel } from '@shared/port-channel'
@@ -20,6 +25,7 @@ import { isReadMethod, logDeviceAnswer, logRequest } from '@shared/log/requests'
 import { forbiddenToDevices } from '@shared/remote/allow-list'
 import type { PortDevice } from '@shared/remote/device'
 import { findPlaces, isBinary } from '@shared/remote/places'
+import type { DigestedThreadEntry, ThreadEntry } from '@shared/thread'
 import { HostError, isHostError } from './errors'
 import { t } from './i18n'
 
@@ -81,6 +87,7 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'settings.answerChange',
   'routines.answerChange',
   'market.answerMcpChange',
+  'market.answerExtensionChange',
   'bots.answerChange',
   'sessions.answerBotTargetAccess',
   'sessions.answerBotSshAccess',
@@ -88,6 +95,8 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'sessions.answerMemory',
   'sessions.answerProjectMcp',
   'sessions.answerProjectHooks',
+  'sessions.allowProjectConfig',
+  'sessions.trustGeminiFolder',
   'control.answerAsk',
   'browser.answerOrigin',
   'browser.tabs',
@@ -96,6 +105,8 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'surfaces.answerAccess',
   'computer.answerApp',
   'computer.declineSetup',
+  'fileAccess.decline',
+  'fileAccess.dismissFallback',
   'workflows.suggestions',
   'genui.saveState',
   'genui.submit',
@@ -103,10 +114,17 @@ const LIVE_METHODS: ReadonlySet<string> = new Set<HostMethod>([
   'genui.promote',
   'decisions.answer',
   'decisions.undo',
+  'agentInbox.answer',
+  'agentInbox.markRead',
+  'agentInbox.markAllRead',
+  'agentInbox.later',
+  'agentInbox.reopen',
+  'agentInbox.archive',
   'sessions.answerSshAccess',
   'sessions.answerSshExec',
   'sessions.answerSshRollout',
   'ssh.revokeLease',
+  'ssh.stopForward',
 ])
 
 /** Reads that tell the host something of the port, which each request must reach. */
@@ -187,6 +205,59 @@ function withoutImageRefs<T>(value: T): T {
     if (next !== item) (out ??= { ...record })[key] = next
   }
   return (out ?? value) as T
+}
+
+/** RPC methods whose results contain `entries: (ThreadEntry | DigestedThreadEntry)[]`. */
+const ENTRY_LIST_METHODS: ReadonlySet<string> = new Set([
+  'sessions.open',
+  'sessions.snapshot',
+  'sessions.page',
+  'sessions.requests',
+])
+
+/**
+ * Expands structured diff hunks into plain `{ type: 'diff', path, oldText, newText }` items for
+ * devices that did not negotiate `STRUCTURED_DIFF_FEATURE`. Returns `result` unchanged when no
+ * structured diffs are present.
+ */
+function downgradeResponseDiffs(method: string, result: unknown): unknown {
+  if (typeof result !== 'object' || result === null) return result
+  if (method === 'sessions.entry') {
+    const entry = result as ThreadEntry
+    if (entry.kind !== 'tool') return result
+    return downgradeEntryDiffs(entry)
+  }
+  if (!ENTRY_LIST_METHODS.has(method)) return result
+  const page = result as { entries?: unknown }
+  if (!Array.isArray(page.entries)) return result
+  const next = downgradeEntriesDiffs(page.entries as (ThreadEntry | DigestedThreadEntry)[])
+  return next === page.entries ? result : { ...page, entries: next }
+}
+
+function downgradeEventDiffs(event: HostEvent): HostEvent {
+  if (event.type !== 'session.patches') return event
+  const next = downgradePatchBatchDiffs(event.batch)
+  return next === event.batch ? event : { type: 'session.patches', batch: next }
+}
+
+interface OutboundEventCache {
+  bytesOnly?: HostEvent
+  legacyDiffs?: HostEvent
+  bytesAndLegacyDiffs?: HostEvent
+}
+
+function adaptOutboundEvent(
+  event: HostEvent,
+  readsRefs: boolean,
+  readsDiffs: boolean,
+  cache: OutboundEventCache,
+): HostEvent {
+  if (readsRefs && readsDiffs) return event
+  if (!readsRefs && readsDiffs) return (cache.bytesOnly ??= withoutImageRefs(event))
+  if (readsRefs && !readsDiffs) return (cache.legacyDiffs ??= downgradeEventDiffs(event))
+  return (cache.bytesAndLegacyDiffs ??= withoutImageRefs(
+    (cache.legacyDiffs ??= downgradeEventDiffs(event)),
+  ))
 }
 
 /** A response's size as a device receives it: its JSON in UTF-8, binary values as their bytes. */
@@ -301,6 +372,14 @@ export class PortHub {
     return this.devices.get(portId) ?? null
   }
 
+  /** Whether at least one full local desktop window port (non-device, non-panel) is connected. */
+  hasLocalWindowPort(): boolean {
+    for (const portId of this.ports.keys()) {
+      if (!this.devices.has(portId) && !this.takes.has(portId)) return true
+    }
+    return false
+  }
+
   /** The latest open port of `deviceId` that runs browser calls, or null when it has none. */
   browserPort(deviceId: string): string | null {
     let found: string | null = null
@@ -311,10 +390,15 @@ export class PortHub {
   }
 
   broadcast(event: HostEvent): void {
-    let bytesOnly: HostEvent | null = null
+    const cache: OutboundEventCache = {}
     for (const [portId, channel] of this.ports) {
       if (!this.takesEvent(portId, event)) continue
-      const sent = this.readsImageRefs(portId) ? event : (bytesOnly ??= withoutImageRefs(event))
+      const sent = adaptOutboundEvent(
+        event,
+        this.readsImageRefs(portId),
+        this.readsStructuredDiffs(portId),
+        cache,
+      )
       const pacer = this.pacers.get(portId)
       if (pacer) pacer.enqueue(sent)
       else channel.send({ type: 'event', event: sent })
@@ -322,10 +406,15 @@ export class PortHub {
   }
 
   send(portIds: Iterable<string>, event: HostEvent): void {
-    let bytesOnly: HostEvent | null = null
+    const cache: OutboundEventCache = {}
     for (const portId of portIds) {
       if (!this.takesEvent(portId, event)) continue
-      const sent = this.readsImageRefs(portId) ? event : (bytesOnly ??= withoutImageRefs(event))
+      const sent = adaptOutboundEvent(
+        event,
+        this.readsImageRefs(portId),
+        this.readsStructuredDiffs(portId),
+        cache,
+      )
       const pacer = this.pacers.get(portId)
       if (pacer) pacer.enqueue(sent)
       else this.ports.get(portId)?.send({ type: 'event', event: sent })
@@ -347,6 +436,12 @@ export class PortHub {
   private readsImageRefs(portId: string): boolean {
     const device = this.devices.get(portId)
     return !device || device.imageRefs === true
+  }
+
+  /** A window's port, or a device's that negotiated `STRUCTURED_DIFF_FEATURE`. */
+  private readsStructuredDiffs(portId: string): boolean {
+    const device = this.devices.get(portId)
+    return !device || device.structuredDiff === true
   }
 
   /**
@@ -421,8 +516,17 @@ export class PortHub {
           else pacer.flushAll()
         }
       }
-      const bytesOnly = response.type === 'response' && !this.readsImageRefs(portId)
-      const sent = bytesOnly ? { ...response, result: withoutImageRefs(response.result) } : response
+      let sent = response
+      if (response.type === 'response') {
+        let next = response.result
+        if (!this.readsStructuredDiffs(portId) && typeof method === 'string') {
+          next = downgradeResponseDiffs(method, next)
+        }
+        if (!this.readsImageRefs(portId)) {
+          next = withoutImageRefs(next)
+        }
+        if (next !== response.result) sent = { ...response, result: next }
+      }
       channel.send(sent)
       return sent
     }

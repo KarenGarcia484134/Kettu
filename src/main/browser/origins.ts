@@ -150,6 +150,8 @@ export interface BrowserOriginsDeps {
   }): void
   /** The session's page has a new request to draw, or the answer went. */
   changed(sessionId: string): void
+  /** Whether strict permissions are enabled on this host (requires origin confirmation cards). */
+  strictPermissions?(): boolean
   /** How long a new origin waits for the user; the process test shortens it. */
   waitMs?: number
 }
@@ -163,6 +165,8 @@ export class BrowserOrigins {
   private readonly session = new Map<string, Set<string>>()
   /** The project each session's page belongs to, as the agent's call names it. */
   private readonly projects = new Map<string, string>()
+  /** Per-session origin strictness override reported by the session's agent host. */
+  private readonly strict = new Map<string, boolean>()
   private readonly waiting = new Map<number, Waiting>()
   private readonly shown = new Map<string, Shown>()
   private nextId = 1
@@ -177,10 +181,19 @@ export class BrowserOrigins {
     if (projectPath !== '') this.projects.set(sessionId, projectPath)
   }
 
+  /** Sets whether external `http(s)` origins require confirmation cards for `sessionId`. */
+  setStrictOrigins(sessionId: string, strict: boolean): void {
+    this.strict.set(sessionId, strict)
+  }
+
   /** Whether the page must ask before opening `url`; the user's own navigation never asks. */
   needsAsking(sessionId: string, url: string): boolean {
     const origin = originOf(url)
     if (origin === null || opensFreely(url)) return false
+    const strict = this.strict.has(sessionId)
+      ? this.strict.get(sessionId)!
+      : (this.deps.strictPermissions?.() ?? true)
+    if (!strict) return false
     if (this.session.get(sessionId)?.has(origin)) return false
     const project = this.projects.get(sessionId)
     return project === undefined || !this.store.allows(project, origin)
@@ -228,7 +241,58 @@ export class BrowserOrigins {
     }
     this.session.delete(sessionId)
     this.projects.delete(sessionId)
+    this.strict.delete(sessionId)
     this.clearShown(sessionId)
+  }
+
+  /**
+   * Moves session-scoped origin allowances, project binding, and any active prompt from a draft
+   * browser context onto a newly created persisted session.
+   */
+  transfer(fromSessionId: string, toSessionId: string, projectPath: string | null = null): void {
+    if (fromSessionId === toSessionId) {
+      if (projectPath) this.setProject(toSessionId, projectPath)
+      return
+    }
+    const allowed = this.session.get(fromSessionId)
+    if (allowed) {
+      this.session.delete(fromSessionId)
+      const existing = this.session.get(toSessionId)
+      if (existing) {
+        for (const origin of allowed) existing.add(origin)
+      } else {
+        this.session.set(toSessionId, allowed)
+      }
+    }
+    const prevProject = this.projects.get(fromSessionId)
+    this.projects.delete(fromSessionId)
+    if (projectPath) {
+      this.setProject(toSessionId, projectPath)
+    } else if (prevProject !== undefined && !this.projects.has(toSessionId)) {
+      this.projects.set(toSessionId, prevProject)
+    }
+    const prevStrict = this.strict.get(fromSessionId)
+    this.strict.delete(fromSessionId)
+    if (prevStrict !== undefined && !this.strict.has(toSessionId)) {
+      this.strict.set(toSessionId, prevStrict)
+    }
+    for (const waiting of this.waiting.values()) {
+      if (waiting.sessionId === fromSessionId) waiting.sessionId = toSessionId
+    }
+    const shown = this.shown.get(fromSessionId)
+    if (shown) {
+      this.shown.delete(fromSessionId)
+      if (shown.timer) {
+        clearTimeout(shown.timer)
+        shown.timer = setTimeout(() => {
+          this.clearShown(toSessionId)
+          this.deps.changed(toSessionId)
+        }, ORIGIN_ANSWER_MS)
+        shown.timer.unref?.()
+      }
+      this.clearShown(toSessionId)
+      this.shown.set(toSessionId, shown)
+    }
   }
 
   /** The app quits: what an answer wrote is on disk before the window goes. */

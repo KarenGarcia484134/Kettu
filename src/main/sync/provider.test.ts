@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import type { Bot } from '@shared/bots'
+import {
+  CONFIG_SYNC_DOMAINS,
+  decodeSyncItemId,
+  encodeSyncItemId,
+  isValidSyncItemId,
+} from '@shared/config-sync'
 import type { MarketServer } from '@shared/marketplace'
 import type { InstalledKettuPlugin } from '@shared/plugins'
 import type { ModelProvider } from '@shared/providers'
 import type { Routine } from '@shared/routines'
 import type { ManagedSshServer } from '@shared/ssh-vault'
+import { portableProjectKeyForLabel } from '../../agent-host/sync-bridge'
 import {
   applyPortableSettings,
   assertNoSensitiveLeak,
@@ -109,14 +116,18 @@ describe('sync provider whitelist & sanitization', () => {
         defaultAgent: 'claude-code~work',
         sendKey: 'mod-enter',
         runningSend: 'steer',
+        trayIcon: false,
         openAtLogin: true,
         sessionTitleConstraints: 'Keep under 40 chars',
+        scratchRoot: '/Users/alice/KettuScratch',
         lightModel: { mode: 'pinned', agentId: 'claude-code~work', model: 'fast' },
         agentPasswords: true,
       },
       appearance: {
         theme: 'dark',
         colorTheme: 'nord',
+        trayIconStyle: 'brand',
+        trayIconColor: '#3C85E9',
         textSize: 'large',
         codeSize: 'default',
         conversationWidth: 'wide',
@@ -125,6 +136,9 @@ describe('sync provider whitelist & sanitization', () => {
         zoom: 1.1,
         sidebarOrder: ['overview', 'marketplace', 'artifacts', 'routines', 'usage'],
         sidebarHidden: ['usage'],
+      },
+      thread: {
+        promptCacheExpiryNotice: false,
       },
       terminal: {
         shellPath: '/bin/zsh',
@@ -135,6 +149,7 @@ describe('sync provider whitelist & sanitization', () => {
       git: {
         backgroundFetch: true,
         worktreeRoot: '/Users/alice/worktrees',
+        newSessionWorkspace: 'worktree',
         autoFixMaxFailures: 3,
       },
       startModes: {
@@ -161,11 +176,14 @@ describe('sync provider whitelist & sanitization', () => {
     expect(portable['general.language']).toBe('zh-CN')
     expect(portable['general.sendKey']).toBe('mod-enter')
     expect(portable['general.runningSend']).toBe('steer')
+    expect(portable['general.trayIcon']).toBe(false)
     expect(portable['appearance.theme']).toBe('dark')
     expect(portable['appearance.colorTheme']).toBe('nord')
     expect(portable['appearance.zoom']).toBe(1.1)
+    expect(portable['thread.promptCacheExpiryNotice']).toBe(false)
     expect(portable['terminal.fontSize']).toBe(13)
     expect(portable['git.backgroundFetch']).toBe(true)
+    expect(portable['git.newSessionWorkspace']).toBe('worktree')
     expect(portable['startModes']).toEqual({ 'claude-code': 'plan' })
     expect(portable['workflow.customModels']).toEqual({ codex: ['custom-model-1'] })
     expect(portable['workflow.customModelTiers']).toEqual({ 'codex:custom-model-1': 'strong' })
@@ -175,6 +193,9 @@ describe('sync provider whitelist & sanitization', () => {
     expect(portable['general.lightModel']).toBeUndefined()
     expect(portable['general.openAtLogin']).toBeUndefined()
     expect(portable['general.agentPasswords']).toBeUndefined()
+    expect(portable['appearance.trayIconStyle']).toBeUndefined()
+    expect(portable['appearance.trayIconColor']).toBeUndefined()
+    expect(portable['general.scratchRoot']).toBeUndefined()
     expect(portable['terminal.shellPath']).toBeUndefined()
     expect(portable['git.worktreeRoot']).toBeUndefined()
     const serialized = JSON.stringify(portable)
@@ -189,13 +210,18 @@ describe('sync provider whitelist & sanitization', () => {
 
     // 回写目标机设置时不覆盖目标机的本机路径与端口
     const targetMachine = {
+      general: { scratchRoot: '/home/bob/scratch' },
       appearance: { theme: 'light', colorTheme: 'kettu' },
-      git: { worktreeRoot: '/home/bob/wt', backgroundFetch: false },
+      thread: { promptCacheExpiryNotice: true },
+      git: { worktreeRoot: '/home/bob/wt', backgroundFetch: false, newSessionWorkspace: 'local' },
       terminal: { shellPath: '/usr/bin/fish', fontSize: 12 },
     }
     const merged = applyPortableSettings(targetMachine, portable)
+    expect(merged.general.scratchRoot).toBe('/home/bob/scratch')
     expect(merged.appearance.theme).toBe('dark')
+    expect(merged.thread.promptCacheExpiryNotice).toBe(false)
     expect(merged.git.worktreeRoot).toBe('/home/bob/wt')
+    expect(merged.git.newSessionWorkspace).toBe('worktree')
     expect(merged.terminal.shellPath).toBe('/usr/bin/fish')
     expect(merged.terminal.fontSize).toBe(13)
   })
@@ -516,6 +542,7 @@ describe('sync provider whitelist & sanitization', () => {
           maxLevel: 'read',
           callbackUrl: null,
           enabled: true,
+          authMode: 'signature',
           createdAt: 1,
           secretAt: 1,
         },
@@ -624,5 +651,377 @@ describe('sync provider whitelist & sanitization', () => {
     expect(() =>
       assertNoSensitiveLeak({ text: '-----BEGIN OPENSSH PRIVATE KEY-----\nsecret' }),
     ).toThrow()
+  })
+
+  it('支持 5 大新增同步域（memory / secrets / hosts-network / tasks-board / client-prefs）并严格阻断主机身份私钥进入 secrets 域', async () => {
+    const { assertSafeSecretsVaultItem } = await import('./provider')
+    const exported = exportPortableWorkspace({
+      settings: {
+        general: { language: 'zh-CN', defaultAgent: 'codex', sendKey: 'enter' },
+        appearance: { theme: 'dark', zoom: 1 },
+      },
+      memories: [
+        {
+          kind: 'memory',
+          layer: 'global',
+          id: 'pref-style',
+          title: 'Code style',
+          description: 'Short answers',
+          body: 'Prefer concise Chinese updates.',
+          source: { agentId: null, sessionId: null },
+          updatedAt: 1_700_000_000_000,
+        },
+        {
+          kind: 'memory',
+          layer: 'project',
+          id: 'arch-note',
+          projectKey: 'kettu',
+          title: 'Architecture',
+          description: 'Multi-process',
+          body: 'Main + agent-host + remote-host.',
+          source: { agentId: null, sessionId: null },
+          updatedAt: 1_700_000_000_001,
+        },
+      ],
+      secretsVault: {
+        providerKeys: { deepseek: 'sk-deepseek-test-1234567890' },
+        mcpValues: { 'srv-1': { API_TOKEN: 'tok-mcp-123' } },
+        sshSecrets: { 'cred-1': { passphrase: 'secret-passphrase' } },
+        ownRelayKey: 'own-relay-access-key-xyz',
+      },
+      hostsNetwork: {
+        relayPrefs: {
+          relayRegions: ['us-west'],
+          ownRelayEnabled: true,
+          ownRelayUrl: 'https://relay.example.com',
+          ownRelayPin: null,
+          allowUserForwards: true,
+          allowLanForwards: false,
+        },
+      },
+      tasksBoard: [
+        {
+          kind: 'project_meta',
+          key: 'kettu',
+          name: 'Kettu',
+          pinnedAt: 1_700_000_000_000,
+        },
+      ],
+    })
+
+    expect(Object.keys(exported.memory).sort()).toEqual([
+      'global:pref-style',
+      'project:kettu:arch-note',
+    ])
+    expect(Object.keys(exported.secrets).sort()).toEqual([
+      'mcp-values:srv-1',
+      'provider-key:deepseek',
+      'service:own-relay-key',
+      'ssh-secret:cred-1',
+    ])
+    expect(exported['hosts-network']['relay-prefs:default']).toMatchObject({
+      kind: 'relay_prefs',
+      ownRelayEnabled: true,
+      allowUserForwards: true,
+    })
+    expect(exported['tasks-board']['project:kettu']).toMatchObject({
+      kind: 'project_meta',
+      name: 'Kettu',
+    })
+    expect(exported['client-prefs']['prefs:default']).toMatchObject({
+      kind: 'client_prefs',
+      fields: {
+        'general.language': 'zh-CN',
+        'appearance.theme': 'dark',
+      },
+    })
+
+    // 严格拒绝主机/设备身份私钥与未知类型进入 secrets 域
+    expect(() => assertSafeSecretsVaultItem({ kind: 'unknown_kind' })).toThrow()
+    expect(() =>
+      assertSafeSecretsVaultItem({ kind: 'provider_key', hostIdentityKey: 'ed25519-priv' }),
+    ).toThrow()
+    expect(() =>
+      assertSafeSecretsVaultItem({ kind: 'ssh_secret', nested: { masterKey: 'raw' } }),
+    ).toThrow()
+  })
+
+  it('全 13 域导出的含冒号/斜杠/GitHub URL/Unicode/超长逻辑 itemId 经 encodeSyncItemId 后全部严格合法且载荷保留原始业务 ID', () => {
+    const githubSkillId = 'github:GaryLee271/agent-skills/skills/project-orchestration'
+    const longGithubPluginUrl = `https://github.com/KettuAI/${'super-long-plugin-repository-name-'.repeat(4)}demo`
+    const githubPlugin = makeSamplePlugin({
+      id: 'paaaaaaaaaaaa',
+      source: { kind: 'github', url: longGithubPluginUrl },
+      origin: longGithubPluginUrl,
+    })
+
+    const exported = exportPortableWorkspace(
+      {
+        settings: { general: { language: 'zh-CN' } },
+        themes: [{ id: 'nord', catalogVersion: '1.0.0' }],
+        skills: {
+          disabledBuiltinSkills: ['kettu-browser'],
+          refs: [
+            {
+              id: githubSkillId,
+              name: 'project-orchestration',
+              description: 'GitHub skill with slashes',
+              source: 'github',
+              origin:
+                'https://github.com/GaryLee271/agent-skills/tree/main/skills/project-orchestration',
+              version: '1.0.0',
+              agents: 'all',
+              on: true,
+            },
+          ],
+          custom: [
+            {
+              id: 'local:custom-中文..skill',
+              name: 'custom-cn',
+              description: 'Custom skill',
+              agents: 'all',
+              on: true,
+              files: [{ relativePath: 'SKILL.md', content: '# cn' }],
+            },
+          ],
+        },
+        mcp: {
+          kettuBuiltin: { off: [], disabledGroups: [], disabledTools: [] },
+          servers: [
+            {
+              id: 'io.example/remote:v2',
+              name: 'remote-v2',
+              title: 'Remote V2',
+              source: 'manual',
+              version: null,
+              on: true,
+              agents: 'all',
+              spec: {
+                type: 'http',
+                transport: 'streamable-http',
+                url: 'https://mcp.example.com/v2',
+                headers: [],
+              },
+            },
+          ],
+        },
+        workflows: [{ id: 'release..check 2', name: 'release', content: 'steps: []\n' }],
+        commandsRoles: [{ id: '部署 指南', kind: 'command', name: 'deploy', content: '# Deploy' }],
+        plugins: [makeSamplePlugin(), githubPlugin],
+        memories: [
+          {
+            kind: 'memory',
+            layer: 'project',
+            id: 'note-1',
+            projectKey: 'org/中文项目',
+            title: 'Note',
+            description: 'Desc',
+            body: 'Body',
+            source: { agentId: null, sessionId: null },
+            updatedAt: 1_700_000_000_000,
+          },
+        ],
+        secretsVault: {
+          pluginSecrets: {
+            [`github:${longGithubPluginUrl}`]: { token: 'secret-val' },
+          },
+          ownRelayKey: 'relay-key-123',
+        },
+        hostsNetwork: {
+          relayPrefs: { ownRelayEnabled: true },
+          hostAliases: [{ hostId: 'host:1/a', displayName: 'Dev Box' }],
+        },
+        tasksBoard: [
+          {
+            kind: 'project_meta',
+            key: 'github.com/KettuAI/Kettu',
+            name: 'Kettu',
+            pinnedAt: 1_700_000_000_000,
+          },
+        ],
+      },
+      {
+        optionalDomains: {
+          botPersonas: true,
+          routines: true,
+          sshBookmarks: true,
+          modelProviders: true,
+        },
+      },
+    )
+
+    // 校验所有集合域导出的每一个键编码后均满足云端/中继校验契约
+    for (const domain of CONFIG_SYNC_DOMAINS) {
+      if (domain === 'settings') continue
+      for (const logicalId of Object.keys(exported[domain])) {
+        const wireId = encodeSyncItemId(logicalId)
+        expect(isValidSyncItemId(wireId)).toBe(true)
+        expect(encodeSyncItemId(wireId)).toBe(wireId)
+      }
+    }
+
+    // GitHub Skill（含冒号与多层斜杠）可逆编码且载荷保留完整原始业务 id
+    const ghSkillKey = `ref:${githubSkillId}`
+    const ghSkillWire = encodeSyncItemId(ghSkillKey)
+    expect(isValidSyncItemId(ghSkillWire)).toBe(true)
+    expect(decodeSyncItemId(ghSkillWire)).toBe(ghSkillKey)
+    const ghSkillPayload = exported.skills[ghSkillKey]
+    expect(ghSkillPayload?.kind === 'ref' ? ghSkillPayload.id : null).toBe(githubSkillId)
+
+    // 超 128 字符 GitHub URL 插件走哈希截断，同时载荷保留完整 URL 与业务 id
+    const longPluginKey = `github:${longGithubPluginUrl}`
+    const longPluginWire = encodeSyncItemId(longPluginKey)
+    expect(isValidSyncItemId(longPluginWire)).toBe(true)
+    expect(longPluginWire.length).toBeLessThanOrEqual(128)
+    expect(exported.plugins[longPluginKey]?.id).toBe(longPluginKey)
+    expect(exported.plugins[longPluginKey]?.source).toEqual({
+      kind: 'github',
+      url: longGithubPluginUrl,
+    })
+
+    // 已有纯安全短键原样透传
+    expect(encodeSyncItemId('_builtin-disabled')).toBe('_builtin-disabled')
+    expect(encodeSyncItemId('_kettu-builtin')).toBe('_kettu-builtin')
+    expect(encodeSyncItemId('nord')).toBe('nord')
+  })
+
+  it('中文/日文/韩文/混合前缀与含空格项目的 memory 和 tasks-board 导出无撞 Key 覆盖、载荷保留原始名称且可逆编码（#4913）', () => {
+    const projectFixtures = [
+      { folderName: '个人项目', projectName: '我的个人笔记' },
+      { folderName: '工作项目', projectName: '工作项目' },
+      { folderName: 'mes看板', projectName: 'MES 看板' },
+      { folderName: 'mes后端', projectName: 'MES 后端' },
+      { folderName: 'My Project', projectName: 'My Project' },
+      { folderName: '日本語プロジェクト', projectName: '日本語プロジェクト' },
+      { folderName: '개인프로젝트', projectName: '개인프로젝트' },
+      { folderName: 'Kettu', projectName: 'Kettu' },
+    ]
+
+    const exported = exportPortableWorkspace({
+      memories: projectFixtures.map((proj, index) => ({
+        kind: 'memory',
+        layer: 'project',
+        id: 'shared-entry-id',
+        projectKey: portableProjectKeyForLabel(proj.folderName),
+        projectName: proj.projectName,
+        folderName: proj.folderName,
+        title: `Title ${index}`,
+        description: `Desc ${index}`,
+        body: `Body for ${proj.folderName}`,
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_000 + index,
+      })),
+      tasksBoard: projectFixtures.map((proj, index) => ({
+        kind: 'project_meta',
+        key: portableProjectKeyForLabel(proj.folderName),
+        name: proj.projectName,
+        folderName: proj.folderName,
+        pinnedAt: 1_700_000_000_000 + index,
+      })),
+    })
+
+    // 所有项目的同 ID 记忆与项目元数据全部独立导出，零碰撞、零覆盖
+    expect(Object.keys(exported.memory)).toHaveLength(projectFixtures.length)
+    expect(Object.keys(exported['tasks-board'])).toHaveLength(projectFixtures.length)
+
+    // 既有纯 ASCII 目录保持旧键兼容
+    expect(exported['tasks-board']['project:kettu']).toMatchObject({
+      kind: 'project_meta',
+      key: 'kettu',
+      name: 'Kettu',
+      folderName: 'Kettu',
+    })
+    expect(exported.memory['project:kettu:shared-entry-id']).toMatchObject({
+      projectKey: 'kettu',
+      projectName: 'Kettu',
+      folderName: 'Kettu',
+    })
+
+    // 校验所有导出的逻辑键经 PR #4933 encodeSyncItemId 后全部严格合法且无损可逆解码，载荷保留原始 folderName / projectName
+    for (const proj of projectFixtures) {
+      const key = portableProjectKeyForLabel(proj.folderName)
+      const memLogical = `project:${key}:shared-entry-id`
+      const metaLogical = `project:${key}`
+
+      expect(exported.memory[memLogical]).toMatchObject({
+        projectKey: key,
+        projectName: proj.projectName,
+        folderName: proj.folderName,
+      })
+      expect(exported['tasks-board'][metaLogical]).toMatchObject({
+        key,
+        name: proj.projectName,
+        folderName: proj.folderName,
+      })
+
+      const memWire = encodeSyncItemId(memLogical)
+      const metaWire = encodeSyncItemId(metaLogical)
+      expect(isValidSyncItemId(memWire)).toBe(true)
+      expect(isValidSyncItemId(metaWire)).toBe(true)
+      expect(decodeSyncItemId(memWire)).toBe(memLogical)
+      expect(decodeSyncItemId(metaWire)).toBe(metaLogical)
+    }
+  })
+
+  it('validates format 2 theme packages and rejects unsafe CSS or missing assets in theme sync export', () => {
+    const pngBase64 = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    ]).toString('base64')
+    const validManifest = JSON.stringify({
+      kettuTheme: 2,
+      name: 'Studio Glass',
+      backgrounds: { window: { src: 'assets/bg.png' } },
+      dark: { colors: { 'bg-app': '#101218', 'text-primary': '#eef2f6' } },
+    })
+
+    const exported = exportPortableWorkspace({
+      themes: [
+        { id: 'nord', catalogVersion: '1.2.3' },
+        { id: 'plugin-theme', pluginId: 'some-plugin', catalogVersion: '1.0.0' },
+        {
+          id: 'studio-glass',
+          packageFiles: [
+            { path: 'theme.json', dataBase64: Buffer.from(validManifest).toString('base64') },
+            {
+              path: 'theme.css',
+              dataBase64: Buffer.from('.a { background: url("assets/bg.png"); }').toString(
+                'base64',
+              ),
+            },
+            { path: 'assets/bg.png', dataBase64: pngBase64 },
+          ],
+        },
+        {
+          id: 'bad-css-pack',
+          packageFiles: [
+            { path: 'theme.json', dataBase64: Buffer.from(validManifest).toString('base64') },
+            {
+              path: 'theme.css',
+              dataBase64: Buffer.from('@import "https://evil.test/x.css";').toString('base64'),
+            },
+            { path: 'assets/bg.png', dataBase64: pngBase64 },
+          ],
+        },
+      ],
+    })
+
+    expect(Object.keys(exported.themes).sort()).toEqual(['nord', 'studio-glass'])
+    expect(exported.themes['nord']).toEqual({
+      kind: 'catalog',
+      id: 'nord',
+      catalogVersion: '1.2.3',
+    })
+    expect(exported.themes['studio-glass']).toMatchObject({
+      kind: 'custom',
+      id: 'studio-glass',
+    })
+    if (exported.themes['studio-glass']?.kind === 'custom') {
+      expect(exported.themes['studio-glass'].packageFiles?.map((f) => f.path)).toEqual([
+        'assets/bg.png',
+        'theme.css',
+        'theme.json',
+      ])
+    }
   })
 })

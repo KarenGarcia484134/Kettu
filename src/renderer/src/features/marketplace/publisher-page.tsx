@@ -20,13 +20,14 @@ import { ListingFrame } from './parts'
 import { usePublishedStore } from './published-hooks'
 import { QuietNote } from './rows'
 
-type PublisherKindFilter = 'all' | 'plugins' | 'skills' | 'mcp' | 'workflow'
+type PublisherKindFilter = 'all' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'themes'
 
 function filterMatchesKind(filter: PublisherKindFilter, kind: PublishKind): boolean {
   if (filter === 'all') return true
-  if (filter === 'plugins') return kind === 'agent-plugin' || kind === 'plugin'
+  if (filter === 'plugins') return kind === 'agent-plugin'
   if (filter === 'skills') return kind === 'skill'
   if (filter === 'mcp') return kind === 'mcp-server'
+  if (filter === 'themes') return kind === 'theme'
   return kind === 'workflow'
 }
 
@@ -60,7 +61,11 @@ export function PublisherPage({
     useMarketplaceStore.getState().ensureCommunity(scope)
   }, [useMarketplaceStore, scope])
 
-  const items = useMemo(() => page?.items ?? [], [page?.items])
+  // Exclude legacy harness plugins (`plugin`), which are closed and not installable.
+  const items = useMemo(
+    () => (page?.items ?? []).filter((item) => item.kind !== 'plugin'),
+    [page?.items],
+  )
   const isOfficial =
     handle === 'kettu-labs' || items.some((item) => item.official && item.handle === handle)
   const displayName = formatPublisherLabel(handle, isOfficial)
@@ -70,12 +75,13 @@ export function PublisherPage({
   )
   const since = ownPublisher?.handle === handle ? monthYear(ownPublisher.since) : null
   const counts = useMemo(() => {
-    const out = { all: items.length, plugins: 0, skills: 0, mcp: 0, workflow: 0 }
+    const out = { all: items.length, plugins: 0, skills: 0, mcp: 0, workflow: 0, themes: 0 }
     for (const item of items) {
-      if (item.kind === 'agent-plugin' || item.kind === 'plugin') out.plugins++
+      if (item.kind === 'agent-plugin') out.plugins++
       else if (item.kind === 'skill') out.skills++
       else if (item.kind === 'mcp-server') out.mcp++
       else if (item.kind === 'workflow') out.workflow++
+      else if (item.kind === 'theme') out.themes++
     }
     return out
   }, [items])
@@ -91,11 +97,16 @@ export function PublisherPage({
     { id: 'skills', label: t('page.tabs.skills'), n: counts.skills },
     { id: 'mcp', label: t('redesign.adds.servers'), n: counts.mcp },
     { id: 'workflow', label: t('page.tabs.workflow'), n: counts.workflow },
+    { id: 'themes', label: t('page.tabs.themes'), n: counts.themes },
   ]
   const chips = allChips.filter((chip) => chip.id === 'all' || chip.n > 0)
 
   const backLabel = backLabelForTab(tab, t)
   const loadingInitial = !page || (page.loading && items.length === 0)
+
+  const richThemes =
+    kindFilter === 'themes' ||
+    (visibleItems.length > 0 && visibleItems.every((entry) => entry.kind === 'theme'))
 
   return (
     <ListingFrame back={back} label={backLabel} rise>
@@ -181,9 +192,9 @@ export function PublisherPage({
       <section className="mx-sec">
         {loadingInitial ? (
           <div className="mx-grid">
-            <MarketCardSkeleton />
-            <MarketCardSkeleton />
-            <MarketCardSkeleton />
+            <MarketCardSkeleton variant={kindFilter === 'themes' ? 'rich' : 'compact'} />
+            <MarketCardSkeleton variant={kindFilter === 'themes' ? 'rich' : 'compact'} />
+            <MarketCardSkeleton variant={kindFilter === 'themes' ? 'rich' : 'compact'} />
           </div>
         ) : visibleItems.length === 0 ? (
           <p className="k-mkt-section-note">{t('redesign.publisher.empty')}</p>
@@ -195,6 +206,7 @@ export function PublisherPage({
                 item={item}
                 tab={tab}
                 hideKind={kindFilter !== 'all'}
+                themeCard={richThemes ? 'rich' : 'compact'}
               />
             ))}
           </div>

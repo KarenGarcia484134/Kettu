@@ -42,6 +42,7 @@ import {
   amountText,
   clockTime,
   compactTokens,
+  compactWindowLabel,
   hourBucketLabel,
   untilText,
   usdText,
@@ -49,7 +50,7 @@ import {
   windowLabel,
 } from './format'
 import { t } from './i18n'
-import { Mark } from './mark'
+import { Mark, TrayColorDot, TrayDot } from './mark'
 import {
   buildTrayUsageView,
   islandAction,
@@ -610,14 +611,22 @@ function UsageWidget({
   const usageStatus = useTrayStore((s) => s.usageStatus)
   const usageLoading = useTrayStore((s) => s.usageLoading)
   const tokenUnit = useTrayStore((s) => s.settings!.usage.tokenUnit)
+  const addedAgents = useTrayStore((s) => s.settings?.addedAgents)
 
   const openUsage = () => {
     if (!editing) api.tray.open({ kind: 'page', page: 'usage' })
   }
 
   const scanning = Boolean(usageStatus?.scanning)
-  const todayView = buildTrayUsageView('today', usageWeek, usageTodayHours, agents, now)
-  const weekView = buildTrayUsageView('7d', usageWeek, usageTodayHours, agents, now)
+  const todayView = buildTrayUsageView(
+    'today',
+    usageWeek,
+    usageTodayHours,
+    agents,
+    now,
+    addedAgents,
+  )
+  const weekView = buildTrayUsageView('7d', usageWeek, usageTodayHours, agents, now, addedAgents)
   const active = size === '4x2' && range === '7d' ? weekView : todayView
   const showingLoading = (usageLoading || scanning) && active.empty
 
@@ -919,6 +928,7 @@ function LimitTip({ cell, view, now }: { cell: LimitCell; view: LimitView; now: 
   return (
     <>
       <div className="tray-tip-head">
+        {cell.dot && <TrayColorDot dot={cell.dot} size={6} />}
         <strong>{cell.name}</strong>
         {cell.plan && <span>{cell.plan}</span>}
       </div>
@@ -957,7 +967,8 @@ function AccountRings({ cell, view, now }: { cell: LimitCell; view: LimitView; n
   if (cell.rings.length === 0) {
     return (
       <span className="tray-ring-halo">
-        <Mark agent={cell.agentId} dot={cell.dot} size={12} />
+        <Mark agent={cell.agentId} dot={null} size={12} />
+        {cell.dot && <TrayDot dot={cell.dot} size={28} />}
       </span>
     )
   }
@@ -976,8 +987,9 @@ function AccountRings({ cell, view, now }: { cell: LimitCell; view: LimitView; n
         }))}
       />
       <span className="tray-ring-center">
-        <Mark agent={cell.agentId} dot={cell.dot} size={many ? 10 : 11} />
+        <Mark agent={cell.agentId} dot={null} size={many ? 10 : 11} />
       </span>
+      {cell.dot && <TrayDot dot={cell.dot} size={28} />}
     </span>
   )
 }
@@ -1019,7 +1031,7 @@ function AccountCell({
             <span className={cx('tabular', PERCENT_CLASS[top.level])}>
               {percentText(top.percent, view)}
             </span>
-            <span className="tray-limit-win">{windowLabel(top.limit)}</span>
+            <span className="tray-limit-win">{compactWindowLabel(top.limit)}</span>
           </span>
         )}
       </span>
@@ -1073,9 +1085,7 @@ function AccountBarRow({
             </span>
           ) : (
             <>
-              <span className="tray-limit-win" style={{ marginLeft: 0 }}>
-                {windowLabel(top.limit)}
-              </span>
+              <span className="tray-limit-win">{compactWindowLabel(top.limit)}</span>
               <span className={cx('tray-mono', PERCENT_CLASS[top.level])}>
                 {percentText(top.percent, view)}
               </span>
@@ -1124,8 +1134,9 @@ function AccountMiniCol({
           <span className="tray-ring-halo" style={{ width: 22, height: 22 }} />
         )}
         <span className="tray-ring-center">
-          <Mark agent={cell.agentId} dot={cell.dot} size={9} />
+          <Mark agent={cell.agentId} dot={null} size={9} />
         </span>
+        {cell.dot && <TrayDot dot={cell.dot} size={22} />}
       </span>
       <span
         className={cx(
@@ -1156,7 +1167,8 @@ function PlanLimitsWidget({
   const agents = useTrayStore((s) => s.agents)
   const others = useTrayStore((s) => s.hostAgents)
   const limitView = useTrayStore((s) => s.settings!.usage.limits)
-  const limits = limitsView(agents, others, now)
+  const addedAgents = useTrayStore((s) => s.settings?.addedAgents)
+  const limits = limitsView(agents, others, now, addedAgents)
   const stale = limits.readAt !== null && now - limits.readAt >= LIMITS_FADE_MS
 
   const openUsage = () => {
@@ -1271,7 +1283,7 @@ function PlanLimitsWidget({
                   className="tray-limit-stat"
                   style={{ color: 'var(--tray-accent)', fontWeight: 560 }}
                 >
-                  {t('limits.seeUsage')}
+                  <span>{t('limits.seeUsage')}</span>
                 </span>
               </span>
             </button>

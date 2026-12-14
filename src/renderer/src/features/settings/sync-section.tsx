@@ -2,30 +2,36 @@
 // 严格遵循高保真稿布局与视觉红线：打开开关为 Kettu 蓝，绝不使用任何彩色左边框或左竖条。
 
 import {
-  ArrowUpRight01Icon,
   CloudUploadIcon,
   ComputerPhoneSyncIcon,
   Key01Icon,
   RefreshIcon,
   Shield01Icon,
 } from '@hugeicons/core-free-icons'
+import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import {
+  buildSyncBackendOptions,
   computeQuotaPercent,
   describeAgeBucket,
   formatKeyFingerprint,
   formatQuotaSummary,
+  isUsingOwnRelaySyncBackend,
+  isUsingPluginSyncBackend,
+  OWN_RELAY_SYNC_BACKEND_ID,
+  resolveFreePluginBackendRowState,
   summarizePendingApprovals,
   useConfigSyncStore,
   useSyncDialogStore,
+  type SyncBackendUnavailableReason,
 } from '@renderer/stores/config-sync'
-import { closeSettings, openMarketplace } from '@renderer/stores/view'
+import { closeSettings, openMarketplace, openSettings } from '@renderer/stores/view'
 import {
   ControlError,
   DangerButton,
-  LinkButton,
   Pill,
   SetButton,
   SettingSelect,
@@ -81,7 +87,7 @@ export function SyncMasterStatusRow() {
         </b>
         <small>
           <span className="ks-meta-line">
-            <span className="ks-dot" data-tone={dotTone} aria-hidden />
+            <span data-kettu-slot="status-dot" className="ks-dot" data-tone={dotTone} aria-hidden />
             <span>{statusHeadline}</span>
           </span>
         </small>
@@ -302,6 +308,58 @@ export function SyncMasterKeyRow() {
   )
 }
 
+/** 端到端加密与恢复 —— 高信任自动密钥转交开关行（默认开启）。 */
+export function SyncAutoTrustHandoffRow() {
+  const { t } = useTranslation('settings')
+  const state = useConfigSyncStore((s) => s.state)
+  const busy = useConfigSyncStore((s) => s.busy)
+  const setAutoTrustKeyHandoff = useConfigSyncStore((s) => s.setAutoTrustKeyHandoff)
+  if (!state) return null
+
+  return (
+    <div className="ui-sg-row">
+      <span className="ui-sg-label">
+        <b>{t('sync.crypto.autoTrustHandoffName')}</b>
+        <small>{t('sync.crypto.autoTrustHandoffDesc')}</small>
+      </span>
+      <span className="ui-sg-control">
+        <SettingSwitch
+          label={t('sync.crypto.autoTrustHandoffName')}
+          checked={state.autoTrustPairedKeyHandoff}
+          disabled={busy === 'auto-trust-handoff'}
+          onChange={(next) => void setAutoTrustKeyHandoff(next)}
+        />
+      </span>
+    </div>
+  )
+}
+
+/** 端到端加密与恢复 —— 可选 S6 可执行资产门禁开关行（默认关闭）。 */
+export function SyncExecutableGateRow() {
+  const { t } = useTranslation('settings')
+  const state = useConfigSyncStore((s) => s.state)
+  const busy = useConfigSyncStore((s) => s.busy)
+  const setRequireExecutableGate = useConfigSyncStore((s) => s.setRequireExecutableGate)
+  if (!state) return null
+
+  return (
+    <div className="ui-sg-row">
+      <span className="ui-sg-label">
+        <b>{t('sync.crypto.executableGateName')}</b>
+        <small>{t('sync.crypto.executableGateDesc')}</small>
+      </span>
+      <span className="ui-sg-control">
+        <SettingSwitch
+          label={t('sync.crypto.executableGateName')}
+          checked={state.requireExecutableGate}
+          disabled={busy === 'require-executable-gate'}
+          onChange={(next) => void setRequireExecutableGate(next)}
+        />
+      </span>
+    </div>
+  )
+}
+
 /** 端到端加密与恢复 —— 本地回滚快照管理入口。 */
 export function SyncSnapshotsRow() {
   const { t } = useTranslation('settings')
@@ -323,6 +381,16 @@ export function SyncSnapshotsRow() {
   )
 }
 
+function ownRelayUnavailableHintMap(
+  t: TFunction<'settings'>,
+): Record<SyncBackendUnavailableReason, string> {
+  return {
+    missing_access_key: t('sync.backend.ownRelayMissingKey'),
+    sync_unsupported: t('sync.backend.ownRelayUnsupported'),
+    probe_failed: t('sync.backend.ownRelayProbeFailed'),
+  }
+}
+
 /** 存储后端下拉选择行。 */
 export function SyncBackendRow() {
   const { t } = useTranslation('settings')
@@ -331,25 +399,55 @@ export function SyncBackendRow() {
   const setBackend = useConfigSyncStore((s) => s.setBackend)
   if (!state) return null
 
-  const options = state.availableBackends.map((backend) => ({
-    value: backend.id,
-    label: backend.id === 'kettu-cloud' ? t('sync.backend.officialOption') : backend.name,
-  }))
+  const ownRelayUnavailableHints = ownRelayUnavailableHintMap(t)
+  const usingPlugin = isUsingPluginSyncBackend(state)
+  const usingOwnRelay = isUsingOwnRelaySyncBackend(state)
+  const ownRelayBackend = state.availableBackends.find(
+    (item) => item.id === OWN_RELAY_SYNC_BACKEND_ID,
+  )
+  const selectedOwnRelayUnavailable =
+    state.backendId === OWN_RELAY_SYNC_BACKEND_ID && ownRelayBackend?.disabled
+      ? ownRelayBackend.unavailableReason
+        ? ownRelayUnavailableHints[ownRelayBackend.unavailableReason]
+        : null
+      : null
+  const options = buildSyncBackendOptions(state, {
+    officialOption: t('sync.backend.officialOption'),
+    ownRelayOption: t('sync.backend.ownRelayOption'),
+    ownRelayUnavailableHints,
+  })
+  const activeValue = options.some((option) => option.value === state.backendId)
+    ? state.backendId
+    : ''
 
   return (
     <div className="ui-sg-row">
       <span className="ui-sg-label">
         <b>{t('sync.backend.storageName')}</b>
-        <small>{t('sync.backend.storageDesc')}</small>
+        <small>
+          {selectedOwnRelayUnavailable
+            ? selectedOwnRelayUnavailable
+            : usingOwnRelay
+              ? t('sync.backend.ownRelayStorageDesc')
+              : usingPlugin
+                ? t('sync.backend.pluginStorageDesc')
+                : t('sync.backend.storageDesc')}
+        </small>
       </span>
       <span className="ui-sg-control">
-        <SettingSelect
-          label={t('sync.backend.storageName')}
-          value={state.backendId}
-          disabled={busy === 'set-backend'}
-          options={options}
-          onChange={(next) => void setBackend(next)}
-        />
+        <span className="ks-inline-actions ks-inline-actions--wrap">
+          <SettingSelect
+            label={t('sync.backend.storageName')}
+            value={activeValue}
+            placeholder={t('sync.free.selectPluginBackend')}
+            disabled={busy === 'set-backend'}
+            options={options}
+            onChange={(next) => void setBackend(next)}
+          />
+          <SetButton variant="ghost" size="sm" onClick={() => openSettings('remote')}>
+            {t('sync.backend.manageRelay')}
+          </SetButton>
+        </span>
       </span>
     </div>
   )
@@ -429,27 +527,32 @@ export function SyncOnboardingHeroCard() {
           </div>
         </div>
         <div className="ks-onboard__actions">
+          {!isWeb && (
+            <SetButton
+              variant="primary"
+              size="md"
+              loading={busy === 'enable-fresh'}
+              icon={<Icon icon={Key01Icon} size={14} />}
+              onClick={() => void handleEnableFresh()}
+            >
+              {t('sync.onboarding.startFresh')}
+            </SetButton>
+          )}
           <SetButton
-            variant="primary"
-            size="md"
-            loading={busy === 'enable-fresh'}
-            icon={<Icon icon={Key01Icon} size={14} />}
-            onClick={() => void handleEnableFresh()}
-          >
-            {t('sync.onboarding.startFresh')}
-          </SetButton>
-          <SetButton
-            variant="secondary"
+            variant={isWeb ? 'primary' : 'secondary'}
             size="md"
             icon={<Icon icon={ComputerPhoneSyncIcon} size={14} />}
             onClick={() => openKey('handoff')}
           >
             {t('sync.onboarding.handoffFromPeer')}
           </SetButton>
-          <SetButton variant="ghost" size="md" onClick={() => openKey('restore')}>
-            {t('sync.onboarding.restoreWithCode')}
-          </SetButton>
+          {!isWeb && (
+            <SetButton variant="ghost" size="md" onClick={() => openKey('restore')}>
+              {t('sync.onboarding.restoreWithCode')}
+            </SetButton>
+          )}
         </div>
+        {isWeb && <p className="ks-onboard__desc">{t('sync.onboarding.webHostOnlyNote')}</p>}
         <ControlError error={actionError} wrap />
         <div className="ks-boundary-grid">
           <div className="ks-boundary-box">
@@ -476,11 +579,19 @@ export function SyncOnboardingHeroCard() {
   )
 }
 
-/** Free / 未登录态引导升级 Pro 卡片。 */
+/** 未登录态引导卡片：引导登录免费启用官方 E2EE 云同步（Free 1 GB / Pro 20 GB），或直接切换自建 Relay / 第三方插件后端。 */
 export function SyncFreeHeroCard() {
   const { t } = useTranslation('settings')
   const state = useConfigSyncStore((s) => s.state)
-  const managePlanUrl = state?.managePlanUrl ?? 'https://www.kettu.sh/pricing'
+  const busy = useConfigSyncStore((s) => s.busy)
+  const setBackend = useConfigSyncStore((s) => s.setBackend)
+  const ownRelayBackend =
+    state?.availableBackends.find((item) => item.id === OWN_RELAY_SYNC_BACKEND_ID) ?? null
+  const ownRelayUnavailableHints = ownRelayUnavailableHintMap(t)
+  const ownRelayUnavailableReason =
+    ownRelayBackend?.disabled && ownRelayBackend.unavailableReason
+      ? ownRelayUnavailableHints[ownRelayBackend.unavailableReason]
+      : null
 
   return (
     <div className="ui-sg-card">
@@ -490,29 +601,37 @@ export function SyncFreeHeroCard() {
             <Icon icon={CloudUploadIcon} size={18} />
           </span>
           <div>
-            <h3 className="ks-onboard__title">
-              {state?.plan === 'signedOut'
-                ? t('sync.free.signedOutTitle')
-                : t('sync.free.proTitle')}
-            </h3>
-            <p className="ks-onboard__desc">
-              {state?.plan === 'signedOut' ? t('sync.free.signedOutDesc') : t('sync.free.proDesc')}
-            </p>
+            <h3 className="ks-onboard__title">{t('sync.free.signedOutTitle')}</h3>
+            <p className="ks-onboard__desc">{t('sync.free.signedOutDesc')}</p>
           </div>
         </div>
         <div className="ks-onboard__actions">
-          <LinkButton
-            href={managePlanUrl}
-            variant="primary"
-            size="md"
-            icon={<Icon icon={ArrowUpRight01Icon} size={14} />}
-          >
-            {t('sync.free.upgradePro')}
-          </LinkButton>
+          <SetButton variant="primary" size="md" onClick={() => openSettings('account')}>
+            {t('sync.free.signInAction')}
+          </SetButton>
+          {ownRelayBackend && (
+            <SetButton
+              variant="secondary"
+              size="md"
+              disabled={ownRelayBackend.disabled}
+              loading={busy === 'set-backend'}
+              onClick={() => void setBackend(OWN_RELAY_SYNC_BACKEND_ID)}
+            >
+              {t('sync.free.useOwnRelay')}
+            </SetButton>
+          )}
+          {ownRelayBackend?.disabled && (
+            <SetButton variant="ghost" size="md" onClick={() => openSettings('remote')}>
+              {t('sync.backend.manageRelay')}
+            </SetButton>
+          )}
           <SetButton variant="secondary" size="md" onClick={openSyncPluginsInMarketplace}>
             {t('sync.free.browsePlugins')}
           </SetButton>
         </div>
+        {ownRelayUnavailableReason && (
+          <p className="ks-onboard__desc">{ownRelayUnavailableReason}</p>
+        )}
       </div>
     </div>
   )
@@ -543,19 +662,60 @@ export function SyncFreeRelayRow() {
   )
 }
 
-/** Free / 未登录态下的第三方存储后端插件引导行。 */
+/** Free / 未登录态下的第三方存储后端插件引导与选择行。 */
 export function SyncFreePluginBackendRow() {
   const { t } = useTranslation('settings')
+  const state = useConfigSyncStore((s) => s.state)
+  const busy = useConfigSyncStore((s) => s.busy)
+  const actionError = useConfigSyncStore((s) => s.actionError)
+  const setBackend = useConfigSyncStore((s) => s.setBackend)
+
+  const { hasInstalledPlugins, pluginBackends, selectedBackendId } =
+    resolveFreePluginBackendRowState(state)
+
+  if (!hasInstalledPlugins) {
+    return (
+      <div className="ui-sg-row">
+        <span className="ui-sg-label">
+          <b>{t('sync.free.pluginBackendName')}</b>
+          <small>{t('sync.free.pluginBackendDesc')}</small>
+        </span>
+        <span className="ui-sg-control">
+          <SetButton variant="ghost" size="sm" onClick={openSyncPluginsInMarketplace}>
+            {t('sync.free.openMarketplace')}
+          </SetButton>
+        </span>
+      </div>
+    )
+  }
+
+  const pluginOptions = buildSyncBackendOptions(
+    state,
+    { officialOption: t('sync.backend.officialOption') },
+    { pluginsOnly: true },
+  )
+
   return (
     <div className="ui-sg-row">
       <span className="ui-sg-label">
         <b>{t('sync.free.pluginBackendName')}</b>
-        <small>{t('sync.free.pluginBackendDesc')}</small>
+        <small>{t('sync.free.pluginBackendInstalledDesc', { count: pluginBackends.length })}</small>
       </span>
       <span className="ui-sg-control">
-        <SetButton variant="ghost" size="sm" onClick={openSyncPluginsInMarketplace}>
-          {t('sync.free.openMarketplace')}
-        </SetButton>
+        <ControlError error={actionError} />
+        <span className="ks-inline-actions ks-inline-actions--wrap">
+          <SettingSelect
+            label={t('sync.free.pluginBackendName')}
+            value={selectedBackendId}
+            placeholder={t('sync.free.selectPluginBackend')}
+            disabled={busy === 'set-backend'}
+            options={pluginOptions}
+            onChange={(next) => void setBackend(next)}
+          />
+          <SetButton variant="ghost" size="sm" onClick={openSyncPluginsInMarketplace}>
+            {t('sync.free.openMarketplace')}
+          </SetButton>
+        </span>
       </span>
     </div>
   )

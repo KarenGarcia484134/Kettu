@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -10,26 +12,29 @@ import {
 } from 'react'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
+import { useShallow } from 'zustand/react/shallow'
 import { isActivelyRunning, type SessionSummary } from '@shared/agent-host'
-import { isBotWorkSession } from '@shared/bots'
+import { isWorktreeUnreadable } from '@shared/git'
 import type { AgentId } from '@shared/thread'
+import { useBotWorkReadOnly } from '@renderer/stores/bots'
+import { retrySession } from '@renderer/app/actions'
 import { onAppEvent } from '@renderer/app/events'
 import { SurfaceLight } from '@renderer/components/control/surface-light'
 import { useToastFloor } from '@renderer/components/ui/toast'
-import { ProjectPathContext } from '@renderer/features/files/file-refs'
+import { ProjectPathContext, WorkspaceFoldersContext } from '@renderer/features/files/file-refs'
+import { resolveWorkspaceRoots } from '@renderer/features/files/multi-root'
 import { harnessAtFault } from '@renderer/features/agents/problem-fix'
 import { openHostSettings } from '@renderer/features/settings/host-sections'
-import { FloatingBoardRail } from '@renderer/features/board/board-pane'
 import {
   clearFloatingBoardGlideDom,
   finishFloatingBoardGlideState,
   FLOATING_BOARD_CLOSE_EASING,
   FLOATING_BOARD_EASING,
   FLOATING_BOARD_GLIDE_MS,
-  FLOATING_CARD_SELECTOR,
   initialFloatingBoardGlideState,
   nextFloatingBoardGlideState,
   prepareFloatingBoardGlideDom,
+  readCssClipInsetRight,
   readCssOpacity,
   readCssPx,
   readCssTranslateX,
@@ -37,22 +42,28 @@ import {
 } from '@renderer/features/board/floating-board-glide'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { SHEET_INSIDE_RADIUS } from '@renderer/features/shell/sheet'
+import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { usePane } from '@renderer/features/split/pane-context'
 import { StepSentBack } from '@renderer/features/tasks/step-crumb'
+import { ProjectConfigSkippedBanner } from './project-config-banner'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage } from '@renderer/lib/host'
+import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac, isWeb } from '@renderer/lib/platform'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
 import { useMissingCopy } from '@renderer/features/settings/harness-install'
 import { agentName, agentsOn, isAgentRemoved, useAgentsStore } from '@renderer/stores/agents'
-import { ensureFiles, ensureFreshFiles } from '@renderer/stores/files'
+import { openBotSwarm } from '@renderer/stores/bot-panel'
+import { ensureFiles, ensureFreshFiles, keepFilesFresh, refreshFiles } from '@renderer/stores/files'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import {
   findProjectForSession,
   isProjectArchived,
   useProjectsStore,
 } from '@renderer/stores/projects'
+import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
 import { hostOfSession, sessionArchived, useSessionsStore } from '@renderer/stores/sessions'
+import { useHostSshState } from '@renderer/stores/ssh-vault'
 import { prefersReducedMotion } from '@renderer/stores/settings'
 import { focusSession, reloadSession, useThreadsStore } from '@renderer/stores/threads'
 import {
@@ -65,10 +76,15 @@ import {
   addSideTab,
   setPanelBoardNarrow,
   shownPanel,
+  toggleSidePane,
   useViewStore,
 } from '@renderer/stores/view'
+import { resolveSwarmWorkerBarMode } from '@renderer/features/swarm/swarm-model'
+import { markSwarmAutoRevealed, useSwarmUiStore } from '@renderer/features/swarm/swarm-store'
+import { SwarmWorkerKilledBar } from '@renderer/features/swarm/swarm-worker-bar'
 import { DropOverlay } from './attachments/drop-overlay'
 import { useFileDrop } from './attachments/use-file-drop'
+import { cancelTurnWithRestore } from './composer/cancel-restore'
 import { Composer } from './composer/composer'
 import { readDraft } from './composer/drafts'
 import { ExtensionStatusBar, ExtensionWidgets } from './extension-ui'
@@ -106,6 +122,10 @@ import { firstWaiting, pressWaitingCard } from './waiting-card'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import { WorktreeGoneComposer, WorktreeState } from './worktree/worktree-state'
 
+const FloatingBoardRail = lazy(() =>
+  import('@renderer/features/board/board-pane').then((m) => ({ default: m.FloatingBoardRail })),
+)
+
 /** A session: its thread, and the composer or the subagent bar under it. */
 export function SessionView({
   sessionId,
@@ -124,8 +144,27 @@ export function SessionView({
   /** The composer's place while the page holding the session takes no messages, such as a paused Bot's. */
   lockedBar?: ReactNode
 }) {
+  const pane = usePane()
   const summary = useSessionsStore((s) => s.byId[sessionId])
-  if (!summary) return null
+  const paneHostId =
+    pane?.view.kind === 'session' && pane.view.sessionId === sessionId
+      ? hostOfPath(pane.view.projectPath)
+      : undefined
+  const [hydratedKey, setHydratedKey] = useState<string | null>(null)
+  const hydrationKey = `${paneHostId ?? ''}\0${sessionId}`
+  useEffect(() => {
+    if (summary) return
+    let active = true
+    void hydrateSessionSummary(sessionId, paneHostId, { includeFamily: true }).finally(() => {
+      if (active) setHydratedKey(hydrationKey)
+    })
+    return () => {
+      active = false
+    }
+  }, [summary, sessionId, paneHostId, hydrationKey])
+  if (!summary) {
+    return hydratedKey === hydrationKey ? null : <ThreadSkeleton />
+  }
   return (
     <SessionBody
       summary={summary}
@@ -187,7 +226,8 @@ function SessionBody({
   )
   const lit = computer && session?.computer?.control !== 'you' && !paneShown
   // The Computer tab joins the side panel's row by itself once the session uses this computer.
-  const computerTab = computer && !isWeb && hostId === null
+  const isBotMain = summary.origin === 'bot_main'
+  const computerTab = computer && !isWeb && hostId === null && !isBotMain
   useEffect(() => {
     if (computerTab) addSideTab(sessionId, 'computer')
   }, [computerTab, sessionId])
@@ -198,6 +238,13 @@ function SessionBody({
   }, [sessionId])
 
   const folder = sessionFolder(summary)
+  const workspaceFolders = useProjectsStore(
+    useShallow((s) => {
+      const roots = resolveWorkspaceRoots(folder, s.projects).map((root) => root.path)
+      return roots[0] === folder ? roots : [folder, ...roots.filter((root) => root !== folder)]
+    }),
+  )
+  const workspaceRootsKey = workspaceFolders.join('\0')
 
   const [actionError, setActionError] = useState<string | null>(null)
   const gutter = useScrollbarGutter()
@@ -208,12 +255,27 @@ function SessionBody({
     status === 'running' &&
     (session ? session.waitingBackground === true : summary.phase === 'waiting_background')
   const running = (status === 'running' && !waitingBackground) || status === 'awaiting_permission'
-  // File references in replies link to the project's files once their list is known: read when
-  // the session shows, and again after a turn that changed the files.
+  // Keep every active workspace root's file index fresh while this session is shown, even when
+  // the Files pane is closed, so newly generated reply file links resolve and expose context menus.
   useEffect(() => {
-    if (running) ensureFiles(folder)
-    else ensureFreshFiles(folder)
-  }, [folder, running])
+    const roots = workspaceRootsKey.split('\0').filter(Boolean)
+    const stops = roots.map((root) => keepFilesFresh(root))
+    return () => {
+      for (const stop of stops) stop()
+    }
+  }, [workspaceRootsKey])
+
+  const wasRunningRef = useRef(false)
+  useEffect(() => {
+    const roots = workspaceRootsKey.split('\0').filter(Boolean)
+    const turnEnded = wasRunningRef.current && !running
+    wasRunningRef.current = running
+    for (const root of roots) {
+      if (running) ensureFiles(root)
+      else if (turnEnded) refreshFiles(root)
+      else ensureFreshFiles(root)
+    }
+  }, [workspaceRootsKey, running])
   const fail = useCallback((e: unknown) => setActionError(errorMessage(e)), [])
   // Settings › Agents of the host the agent is on.
   const openAgents = (agentId: AgentId | null) => {
@@ -221,11 +283,37 @@ function SessionBody({
     openAgentSettings(agentId)
   }
   const isSubagent = summary.origin === 'subagent'
-  const isBotWork = isBotWorkSession(summary)
+  const isBotWork = useBotWorkReadOnly(summary)
+  const swarmMember = session?.subagent?.swarmMember ?? null
+  const swarmWorkerMode =
+    isSubagent && swarmMember
+      ? resolveSwarmWorkerBarMode({ swarmMember, archived, away: Boolean(away) })
+      : null
+  const swarmDirect = swarmWorkerMode === 'direct'
+  const hasOwnSwarm = !isSubagent && Boolean(session?.swarm || summary.swarm)
+  const swarmActive = session?.swarm
+    ? session.swarm.status === 'active'
+    : (summary.swarm?.activeCount ?? 0) > 0
+  const botId = summary.bot?.botId ?? null
+  const phone = usePhoneWindow()
+  // Reveal Swarm on first activation. For Bot chats, only auto-open while Swarm is active so
+  // historical completed Swarms do not cover the Bot profile column on visit.
+  useEffect(() => {
+    if (!hasOwnSwarm) return
+    if (isBotMain && !swarmActive) return
+    const ui = useSwarmUiStore.getState()
+    if (ui.autoRevealed[sessionId] || ui.dismissedAutoOpen[sessionId]) return
+    markSwarmAutoRevealed(sessionId)
+    addSideTab(sessionId, 'swarm')
+    if (!phone && !useViewStore.getState().sidePane[sessionId]) {
+      if (isBotMain) openBotSwarm(sessionId, botId)
+      else toggleSidePane(sessionId, 'swarm', true)
+    }
+  }, [hasOwnSwarm, isBotMain, swarmActive, botId, sessionId, phone])
   const interrupted = summary.interrupted ?? null
   const retry = () => {
     setActionError(null)
-    host('sessions.retry', { sessionId }).catch(fail)
+    retrySession(sessionId).catch(fail)
   }
 
   const pane = usePane()
@@ -233,8 +321,7 @@ function SessionBody({
   const sessionRootRef = useRef<HTMLDivElement>(null)
   const composerGutterRef = useRef<HTMLDivElement>(null)
   useToastFloor('composer', composerGutterRef, focused)
-  usePermissionKeys(sessionId, focused && !isBotWork, sessionRootRef)
-  useEscapeToCancel(sessionId, !!session && running, focused, fail, sessionRootRef)
+  usePermissionKeys(sessionId, focused, sessionRootRef)
   useEffect(
     () =>
       onAppEvent((event) => {
@@ -245,10 +332,10 @@ function SessionBody({
         const scroll = () => {
           const el = root.querySelector<HTMLElement>(selector)
           if (!el) return false
-          const reduced =
-            typeof window.matchMedia === 'function' &&
-            window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
+          el.scrollIntoView({
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            block: 'center',
+          })
           return true
         }
         if (!scroll()) requestAnimationFrame(() => void scroll())
@@ -256,19 +343,42 @@ function SessionBody({
     [sessionId],
   )
   const drop = useFileDrop(
-    session && !archived && !isSubagent && !isBotWork ? sessionId : null,
+    session && !archived && (!isSubagent || swarmDirect) && !isBotWork ? sessionId : null,
     status === 'starting',
   )
+
+  // 仅当工作树元数据本身损坏不可读时保持只读；正常已删工作树与分支允许用户发下一条消息自动新建续聊。
+  const unreadableWorktree =
+    summary.worktree?.state === 'gone' && isWorktreeUnreadable(summary.worktree)
+
+  const { forwards: hostSshForwards } = useHostSshState(hostId)
+  const hasSessionSshForwards = hostSshForwards.some((item) => item.sessionId === sessionId)
+  const hasPendingInterSession =
+    !archived && !away && (session?.pendingInterSession?.length ?? 0) > 0
 
   // Where the session takes a message, its state is the composer tray's top row.
   const takesMessages =
     !away &&
-    !isSubagent &&
+    (!isSubagent || swarmDirect) &&
     !isBotWork &&
     !sessionIsArchived &&
     !archivedProject &&
-    summary.worktree?.state !== 'gone' &&
+    !unreadableWorktree &&
     !!session
+
+  const canCancelTurn =
+    !isSubagent || Boolean(session?.subagent?.canCancel || session?.turnStartedAt !== null)
+
+  useEscapeToCancel({
+    sessionId,
+    running: !!session && running && canCancelTurn,
+    focused,
+    hostId,
+    projectPath: folder,
+    allowRestore: takesMessages && !lockedBar,
+    onError: fail,
+    containerRef: sessionRootRef,
+  })
   // One state at a time, the one that most stands in the way first.
   const stateRow =
     session && status === 'failed' && movedTo && agentStatus?.movedAccounts?.refused ? (
@@ -298,6 +408,7 @@ function SessionBody({
       <SignInRow
         agent={name}
         providerManaged={usesModelProviders(agentStatus)}
+        credentialExpired={agentStatus?.credentialExpired === true}
         error={actionError}
         onRetry={isSubagent || isBotWork ? undefined : retry}
         onSignIn={() => openAgents(summary.agentId)}
@@ -325,8 +436,8 @@ function SessionBody({
       !archived &&
       !isSubagent &&
       !isBotWork &&
-      summary.worktree.state !== 'ready' &&
-      summary.worktree.state !== 'gone' ? (
+      !unreadableWorktree &&
+      summary.worktree.state !== 'ready' ? (
       <WorktreeState sessionId={sessionId} worktree={summary.worktree} />
     ) : actionError ? (
       <ActionErrorRow error={actionError} onDismiss={() => setActionError(null)} />
@@ -397,12 +508,9 @@ function SessionBody({
           agentName={name}
           working={running}
           commenting={
-            !!session &&
-            !away &&
-            !archived &&
-            summary.origin !== 'subagent' &&
-            summary.worktree?.state !== 'gone'
+            !!session && !away && !archived && (!isSubagent || swarmDirect) && !unreadableWorktree
           }
+          locked={Boolean(lockedBar)}
         />
         <ThreadWidthGrips gutter={gutter} />
       </>
@@ -410,7 +518,6 @@ function SessionBody({
   }
 
   const stageRef = useRef<HTMLDivElement>(null)
-  const phone = usePhoneWindow()
   // 子智能体没有独立看板；Bot 主对话禁用悬浮看板，偶发看板内容改为停靠到右侧边面板标签。
   const boardHost = summary.origin !== 'subagent' && summary.origin !== 'bot_main'
 
@@ -420,11 +527,18 @@ function SessionBody({
     (s) => boardHost && isBoardOverlayNow(s, sessionId, phone),
   )
   const showFloatingBoard = boardHost && floatingBoardOpen
+  const glideNaturalEndRef = useRef(false)
   const {
     held: mountFloatingBoard,
     open: layoutFloatingBoard,
     glide: boardGlide,
-  } = useFloatingBoardGlide(sessionId, showFloatingBoard, boardAvailable, overlayFloatingBoard)
+  } = useFloatingBoardGlide(
+    sessionId,
+    showFloatingBoard,
+    boardAvailable,
+    overlayFloatingBoard,
+    glideNaturalEndRef,
+  )
 
   interface OverlayMetricsSnapshot {
     sessionId: string
@@ -436,56 +550,71 @@ function SessionBody({
     findRelLeft: number | null
   }
 
+  interface OverlayStateSnapshot {
+    sessionId: string
+    open: boolean
+    overlay: boolean
+  }
+
   const measureOverlayMetrics = (
     stage: HTMLElement,
     open: boolean,
     overlay: boolean,
   ): OverlayMetricsSnapshot => {
+    const nodes = queryStageGlideNodes(stage, composerGutterRef.current)
     const stageLeft = stage.getBoundingClientRect().left
-    const rail = stage.querySelector<HTMLElement>('.kb-floating-rail')
-    const content =
-      stage.querySelector<HTMLElement>('.ks-composer-gutter > div > div') ??
-      stage.querySelector<HTMLElement>('.ks-thread__slot > .ks-thread__column')
-    const scrollerBtn = stage.querySelector<HTMLElement>(
-      ":is([data-slot='message-scroller-button'], .ks-jump)",
-    )
-    const find = stage.querySelector<HTMLElement>('.ks-find')
+    const content = nodes.composerColEl ?? nodes.threadColEl
     return {
       sessionId,
       open,
       overlay,
-      height: rail?.getBoundingClientRect().height ?? 0,
+      height: nodes.railEl?.getBoundingClientRect().height ?? 0,
       contentRelLeft: content ? content.getBoundingClientRect().left - stageLeft : null,
-      scrollerRelLeft: scrollerBtn ? scrollerBtn.getBoundingClientRect().left - stageLeft : null,
-      findRelLeft: find ? find.getBoundingClientRect().left - stageLeft : null,
+      scrollerRelLeft: nodes.scrollerBtnEl
+        ? nodes.scrollerBtnEl.getBoundingClientRect().left - stageLeft
+        : null,
+      findRelLeft: nodes.findEl ? nodes.findEl.getBoundingClientRect().left - stageLeft : null,
     }
   }
 
   const preOverlaySnapshotRef = useRef<OverlayMetricsSnapshot | null>(null)
   const overlayAnimsRef = useRef<Animation[]>([])
-  const overlaySnapshotRef = useRef<OverlayMetricsSnapshot | null>(null)
+  const overlayStateRef = useRef<OverlayStateSnapshot | null>(null)
+  const composerHeightAppliedRef = useRef(false)
+  const glideDomActiveRef = useRef(false)
 
   useLayoutEffect(() => {
     const stage = stageRef.current
     const composer = composerGutterRef.current
-    if (!stage || !composer || !mountFloatingBoard) {
-      stage?.style.removeProperty('--kb-composer-h')
+    // --kb-composer-h 仅用于窄窗叠层看板贴齐输入框上方；宽屏并排模式不触碰该变量，避免开关看板时产生额外读写。
+    if (!stage || !composer || !mountFloatingBoard || !overlayFloatingBoard) {
+      if (composerHeightAppliedRef.current) {
+        stage?.style.removeProperty('--kb-composer-h')
+        composerHeightAppliedRef.current = false
+      }
       return
     }
-    // 将底部输入框区域高度同步到会话舞台，供窄窗叠层看板自动对齐输入框上方而不遮挡输入区。
     let lastHeight = -1
     const syncComposerHeight = (): void => {
       const next = Math.max(0, Math.round(composer.offsetHeight))
       if (next === lastHeight) return
       lastHeight = next
       stage.style.setProperty('--kb-composer-h', `${next}px`)
+      composerHeightAppliedRef.current = true
     }
     syncComposerHeight()
     if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(syncComposerHeight)
+    const resizeDefer = createShellResizeDeferrer(composer, syncComposerHeight)
+    const observer = new ResizeObserver(() => {
+      if (resizeDefer.defer()) return
+      syncComposerHeight()
+    })
     observer.observe(composer)
-    return () => observer.disconnect()
-  }, [mountFloatingBoard, sessionId])
+    return () => {
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
+  }, [mountFloatingBoard, overlayFloatingBoard, sessionId])
 
   useLayoutEffect(() => {
     const stage = stageRef.current
@@ -496,16 +625,23 @@ function SessionBody({
       const nextNarrow = width < MIN_FLOATING_BOARD_STAGE_PX
       const domOverlay = stage.dataset.boardOverlay === 'true'
       const domFloating = stage.dataset.floatingBoard === 'true'
-      if (nextNarrow !== domOverlay && overlayAnimsRef.current.length === 0) {
+      if (domFloating && nextNarrow !== domOverlay && overlayAnimsRef.current.length === 0) {
         preOverlaySnapshotRef.current = measureOverlayMetrics(stage, domFloating, domOverlay)
       }
       setPanelBoardNarrow(sessionId, nextNarrow)
     }
     check()
     if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(check)
+    const resizeDefer = createShellResizeDeferrer(stage, check)
+    const observer = new ResizeObserver(() => {
+      if (resizeDefer.defer()) return
+      check()
+    })
     observer.observe(stage)
-    return () => observer.disconnect()
+    return () => {
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- measureOverlayMetrics reads the pre-resize DOM snapshot before setPanelBoardNarrow commits
   }, [boardHost, sessionId])
 
@@ -518,22 +654,28 @@ function SessionBody({
     const stage = stageRef.current
     if (!stage || !boardGlide) {
       interruptedBoardGlide.current = null
-      clearFloatingBoardGlideDom(stage)
+      glideNaturalEndRef.current = false
+      if (glideDomActiveRef.current) {
+        clearFloatingBoardGlideDom(stage)
+        glideDomActiveRef.current = false
+      }
       return
     }
-    const railEl = stage.querySelector<HTMLElement>('.kb-floating-rail')
-    const cardEls = [...stage.querySelectorAll<HTMLElement>(FLOATING_CARD_SELECTOR)]
-    const composerColEl = stage.querySelector<HTMLElement>('.ks-composer-gutter > div > div')
-    const threadColEl = stage.querySelector<HTMLElement>('.ks-thread__slot > .ks-thread__column')
+    glideNaturalEndRef.current = false
+
+    // 读批次：一次性采集几何尺寸与列宽上限，期间零 DOM 写入，避免触发二次强制同步样式重算与重排。
+    const {
+      railEl,
+      cardEls,
+      composerColEl,
+      slotEl,
+      threadColEl,
+      columnScrollerEl,
+      scrollerBtnEl,
+      findEl,
+    } = queryStageGlideNodes(stage, composerGutterRef.current)
     const contentEl = composerColEl ?? threadColEl
-    const slotEl =
-      stage.querySelector<HTMLElement>('.ks-thread__slot') ??
-      stage.querySelector<HTMLElement>('.ks-column-scroller')
     const composerGutterEl = composerGutterRef.current
-    const scrollerBtnEl = stage.querySelector<HTMLElement>(
-      ":is([data-slot='message-scroller-button'], .ks-jump)",
-    )
-    const findEl = stage.querySelector<HTMLElement>('.ks-find')
 
     // 优先读取输入框列宽（即 --thread-column）；回退到 .ks-thread__column 时需扣除左右 px-8 内边距。
     let maxColumnWidth: number | null = null
@@ -552,27 +694,32 @@ function SessionBody({
 
     const previous = interruptedBoardGlide.current
     interruptedBoardGlide.current = null
+    const stageWidth = stage.clientWidth
     const railWidth = railEl?.offsetWidth ?? 0
 
+    // 写批次：一次性写入纯合成层过渡变量与属性，后续不再触发同步布局读取。
     const prepared = prepareFloatingBoardGlideDom({
       stage,
       cards: cardEls,
       glide: boardGlide,
-      stageWidth: stage.clientWidth,
+      stageWidth,
       gutterPx: gutterRef.current,
       railWidth,
       maxColumnWidth,
       overlay: overlayFloatingBoard,
       interrupted: previous,
     })
+    glideDomActiveRef.current = prepared.ready
 
+    // 空态/骨架态 .ks-column-scroller 子元素统一通过 WAAPI 合成层 translate 平移，
+    // 兼顾带 animate-in 入场动效的子节点，且无需在 CSS 中使用 :not(.animate-in) 宽选择器。
     const scrollerAnimations: Animation[] = []
-    if (prepared.ready && prepared.mode === 'shift' && prepared.contentFromX !== 0) {
+    if (prepared.ready && Math.abs(prepared.contentFromX) > 0.5 && columnScrollerEl) {
       const easing = boardGlide === 'close' ? FLOATING_BOARD_CLOSE_EASING : FLOATING_BOARD_EASING
-      for (const item of stage.querySelectorAll<HTMLElement>('.ks-column-scroller > .animate-in')) {
-        if (typeof item.animate === 'function') {
+      for (const child of columnScrollerEl.children) {
+        if (child instanceof HTMLElement && typeof child.animate === 'function') {
           scrollerAnimations.push(
-            item.animate([{ translate: `${prepared.contentFromX}px 0` }, { translate: '0px 0' }], {
+            child.animate([{ translate: `${prepared.contentFromX}px 0` }, { translate: '0px 0' }], {
               duration: FLOATING_BOARD_GLIDE_MS,
               easing,
             }),
@@ -582,8 +729,8 @@ function SessionBody({
     }
 
     return () => {
-      if (stage.dataset.boardGlideReady === 'true' && railEl) {
-        const railStyle = getComputedStyle(railEl)
+      // 仅在过渡被中途打断时采集实时合成层状态用于反向衔接；自然结束时跳过多余的 getComputedStyle 读取。
+      if (!glideNaturalEndRef.current && stage.dataset.boardGlideReady === 'true' && railEl) {
         const cardSnapshots = cardEls.map((card) => {
           const style = getComputedStyle(card)
           return {
@@ -591,37 +738,57 @@ function SessionBody({
             opacity: readCssOpacity(style.opacity, boardGlide === 'open' ? 1 : 0),
           }
         })
-        const activeMode = stage.dataset.boardGlideMode === 'space' ? 'space' : 'shift'
-        const fallbackPad = boardGlide === 'open' ? prepared.padTo : prepared.padFrom
-        const currentPadRight = slotEl
-          ? readCssPx(getComputedStyle(slotEl).paddingRight, fallbackPad)
-          : composerGutterEl
-            ? Math.max(
-                0,
-                readCssPx(
-                  getComputedStyle(composerGutterEl).paddingRight,
-                  gutterRef.current + fallbackPad,
-                ) - gutterRef.current,
-              )
-            : fallbackPad
+        let leadingRailTx: number
+        let leadingRailOpacity: number
+        if (cardSnapshots.length > 0) {
+          leadingRailTx = Math.min(...cardSnapshots.map((c) => c.tx))
+          leadingRailOpacity = Math.max(...cardSnapshots.map((c) => c.opacity))
+        } else {
+          const railStyle = getComputedStyle(railEl)
+          leadingRailTx = readCssTranslateX(railStyle.transform)
+          leadingRailOpacity = readCssOpacity(railStyle.opacity, boardGlide === 'open' ? 1 : 0)
+        }
+        const activeMode = stage.dataset.boardGlideMode === 'clip' ? 'clip' : 'shift'
+        let currentClipRight: number | null = null
+        if (activeMode === 'clip') {
+          const slotClip = slotEl ? readCssClipInsetRight(getComputedStyle(slotEl).clipPath) : null
+          if (slotClip !== null) {
+            currentClipRight = slotClip
+          } else if (composerGutterEl) {
+            const composerClip = readCssClipInsetRight(getComputedStyle(composerGutterEl).clipPath)
+            if (composerClip !== null) {
+              currentClipRight = Math.max(0, composerClip - gutterRef.current)
+            }
+          }
+        }
+        let contentTx = 0
+        if (contentEl) {
+          contentTx = readCssTranslateX(getComputedStyle(contentEl).transform)
+        } else if (columnScrollerEl?.firstElementChild instanceof HTMLElement) {
+          contentTx = readCssTranslateX(
+            getComputedStyle(columnScrollerEl.firstElementChild).translate,
+          )
+        }
         interruptedBoardGlide.current = {
           direction: boardGlide,
           mode: activeMode,
-          padRight: currentPadRight,
-          railTx: readCssTranslateX(railStyle.transform),
-          railOpacity: readCssOpacity(railStyle.opacity, boardGlide === 'open' ? 1 : 0),
+          clipRight: currentClipRight,
+          railTx: leadingRailTx,
+          railOpacity: leadingRailOpacity,
           cards: cardSnapshots,
-          contentTx: contentEl ? readCssTranslateX(getComputedStyle(contentEl).transform) : 0,
+          contentTx,
           scrollerTx: scrollerBtnEl
             ? readCssTranslateX(getComputedStyle(scrollerBtnEl).transform)
             : null,
           findTx: findEl ? readCssTranslateX(getComputedStyle(findEl).translate) : null,
         }
       } else {
+        glideNaturalEndRef.current = false
         interruptedBoardGlide.current = null
       }
       for (const anim of scrollerAnimations) anim.cancel()
       clearFloatingBoardGlideDom(stage, cardEls)
+      glideDomActiveRef.current = false
     }
   }, [boardGlide, overlayFloatingBoard])
 
@@ -636,7 +803,7 @@ function SessionBody({
   useLayoutEffect(() => {
     const stage = stageRef.current
     const overlayActive = overlayFloatingBoard && layoutFloatingBoard
-    const prev = overlaySnapshotRef.current
+    const prev = overlayStateRef.current
 
     const cancelOverlayAnims = () => {
       for (const anim of overlayAnimsRef.current) anim.cancel()
@@ -644,6 +811,7 @@ function SessionBody({
       if (stage) delete stage.dataset.boardOverlayTransition
     }
 
+    // 看板关闭、开合滑移中或降动效态下绝不调用 getBoundingClientRect，避免紧跟 glide 写入触发第二次强制重排。
     if (
       !stage ||
       !boardHost ||
@@ -655,31 +823,28 @@ function SessionBody({
       !prev.open
     ) {
       cancelOverlayAnims()
-      if (stage) {
-        const snap = measureOverlayMetrics(stage, layoutFloatingBoard, overlayActive)
-        overlaySnapshotRef.current = snap
-        preOverlaySnapshotRef.current = snap
-      }
+      overlayStateRef.current = { sessionId, open: layoutFloatingBoard, overlay: overlayActive }
+      preOverlaySnapshotRef.current = null
       return
     }
 
     if (prev.overlay === overlayActive) {
-      if (overlayAnimsRef.current.length === 0) {
-        const snap = measureOverlayMetrics(stage, layoutFloatingBoard, overlayActive)
-        overlaySnapshotRef.current = snap
-        preOverlaySnapshotRef.current = snap
-      }
+      overlayStateRef.current = { sessionId, open: layoutFloatingBoard, overlay: overlayActive }
       return
     }
 
-    const railEl = stage.querySelector<HTMLElement>('.kb-floating-rail')
     const wasAnimating = overlayAnimsRef.current.length > 0
     const first = wasAnimating
       ? measureOverlayMetrics(stage, layoutFloatingBoard, prev.overlay)
-      : (preOverlaySnapshotRef.current ?? prev)
+      : preOverlaySnapshotRef.current
 
     cancelOverlayAnims()
+    overlayStateRef.current = { sessionId, open: layoutFloatingBoard, overlay: overlayActive }
+    preOverlaySnapshotRef.current = null
+    if (!first) return
 
+    const nodes = queryStageGlideNodes(stage, composerGutterRef.current)
+    const railEl = nodes.railEl
     const last = measureOverlayMetrics(stage, layoutFloatingBoard, overlayActive)
     const anims: Animation[] = []
     const duration = FLOATING_BOARD_GLIDE_MS
@@ -718,24 +883,40 @@ function SessionBody({
     }
 
     if (first.contentRelLeft !== null && last.contentRelLeft !== null) {
-      pushShift(
-        stage.querySelectorAll<HTMLElement>(
-          ':is(.ks-thread__slot > .ks-thread__column, .ks-width-grips > .ks-thread__column, .ks-column-scroller > *, .ks-sent-back > div, .ks-composer-gutter > div > div)',
-        ),
-        first.contentRelLeft - last.contentRelLeft,
+      const contentTargets: HTMLElement[] = []
+      if (nodes.threadColEl) contentTargets.push(nodes.threadColEl)
+      const gripColEl = nodes.bodyEl?.querySelector<HTMLElement>(
+        ':scope > .ks-width-grips > .ks-thread__column',
       )
+      if (gripColEl) contentTargets.push(gripColEl)
+      const sentBackCardEl = nodes.bodyEl?.querySelector<HTMLElement>(
+        ':scope > .ks-sent-back > .ks-sent-back__card',
+      )
+      if (sentBackCardEl) contentTargets.push(sentBackCardEl)
+      const projectConfigBannerCardEl = nodes.bodyEl?.querySelector<HTMLElement>(
+        ':scope > .ks-project-config-banner > .ks-project-config-banner__card',
+      )
+      if (projectConfigBannerCardEl) contentTargets.push(projectConfigBannerCardEl)
+      if (nodes.composerColEl) contentTargets.push(nodes.composerColEl)
+      if (nodes.columnScrollerEl) {
+        for (const child of nodes.columnScrollerEl.children) {
+          if (child instanceof HTMLElement) contentTargets.push(child)
+        }
+      }
+      pushShift(contentTargets, first.contentRelLeft - last.contentRelLeft)
     }
 
     if (first.scrollerRelLeft !== null && last.scrollerRelLeft !== null) {
-      pushShift(
-        stage.querySelectorAll<HTMLElement>(
-          ":is([data-slot='message-scroller-button'], .ks-jump, .ks-older-loading > *)",
-        ),
-        first.scrollerRelLeft - last.scrollerRelLeft,
+      const scrollerTargets: HTMLElement[] = []
+      if (nodes.scrollerBtnEl) scrollerTargets.push(nodes.scrollerBtnEl)
+      const olderSpinnerEl = nodes.threadEl?.querySelector<HTMLElement>(
+        ':scope > .ks-older-loading > .ks-older-loading__spinner',
       )
+      if (olderSpinnerEl) scrollerTargets.push(olderSpinnerEl)
+      pushShift(scrollerTargets, first.scrollerRelLeft - last.scrollerRelLeft)
     }
 
-    const findEl = stage.querySelector<HTMLElement>('.ks-find')
+    const findEl = nodes.findEl
     if (
       findEl &&
       typeof findEl.animate === 'function' &&
@@ -760,9 +941,6 @@ function SessionBody({
         }
       }
     }
-
-    overlaySnapshotRef.current = last
-    preOverlaySnapshotRef.current = last
     // eslint-disable-next-line react-hooks/exhaustive-deps -- measureOverlayMetrics reads live DOM for the current stage state
   }, [boardHost, sessionId, layoutFloatingBoard, overlayFloatingBoard, boardGlide])
 
@@ -782,38 +960,69 @@ function SessionBody({
           data-board-glide={boardGlide ? 'true' : undefined}
           style={{ '--kb-scrollbar-gutter': `${gutter}px` } as CSSProperties}
         >
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="ks-session-stage__main flex min-h-0 min-w-0 flex-1 flex-col">
             <ProjectPathContext value={folder}>
-              {/* The drop zone covers the thread and leaves the composer in view. */}
-              <div className="relative flex min-h-0 flex-1 flex-col" data-thread-body={sessionId}>
-                {summary.task && <StepSentBack summary={summary} />}
-                {body}
-                <DropOverlay shown={drop.over} starting={status === 'starting'} agentName={name} />
-              </div>
+              <WorkspaceFoldersContext value={workspaceFolders}>
+                {/* The drop zone covers the thread and leaves the composer in view. */}
+                <div
+                  className="ks-session-stage__body relative flex min-h-0 flex-1 flex-col"
+                  data-thread-body={sessionId}
+                >
+                  {summary.task && <StepSentBack summary={summary} />}
+                  {!archived && !away && !sessionIsArchived && !archivedProject && (
+                    <ProjectConfigSkippedBanner
+                      sessionId={sessionId}
+                      skipped={session?.projectConfigSkipped}
+                    />
+                  )}
+                  {body}
+                  <DropOverlay
+                    shown={drop.over}
+                    starting={status === 'starting'}
+                    agentName={name}
+                  />
+                </div>
+              </WorkspaceFoldersContext>
             </ProjectPathContext>
             {/* Leaves the width the column's scrollbar and floating rail take, so the composer centres on the thread. */}
             <div
               ref={composerGutterRef}
-              className="ks-composer-gutter"
+              className="ks-composer-gutter flex max-h-full min-h-0 shrink flex-col"
               style={{ '--kb-gutter': `${gutter}px` } as CSSProperties}
             >
-              <div className="px-8 pb-6">
-                <div className="mx-auto flex w-full max-w-(--thread-column) flex-col gap-2">
-                  {!takesMessages && stateRow && (
-                    <ComposerTray key={sessionId} alone state={stateRow} />
-                  )}
+              <div className="ks-composer-gutter__inner flex min-h-0 flex-col px-8 pb-6">
+                <div className="ks-composer-column mx-auto flex min-h-0 w-full max-w-(--thread-column) flex-col gap-2">
+                  {!takesMessages &&
+                    (stateRow || hasSessionSshForwards || hasPendingInterSession) && (
+                      <ComposerTray
+                        key={sessionId}
+                        alone
+                        state={stateRow}
+                        session={hasPendingInterSession ? session : undefined}
+                        sessionId={sessionId}
+                        hostId={hostId}
+                      />
+                    )}
                   <ExtensionWidgets
                     sessionId={sessionId}
                     placement="aboveEditor"
                     enabled={!!session && !archived && !away}
                   />
-                  <div className="flex flex-col">
+                  <div className="flex min-h-0 flex-col">
                     {away ? (
                       (awayBar ?? (session && <HostAway host={away} inline />))
                     ) : lockedBar ? (
                       lockedBar
-                    ) : summary.origin === 'subagent' ? (
-                      <SubagentBar summary={summary} session={session} />
+                    ) : isSubagent && !swarmDirect ? (
+                      swarmWorkerMode === 'killed' && swarmMember ? (
+                        <SwarmWorkerKilledBar
+                          summary={summary}
+                          session={session}
+                          swarmMember={swarmMember}
+                        />
+                      ) : (
+                        <SubagentBar summary={summary} session={session} />
+                      )
                     ) : isBotWork ? (
                       <BotWorkBar summary={summary} />
                     ) : sessionIsArchived ? (
@@ -824,18 +1033,19 @@ function SessionBody({
                       )
                     ) : archivedProject ? (
                       <ArchivedProjectComposer project={archivedProject} />
-                    ) : summary.worktree?.state === 'gone' ? (
-                      // Its history stays readable; nothing more can run without the branch.
+                    ) : unreadableWorktree ? (
+                      // 工作树元数据损坏不可读时保持只读，避免误落回项目主目录。
                       <WorktreeGoneComposer />
                     ) : session ? (
                       // Its menus and its tray, grown upward, open over the thread above it.
-                      <div className="relative z-10 has-aria-expanded:z-20">
+                      <div className="relative z-10 flex min-h-0 flex-col has-aria-expanded:z-20">
                         {/* An agent removed or turned off: the session goes on with another one. */}
                         <Composer
                           key={sessionId}
                           session={session}
                           agentName={name}
                           mustSwitch={agentRemoved || agentOff}
+                          swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
                           top={
                             <ComposerTray
                               key={sessionId}
@@ -844,7 +1054,8 @@ function SessionBody({
                               agentId={summary.agentId}
                               hostId={hostId}
                               computerView={computer ? (session.computer ?? null) : null}
-                              showBackground={!showFloatingBoard}
+                              showBackground={!showFloatingBoard && !swarmDirect}
+                              swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
                             />
                           }
                         />
@@ -867,7 +1078,9 @@ function SessionBody({
             </div>
           </div>
           {mountFloatingBoard && (
-            <FloatingBoardRail sessionId={sessionId} overlay={overlayFloatingBoard} />
+            <Suspense fallback={null}>
+              <FloatingBoardRail sessionId={sessionId} overlay={overlayFloatingBoard} />
+            </Suspense>
           )}
         </div>
         <AnimatePresence>
@@ -886,6 +1099,49 @@ function SessionBody({
   )
 }
 
+/** 仅沿舞台外壳直接子代链定位悬浮看板过渡所需节点，避免深度遍历长对话消息子树。 */
+function queryStageGlideNodes(stage: HTMLElement, composerGutterEl: HTMLElement | null) {
+  const mainEl = stage.querySelector<HTMLElement>(':scope > .ks-session-stage__main')
+  const bodyEl = mainEl?.querySelector<HTMLElement>(':scope > .ks-session-stage__body') ?? null
+  const threadEl = bodyEl?.querySelector<HTMLElement>(':scope > .ks-thread') ?? null
+  const railEl = stage.querySelector<HTMLElement>(':scope > .kb-floating-rail')
+  const cardEls = railEl
+    ? [
+        ...railEl.querySelectorAll<HTMLElement>(
+          ':scope > .kb-floating-scroll > .kb-float-stack > .kb-project-card, :scope > .kb-floating-scroll > .kb-float-stack > .kb-float-sections > .kb-rail-slot',
+        ),
+      ]
+    : []
+  const composerColEl =
+    composerGutterEl?.querySelector<HTMLElement>(
+      ':scope > .ks-composer-gutter__inner > .ks-composer-column',
+    ) ?? null
+  const slotEl =
+    threadEl?.querySelector<HTMLElement>(
+      ':scope > [data-slot="message-scroller-viewport"] > .ks-thread__slot',
+    ) ?? null
+  const threadColEl = slotEl?.querySelector<HTMLElement>(':scope > .ks-thread__column') ?? null
+  const columnScrollerEl =
+    bodyEl?.querySelector<HTMLElement>(':scope > .ks-column-scroller') ?? null
+  const scrollerBtnEl =
+    threadEl?.querySelector<HTMLElement>(
+      ':scope > [data-slot="message-scroller-button"], :scope > .ks-jump',
+    ) ?? null
+  const findEl = threadEl?.querySelector<HTMLElement>(':scope > .ks-find') ?? null
+  return {
+    bodyEl,
+    threadEl,
+    railEl,
+    cardEls,
+    composerColEl,
+    slotEl,
+    threadColEl,
+    columnScrollerEl,
+    scrollerBtnEl,
+    findEl,
+  }
+}
+
 /**
  * 控制悬浮看板的滑入/滑出过渡，并在关闭动画结束前保持悬浮轨挂载。
  * 切换会话、切换悬浮可用性、跨越窄窗叠层阈值或启用减少动态效果时直接落位。
@@ -895,6 +1151,7 @@ function useFloatingBoardGlide(
   open: boolean,
   available: boolean,
   overlay: boolean,
+  naturalEndRef?: RefObject<boolean>,
 ) {
   const [state, setState] = useState(() =>
     initialFloatingBoardGlideState(sessionId, open, available, overlay),
@@ -910,10 +1167,11 @@ function useFloatingBoardGlide(
   useEffect(() => {
     if (!next.glide) return
     const timer = setTimeout(() => {
+      if (naturalEndRef) naturalEndRef.current = true
       setState((current) => finishFloatingBoardGlideState(current))
     }, FLOATING_BOARD_GLIDE_MS)
     return () => clearTimeout(timer)
-  }, [next.glide])
+  }, [next.glide, naturalEndRef])
   return next
 }
 
@@ -1006,13 +1264,25 @@ function usePermissionKeys(
  * Esc cancels the running turn from anywhere in the session, unless something else takes it; while
  * a card waits for the user it takes Esc as its Deny, as its button shows, and the turn goes on.
  */
-function useEscapeToCancel(
-  sessionId: string,
-  running: boolean,
-  focused: boolean,
-  onError: (error: unknown) => void,
-  containerRef: RefObject<HTMLElement | null>,
-): void {
+function useEscapeToCancel({
+  sessionId,
+  running,
+  focused,
+  hostId,
+  projectPath,
+  allowRestore,
+  onError,
+  containerRef,
+}: {
+  sessionId: string
+  running: boolean
+  focused: boolean
+  hostId: string | null
+  projectPath: string | null
+  allowRestore: boolean
+  onError: (error: unknown) => void
+  containerRef: RefObject<HTMLElement | null>
+}): void {
   useEffect(() => {
     if (!running || !focused) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1028,9 +1298,16 @@ function useEscapeToCancel(
         pressWaitingCard(sessionId, 'escape')
         return
       }
-      host('sessions.cancel', { sessionId }).catch(onError)
+      cancelTurnWithRestore({
+        sessionId,
+        hostId,
+        projectPath,
+        sessionActive: running,
+        allowRestore,
+        onError,
+      })
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [sessionId, running, focused, onError, containerRef])
+  }, [sessionId, running, focused, hostId, projectPath, allowRestore, onError, containerRef])
 }

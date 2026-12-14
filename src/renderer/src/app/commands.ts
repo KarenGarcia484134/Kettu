@@ -1,16 +1,23 @@
 import { useEffect } from 'react'
+import { emitAppEvent } from '@renderer/app/events'
+import { toast } from '@renderer/components/ui/toast'
+import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { askRemoveDevice } from '@renderer/features/settings/device-remove'
 import { openOverviewDecision } from '@renderer/features/overview/use-overview'
 import { recordAction, watchNavigation } from '@renderer/lib/action-log'
+import { i18n } from '@renderer/lib/i18n'
 import { confirmDebugRestart } from '@renderer/stores/debug'
+import { queuePendingProviderImport } from '@renderer/stores/providers'
 import { showQuitHint } from '@renderer/stores/quit-hint'
 import { openReport } from '@renderer/stores/report'
+import { revealMessage } from '@renderer/stores/reveal'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { askUpdateList, checkForUpdates } from '@renderer/stores/updates'
 import { useTasksStore } from '@renderer/stores/tasks'
 import {
   openArtifacts,
   openMarketplace,
+  openProviderSettings,
   openRoutines,
   openSession,
   openSettings,
@@ -23,8 +30,8 @@ import {
 import { newSession, newSessionNoProject, openProjectDialog } from './actions'
 import { setWindowHidden } from './bootstrap'
 import { closeCurrent } from './close'
-import { back, forward, toggleHistory } from './history'
-import { layerOpen } from './shortcuts'
+import { navigateHistory, toggleHistory } from './history'
+import { layerOpen, popupOpen } from './shortcuts'
 
 /** Records where the window goes, for the log. */
 export function useActionLog(): void {
@@ -63,7 +70,19 @@ export function useAppCommands(): void {
             break
           case 'open-session': {
             const summary = useSessionsStore.getState().byId[command.sessionId]
-            if (summary) openSession(summary.id, summary.projectPath)
+            if (!summary) break
+            const entryId = command.entryId ?? null
+            if (summary.origin === 'bot_main' && !summary.archivedAt && summary.bot?.botId) {
+              openBotChat(summary.bot.botId, summary.id, entryId)
+              break
+            }
+            openSession(summary.id, summary.projectPath)
+            if (entryId) {
+              revealMessage({ sessionId: summary.id, entryId, pos: null })
+              requestAnimationFrame(() =>
+                emitAppEvent({ kind: 'reveal-entry', sessionId: summary.id, entryId }),
+              )
+            }
             break
           }
           case 'open-overview-request':
@@ -87,12 +106,12 @@ export function useAppCommands(): void {
           case 'open-task':
             if (useTasksStore.getState().summaries[command.taskId]) openTask(command.taskId)
             break
-          // The menu has these keys when the page leaves them, as it does under a dialog or menu.
+          // The menu and native swipe/app-command events share these commands; keep Settings openable.
           case 'go-back':
-            if (!layerOpen()) back()
+            if (!popupOpen()) navigateHistory('back', 'command')
             break
           case 'go-forward':
-            if (!layerOpen()) forward()
+            if (!popupOpen()) navigateHistory('forward', 'command')
             break
           case 'show-history':
             toggleHistory(layerOpen())
@@ -112,6 +131,22 @@ export function useAppCommands(): void {
           case 'window-shown':
             setWindowHidden(false)
             break
+          case 'import-provider':
+            queuePendingProviderImport(command.draft)
+            openProviderSettings(null)
+            break
+          case 'import-provider-invalid': {
+            const key =
+              command.reason === 'invalid_endpoint'
+                ? 'settings:providers.add.importLink.errorEndpoint'
+                : command.reason === 'missing_target'
+                  ? 'settings:providers.add.importLink.errorMissingTarget'
+                  : command.reason === 'too_long'
+                    ? 'settings:providers.add.importLink.errorTooLong'
+                    : 'settings:providers.add.importLink.errorInvalid'
+            toast(i18n.t(key), undefined, { tone: 'warning' })
+            break
+          }
           case 'report-problem':
             void openReport(
               command.span

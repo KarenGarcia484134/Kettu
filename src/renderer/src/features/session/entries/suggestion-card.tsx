@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
@@ -10,23 +10,44 @@ import {
   File01Icon,
   Folder01Icon,
   GitBranchIcon,
+  PinIcon,
   PlugSocketIcon,
+  Shield01Icon,
   SparklesIcon,
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
+import type { AgentOptions } from '@shared/agent-host'
 import { isFullAccessMode } from '@shared/agents'
+import { modelHasNoLevels } from '@shared/effort'
 import {
+  CODEX_COLLABORATION_OPTION_ID,
   effectiveModeOf,
   isWorkflowPermissionMode,
   WORKFLOW_PERMISSION_MODES,
   type WorkflowPermissionMode,
 } from '@shared/permission-modes'
-import { keptTool, type StartItem, type StartProgress, type SuggestedTool } from '@shared/workflow'
-import type { Workflow, WorkflowStep, WorkflowSuggestion } from '@shared/workflow'
+import {
+  canRunWorkflowSteps,
+  DEFAULT_WORKFLOW_STEP_AGENT,
+  MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_ROUNDS,
+  keptTool,
+  type AutoModelCandidate,
+  type StartItem,
+  type StartProgress,
+  type StepPick,
+  type SuggestedTool,
+  type TaskStepModelPolicy,
+  type Workflow,
+  type WorkflowDefaultStepAgent,
+  type WorkflowStep,
+  type WorkflowSuggestion,
+} from '@shared/workflow'
 import type { AgentId, ConfigOption, ToolEntry } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
+import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { ApprovalCard } from '@renderer/components/affect/approval-card'
 import { Button } from '@renderer/components/ui/button'
@@ -41,6 +62,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
+import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { ConnectButton } from '@renderer/features/marketplace/connect'
 import { useConnection } from '@renderer/features/marketplace/hooks'
 import { InstallButton } from '@renderer/features/marketplace/install'
@@ -52,13 +74,31 @@ import { WorkflowChart } from '@renderer/features/tasks/workflow-chart'
 import { count, runningFor } from '@renderer/lib/format'
 import { errorMessage, hostAt, sessionHost } from '@renderer/lib/host'
 import { cn } from '@renderer/lib/utils'
+import {
+  optionsOn,
+  picksOf,
+  useAgentOptionsStore,
+  type OptionValues,
+} from '@renderer/stores/agent-options'
+import { agentName, agentsOn, usableAgents, useAgentsStore } from '@renderer/stores/agents'
 import { HostScopeContext, hostScope, LOCAL_SCOPE, useHostScope } from '@renderer/stores/host-scope'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { hostOfSession, sessionArchived, useSessionsStore } from '@renderer/stores/sessions'
 import { useSuggestion, useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
+import { useHostWorkflows } from '@renderer/stores/workflows'
 import { MODE_GLYPH, modeLook } from '../composer/modes'
+import { AgentMenu } from '../new-session/agent-menu'
 import { openTask, openWorkflowMarketplace } from '../new-session/open-task'
-import { listOf, localStepName, WORKFLOW_ICON } from '../new-session/workflow-picks'
+import { readFirstOptions } from '../new-session/prepared'
+import { menuAgents, startValues } from '../new-session/start-options'
+import { AutoModelPoolPicker } from '../new-session/workflow-auto-pool-picker'
+import {
+  listOf,
+  localStepName,
+  pickNames,
+  runsSteps,
+  WORKFLOW_ICON,
+} from '../new-session/workflow-picks'
 import { useSessionView } from '../use-thread'
 import { revealWaiting } from './helpers'
 import { canEditSuggestion, cardIdOf, suggestionFallbackName } from './workflow-tools'
@@ -172,6 +212,18 @@ function Card({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
       return <StartedLine card={card} taskId={answer.taskId} agent={agent} />
     case 'declined':
       return <DeclinedLine card={card} />
+    case 'superseded':
+      return <InvalidatedCard card={card} agent={agent} kind="superseded" />
+    case 'revoked':
+      return (
+        <InvalidatedCard
+          card={card}
+          agent={agent}
+          kind="revoked"
+          by={answer.by}
+          reason={answer.reason ?? null}
+        />
+      )
     case 'saved':
       return <SavedLine card={card} workflowId={answer.workflowId} />
     case 'not_saved':
@@ -203,6 +255,136 @@ function useToolState(tool: SuggestedTool) {
   return { kept, server, on, ready }
 }
 
+function modelOption(entry: AgentOptions | undefined): ConfigOption | undefined {
+  return entry?.config.find((o) => o.category === 'model' && o.type === 'select')
+}
+
+function levelOption(
+  entry: AgentOptions | undefined,
+  model: string | null,
+): ConfigOption | undefined {
+  if (modelHasNoLevels(entry?.noLevels, model)) return undefined
+  return (
+    (model === null ? undefined : entry?.levels[model]) ??
+    entry?.config.find((o) => o.category === 'thought_level' && o.type === 'select')
+  )
+}
+
+/** 从静态 AgentOptions 或发起会话实时配置还原出 AgentMenu 使用的 OptionValues。 */
+function valuesFromPick(entry: AgentOptions | undefined, pick: StepPick): OptionValues {
+  const values: OptionValues = {}
+  const model = modelOption(entry)
+  if (model && pick.model !== null) values[model.id] = pick.model
+  const level = levelOption(entry, pick.model)
+  if (level && pick.effort !== null) values[level.id] = pick.effort
+  return values
+}
+
+/** 从发起会话的实时 ConfigOption 提取模型与思考层级选项值。 */
+function valuesFromConfig(config: readonly ConfigOption[] | undefined): OptionValues {
+  const values: OptionValues = {}
+  if (!config) return values
+  for (const opt of config) {
+    if (
+      (opt.category === 'model' || opt.category === 'thought_level') &&
+      typeof opt.value === 'string' &&
+      opt.value.trim() !== ''
+    ) {
+      values[opt.id] = opt.value
+    }
+  }
+  return values
+}
+
+function optionChoiceName(
+  config: readonly ConfigOption[] | undefined,
+  category: 'model' | 'thought_level',
+  value: string | null,
+): string | null {
+  if (!config || value === null) return null
+  const opt = config.find((o) => o.category === category && o.type === 'select')
+  return opt?.choices?.find((c) => c.value === value)?.name ?? null
+}
+function resolveLockedPick(params: {
+  agentId: AgentId | null
+  values: OptionValues
+  customModel: string
+  entry: AgentOptions | undefined
+  liveConfig?: readonly ConfigOption[]
+}): StepPick | null {
+  const { agentId, values, customModel, entry, liveConfig } = params
+  if (!agentId) return null
+  const modelOpt =
+    modelOption(entry) ?? liveConfig?.find((o) => o.category === 'model' && o.type === 'select')
+  const trimmedCustom = customModel.trim()
+  const chosenModel = modelOpt ? values[modelOpt.id] : undefined
+  const modelValue =
+    trimmedCustom !== ''
+      ? trimmedCustom
+      : typeof chosenModel === 'string'
+        ? chosenModel
+        : typeof modelOpt?.value === 'string'
+          ? modelOpt.value
+          : null
+  const levelOpt =
+    levelOption(entry, modelValue) ??
+    liveConfig?.find((o) => o.category === 'thought_level' && o.type === 'select') ??
+    entry?.config.find((o) => o.category === 'thought_level' && o.type === 'select')
+  const chosenEffort = levelOpt ? values[levelOpt.id] : undefined
+  const effortValue =
+    typeof chosenEffort === 'string'
+      ? chosenEffort
+      : typeof levelOpt?.value === 'string'
+        ? levelOpt.value
+        : null
+  return {
+    agentId,
+    model: modelValue,
+    effort: effortValue,
+  }
+}
+
+interface StepModelSelection {
+  mode: 'auto' | 'locked'
+  touched: boolean
+  /** `undefined` inherits host default Auto pool; `null` lifts restriction; array overrides for this task. */
+  poolOverride: AutoModelCandidate[] | null | undefined
+  agentId: AgentId | null
+  values: OptionValues
+  customModel: string
+}
+
+function initialStepModelSelection(
+  defaultStepAgent: WorkflowDefaultStepAgent,
+  hostId: string | null,
+): StepModelSelection {
+  if (defaultStepAgent.mode !== 'pinned') {
+    return {
+      mode: 'auto',
+      touched: false,
+      poolOverride: undefined,
+      agentId: null,
+      values: {},
+      customModel: '',
+    }
+  }
+  const entry = optionsOn(useAgentOptionsStore.getState(), hostId)[defaultStepAgent.agentId]
+  const pick: StepPick = {
+    agentId: defaultStepAgent.agentId,
+    model: defaultStepAgent.model,
+    effort: defaultStepAgent.effort ?? null,
+  }
+  const listed = modelOption(entry)?.choices?.some((c) => c.value === defaultStepAgent.model)
+  return {
+    mode: 'locked',
+    touched: false,
+    poolOverride: undefined,
+    agentId: defaultStepAgent.agentId,
+    values: valuesFromPick(entry, pick),
+    customModel: listed ? '' : defaultStepAgent.model,
+  }
+}
+
 // The card while it waits, starts or stopped on a failure.
 
 function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
@@ -215,12 +397,43 @@ function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
   const otherHost = useOtherHost(scope.hostId)
   const away = !!(otherHost && isAway(otherHost.connection))
   const config = useSessionView(card.sessionId)?.config
+  const defaultStepAgent = scope.useSettingsStore(
+    (s) => s.settings.workflow.defaultStepAgent ?? DEFAULT_WORKFLOW_STEP_AGENT,
+  )
+  const agentOptions = useAgentOptionsStore((s) => optionsOn(s, scope.hostId))
   const editing = useSuggestionsStore((s) => s.editing[card.sessionId]?.cardId === card.id)
   const [error, setError] = useState<string | null>(null)
   const [file, setFile] = useState(false)
+  const [revoking, setRevoking] = useState(false)
   const [blocked, setBlocked] = useState<string[]>([])
   const [permissionMode, setPermissionMode] = useState<WorkflowPermissionMode | 'inherit'>(
     'inherit',
+  )
+  const [breakerState, setBreakerState] = useState<{
+    maxRounds: number | null
+    maxDurationMinutes: number | null
+    touched: boolean
+  }>(() => ({
+    maxRounds: card.workflow.maxRounds ?? null,
+    maxDurationMinutes: card.workflow.maxDurationMinutes ?? null,
+    touched: false,
+  }))
+  const [stepModelState, setStepModelState] = useState<StepModelSelection>(() =>
+    initialStepModelSelection(defaultStepAgent, scope.hostId),
+  )
+  const sourceAgentId = summary?.agentId ?? card.agentId
+  const lockedPick = useMemo(
+    () =>
+      stepModelState.mode === 'locked'
+        ? resolveLockedPick({
+            agentId: stepModelState.agentId,
+            values: stepModelState.values,
+            customModel: stepModelState.customModel,
+            entry: stepModelState.agentId ? agentOptions[stepModelState.agentId] : undefined,
+            liveConfig: stepModelState.agentId === sourceAgentId ? config : undefined,
+          })
+        : null,
+    [stepModelState, agentOptions, sourceAgentId, config],
   )
   const answer = card.answer
   const save = card.purpose === 'save'
@@ -232,7 +445,7 @@ function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
     away,
     archived,
     origin: summary?.origin,
-    worktreeState: summary?.worktree?.state,
+    worktree: summary?.worktree,
   })
   const name = nameOf(card.workflow, i18n.language)
 
@@ -250,33 +463,63 @@ function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
     if (store.connections === null) void store.loadConnections()
   }, [signs, scope])
 
-  const answerWith = async (kind: 'start' | 'decline' | 'another' | 'save' | 'not_save') => {
+  const answerWith = async (
+    kind: 'start' | 'decline' | 'another' | 'save' | 'not_save' | 'revoke',
+  ) => {
     setError(null)
+    const stepModel: TaskStepModelPolicy | undefined =
+      kind !== 'start'
+        ? undefined
+        : stepModelState.mode === 'locked' && lockedPick
+          ? { mode: 'locked', pick: lockedPick }
+          : stepModelState.mode === 'auto' && stepModelState.poolOverride !== undefined
+            ? { mode: 'auto', pool: stepModelState.poolOverride }
+            : stepModelState.mode === 'auto' && stepModelState.touched
+              ? { mode: 'auto' }
+              : undefined
     // Pass non-mode session options along with the chosen task-level permission policy (inheriting
     // the originating session's effective mode by default, or applying an explicit override).
+    const lockedToOtherAgent =
+      stepModel?.mode === 'locked' && stepModel.pick.agentId !== sourceAgentId
     const options =
-      kind === 'start'
+      kind === 'start' && !lockedToOtherAgent
         ? Object.fromEntries(
-            (config ?? []).filter((o) => o.category !== 'mode').map((o) => [o.id, o.value]),
+            (config ?? [])
+              .filter(
+                (o) =>
+                  o.category !== 'mode' &&
+                  o.id !== CODEX_COLLABORATION_OPTION_ID &&
+                  (stepModel?.mode !== 'locked' ||
+                    (o.category !== 'model' && o.category !== 'thought_level')),
+              )
+              .map((o) => [o.id, o.value]),
           )
         : undefined
     if (kind === 'start') {
       holdChart(card.id)
       useSuggestionsStore.setState((s) => ({ pressed: { ...s.pressed, [card.id]: true } }))
     }
+    if (kind === 'revoke') setRevoking(true)
     try {
       const language = kind === 'start' ? i18n.language || undefined : undefined
+      const sendBreaker = kind === 'start' && breakerState.touched
       const view = await hostAt(scope.hostId, 'workflows.answerSuggestion', {
         id: card.id,
         answer: kind,
+        ...(stepModel?.mode === 'locked' ? { agentId: stepModel.pick.agentId } : {}),
         ...(options ? { options } : {}),
         ...(kind === 'start' ? { permissionMode } : {}),
+        ...(stepModel ? { stepModel } : {}),
+        ...(sendBreaker ? { maxRounds: breakerState.maxRounds } : {}),
+        ...(sendBreaker ? { maxDurationMinutes: breakerState.maxDurationMinutes } : {}),
         ...(language ? { language } : {}),
       })
       useSuggestionsStore.getState().receive(view)
     } catch (caught) {
       setError(errorMessage(caught))
       throw caught
+    } finally {
+      if (kind === 'revoke') setRevoking(false)
     }
   }
 
@@ -307,6 +550,20 @@ function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
         title={save ? t('workflow.card.saveTitle', { name }) : t('workflow.card.title')}
         description={<Summary card={card} />}
         icon={<Icon icon={WORKFLOW_ICON} size={15} />}
+        badge={
+          !save && (waiting || failed) && !away ? (
+            <button
+              type="button"
+              disabled={revoking}
+              title={t('workflow.card.revokeHint')}
+              onClick={() => void answerWith('revoke').catch(() => undefined)}
+              className="ks-suggest__revoke"
+            >
+              <Glyph icon={CancelCircleIcon} size={12} />
+              <span>{t('workflow.card.revoke')}</span>
+            </button>
+          ) : undefined
+        }
         label={label}
         approveLabel={
           save
@@ -324,7 +581,10 @@ function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
         shortcuts
         status="pending"
         note={note && <span className={cn(blocked.length > 0 && 'text-warning')}>{note}</span>}
-        approveDisabled={waiting && blocked.length > 0}
+        approveDisabled={
+          !save &&
+          ((waiting && blocked.length > 0) || (stepModelState.mode === 'locked' && !lockedPick))
+        }
         hideActions={starting}
         onApprove={() => answerWith(save ? 'save' : 'start')}
         onDeny={() => void answerWith(save ? 'not_save' : 'decline').catch(() => undefined)}
@@ -338,21 +598,40 @@ function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
               !starting && (
                 <Facts
                   card={card}
-                  sourceAgentId={summary?.agentId ?? card.agentId}
+                  sourceAgentId={sourceAgentId}
                   sourceConfig={config}
+                  stepModel={stepModelState}
+                  lockedPick={lockedPick}
+                  onStepModelChange={setStepModelState}
                   permissionMode={permissionMode}
                   onPermissionModeChange={setPermissionMode}
+                  breaker={breakerState}
+                  onBreakerChange={setBreakerState}
                   disabled={away}
                 />
               )
             )}
             {failed && !save && (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-meta text-secondary">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-meta text-secondary">
+                <StepModelPicker
+                  workflow={card.workflow}
+                  sourceAgentId={sourceAgentId}
+                  sourceConfig={config}
+                  value={stepModelState}
+                  lockedPick={lockedPick}
+                  onChange={setStepModelState}
+                  disabled={away}
+                />
                 <PermissionPicker
-                  sourceAgentId={summary?.agentId ?? card.agentId}
+                  sourceAgentId={sourceAgentId}
                   sourceConfig={config}
                   value={permissionMode}
                   onChange={setPermissionMode}
+                  disabled={away}
+                />
+                <CircuitBreakerPicker
+                  value={breakerState}
+                  onChange={setBreakerState}
                   disabled={away}
                 />
               </div>
@@ -458,15 +737,29 @@ function Facts({
   card,
   sourceAgentId,
   sourceConfig,
+  stepModel,
+  lockedPick,
+  onStepModelChange,
   permissionMode,
   onPermissionModeChange,
+  breaker,
+  onBreakerChange,
   disabled,
 }: {
   card: WorkflowSuggestion
   sourceAgentId: AgentId
   sourceConfig: readonly ConfigOption[] | undefined
+  stepModel: StepModelSelection
+  lockedPick: StepPick | null
+  onStepModelChange: (next: StepModelSelection) => void
   permissionMode: WorkflowPermissionMode | 'inherit'
   onPermissionModeChange: (next: WorkflowPermissionMode | 'inherit') => void
+  breaker: { maxRounds: number | null; maxDurationMinutes: number | null; touched: boolean }
+  onBreakerChange: (next: {
+    maxRounds: number | null
+    maxDurationMinutes: number | null
+    touched: boolean
+  }) => void
   disabled: boolean
 }) {
   const { t } = useTranslation('session')
@@ -481,7 +774,15 @@ function Facts({
           ? t('workflow.card.firstRun')
           : t('workflow.card.about', { time: rough(pastMs) })}
       </Fact>
-      <Fact icon={SparklesIcon}>{t('workflow.card.autoModel')}</Fact>
+      <StepModelPicker
+        workflow={card.workflow}
+        sourceAgentId={sourceAgentId}
+        sourceConfig={sourceConfig}
+        value={stepModel}
+        lockedPick={lockedPick}
+        onChange={onStepModelChange}
+        disabled={disabled}
+      />
       <Fact icon={DashboardSpeed01Icon}>
         {agents > 6 || branches ? t('workflow.card.usesMuchMore') : t('workflow.card.usesMore')}
       </Fact>
@@ -497,7 +798,385 @@ function Facts({
         onChange={onPermissionModeChange}
         disabled={disabled}
       />
+      <CircuitBreakerPicker value={breaker} onChange={onBreakerChange} disabled={disabled} />
     </div>
+  )
+}
+
+/** Optional global circuit breaker start-option control on the workflow suggestion card. */
+function CircuitBreakerPicker({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: { maxRounds: number | null; maxDurationMinutes: number | null; touched: boolean }
+  onChange: (next: {
+    maxRounds: number | null
+    maxDurationMinutes: number | null
+    touched: boolean
+  }) => void
+  disabled: boolean
+}) {
+  const { t } = useTranslation('session')
+  const active = value.maxRounds !== null || value.maxDurationMinutes !== null
+  const label = active
+    ? [
+        value.maxRounds !== null
+          ? t('workflow.card.breaker.rounds', { count: value.maxRounds })
+          : null,
+        value.maxDurationMinutes !== null
+          ? t('workflow.card.breaker.duration', { count: value.maxDurationMinutes })
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : t('workflow.card.breaker.unlimited')
+
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            disabled={disabled}
+            aria-label={t('workflow.card.breaker.label')}
+            title={t('workflow.card.breaker.title')}
+            className={cn(
+              'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border border-(--thread-line) bg-card px-2 py-0.5 text-meta transition-colors hover:text-primary disabled:opacity-50',
+              active ? 'text-primary' : 'text-secondary',
+            )}
+          />
+        }
+      >
+        <Glyph
+          icon={Shield01Icon}
+          size={13}
+          className={cn('shrink-0', active ? 'text-(--control-on)' : 'text-tertiary')}
+        />
+        <span className="min-w-0 truncate tabular-nums">{label}</span>
+        <Glyph icon={ArrowDown01Icon} size={11} className="shrink-0 text-tertiary" />
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={6}
+        className="w-72 max-w-[calc(100vw-2rem)] gap-2.5 p-3"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-meta font-semibold text-primary">
+            {t('workflow.card.breaker.title')}
+          </span>
+          {active && (
+            <button
+              type="button"
+              onClick={() => onChange({ maxRounds: null, maxDurationMinutes: null, touched: true })}
+              className="text-small text-link hover:underline"
+            >
+              {t('workflow.card.breaker.reset')}
+            </button>
+          )}
+        </div>
+        <p className="text-small leading-relaxed text-tertiary">
+          {t('workflow.card.breaker.hint')}
+        </p>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="text-small text-tertiary">{t('workflow.card.breaker.maxRounds')}</span>
+            <input
+              type="number"
+              min={1}
+              max={MAX_WORKFLOW_ROUNDS}
+              value={value.maxRounds ?? ''}
+              placeholder={t('workflow.card.breaker.placeholder')}
+              onChange={(event) => {
+                const raw = event.target.value.trim()
+                if (!raw) {
+                  onChange({ ...value, maxRounds: null, touched: true })
+                  return
+                }
+                const parsed = Number.parseInt(raw, 10)
+                if (Number.isInteger(parsed) && parsed >= 1) {
+                  onChange({
+                    ...value,
+                    maxRounds: Math.min(MAX_WORKFLOW_ROUNDS, parsed),
+                    touched: true,
+                  })
+                }
+              }}
+              className="h-7.5 rounded-lg bg-subtle px-2 text-small text-primary tabular-nums outline-none placeholder:text-tertiary focus:ring-[1.5px] focus:ring-(--focus)"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-small text-tertiary">
+              {t('workflow.card.breaker.maxDuration')}
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={MAX_WORKFLOW_DURATION_MINUTES}
+              value={value.maxDurationMinutes ?? ''}
+              placeholder={t('workflow.card.breaker.placeholder')}
+              onChange={(event) => {
+                const raw = event.target.value.trim()
+                if (!raw) {
+                  onChange({ ...value, maxDurationMinutes: null, touched: true })
+                  return
+                }
+                const parsed = Number.parseInt(raw, 10)
+                if (Number.isInteger(parsed) && parsed >= 1) {
+                  onChange({
+                    ...value,
+                    maxDurationMinutes: Math.min(MAX_WORKFLOW_DURATION_MINUTES, parsed),
+                    touched: true,
+                  })
+                }
+              }}
+              className="h-7.5 rounded-lg bg-subtle px-2 text-small text-primary tabular-nums outline-none placeholder:text-tertiary focus:ring-[1.5px] focus:ring-(--focus)"
+            />
+          </label>
+        </div>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/** Auto / Fixed model selector on the workflow suggestion card (shared by desktop and web), supporting per-task Auto candidate pool overrides and fixed Agent/model/effort pins. */
+function StepModelPicker({
+  workflow,
+  sourceAgentId,
+  sourceConfig,
+  value,
+  lockedPick,
+  onChange,
+  disabled,
+}: {
+  workflow: Workflow
+  sourceAgentId: AgentId
+  sourceConfig: readonly ConfigOption[] | undefined
+  value: StepModelSelection
+  lockedPick: StepPick | null
+  onChange: (next: StepModelSelection) => void
+  disabled: boolean
+}) {
+  const { t } = useTranslation('session')
+  const { hostId } = useHostScope()
+  const entries = useAgentOptionsStore((s) => optionsOn(s, hostId))
+  const hostWorkflows = useHostWorkflows(hostId)
+  const settingsPool = hostWorkflows.settings?.autoModelPool ?? null
+  const effectivePool = value.poolOverride !== undefined ? value.poolOverride : settingsPool
+
+  const lockedTarget = (() => {
+    if (!lockedPick) return null
+    const entry = entries[lockedPick.agentId]
+    const names = pickNames(entry, lockedPick)
+    const live = lockedPick.agentId === sourceAgentId ? sourceConfig : undefined
+    const modelLabel =
+      names.model ?? optionChoiceName(live, 'model', lockedPick.model) ?? lockedPick.model
+    const effortLabel =
+      names.effort ??
+      optionChoiceName(live, 'thought_level', lockedPick.effort) ??
+      lockedPick.effort
+    return [agentName(lockedPick.agentId, hostId), modelLabel, effortLabel]
+      .filter(Boolean)
+      .join(' · ')
+  })()
+
+  const switchToAuto = () => {
+    onChange({ ...value, mode: 'auto', touched: true })
+  }
+
+  const switchToLocked = () => {
+    if (value.agentId !== null) {
+      onChange({ ...value, mode: 'locked', touched: true })
+      void readFirstOptions(hostId, value.agentId)
+      return
+    }
+    const { order, byId } = agentsOn(useAgentsStore.getState(), hostId)
+    const available = menuAgents(usableAgents(order, byId), true).filter((s) => runsSteps(s))
+    const seedAgentId: AgentId | null = canRunWorkflowSteps(sourceAgentId)
+      ? sourceAgentId
+      : (available[0]?.id ?? null)
+    if (!seedAgentId) {
+      onChange({ ...value, mode: 'locked', touched: true })
+      return
+    }
+    const entry = optionsOn(useAgentOptionsStore.getState(), hostId)[seedAgentId]
+    const baseValues =
+      seedAgentId === sourceAgentId && sourceConfig && sourceConfig.length > 0
+        ? valuesFromConfig(sourceConfig)
+        : (picksOf(useAgentOptionsStore.getState(), hostId, seedAgentId) ?? {})
+    const settled = entry ? startValues(entry, baseValues) : baseValues
+    void readFirstOptions(hostId, seedAgentId)
+    onChange({
+      mode: 'locked',
+      touched: true,
+      poolOverride: value.poolOverride,
+      agentId: seedAgentId,
+      values: settled,
+      customModel: '',
+    })
+  }
+
+  const triggerText =
+    value.mode === 'auto'
+      ? value.poolOverride !== undefined
+        ? effectivePool === null
+          ? t('workflow.autoPool.triggerOverrideAll')
+          : t('workflow.autoPool.triggerOverrideCount', { count: effectivePool.length })
+        : effectivePool !== null
+          ? t('workflow.autoPool.triggerSettingsCount', { count: effectivePool.length })
+          : t('workflow.card.autoModel')
+      : lockedTarget
+        ? t('workflow.card.lockedModelBadge', { target: lockedTarget })
+        : t('workflow.card.lockedModelEmpty')
+
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            disabled={disabled}
+            title={triggerText}
+            aria-label={t('workflow.card.modelPicker.label')}
+            className={cn(
+              'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border border-(--thread-line) bg-card px-2 py-0.5 text-meta transition-colors hover:text-primary disabled:opacity-50',
+              value.mode === 'locked' || effectivePool !== null ? 'text-primary' : 'text-secondary',
+            )}
+          />
+        }
+      >
+        {value.mode === 'locked' && lockedPick ? (
+          <AgentMark agent={lockedPick.agentId} size={13} hostId={hostId} />
+        ) : (
+          <Glyph icon={SparklesIcon} size={13} className="shrink-0 text-tertiary" />
+        )}
+        <span className="min-w-0 truncate">{triggerText}</span>
+        <Glyph icon={ArrowDown01Icon} size={11} className="shrink-0 text-tertiary" />
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={6}
+        className="w-80 max-w-[calc(100vw-2rem)] gap-2.5 p-3"
+      >
+        <div
+          role="radiogroup"
+          aria-label={t('workflow.card.modelPicker.label')}
+          className="grid grid-cols-2 gap-1 rounded-[9px] bg-subtle p-0.5 shadow-[inset_0_0_0_0.5px_var(--border-subtle)]"
+        >
+          <button
+            type="button"
+            role="radio"
+            aria-checked={value.mode === 'auto'}
+            onClick={switchToAuto}
+            className={cn(
+              'inline-flex h-7 items-center justify-center gap-1.5 rounded-[7px] px-2 text-small font-medium transition-colors',
+              value.mode === 'auto'
+                ? 'bg-surface text-primary shadow-xs'
+                : 'text-tertiary hover:text-primary',
+            )}
+          >
+            <Glyph icon={SparklesIcon} size={11} />
+            <span className="truncate">{t('workflow.card.modelPicker.auto')}</span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={value.mode === 'locked'}
+            onClick={switchToLocked}
+            className={cn(
+              'inline-flex h-7 items-center justify-center gap-1.5 rounded-[7px] px-2 text-small font-medium transition-colors',
+              value.mode === 'locked'
+                ? 'bg-surface text-primary shadow-xs'
+                : 'text-tertiary hover:text-primary',
+            )}
+          >
+            <Glyph icon={PinIcon} size={11} />
+            <span className="truncate">{t('workflow.card.modelPicker.locked')}</span>
+          </button>
+        </div>
+
+        {value.mode === 'auto' ? (
+          <AutoModelPoolPicker
+            hostId={hostId}
+            value={effectivePool}
+            onChange={(next) =>
+              onChange({ ...value, mode: 'auto', touched: true, poolOverride: next })
+            }
+            inherited={{
+              pool: settingsPool,
+              isOverridden: value.poolOverride !== undefined,
+              onReset: () => onChange({ ...value, poolOverride: undefined }),
+            }}
+            workflow={workflow}
+            disabled={disabled}
+            compact
+          />
+        ) : (
+          <div className="flex flex-col gap-2">
+            <span className="text-small font-medium text-tertiary">
+              {t('workflow.card.modelPicker.agentLabel')}
+            </span>
+            <div className="rounded-xl bg-subtle/70 p-1 shadow-[inset_0_0_0_0.5px_var(--border-subtle)]">
+              <AgentMenu
+                only={runsSteps}
+                agentId={value.agentId}
+                values={value.values}
+                hostId={hostId}
+                triggerClassName="w-full justify-between px-2"
+                onChoose={(id, model) => {
+                  const entry = optionsOn(useAgentOptionsStore.getState(), hostId)[id]
+                  const next = {
+                    ...(picksOf(useAgentOptionsStore.getState(), hostId, id) ?? {}),
+                  }
+                  const opt = modelOption(entry)
+                  if (opt) {
+                    if (model === null) delete next[opt.id]
+                    else next[opt.id] = model
+                  }
+                  const settled = entry ? startValues(entry, next) : next
+                  onChange({
+                    mode: 'locked',
+                    touched: true,
+                    poolOverride: value.poolOverride,
+                    agentId: id,
+                    values: settled,
+                    customModel: '',
+                  })
+                }}
+                onValues={(optionId, optionValue) =>
+                  onChange({
+                    ...value,
+                    mode: 'locked',
+                    touched: true,
+                    values: { ...value.values, [optionId]: optionValue },
+                  })
+                }
+              />
+            </div>
+            {value.agentId !== null && (
+              <input
+                type="text"
+                value={value.customModel}
+                onChange={(event) =>
+                  onChange({
+                    ...value,
+                    mode: 'locked',
+                    touched: true,
+                    customModel: event.target.value,
+                  })
+                }
+                placeholder={t('workflow.card.modelPicker.customModelPlaceholder')}
+                spellCheck={false}
+                className="h-7 w-full rounded-lg bg-(--bg-surface) px-2.5 font-mono text-code text-primary shadow-[inset_0_0_0_0.5px_var(--border-strong)] outline-none placeholder:font-sans placeholder:text-tertiary focus-visible:shadow-[inset_0_0_0_1px_var(--focus)]"
+              />
+            )}
+            <p className="text-small text-tertiary">{t('workflow.card.modelPicker.lockedHint')}</p>
+          </div>
+        )}
+      </PopoverContent>
+    </Popover>
   )
 }
 
@@ -1041,5 +1720,82 @@ function NotSavedLine({ card }: { card: WorkflowSuggestion }) {
     <AnsweredLine icon={WORKFLOW_ICON} tone="quiet">
       {t('workflow.card.notSaved', { name: nameOf(card.workflow, i18n.language) })}
     </AnsweredLine>
+  )
+}
+
+/**
+ * Greyed-out read-only card rendered when a workflow suggestion is automatically superseded by a
+ * newer suggestion in the same session or manually/programmatically revoked: locks its Start action
+ * while keeping its workflow summary and file inspectable for history.
+ */
+function InvalidatedCard({
+  card,
+  agent,
+  kind,
+  by,
+  reason,
+}: {
+  card: WorkflowSuggestion
+  agent: string
+  kind: 'superseded' | 'revoked'
+  by?: 'user' | 'agent'
+  reason?: string | null
+}) {
+  const { t, i18n } = useTranslation('session')
+  const [file, setFile] = useState(false)
+  const name = nameOf(card.workflow, i18n.language)
+  const badgeText =
+    kind === 'superseded'
+      ? t('workflow.card.supersededBadge')
+      : by === 'agent'
+        ? t('workflow.card.revokedByAgentBadge')
+        : t('workflow.card.revokedBadge')
+
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="px-0.5 text-hint text-(--thread-faint)">
+        {t('workflow.card.label', { agent })}
+      </span>
+      <div className="ks-suggest-invalid" aria-disabled="true">
+        <div className="flex min-w-0 items-center justify-between gap-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="grid size-5 shrink-0 place-items-center rounded-md bg-subtle text-tertiary">
+              <Glyph icon={WORKFLOW_ICON} size={13} />
+            </span>
+            <span
+              title={name}
+              className="min-w-0 truncate text-label font-medium text-tertiary line-through"
+            >
+              {name}
+            </span>
+          </div>
+          <span className="ks-suggest-invalid__badge">{badgeText}</span>
+        </div>
+        <p className="text-meta text-tertiary">
+          <Summary card={card} />
+        </p>
+        {reason && <p className="text-small text-tertiary">{reason}</p>}
+        <div className="ks-suggest-invalid__foot">
+          <span className="min-w-0 flex-1 text-small text-tertiary">
+            {t('workflow.card.invalidatedHint')}
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setFile(true)}
+              className="inline-flex items-center gap-1 text-small text-tertiary transition-colors hover:text-primary hover:underline"
+            >
+              <Glyph icon={File01Icon} size={12} />
+              <span>{t('workflow.card.viewFile')}</span>
+            </button>
+            <Button size="xs" variant="outline" disabled className="cursor-not-allowed">
+              <Glyph icon={CancelCircleIcon} size={12} />
+              <span>{t('workflow.card.lockedStart')}</span>
+            </Button>
+          </div>
+        </div>
+      </div>
+      <FileDialog card={card} open={file} onClose={() => setFile(false)} />
+    </div>
   )
 }

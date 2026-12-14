@@ -1,15 +1,22 @@
 // 按智能体与按会话选用纯静态模型服务商的共享契约与兼容规则。
 // 仅直连上游（或用户自用的本地反代如 Magpie / CLIProxy），不包含内置本地网关概念。
 
+import { harnessOf } from './agents'
+import { carriedEffort } from './effort'
 import {
+  modelProtocols,
   PROVIDER_PROTOCOLS,
+  providerProtocols,
   type DiscoveredConfigProvider,
   type ModelProvider,
   type ProviderBalance,
   type ProviderEndpoints,
+  type ProviderModel,
   type ProviderProtocol,
+  type ProviderProtocolTestResult,
+  type ProviderStatus,
 } from './providers'
-import type { AgentId, HarnessId, SessionProviderView } from './thread'
+import type { AgentId, ConfigOption, HarnessId, SessionProviderView } from './thread'
 
 export type { DiscoveredConfigProvider }
 
@@ -20,17 +27,20 @@ export interface AgentProviderTerminalConfig {
   backedUp?: boolean
 }
 
-/** 绑定到单个智能体的服务商条目，包含模型角色映射与终端配置直写开关。 */
+/** Binding of one model provider to an agent, with optional model roles, terminal write, and conversion toggle. */
 export interface AgentProviderBinding {
   providerId: string
-  mainModel: string
-  /** 为 null 或省略时跟随 mainModel。 */
+  /** Optional legacy main model; omitted when the session model menu chooses directly. */
+  mainModel?: string
+  /** Optional fast/auxiliary model override; null or omitted follows the session model. */
   fastModel?: string | null
-  /** 为 null 或省略时跟随 mainModel。 */
+  /** Optional subagent model override; null or omitted follows the session model. */
   subagentModel?: string | null
-  /** 显式覆盖的上下文窗口（token 数）；为 null 或省略时使用模型预设。 */
+  /** Explicit context window override in tokens; uses model metadata when null or omitted. */
   contextWindow?: number | null
   terminal?: AgentProviderTerminalConfig
+  /** Whether Kettu converts protocols locally when agent and provider differ; defaults to true when absent. */
+  convert?: boolean
 }
 
 /** 智能体设置页中配置的新建会话默认来源（官方账号或某个已绑定服务商）。 */
@@ -44,23 +54,25 @@ export interface AgentProvidersConfig {
   defaultSelection?: AgentDefaultProviderChoice | null
 }
 
-/** 批量设置智能体已选服务商时的入参项。 */
+/** Input item for replacing an agent's selected providers. */
 export interface AgentProviderSelectionInput {
   providerId: string
   mainModel?: string
   fastModel?: string | null
   subagentModel?: string | null
   contextWindow?: number | null
+  convert?: boolean
 }
 
-/** 更新单个服务商绑定的模型、上下文窗口与终端配置开关时的入参。 */
+/** Input for updating a single agent-provider binding. */
 export interface AgentProviderBindingUpdateInput {
   providerId: string
-  mainModel: string
+  mainModel?: string
   fastModel?: string | null
   subagentModel?: string | null
   contextWindow?: number | null
   terminal?: { enabled: boolean }
+  convert?: boolean
 }
 
 /** 会话当前激活的提供方目标。 */
@@ -107,6 +119,8 @@ export const HARNESS_SUPPORTED_PROTOCOLS: Partial<Record<HarnessId, readonly Pro
     codex: ['responses'],
     opencode: ['anthropic', 'chat', 'responses'],
     pi: ['anthropic', 'chat', 'responses'],
+    deepseek: ['chat', 'responses', 'anthropic'],
+    gemini: ['gemini'],
   }
 
 export function supportedProtocolsForHarness(harnessId: HarnessId): readonly ProviderProtocol[] {
@@ -115,6 +129,18 @@ export function supportedProtocolsForHarness(harnessId: HarnessId): readonly Pro
 
 export function supportsModelProviders(harnessId: HarnessId): boolean {
   return supportedProtocolsForHarness(harnessId).length > 0
+}
+
+/** Harnesses whose terminal configuration file Kettu can write and clear for a provider binding. */
+export const TERMINAL_CONFIG_HARNESSES: readonly HarnessId[] = [
+  'claude-code',
+  'codex',
+  'opencode',
+  'pi',
+]
+
+export function supportsTerminalProviderConfig(harnessId: HarnessId): boolean {
+  return TERMINAL_CONFIG_HARNESSES.includes(harnessId)
 }
 
 export type HarnessCompatibilityResult =
@@ -147,25 +173,219 @@ export function checkHarnessProviderCompatibility(
   }
 }
 
+/** Upstream conversion order for each target protocol when its native endpoint is unavailable. */
+export const PROTOCOL_CONVERSION_PREFERENCE: Record<ProviderProtocol, readonly ProviderProtocol[]> =
+  {
+    anthropic: ['gemini', 'chat', 'responses'],
+    // Gemini first: its native endpoint keeps thought signatures on tool calls.
+    responses: ['gemini', 'chat', 'anthropic'],
+    gemini: ['chat', 'anthropic', 'responses'],
+    chat: ['anthropic', 'responses', 'gemini'],
+  }
+
+/** Upstream conversion preference for harnesses that only speak one native protocol. */
+export const CONVERSION_UPSTREAM_PREFERENCE: Partial<
+  Record<
+    HarnessId,
+    {
+      agentProtocol: ProviderProtocol
+      upstreams: readonly ProviderProtocol[]
+    }
+  >
+> = {
+  'claude-code': {
+    agentProtocol: 'anthropic',
+    upstreams: PROTOCOL_CONVERSION_PREFERENCE.anthropic,
+  },
+  // Gemini first: its native endpoint keeps thought signatures on tool calls.
+  codex: {
+    agentProtocol: 'responses',
+    upstreams: PROTOCOL_CONVERSION_PREFERENCE.responses,
+  },
+  gemini: {
+    agentProtocol: 'gemini',
+    upstreams: PROTOCOL_CONVERSION_PREFERENCE.gemini,
+  },
+}
+
 /**
- * 判定已有会话中从 `current` 切换到 `next` 的策略：
- * - 首轮未发或同服务商（含同为官方）：原地直接切换；
- * - Claude Code / Codex 跨越官方订阅与第三方服务商边界：按跨智能体交接新建原生会话；
- * - 跨协议切换（如 Anthropic <-> OpenAI Chat/Responses）：交接新建原生会话；
- * - Claude Code 使用思考模型后跨 Anthropic 服务商切换：因思考签名不跨家兼容，交接新建原生会话；
- * - 同协议兼容切换：下一轮生效并提示重建提示词缓存。
+ * When `protocol` did not probe `ok` directly, picks the preferred `ok` upstream protocol that
+ * Kettu's local protocol bridge will convert through, carrying that upstream's measured latency.
+ * Returns null when `protocol` is already directly `ok` or no other protocol probed `ok`.
+ */
+export function resolveConvertedProtocolProbe(
+  protocol: ProviderProtocol,
+  results: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>> | null | undefined,
+): { upstream: ProviderProtocol; latencyMs: number | null } | null {
+  if (!results) return null
+  if (results[protocol]?.status === 'ok') return null
+  for (const upstream of PROTOCOL_CONVERSION_PREFERENCE[protocol]) {
+    const candidate = results[upstream]
+    if (candidate?.status === 'ok') {
+      return { upstream, latencyMs: candidate.latencyMs }
+    }
+  }
+  return null
+}
+
+/**
+ * Filters configured protocols against the latest probe results: when at least one configured
+ * protocol probed `ok`, protocols whose latest probe returned `unsupported` or `error` are
+ * skipped so routing uses verified endpoints (or converts through them) instead of failing paths.
+ */
+function usableProviderProtocols(
+  provider: Pick<ModelProvider, 'endpoints'> & {
+    status?: Pick<ProviderStatus, 'protocols'> | null
+  },
+  model?: Pick<ProviderModel, 'protocols'> | null,
+): ProviderProtocol[] {
+  const configured = model ? modelProtocols(provider, model) : providerProtocols(provider)
+  const probed = provider.status?.protocols
+  if (!probed) return configured
+
+  const hasAnyProbedOk = providerProtocols(provider).some((proto) => probed[proto]?.status === 'ok')
+  if (!hasAnyProbedOk) return configured
+
+  return configured.filter((proto) => {
+    const status = probed[proto]?.status
+    return status !== 'error' && status !== 'unsupported'
+  })
+}
+
+/** Whether protocol conversion is enabled for a binding (defaults to true when absent). */
+export function isProviderConversionEnabled(
+  binding?: Pick<AgentProviderBinding, 'convert'> | null,
+): boolean {
+  return binding?.convert !== false
+}
+
+export type ProviderRouteUnavailableReason =
+  'unsupported-agent' | 'no-endpoints' | 'conversion-disabled' | 'no-compatible-protocol'
+
+export type ProviderRoute =
+  | {
+      kind: 'direct'
+      protocol: ProviderProtocol
+    }
+  | {
+      kind: 'convert'
+      /** Protocol spoken between the agent process and Kettu's local bridge. */
+      agentProtocol: ProviderProtocol
+      /** Protocol spoken between Kettu's local bridge and the upstream provider. */
+      upstreamProtocol: ProviderProtocol
+    }
+  | {
+      kind: 'unavailable'
+      reason: ProviderRouteUnavailableReason
+      /** Set when `reason === 'conversion-disabled'`. */
+      agentProtocol?: ProviderProtocol
+      /** Set when `reason === 'conversion-disabled'`. */
+      upstreamProtocol?: ProviderProtocol
+      availableProtocols: ProviderProtocol[]
+      supportedProtocols: readonly ProviderProtocol[]
+    }
+
+/**
+ * Resolves how an agent reaches a model provider:
+ * - `direct` whenever the agent and provider share a native protocol (unchanged direct path);
+ * - `convert` when protocols differ, the harness has a supported conversion path (Claude Code
+ *   prefers Gemini, OpenAI Chat, then Responses; Codex prefers Gemini, OpenAI Chat, then
+ *   Anthropic; Gemini CLI prefers OpenAI Chat, Anthropic, then Responses), and the binding has
+ *   conversion enabled (default true);
+ * - `unavailable` with a structured reason otherwise.
+ */
+export function resolveProviderRoute(
+  agent: AgentId | HarnessId,
+  provider: Pick<ModelProvider, 'endpoints'> & {
+    status?: Pick<ProviderStatus, 'protocols'> | null
+  },
+  binding?: Pick<AgentProviderBinding, 'convert'> | null,
+  model?: Pick<ProviderModel, 'protocols'> | null,
+): ProviderRoute {
+  const harnessId = harnessOf(agent)
+  const supported = supportedProtocolsForHarness(harnessId)
+  const available = usableProviderProtocols(provider, model)
+
+  if (supported.length === 0) {
+    return {
+      kind: 'unavailable',
+      reason: 'unsupported-agent',
+      availableProtocols: available,
+      supportedProtocols: supported,
+    }
+  }
+
+  for (const proto of supported) {
+    if (available.includes(proto)) {
+      return { kind: 'direct', protocol: proto }
+    }
+  }
+
+  if (available.length === 0) {
+    return {
+      kind: 'unavailable',
+      reason: 'no-endpoints',
+      availableProtocols: available,
+      supportedProtocols: supported,
+    }
+  }
+
+  const conversion = CONVERSION_UPSTREAM_PREFERENCE[harnessId]
+  if (conversion) {
+    for (const upstreamProtocol of conversion.upstreams) {
+      if (!available.includes(upstreamProtocol)) continue
+      if (!isProviderConversionEnabled(binding)) {
+        return {
+          kind: 'unavailable',
+          reason: 'conversion-disabled',
+          agentProtocol: conversion.agentProtocol,
+          upstreamProtocol,
+          availableProtocols: available,
+          supportedProtocols: supported,
+        }
+      }
+      return {
+        kind: 'convert',
+        agentProtocol: conversion.agentProtocol,
+        upstreamProtocol,
+      }
+    }
+  }
+
+  return {
+    kind: 'unavailable',
+    reason: 'no-compatible-protocol',
+    availableProtocols: available,
+    supportedProtocols: supported,
+  }
+}
+
+/** Returns the upstream protocol used by a resolved route, or null when unavailable. */
+export function routeUpstreamProtocol(route: ProviderRoute): ProviderProtocol | null {
+  if (route.kind === 'direct') return route.protocol
+  if (route.kind === 'convert') return route.upstreamProtocol
+  return null
+}
+
+/**
+ * Classifies how a mid-session provider switch takes effect:
+ * - Before the first turn, or within the same provider / official account: in-place.
+ * - Switching back from a provider to the official subscription on Claude Code / Codex: handoff
+ *   as a change of agent.
+ * - Switching to any provider (from official or another provider, including across protocols):
+ *   next-turn respawn and resume.
  */
 export function classifyProviderSwitch(params: {
   harnessId: HarnessId
   hasTurns: boolean
   current: SessionProviderTarget
   next: SessionProviderTarget
-  /** 当前会话是否使用过带签名思考块的推理模型。 */
+  /** Kept for caller compatibility; cross-provider switches now take effect next turn. */
   currentHasReasoning?: boolean
-  /** 服务商声明的思考签名不兼容标记（可选）。 */
+  /** Kept for caller compatibility; cross-provider switches now take effect next turn. */
   incompatibleThinking?: boolean
 }): ProviderSwitchMode {
-  const { harnessId, hasTurns, current, next, currentHasReasoning, incompatibleThinking } = params
+  const { harnessId, hasTurns, current, next } = params
   if (!hasTurns) return { kind: 'in-place' }
   if (current.kind === 'official' && next.kind === 'official') {
     return { kind: 'in-place' }
@@ -177,24 +397,11 @@ export function classifyProviderSwitch(params: {
   ) {
     return { kind: 'in-place' }
   }
-  if (current.kind === 'official' || next.kind === 'official') {
+  if (current.kind === 'provider' && next.kind === 'official') {
     if (harnessId === 'claude-code' || harnessId === 'codex') {
       return { kind: 'handoff', reason: 'official-boundary' }
     }
     return { kind: 'same-protocol' }
-  }
-  if (current.protocol !== next.protocol) {
-    return { kind: 'handoff', reason: 'protocol' }
-  }
-  if (incompatibleThinking) {
-    return { kind: 'handoff', reason: 'thinking-format' }
-  }
-  if (
-    harnessId === 'claude-code' &&
-    currentHasReasoning &&
-    current.providerId !== next.providerId
-  ) {
-    return { kind: 'handoff', reason: 'thinking-format' }
   }
   return { kind: 'same-protocol' }
 }
@@ -225,9 +432,14 @@ const CURRENCY_SYMBOLS: Record<string, string> = {
   JPY: '¥',
 }
 
-/** 按服务商原币种格式化余额（如 "¥82.40"、"$12.50"），不做汇率换算。 */
-export function formatProviderBalance(balance: ProviderBalance | null | undefined): string | null {
-  if (!balance || balance.total === null || !Number.isFinite(balance.total)) return null
+/** Format a provider balance in its own currency without exchange conversion. */
+export function formatProviderBalance(
+  balance: ProviderBalance | null | undefined,
+  unlimitedLabel?: string,
+): string | null {
+  if (!balance || balance.error) return null
+  if (balance.unlimited) return unlimitedLabel ?? '∞'
+  if (balance.total === null || !Number.isFinite(balance.total)) return null
   const code = balance.currency.trim().toUpperCase()
   const sym = CURRENCY_SYMBOLS[code]
   const fixed = balance.total.toFixed(2)
@@ -271,6 +483,138 @@ export interface AgentProviderImportResult {
 export interface SessionProviderSwitchResult {
   applied: 'in-place' | 'next-turn'
   provider: SessionProviderView | null
+  /** 为 true 表示当前会话正在执行回合，切换已预约挂起，将在当前回合结束后自动生效。 */
+  pending?: boolean
+}
+
+/** 判断两个会话模型服务商视图是否指向同一提供方与同一模型（均为空时也视为相同）。 */
+export function sameSessionProvider(
+  a: SessionProviderView | null | undefined,
+  b: SessionProviderView | null | undefined,
+): boolean {
+  const left = a ?? null
+  const right = b ?? null
+  if (left === null && right === null) return true
+  if (left === null || right === null) return false
+  return left.providerId === right.providerId && left.model === right.model
+}
+
+const CODEX_EFFORT_LEVELS: readonly string[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+]
+const CODEX_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh']
+const CLAUDE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
+const CLAUDE_DEFAULT_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'max']
+const PI_EFFORT_LEVELS: readonly string[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']
+const PI_DEFAULT_EFFORT_LEVELS: readonly string[] = ['off', 'low', 'medium', 'high', 'xhigh']
+
+function capitalizeEffort(level: string): string {
+  return level.charAt(0).toUpperCase() + level.slice(1)
+}
+
+/** Returns the harness's `thought_level` config option id when custom provider effort is supported. */
+export function providerEffortOptionId(harnessId: HarnessId): string | null {
+  switch (harnessId) {
+    case 'codex':
+      return 'reasoning_effort'
+    case 'claude-code':
+      return 'effort'
+    case 'pi':
+      return 'thought_level'
+    case 'opencode':
+      return 'effort'
+    default:
+      return null
+  }
+}
+
+/**
+ * Resolves the tunable reasoning effort levels for a model from a custom provider on a given harness.
+ * Returns `[]` when the model explicitly declares `reasoning: false` or the harness has no tunable effort.
+ */
+export function providerModelEffortLevels(
+  harnessId: HarnessId,
+  model?: Pick<ProviderModel, 'id' | 'reasoning' | 'reasoningLevels'> | null,
+): string[] {
+  if (model?.reasoning === false) return []
+
+  const normalize = (
+    raw: readonly string[],
+    allowed: readonly string[],
+    remap?: Readonly<Record<string, string>>,
+  ): string[] => {
+    const out: string[] = []
+    for (const item of raw) {
+      const mapped = remap?.[item] ?? item
+      if (allowed.includes(mapped) && !out.includes(mapped)) out.push(mapped)
+    }
+    return out
+  }
+
+  switch (harnessId) {
+    case 'codex': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, CODEX_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      return [...CODEX_DEFAULT_EFFORT_LEVELS]
+    }
+    case 'claude-code': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, CLAUDE_EFFORT_LEVELS)
+        if (levels.length > 0) return levels
+      }
+      return [...CLAUDE_DEFAULT_EFFORT_LEVELS]
+    }
+    case 'pi': {
+      if (model?.reasoningLevels && model.reasoningLevels.length > 0) {
+        const levels = normalize(model.reasoningLevels, PI_EFFORT_LEVELS, {
+          none: 'off',
+          max: 'xhigh',
+        })
+        if (levels.length > 0) return levels
+      }
+      if (model?.reasoning === true) return [...PI_DEFAULT_EFFORT_LEVELS]
+      return []
+    }
+    default:
+      return []
+  }
+}
+
+/**
+ * Builds a `thought_level` `ConfigOption` for a third-party provider model on `harnessId`,
+ * carrying `currentValue` when supported (or lowering to the nearest supported tier).
+ */
+export function buildProviderEffortOption(
+  harnessId: HarnessId,
+  model?: Pick<ProviderModel, 'id' | 'reasoning' | 'reasoningLevels'> | null,
+  currentValue?: string | null,
+): ConfigOption | null {
+  const optionId = providerEffortOptionId(harnessId)
+  if (!optionId) return null
+  const levels = providerModelEffortLevels(harnessId, model)
+  if (levels.length === 0) return null
+  const carried = currentValue ? carriedEffort(levels, currentValue) : null
+  const value = carried ?? (levels.includes('medium') ? 'medium' : levels[0]!)
+  return {
+    id: optionId,
+    name: harnessId === 'codex' ? 'Reasoning effort' : harnessId === 'pi' ? 'Thinking' : 'Effort',
+    category: 'thought_level',
+    type: 'select',
+    value,
+    choices: levels.map((level) => ({
+      value: level,
+      name: harnessId === 'pi' ? `Thinking: ${level}` : capitalizeEffort(level),
+    })),
+  }
 }
 
 export interface AgentProvidersApi {

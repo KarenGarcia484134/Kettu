@@ -24,46 +24,96 @@ import { costText } from './usage-row'
 // What the sidebar menu's rows end with: New session's shortcut, and the Routines and Usage marks.
 
 /**
- * Overview nav row end: solid attention pill while requests wait for the user, falling back to
- * the muted ready-to-deliver count; the collapsed rail swaps the pill for a quiet dot.
+ * Home nav row end: solid attention pill counting ONLY blocking requests (`Needs you`) across
+ * all connected hosts; the collapsed rail swaps the pill for an orange dot.
  */
-export function OverviewBadge({ waiting, ready }: { waiting: number; ready: number }) {
+export function OverviewBadge({ waiting }: { waiting: number }) {
   const { t } = useTranslation('overview')
-  if (waiting > 0) {
-    const label = t('badge.waiting', { count: waiting })
+  if (waiting <= 0) return null
+  const label = t('badge.waiting', { count: waiting })
+  return (
+    <>
+      <span className="kettu-overview-badge__pill" title={label}>
+        {formatBadgeCount(waiting)}
+      </span>
+      <span aria-hidden className="kettu-overview-badge__dot" />
+    </>
+  )
+}
+
+/**
+ * 侧边栏条目右侧实时运行状态标记：脉冲圆点 + 实时运行计数。
+ * 在折叠窄轨（data-rail）导航行上自动收拢为右上角 6px 脉冲运行圆点。
+ */
+export function SidebarRunningPill({
+  count,
+  label,
+  railDot = false,
+  tone = 'accent',
+  className,
+}: {
+  count: number
+  label: string
+  railDot?: boolean
+  tone?: 'accent' | 'subtle'
+  className?: string
+}) {
+  if (count <= 0) return null
+  return (
+    <>
+      <span
+        className={cn(
+          'kettu-nav-running',
+          tone === 'subtle' && 'kettu-nav-running--subtle',
+          className,
+        )}
+        title={label}
+        aria-label={label}
+        data-running-count={count}
+        data-tone={tone}
+      >
+        <span aria-hidden className="kettu-nav-running__dot" />
+        <span className="kettu-nav-running__count">{formatBadgeCount(count)}</span>
+      </span>
+      {railDot && <span aria-hidden className="kettu-nav-running__rail-dot" />}
+    </>
+  )
+}
+
+/** 定时任务导航行右侧状态标：等待审批计数最高优，实时运行态显示脉冲圆点+计数，兼顾失败与未读提示。 */
+export function RoutineSignalMark({
+  signal,
+  runningCount = 0,
+}: {
+  signal: NonNullable<ReturnType<typeof strongestSignal>>
+  runningCount?: number
+}) {
+  const { t: tr } = useTranslation('routines')
+  const runningLabel = runningCount > 0 ? tr('signal.running', { count: runningCount }) : ''
+  if (signal.kind === 'waiting') {
     return (
-      <>
-        <span className="kettu-overview-badge__pill" title={label}>
-          {formatBadgeCount(waiting)}
+      <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
+        {runningCount > 0 && (
+          <SidebarRunningPill count={runningCount} label={runningLabel} className="ml-0" />
+        )}
+        <span
+          aria-hidden
+          className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-attention px-1 text-[11px] leading-none font-semibold text-attention-foreground tabular"
+        >
+          {formatBadgeCount(signal.count)}
         </span>
-        <span aria-hidden className="kettu-overview-badge__dot" />
-      </>
-    )
-  }
-  if (ready > 0) {
-    const label = t('badge.ready', { count: ready })
-    return (
-      <span className="ui-as-side__count" title={label}>
-        {formatBadgeCount(ready)}
       </span>
     )
   }
-  return null
-}
-
-/** The routines' strongest signal, as a session row draws its own; runs waiting are counted. */
-export function RoutineSignalMark({
-  signal,
-}: {
-  signal: NonNullable<ReturnType<typeof strongestSignal>>
-}) {
-  if (signal.kind === 'waiting') {
+  if (runningCount > 0) {
     return (
-      <span
-        aria-hidden
-        className="ml-auto inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-attention px-1 text-[11px] leading-none font-semibold text-attention-foreground tabular"
-      >
-        {signal.count}
+      <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+        {signal.kind === 'failed' && (
+          <span aria-hidden className="grid size-4 shrink-0 place-items-center">
+            <Glyph icon={Alert02Icon} size={14} className="text-danger" />
+          </span>
+        )}
+        <SidebarRunningPill count={runningCount} label={runningLabel} railDot className="ml-0" />
       </span>
     )
   }
@@ -146,7 +196,7 @@ export function TightestLimit() {
   return (
     <span
       className={cn(
-        'ml-auto flex min-w-0 shrink-0 items-center gap-1 text-[12px] font-normal tabular-nums',
+        'ml-auto flex min-w-0 shrink-0 items-center gap-1 text-[12px] font-normal tabular-nums [--agent-dot-ring:var(--bg-sidebar)]',
         level === 'ok' ? 'text-(--faint)' : LIMIT_TEXT[level],
       )}
     >

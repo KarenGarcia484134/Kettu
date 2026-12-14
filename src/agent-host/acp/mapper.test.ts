@@ -73,6 +73,7 @@ interface RunOptions {
   thread?: ThreadState
   scope?: TurnScope
   session?: Partial<SessionView>
+  hasEntry?: (id: string) => boolean
 }
 
 /** Runs a fixture of updates and returns the final thread and every effect. */
@@ -93,6 +94,7 @@ function run(updates: SessionUpdate[], options: RunOptions = {}) {
       now,
       nextId: () => `e:${++counter}`,
       sessionIdFor: (id) => (id === 'acp-parent' ? 'parent' : null),
+      ...(options.hasEntry ? { hasEntry: options.hasEntry } : {}),
     })
     thread = applyPatches(thread, out.patches)
     effects.push(...out.effects)
@@ -2063,5 +2065,297 @@ describe('extensions and helpers', () => {
       { type: 'image', mimeType: 'image/png', data: 'AA' },
       { type: 'resource_link', uri: 'file:///a', name: 'a' },
     ])
+  })
+
+  it('maps _meta.antigravity.autoReview onto ToolEntry and preserves it across updates', () => {
+    const { entries } = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'auto-1',
+        title: 'Edit app.ts',
+        kind: 'edit',
+        status: 'in_progress',
+        _meta: {
+          antigravity: {
+            autoReview: {
+              decision: 'approved',
+              mode: 'accept-edits',
+              trigger: { type: 'default_grant' },
+            },
+          },
+        },
+      } as SessionUpdate,
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'auto-1',
+        status: 'completed',
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'auto-bad',
+        title: 'Read foo.ts',
+        kind: 'read',
+        status: 'completed',
+        _meta: {
+          antigravity: {
+            autoReview: {
+              decision: 'unknown',
+            },
+          },
+        },
+      } as SessionUpdate,
+    ])
+
+    const approved = entries.find((e) => e.id === 't:auto-1')
+    expect(approved?.kind).toBe('tool')
+    if (approved?.kind === 'tool') {
+      expect(approved.autoReview).toEqual({
+        decision: 'approved',
+        mode: 'accept-edits',
+        trigger: { type: 'default_grant' },
+      })
+    }
+    const invalid = entries.find((e) => e.id === 't:auto-bad')
+    expect(invalid?.kind).toBe('tool')
+    if (invalid?.kind === 'tool') {
+      expect(invalid.autoReview).toBeUndefined()
+    }
+  })
+
+  it('compacts large whole-file edit diffs while preserving valid structured fields and skipping deletes', () => {
+    const lines = Array.from({ length: 600 }, (_, i) => `const value_${i + 1} = ${i + 1};`)
+    const before = `${lines.join('\n')}\n`
+    const after = `${lines.map((line, i) => (i === 400 ? 'const value_401 = 9999;' : line)).join('\n')}\n`
+    const { entries } = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'big-edit',
+        title: 'Edit big.ts',
+        kind: 'edit',
+        status: 'completed',
+        content: [{ type: 'diff', path: '/repo/big.ts', oldText: before, newText: after }],
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'big-delete',
+        title: 'Delete big.ts',
+        kind: 'delete',
+        status: 'completed',
+        content: [{ type: 'diff', path: '/repo/big.ts', oldText: before, newText: '' }],
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'pre-structured',
+        title: 'Pre-structured edit',
+        kind: 'edit',
+        status: 'completed',
+        content: [
+          {
+            type: 'diff',
+            path: '/repo/struct.ts',
+            oldText: 'a\r\nb\r\n',
+            newText: 'a\r\nc\r\n',
+            oldStart: 42,
+            newStart: 42,
+            oldLineCount: 100,
+            newLineCount: 100,
+          } as unknown as { type: 'diff'; path: string; oldText: string; newText: string },
+        ],
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'bad-structured',
+        title: 'Bad structured edit',
+        kind: 'edit',
+        status: 'completed',
+        content: [
+          {
+            type: 'diff',
+            path: '/repo/bad.ts',
+            oldText: 'a\n',
+            newText: 'b\n',
+            oldStart: 0,
+            newStart: 1,
+          } as unknown as { type: 'diff'; path: string; oldText: string; newText: string },
+        ],
+      },
+    ])
+
+    const edited = entries.find((e) => e.id === 't:big-edit')
+    expect(edited?.kind).toBe('tool')
+    if (edited?.kind === 'tool') {
+      const diff = edited.content[0]
+      expect(diff?.type).toBe('diff')
+      if (diff?.type === 'diff') {
+        expect(diff.oldStart).toBeGreaterThan(390)
+        expect(diff.newStart).toBe(diff.oldStart)
+        expect(diff.oldLineCount).toBe(600)
+        expect(diff.newLineCount).toBe(600)
+        expect(diff.oldText!.length + diff.newText.length).toBeLessThan(1024)
+      }
+    }
+
+    const deleted = entries.find((e) => e.id === 't:big-delete')
+    expect(deleted?.kind).toBe('tool')
+    if (deleted?.kind === 'tool') {
+      expect(deleted.content).toEqual([
+        { type: 'diff', path: '/repo/big.ts', oldText: before, newText: '' },
+      ])
+    }
+
+    const preStructured = entries.find((e) => e.id === 't:pre-structured')
+    expect(preStructured?.kind).toBe('tool')
+    if (preStructured?.kind === 'tool') {
+      expect(preStructured.content).toEqual([
+        {
+          type: 'diff',
+          path: '/repo/struct.ts',
+          oldText: 'a\nb\n',
+          newText: 'a\nc\n',
+          oldStart: 42,
+          newStart: 42,
+          oldLineCount: 100,
+          newLineCount: 100,
+        },
+      ])
+    }
+
+    const badStructured = entries.find((e) => e.id === 't:bad-structured')
+    expect(badStructured?.kind).toBe('tool')
+    if (badStructured?.kind === 'tool') {
+      expect(badStructured.content).toEqual([
+        { type: 'diff', path: '/repo/bad.ts', oldText: 'a\n', newText: 'b\n' },
+      ])
+    }
+  })
+})
+
+describe('entry ID collision isolation across turns and trimmed windows (#5221)', () => {
+  it('disambiguates repeated session-local step-N message IDs without corrupting settled history', () => {
+    // Historical turn already occupied both m:step-1 (thought) and m:step-1#agent (agent).
+    const history = threadFromSnapshot({
+      session: baseSession,
+      entries: [
+        { kind: 'user', id: 'e:1', content: [{ type: 'text', text: 'first' }] },
+        { kind: 'thought', id: 'm:step-1', markdown: 'old thought', streaming: false },
+        {
+          kind: 'agent',
+          id: 'm:step-1#agent',
+          markdown: 'old reply',
+          attachments: [],
+          streaming: false,
+        },
+        { kind: 'user', id: 'e:2', content: [{ type: 'text', text: 'second' }] },
+      ],
+      seq: 0,
+    })
+
+    const next = run(
+      [
+        {
+          sessionUpdate: 'agent_thought_chunk',
+          messageId: 'step-1',
+          content: { type: 'text', text: 'new thought ' },
+        },
+        {
+          sessionUpdate: 'agent_thought_chunk',
+          messageId: 'step-1',
+          content: { type: 'text', text: 'part 2' },
+        },
+        {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'step-1',
+          content: { type: 'text', text: 'new reply ' },
+        },
+        {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'step-1',
+          content: { type: 'text', text: 'part 2' },
+        },
+      ],
+      { thread: history, scope: newTurnScope() },
+    )
+
+    expect(next.entries.map((e) => e.id)).toEqual([
+      'e:1',
+      'm:step-1',
+      'm:step-1#agent',
+      'e:2',
+      'm:step-1#thought',
+      'm:step-1#agent#2',
+    ])
+    expect(next.thread.byId['m:step-1']).toMatchObject({ markdown: 'old thought' })
+    expect(next.thread.byId['m:step-1#agent']).toMatchObject({ markdown: 'old reply' })
+    expect(next.thread.byId['m:step-1#thought']).toMatchObject({ markdown: 'new thought part 2' })
+    expect(next.thread.byId['m:step-1#agent#2']).toMatchObject({ markdown: 'new reply part 2' })
+  })
+
+  it('avoids IDs already occupied outside the in-memory window via hasEntry', () => {
+    const trimmed = new Set(['m:step-0', 'm:step-0#agent', 't:call_1'])
+    const next = run(
+      [
+        text('fresh ', 'step-0'),
+        text('reply', 'step-0'),
+        { sessionUpdate: 'tool_call', toolCallId: 'call_1', title: 'Read', status: 'in_progress' },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'call_1', status: 'completed' },
+      ],
+      { hasEntry: (id) => trimmed.has(id) },
+    )
+    expect(next.entries.map((e) => e.id)).toEqual(['m:step-0#agent#2', 't:call_1#2'])
+    expect(next.thread.byId['m:step-0#agent#2']).toMatchObject({ markdown: 'fresh reply' })
+    expect(next.thread.byId['t:call_1#2']).toMatchObject({ status: 'completed' })
+  })
+
+  it('preserves updates to an open tool call across turn scopes while disambiguating settled ones', () => {
+    const history = threadFromSnapshot({
+      session: baseSession,
+      entries: [
+        {
+          kind: 'tool',
+          id: 't:call_done',
+          title: 'Old command',
+          toolKind: 'execute',
+          status: 'completed',
+          content: [],
+          locations: [],
+          permission: null,
+          permissionResult: null,
+        },
+        {
+          kind: 'tool',
+          id: 't:call_open',
+          title: 'Background command',
+          toolKind: 'execute',
+          status: 'in_progress',
+          content: [],
+          locations: [],
+          permission: null,
+          permissionResult: null,
+        },
+      ],
+      seq: 0,
+    })
+
+    const next = run(
+      [
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_done',
+          title: 'New command',
+          status: 'completed',
+        },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_open',
+          status: 'completed',
+        },
+      ],
+      { thread: history, scope: newTurnScope() },
+    )
+
+    expect(next.entries.map((e) => e.id)).toEqual(['t:call_done', 't:call_open', 't:call_done#2'])
+    expect(next.thread.byId['t:call_done']).toMatchObject({ title: 'Old command' })
+    expect(next.thread.byId['t:call_done#2']).toMatchObject({ title: 'New command' })
+    expect(next.thread.byId['t:call_open']).toMatchObject({ status: 'completed' })
   })
 })

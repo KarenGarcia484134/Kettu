@@ -87,6 +87,10 @@ export function AttachmentTray({
     setAnnouncement(
       added.map((item) => t('attachments.announceAdded', { name: item.name })).join(' '),
     )
+    requestAnimationFrame(() => {
+      const el = row.current
+      if (el && el.scrollHeight > el.clientHeight) el.scrollTop = el.scrollHeight
+    })
   }, [items, t])
 
   // By key: a removed tile stays in the row while it fades out, so an index could land on it.
@@ -124,7 +128,9 @@ export function AttachmentTray({
         },
       })
     } else {
-      openAttachmentPath(attachment, projectPath).catch((e: unknown) => onError(errorMessage(e)))
+      openAttachmentPath(attachment, projectPath, hostId).catch((e: unknown) =>
+        onError(errorMessage(e)),
+      )
     }
   }
 
@@ -180,7 +186,10 @@ export function AttachmentTray({
           aria-label={t('attachments.label')}
           aria-orientation="horizontal"
           onKeyDown={onKeyDown}
-          className={cn('flex w-full flex-wrap gap-2 pt-0.5 pb-1.5', className)}
+          className={cn(
+            'kettu-attachment-tray -mx-1 -mt-0.5 mb-2 flex max-h-[min(24svh,13.5rem)] min-h-12 shrink flex-wrap gap-2 overflow-y-auto overscroll-contain px-1 pt-0.5 pb-1',
+            className,
+          )}
         >
           <AnimatePresence initial={false}>
             {items.map((item, i) => (

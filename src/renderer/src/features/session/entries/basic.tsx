@@ -17,7 +17,12 @@ import { Trans, useTranslation } from 'react-i18next'
 import type { RoutineRef } from '@shared/routines'
 import { parseGenUiActionNotice } from '@shared/genui'
 import { parseReplyRunNotice } from '@shared/terminal-agent'
-import { parseAgyInlineWarning, sessionReportFrom } from '@shared/thread'
+import {
+  entryTextLineage,
+  isKettuDividerEvent,
+  parseAgyInlineWarning,
+  sessionReportFrom,
+} from '@shared/thread'
 import { Alert, AlertDescription, AlertTitle } from '@renderer/components/ui/alert'
 import {
   Collapsible,
@@ -27,12 +32,13 @@ import {
 import { Marker, MarkerContent, MarkerIcon } from '@renderer/components/ui/marker'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { AIAnswer, type AnswerSource } from '@renderer/components/affect/ai-answer'
+import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { dayTime } from '@renderer/features/routines/model'
 import { PANEL } from './helpers'
 import { cn } from '@renderer/lib/utils'
 import { useFindRevealNonce } from '@renderer/stores/find'
 import { useRoutinesStore } from '@renderer/stores/routines'
-import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
+import { hostOfSession, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { ConfirmedLink } from '../link-confirm'
@@ -42,11 +48,15 @@ import { CarriedImage } from '../media/carried-image'
 import { CarriedMedia } from '../media/carried-media'
 import { EntryIdContext, SessionIdContext } from '../media/grants'
 import { TurnDots } from '../turn-dots'
-import { writingId } from '../turn-phase'
+import { replicaWritingId } from '../turn-phase'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { ConfigWarningEntry } from './config-warning'
 import { CutTurnEnd } from './cut-turn'
-import { FailedTurnActions, LimitContinueLine } from './failed-turn'
+import {
+  FailedTurnActions,
+  LimitContinueLine,
+  ProtocolConversionFailedActions,
+} from './failed-turn'
 import { OutOfCreditEnd } from './out-of-credit'
 import { UpdateResumeBlockedNotice } from './update-resume-notice'
 import { splitLinks } from './text-links'
@@ -62,6 +72,7 @@ import {
   FromSessionCard,
   KettuCard,
   KettuEventLine,
+  KettuResumeDivider,
   ReportLine,
 } from './session-origin'
 import { turnEndTagText } from './turn-end'
@@ -79,7 +90,6 @@ export const UserEntry = memo(function UserEntry({
   entryId,
   endId,
 }: EntryProps & { endId?: string }) {
-  const { t } = useTranslation('session')
   const entry = useEntry(sessionId, entryId, 'user')
   const end = useEntry(sessionId, endId ?? '', 'turn_end')
   const animation = useEntryAnimation(sessionId, entryId)
@@ -112,11 +122,15 @@ export const UserEntry = memo(function UserEntry({
   if (report) {
     return <ReportLine from={report} ended={report.ended} end={end} className={animation} />
   }
-  // Kettu's own nudge to the agent, such as a work session's request or a resume, is an event.
+  // Kettu's own nudge to the agent, such as a work session's request, resume, or retry, is an event.
   if (entry.from?.event) {
     return (
       <div className={cn('flex flex-col', animation)}>
-        <KettuEventLine from={entry.from} event={entry.from.event} />
+        {isKettuDividerEvent(entry.from.event) ? (
+          <KettuResumeDivider event={entry.from.event} content={entry.content} />
+        ) : (
+          <KettuEventLine from={entry.from} event={entry.from.event} />
+        )}
         {end && <TurnEndTag stopReason={end.stopReason} durationMs={end.durationMs} />}
       </div>
     )
@@ -132,7 +146,7 @@ export const UserEntry = memo(function UserEntry({
       : null
   const externalInput = Boolean(entry.from || entry.kettu || fallbackBot)
   return (
-    <div className={cn('ks-user', animation)}>
+    <div data-kettu-slot="message-user" className={cn('ks-user', animation)}>
       {entry.channel && (
         <ChannelSource sessionId={sessionId} channel={entry.channel} at={entry.at} />
       )}
@@ -159,7 +173,11 @@ export const UserEntry = memo(function UserEntry({
         ) : genuiNotice ? (
           <GenUiActionRow notice={genuiNotice} />
         ) : (
-          <div className="ks-user__bubble" data-run-notice={runNotice ? '' : undefined}>
+          <div
+            data-kettu-slot="message-user-bubble"
+            className="ks-user__bubble"
+            data-run-notice={runNotice ? '' : undefined}
+          >
             {runNotice ? (
               <ReplyRunChip terminalId={runNotice.terminalId} command={runNotice.command} />
             ) : (
@@ -171,18 +189,13 @@ export const UserEntry = memo(function UserEntry({
       {entry.attached?.map((attached) => (
         <AttachedNote key={attached.pluginId} attached={attached} />
       ))}
-      {/* A message from a paired device names it; the host's own windows send unmarked ones. */}
-      {entry.device && (
-        <span className="ks-user__note">
-          {t('userEntry.device', { device: entry.device.name })}
-        </span>
-      )}
       {first && routine && <RoutineSent routine={routine} />}
       <UserActions
         sessionId={sessionId}
         entryId={entryId}
         content={entry.content}
         at={entry.at}
+        device={entry.device}
         steered={entry.steered}
         end={end}
       />
@@ -225,15 +238,18 @@ export const AgentEntry = memo(function AgentEntry({ sessionId, entryId }: Entry
   const { t } = useTranslation('session')
   const entry = useEntry(sessionId, entryId, 'agent')
   const animation = useEntryAnimation(sessionId, entryId)
-  const writing = useThreadsStore((s) => writingId(s.replicas[sessionId]?.state) === entryId)
+  const writing = useThreadsStore((s) => replicaWritingId(s.replicas[sessionId]) === entryId)
   // A reply shown already written never shows its label, so only one written while shown has the
   // dots, for the label to fade out when it is done.
   const [wrote, setWrote] = useState(writing)
   if (writing && !wrote) setWrote(true)
   if (!entry) return null
   // Legacy threads recorded before host-side interception kept agy's inline warnings as agent text.
+  // Skip while streaming so growing cons-strings are not flattened on every chunk.
   const inlineWarning =
-    entry.attachments.length === 0 ? parseAgyInlineWarning(entry.markdown) : null
+    !entry.streaming && entry.attachments.length === 0
+      ? parseAgyInlineWarning(entry.markdown)
+      : null
   if (inlineWarning) {
     return (
       <Alert variant="error" className={cn('ks-notice', animation)} data-entry-id={entryId}>
@@ -247,6 +263,7 @@ export const AgentEntry = memo(function AgentEntry({ sessionId, entryId }: Entry
   const writingLabel = t('thread.phase.writing', { count: 1 })
   return (
     <div
+      data-kettu-slot="message-agent"
       className={cn('ks-answer min-w-0', animation)}
       data-selectable=""
       data-agent-message=""
@@ -266,36 +283,42 @@ export const AgentEntry = memo(function AgentEntry({ sessionId, entryId }: Entry
         <SessionIdContext value={sessionId}>
           <EntryIdContext value={entryId}>
             <ReplyContext value={sessionId}>
-              <Markdown markdown={entry.markdown} streaming={entry.streaming} />
+              <Markdown
+                markdown={entry.markdown}
+                streaming={entry.streaming}
+                textLineage={entryTextLineage(entry)}
+              />
             </ReplyContext>
           </EntryIdContext>
         </SessionIdContext>
       </AIAnswer>
       {entry.attachments.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-start gap-1.5">
-          {entry.attachments.map((ref, i) =>
-            ref.kind === 'image' ? (
-              <CarriedImage
-                key={i}
-                sessionId={sessionId}
-                entryId={entryId}
-                index={i}
-                image={ref}
-                className="max-h-72 max-w-full rounded-lg shadow-card"
-              />
-            ) : ref.kind === 'audio' || ref.kind === 'video' ? (
-              <CarriedMedia
-                key={i}
-                sessionId={sessionId}
-                entryId={entryId}
-                index={i}
-                carried={ref}
-              />
-            ) : ref.kind === 'plugin' ? null : (
-              <RefChip key={i} contentRef={ref} />
-            ),
-          )}
-        </div>
+        <SessionIdContext value={sessionId}>
+          <div className="mt-2 flex flex-wrap items-start gap-1.5">
+            {entry.attachments.map((ref, i) =>
+              ref.kind === 'image' ? (
+                <CarriedImage
+                  key={i}
+                  sessionId={sessionId}
+                  entryId={entryId}
+                  index={i}
+                  image={ref}
+                  className="max-h-72 max-w-full rounded-lg shadow-card"
+                />
+              ) : ref.kind === 'audio' || ref.kind === 'video' ? (
+                <CarriedMedia
+                  key={i}
+                  sessionId={sessionId}
+                  entryId={entryId}
+                  index={i}
+                  carried={ref}
+                />
+              ) : ref.kind === 'plugin' ? null : (
+                <RefChip key={i} contentRef={ref} />
+              ),
+            )}
+          </div>
+        </SessionIdContext>
       )}
     </div>
   )
@@ -313,6 +336,7 @@ export const ThoughtEntry = memo(function ThoughtEntry({ sessionId, entryId }: E
       entryId={entryId}
       markdown={entry.markdown}
       streaming={entry.streaming}
+      textLineage={entryTextLineage(entry)}
       maxHeight={90}
       defaultOpen={thoughtExpand === 'expanded'}
       resetKey={thoughtExpand}
@@ -335,20 +359,26 @@ export const SessionMessageEntry = memo(function SessionMessageEntry({
   return (
     <figure
       className={cn(
-        'flex min-w-0 flex-col gap-1 rounded-xl bg-subtle px-3.5 py-2.5 text-ui text-secondary',
+        'flex min-w-0 flex-col gap-1 rounded-xl bg-subtle px-3.5 py-2.5 text-ui text-secondary [--agent-dot-ring:var(--bg-subtle)]',
         animation,
       )}
     >
       <figcaption className="flex items-center gap-1.5 text-xs font-medium text-tertiary">
-        <HugeiconsIcon
-          icon={ArrowTurnBackwardIcon}
-          strokeWidth={1.9}
-          aria-hidden
-          className="size-3 shrink-0"
-        />
-        {sender
-          ? t('sessionMessage.from', { title: sessionTitle(sender) })
-          : t('sessionMessage.fromParent')}
+        {sender ? (
+          <AgentMark agent={sender.agentId} size={14} hostId={hostOfSession(sender)} />
+        ) : (
+          <HugeiconsIcon
+            icon={ArrowTurnBackwardIcon}
+            strokeWidth={1.9}
+            aria-hidden
+            className="size-3 shrink-0"
+          />
+        )}
+        <span className="min-w-0 truncate">
+          {sender
+            ? t('sessionMessage.from', { title: sessionTitle(sender) })
+            : t('sessionMessage.fromParent')}
+        </span>
       </figcaption>
       <blockquote>
         <UserContentView content={entry.content} sessionId={sessionId} entryId={entryId} markdown />
@@ -437,6 +467,9 @@ export const NoticeEntry = memo(function NoticeEntry({
           error={entry.description ? `${entry.title}\n${entry.description}` : entry.title}
         />
       )}
+      {entry.cause === 'protocol_conversion_failed' && (
+        <ProtocolConversionFailedActions sessionId={sessionId} entryId={entryId} />
+      )}
     </Alert>
   )
 })
@@ -506,7 +539,11 @@ export const CompactionEntry = memo(function CompactionEntry({ sessionId, entryI
           <div className="mb-1 text-[10px] leading-4 font-medium tracking-[0.5px] uppercase">
             {t('compaction.summary')}
           </div>
-          <Markdown markdown={entry.summary} className="markdown-muted" />
+          <Markdown
+            markdown={entry.summary}
+            textLineage={entryTextLineage(entry)}
+            className="markdown-muted"
+          />
         </div>
       </CollapsibleContent>
     </Collapsible>

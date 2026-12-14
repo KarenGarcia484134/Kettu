@@ -1,5 +1,6 @@
 import type { AccountStatus } from './account'
 import type { AgentsApi, HostMethod } from './agent-host'
+import type { ProviderImportLink, ProviderImportLinkErrorReason } from './provider-links'
 import type {
   ArtifactImportKind,
   ArtifactImportResult,
@@ -17,6 +18,7 @@ import type {
   BrowserElementAnnotatedEvent,
   BrowserFindOptions,
   BrowserFindResult,
+  BrowserOpenLinkResult,
   BrowserOriginDecision,
   BrowserState,
   ExternalActiveSession,
@@ -39,6 +41,7 @@ import type {
 import type { ControlAgent, ControlOutcome } from './control'
 import type { DebugStatus } from './debug'
 import type { ComputerPermissionKind, ComputerUseStatus } from './computer-use'
+import type { FileAccessStatus } from './file-access'
 import type { EditorApp, EditorList } from './editors'
 import type { AttentionNotice } from './attention'
 import type { BusySession, BusyTerminal } from './host-control'
@@ -69,8 +72,16 @@ import type { PairingState } from './remote/pairing'
 import type { RedeemShortPairingResult, ShortPairingCode } from './remote/short-pairing'
 import type { DirectAddress } from './remote/protocol'
 import type { RemoteStatus } from './remote/status'
-import type { UserForwardsStatus } from './remote/user-forwards'
+import type { DiscoveredLoopbackPort, UserForwardsStatus } from './remote/user-forwards'
 import type { HostInboxStatus } from './remote/inbox'
+import type {
+  ClientForwardTunnel,
+  DownloadRemoteArchiveInput,
+  DownloadRemoteFileInput,
+  OpenClientTunnelInput,
+  RemoteTransferItem,
+  UploadRemoteFileInput,
+} from './remote/transfers'
 import type { OwnRelayCheck, OwnRelayInput } from './remote/own-relay'
 import type { AgentColor, SettingsFile, SettingsPatch } from './settings'
 import type {
@@ -100,14 +111,30 @@ import type {
   SshCredentialUpsertInput,
   SshImportCandidate,
   SshServerUpsertInput,
+  SshTrustHostKeyEntry,
   SshVaultSnapshot,
 } from './ssh-vault'
+import type { ToggleWindowShortcutStatus } from './shortcuts'
+import type {
+  CleanableStorageCategoryId,
+  StorageCleanResult,
+  StorageScanResult,
+} from './storage-cleanup'
 import type { AgentProvidersApi } from './agent-providers'
 import type { ProvidersApi } from './providers'
 import type { TerminalMethod, TerminalsApi } from './terminal-host'
 import type { DeviceCaptureKind, DevicesApi } from './device-host'
+import type { RemoteDesktopApi, RemoteDesktopRemoteMethod } from './remote-desktop'
 import type { PreparedReport, ReportFileView, ReportRequest, ReportSubmitResult } from './report'
-import type { CatalogInstallResult, CatalogState, ThemeInstallResult, ThemesState } from './themes'
+import type {
+  ThemePackageExportOptions,
+  ThemePackageExportResult,
+  ThemeTweakAssetCategory,
+  ThemeTweakAssetResult,
+  ThemeTweakSaveInput,
+  ThemeTweakSaveResult,
+} from './theme-tweaks'
+import type { ThemeInstallResult, ThemeMarketplaceInstallResult, ThemesState } from './themes'
 import type { IslandState } from './island'
 import type { NativePluginId, NativePluginRecord, NativePluginsSnapshot } from './native-plugins'
 import type { AgentId, HarnessId } from './thread'
@@ -118,17 +145,18 @@ import type {
   TrayTarget,
   TrayWidgetItem,
 } from './tray'
-import type { ReleaseNotes, ReleaseNotesRequestOptions, UpdateStatus } from './updates'
+import type {
+  ReleaseHighlightRequestOptions,
+  ReleaseNotes,
+  ReleaseNotesRange,
+  ReleaseNotesRangeRequestOptions,
+  ReleaseNotesRequestOptions,
+  UpdateStatus,
+} from './updates'
 
 /** Optional configuration passed when creating an added agent. */
 export interface AddAgentOptions {
   sharedConfig?: boolean
-}
-
-/** A small UTF-8 file picked by the user (e.g. an Antigravity OAuth token file). */
-export interface PickedTextFile {
-  name: string
-  content: string
 }
 
 /** How a host of the account is connected to: alone, or in a batch under one code. */
@@ -215,6 +243,8 @@ export interface QuitRequest {
 export interface RunningWork {
   sessions: BusySession[]
   terminals: BusyTerminal[]
+  /** Linux systemd 服务下为 true，说明重启会通过 KillMode=mixed 一并终止服务 cgroup 内的残留后台进程。 */
+  systemdCgroupKill?: boolean
 }
 
 /** A project and the origins it always lets agents open, as Settings › Browser lists them. */
@@ -235,7 +265,7 @@ export type AppCommand =
   /** Kettu was started again to debug, while this run is a normal one. */
   | { kind: 'confirm-debug-restart' }
   | { kind: 'toggle-sidebar' }
-  | { kind: 'open-session'; sessionId: string }
+  | { kind: 'open-session'; sessionId: string; entryId?: string }
   | { kind: 'open-overview-request'; sessionId: string; entryId: string; enlarge?: boolean }
   | { kind: 'open-task'; taskId: string }
   | { kind: 'open-routines' }
@@ -247,7 +277,7 @@ export type AppCommand =
   | { kind: 'go-back' }
   | { kind: 'go-forward' }
   | { kind: 'show-history' }
-  /** The first Cmd+Q: say a second one quits. */
+  /** The first Mod+Q (Cmd+Q on macOS, Ctrl+Q on Windows/Linux): say a second one quits. */
   | { kind: 'quit-hint'; countdown: { expiresAt: number; duration: number } | null }
   /** Cmd+W: the page closes the part used last, else the shown session, else the window. */
   | { kind: 'close'; browser?: true }
@@ -257,6 +287,10 @@ export type AppCommand =
   | { kind: 'window-hidden' }
   /** 主窗口恢复可见，重新上报当前前台会话。 */
   | { kind: 'window-shown' }
+  /** External `kettu://provider/import` link opened the app to prefill a model provider. */
+  | { kind: 'import-provider'; draft: ProviderImportLink }
+  /** External `kettu://provider/import` link was malformed and could not be imported. */
+  | { kind: 'import-provider-invalid'; reason: ProviderImportLinkErrorReason }
 
 /**
  * `artifact:open`: the artifact's origin URL, without a query, or why it cannot be shown:
@@ -322,6 +356,8 @@ export interface ForwardedKey {
   ctrlKey: boolean
   metaKey: boolean
   altKey: boolean
+  /** 按住快捷键触发的系统自动连发标记，用于防止长按 Ctrl+Q 误判为第二次按下。 */
+  repeat?: boolean
   /** The session whose side panel's browser page had focus, when the key was typed there. */
   browserSession?: string
 }
@@ -332,6 +368,16 @@ export interface PageRect {
   y: number
   width: number
   height: number
+}
+
+export interface ThemeAssetPayload {
+  mimeType: string
+  dataBase64: string
+}
+
+export interface PowerState {
+  onBattery: boolean
+  lowPower: boolean
 }
 
 /** Request/response contract of every `ipcRenderer.invoke` channel, keyed by channel name. */
@@ -349,6 +395,7 @@ export interface IpcInvokeContract {
   'login-item:status': { args: []; result: LoginItemStatus }
   'themes:get': { args: []; result: ThemesState }
   'themes:install': { args: []; result: ThemeInstallResult }
+  'themes:install-folder': { args: []; result: ThemeInstallResult }
   // `token`: from the `conflict` answer of the last `themes:install`.
   'themes:replace': { args: [token: string]; result: ThemeInstallResult }
   'themes:remove': { args: [id: string]; result: void }
@@ -356,19 +403,40 @@ export interface IpcInvokeContract {
   // when cancelled.
   'themes:export': { args: [text: string]; result: string | null }
   'themes:reveal': { args: [id: string]; result: void }
-  // `refresh`: read the index from GitHub again rather than the copy main kept.
-  'themes:catalog': { args: [refresh: boolean]; result: CatalogState }
-  'themes:install-catalog': { args: [id: string]; result: CatalogInstallResult }
+  // Downloads and validates a theme package from the Kettu Marketplace before writing anything.
+  'themes:install-marketplace': {
+    args: [listingId: string, options?: { update?: boolean; use?: boolean }]
+    result: ThemeMarketplaceInstallResult
+  }
+  'themes:read-css': { args: [id: string]; result: string | null }
+  'themes:read-tweak-css': { args: [id: string]; result: string }
+  'themes:read-code-theme': { args: [id: string, asset: string]; result: string | null }
+  'themes:set-tweak': {
+    args: [id: string, input: ThemeTweakSaveInput]
+    result: ThemeTweakSaveResult
+  }
+  'themes:clear-tweak': { args: [id: string]; result: ThemesState }
+  'themes:pick-tweak-asset': {
+    args: [id: string, category: ThemeTweakAssetCategory]
+    result: ThemeTweakAssetResult
+  }
+  'themes:remove-tweak-asset': { args: [id: string, asset: string]; result: ThemesState }
+  'themes:export-package': {
+    args: [options: ThemePackageExportOptions]
+    result: ThemePackageExportResult
+  }
+  'themes:enter-safe-mode': { args: []; result: ThemesState }
+  'themes:exit-safe-mode': { args: [keepBuiltin: boolean]; result: ThemesState }
+  'power:get': { args: []; result: PowerState }
   // `url`: a trusted GitHub or Gravatar avatar URL; null when it is none or did not load.
   'avatars:load': { args: [url: string]; result: string | null }
   'dialog:open-project': { args: []; result: string | null }
+  'dialog:choose-scratch-root': { args: [defaultPath: string | null]; result: string | null }
   'dialog:choose-repository': { args: [defaultPath: string | null]; result: string | null }
   'dialog:choose-agent-binary': { args: [harnessId: HarnessId]; result: string | null }
   // A folder for an agent to add, which `settings:add-agent` then accepts; null when cancelled.
   'dialog:choose-agent-folder': { args: []; result: string | null }
   'dialog:choose-mcpb-file': { args: []; result: string | null }
-  // A small UTF-8 credential file (e.g. antigravity-oauth-token); null when cancelled.
-  'dialog:choose-token-file': { args: []; result: PickedTextFile | null }
   // `folder`: one the dialog returned, or null for a new folder Kettu makes. Resolves to the id.
   'settings:add-agent': {
     args: [
@@ -397,6 +465,8 @@ export interface IpcInvokeContract {
   }
   // `name`: the zip's file name, as the Bot's host gave it; the path written, false when cancelled.
   'dialog:export-bot': { args: [name: string, zip: ArrayBuffer]; result: string | false }
+  // Copies a file from a local Bot's workspace to where the save dialog chooses; false if cancelled.
+  'dialog:save-bot-file': { args: [botId: string, path: string]; result: boolean }
   // `defaultPath`: the folder the dialog opens in, the session's; an empty list when cancelled.
   'dialog:add-attachments': {
     args: [kind: 'files' | 'folder', defaultPath: string | null]
@@ -412,6 +482,8 @@ export interface IpcInvokeContract {
     result: GrantedAttachment[] | null
   }
   'diagnostics:clear-verbose': { args: []; result: void }
+  'storage:scan': { args: []; result: StorageScanResult }
+  'storage:clean': { args: [categories: CleanableStorageCategoryId[]]; result: StorageCleanResult }
   'debug:get': { args: []; result: DebugStatus }
   // true restarts in debug mode, false normally; through the quit flow, which may ask first.
   'debug:restart': { args: [debug: boolean]; result: void }
@@ -456,6 +528,12 @@ export interface IpcInvokeContract {
     result: NativePluginRecord
   }
   'native-plugins:restart': { args: [id: NativePluginId]; result: NativePluginRecord }
+  'native-plugins:check-updates': {
+    args: [id?: NativePluginId | null]
+    result: NativePluginRecord[]
+  }
+  'native-plugins:update': { args: [id: NativePluginId]; result: NativePluginRecord }
+  'native-plugins:rollback': { args: [id: NativePluginId]; result: NativePluginRecord }
   'update:get-status': { args: []; result: UpdateStatus }
   'update:check': { args: []; result: UpdateStatus }
   'update:download': { args: []; result: void }
@@ -469,6 +547,14 @@ export interface IpcInvokeContract {
   'update:release-notes': {
     args: [version: string, options?: ReleaseNotesRequestOptions]
     result: ReleaseNotes
+  }
+  'update:release-notes-range': {
+    args: [version: string, options?: ReleaseNotesRangeRequestOptions]
+    result: ReleaseNotesRange
+  }
+  'update:release-notes-highlight': {
+    args: [version: string, options: ReleaseHighlightRequestOptions]
+    result: string | null
   }
   'agent-host:restart': { args: []; result: void }
   'terminal-host:restart': { args: []; result: void }
@@ -571,7 +657,7 @@ export interface IpcInvokeContract {
   }
   'ssh-vault:delete-servers': { args: [ids: string[]]; result: SshVaultSnapshot }
   'ssh-vault:trust-host-keys': {
-    args: [entries: { serverId: string; algorithm: string; fingerprint: string }[]]
+    args: [entries: SshTrustHostKeyEntry[]]
     result: SshVaultSnapshot
   }
   'ssh-vault:upsert-credential': {
@@ -589,6 +675,7 @@ export interface IpcInvokeContract {
   }
   'ssh-vault:query-audit': { args: [query?: SshAuditQuery]; result: SshAuditRecord[] }
   'ssh-vault:export-audit': { args: []; result: string }
+  'ssh-vault:open-config': { args: [serverId?: string]; result: void }
   'remote:status': { args: []; result: RemoteStatus }
   // A pairing code for this page, voiding any other; null while remote access is not on. Its
   // progress comes as `remote:pairing` under the id.
@@ -634,6 +721,33 @@ export interface IpcInvokeContract {
   'remote:inbox-choose-dir': { args: []; result: HostInboxStatus | null }
   /** 在系统访达/文件管理器中打开当前本机文件收件箱目录。 */
   'remote:inbox-open-dir': { args: []; result: void }
+  /** 探测当前主机本机回环监听端口列表。 */
+  'remote:list-host-ports': { args: []; result: DiscoveredLoopbackPort[] }
+  /** 弹出保存对话框并从远端主机流式下载任意文件到本地。 */
+  'remote:download-file': {
+    args: [input: DownloadRemoteFileInput]
+    result: { transferId: string } | null
+  }
+  /** 弹出保存对话框并从远端主机流式打包下载文件或目录（ZIP）。 */
+  'remote:download-archive': {
+    args: [input: DownloadRemoteArchiveInput]
+    result: { transferId: string } | null
+  }
+  /** 弹出文件选择器并向远端主机（收件箱或指定目录）流式上传文件。 */
+  'remote:upload-file': {
+    args: [input: UploadRemoteFileInput]
+    result: { transferIds: string[] } | null
+  }
+  /** 取消正在进行的内置文件/目录传输。 */
+  'remote:cancel-transfer': { args: [transferId: string]; result: void }
+  /** 打开一条本机回环端口 -> 远端主机端口的内置转发隧道。 */
+  'remote:open-tunnel': { args: [input: OpenClientTunnelInput]; result: ClientForwardTunnel }
+  /** 关闭一条内置客户端转发隧道。 */
+  'remote:close-tunnel': { args: [tunnelId: string]; result: void }
+  /** 列举当前打开的内置客户端转发隧道。 */
+  'remote:list-tunnels': { args: [hostId: string | null]; result: ClientForwardTunnel[] }
+  /** 经数据面探测指定已配对远端主机的活跃回环监听端口。 */
+  'remote:discover-ports': { args: [hostId: string]; result: DiscoveredLoopbackPort[] }
   /** 工作环境配置 E2EE 云同步全量状态与交互通道。 */
   'config-sync:get-state': { args: []; result: ConfigSyncState }
   'config-sync:enable-fresh': {
@@ -654,6 +768,8 @@ export interface IpcInvokeContract {
     result: ConfigSyncState
   }
   'config-sync:set-relay-push-enabled': { args: [enabled: boolean]; result: ConfigSyncState }
+  'config-sync:set-auto-trust-handoff': { args: [enabled: boolean]; result: ConfigSyncState }
+  'config-sync:set-require-executable-gate': { args: [enabled: boolean]; result: ConfigSyncState }
   'config-sync:set-backend': { args: [backendId: string]; result: ConfigSyncState }
   'config-sync:sync-now': { args: []; result: ConfigSyncState }
   'config-sync:resolve-gate-items': {
@@ -739,7 +855,7 @@ export interface IpcInvokeContract {
   // A URL the renderer normalised; only http(s) ever reaches the page.
   'browser:navigate': { args: [sessionId: string, url: string]; result: void }
   // Opens a session link: activates a matching tab without reloading, else opens a tab.
-  'browser:open-link': { args: [sessionId: string, url: string]; result: void }
+  'browser:open-link': { args: [sessionId: string, url: string]; result: BrowserOpenLinkResult }
   'browser:back': { args: [sessionId: string]; result: void }
   'browser:forward': { args: [sessionId: string]; result: void }
   'browser:reload': { args: [sessionId: string]; result: void }
@@ -782,6 +898,11 @@ export interface IpcInvokeContract {
   'browser:hand-back': { args: [sessionId: string]; result: void }
   /** Release takeover when the user closes the browser panel while holding the tab. */
   'browser:release-takeover': { args: [sessionId: string]; result: void }
+  /** Atomically transfers a draft New session browser context onto a newly created session. */
+  'browser:transfer': {
+    args: [fromSessionId: string, toSessionId: string, projectPath: string | null]
+    result: boolean
+  }
   /** Done or Skip on a step the agent asked the user to do on the page. */
   'browser:answer-ask': { args: [sessionId: string, outcome: ControlOutcome]; result: void }
   /** The pane's bar or the thread's card: what the user answered a new site's request. */
@@ -808,6 +929,12 @@ export interface IpcInvokeContract {
   'computer:request-permission': { args: [kind: ComputerPermissionKind]; result: void }
   /** The icon of an app a session uses, as a data URL; null when the system has none. */
   'computer:app-icon': { args: [path: string]; result: string | null }
+  /** Read-only probe of macOS Full Disk Access from a fresh child process. */
+  'file-access:status': { args: []; result: FileAccessStatus }
+  /** Opens macOS System Settings › Privacy & Security › Full Disk Access. */
+  'file-access:open-settings': { args: []; result: void }
+  /** Starts a native drag of the running Kettu.app bundle for dropping into System Settings. */
+  'file-access:start-app-drag': { args: []; result: boolean }
   /** The sites each project always lets agents open. */
   'browser:allowed-sites': { args: []; result: AllowedSites[] }
   'browser:remove-allowed-site': { args: [projectPath: string, origin: string]; result: void }
@@ -873,6 +1000,10 @@ export interface IpcInvokeContract {
   'tray:switch': { args: [which: TraySwitch, action: TraySwitchAction]; result: void }
   /** Saves the menu bar panel's customized widgets to settings. */
   'tray:save-widgets': { args: [widgets: TrayWidgetItem[]]; result: void }
+  /** Current OS registration status of the desktop global toggle-window shortcut. */
+  'shortcuts:global-status': { args: []; result: ToggleWindowShortcutStatus }
+  /** Retries OS registration of the configured desktop global toggle-window shortcut after a failure. */
+  'shortcuts:retry-global': { args: []; result: ToggleWindowShortcutStatus }
   /** Of the accounts the panel finds old, the keys it may read now. */
   'tray:limits-due': { args: [keys: string[]]; result: string[] }
 }
@@ -885,6 +1016,7 @@ export type IpcInvokeResult<C extends IpcInvokeChannel> = IpcInvokeContract[C]['
 export interface IpcEventContract {
   'settings:changed': SettingsFile
   'themes:changed': ThemesState
+  'power:changed': PowerState
   'update:changed': UpdateStatus
   'app:confirm-quit': QuitRequest
   /** Dismisses an open quit confirmation dialog when resolved remotely or cancelled by main. */
@@ -913,6 +1045,8 @@ export interface IpcEventContract {
   'remote:user-forwards-changed': UserForwardsStatus
   /** 本机流式文件收件箱状态或新文件接收摘要实时更新。 */
   'remote:inbox-changed': HostInboxStatus
+  /** 内置双向文件/目录传输的实时进度与终态推送。 */
+  'remote:transfer-event': RemoteTransferItem
   /** 配置 E2EE 云同步状态、待确认门禁、冲突或密钥转交请求实时推送。 */
   'config-sync:changed': ConfigSyncState
   'island:changed': IslandState
@@ -950,6 +1084,8 @@ export interface IpcEventContract {
   'tray:shown': null
   /** To the menu bar panel: it was hidden, so it stops following anything until it shows. */
   'tray:hidden': null
+  /** Desktop global toggle-window shortcut registration status changed. */
+  'shortcuts:global-status-changed': ToggleWindowShortcutStatus
   /** To the menu bar panel: another connected host's agents changed. */
   'tray:host-agents-changed': TrayHostAgents[]
 }
@@ -971,6 +1107,7 @@ export interface IpcSendContract {
   'agent-host:connect': []
   'terminal-host:connect': []
   'device-host:connect': []
+  'remote-desktop:connect': []
   /** The window's port to the sessions on other hosts, as `host-sessions:port`. */
   'host-sessions:connect': []
   'perf:interactive': []
@@ -981,8 +1118,14 @@ export interface IpcSendContract {
   'app:set-unsaved': [files: UnsavedFile[]]
   /** 渲染进程上报当前窗口页面的 document.hidden 状态，用于按窗口独立控制隐藏态推流节拍。 */
   'app:page-visibility': [hidden: boolean]
+  /** Windows 渲染端在主题翻转帧上报生效明暗模式，用于将 titleBarOverlay 符号色与页面过渡对齐。 */
+  'window:color-mode': [mode: 'light' | 'dark']
   /** Closes the sender's window, as the menu's Close Window does. */
   'app:close-window': []
+  /** Reloads the sender's own main window, allowed even while subframe revocation refuses normal IPC. */
+  'app:reload-window': []
+  /** Windows/Linux 桌面端按 Ctrl+Q 请求二次按键退出提示或执行退出。 */
+  'app:quit-shortcut': []
   /** The sessions the renderer still lists, so a page closes once its session leaves the host. */
   'browser:sessions': [sessionIds: string[]]
   /** 渲染进程同步当前聚焦的会话摘要，供桌面浏览器扩展定位共享目标。 */
@@ -1010,6 +1153,8 @@ export interface PreloadEventContract {
   'terminal-host:reset': HostResetEvent
   'device-host:port': []
   'device-host:reset': HostResetEvent
+  'remote-desktop:port': []
+  'remote-desktop:reset': HostResetEvent
   'host-sessions:port': []
   /** remote-host 到渲染窗口的高频远端事件直连端口。 */
   'host-events:port': []
@@ -1042,7 +1187,13 @@ export interface KettuApi {
     onConfirmQuitResolved(listener: (id: number) => void): () => void
     setUnsaved(files: UnsavedFile[]): void
     setPageVisibility?(hidden: boolean): void
+    /** 渲染端在主题翻转帧通知主进程对齐原生窗口主题色（仅 Windows 桌面端生效）。 */
+    syncColorMode?(mode: 'light' | 'dark'): void
     closeWindow(): void
+    /** Reloads the current app window without restarting background hosts. */
+    reloadWindow(): void
+    /** Windows/Linux 桌面端通过 Ctrl+Q 触发与 macOS Cmd+Q 一致的二次按键退出流程。 */
+    quitByShortcut(): void
     onCommand(listener: (command: AppCommand) => void): () => void
     /** 订阅主窗口原生全屏态变更（仅 macOS 桌面端派发，用于同步红绿灯占位）。 */
     onFullScreen?(listener: (fullScreen: boolean) => void): () => void
@@ -1199,9 +1350,7 @@ export interface KettuApi {
     upsertServer(input: SshServerUpsertInput): Promise<ManagedSshServer>
     bulkUpdateServers(ids: string[], patch: SshBulkUpdatePatch): Promise<SshVaultSnapshot>
     deleteServers(ids: string[]): Promise<SshVaultSnapshot>
-    trustHostKeys(
-      entries: { serverId: string; algorithm: string; fingerprint: string }[],
-    ): Promise<SshVaultSnapshot>
+    trustHostKeys(entries: SshTrustHostKeyEntry[]): Promise<SshVaultSnapshot>
     upsertCredential(input: SshCredentialUpsertInput): Promise<SshCredentialMeta>
     deleteCredential(id: string): Promise<SshVaultSnapshot>
     discoverConfig(): Promise<
@@ -1213,6 +1362,7 @@ export interface KettuApi {
     ): Promise<{ imported: ManagedSshServer[]; skipped: string[] }>
     queryAudit(query?: SshAuditQuery): Promise<SshAuditRecord[]>
     exportAudit(): Promise<string>
+    openConfig(serverId?: string): Promise<void>
     onChanged(listener: (snapshot: SshVaultSnapshot) => void): () => void
   }
   /** Remote access: devices paired with this computer, and pairing more. */
@@ -1276,9 +1426,28 @@ export interface KettuApi {
     chooseInboxDir(): Promise<HostInboxStatus | null>
     /** 在系统访达/文件管理器中打开本机文件收件箱目录。 */
     openInboxDir(): Promise<void>
+    /** 探测当前主机本机活跃回环监听端口。 */
+    listHostPorts(): Promise<DiscoveredLoopbackPort[]>
+    /** 从远端主机下载任意文件到本地（桌面端弹出保存框；Web 端直接触发浏览器流式下载）。 */
+    downloadFile(input: DownloadRemoteFileInput): Promise<{ transferId: string } | null>
+    /** 从远端主机将单个目录或多个文件流式打包下载为 ZIP。 */
+    downloadArchive(input: DownloadRemoteArchiveInput): Promise<{ transferId: string } | null>
+    /** 选择本地文件流式上传到远端主机收件箱或指定目录。 */
+    uploadFile(input: UploadRemoteFileInput): Promise<{ transferIds: string[] } | null>
+    /** 取消正在进行的文件/目录传输。 */
+    cancelTransfer(transferId: string): Promise<void>
+    /** 打开本机回环端口 -> 远端主机端口的内置转发隧道（仅桌面端）。 */
+    openTunnel(input: OpenClientTunnelInput): Promise<ClientForwardTunnel>
+    /** 关闭一条内置转发隧道。 */
+    closeTunnel(tunnelId: string): Promise<void>
+    /** 列举当前打开的内置转发隧道。 */
+    listTunnels(hostId?: string): Promise<ClientForwardTunnel[]>
+    /** 探测指定已配对远端主机上的活跃回环监听端口。 */
+    discoverPorts(hostId: string): Promise<DiscoveredLoopbackPort[]>
     onChanged(listener: (status: RemoteStatus) => void): () => void
     onUserForwardsChanged(listener: (status: UserForwardsStatus) => void): () => void
     onInboxChanged(listener: (status: HostInboxStatus) => void): () => void
+    onTransferEvent(listener: (item: RemoteTransferItem) => void): () => void
     onPairing(listener: (event: RemotePairingEvent) => void): () => void
   }
   /** 工作环境配置 E2EE 云同步。 */
@@ -1335,7 +1504,7 @@ export interface KettuApi {
      */
     request(
       hostId: string,
-      method: HostMethod | HostAdminMethod | TerminalMethod,
+      method: HostMethod | HostAdminMethod | TerminalMethod | RemoteDesktopRemoteMethod,
       params: unknown,
     ): Promise<unknown>
     /** Each host's events, and whether its session opened, ended or must be read again. */
@@ -1359,12 +1528,20 @@ export interface KettuApi {
     setAgentSharedConfig(agentId: AgentId, sharedConfig: boolean): Promise<void>
     removeAgent(agentId: AgentId, trash: boolean): Promise<void>
   }
+  /** Desktop global shortcut registration status; web clients return a disabled snapshot. */
+  shortcuts: {
+    globalStatus(): Promise<ToggleWindowShortcutStatus>
+    retryGlobal(): Promise<ToggleWindowShortcutStatus>
+    onGlobalStatusChanged(listener: (status: ToggleWindowShortcutStatus) => void): () => void
+  }
   /** The themes folder, which main reads and checks; the page never names a path. */
   themes: {
     /** Reads the folder again. */
     get(): Promise<ThemesState>
     /** Asks for a theme file and installs it, or names the installed theme it would replace. */
     install(): Promise<ThemeInstallResult>
+    /** Asks for a theme package folder and installs it, or names the theme it would replace. */
+    installFolder(): Promise<ThemeInstallResult>
     /** Installs the file a `conflict` answer named, in place of the installed theme. */
     replace(token: string): Promise<ThemeInstallResult>
     remove(id: string): Promise<void>
@@ -1372,11 +1549,39 @@ export interface KettuApi {
     export(text: string): Promise<string | null>
     /** Shows an installed theme's file in the file manager. */
     reveal(id: string): Promise<void>
-    /** The online catalog's themes, read from GitHub when `refresh` is set or the first time. */
-    catalog(refresh: boolean): Promise<CatalogState>
-    /** Downloads a catalog theme and installs it, or names the file theme it would replace. */
-    installCatalog(id: string): Promise<CatalogInstallResult>
+    /** Downloads a theme package from the Marketplace, checks it in full, and installs it. */
+    installMarketplace(
+      listingId: string,
+      options?: { update?: boolean; use?: boolean },
+    ): Promise<ThemeMarketplaceInstallResult>
+    /** Validated `theme.css` text (merged base + tweak) for an active theme, or null when absent. */
+    readCss(id: string): Promise<string | null>
+    /** User's custom CSS tweak layer for `id`, or empty string when absent. */
+    readTweakCss(id: string): Promise<string>
+    /** Validated package or tweak TextMate code theme JSON text for an active theme, or null. */
+    readCodeTheme(id: string, asset: string): Promise<string | null>
+    /** Validates and saves per-theme tweaks (and optional tweak CSS) without mutating base files. */
+    setTweak(id: string, input: ThemeTweakSaveInput): Promise<ThemeTweakSaveResult>
+    /** Clears all tweaks, custom CSS, and tweak assets for `id` in one step. */
+    clearTweak(id: string): Promise<ThemesState>
+    /** Picks, validates, and stores a local asset file for a theme tweak. */
+    pickTweakAsset(id: string, category: ThemeTweakAssetCategory): Promise<ThemeTweakAssetResult>
+    /** Removes a stored tweak asset under `assets/tweaks/`. */
+    removeTweakAsset(id: string, asset: string): Promise<ThemesState>
+    /** Exports the theme merged with its active tweaks as a validated format 2 folder or `.zip`. */
+    exportPackage(options: ThemePackageExportOptions): Promise<ThemePackageExportResult>
+    /** Web-only host asset fetch (desktop loads img/font/media through `kettu-theme:`). */
+    readAsset?(id: string, asset: string): Promise<ThemeAssetPayload | null>
+    /** Switches the app into theme safe mode (built-in Kettu theme). */
+    enterSafeMode(): Promise<ThemesState>
+    /** Leaves safe mode, optionally keeping the built-in theme as the saved choice. */
+    exitSafeMode(keepBuiltin: boolean): Promise<ThemesState>
     onChanged(listener: (state: ThemesState) => void): () => void
+  }
+  /** Battery and low-power state used to pause animated theme backgrounds. */
+  power?: {
+    get(): Promise<PowerState>
+    onChanged(listener: (state: PowerState) => void): () => void
   }
   /** Pull request authors' avatars, which main fetches from GitHub's avatar host. */
   avatars: {
@@ -1388,13 +1593,13 @@ export interface KettuApi {
   }
   dialogs: {
     openProject(): Promise<string | null>
+    /** 打开原生文件夹选择框选择无项目（Scratch）会话默认根目录。 */
+    chooseScratchRoot(defaultPath?: string | null): Promise<string | null>
     chooseRepository(defaultPath?: string | null): Promise<string | null>
     chooseAgentBinary(harnessId: HarnessId): Promise<string | null>
     /** Picks or creates a configuration folder for an agent to add, which `addAgent` accepts. */
     chooseAgentFolder(): Promise<string | null>
     chooseMcpbFile(): Promise<string | null>
-    /** Picks a small UTF-8 credential file (e.g. `antigravity-oauth-token`) and reads its text. */
-    chooseTokenFile(): Promise<PickedTextFile | null>
     chooseShell(): Promise<string | null>
     /**
      * Asks where to save a session's conversation as Markdown, named after its title. The path
@@ -1411,6 +1616,11 @@ export interface KettuApi {
      * browser downloaded it, or false when the user cancelled.
      */
     exportBot(name: string, zip: ArrayBuffer): Promise<string | boolean>
+    /**
+     * Asks where to save a copy of a local Bot's workspace file. Returns true when saved, or false
+     * when the user cancelled.
+     */
+    saveBotFile(botId: string, path: string): Promise<boolean>
   }
   /** Debug mode: this run's ports, and restarting into it or out of it. */
   debug: {
@@ -1442,6 +1652,11 @@ export interface KettuApi {
     clearVerbose(): Promise<void>
     /** Adds what the user did to the log, in batches. */
     recordActions(actions: ActionReport[]): void
+  }
+  /** Lossless local storage scan and safe cleanup (never modifies threads.db). */
+  storage: {
+    scan(): Promise<StorageScanResult>
+    clean(categories: CleanableStorageCategoryId[]): Promise<StorageCleanResult>
   }
   shell: {
     showDataFolder(): Promise<void>
@@ -1483,13 +1698,16 @@ export interface KettuApi {
     retry(): Promise<void>
     onChanged(listener: (state: IslandState) => void): () => void
   }
-  /** 客户端原生插件（Tier 3）：按需装卸、启停与运行状态订阅。 */
+  /** 客户端原生插件（Tier 3）：按需装卸、启停、独立更新与运行状态订阅。 */
   nativePlugins: {
     list(): Promise<NativePluginRecord[]>
     install(id: NativePluginId): Promise<NativePluginRecord>
     uninstall(id: NativePluginId): Promise<NativePluginRecord>
     setEnabled(id: NativePluginId, enabled: boolean): Promise<NativePluginRecord>
     restart(id: NativePluginId): Promise<NativePluginRecord>
+    checkUpdates(id?: NativePluginId | null): Promise<NativePluginRecord[]>
+    update(id: NativePluginId): Promise<NativePluginRecord>
+    rollback(id: NativePluginId): Promise<NativePluginRecord>
     onChanged(listener: (snapshot: NativePluginsSnapshot) => void): () => void
   }
   updates: {
@@ -1512,6 +1730,16 @@ export interface KettuApi {
     dismiss(): Promise<void>
     /** Fetches or reads cached Markdown release notes for a specific version. */
     releaseNotes(version: string, options?: ReleaseNotesRequestOptions): Promise<ReleaseNotes>
+    /** 聚合获取从当前版本到目标版本区间内的倒序发布说明（支持离线与单版本回退）。 */
+    releaseNotesRange(
+      version: string,
+      options?: ReleaseNotesRangeRequestOptions,
+    ): Promise<ReleaseNotesRange>
+    /** Fetches the validated highlight screenshot for `(version, lang, theme)` as a `data:` URL, or null. */
+    releaseNotesHighlight(
+      version: string,
+      options: ReleaseHighlightRequestOptions,
+    ): Promise<string | null>
     onChanged(listener: (status: UpdateStatus) => void): () => void
   }
   /** Agents using the desktop apps of this computer. */
@@ -1520,6 +1748,12 @@ export interface KettuApi {
     requestPermission(kind: ComputerPermissionKind): Promise<void>
     /** The icon of the app at `path`, the bundle on macOS, as a data URL; null when none. */
     appIcon(path: string): Promise<string | null>
+  }
+  /** macOS Full Disk Access status, System Settings deep link, and Kettu.app drag helper. */
+  fileAccess: {
+    status(): Promise<FileAccessStatus>
+    openSettings(): Promise<void>
+    startAppDrag(): Promise<boolean>
   }
   /** The side panel's browser, one per session with its tabs, all in one profile. */
   browser: {
@@ -1539,8 +1773,8 @@ export interface KettuApi {
     /** Where the pane's page sits, in device-independent pixels; null while it is not shown. */
     setBounds(sessionId: string, bounds: BrowserBounds): Promise<void>
     navigate(sessionId: string, url: string): Promise<void>
-    /** Opens a link in a matching tab without reloading it, else reuses a blank tab or opens a new one. */
-    openLink(sessionId: string, url: string): Promise<void>
+    /** Opens a link in the session's active browser (built-in or connected external), falling back to the system browser when external is offline. */
+    openLink(sessionId: string, url: string): Promise<BrowserOpenLinkResult>
     back(sessionId: string): Promise<void>
     forward(sessionId: string): Promise<void>
     reload(sessionId: string): Promise<void>
@@ -1576,6 +1810,12 @@ export interface KettuApi {
     handBack(sessionId: string): Promise<void>
     /** Release takeover when the user closes the browser panel while holding the tab. */
     releaseTakeover(sessionId: string): Promise<void>
+    /** Atomically transfers a draft New session browser context onto a newly created session. */
+    transfer(
+      fromSessionId: string,
+      toSessionId: string,
+      projectPath?: string | null,
+    ): Promise<boolean>
     /** Done or Skip on a step the agent asked the user to do on the page. */
     answerAsk(sessionId: string, outcome: ControlOutcome): Promise<void>
     /** The pane's bar or the thread's card: what the user answered a new site's request. */
@@ -1680,4 +1920,6 @@ export interface KettuApi {
      */
     saveCapture(device: string, kind: DeviceCaptureKind, data: ArrayBuffer): Promise<string | null>
   }
+  /** Local Remote Desktop host controls and permission probes (`sh.kettu.remote-desktop`). */
+  remoteDesktop: RemoteDesktopApi
 }

@@ -8,24 +8,32 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react'
+import type { SwarmMemberInfo } from '@shared/swarm'
 import type { AgentId, ComputerUseView, SessionView } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
 import { useToastFloor } from '@renderer/components/ui/toast'
+import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { usePane } from '@renderer/features/split/pane-context'
+import { SwarmWorkerTrayRow } from '@renderer/features/swarm/swarm-worker-bar'
 import { useBackLayer } from '@renderer/stores/back-layers'
+import { InterSessionQueueStack } from './inter-session-queue'
 import { QueueStack } from './queue-stack'
 import { SessionLiveDock } from './session-live-dock'
+import { SshForwardsBar } from './ssh-forwards-bar'
 import { TrayStateContext } from './tray-state-context'
 
-type TrayKind = 'state' | 'live' | 'queue'
+type TrayKind = 'state' | 'live' | 'ssh-forwards' | 'inter-session' | 'queue'
 
 type TrayProps = {
   /** The session's state row, the tray's topmost. */
   state?: ReactNode
 } & (
   | {
-      /** Only the state row, standing above a bar where the session takes no message. */
+      /** Only the state row (and optional active SSH forwards or read-only inter-session queue), standing above a non-composer bar. */
       alone: true
+      session?: SessionView
+      sessionId?: string
+      hostId?: string | null
     }
   | {
       alone?: false
@@ -35,6 +43,8 @@ type TrayProps = {
       computerView: ComputerUseView | null
       /** Whether active background work may show in the live dock. */
       showBackground: boolean
+      /** Active Swarm worker metadata for direct-message sub-sessions. */
+      swarmWorker?: SwarmMemberInfo
     }
 )
 
@@ -46,7 +56,7 @@ type TrayProps = {
  */
 export function ComposerTray(props: TrayProps) {
   const { state } = props
-  const session = props.alone ? null : props.session
+  const session = props.alone ? (props.session ?? null) : props.session
   const focused = usePane()?.focused ?? true
   const root = useRef<HTMLDivElement>(null)
   const stack = useRef<HTMLDivElement>(null)
@@ -57,8 +67,13 @@ export function ComposerTray(props: TrayProps) {
   const [listMax, setListMax] = useState<number | null>(null)
   const [liveError, setLiveError] = useState<string | null>(null)
   const [queueError, setQueueError] = useState<string | null>(null)
-  const hasQueue = (session?.queue.length ?? 0) > 0
-  if ((open === 'queue' && !hasQueue) || (open === 'state' && !state)) {
+  const hasQueue = !props.alone && (session?.queue.length ?? 0) > 0
+  const hasInterSessionQueue = (session?.pendingInterSession?.length ?? 0) > 0
+  if (
+    (open === 'queue' && !hasQueue) ||
+    (open === 'inter-session' && !hasInterSessionQueue) ||
+    (open === 'state' && !state)
+  ) {
     setOpen(null)
     setRestHeight(null)
   }
@@ -77,6 +92,14 @@ export function ComposerTray(props: TrayProps) {
     [open],
   )
   const onLiveOpen = useCallback((next: boolean) => (next ? show('live') : close()), [show, close])
+  const onSshForwardsOpen = useCallback(
+    (next: boolean) => (next ? show('ssh-forwards') : close()),
+    [show, close],
+  )
+  const onInterSessionOpen = useCallback(
+    (next: boolean) => (next ? show('inter-session') : close()),
+    [show, close],
+  )
   const onQueueOpen = useCallback(
     (next: boolean) => (next ? show('queue') : close()),
     [show, close],
@@ -122,7 +145,7 @@ export function ComposerTray(props: TrayProps) {
 
   // The open queue keeps the whole tray within half of the session area.
   useLayoutEffect(() => {
-    if (open !== 'queue' || restHeight === null) return
+    if ((open !== 'queue' && open !== 'inter-session') || restHeight === null) return
     const el = root.current
     const area = el?.closest('.ks-session-stage')
     const body = el?.closest('.ui-ccc__body')
@@ -137,14 +160,26 @@ export function ComposerTray(props: TrayProps) {
       setListMax((prev) => (prev === max ? prev : max))
     }
     measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(area ?? document.documentElement)
-    return () => observer.disconnect()
+    const target = area ?? document.documentElement
+    const resizeDefer = createShellResizeDeferrer(el, measure)
+    const observer = new ResizeObserver(() => {
+      if (resizeDefer.defer()) return
+      measure()
+    })
+    observer.observe(target)
+    return () => {
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
   }, [open, restHeight])
+
+  const forwardsSessionId = props.alone ? (props.sessionId ?? null) : props.session.id
+  const forwardsHostId = props.alone ? (props.hostId ?? null) : props.hostId
 
   const tray = (
     <div
       ref={root}
+      data-kettu-slot="composer-tray"
       className={props.alone ? 'ks-tray ui-ccc__body' : 'ks-tray'}
       data-open={open ? '' : undefined}
       data-alone={props.alone ? '' : undefined}
@@ -154,6 +189,14 @@ export function ComposerTray(props: TrayProps) {
     >
       <div ref={stack} className="ks-tray__stack">
         {state && <TrayStateContext value={stateTray}>{state}</TrayStateContext>}
+        {forwardsSessionId && (
+          <SshForwardsBar
+            sessionId={forwardsSessionId}
+            hostId={forwardsHostId}
+            open={open === 'ssh-forwards'}
+            onOpenChange={onSshForwardsOpen}
+          />
+        )}
         {!props.alone && (
           <SessionLiveDock
             sessionId={props.session.id}
@@ -166,6 +209,17 @@ export function ComposerTray(props: TrayProps) {
             onOpenChange={onLiveOpen}
             error={liveError}
             onError={setLiveError}
+          />
+        )}
+        {!props.alone && props.swarmWorker && (
+          <SwarmWorkerTrayRow sessionId={props.session.id} swarmMember={props.swarmWorker} />
+        )}
+        {session && hasInterSessionQueue && (
+          <InterSessionQueueStack
+            session={session}
+            open={open === 'inter-session'}
+            onOpenChange={onInterSessionOpen}
+            maxListHeight={open === 'inter-session' ? listMax : null}
           />
         )}
         {session && hasQueue && (

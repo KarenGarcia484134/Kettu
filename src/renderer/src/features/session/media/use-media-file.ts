@@ -1,4 +1,13 @@
-import { useContext, useEffect, useReducer, useRef, useState, type RefObject } from 'react'
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react'
 import { sameMediaGrant, type MediaGrant, type MediaOpenResult } from '@shared/media'
 import { ProjectPathContext } from '@renderer/features/files/file-refs'
 import { errorMessage } from '@renderer/lib/host'
@@ -83,7 +92,17 @@ export function useTextMedia(paths: readonly string[], near: boolean): ReadonlyM
     const apply = (path: string, next: Shown, forced: boolean) => {
       if (!active) return
       setAnswers((old) => {
-        if (sameShown(old.get(path), next, forced)) return old
+        const prev = old.get(path)
+        // Keep an already-granted preview's URL stable when an external forced refresh
+        // confirms the same unchanged file version on disk.
+        if (
+          prev?.kind === 'granted' &&
+          next.kind === 'granted' &&
+          sameMediaGrant(prev.grant, next.grant)
+        ) {
+          return old
+        }
+        if (sameShown(prev, next, forced)) return old
         return new Map(old).set(path, next)
       })
     }
@@ -210,11 +229,16 @@ export function reduceMediaFileState(
         return state
       }
 
-      const shown = sameShown(state.shown, next, action.forced) ? state.shown : next
       if (action.forced) {
-        // 外部 forced 广播（例如同路径另一实例续期）在同磁盘版本下不应重置本实例的 renewed。
+        // Keep renewed and the active URL intact when an external forced refresh reports the same
+        // unchanged file version, so healthy video previews do not reload metadata or flicker.
         const sameAsShown =
           state.shown.kind === 'granted' && sameMediaGrant(state.shown.grant, next.grant)
+        const shown = sameAsShown
+          ? state.shown
+          : sameShown(state.shown, next, true)
+            ? state.shown
+            : next
         const nextRenewed = sameAsShown ? state.renewed : false
         if (
           shown === state.shown &&
@@ -230,6 +254,8 @@ export function reduceMediaFileState(
           terminalGrant: null,
         }
       }
+
+      const shown = sameShown(state.shown, next, false) ? state.shown : next
 
       // 外部常规刷新（文件变更或首次获取）：重置 renewed 并清除终态。
       if (shown === state.shown && !state.renewed && state.terminalGrant === null) {
@@ -250,6 +276,14 @@ export function reduceMediaFileState(
         sameMediaGrant(state.terminalGrant, action.next.grant)
       ) {
         return state.renewingGrant === null ? state : { ...state, renewingGrant: null }
+      }
+      if (
+        action.next.kind === 'granted' &&
+        state.renewingGrant === null &&
+        state.shown.kind === 'granted' &&
+        sameMediaGrant(state.shown.grant, action.next.grant)
+      ) {
+        return state
       }
       const shown = sameShown(state.shown, action.next, action.fresh) ? state.shown : action.next
       if (shown === state.shown && state.renewingGrant === null) return state
@@ -319,9 +353,10 @@ export function useMediaFile(
   const [state, dispatch] = useReducer(reduceMediaFileState, known, createMediaFileState)
   const { shown, asked } = state
   const name = fileName(path)
-  const viewerKey = fileKey(entryId ?? '', path)
+  const viewerKey = fileKey(entryId ?? '', path, projectPath)
 
-  useEffect(
+  // 与 MediaUnder 的 named.claim 同处 layout 阶段，确保显式 ![]() 在首帧绘制及请求前压制正文自动预览。
+  useLayoutEffect(
     () => (image && enabled && named ? named.image(path) : undefined),
     [image, enabled, named, path],
   )
@@ -357,21 +392,24 @@ export function useMediaFile(
     }
   }, [projectPath, sessionId, path, origin, asked, isNear])
 
-  const retry = () => {
+  const retry = useCallback(() => {
     dispatch({ type: 'retry' })
-  }
+  }, [])
   // A grant main dropped answers 404; a fresh one tells that apart from a bad file.
-  const failed = (grant: MediaGrant, message: string | null) => {
+  const failed = useCallback((grant: MediaGrant, message: string | null) => {
     dispatch({ type: 'failed', grant, message })
-  }
-  const open = (from: HTMLElement, alt = '') =>
-    openViewer({
-      sessionId,
-      projectPath,
-      draft: sessionId,
-      item: { key: viewerKey, source: { kind: 'file', path }, name, alt },
-      from,
-    })
+  }, [])
+  const open = useCallback(
+    (from: HTMLElement, alt = '') =>
+      openViewer({
+        sessionId,
+        projectPath,
+        draft: sessionId,
+        item: { key: viewerKey, source: { kind: 'file', path }, name, alt },
+        from,
+      }),
+    [sessionId, projectPath, viewerKey, path, name],
+  )
 
   return { enabled, shown, name, viewerKey, retry, failed, open }
 }
