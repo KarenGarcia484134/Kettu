@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { botChannelMode } from '@shared/plugin-bot-channels'
+import { settingDescription, settingTitle } from '@shared/plugins'
 import { parseBotChannels, parseManifest } from './manifest'
 
 const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
@@ -224,6 +225,69 @@ describe('the sh.kettu entry', () => {
     )
     expect(parsed.kettu?.settings).toEqual([{ key: 'a', type: 'string', title: 'A' }])
     expect(parsed.warnings).toEqual([expect.stringContaining('placeholder')])
+  })
+
+  it('reads localized titles, descriptions, and select option labels on sh.kettu settings while keeping plain strings compatible', () => {
+    const parsed = read(
+      kettu({
+        settings: [
+          {
+            key: 'endpoint',
+            type: 'url',
+            title: { en: 'Server URL', 'zh-CN': '服务器地址' },
+            description: { en: 'Base endpoint URL.', 'zh-CN': '基础接口地址。' },
+            required: true,
+          },
+          {
+            key: 'mode',
+            type: 'select',
+            title: { en: 'Sync mode', 'zh-CN': '同步模式' },
+            default: 'auto',
+            options: [
+              { value: 'auto', title: { en: 'Automatic', 'zh-CN': '自动' } },
+              { value: 'manual', title: 'Manual' },
+            ],
+          },
+          {
+            key: 'legacy',
+            type: 'boolean',
+            title: 'Legacy toggle',
+            description: 'Plain string description.',
+          },
+        ],
+      }),
+    )
+    expect(parsed.warnings).toEqual([])
+    const list = parsed.kettu!.settings
+    expect(list).toHaveLength(3)
+    expect(list[0]).toEqual({
+      key: 'endpoint',
+      type: 'url',
+      title: 'Server URL',
+      titles: { en: 'Server URL', 'zh-CN': '服务器地址' },
+      description: 'Base endpoint URL.',
+      descriptions: { en: 'Base endpoint URL.', 'zh-CN': '基础接口地址。' },
+      required: true,
+    })
+    expect(settingTitle(list[0]!, 'zh-CN')).toBe('服务器地址')
+    expect(settingTitle(list[0]!, 'en')).toBe('Server URL')
+    expect(settingTitle(list[0]!, 'ja')).toBe('Server URL')
+    expect(settingDescription(list[0]!, 'zh-CN')).toBe('基础接口地址。')
+    expect(settingDescription(list[0]!, 'en')).toBe('Base endpoint URL.')
+
+    expect(settingTitle(list[1]!, 'zh-CN')).toBe('同步模式')
+    expect(settingTitle(list[1]!.options![0]!, 'zh-CN')).toBe('自动')
+    expect(settingTitle(list[1]!.options![0]!, 'en')).toBe('Automatic')
+    expect(settingTitle(list[1]!.options![1]!, 'zh-CN')).toBe('Manual')
+
+    expect(list[2]).toEqual({
+      key: 'legacy',
+      type: 'boolean',
+      title: 'Legacy toggle',
+      description: 'Plain string description.',
+    })
+    expect(settingTitle(list[2]!, 'zh-CN')).toBe('Legacy toggle')
+    expect(settingDescription(list[2]!, 'zh-CN')).toBe('Plain string description.')
   })
 
   it('reads which views are drawn on the plugin page alone', () => {
@@ -727,10 +791,13 @@ describe('Bot channels with a connection per Bot', () => {
     ])
   })
 
-  it("keeps a plugin's own settings to one text", () => {
-    expect(() =>
-      read(kettu({ settings: [{ key: 'a', type: 'string', title: { en: 'A', 'zh-CN': '甲' } }] })),
-    ).toThrowError(expect.objectContaining({ code: 'invalid_params' }))
+  it("reads a plugin's own settings by language too", () => {
+    const manifest = read(
+      kettu({ settings: [{ key: 'a', type: 'string', title: { en: 'A', 'zh-CN': '甲' } }] }),
+    )
+    expect(manifest.kettu?.settings).toEqual([
+      { key: 'a', type: 'string', title: 'A', titles: { en: 'A', 'zh-CN': '甲' } },
+    ])
   })
 
   it.each([
@@ -859,6 +926,106 @@ describe('syncBackend and remote.* permissions validation', () => {
     expect(() => read(kettu(entry))).toThrowError(
       expect.objectContaining({ code: 'invalid_params' }),
     )
+  })
+})
+
+describe('memoryBackend manifest validation', () => {
+  const validCapabilities = {
+    semanticSearch: true,
+    write: true,
+    update: true,
+    delete: true,
+    sessionContext: true,
+  }
+
+  it('parses valid memoryBackend with localized title/description, layers, and capabilities', () => {
+    const parsed = read(
+      kettu({
+        script: './sh.kettu/main.js',
+        api: 1,
+        permissions: ['network.custom'],
+        memoryBackend: {
+          id: 'mem0',
+          title: { en: 'Mem0 Memory', 'zh-CN': 'Mem0 记忆' },
+          description: { en: 'Semantic memory cloud', 'zh-CN': '语义记忆云服务' },
+          layers: ['global', 'project', 'bot'],
+          capabilities: validCapabilities,
+        },
+      }),
+    )
+    expect(parsed.kettu?.memoryBackend).toEqual({
+      id: 'mem0',
+      title: { en: 'Mem0 Memory', 'zh-CN': 'Mem0 记忆' },
+      description: { en: 'Semantic memory cloud', 'zh-CN': '语义记忆云服务' },
+      layers: ['global', 'project', 'bot'],
+      capabilities: validCapabilities,
+    })
+    expect(parsed.warnings).toEqual([])
+  })
+
+  it('warns on unknown extension fields in memoryBackend', () => {
+    const parsed = read(
+      kettu({
+        script: './main.js',
+        api: 1,
+        memoryBackend: {
+          id: 'kb-read',
+          title: 'Knowledge Base',
+          layers: ['project'],
+          capabilities: { ...validCapabilities, write: false, futureCap: true },
+          extraField: 123,
+        },
+      }),
+    )
+    expect(parsed.kettu?.memoryBackend?.layers).toEqual(['project'])
+    expect(parsed.kettu?.memoryBackend?.capabilities.write).toBe(false)
+    expect(parsed.warnings.length).toBe(2)
+  })
+
+  it('rejects memoryBackend when script is missing', () => {
+    expect(() =>
+      read(
+        kettu({
+          memoryBackend: {
+            id: 'mem0',
+            title: 'Mem0',
+            layers: ['global'],
+            capabilities: validCapabilities,
+          },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_params' }))
+  })
+
+  it.each([
+    ['empty layers', { layers: [], capabilities: validCapabilities }],
+    ['duplicate layers', { layers: ['global', 'global'], capabilities: validCapabilities }],
+    ['unknown layer', { layers: ['workspace'], capabilities: validCapabilities }],
+    ['missing capabilities', { layers: ['global'] }],
+    [
+      'missing capability flag',
+      { layers: ['global'], capabilities: { semanticSearch: true, write: true } },
+    ],
+    [
+      'non-boolean capability flag',
+      { layers: ['global'], capabilities: { ...validCapabilities, write: 'yes' } },
+    ],
+    ['invalid id', { id: 'Bad_Id', layers: ['global'], capabilities: validCapabilities }],
+    ['blank title', { title: '   ', layers: ['global'], capabilities: validCapabilities }],
+  ])('rejects invalid memoryBackend: %s', (_, patch) => {
+    expect(() =>
+      read(
+        kettu({
+          script: './main.js',
+          api: 1,
+          memoryBackend: {
+            id: 'mem0',
+            title: 'Mem0',
+            ...patch,
+          },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_params' }))
   })
 })
 

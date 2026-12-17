@@ -424,9 +424,17 @@ function imageGenerationContent(
 }
 
 /** The thread ids of the subagents an item names. */
-export function childThreads(item: ThreadItem): string[] {
-  if (item.type === 'collabAgentToolCall') return item.receiverThreadIds
-  if (item.type === 'subAgentActivity') return [item.agentThreadId]
+export function childThreads(item: ThreadItem, ownerThreadId?: string): string[] {
+  if (item.type === 'collabAgentToolCall') {
+    return ownerThreadId
+      ? item.receiverThreadIds.filter((id) => id !== ownerThreadId)
+      : item.receiverThreadIds
+  }
+  if (item.type === 'subAgentActivity') {
+    if (isReservedCodexTitle(item.agentPath)) return []
+    if (ownerThreadId && item.agentThreadId === ownerThreadId) return []
+    return [item.agentThreadId]
+  }
   return []
 }
 
@@ -515,13 +523,14 @@ export class ThreadMapper {
   notification(method: string, params: unknown, ctx: MapperContext): MapperOutput | null {
     const out = output()
     const p = params as Record<string, unknown>
+    const threadId = typeof p.threadId === 'string' ? p.threadId : undefined
     if (!ctx.replaying) this.timeOutput(ctx, out, method, p)
     switch (method) {
       case 'item/started':
-        this.item(ctx, out, p.item as ThreadItem, false)
+        this.item(ctx, out, p.item as ThreadItem, false, threadId)
         break
       case 'item/completed':
-        this.item(ctx, out, p.item as ThreadItem, true)
+        this.item(ctx, out, p.item as ThreadItem, true, threadId)
         break
       case 'item/agentMessage/delta':
         this.appendMessage(ctx, out, p.itemId as string, p.delta as string)
@@ -558,7 +567,9 @@ export class ThreadMapper {
         this.usage(ctx, out, p.tokenUsage as ThreadTokenUsage)
         break
       case 'thread/name/updated':
-        this.title(ctx, out, (p.threadName as string | null | undefined) ?? null)
+        if (p.threadName !== undefined) {
+          this.title(ctx, out, p.threadName as string | null)
+        }
         break
       case 'model/rerouted':
         addEntry(ctx, out, {
@@ -598,9 +609,9 @@ export class ThreadMapper {
   }
 
   /** One item of the thread's history, as `session/load` replays one. */
-  replay(item: ThreadItem, ctx: MapperContext): MapperOutput {
+  replay(item: ThreadItem, ctx: MapperContext, threadId?: string): MapperOutput {
     const out = output()
-    this.item(ctx, out, item, true)
+    this.item(ctx, out, item, true, threadId)
     return out
   }
 
@@ -618,7 +629,13 @@ export class ThreadMapper {
     return out
   }
 
-  private item(ctx: MapperContext, out: MapperOutput, item: ThreadItem, done: boolean): void {
+  private item(
+    ctx: MapperContext,
+    out: MapperOutput,
+    item: ThreadItem,
+    done: boolean,
+    threadId?: string,
+  ): void {
     switch (item.type) {
       case 'userMessage':
         // In a live turn the host already added the user entry, steered ones too.
@@ -701,6 +718,7 @@ export class ThreadMapper {
           ...(description ? { description } : {}),
         })
         for (const sessionId of item.receiverThreadIds) {
+          if (threadId !== undefined && sessionId === threadId) continue
           const title = this.claimSubagentFallbackTitle(sessionId, fallbackTitle)
           out.effects.push({
             kind: 'subagent',
@@ -713,6 +731,12 @@ export class ThreadMapper {
         break
       }
       case 'subAgentActivity': {
+        if (
+          isReservedCodexTitle(item.agentPath) ||
+          (threadId !== undefined && item.agentThreadId === threadId)
+        ) {
+          break
+        }
         const title = this.claimSubagentFallbackTitle(
           item.agentThreadId,
           subagentPathTitle(item.agentPath),
@@ -1148,9 +1172,11 @@ export class ThreadMapper {
   }
 
   /**
-   * Times each request for its speed. A request ends with its token usage; it went out with the
-   * user's message, a tool's result or the end of the request before it. Hidden reasoning shows
-   * nothing while it is written, so a request with any is timed from when it went out.
+   * Times each request for its speed, from when it went out to its token usage. It went out with
+   * the user's message, the end of the request before it, or the last of that request's tools to
+   * complete after it. A tool that completes while a request is still running (Codex runs a call
+   * as soon as the model has written it, and reports the request's usage only when its stream
+   * ends) belongs to that request and does not move its start.
    */
   private timeOutput(
     ctx: MapperContext,
@@ -1165,10 +1191,18 @@ export class ThreadMapper {
       case 'item/reasoning/textDelta':
         this.firstOutputAt ??= ctx.now
         return
+      case 'item/started': {
+        // Any item the model writes, a tool call or hidden reasoning included, is its first output.
+        const type = (p.item as ThreadItem | undefined)?.type
+        if (type !== undefined && type !== 'userMessage' && type !== 'subAgentActivity') {
+          this.firstOutputAt ??= ctx.now
+        }
+        return
+      }
       case 'item/completed': {
         const type = (p.item as ThreadItem | undefined)?.type
-        if (type !== 'agentMessage' && type !== 'reasoning' && type !== 'plan')
-          this.sentAt = ctx.now
+        if (type === 'agentMessage' || type === 'reasoning' || type === 'plan') return
+        if (this.firstOutputAt === null) this.sentAt = ctx.now
         return
       }
       case 'thread/tokenUsage/updated': {
@@ -1179,8 +1213,7 @@ export class ThreadMapper {
         this.sentAt = ctx.now
         // A compaction reports a total with no input or output.
         if (!last || ctx.cancelling || (last.inputTokens === 0 && last.outputTokens === 0)) return
-        const streamed = last.reasoningOutputTokens > 0 ? null : firstOutputAt
-        const sample = timeRequest(last.outputTokens, sentAt, streamed, ctx.now)
+        const sample = timeRequest(last.outputTokens, sentAt, firstOutputAt, ctx.now)
         const session = ctx.thread.session
         const speed = sample && addSpeedSample(session.speed, sample, session.turnStartedAt)
         // Codex counts the cached and cache-written input in its input.
@@ -1231,8 +1264,12 @@ export class ThreadMapper {
   }
 
   private title(ctx: MapperContext, out: MapperOutput, title: string | null): void {
-    const cleaned = title === null ? null : titleWithoutAhead(unwrapSubagentNotification(title))
+    const cleaned = title === null ? null : cleanCodexTitle(title)
     if (cleaned === '') return
+    // Never clear an already-titled session on null thread-name notifications from Codex.
+    if (cleaned === null && ctx.thread.session.title !== null) return
+    // Ignore Codex internal multi-agent root node names so they never overwrite session titles.
+    if (cleaned !== null && isReservedCodexTitle(cleaned)) return
     // A repeat of the first message is no title: the cut first line stays until a real one comes.
     if (cleaned !== null && repeatsFirstMessage(cleaned, firstUserMessage(ctx.thread))) return
     out.patches.push({ op: 'session.update', changes: { title: cleaned, updatedAt: ctx.now } })
@@ -1241,16 +1278,27 @@ export class ThreadMapper {
 }
 
 const SUBAGENT_TITLE_LIMIT = 80
+const CODEX_RESERVED_ROOT_TITLE = /^[/\\]*root[/\\]*$/i
+
+/** Strips Kettu preambles and `<subagent_notification>` envelopes from raw Codex title text. */
+export function cleanCodexTitle(raw: string): string {
+  return titleWithoutAhead(
+    unwrapSubagentNotification(titleWithoutAhead(unwrapSubagentNotification(raw))),
+  ).trim()
+}
+
+/** Whether a raw Codex title or agent path names only its internal `/root` multi-agent node. */
+export function isReservedCodexTitle(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false
+  const cleaned = cleanCodexTitle(raw)
+  return cleaned !== '' && CODEX_RESERVED_ROOT_TITLE.test(cleaned)
+}
 
 /** Collapses a raw subagent label or prompt snippet into a concise single-line title. */
 export function normalizeSubagentTitle(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null
-  const cleaned = titleWithoutAhead(
-    unwrapSubagentNotification(titleWithoutAhead(unwrapSubagentNotification(raw))),
-  )
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (cleaned === '') return null
+  const cleaned = cleanCodexTitle(raw).replace(/\s+/g, ' ').trim()
+  if (cleaned === '' || isReservedCodexTitle(cleaned)) return null
   const chars = [...cleaned]
   return chars.length > SUBAGENT_TITLE_LIMIT
     ? `${chars.slice(0, SUBAGENT_TITLE_LIMIT).join('').trimEnd()}…`

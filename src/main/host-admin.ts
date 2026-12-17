@@ -51,9 +51,12 @@ import { parseReportRequest, type ReportRequest, type ReportSubmitResult } from 
 import type { RemoteStatus } from '@shared/remote/status'
 import {
   isConfigSyncDomainKey,
+  type ConfigSyncBotTakeoverFallback,
   type ConfigSyncDomainKey,
   type ConfigSyncState,
+  type ConfigSyncTakeoverBotResult,
 } from '@shared/config-sync'
+import { parseBotTakeoverFallback, parseTakeoverBotId } from './sync/ipc'
 import {
   parseCleanableCategories,
   type CleanableStorageCategoryId,
@@ -120,9 +123,22 @@ import { createLogger } from './log'
 import { MarketKeysError } from './market-keys'
 import type { SettingsStore } from './settings'
 import { assertSafeScratchRootOnDisk, SettingsError } from './settings-schema'
-import { parseOwnRelayInput } from './own-relay'
-import type { OwnRelayCheck, OwnRelayInput } from '@shared/remote/own-relay'
+import {
+  parseAddOwnRelayInput,
+  parseOwnRelayInput,
+  parseRelayModeInput,
+  parseRelayOrderInput,
+  parseUpdateOwnRelayInput,
+} from './own-relay'
+import type {
+  AddOwnRelayInput,
+  OwnRelayCheck,
+  OwnRelayInput,
+  UpdateOwnRelayInput,
+} from '@shared/remote/own-relay'
+import { isOwnRelayId, type RelayRoutingMode } from '@shared/remote/relay'
 import type { SshAuditLog } from './ssh-audit'
+import { inspectLocalSshKeyFile } from './ssh-key-file'
 import type { SshVault } from './ssh-vault'
 import {
   checkThemeText,
@@ -232,6 +248,16 @@ export interface AdminRemote {
   measureRelays(): Promise<void>
   /** Checks the owner's own relay and switches to it once it passed; the key is never answered. */
   useOwnRelay(input: OwnRelayInput): Promise<OwnRelayCheck>
+  /** Adds a new verified self-hosted relay entry under its own ID. */
+  addOwnRelay?(input: AddOwnRelayInput): Promise<OwnRelayCheck>
+  /** Updates an existing self-hosted relay entry by ID. */
+  updateOwnRelay?(input: UpdateOwnRelayInput): Promise<OwnRelayCheck>
+  /** Removes a saved self-hosted relay entry and purges its key. */
+  removeOwnRelay?(id: string): Promise<void>
+  /** Updates the host relay slot priority order. */
+  reorderRelays?(order: string[]): Promise<void>
+  /** Updates the host relay routing mode (`'priority'` or `'auto'`). */
+  setRelayMode?(mode: RelayRoutingMode): Promise<void>
 }
 
 /** Publishing artifacts, whose methods check their own arguments. */
@@ -383,6 +409,11 @@ export interface HostAdminDeps {
     syncNow(): Promise<ConfigSyncState>
     setEnabled(enabled: boolean): Promise<ConfigSyncState>
     setDomainEnabled(domain: ConfigSyncDomainKey, enabled: boolean): Promise<ConfigSyncState>
+    setBotPersonasBackupOnly?(backupOnly: boolean): Promise<ConfigSyncState>
+    takeoverBot?(
+      botId: string,
+      fallback?: ConfigSyncBotTakeoverFallback,
+    ): Promise<ConfigSyncTakeoverBotResult>
     setAutoTrustKeyHandoff(enabled: boolean): Promise<ConfigSyncState>
     setRequireExecutableGate(enabled: boolean): Promise<ConfigSyncState>
     setBackend(backendId: string): Promise<ConfigSyncState>
@@ -814,7 +845,7 @@ export class HostAdmin {
           typeof variable !== 'string' ||
           (value !== null && typeof value !== 'string')
         ) {
-          throw new TypeError('The agent environment key request is invalid')
+          throw invalid('The agent environment key request is invalid')
         }
         return this.deps.marketKeys.setAgentEnv(agentId, variable, value)
       }
@@ -921,6 +952,68 @@ export class HostAdmin {
           throw invalid('Own relay input must specify a relay URL and optional key or pin')
         }
         return remote.useOwnRelay(input)
+      }
+      case 'remote.addOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.addOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const input = parseAddOwnRelayInput(params)
+        if (!input) {
+          throw invalid('Add own relay input must specify a relay URL and valid key/pin/name')
+        }
+        return remote.addOwnRelay(input)
+      }
+      case 'remote.updateOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.updateOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const input = parseUpdateOwnRelayInput(params)
+        if (!input) {
+          throw invalid('Update own relay input must specify a valid own relay id and fields')
+        }
+        return remote.updateOwnRelay(input)
+      }
+      case 'remote.removeOwnRelay': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.removeOwnRelay) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const id = fields(params).id
+        if (!isOwnRelayId(id)) throw invalid('"id" must be a valid own relay identifier')
+        await remote.removeOwnRelay(id)
+        return null
+      }
+      case 'remote.reorderRelays': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.reorderRelays) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const order = parseRelayOrderInput(fields(params).order)
+        if (!order) throw invalid('"order" must be an array of relay slot identifiers')
+        await remote.reorderRelays(order)
+        return null
+      }
+      case 'remote.setRelayMode': {
+        if (!this.canWebAdminDevice(deviceId)) {
+          throw new AdminError('forbidden', t('hostAdmin.ownRelayHostOnly'))
+        }
+        if (!remote.setRelayMode) {
+          throw new AdminError('unavailable', 'Multi-relay management is unavailable on this host')
+        }
+        const mode = parseRelayModeInput(fields(params).mode)
+        if (!mode) throw invalid('"mode" must be "priority" or "auto"')
+        await remote.setRelayMode(mode)
+        return null
       }
       case 'host.info':
         return this.deps.info()
@@ -1436,8 +1529,10 @@ export class HostAdmin {
         if (typeof input !== 'object' || input === null || Array.isArray(input)) {
           throw invalid('input must be an object')
         }
+        const raw = input as SshServerUpsertInput
+        const sanitized = raw.configFile === null ? raw : { ...raw, configFile: undefined }
         try {
-          return await this.deps.sshVault.upsertServer(input as SshServerUpsertInput)
+          return await this.deps.sshVault.upsertServer(sanitized)
         } catch (error) {
           throw invalid(error instanceof Error ? error.message : String(error))
         }
@@ -1512,7 +1607,12 @@ export class HostAdmin {
       case 'sshVault.importServers': {
         if (!this.deps.sshVault) throw new AdminError('unavailable', 'Managed SSH is unavailable')
         const { candidates, options } = fields(params)
-        if (!Array.isArray(candidates)) throw invalid('candidates must be an array')
+        if (
+          !Array.isArray(candidates) ||
+          !candidates.every((c) => typeof c === 'object' && c !== null && !Array.isArray(c))
+        ) {
+          throw invalid('candidates must be an array of objects')
+        }
         try {
           return await this.deps.sshVault.importServers(
             candidates as SshImportCandidate[],
@@ -1531,6 +1631,12 @@ export class HostAdmin {
       case 'sshVault.exportAudit': {
         if (!this.deps.sshAudit) throw new AdminError('unavailable', 'Managed SSH is unavailable')
         return this.deps.sshAudit.exportJsonl()
+      }
+      case 'sshVault.inspectKeyFile': {
+        if (!this.deps.sshVault) throw new AdminError('unavailable', 'Managed SSH is unavailable')
+        const { filePath } = fields(params)
+        if (typeof filePath !== 'string') throw invalid('filePath must be a string')
+        return inspectLocalSshKeyFile(filePath)
       }
       case 'avatars.load': {
         const { url } = fields(params)
@@ -1596,6 +1702,29 @@ export class HostAdmin {
         if (!isConfigSyncDomainKey(raw?.domain)) throw invalid('domain is invalid')
         if (typeof raw?.enabled !== 'boolean') throw invalid('enabled must be a boolean')
         return this.deps.sync.setDomainEnabled(raw.domain, raw.enabled)
+      }
+      case 'sync.setBotPersonasBackupOnly': {
+        if (!this.deps.sync?.setBotPersonasBackupOnly) {
+          throw new AdminError('unavailable', 'Cloud sync is unavailable on this host')
+        }
+        const backupOnly = (params as { backupOnly?: unknown } | undefined)?.backupOnly
+        if (typeof backupOnly !== 'boolean') throw invalid('backupOnly must be a boolean')
+        return this.deps.sync.setBotPersonasBackupOnly(backupOnly)
+      }
+      case 'sync.takeoverBot': {
+        if (!this.deps.sync?.takeoverBot) {
+          throw new AdminError('unavailable', 'Cloud sync is unavailable on this host')
+        }
+        const raw = params as { botId?: unknown; fallback?: unknown } | undefined
+        let botId: string
+        let fallback: ConfigSyncBotTakeoverFallback | undefined
+        try {
+          botId = parseTakeoverBotId(raw?.botId)
+          fallback = parseBotTakeoverFallback(raw?.fallback)
+        } catch (error) {
+          throw invalid(error instanceof Error ? error.message : String(error))
+        }
+        return this.deps.sync.takeoverBot(botId, fallback)
       }
       case 'sync.setAutoTrustHandoff': {
         if (!this.deps.sync) {

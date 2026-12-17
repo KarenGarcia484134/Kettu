@@ -32,7 +32,9 @@ import {
   type RemoteToolStopResult,
   type RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
+import type { WorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
+import { formatPortErrorMessage, type PortErrorCode } from '@shared/port-rpc'
 import type { FromBot, FromSession, SessionStatus, StopReason, UserContent } from '@shared/thread'
 import { HostError, invalidParams } from './errors'
 import { isAbsolutePath, samePath } from './paths'
@@ -160,9 +162,18 @@ export class SessionDispatcher {
   private readonly ledgerFile: string
   private readonly dispatches = new Map<string, PersistedRemoteDispatch>()
   /** Short-lived cache of recent remote summaries to avoid create/send vs session_update races. */
-  private readonly recentSummaries = new Map<string, { summary: SessionSummary; at: number }>()
+  private readonly recentSummaries = new Map<
+    string,
+    { summary: SessionSummary; at: number; seq: number; lastActiveSeq: number }
+  >()
+  /** Monotonic sequence for cached summaries so pre-send cache entries cannot settle new dispatches. */
+  private summarySeq = 0
+  /** In-flight create/send calls that need bridge events enabled before their bridge ack returns. */
+  private pendingDispatches = 0
   /** In-flight `stopRemoteSession` guards keyed by `${originSessionId ?? '*'}\0${hostId}\0${sessionId}`. */
   private readonly stoppingRemote = new Map<string, number>()
+  /** Last known paired remote hosts, preserved as offline on bridge discovery timeouts. */
+  private remoteTargetsCache: HostBridgeTarget[] = []
   private loaded = false
   private eventsNeeded = false
   private saveChain: Promise<void> = Promise.resolve()
@@ -186,13 +197,15 @@ export class SessionDispatcher {
     )
   }
 
-  private replayCachedSummary(hostId: string, sessionId: string): void {
-    const cached = this.recentSummaries.get(this.summaryCacheKey(hostId, sessionId))
+  private replayCachedSummary(hostId: string, sessionId: string, minSeq = 0): void {
+    const key = this.summaryCacheKey(hostId, sessionId)
+    const cached = this.recentSummaries.get(key)
     if (!cached) return
     if (this.now() - cached.at > 15_000) {
-      this.recentSummaries.delete(this.summaryCacheKey(hostId, sessionId))
+      this.recentSummaries.delete(key)
       return
     }
+    if (cached.seq <= minSeq) return
     void this.handleRemoteSessionSummary(hostId, cached.summary)
   }
 
@@ -225,6 +238,31 @@ export class SessionDispatcher {
       // No ledger yet on first start.
     }
     this.syncEventsNeeded()
+  }
+
+  private applyRemoteTargets(rawRemotes: HostBridgeTarget[]): HostBridgeTarget[] {
+    const prevById = new Map(this.remoteTargetsCache.map((target) => [target.hostId, target]))
+    const remotes = rawRemotes.map((remote) => {
+      if (!remote.online && remote.projects.length === 0) {
+        const cached = prevById.get(remote.hostId)
+        if (cached && cached.projects.length > 0) {
+          return { ...remote, projects: cached.projects }
+        }
+      }
+      return remote
+    })
+    this.remoteTargetsCache = remotes
+    return remotes
+  }
+
+  private degradeCachedRemoteTargets(): HostBridgeTarget[] {
+    const degraded = this.remoteTargetsCache.map((target) => ({
+      ...target,
+      online: false,
+      load: null,
+    }))
+    this.remoteTargetsCache = degraded
+    return degraded
   }
 
   /** The local host and every paired host; pairing grants access, so nothing is hidden. */
@@ -263,11 +301,16 @@ export class SessionDispatcher {
       },
     }
     if (!this.deps.bridge) return [localTarget]
-    const answer = await this.deps.bridge({ kind: 'list_targets' })
-    if (!answer.ok || !Array.isArray(answer.data)) {
-      return [localTarget]
+    let answer: HostBridgeAnswer
+    try {
+      answer = await this.deps.bridge({ kind: 'list_targets' })
+    } catch {
+      return [localTarget, ...this.degradeCachedRemoteTargets()]
     }
-    const remotes = answer.data as HostBridgeTarget[]
+    if (!answer.ok || !Array.isArray(answer.data)) {
+      return [localTarget, ...this.degradeCachedRemoteTargets()]
+    }
+    const remotes = this.applyRemoteTargets(answer.data as HostBridgeTarget[])
     return [localTarget, ...remotes]
   }
 
@@ -341,6 +384,11 @@ export class SessionDispatcher {
     )
   }
 
+  private remoteHostContext(hostId: string): { hostId: string; hostName?: string } {
+    const cached = this.remoteTargetsCache.find((target) => target.hostId === hostId)
+    return cached?.name ? { hostId, hostName: cached.name } : { hostId }
+  }
+
   /** Turns a missing bridge or a failed answer into a HostError. */
   private async callBridge<T>(call: HostBridgeCall): Promise<T> {
     if (!this.deps.bridge) {
@@ -351,15 +399,43 @@ export class SessionDispatcher {
     }
     const answer = await this.deps.bridge(call)
     if (!answer.ok) {
-      const code =
-        answer.code === 'not_found'
+      const code: PortErrorCode =
+        answer.remoteCode ??
+        (answer.code === 'not_found'
           ? 'not_found'
           : answer.code === 'conflict'
             ? 'conflict'
-            : answer.code === 'offline'
-              ? 'unavailable'
-              : 'internal'
-      throw new HostError(code, answer.message)
+            : answer.code === 'invalid'
+              ? 'invalid_params'
+              : answer.code === 'offline'
+                ? 'unavailable'
+                : 'internal')
+      const targetHost = 'hostId' in call ? this.remoteHostContext(call.hostId) : null
+      const baseData =
+        answer.data !== null && typeof answer.data === 'object' && !Array.isArray(answer.data)
+          ? (answer.data as Record<string, unknown>)
+          : {}
+      const data =
+        targetHost || Object.keys(baseData).length > 0 || answer.remoteCode
+          ? {
+              ...baseData,
+              ...(targetHost
+                ? {
+                    hostId: targetHost.hostId,
+                    ...(targetHost.hostName ? { hostName: targetHost.hostName } : {}),
+                  }
+                : {}),
+              ...(answer.remoteCode ? { remoteCode: answer.remoteCode } : {}),
+            }
+          : undefined
+      const rawMessage = formatPortErrorMessage(answer.message)
+      const message =
+        rawMessage.trim() === '' || rawMessage === '[object Object]'
+          ? targetHost
+            ? `Remote host "${targetHost.hostName ?? targetHost.hostId}" failed (${code}).`
+            : `Remote bridge call failed (${code}).`
+          : rawMessage
+      throw new HostError(code, message, data)
     }
     return answer.data as T
   }
@@ -435,6 +511,7 @@ export class SessionDispatcher {
     prompt: string
     title?: string
     options?: Record<string, string | boolean>
+    permissionMode?: WorkflowPermissionMode
     role?: string
     worktree?: boolean
     repositories?: string[]
@@ -447,14 +524,14 @@ export class SessionDispatcher {
     if (!params.targetHost.online) {
       throw new HostError('unavailable', `Host "${params.targetHost.name}" is offline.`)
     }
-    const localHostId = this.deps.hostId()
-    const localHostName = this.deps.hostName()
+    const localHostId = this.deps.hostId().trim() || 'local'
+    const localHostName = this.deps.hostName().trim()
     const originTitle = this.deps.sessionTitle(params.originSessionId)
     const from: FromSession = {
       sessionId: params.originSessionId,
       title: originTitle,
       hostId: localHostId,
-      hostName: localHostName,
+      ...(localHostName ? { hostName: localHostName } : {}),
       ...(params.report ? {} : { report: false }),
     }
     const resolvedRepositories =
@@ -475,6 +552,7 @@ export class SessionDispatcher {
       ...(params.options && Object.keys(params.options).length > 0
         ? { options: params.options }
         : {}),
+      ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
       ...(params.role ? { role: params.role } : {}),
       ...(params.title ? { title: params.title } : {}),
       ...(params.worktree && params.targetProjectPath !== null
@@ -488,57 +566,76 @@ export class SessionDispatcher {
       from,
       remoteStartedBy: {
         hostId: localHostId,
-        hostName: localHostName,
+        ...(localHostName ? { hostName: localHostName } : {}),
         sessionId: params.originSessionId,
       },
     }
-    const created = await this.callBridge<SessionSummary>({
-      kind: 'create_session',
-      hostId: params.targetHost.hostId,
-      params: createParams,
-    })
-
-    const delegationId = `rdisp-${randomUUID()}`
-    const now = this.now()
-    // 远端若将未注册的 linked worktree 解析回其所属逻辑项目，以远端实际逻辑项目记录账本与卡片。
-    const resolvedProjectPath =
-      params.targetProjectPath === null || created.scratch
-        ? null
-        : created.projectPath || params.targetProjectPath
-    const resolvedProjectName =
-      resolvedProjectPath === null
-        ? null
-        : (params.targetHost.projects.find((p) =>
-            samePath(p.path, resolvedProjectPath, params.targetHost.platform),
-          )?.name ??
-          (params.targetProjectPath !== null &&
-          samePath(params.targetProjectPath, resolvedProjectPath, params.targetHost.platform)
-            ? params.targetProjectName
-            : basenameOf(resolvedProjectPath)))
-    const entry: PersistedRemoteDispatch = {
-      id: delegationId,
-      kind: 'agent',
-      originSessionId: params.originSessionId,
-      targetHostId: params.targetHost.hostId,
-      targetHostName: params.targetHost.name,
-      targetHostPlatform: params.targetHost.platform,
-      targetSessionId: created.id,
-      targetProjectPath: resolvedProjectPath,
-      targetProjectName: resolvedProjectName,
-      targetAgentId: params.agentId,
-      targetAgentName: params.agentName,
-      targetTitle: created.title ?? params.title ?? clampLine(params.prompt, 80),
-      report: params.report,
-      startedAt: now,
-      sawActive: ACTIVE_DISPATCH_STATUSES.has(created.status),
-      baseLastTurnAt: created.lastTurn?.endedAt ?? null,
-      settled: false,
-      status: created.status,
-      round: 1,
-    }
-    this.dispatches.set(entry.id, entry)
-    this.pruneAndPersist()
+    const minSummarySeq = this.summarySeq
+    this.pendingDispatches++
     this.syncEventsNeeded()
+    let created: SessionSummary
+    let delegationId: string
+    let now: number
+    let resolvedProjectPath: string | null
+    let resolvedProjectName: string | null
+    let entry: PersistedRemoteDispatch
+    try {
+      created = await this.callBridge<SessionSummary>({
+        kind: 'create_session',
+        hostId: params.targetHost.hostId,
+        params: createParams,
+      })
+
+      delegationId = `rdisp-${randomUUID()}`
+      now = this.now()
+      // 远端若将未注册的 linked worktree 解析回其所属逻辑项目，以远端实际逻辑项目记录账本与卡片。
+      resolvedProjectPath =
+        params.targetProjectPath === null || created.scratch
+          ? null
+          : created.projectPath || params.targetProjectPath
+      resolvedProjectName =
+        resolvedProjectPath === null
+          ? null
+          : (params.targetHost.projects.find((p) =>
+              samePath(p.path, resolvedProjectPath!, params.targetHost.platform),
+            )?.name ??
+            (params.targetProjectPath !== null &&
+            samePath(params.targetProjectPath, resolvedProjectPath, params.targetHost.platform)
+              ? params.targetProjectName
+              : basenameOf(resolvedProjectPath)))
+      const cachedAfter = this.recentSummaries.get(
+        this.summaryCacheKey(params.targetHost.hostId, created.id),
+      )
+      entry = {
+        id: delegationId,
+        kind: 'agent',
+        originSessionId: params.originSessionId,
+        targetHostId: params.targetHost.hostId,
+        targetHostName: params.targetHost.name,
+        targetHostPlatform: params.targetHost.platform,
+        targetSessionId: created.id,
+        targetProjectPath: resolvedProjectPath,
+        targetProjectName: resolvedProjectName,
+        targetAgentId: params.agentId,
+        targetAgentName: params.agentName,
+        targetTitle: created.title ?? params.title ?? clampLine(params.prompt, 80),
+        report: params.report,
+        startedAt: now,
+        sawActive:
+          ACTIVE_DISPATCH_STATUSES.has(created.status) ||
+          (cachedAfter?.lastActiveSeq ?? 0) > minSummarySeq,
+        baseLastTurnAt: created.lastTurn?.endedAt ?? null,
+        settled: false,
+        status: created.status,
+        round: 1,
+      }
+      this.dispatches.set(entry.id, entry)
+      this.pruneAndPersist()
+      this.syncEventsNeeded()
+    } finally {
+      this.pendingDispatches--
+      this.syncEventsNeeded()
+    }
 
     // The dispatch card in the origin session lets the user jump to the target session.
     await this.deps
@@ -559,10 +656,13 @@ export class SessionDispatcher {
         at: now,
       })
       .catch((error: unknown) => {
-        this.deps.log('warn', `Failed to record remote dispatch notice: ${String(error)}`)
+        this.deps.log(
+          'warn',
+          `Failed to record remote dispatch notice: ${formatPortErrorMessage(error)}`,
+        )
       })
 
-    this.replayCachedSummary(params.targetHost.hostId, created.id)
+    this.replayCachedSummary(params.targetHost.hostId, created.id, minSummarySeq)
     return { summary: created, delegationId }
   }
 
@@ -576,6 +676,8 @@ export class SessionDispatcher {
     report: boolean
     /** Set when a Bot writes into one of the user's sessions there, at most at its level. */
     bot?: FromBot
+    /** True when `bot` only attributes a follow-up to the Bot's own `bot_work` session. */
+    ownBotWork?: boolean
   }): Promise<RemoteToolDelivery> {
     await this.load()
     if (!params.targetHost.hostId) {
@@ -602,58 +704,84 @@ export class SessionDispatcher {
         params.targetSessionId,
       ).catch(() => null)
     }
-    const delivery = await this.callBridge<RemoteToolDelivery>({
-      kind: 'send_session',
-      hostId: params.targetHost.hostId,
-      sessionId: params.targetSessionId,
-      text: params.text,
-      from,
-      now: params.now,
-    })
-
+    const cacheKey = this.summaryCacheKey(params.targetHost.hostId, params.targetSessionId)
+    const cachedBefore = params.report ? this.recentSummaries.get(cacheKey) : undefined
+    const minSummarySeq = this.summarySeq
     if (params.report) {
-      const existing = [...this.dispatches.values()].find(
-        (item) =>
-          item.kind === 'agent' &&
-          item.originSessionId === params.originSessionId &&
-          item.targetHostId === params.targetHost.hostId &&
-          item.targetSessionId === params.targetSessionId,
-      )
-      const now = this.now()
-      const nextRound = existing ? existing.round + 1 : 1
-      const targetSummary = inspectBefore?.summary
-      const record: PersistedRemoteDispatch = {
-        id: existing ? `${existing.id}-r${nextRound}` : `rsend-${randomUUID()}`,
-        kind: 'agent',
-        originSessionId: params.originSessionId,
-        targetHostId: params.targetHost.hostId,
-        targetHostName: params.targetHost.name,
-        targetHostPlatform: params.targetHost.platform,
-        targetSessionId: params.targetSessionId,
-        targetProjectPath: targetSummary?.projectPath ?? existing?.targetProjectPath ?? null,
-        targetProjectName:
-          existing?.targetProjectName ??
-          (targetSummary?.projectPath ? basenameOf(targetSummary.projectPath) : null),
-        targetAgentId:
-          targetSummary?.agentId ?? existing?.targetAgentId ?? ('claude-code' as AgentId),
-        targetAgentName:
-          existing?.targetAgentName ??
-          params.targetHost.agents.find((a) => a.id === targetSummary?.agentId)?.name ??
-          targetSummary?.agentId ??
-          'Agent',
-        targetTitle: targetSummary?.title ?? existing?.targetTitle ?? 'Untitled session',
-        report: true,
-        startedAt: now,
-        sawActive: true,
-        baseLastTurnAt: targetSummary?.lastTurn?.endedAt ?? null,
-        settled: false,
-        status: 'running',
-        round: nextRound,
-      }
-      this.dispatches.set(record.id, record)
-      this.pruneAndPersist()
+      // Enable bridge event forwarding before sending so a `running` or fast terminal summary
+      // emitted before the send ack is captured instead of dropped.
+      this.pendingDispatches++
       this.syncEventsNeeded()
-      this.replayCachedSummary(params.targetHost.hostId, params.targetSessionId)
+    }
+    let delivery: RemoteToolDelivery
+    try {
+      delivery = await this.callBridge<RemoteToolDelivery>({
+        kind: 'send_session',
+        hostId: params.targetHost.hostId,
+        sessionId: params.targetSessionId,
+        text: params.text,
+        from,
+        now: params.now,
+        ...(params.ownBotWork ? { ownBotWork: true } : {}),
+      })
+
+      if (params.report) {
+        const existing = [...this.dispatches.values()].find(
+          (item) =>
+            item.kind === 'agent' &&
+            item.originSessionId === params.originSessionId &&
+            item.targetHostId === params.targetHost.hostId &&
+            item.targetSessionId === params.targetSessionId,
+        )
+        const now = this.now()
+        const nextRound = existing ? existing.round + 1 : 1
+        const targetSummary = inspectBefore?.summary
+        const inspectTurnAt = targetSummary?.lastTurn?.endedAt ?? null
+        const cachedTurnAt = cachedBefore?.summary.lastTurn?.endedAt ?? null
+        const baseLastTurnAt =
+          inspectTurnAt !== null && cachedTurnAt !== null
+            ? Math.max(inspectTurnAt, cachedTurnAt)
+            : (inspectTurnAt ?? cachedTurnAt)
+        const cachedAfter = this.recentSummaries.get(cacheKey)
+        const sawActiveAfterSend = (cachedAfter?.lastActiveSeq ?? 0) > minSummarySeq
+        const record: PersistedRemoteDispatch = {
+          id: existing ? `${existing.id}-r${nextRound}` : `rsend-${randomUUID()}`,
+          kind: 'agent',
+          originSessionId: params.originSessionId,
+          targetHostId: params.targetHost.hostId,
+          targetHostName: params.targetHost.name,
+          targetHostPlatform: params.targetHost.platform,
+          targetSessionId: params.targetSessionId,
+          targetProjectPath: targetSummary?.projectPath ?? existing?.targetProjectPath ?? null,
+          targetProjectName:
+            existing?.targetProjectName ??
+            (targetSummary?.projectPath ? basenameOf(targetSummary.projectPath) : null),
+          targetAgentId:
+            targetSummary?.agentId ?? existing?.targetAgentId ?? ('claude-code' as AgentId),
+          targetAgentName:
+            existing?.targetAgentName ??
+            params.targetHost.agents.find((a) => a.id === targetSummary?.agentId)?.name ??
+            targetSummary?.agentId ??
+            'Agent',
+          targetTitle: targetSummary?.title ?? existing?.targetTitle ?? 'Untitled session',
+          report: true,
+          startedAt: now,
+          sawActive: sawActiveAfterSend,
+          baseLastTurnAt,
+          settled: false,
+          status: 'running',
+          round: nextRound,
+        }
+        this.dispatches.set(record.id, record)
+        this.pruneAndPersist()
+        this.syncEventsNeeded()
+        this.replayCachedSummary(params.targetHost.hostId, params.targetSessionId, minSummarySeq)
+      }
+    } finally {
+      if (params.report) {
+        this.pendingDispatches--
+        this.syncEventsNeeded()
+      }
     }
 
     return delivery
@@ -851,54 +979,71 @@ export class SessionDispatcher {
     if (!host.online || !host.hostId) {
       throw new HostError('unavailable', `Host "${params.targetHostName ?? host.name}" is offline.`)
     }
-    const created = await this.callBridge<SessionSummary>({
-      kind: 'create_session',
-      hostId: host.hostId,
-      params: {
-        agentId: params.targetAgentId,
-        projectPath: params.targetProjectPath,
-        prompt: [{ type: 'text', text: promptText }],
-        ...(options ? { options } : {}),
-        ...(worktree ? { worktree } : {}),
-        ...(params.language ? { language: params.language } : {}),
-        from,
-      },
-    })
-
-    const targetHostName = params.targetHostName?.trim() || host.name
-    const targetProjectName =
-      params.targetProjectName ??
-      (params.targetProjectPath ? basenameOf(params.targetProjectPath) : null)
-    const targetAgentName =
-      params.targetAgentName ??
-      host.agents.find((a) => a.id === params.targetAgentId)?.name ??
-      params.targetAgentId
-    const targetTitle = created.title ?? clampLine(taskText || promptText, 80)
-
-    const record: PersistedRemoteDispatch = {
-      id: delegationId,
-      kind: 'manual',
-      originSessionId: params.originSessionId,
-      targetHostId: host.hostId,
-      targetHostName,
-      targetHostPlatform: params.targetHostPlatform ?? host.platform,
-      targetSessionId: created.id,
-      targetProjectPath: params.targetProjectPath,
-      targetProjectName,
-      targetAgentId: params.targetAgentId,
-      targetAgentName,
-      targetTitle,
-      report: false,
-      startedAt: now,
-      sawActive: ACTIVE_DISPATCH_STATUSES.has(created.status),
-      baseLastTurnAt: created.lastTurn?.endedAt ?? null,
-      settled: false,
-      status: created.status,
-      round: 1,
-    }
-    this.dispatches.set(record.id, record)
-    this.pruneAndPersist()
+    const minSummarySeq = this.summarySeq
+    this.pendingDispatches++
     this.syncEventsNeeded()
+    let created: SessionSummary
+    let targetHostName: string
+    let targetProjectName: string | null
+    let targetAgentName: string
+    let targetTitle: string
+    let record: PersistedRemoteDispatch
+    try {
+      created = await this.callBridge<SessionSummary>({
+        kind: 'create_session',
+        hostId: host.hostId,
+        params: {
+          agentId: params.targetAgentId,
+          projectPath: params.targetProjectPath,
+          prompt: [{ type: 'text', text: promptText }],
+          ...(options ? { options } : {}),
+          ...(worktree ? { worktree } : {}),
+          ...(params.language ? { language: params.language } : {}),
+          from,
+        },
+      })
+
+      targetHostName = params.targetHostName?.trim() || host.name
+      targetProjectName =
+        params.targetProjectName ??
+        (params.targetProjectPath ? basenameOf(params.targetProjectPath) : null)
+      targetAgentName =
+        params.targetAgentName ??
+        host.agents.find((a) => a.id === params.targetAgentId)?.name ??
+        params.targetAgentId
+      targetTitle = created.title ?? clampLine(taskText || promptText, 80)
+      const cachedAfter = this.recentSummaries.get(this.summaryCacheKey(host.hostId, created.id))
+
+      record = {
+        id: delegationId,
+        kind: 'manual',
+        originSessionId: params.originSessionId,
+        targetHostId: host.hostId,
+        targetHostName,
+        targetHostPlatform: params.targetHostPlatform ?? host.platform,
+        targetSessionId: created.id,
+        targetProjectPath: params.targetProjectPath,
+        targetProjectName,
+        targetAgentId: params.targetAgentId,
+        targetAgentName,
+        targetTitle,
+        report: false,
+        startedAt: now,
+        sawActive:
+          ACTIVE_DISPATCH_STATUSES.has(created.status) ||
+          (cachedAfter?.lastActiveSeq ?? 0) > minSummarySeq,
+        baseLastTurnAt: created.lastTurn?.endedAt ?? null,
+        settled: false,
+        status: created.status,
+        round: 1,
+      }
+      this.dispatches.set(record.id, record)
+      this.pruneAndPersist()
+      this.syncEventsNeeded()
+    } finally {
+      this.pendingDispatches--
+      this.syncEventsNeeded()
+    }
 
     await this.deps.recordDelegation({
       sessionId: params.originSessionId,
@@ -917,7 +1062,7 @@ export class SessionDispatcher {
       at: now,
     })
 
-    this.replayCachedSummary(host.hostId, created.id)
+    this.replayCachedSummary(host.hostId, created.id, minSummarySeq)
 
     return { delegationId, summary: created }
   }
@@ -927,9 +1072,17 @@ export class SessionDispatcher {
     await this.load()
     if (event.kind === 'session_update') {
       const now = this.now()
-      this.recentSummaries.set(this.summaryCacheKey(event.hostId, event.summary.id), {
+      const key = this.summaryCacheKey(event.hostId, event.summary.id)
+      const prev = this.recentSummaries.get(key)
+      const seq = ++this.summarySeq
+      const lastActiveSeq = ACTIVE_DISPATCH_STATUSES.has(event.summary.status)
+        ? seq
+        : (prev?.lastActiveSeq ?? 0)
+      this.recentSummaries.set(key, {
         summary: event.summary,
         at: now,
+        seq,
+        lastActiveSeq,
       })
       if (this.recentSummaries.size > 128) {
         for (const [k, v] of this.recentSummaries) {
@@ -956,7 +1109,18 @@ export class SessionDispatcher {
       }
       return
     }
+    if (event.kind === 'host_offline') {
+      this.remoteTargetsCache = this.remoteTargetsCache.map((target) =>
+        target.hostId === event.hostId ? { ...target, online: false, load: null } : target,
+      )
+      return
+    }
     if (event.kind === 'host_online') {
+      this.remoteTargetsCache = this.remoteTargetsCache.map((target) =>
+        target.hostId === event.hostId
+          ? { ...target, online: true, name: event.hostName.trim() || target.name }
+          : target,
+      )
       // Reconcile open dispatches on reconnect, in case one ended while the host was offline.
       const pending = [...this.dispatches.values()].filter(
         (item) => !item.settled && item.targetHostId === event.hostId,
@@ -1017,7 +1181,7 @@ export class SessionDispatcher {
         summary.status === 'failed' ||
         summary.status === 'auth_required' ||
         summary.attention === 'error' ||
-        summary.lastTurn?.reason === 'failed'
+        (summary.lastTurn?.reason === 'failed' && (item.sawActive || hasNewTurn))
       ) {
         const errorText =
           summary.status === 'auth_required'
@@ -1089,7 +1253,10 @@ export class SessionDispatcher {
           at: item.settledAt,
         })
         .catch((error: unknown) => {
-          this.deps.log('warn', `Failed to record remote dispatch report: ${String(error)}`)
+          this.deps.log(
+            'warn',
+            `Failed to record remote dispatch report: ${formatPortErrorMessage(error)}`,
+          )
         })
     }
 
@@ -1109,14 +1276,15 @@ export class SessionDispatcher {
         .catch((error: unknown) => {
           this.deps.log(
             'warn',
-            `Failed to deliver remote report to ${item.originSessionId}: ${String(error)}`,
+            `Failed to deliver remote report to ${item.originSessionId}: ${formatPortErrorMessage(error)}`,
           )
         })
     }
   }
 
   private syncEventsNeeded(): void {
-    const needed = [...this.dispatches.values()].some((item) => !item.settled)
+    const needed =
+      this.pendingDispatches > 0 || [...this.dispatches.values()].some((item) => !item.settled)
     if (needed === this.eventsNeeded) return
     this.eventsNeeded = needed
     this.deps.onEventsNeeded?.(needed)
@@ -1146,7 +1314,7 @@ export class SessionDispatcher {
         await writeFileAtomic(this.ledgerFile, JSON.stringify(payload, null, 2))
       })
       .catch((error: unknown) => {
-        this.deps.log('warn', `Failed to persist dispatch ledger: ${String(error)}`)
+        this.deps.log('warn', `Failed to persist dispatch ledger: ${formatPortErrorMessage(error)}`)
       })
   }
 

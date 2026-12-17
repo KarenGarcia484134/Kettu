@@ -7,6 +7,7 @@
     "needsApproval": "需要授权",
     "pending": "等待中",
     "running": "运行中",
+    "stopping": "停止中",
     "done": "已完成",
     "failed": "失败",
     "cancelled": "已取消"
@@ -121,7 +122,7 @@
     "send_message": "发送消息",
     "stop_session": "停止会话",
     "request_decision": "请你选方案",
-    "post_inbox": "发送收件箱消息",
+    "post_inbox": "发送总览评审",
     "request_file_access": "请求文件访问权限",
     "set_plan": "更新计划",
     "report_problem": "起草问题报告",
@@ -182,6 +183,8 @@
     "computer_scroll": "在应用中滚动",
     "computer_drag": "在应用中拖动",
     "computer_invoke_menu": "选择菜单项",
+    "computer_screen_snapshot": "截取整屏画面",
+    "computer_screen_act": "整屏键鼠操作",
     "list_memories": "列出记忆",
     "read_memory": "读取记忆",
     "remember": "记住",
@@ -223,6 +226,17 @@
     "ssh_list_ports": "探测远程 SSH 端口",
     "ssh_forward_port": "转发远程 SSH 端口",
     "ssh_stop_forward": "管理 SSH 端口转发",
+    "list_bots": "列出 Bot",
+    "get_bot": "查看 Bot",
+    "create_bot": "新建 Bot",
+    "update_bot": "修改 Bot",
+    "delete_bot": "删除 Bot",
+    "request_bot_target_access": "请求 Bot 授权",
+    "read_bot_work": "查看 Bot 工作",
+    "answer_work_request": "回复工作请求",
+    "escalate_work_request": "上报工作请求",
+    "handoff_to_bot": "转交给 Bot",
+    "open_bot_chat": "打开 Bot 对话",
     "register_project": "将文件夹添加为项目"
   },
   "agyTool": {
@@ -566,7 +580,8 @@
   "computerBar": {
     "waiting": "等你允许使用 <app>{{app}}</app>",
     "stopping": "正在收回电脑…",
-    "stopLabel": "这一轮不再使用电脑，回合继续"
+    "stopLabel": "这一轮不再使用电脑，回合继续",
+    "viewRemoteScreen": "查看画面"
   },
   "computerPane": {
     "title": "电脑",
@@ -586,7 +601,15 @@
     "noPermissionHint": "在系统设置里允许，然后退出并重新打开 Kettu。",
     "allow": "打开系统设置",
     "retry": "重试",
-    "elsewhere": "只有在智能体使用其应用的那台电脑上才能显示窗口。"
+    "elsewhere": "只有在智能体使用其应用的那台电脑上才能显示窗口。",
+    "remoteTitle": "{{agent}} 正在操作 {{host}}",
+    "remoteHint": "打开远程桌面即可实时观看或接管 {{host}} 的屏幕。",
+    "openRemoteDesktop": "打开远程桌面",
+    "remoteConnecting": "正在连接 {{host}} 的实时画面…",
+    "remoteRelayBlocked": "赞助中继池不承载远程桌面视频流；请通过局域网/VPN、P2P、优质中继池或自建中继以实时旁观 {{host}}。",
+    "remoteWatchNote": "正在实时旁观 {{host}}；点击「接管」即可直接在画面中操作。",
+    "remoteInteractiveNote": "你正在直接操控 {{host}}；完成后点击「交回」或「完成」即可继续。",
+    "remoteDisplayLabel": "显示器 {{index}}"
   },
   "computerSetup": {
     "label": "设置 Computer use",
@@ -864,10 +887,10 @@
     },
     "decisionUndo": "撤回了上一次选择",
     "inboxAnswer": {
-      "withLabel": "来自收件箱的回复：{{label}}",
-      "withLabelAndNote": "来自收件箱的回复：{{label}} — {{note}}",
-      "withNote": "来自收件箱的回复：{{note}}",
-      "bare": "来自收件箱的回复"
+      "withLabel": "来自总览的回复：{{label}}",
+      "withLabelAndNote": "来自总览的回复：{{label}} — {{note}}",
+      "withNote": "来自总览的回复：{{note}}",
+      "bare": "来自总览的回复"
     },
     "fileAccessReopened": "Kettu 已获得完全磁盘访问权限并重新打开 · 接着刚才的任务",
     "fileAccessAllowed": "已允许读取 {{label}}，接着刚才的任务"
@@ -1389,6 +1412,7 @@
       "notSignedIn": "未登录",
       "signedOut": "已退出 · 登录后使用",
       "noProvider": "未配置模型厂商 · 配置后使用",
+      "noModelSources": "未启用任何模型来源 · 前往智能体设置启用",
       "failed": "启动失败",
       "needsUpdate": "{{problem}} · 点击更新",
       "needsFix": "{{problem}} · 点击解决",
@@ -1413,8 +1437,7 @@
         "failed": "失败",
         "signIn": "登录",
         "addProvider": "配置厂商",
-        "signInEnding": "登录快到期",
-        "signInEnded": "登录可能已过期",
+        "noModelSources": "无模型来源",
         "installing": "正在安装…",
         "setsUp": "待配置",
         "noBalance": "余额用完",
@@ -1572,7 +1595,31 @@
       "stepFixedOption": "手动固定",
       "stepAutoWithHint": "选模型提示（hint）：{{hint}}",
       "stepAutoNoHint": "运行时由交棒 Agent 结合你的需求复杂度与套餐余量自动选模型。",
-      "stepFixedAgentLabel": "固定 Agent 与模型："
+      "stepFixedAgentLabel": "固定 Agent 与模型：",
+      "executionSettings": "执行设置",
+      "executionSettingsTitle": "执行设置",
+      "executionSettingsHint": "本次运行的可选高级设置，默认配置即可直接执行。",
+      "autoTrayLabel": "Auto",
+      "autoTrayHint": "每步自动挑选最合适的模型，点击可调整执行策略。",
+      "autoApproveNotice": "点击开始将自动批准并执行",
+      "autoInstallNotice": "点击开始将自动安装并执行",
+      "aiPlanTitle": "原地规划你的工作流",
+      "aiPlanInputPlaceholder": "描述你想要的流程步骤（如：先收集需求输入、再协作设计、前后端并行开发、最后人工审阅）…",
+      "aiPlanButton": "生成流程图",
+      "aiPlanning": "正在规划流程图…",
+      "aiRefinePlaceholder": "继续让 AI 微调流程图（如：在第 2 步前加人工确认、把测试拆成并行）…",
+      "aiRefineButton": "微调",
+      "aiRegenerate": "重新规划",
+      "aiOpenInEditor": "在编排器打开",
+      "aiDraftReadyHint": "流程图已就绪 — 在下方输入具体需求，一键开始执行。",
+      "aiDraftCapMeta": "AI 规划 · {{count}} 步",
+      "startRun": "开始执行",
+      "mode": {
+        "auto": "自动",
+        "input": "输入",
+        "collab": "协作",
+        "review": "审阅"
+      }
     }
   },
   "signIn": {
@@ -1611,6 +1658,10 @@
   "takeover": {
     "title": "由 {{agent}} 接手",
     "carried_other": "由 {{agent}} 接手 · 带上前面 {{count}} 轮",
+    "roleTitle": "{{agent}} 切换为角色「{{role}}」",
+    "roleCarried_other": "{{agent}} 切换为角色「{{role}}」· 带上前面 {{count}} 轮",
+    "roleClearedTitle": "{{agent}} 退出角色「{{role}}」",
+    "roleClearedCarried_other": "{{agent}} 退出角色「{{role}}」· 带上前面 {{count}} 轮",
     "omitted_other": "带过去的内容。还有 {{count}} 轮没带，它能用读历史的工具取回。",
     "whole": "带过去的内容。",
     "summarize": "已要求它先总结前面的对话再接着做"
@@ -1686,6 +1737,7 @@
   },
   "thread": {
     "label": "对话",
+    "loadOlder": "加载更早的消息",
     "olderFailed": "无法加载更早的消息",
     "tokens_other": "{{tokens}} token",
     "phase": {
@@ -1707,6 +1759,14 @@
     "outOfCredit": {
       "details": "详情",
       "copy": "复制原始信息"
+    },
+    "turnFailedRecovered": {
+      "summary": "上一轮曾出错，已恢复",
+      "expand": "展开详情",
+      "collapse": "收起详情",
+      "dismiss": "永久关闭此提示",
+      "dismissFailed": "没能关闭错误提示",
+      "copy": "复制错误信息"
     },
     "configWarning": {
       "title": "Codex 配置警告",
@@ -2104,6 +2164,11 @@
     "current": "当前",
     "branchesFailed": "没能列出分支：{{message}}",
     "branchName": "分支名",
+    "branchPrefix": "分支前缀",
+    "prefixPlaceholder": "前缀",
+    "prefixHint": "点击修改分支前缀",
+    "prefixSaveFailed": "没能保存分支前缀：{{message}}",
+    "prefixForbidden": "只有这台电脑的主人能修改分支前缀，除非主人允许已配对的设备使用终端。",
     "namedForYou": "由 Kettu 起名",
     "nameHelp": "可以不填。不填时 Kettu 按第一条消息起英文名，比如 <code>{{example}}</code>。",
     "branchInvalid": "Git 不接受这个分支名：不能有空格、..、~ ^ : ? * [ \\ 这些字符，也不能以 - 开头。",
@@ -2239,7 +2304,15 @@
       "usesMore": "比直接做多用一些额度",
       "usesMuchMore": "比直接做多用不少额度",
       "worktree": "新工作树",
+      "worktreeChooseRepos": "新工作树 · 请选仓库",
       "projectFolder": "在项目文件夹里做",
+      "workspacePicker": {
+        "label": "工作流运行目录",
+        "local": "项目文件夹",
+        "localHint": "直接在项目目录里运行，不新建工作树。",
+        "localMultiHint": "直接在项目目录里运行，不新建工作树；如需隔离改动，可切到「新工作树」并勾选目标仓库。",
+        "worktreeHint": "为这次工作流创建独立分支与工作树，不干扰当前工作区。"
+      },
       "agentSteps_other": "{{count}} 步由智能体做",
       "waits_other": "{{count}} 处等你",
       "node": {
@@ -2803,6 +2876,9 @@
     "whoOther_run": "{{agent}} 想立即运行 {{computer}} 上的一个定时任务",
     "rows": "定时任务的设置",
     "name": "名称",
+    "bot": "归属 Bot",
+    "noBot": "无（独立任务）",
+    "botWorkspace": "{{bot}} 的工作区",
     "state": "状态",
     "on": "开启",
     "off": "关闭",
@@ -3135,6 +3211,8 @@
     "actionFailed": "操作没有完成"
   },
   "channelReply": {
+    "title": "发送回复到「{{place}}」",
+    "sendAs": "以 {{name}} 身份",
     "waiting": "回帖等你发出 · <b>{{place}}</b>",
     "took": "做了 {{time}}",
     "audience": "群里的人都看得到 · 以「{{name}}」发",
@@ -3183,6 +3261,9 @@
       "branch": "独立克隆"
     },
     "lanes": {
+      "collapse": "收起成员泳道",
+      "expand": "展开成员泳道",
+      "members_other": "{{count}} 名成员",
       "running": "{{count}} 运行中",
       "needsYou_other": "{{count}} 需要你",
       "done": "已完成",

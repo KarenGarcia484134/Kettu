@@ -1,7 +1,16 @@
 // 侧边栏 Bots 分区：单机视图中独立置于项目列表上方，多机视图中置于每台电脑项目上方。
 // 每条 Bot 为与会话行一致的平铺两行结构，右键与 `...` 菜单完全对齐 ProjectMenuItems 视觉规范。
 
-import { lazy, memo, Suspense, useMemo, useState, type ReactNode } from 'react'
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
 import {
   Add01Icon,
   Archive01Icon,
@@ -15,7 +24,13 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
-import { collectBotWorkflowTasks, resolveBotLiveSidebarState } from '@shared/bot-sidebar-state'
+import { visibleBotsForHost } from '@shared/bot-sidebar-dedupe'
+import {
+  collectBotWorkflowTasks,
+  countVisibleRunningBotChats,
+  resolveBotLiveSidebarState,
+  resolveBotRowRunningHeader,
+} from '@shared/bot-sidebar-state'
 import {
   BOT_WORKING_STATUSES,
   botChats,
@@ -51,9 +66,11 @@ import { errorMessage } from '@renderer/lib/host'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
+import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { openBotColumn } from '@renderer/stores/bot-panel'
 import { botsOn, requestsOfBot, useBotsStore } from '@renderer/stores/bots'
+import { useConfigSyncStore } from '@renderer/stores/config-sync'
 import { useOtherHost, useResolvedHostLabel } from '@renderer/stores/hosts'
 import {
   activeBotSessionsByBotId,
@@ -101,7 +118,6 @@ import {
   type BotLineHost,
   type BotUnreadState,
 } from './bot-row-line'
-import { SidebarRunningPill } from './nav-ends'
 import { hasSessionIndicator } from './row-status'
 import { RowEnd, SessionIndicator } from './session-indicator'
 import { SortableGroup, SortableList } from './sortable-list'
@@ -116,17 +132,20 @@ const DENSITY_AVATAR_SIZE: Record<BotSidebarDensity, BotAvatarSize> = {
   detailed: 44,
 }
 
-/** 获取指定主机的 Bot 列表，按本机拖拽排序优先，其余按创建时间排序。 */
-function useHostBots(hostId: string | null): BotView[] {
-  const bots = useBotsStore(useShallow((s) => botsOn(s.byId, s.homes, hostId)))
+/** Returns deduplicated Bots for `hostId` (plus offline synced backups when away), ordered by local drag order. */
+function useHostBots(hostId: string | null, away = false): BotView[] {
+  const byId = useBotsStore((s) => s.byId)
+  const homes = useBotsStore((s) => s.homes)
+  const remoteBotBackups = useConfigSyncStore((s) => s.state?.remoteBotBackups)
   const order = useViewStore((s) => s.botOrder[hostId ?? THIS_COMPUTER])
   return useMemo(() => {
+    const bots = visibleBotsForHost({ byId, homes, hostId, remoteBotBackups, away })
     const place = (id: string) => {
       const at = order?.indexOf(id) ?? -1
       return at < 0 ? Number.MAX_SAFE_INTEGER : at
     }
     return [...bots].sort((a, b) => place(a.id) - place(b.id) || a.createdAt - b.createdAt)
-  }, [bots, order])
+  }, [byId, homes, hostId, remoteBotBackups, away, order])
 }
 
 /** 调整单主机内 Bot 的拖拽顺序并持久化到本设备。 */
@@ -181,7 +200,7 @@ function useHostBotsRunningCount(hostId: string | null, away: boolean): number {
 }
 
 /**
- * Collapsible Bots section header for single-host view: collapse toggle, running badge,
+ * Collapsible Bots section header for single-host view: collapse toggle, running indicator,
  * hover/context row-size menu, and New Bot action.
  */
 function BotsSectionHeader({
@@ -232,12 +251,14 @@ function BotsSectionHeader({
         <Glyph icon={ArrowRight01Icon} size={12} />
       </span>
       {showRunningBadge && (
-        <SidebarRunningPill
-          count={runningCount}
-          label={runningLabel}
-          tone="subtle"
-          className="kettu-bot-section-running"
-        />
+        <span
+          role="img"
+          aria-label={runningLabel}
+          title={runningLabel}
+          className="kettu-bot-section-running ml-auto grid size-4 shrink-0 place-items-center"
+        >
+          <TurnDots phase="working" />
+        </span>
       )}
     </button>
   )
@@ -282,7 +303,7 @@ function BotsSectionHeader({
               />
             }
           >
-            <Glyph icon={UnfoldMoreIcon} size={13.5} />
+            <Glyph icon={UnfoldMoreIcon} size={14} />
           </DropdownMenuTrigger>
           {sizeMounted && <DropdownMenuContent align="start">{sizeMenuItems}</DropdownMenuContent>}
         </DropdownMenu>
@@ -306,7 +327,7 @@ function BotsSectionHeader({
 /**
  * 单主机视图下位于项目列表上方的 Bots 分区：支持折叠、对齐 Pinned 的悬停行尺寸菜单（含右键）及新建 Bot。
  */
-export function BotsGroup({
+export const BotsGroup = memo(function BotsGroup({
   hostId = null,
   away = false,
 }: {
@@ -315,7 +336,7 @@ export function BotsGroup({
 }) {
   const { t } = useTranslation('bots')
   const loaded = useBotsStore((s) => s.loaded)
-  const botCount = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length)
+  const botCount = useHostBots(hostId, away).length
   const runningCount = useHostBotsRunningCount(hostId, away)
   const density = useViewStore((s) => s.botDensity)
   const open = useViewStore((s) => isBotsGroupOpen(s.collapsedProjects, hostId))
@@ -337,19 +358,25 @@ export function BotsGroup({
       {open && <BotList hostId={hostId} away={away} />}
     </section>
   )
-}
+})
 
 /** A host's Bots under its heading in the all-hosts view, with no heading of their own. */
-export function HostBots({ hostId, away }: { hostId: string | null; away: boolean }) {
+export const HostBots = memo(function HostBots({
+  hostId,
+  away,
+}: {
+  hostId: string | null
+  away: boolean
+}) {
   const loaded = useBotsStore((s) => s.loaded)
-  const botCount = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length)
+  const botCount = useHostBots(hostId, away).length
   if (!loaded || botCount === 0) return null
   return <BotList hostId={hostId} away={away} />
-}
+})
 
 /** 单台电脑下的 Bot 列表，支持拖拽排序。 */
 function BotList({ hostId, away }: { hostId: string | null; away: boolean }) {
-  const bots = useHostBots(hostId)
+  const bots = useHostBots(hostId, away)
   const density = useViewStore((s) => s.botDensity)
   const movable = !away && bots.length > 1
   return (
@@ -373,26 +400,26 @@ function BotList({ hostId, away }: { hostId: string | null; away: boolean }) {
 
 const EMPTY_BOT_TREES: SessionNode[] = []
 
+function subscribeViewAndSessions(listener: () => void): () => void {
+  const unsubView = useViewStore.subscribe(listener)
+  const unsubSessions = useSessionsStore.subscribe(listener)
+  return () => {
+    unsubView()
+    unsubSessions()
+  }
+}
+
 /** 独立时间叶子组件，避免每 30 秒时钟刷新带动整张 Bot 卡片重渲染。 */
 const BotRowTime = memo(function BotRowTime({
   away,
-  running,
   lastActivityAt,
 }: {
   away: boolean
-  running: boolean
   lastActivityAt: number | null
 }) {
-  const { t } = useTranslation('bots')
   const now = useNow()
-  if (away) return null
-  const text = running
-    ? t('sidebar.activeNow')
-    : lastActivityAt
-      ? shortAgo(lastActivityAt, now)
-      : null
-  if (!text) return null
-  return <span className="kettu-bot-row__time">{text}</span>
+  if (away || !lastActivityAt) return null
+  return <span className="kettu-bot-row__time">{shortAgo(lastActivityAt, now)}</span>
 })
 
 /**
@@ -410,21 +437,15 @@ const BotRow = memo(function BotRow({
   handleRef: (element: Element | null) => void
 }) {
   const { t } = useTranslation(['bots', 'sidebar'])
-  const activeSessionId = useViewStore((s) =>
-    !s.settings.open && s.main.kind === 'session' ? s.main.sessionId : null,
-  )
-  const viewingOwnWork = useSessionsStore((s) => {
-    if (!activeSessionId) return false
-    const active = s.byId[activeSessionId]
+  const getCurrent = useCallback((): boolean => {
+    const view = useViewStore.getState()
+    if (view.settings.open) return false
+    if (view.main.kind === 'bot' || view.main.kind === 'bot-edit') return view.main.botId === bot.id
+    if (view.main.kind !== 'session') return false
+    const active = useSessionsStore.getState().byId[view.main.sessionId]
     return active?.origin === 'bot_work' && active.bot?.botId === bot.id
-  })
-  const current =
-    useViewStore(
-      (s) =>
-        !s.settings.open &&
-        ((s.main.kind === 'bot' && s.main.botId === bot.id) ||
-          (s.main.kind === 'bot-edit' && s.main.botId === bot.id)),
-    ) || viewingOwnWork
+  }, [bot.id])
+  const current = useSyncExternalStore(subscribeViewAndSessions, getCurrent, getCurrent)
   const viewing = useViewStore(
     (s) => !s.settings.open && s.main.kind === 'bot' && s.main.botId === bot.id,
   )
@@ -451,24 +472,38 @@ const BotRow = memo(function BotRow({
   const tree = useSessionsStore(
     useShallow((s) => botWorkTrees(s.byId).get(bot.id) ?? EMPTY_BOT_TREES),
   )
-  const hasPendingSend = useBotsStore(
-    (s) =>
-      Boolean(s.pendingMain?.[bot.id]) ||
-      openChats.some((chat) => Boolean(s.pendingChat?.[chat.id])),
+  const pendingMain = useBotsStore((s) => Boolean(s.pendingMain?.[bot.id]))
+  const pendingChat = useBotsStore(
+    useShallow((s) => {
+      const map: Record<string, boolean> = {}
+      for (const chat of openChats) {
+        if (s.pendingChat?.[chat.id]) map[chat.id] = true
+      }
+      return map
+    }),
   )
+  const hasPendingSend = pendingMain || Object.keys(pendingChat).length > 0
   const workflowTasks = useTasksStore(
     useShallow((s) => collectBotWorkflowTasks(bot, requests, s.summaries)),
   )
   const channels = useBotChannels(bot.id)
 
+  const { providers: hostProviders } = useHostModelProviders(home)
   const modelChoices = useAgentOptionsStore(
     (s) =>
       optionsOn(s, home)[bot.agentId]?.config?.find((option) => option.category === 'model')
         ?.choices,
   )
   const modelShort = useMemo(
-    () => formatBotModelShort(bot.agentId, bot.model, agentName(bot.agentId), modelChoices),
-    [bot.agentId, bot.model, modelChoices],
+    () =>
+      formatBotModelShort(
+        bot.agentId,
+        bot.model,
+        agentName(bot.agentId),
+        modelChoices,
+        hostProviders,
+      ),
+    [bot.agentId, bot.model, modelChoices, hostProviders],
   )
 
   const liveState = useMemo(
@@ -509,8 +544,6 @@ const BotRow = memo(function BotRow({
       liveState.liveWorkingCount,
     )
   }, [bot, chatSummaries, tree, requests, away, liveState.liveWorkingCount])
-  const showRowRunningBadge =
-    !away && status.waiting === 0 && !status.failed && runningSessionCount > 0
   const openNeedsYou = () => {
     openBot(bot.id)
     openBotColumn(bot.id, 'tasks')
@@ -534,11 +567,56 @@ const BotRow = memo(function BotRow({
     () => (showSubchats ? sortBotSidebarChats(bot, openChats, chatSummaries) : []),
     [showSubchats, bot, openChats, chatSummaries],
   )
+  const visibleChats = useMemo(() => orderedChats.slice(0, MAX_EXPANDED_CHATS), [orderedChats])
   const defaultChatId = botDefaultChat(bot)?.id ?? null
   const activeChatId = shownChatId ?? defaultChatId ?? orderedChats[0]?.id ?? null
+  const visibleRunningChatCount = useMemo(
+    () =>
+      showSubchats
+        ? countVisibleRunningBotChats({
+            openChats,
+            visibleChats,
+            chatSummaries,
+            defaultChatId,
+            pendingMain,
+            pendingChatIds: pendingChat,
+            away,
+          })
+        : 0,
+    [
+      showSubchats,
+      openChats,
+      visibleChats,
+      chatSummaries,
+      defaultChatId,
+      pendingMain,
+      pendingChat,
+      away,
+    ],
+  )
+  const headerRunning = useMemo(
+    () =>
+      resolveBotRowRunningHeader({
+        away,
+        paused: bot.paused,
+        showSubchats,
+        running: status.running,
+        totalRunningCount: runningSessionCount,
+        visibleRunningChatCount,
+      }),
+    [away, bot.paused, showSubchats, status.running, runningSessionCount, visibleRunningChatCount],
+  )
+  const headerIndicatorStatus = useMemo(() => {
+    if (headerRunning.suppressRunningIndicator) {
+      return { ...status, running: false, starting: false }
+    }
+    if (headerRunning.hasUnshownRunning && !status.running) {
+      return { ...status, running: true }
+    }
+    return status
+  }, [headerRunning.hasUnshownRunning, headerRunning.suppressRunningIndicator, status])
   // 展开子对话时选中高亮落在当前打开的子对话上，与项目会话行一致。
-  const chatSelected =
-    viewing && orderedChats.slice(0, MAX_EXPANDED_CHATS).some((chat) => chat.id === activeChatId)
+  const chatSelected = viewing && visibleChats.some((chat) => chat.id === activeChatId)
   const avatarSize = DENSITY_AVATAR_SIZE[density]
 
   const menuItems =
@@ -608,14 +686,10 @@ const BotRow = memo(function BotRow({
             </span>
           )}
           <span className="kettu-bot-row__top-end">
-            <BotRowTime away={away} running={status.running} lastActivityAt={lastActivityAt} />
-            {showRowRunningBadge ? (
-              <SidebarRunningPill
-                count={runningSessionCount}
-                label={t('bots:sidebar.runningCount', { count: runningSessionCount })}
-                className="ml-0"
-              />
-            ) : !away && status.waiting > 0 ? (
+            {!headerRunning.hideTimeText && (
+              <BotRowTime away={away} lastActivityAt={lastActivityAt} />
+            )}
+            {!away && status.waiting > 0 ? (
               <RowEnd empty={false}>
                 <span
                   role="button"
@@ -634,8 +708,8 @@ const BotRow = memo(function BotRow({
                 </span>
               </RowEnd>
             ) : (
-              <RowEnd empty={!hasSessionIndicator(status, null)}>
-                <SessionIndicator status={status} expiring={null} />
+              <RowEnd empty={!hasSessionIndicator(headerIndicatorStatus, null)}>
+                <SessionIndicator status={headerIndicatorStatus} expiring={null} />
               </RowEnd>
             )}
           </span>
@@ -803,7 +877,7 @@ function BotRowSub({
   if (away && homeName) {
     return (
       <span className="kettu-bot-row__sub" data-unread={unread ? '' : undefined}>
-        <span className="kettu-bot-row__tag" data-tone="attention">
+        <span className="kettu-bot-row__tag" data-tone="warning">
           {t('sidebar.line.offline', { host: homeName })}
         </span>
       </span>

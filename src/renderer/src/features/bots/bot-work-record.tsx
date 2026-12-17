@@ -2,7 +2,16 @@
 // it ran and how it went, with search, filters by source and result, and single/bulk deletion for
 // finished records.
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import {
   ArrowLeft01Icon,
   ArrowRight01Icon,
@@ -15,7 +24,8 @@ import {
   WebhookIcon,
 } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
 import {
   DEFAULT_BOT_LIMITS,
@@ -29,7 +39,6 @@ import {
 } from '@shared/bots'
 import { sessionRemoved } from '@renderer/app/actions'
 import { popupOpen } from '@renderer/app/shortcuts'
-import { Icon } from '@renderer/components/affect/app-shell'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -40,6 +49,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
+import { Badge } from '@renderer/components/ui/badge'
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import {
   DropdownMenu,
@@ -48,6 +58,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
+import { Empty, EmptyDescription, EmptyHeader } from '@renderer/components/ui/empty'
 import { toast } from '@renderer/components/ui/toast'
 import { CONFIRM, IconAction, SelectFace, SetButton } from '@renderer/features/settings/controls'
 import { Group, ItemLine, PageHeader } from '@renderer/features/settings/rows'
@@ -108,7 +119,6 @@ export function BotWorkRecord({
   const { t } = useTranslation('bots')
   const requests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
   const deleteRequests = useBotsStore((s) => s.deleteRequests)
-  const sessionsById = useSessionsStore((s) => s.byId)
   const [filter, setFilter] = useState<BotRecordFilter>({ query: '', source: 'all', result: 'all' })
   const [opened, setOpened] = useState<Record<number, true>>({})
   const [selectMode, setSelectMode] = useState(false)
@@ -121,6 +131,39 @@ export function BotWorkRecord({
   const filtered = filter.query.trim() !== '' || filter.source !== 'all' || filter.result !== 'all'
   const now = useNow()
 
+  const relatedSessionIds = useMemo(() => {
+    if (offline) return [] as string[]
+    const ids = new Set<string>()
+    for (const day of days) {
+      for (const req of day.requests) {
+        if (!canDeleteBotRequest(req)) continue
+        if (req.sessionId) ids.add(req.sessionId)
+        for (const item of earlier.get(req.id) ?? []) {
+          if (item.sessionId) ids.add(item.sessionId)
+        }
+      }
+    }
+    return [...ids]
+  }, [days, earlier, offline])
+
+  const liveWorkingBySessionId = useSessionsStore(
+    useShallow((s) => {
+      const live: Record<string, boolean> = {}
+      for (const id of relatedSessionIds) {
+        const summary = s.byId[id]
+        if (
+          summary &&
+          (isWorkingSessionStatus(summary.status) ||
+            summary.workPending === true ||
+            summary.permissionCount > 0)
+        ) {
+          live[id] = true
+        }
+      }
+      return live
+    }),
+  )
+
   const deletableIds = useMemo(() => {
     const allowed = new Set<string>()
     if (offline) return allowed
@@ -128,21 +171,14 @@ export function BotWorkRecord({
       for (const req of day.requests) {
         if (!canDeleteBotRequest(req)) continue
         const attempts = [req, ...(earlier.get(req.id) ?? [])]
-        const hasLiveWorkingSession = attempts.some((item) => {
-          if (!item.sessionId) return false
-          const summary = sessionsById[item.sessionId]
-          if (!summary) return false
-          return (
-            isWorkingSessionStatus(summary.status) ||
-            summary.workPending === true ||
-            summary.permissionCount > 0
-          )
-        })
+        const hasLiveWorkingSession = attempts.some((item) =>
+          Boolean(item.sessionId && liveWorkingBySessionId[item.sessionId]),
+        )
         if (!hasLiveWorkingSession) allowed.add(req.id)
       }
     }
     return allowed
-  }, [days, earlier, offline, sessionsById])
+  }, [days, earlier, offline, liveWorkingBySessionId])
 
   const deletableVisible = useMemo(() => {
     const out: BotRequest[] = []
@@ -197,15 +233,24 @@ export function BotWorkRecord({
     setSelected(new Set())
   }
 
-  const toggleSelect = (id: string) => {
-    if (!deletableIds.has(id)) return
+  const deletableIdsRef = useRef(deletableIds)
+  useLayoutEffect(() => {
+    deletableIdsRef.current = deletableIds
+  }, [deletableIds])
+
+  const toggleSelect = useCallback((id: string) => {
+    if (!deletableIdsRef.current.has(id)) return
     setSelected((prev) => {
       const next = new Set(prev)
       if (next.has(id)) next.delete(id)
       else next.add(id)
       return next
     })
-  }
+  }, [])
+
+  const handleDeleteOne = useCallback((request: BotRequest) => {
+    setDeleteTargets([request])
+  }, [])
 
   const toggleDaySelection = (list: readonly BotRequest[]) => {
     const endedInDay = list.filter((req) => deletableIds.has(req.id))
@@ -251,10 +296,10 @@ export function BotWorkRecord({
   return (
     <div className="kbs-scroll">
       <BotSettingsStyles />
-      <div className="kettu-settings kbs">
-        <div className="ui-as-page ui-sg ui-ss ui-sm ui-spf kettu-settings__body kbm kbr-page">
-          <button type="button" className="kbs-back" onClick={() => setBotRecord(bot.id, false)}>
-            <Icon icon={ArrowLeft01Icon} size={15} />
+      <div className="ui-as kettu-settings kbs">
+        <div className="ui-as-page ui-sg ui-ss kettu-settings__body kbm kbr-page">
+          <button type="button" className="k-back" onClick={() => setBotRecord(bot.id, false)}>
+            <Glyph icon={ArrowLeft01Icon} size={14} />
             {t('record.back')}
           </button>
           <PageHeader title={t('record.title')}>
@@ -308,7 +353,13 @@ export function BotWorkRecord({
             )}
           </div>
           {days.length === 0 ? (
-            <p className="kbr-none">{filtered ? t('record.none') : t('record.empty')}</p>
+            <Empty className="py-12">
+              <EmptyHeader>
+                <EmptyDescription>
+                  {filtered ? t('record.none') : t('record.empty')}
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
             <div className="k-groups">
               {days.map(({ day, requests: list, minutes }) => {
@@ -374,8 +425,8 @@ export function BotWorkRecord({
                           deletable={deletable}
                           selecting={selecting}
                           checked={activeSelected.has(request.id)}
-                          onToggle={() => toggleSelect(request.id)}
-                          onDelete={() => setDeleteTargets([request])}
+                          onToggle={toggleSelect}
+                          onDelete={handleDeleteOne}
                         />
                       )
                     })}
@@ -405,7 +456,7 @@ export function BotWorkRecord({
                 variant="secondary"
                 className="k-ar-selbar__del"
                 loading={deleting}
-                icon={<Icon icon={Delete02Icon} size={14} />}
+                icon={<Glyph icon={Delete02Icon} size={14} />}
                 onClick={() => {
                   const items = [...activeSelected]
                     .map((id) => requestById.get(id))
@@ -453,7 +504,7 @@ function FilterMenu<V extends string>({
       <DropdownMenuTrigger className="ui-ss-select k-select" aria-label={label}>
         <SelectFace value={label} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-44">
+      <DropdownMenuContent align="end" className="min-w-[160px] max-w-[240px]">
         <DropdownMenuRadioGroup value={value} onValueChange={(next: V) => onChange(next)}>
           {options.map((option) => (
             <DropdownMenuRadioItem key={option.value} value={option.value}>
@@ -480,7 +531,7 @@ function dayTitle(day: number, now: number, t: T): string {
 }
 
 /** One job of the record: opens it in the Bot's Tasks beside its chat, or selects/deletes when ended. */
-function RecordRow({
+const RecordRow = memo(function RecordRow({
   bot,
   request,
   deletable,
@@ -494,8 +545,8 @@ function RecordRow({
   deletable: boolean
   selecting: boolean
   checked: boolean
-  onToggle: () => void
-  onDelete: () => void
+  onToggle: (id: string) => void
+  onDelete: (request: BotRequest) => void
 }) {
   const { t } = useTranslation('bots')
   const minutes = Math.round(botWorkedMs(request) / 60_000)
@@ -507,6 +558,8 @@ function RecordRow({
     .filter(Boolean)
     .join(' · ')
   const open = () => openBotTask(bot.id, 'request', request.id)
+  const handleToggle = () => onToggle(request.id)
+  const handleDelete = () => onDelete(request)
 
   return (
     <div
@@ -525,7 +578,7 @@ function RecordRow({
         aria-label={
           selecting && deletable ? t('record.toggleRow', { title: request.title }) : request.title
         }
-        onClick={selecting && deletable ? onToggle : open}
+        onClick={selecting && deletable ? handleToggle : open}
         className="k-hit"
       />
       <span className="k-thing">
@@ -538,7 +591,7 @@ function RecordRow({
               <Checkbox
                 checked={checked}
                 aria-label={t('record.selectRow', { title: request.title })}
-                onCheckedChange={onToggle}
+                onCheckedChange={handleToggle}
               />
             </span>
           )}
@@ -558,17 +611,17 @@ function RecordRow({
               label={t('record.deleteRow', { title: request.title })}
               icon={Delete02Icon}
               danger
-              onClick={onDelete}
+              onClick={handleDelete}
             />
           </span>
         )}
         <span className="k-chevron">
-          <Icon icon={ArrowRight01Icon} size={14} />
+          <Glyph icon={ArrowRight01Icon} size={14} />
         </span>
       </span>
     </div>
   )
-}
+})
 
 function DeleteWorkRecordsDialog({
   bot,
@@ -703,9 +756,9 @@ function SourceLabel({ bot, request }: { bot: BotView; request: BotRequest }): R
 
 function ResultPill({ request }: { request: BotRequest }) {
   const { t } = useTranslation('bots')
-  const pill = (text: string, tone?: string, icon?: typeof GitMergeIcon) => (
-    <span className="kbp-pill" data-tone={tone}>
-      {icon && <Glyph icon={icon} size={12} />}
+  const quietDone = (text: string) => (
+    <span className="kbr-result-done">
+      <span className="kbr-result-done__dot" aria-hidden />
       {text}
     </span>
   )
@@ -713,49 +766,59 @@ function ResultPill({ request }: { request: BotRequest }) {
     case 'delivered': {
       const outcome = botDeliveryOutcome(request.delivery)
       if (outcome?.kind === 'merged') {
-        return pill(
-          outcome.pr
-            ? t('delivery.outcome.prMerged', { number: outcome.pr })
-            : t('delivery.outcome.merged'),
-          'merged',
-          GitMergeIcon,
+        return (
+          <Badge
+            variant="neutral"
+            className="bg-[color-mix(in_srgb,var(--merged)_9%,var(--bg-surface))] font-medium text-merged shadow-none"
+          >
+            <Glyph icon={GitMergeIcon} size={12} />
+            {outcome.pr
+              ? t('delivery.outcome.prMerged', { number: outcome.pr })
+              : t('delivery.outcome.merged')}
+          </Badge>
         )
       }
       if (outcome?.kind === 'waitsMerge') {
-        return pill(
-          outcome.pr
-            ? t('delivery.outcome.prOpen', { number: outcome.pr })
-            : t('delivery.outcome.waitsMerge'),
-          'attn',
+        return (
+          <Badge variant="attention">
+            {outcome.pr
+              ? t('delivery.outcome.prOpen', { number: outcome.pr })
+              : t('delivery.outcome.waitsMerge')}
+          </Badge>
         )
       }
       if (outcome?.kind === 'choose') {
-        return pill(
-          outcome.stuck ? t('delivery.outcome.stuck') : t('delivery.outcome.choose'),
-          'attn',
+        return (
+          <Badge variant="attention">
+            {outcome.stuck ? t('delivery.outcome.stuck') : t('delivery.outcome.choose')}
+          </Badge>
         )
       }
-      if (outcome?.kind === 'discarded') return pill(t('delivery.outcome.discarded'), 'line')
-      if (outcome?.kind === 'delivering') return pill(t('delivery.outcome.delivering'))
-      if (request.source.repliedAt) return pill(t('record.replied'), 'ok')
-      if (request.source.kind === 'handoff') return pill(t('record.handedBack'), 'ok')
-      return pill(t('tasks.state.done'), 'ok')
+      if (outcome?.kind === 'discarded') {
+        return <Badge variant="neutral">{t('delivery.outcome.discarded')}</Badge>
+      }
+      if (outcome?.kind === 'delivering') {
+        return <Badge variant="info">{t('delivery.outcome.delivering')}</Badge>
+      }
+      if (request.source.repliedAt) return quietDone(t('record.replied'))
+      if (request.source.kind === 'handoff') return quietDone(t('record.handedBack'))
+      return quietDone(t('tasks.state.done'))
     }
     case 'waiting_user':
-      return pill(t('tasks.needsYou'), 'attn')
+      return <Badge variant="attention">{t('tasks.needsYou')}</Badge>
     case 'approval_timeout':
-      return pill(t('tasks.timeout'), 'warn')
+      return <Badge variant="warning">{t('tasks.timeout')}</Badge>
     case 'failed':
-      return pill(t('tasks.failed'), 'bad')
+      return <Badge variant="error">{t('tasks.failed')}</Badge>
     case 'expired':
-      return pill(t('tasks.expired'), 'line')
+      return <Badge variant="neutral">{t('tasks.expired')}</Badge>
     case 'cancelled':
-      return pill(t('tasks.cancelled'), 'line')
+      return <Badge variant="neutral">{t('tasks.cancelled')}</Badge>
     case 'queued':
-      return pill(t('tasks.groups.queued'))
+      return <Badge variant="neutral">{t('tasks.groups.queued')}</Badge>
     case 'waiting_host':
-      return pill(t('tasks.groups.host'), 'warn')
+      return <Badge variant="warning">{t('tasks.groups.host')}</Badge>
     default:
-      return pill(t('record.working'))
+      return <Badge variant="info">{t('record.working')}</Badge>
   }
 }

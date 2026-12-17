@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { BubbleChatIcon, Copy01Icon, FolderOpenIcon, StopIcon } from '@hugeicons/core-free-icons'
-import { HugeiconsIcon } from '@hugeicons/react'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import type { SessionSummary } from '@shared/agent-host'
 import {
   botRequestChatSession,
@@ -9,22 +9,24 @@ import {
   type BotAvatar as BotAvatarSpec,
 } from '@shared/bots'
 import { emitAppEvent } from '@renderer/app/events'
+import { Badge } from '@renderer/components/ui/badge'
 import { Button } from '@renderer/components/ui/button'
+import { Spinner } from '@renderer/components/ui/spinner'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { CopyWorkSessionDialog } from '@renderer/features/bots/copy-work-session-dialog'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
+import { revealBotRequest } from '@renderer/features/bots/reveal-request'
+import { Glyph } from '@renderer/features/shell/glyph'
 import { botWorkExecutionLevel, findBotWorkRequest } from '@renderer/lib/bot-ui-state'
 import { basename } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
-import { cn } from '@renderer/lib/utils'
 import { useBotsStore } from '@renderer/stores/bots'
 import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
 import { sessionTitle } from '@renderer/stores/sessions'
 import { addDraftQuote, quoteToken } from './composer/draft-quotes'
 import { botDraftId, flushDraft, readDraft, writeDraft } from './composer/drafts'
-import { TurnDots } from './turn-dots'
 import { useSessionView } from './use-thread'
 
 /**
@@ -54,6 +56,7 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
     palette: 'fox',
   }
   const running = isWorkingSessionStatus(summary.status)
+  const awaitingPermission = summary.status === 'awaiting_permission'
   const projectName = summary.scratch ? null : basename(summary.projectPath)
   const executionLevel = botWorkExecutionLevel(summary.agentId, request, session?.config)
 
@@ -85,6 +88,23 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
     }
   }
 
+  const reviewApproval = () => {
+    if (!botId) return
+    const latestRequest = findBotWorkRequest(useBotsStore.getState().requestsById, summary)
+    const targetSessionId =
+      latestRequest?.escalatedSessionId ??
+      (knownBot
+        ? latestRequest
+          ? botRequestChatSession(knownBot, latestRequest)
+          : knownBot.mainSessionId
+        : null)
+    const entryId = latestRequest?.escalatedEntryId ?? null
+    if (targetSessionId && latestRequest && !entryId) {
+      void revealBotRequest(targetSessionId, latestRequest)
+    }
+    openBotChat(botId, targetSessionId, entryId)
+  }
+
   const tellBot = () => {
     if (!botId) return
     // The chat that handed this work out hears about it; the main chat when that one is gone.
@@ -112,20 +132,24 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
   return (
     <div className="flex flex-col">
       <div
-        className="ks-bar rounded-[11px] border border-(--border-subtle) shadow-none"
+        className="ks-bar"
         data-running={running ? '' : undefined}
+        data-awaiting-permission={awaitingPermission ? '' : undefined}
       >
         <BotAvatar
           avatar={avatar}
           name={botName}
           botId={botId ?? undefined}
           size={20}
-          className="shrink-0 rounded-[5px]"
+          className="shrink-0"
         />
+        {awaitingPermission && <span className="ks-status__attn" aria-hidden />}
         <p className="min-w-0 flex-1 truncate" title={t('work.barWatchOnlyHint', { bot: botName })}>
           <Trans
             t={t}
-            i18nKey={running ? 'work.barRunning' : 'work.barRan'}
+            i18nKey={
+              awaitingPermission ? 'work.barWaiting' : running ? 'work.barRunning' : 'work.barRan'
+            }
             values={{ bot: botName }}
             components={{
               b: <b />,
@@ -137,13 +161,8 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
           <Tooltip>
             <TooltipTrigger
               render={
-                <span
-                  className={cn(
-                    'inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap',
-                    executionLevel === 'full'
-                      ? 'border-(--tone-red-edge) bg-(--danger-tint) text-danger'
-                      : 'border-(--border-subtle) bg-(--bg-subtle) text-secondary',
-                  )}
+                <Badge
+                  variant={executionLevel === 'full' ? 'error' : 'neutral'}
                   data-level={executionLevel}
                 />
               }
@@ -157,23 +176,22 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
             </TooltipContent>
           </Tooltip>
         )}
+        {awaitingPermission && botId && (
+          <Button variant="default" size="dialog" onClick={reviewApproval}>
+            {t('work.goToApproval')}
+          </Button>
+        )}
         {running && (
           <Button
             variant="destructive-tint"
-            className="ks-btn ks-btn--stop"
+            size="dialog"
             disabled={stopping}
             onClick={() => void stop()}
           >
             {stopping ? (
-              <TurnDots phase="working" className="size-3.5" />
+              <Spinner data-icon="inline-start" className="size-3.5" />
             ) : (
-              <HugeiconsIcon
-                icon={StopIcon}
-                strokeWidth={1.9}
-                aria-hidden
-                data-icon="inline-start"
-                className="size-3.5"
-              />
+              <Glyph icon={StopIcon} size={14} data-icon="inline-start" />
             )}
             {t('work.stop')}
           </Button>
@@ -181,40 +199,22 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
         {canShowInProject && (
           <Button
             variant="outline"
-            className="ks-btn"
+            size="dialog"
             disabled={promoting}
             onClick={() => void showInProject()}
           >
-            <HugeiconsIcon
-              icon={FolderOpenIcon}
-              strokeWidth={1.9}
-              aria-hidden
-              data-icon="inline-start"
-              className="size-3.5"
-            />
+            <Glyph icon={FolderOpenIcon} size={14} data-icon="inline-start" />
             {t('work.showInProject')}
           </Button>
         )}
         {botId && (
-          <Button variant="outline" className="ks-btn" onClick={tellBot}>
-            <HugeiconsIcon
-              icon={BubbleChatIcon}
-              strokeWidth={1.9}
-              aria-hidden
-              data-icon="inline-start"
-              className="size-3.5"
-            />
+          <Button variant="outline" size="dialog" onClick={tellBot}>
+            <Glyph icon={BubbleChatIcon} size={14} data-icon="inline-start" />
             {t('work.tellBot', { bot: botName })}
           </Button>
         )}
-        <Button variant="outline" className="ks-btn" onClick={() => setCopyOpen(true)}>
-          <HugeiconsIcon
-            icon={Copy01Icon}
-            strokeWidth={1.9}
-            aria-hidden
-            data-icon="inline-start"
-            className="size-3.5"
-          />
+        <Button variant="outline" size="dialog" onClick={() => setCopyOpen(true)}>
+          <Glyph icon={Copy01Icon} size={14} data-icon="inline-start" />
           {t('work.copyAsMySession')}
         </Button>
       </div>

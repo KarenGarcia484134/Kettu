@@ -11,12 +11,18 @@ import {
   formatCompactWindowLabel,
   formatCountdown,
   formatExhaustedSecondaryPools,
+  formatPlanPoolTitle,
   formatPlanReset,
   formatPlanResetShort,
+  groupPlanCardModelPools,
   holdingLimit,
+  inferredAntigravityQuotaLimit,
   isLimitExhausted,
+  isNonLimitTurnError,
   limitsForModel,
   modelOptionForValue,
+  parseAntigravityQuotaError,
+  resolvePlanCardFaceLayout,
   shortLimitScope,
   shownPercent,
   summarizeAgentPlanLimits,
@@ -523,9 +529,151 @@ describe('summarizeAgentPlanLimits', () => {
       'seven_day_gemini_models',
       'five_hour_gemini_models',
     ])
+    expect(summary.primary?.window).toBe('seven_day_gemini_models')
+    expect(summary.primary?.usedPercent).toBe(100)
+    expect(summary.primary?.state).toBe('reached')
     expect(summary.poolLabel).toBeNull()
     expect(summary.primaryReached).toBe(true)
     expect(summary.exhaustedSecondary).toEqual([])
+  })
+
+  it('selects exhausted Gemini weekly window over 0% 5-hour window in multi-pool Antigravity summaries', () => {
+    const limits: PlanLimit[] = [
+      makeLimit({
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 0,
+        resetsAt: NOW + 5 * HOUR,
+        state: 'ok',
+        models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+      }),
+      makeLimit({
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 100,
+        resetsAt: NOW + 4 * DAY,
+        state: 'reached',
+        models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+      }),
+      makeLimit({
+        window: 'five_hour_claude_and_gpt_models',
+        label: '5-hour · Claude and GPT models',
+        usedPercent: 33,
+        resetsAt: NOW + 3 * HOUR,
+        state: 'ok',
+        models: ['Claude Opus 4.6', 'GPT-OSS 120B'],
+      }),
+      makeLimit({
+        window: 'seven_day_claude_and_gpt_models',
+        label: 'Weekly · Claude and GPT models',
+        usedPercent: 49,
+        resetsAt: NOW + 5 * DAY,
+        state: 'ok',
+        models: ['Claude Opus 4.6', 'GPT-OSS 120B'],
+      }),
+    ]
+
+    const summary = summarizeAgentPlanLimits(limits, {
+      harnessId: 'antigravity',
+      now: NOW,
+    })
+    expect(summary.primary?.window).toBe('seven_day_gemini_models')
+    expect(summary.primary?.usedPercent).toBe(100)
+    expect(summary.primary?.state).toBe('reached')
+    expect(summary.primaryReached).toBe(true)
+    expect(summary.poolLabel).toBe('Gemini')
+    expect(summary.exhaustedSecondary).toEqual([])
+  })
+
+  it('prefers the later-resetting exhausted window within Gemini pool and escalates warning weekly over ok 5-hour without leaking secondary pools', () => {
+    const bothExhausted: PlanLimit[] = [
+      makeLimit({
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 100,
+        resetsAt: NOW + 2 * HOUR,
+        state: 'reached',
+      }),
+      makeLimit({
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 100,
+        resetsAt: NOW + 4 * DAY,
+        state: 'reached',
+      }),
+      makeLimit({
+        window: 'seven_day_claude_and_gpt_models',
+        label: 'Weekly · Claude and GPT models',
+        usedPercent: 100,
+        resetsAt: NOW + 6 * DAY,
+        state: 'reached',
+      }),
+    ]
+    const exhaustedSummary = summarizeAgentPlanLimits(bothExhausted, {
+      harnessId: 'antigravity',
+      now: NOW,
+    })
+    expect(exhaustedSummary.primary?.window).toBe('seven_day_gemini_models')
+    expect(exhaustedSummary.primaryReached).toBe(true)
+    expect(exhaustedSummary.exhaustedSecondary.map((entry) => entry.pool)).toEqual([
+      'Claude and GPT',
+    ])
+
+    const weeklyWarning: PlanLimit[] = [
+      makeLimit({
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 0,
+        resetsAt: NOW + 5 * HOUR,
+        state: 'ok',
+      }),
+      makeLimit({
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 92,
+        resetsAt: NOW + 4 * DAY,
+        state: 'warning',
+      }),
+      makeLimit({
+        window: 'seven_day_claude_and_gpt_models',
+        label: 'Weekly · Claude and GPT models',
+        usedPercent: 100,
+        resetsAt: NOW + 6 * DAY,
+        state: 'reached',
+      }),
+    ]
+    const warningSummary = summarizeAgentPlanLimits(weeklyWarning, {
+      harnessId: 'antigravity',
+      now: NOW,
+    })
+    expect(warningSummary.primary?.window).toBe('seven_day_gemini_models')
+    expect(warningSummary.primary?.usedPercent).toBe(92)
+    expect(warningSummary.primaryReached).toBe(false)
+    expect(warningSummary.exhaustedSecondary.map((entry) => entry.pool)).toEqual(['Claude and GPT'])
+
+    const extraUsageWeekly: PlanLimit[] = [
+      makeLimit({
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 10,
+        resetsAt: NOW + 4 * HOUR,
+        state: 'ok',
+      }),
+      makeLimit({
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 100,
+        resetsAt: NOW + 4 * DAY,
+        state: 'reached',
+        extraUsage: true,
+      }),
+    ]
+    const extraUsageSummary = summarizeAgentPlanLimits(extraUsageWeekly, {
+      harnessId: 'antigravity',
+      now: NOW,
+    })
+    expect(extraUsageSummary.primary?.window).toBe('five_hour_gemini_models')
+    expect(extraUsageSummary.primaryReached).toBe(false)
   })
 
   it('keeps both timed windows in poolWindows when one window expired under keepExpired', () => {
@@ -925,5 +1073,301 @@ describe('formatCountdown, formatPlanResetShort, and formatPlanReset', () => {
       expect(formatPlanResetShort(at, NOW, zhCatalog)).toBe(c.zhShort)
       expect(formatPlanReset(at, NOW, zhCatalog)).toBe(c.zhFull)
     }
+  })
+})
+
+describe('resolvePlanCardFaceLayout', () => {
+  it('centers the ring and metrics body when a card has no amounts or balances footer rows', () => {
+    expect(resolvePlanCardFaceLayout({ amountCount: 0, balanceCount: 0 })).toEqual({
+      hasFooterRows: false,
+      centerBody: true,
+    })
+  })
+
+  it('keeps the body compact above footer rows when balances or window amounts are present', () => {
+    expect(resolvePlanCardFaceLayout({ amountCount: 0, balanceCount: 1 })).toEqual({
+      hasFooterRows: true,
+      centerBody: false,
+    })
+    expect(resolvePlanCardFaceLayout({ amountCount: 2, balanceCount: 0 })).toEqual({
+      hasFooterRows: true,
+      centerBody: false,
+    })
+    expect(resolvePlanCardFaceLayout({ amountCount: 1, balanceCount: 1 })).toEqual({
+      hasFooterRows: true,
+      centerBody: false,
+    })
+  })
+})
+
+describe('formatPlanPoolTitle and groupPlanCardModelPools', () => {
+  it('strips trailing Model/Models suffix and abbreviates standalone "and" to " & "', () => {
+    expect(formatPlanPoolTitle('Gemini')).toBe('Gemini')
+    expect(formatPlanPoolTitle('Gemini Models')).toBe('Gemini')
+    expect(formatPlanPoolTitle('Gemini model')).toBe('Gemini')
+    expect(formatPlanPoolTitle('Claude and GPT')).toBe('Claude & GPT')
+    expect(formatPlanPoolTitle('Claude and GPT models')).toBe('Claude & GPT')
+    expect(formatPlanPoolTitle('  Claude   AND   GPT   Models  ')).toBe('Claude & GPT')
+    expect(formatPlanPoolTitle('Alpha and Beta and Gamma models')).toBe('Alpha & Beta & Gamma')
+    expect(formatPlanPoolTitle('Command R Models')).toBe('Command R')
+    expect(formatPlanPoolTitle('Standard')).toBe('Standard')
+    expect(formatPlanPoolTitle('Models')).toBe('Models')
+    expect(formatPlanPoolTitle('   ')).toBe('')
+  })
+
+  it('groups multi-pool windows in upstream first-seen order while preserving sorted window order', () => {
+    const windows = [
+      { id: 'seven_day_gemini_models', window: 'seven_day', model: 'Gemini Models', percent: 62 },
+      { id: 'five_hour_gemini_models', window: 'five_hour', model: 'Gemini Models', percent: 18 },
+      {
+        id: 'seven_day_claude_and_gpt_models',
+        window: 'seven_day',
+        model: 'Claude and GPT models',
+        percent: 100,
+      },
+      {
+        id: 'five_hour_claude_and_gpt_models',
+        window: 'five_hour',
+        model: 'Claude and GPT models',
+        percent: 45,
+      },
+    ]
+
+    const groups = groupPlanCardModelPools(windows)
+    expect(groups).toEqual([
+      {
+        key: 'gemini',
+        fullName: 'Gemini Models',
+        title: 'Gemini',
+        windows: [windows[0], windows[1]],
+      },
+      {
+        key: 'claude & gpt',
+        fullName: 'Claude and GPT models',
+        title: 'Claude & GPT',
+        windows: [windows[2], windows[3]],
+      },
+    ])
+
+    const reversed = [windows[2]!, windows[3]!, windows[0]!, windows[1]!]
+    expect(groupPlanCardModelPools(reversed)?.map((group) => group.title)).toEqual([
+      'Claude & GPT',
+      'Gemini',
+    ])
+  })
+
+  it('normalizes casing and spacing within a pool and supports asymmetric or 3+ pool counts', () => {
+    const asymmetric = [
+      { id: 'seven_day_gemini', window: 'seven_day', model: 'Gemini Models' },
+      { id: 'five_hour_gemini', window: 'five_hour', model: '  gemini  models ' },
+      { id: 'seven_day_claude_gpt', window: 'seven_day', model: 'Claude and GPT' },
+    ]
+    const asymmetricGroups = groupPlanCardModelPools(asymmetric)
+    expect(asymmetricGroups).toHaveLength(2)
+    expect(asymmetricGroups?.[0]).toEqual({
+      key: 'gemini',
+      fullName: 'Gemini Models',
+      title: 'Gemini',
+      windows: [asymmetric[0], asymmetric[1]],
+    })
+    expect(asymmetricGroups?.[1]).toEqual({
+      key: 'claude & gpt',
+      fullName: 'Claude and GPT',
+      title: 'Claude & GPT',
+      windows: [asymmetric[2]],
+    })
+
+    const threePools = [
+      { id: 'seven_day_gemini', window: 'seven_day', model: 'Gemini Models' },
+      { id: 'five_hour_gemini', window: 'five_hour', model: 'Gemini Models' },
+      { id: 'seven_day_claude', window: 'seven_day', model: 'Claude Models' },
+      { id: 'five_hour_claude', window: 'five_hour', model: 'Claude Models' },
+      { id: 'seven_day_gpt', window: 'seven_day', model: 'GPT Models' },
+      { id: 'five_hour_gpt', window: 'five_hour', model: 'GPT Models' },
+    ]
+    expect(groupPlanCardModelPools(threePools)?.map((group) => group.title)).toEqual([
+      'Gemini',
+      'Claude',
+      'GPT',
+    ])
+  })
+
+  it('returns null for single-pool, plan-wide, balance-only, or mixed-shape cards', () => {
+    expect(groupPlanCardModelPools([])).toBeNull()
+
+    // Single-pool multi-window account (e.g. Gemini only)
+    expect(
+      groupPlanCardModelPools([
+        { id: 'seven_day_gemini_models', window: 'seven_day', model: 'Gemini Models' },
+        { id: 'five_hour_gemini_models', window: 'five_hour', model: 'Gemini Models' },
+      ]),
+    ).toBeNull()
+
+    // Plan-wide accounts (Codex / OpenCode / Claude Code)
+    expect(
+      groupPlanCardModelPools([
+        { id: 'seven_day', window: 'seven_day', model: null },
+        { id: 'five_hour', window: 'five_hour', model: null },
+      ]),
+    ).toBeNull()
+
+    // Plan-wide plus per-model weekly slices (Claude Code)
+    expect(
+      groupPlanCardModelPools([
+        { id: 'seven_day', window: 'seven_day', model: null },
+        { id: 'seven_day_opus', window: 'seven_day', model: 'Opus' },
+        { id: 'five_hour', window: 'five_hour', model: null },
+      ]),
+    ).toBeNull()
+
+    // Scoped weekly slices only without any scoped 5-hour model group
+    expect(
+      groupPlanCardModelPools([
+        { id: 'seven_day_opus', window: 'seven_day', model: 'Opus' },
+        { id: 'seven_day_sonnet', window: 'seven_day', model: 'Sonnet' },
+      ]),
+    ).toBeNull()
+
+    // Mixed scoped pools + top-level unscoped window falls back cleanly
+    expect(
+      groupPlanCardModelPools([
+        { id: 'seven_day', window: 'seven_day', model: null },
+        { id: 'five_hour_gemini_models', window: 'five_hour', model: 'Gemini Models' },
+        { id: 'five_hour_claude_models', window: 'five_hour', model: 'Claude Models' },
+      ]),
+    ).toBeNull()
+
+    // Malformed blank model name falls back cleanly
+    expect(
+      groupPlanCardModelPools([
+        { id: 'five_hour_blank', window: 'five_hour', model: '   ' },
+        { id: 'five_hour_gemini_models', window: 'five_hour', model: 'Gemini Models' },
+      ]),
+    ).toBeNull()
+  })
+
+  it('recognizes Antigravity quota errors directly and synthesizes reached PlanLimit (#6460)', () => {
+    const individual = parseAntigravityQuotaError(
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h37m44s.',
+      NOW,
+    )
+    expect(individual).toEqual({
+      resetsAt: NOW + (4 * 3600 + 37 * 60 + 44) * 1000,
+      windowKind: 'five_hour',
+    })
+
+    const thirdParty = parseAntigravityQuotaError(
+      'Third-party quota reached. Please try again later. Resets in 72h31m53s.',
+      NOW,
+    )
+    expect(thirdParty).toEqual({
+      resetsAt: NOW + (72 * 3600 + 31 * 60 + 53) * 1000,
+      windowKind: 'seven_day',
+    })
+
+    expect(parseAntigravityQuotaError('RESOURCE_EXHAUSTED (code 429): quota reached', NOW)).toEqual(
+      {
+        resetsAt: null,
+        windowKind: null,
+      },
+    )
+    expect(
+      parseAntigravityQuotaError('HTTP 429: RESOURCE_EXHAUSTED. Resets in 1d 2h 30m.', NOW),
+    ).toEqual({
+      resetsAt: NOW + (24 * 3600 + 2 * 3600 + 30 * 60) * 1000,
+      windowKind: 'seven_day',
+    })
+
+    // Non-limit network/auth/out-of-credit errors must never classify as quota exhaustion.
+    expect(
+      parseAntigravityQuotaError('AI credits balance is too low. Please top up.', NOW),
+    ).toBeNull()
+    expect(
+      parseAntigravityQuotaError('token refresh failed due to network error: EOF', NOW),
+    ).toBeNull()
+    expect(parseAntigravityQuotaError('HTTP 429: temporary overload', NOW)).toBeNull()
+
+    // Preserves matching cached model-pool window metadata while overriding state/resetsAt.
+    const cachedLimits: PlanLimit[] = [
+      makeLimit({
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 84,
+        resetsAt: NOW + 4 * HOUR,
+        state: 'ok',
+        models: ['Gemini 4 Hydrogen', 'Gemini 4 Neon'],
+      }),
+      makeLimit({
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 30,
+        resetsAt: NOW + 4 * DAY,
+        state: 'ok',
+        models: ['Gemini 4 Hydrogen', 'Gemini 4 Neon'],
+      }),
+    ]
+    const hydrogenModel: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gemini-4-hydrogen',
+      choices: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+    }
+    const inferredWithCache = inferredAntigravityQuotaLimit(
+      cachedLimits,
+      hydrogenModel,
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h37m44s.',
+      NOW,
+    )
+    expect(inferredWithCache).toMatchObject({
+      window: 'five_hour_gemini_models',
+      label: '5-hour · Gemini Models',
+      usedPercent: 100,
+      state: 'reached',
+      resetsAt: NOW + (4 * 3600 + 37 * 60 + 44) * 1000,
+    })
+
+    // Works cleanly even when cached limits are completely empty (e.g. /usage timed out).
+    const inferredWithoutCache = inferredAntigravityQuotaLimit(
+      [],
+      hydrogenModel,
+      'Individual quota reached. Resets in 4h37m44s.',
+      NOW,
+    )
+    expect(inferredWithoutCache).toEqual({
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 100,
+      resetsAt: NOW + (4 * 3600 + 37 * 60 + 44) * 1000,
+      state: 'reached',
+      observedAt: NOW,
+    })
+  })
+})
+
+describe('isNonLimitTurnError', () => {
+  it('excludes raw and formatted Antigravity inline media budget errors from plan-limit classification', () => {
+    expect(
+      isNonLimitTurnError(
+        'agent executor error: generating and executing: resolving message[101] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824',
+      ),
+    ).toBe(true)
+    expect(
+      isNonLimitTurnError(
+        'agent executor error: pre-invocation hook: context summarization: resolving message[101] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824',
+      ),
+    ).toBe(true)
+    expect(
+      isNonLimitTurnError(
+        "This session's accumulated images or media attachments exceeded Google Antigravity's 24 MiB per-request inline media limit (agy 1.5.31).",
+      ),
+    ).toBe(true)
+    expect(
+      isNonLimitTurnError(
+        '当前会话累计的图片或媒体附件超过了 Google Antigravity 单次请求的 24 MiB 内联媒体上限（agy 1.5.31）。',
+      ),
+    ).toBe(true)
+    expect(isNonLimitTurnError('RESOURCE_EXHAUSTED (code 429): quota reached')).toBe(false)
   })
 })

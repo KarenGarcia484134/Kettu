@@ -11,6 +11,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
+  type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -33,8 +34,10 @@ import { DEFAULT_SETTINGS } from '@shared/settings'
 import { useFindStore } from '@renderer/stores/find'
 import { REVEAL_TTL_MS, useRevealStore } from '@renderer/stores/reveal'
 import { useSettingsStore } from '@renderer/stores/settings'
+import { isThreadWidthDragging, onThreadWidthDragEnd } from '@renderer/stores/thread-width'
 import { loadOlder, loadThrough, useThreadsStore } from '@renderer/stores/threads'
 import { useViewStore } from '@renderer/stores/view'
+import { createShellResizeDeferrer, isShellResizing } from '@renderer/features/shell/shell-resize'
 import { allPanes } from '@renderer/features/split/layout'
 import { Entry } from './entries/entry'
 import { ReplyFooter } from './entries/message-actions'
@@ -53,6 +56,8 @@ import { ReplyToSelection } from './reply-selection'
 import { SubSessionStart } from './subagent/sub-session-start'
 import {
   attachReturnAnchor,
+  distanceFromEnd,
+  isLoadOlderAutoPaused,
   itemAtTop,
   leaveThread,
   nearStartAction,
@@ -89,6 +94,30 @@ import {
 const FIRST_ITEMS = 12
 const MAX_INITIAL_ITEMS = 32
 const MORE_ITEMS = 16
+const WIDTH_BUCKET_PX = 16
+const MAX_WIDTH_BUCKETS = 4
+
+function widthBucketOf(width: number): number {
+  if (!Number.isFinite(width) || width <= 0) return 0
+  return Math.max(WIDTH_BUCKET_PX, Math.round(width / WIDTH_BUCKET_PX) * WIDTH_BUCKET_PX)
+}
+
+function findRenderedItem(column: HTMLElement, itemKey: string): HTMLElement | null {
+  if (
+    typeof column.querySelector === 'function' &&
+    typeof CSS !== 'undefined' &&
+    typeof CSS.escape === 'function'
+  ) {
+    return column.querySelector<HTMLElement>(`:scope > [data-message-id="${CSS.escape(itemKey)}"]`)
+  }
+  for (const child of column.children) {
+    if (child instanceof HTMLElement && child.dataset.messageId === itemKey) return child
+  }
+  return null
+}
+
+type PendingScrollAnchor =
+  { kind: 'bottom' } | { kind: 'item'; key: string; viewportTop: number; scrollTop: number }
 
 const isWebClient = (): boolean =>
   typeof window !== 'undefined' &&
@@ -379,17 +408,26 @@ function useShownFrom(
   first: number,
   defaultStart: number,
 ): { shownFrom: number; showFrom: (index: number) => void } {
-  const positions = useMemo(() => new Map(order.map((id, i) => [id, i])), [order])
   const [from, setFrom] = useState(() => entryFrom(items, Math.min(first, defaultStart)))
-  let shownFrom = defaultStart
-  const start = from === null ? undefined : positions.get(from)
-  if (start !== undefined) {
-    shownFrom = items.findIndex((item) => {
-      const id = firstEntryOf(item)
-      return id !== null && positions.get(id)! >= start
-    })
-    if (shownFrom < 0) shownFrom = items.length
-  }
+  const shownFrom = useMemo(() => {
+    if (from === null) return defaultStart
+    const start = order.indexOf(from)
+    if (start < 0) return defaultStart
+    for (let i = 0; i < items.length; i++) {
+      if (firstEntryOf(items[i]) === from) return i
+    }
+    let cursor = 0
+    for (let i = 0; i < items.length; i++) {
+      const id = firstEntryOf(items[i])
+      if (id === null) continue
+      const pos = order.indexOf(id, cursor)
+      if (pos >= 0) {
+        cursor = pos
+        if (pos >= start) return i
+      }
+    }
+    return items.length
+  }, [from, order, items, defaultStart])
   const showFrom = useCallback((index: number) => setFrom(entryFrom(items, index)), [items])
   return { shownFrom, showFrom }
 }
@@ -544,6 +582,25 @@ function OlderLoading({ sessionId }: { sessionId: string }) {
       className="ks-older-loading pointer-events-none absolute inset-x-0 top-3 z-10 flex animate-in justify-center animation-duration-(--duration-base) animation-delay-(--duration-base) fade-in [animation-fill-mode:both]"
     >
       <Spinner className="ks-older-loading__spinner size-4 text-muted-foreground" />
+    </div>
+  )
+}
+
+/** At the top when automatic older-page loading paused (e.g. folded giant turn); lets the user load on demand. */
+function OlderLoadMore({ sessionId }: { sessionId: string }) {
+  const { t } = useTranslation('session')
+  const show = useThreadsStore((s) => {
+    const replica = s.replicas[sessionId]
+    return Boolean(
+      replica && replica.older !== null && !replica.loadingOlder && !replica.olderFailure,
+    )
+  })
+  if (!show) return null
+  return (
+    <div className="flex items-center justify-center pb-4">
+      <Button size="xs" variant="ghost" onClick={() => void loadOlder(sessionId, true)}>
+        {t('thread.loadOlder')}
+      </Button>
     </div>
   )
 }
@@ -812,21 +869,165 @@ export const Thread = memo(function Thread({
     for (let i = shownFrom; i < items.length; i++) map.set(items[i]!.key, i)
     return map
   }, [items, shownFrom])
-  // Measured outer height per item key, recorded right before an off-screen item is evicted so
-  // placeholders preserve exact scroll height without scanning the whole column during scrolling.
+  // Per-width-bucket outer height cache (bounded LRU) recorded right before an off-screen item is
+  // evicted so placeholders stay accurate across column/window width changes without scanning the
+  // whole column during scrolling.
+  const measuredHeightsByBucket = useRef(new Map<number, Map<string, number>>())
+  const activeWidthBucket = useRef(0)
   const measuredHeights = useRef(new Map<string, number>())
+  const pendingScrollAnchor = useRef<PendingScrollAnchor | null>(null)
+  const getBucketHeights = useCallback((bucket: number): Map<string, number> => {
+    const buckets = measuredHeightsByBucket.current
+    let map = buckets.get(bucket)
+    if (map) {
+      buckets.delete(bucket)
+      buckets.set(bucket, map)
+      return map
+    }
+    map = new Map<string, number>()
+    buckets.set(bucket, map)
+    if (buckets.size > MAX_WIDTH_BUCKETS) {
+      const oldest = buckets.keys().next().value
+      if (oldest !== undefined) buckets.delete(oldest)
+    }
+    return map
+  }, [])
+  useEffect(() => {
+    for (const map of measuredHeightsByBucket.current.values()) {
+      if (map.size === 0) continue
+      for (const key of map.keys()) {
+        if (!keyToIndex.has(key)) map.delete(key)
+      }
+    }
+    const active = measuredHeights.current
+    if (active.size > 0) {
+      for (const key of active.keys()) {
+        if (!keyToIndex.has(key)) active.delete(key)
+      }
+    }
+  }, [keyToIndex])
   const [windowState, setWindowState] = useState<{
     start: number
     end: number
+    widthBucket: number
     heights: ReadonlyMap<string, number>
   } | null>(null)
   const windowStateRef = useRef(windowState)
+  const itemsRef = useRef(items)
+  const shownFromRef = useRef(shownFrom)
+  const pinnedKeyRef = useRef(pinnedKey)
+  const pinTailRef = useRef(windowConfig.pinTail)
+  useLayoutEffect(() => {
+    itemsRef.current = items
+    shownFromRef.current = shownFrom
+    pinnedKeyRef.current = pinnedKey
+    pinTailRef.current = windowConfig.pinTail
+  }, [items, shownFrom, pinnedKey, windowConfig.pinTail])
   useLayoutEffect(() => {
     windowStateRef.current = windowState
+    const anchor = pendingScrollAnchor.current
+    if (!anchor) return
+    pendingScrollAnchor.current = null
+    if (returnToRef.current !== null) return
+    const view = viewport.current
+    const column = content.current
+    if (!view || !column) return
+    if (anchor.kind === 'bottom') {
+      if (followBottomRef.current && !detachedRef.current) {
+        const maxTop = Math.max(0, view.scrollHeight - view.clientHeight)
+        if (Math.abs(maxTop - view.scrollTop) > 0.5) {
+          view.scrollTop = maxTop
+        }
+      }
+      return
+    }
+    const target = findRenderedItem(column, anchor.key)
+    if (!target) return
+    const currentViewportTop = target.getBoundingClientRect().top - view.getBoundingClientRect().top
+    const delta = currentViewportTop - anchor.viewportTop
+    if (Math.abs(delta) > 0.5) {
+      view.scrollTop = Math.max(0, view.scrollTop + delta)
+    }
   }, [windowState])
   const windowFrame = useRef(0)
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const idleHandle = useRef<number | null>(null)
+
+  const captureScrollAnchor = useCallback(
+    (view: HTMLElement | null, column: HTMLElement | null) => {
+      if (!view || !column || returnToRef.current !== null) return
+      const distance = distanceFromEnd(view, column)
+      if (
+        followBottomRef.current &&
+        !detachedRef.current &&
+        (distance === null || distance <= STICK_TO_BOTTOM_THRESHOLD)
+      ) {
+        pendingScrollAnchor.current = { kind: 'bottom' }
+        return
+      }
+      const top = itemAtTop(view, column, {
+        edgeThreshold: -1,
+        detached: true,
+      })
+      if (!top) return
+      pendingScrollAnchor.current = {
+        kind: 'item',
+        key: top.item,
+        viewportTop: top.offset,
+        scrollTop: view.scrollTop,
+      }
+    },
+    [],
+  )
+
+  const syncWidthBucket = useCallback(
+    (nextWidth: number) => {
+      const nextBucket = widthBucketOf(nextWidth)
+      if (nextBucket === 0) return
+      const prevBucket = activeWidthBucket.current
+      if (prevBucket === nextBucket) return
+      activeWidthBucket.current = nextBucket
+      const nextHeights = getBucketHeights(nextBucket)
+      if (prevBucket === 0) {
+        if (measuredHeights.current.size > 0) {
+          for (const [key, height] of measuredHeights.current) nextHeights.set(key, height)
+        }
+        measuredHeights.current = nextHeights
+        return
+      }
+      // Clear keys for currently mounted items so they always re-measure fresh at the settled
+      // width before eviction, while evicted items fall back to estimates or prior measurements
+      // taken at this exact width bucket.
+      const currentWindow = windowStateRef.current
+      if (currentWindow === null) {
+        nextHeights.clear()
+      } else {
+        const currentItems = itemsRef.current
+        const tailFrom = Math.max(0, currentItems.length - pinTailRef.current)
+        const start = Math.max(shownFromRef.current, currentWindow.start)
+        const end = Math.min(currentItems.length - 1, currentWindow.end)
+        for (let i = start; i <= end; i++) nextHeights.delete(currentItems[i]!.key)
+        for (let i = tailFrom; i < currentItems.length; i++)
+          nextHeights.delete(currentItems[i]!.key)
+        if (pinnedKeyRef.current) nextHeights.delete(pinnedKeyRef.current)
+      }
+      measuredHeights.current = nextHeights
+      if (currentWindow !== null) {
+        captureScrollAnchor(viewport.current, content.current)
+        setWindowState((prev) =>
+          prev
+            ? {
+                start: prev.start,
+                end: prev.end,
+                widthBucket: nextBucket,
+                heights: nextHeights,
+              }
+            : null,
+        )
+      }
+    },
+    [getBucketHeights, captureScrollAnchor],
+  )
 
   const measureBeforeEvict = useCallback(
     (
@@ -835,6 +1036,14 @@ export const Thread = memo(function Thread({
       keepEnd: number,
       previousWindow: { start: number; end: number } | null,
     ) => {
+      if (isThreadWidthDragging() || isShellResizing(column)) return
+      const currentBucket = widthBucketOf(column.clientWidth)
+      if (currentBucket !== 0 && currentBucket !== activeWidthBucket.current) {
+        activeWidthBucket.current = currentBucket
+        const nextHeights = getBucketHeights(currentBucket)
+        nextHeights.clear()
+        measuredHeights.current = nextHeights
+      }
       const tailFrom = items.length - windowConfig.pinTail
       const toMeasure = new Set<string>()
       // 若之前已处于虚拟化状态，仅测量刚离开旧窗口边界的项，避免全表扫描与离屏重排。
@@ -865,7 +1074,7 @@ export const Thread = memo(function Thread({
         remaining--
       }
     },
-    [items, shownFrom, pinnedKey, windowConfig.pinTail],
+    [items, shownFrom, pinnedKey, windowConfig.pinTail, getBucketHeights],
   )
 
   const evictWindowIdle = useCallback(() => {
@@ -873,13 +1082,17 @@ export const Thread = memo(function Thread({
     idleHandle.current = null
     const renderedCount = items.length - shownFrom
     if (renderedCount <= windowConfig.windowThreshold) {
-      if (windowStateRef.current !== null) setWindowState(null)
+      if (windowStateRef.current !== null) {
+        captureScrollAnchor(viewport.current, content.current)
+        setWindowState(null)
+      }
       return
     }
     if (selected || returnPending || held || revealing.current !== null) return
     const view = viewport.current
     const column = content.current
     if (!view || !column || view.clientHeight <= 0) return
+    if (isThreadWidthDragging() || isShellResizing(column)) return
 
     const visible = findVisibleIndexRange(view, column, keyToIndex, shownFrom, items.length, {
       allowHitTest: true,
@@ -896,7 +1109,10 @@ export const Thread = memo(function Thread({
     if (!next) return
 
     if (next.start <= shownFrom && next.end >= items.length - 1 - windowConfig.pinTail) {
-      if (windowStateRef.current !== null) startTransition(() => setWindowState(null))
+      if (windowStateRef.current !== null) {
+        captureScrollAnchor(view, column)
+        startTransition(() => setWindowState(null))
+      }
       return
     }
 
@@ -905,17 +1121,23 @@ export const Thread = memo(function Thread({
       const mountedAboveGap = Math.max(0, gapBoundsRef.current.start - shownFrom)
       if (mountedAboveGap <= windowConfig.windowThreshold) return
       measureBeforeEvict(column, next.start, next.end, windowStateRef.current)
-      const heights = new Map(measuredHeights.current)
+      const heights = measuredHeights.current
+      const widthBucket = activeWidthBucket.current
+      captureScrollAnchor(view, column)
       startTransition(() => {
         setGap(null)
-        setWindowState({ start: next.start, end: next.end, heights })
+        setWindowState({ start: next.start, end: next.end, widthBucket, heights })
       })
       return
     }
 
     measureBeforeEvict(column, next.start, next.end, windowStateRef.current)
-    const heights = new Map(measuredHeights.current)
-    startTransition(() => setWindowState({ start: next.start, end: next.end, heights }))
+    const heights = measuredHeights.current
+    const widthBucket = activeWidthBucket.current
+    captureScrollAnchor(view, column)
+    startTransition(() =>
+      setWindowState({ start: next.start, end: next.end, widthBucket, heights }),
+    )
   }, [
     items.length,
     shownFrom,
@@ -925,6 +1147,7 @@ export const Thread = memo(function Thread({
     keyToIndex,
     windowConfig,
     measureBeforeEvict,
+    captureScrollAnchor,
   ])
 
   const scheduleIdleEvict = useCallback(() => {
@@ -946,6 +1169,47 @@ export const Thread = memo(function Thread({
       }
     }, windowConfig.idleEvictMs)
   }, [items.length, shownFrom, windowConfig, evictWindowIdle])
+
+  const scheduleIdleEvictRef = useRef(scheduleIdleEvict)
+  useLayoutEffect(() => {
+    scheduleIdleEvictRef.current = scheduleIdleEvict
+  }, [scheduleIdleEvict])
+
+  useLayoutEffect(() => {
+    const column = content.current
+    if (!column) return
+    syncWidthBucket(column.clientWidth)
+    if (typeof ResizeObserver === 'undefined') return
+    let deferredByDrag = false
+    const settleWidth = (): void => {
+      syncWidthBucket(column.clientWidth)
+      scheduleIdleEvictRef.current()
+    }
+    const resizeDefer = createShellResizeDeferrer(column, settleWidth)
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1]
+      const observedWidth = entry?.borderBoxSize?.[0]?.inlineSize ?? column.clientWidth
+      const nextBucket = widthBucketOf(observedWidth)
+      if (nextBucket === 0 || nextBucket === activeWidthBucket.current) return
+      if (isThreadWidthDragging()) {
+        deferredByDrag = true
+        return
+      }
+      if (resizeDefer.defer()) return
+      syncWidthBucket(observedWidth)
+    })
+    const unsubscribeDragEnd = onThreadWidthDragEnd(() => {
+      if (!deferredByDrag) return
+      deferredByDrag = false
+      settleWidth()
+    })
+    observer.observe(column)
+    return () => {
+      unsubscribeDragEnd()
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
+  }, [syncWidthBucket])
 
   const syncWindowActive = useCallback(() => {
     windowFrame.current = 0
@@ -976,10 +1240,12 @@ export const Thread = memo(function Thread({
           } else if (decision.kind === 'clear') {
             startTransition(() => setGap(null))
           } else if (decision.kind === 'window') {
-            const heights = new Map(measuredHeights.current)
+            const heights = measuredHeights.current
+            const widthBucket = activeWidthBucket.current
+            captureScrollAnchor(view, column)
             startTransition(() => {
               setGap(null)
-              setWindowState({ start: decision.start, end: decision.end, heights })
+              setWindowState({ start: decision.start, end: decision.end, widthBucket, heights })
             })
             scheduleIdleEvict()
             return
@@ -990,7 +1256,10 @@ export const Thread = memo(function Thread({
 
     const renderedCount = items.length - shownFrom
     if (renderedCount <= windowConfig.windowThreshold) {
-      if (windowStateRef.current !== null) setWindowState(null)
+      if (windowStateRef.current !== null) {
+        captureScrollAnchor(view, column)
+        setWindowState(null)
+      }
       return
     }
     if (selected || returnPending || held || revealing.current !== null) return
@@ -1005,8 +1274,14 @@ export const Thread = memo(function Thread({
           if (next.start > prev.start || next.end < prev.end) {
             measureBeforeEvict(column, next.start, next.end, prev)
           }
-          const heights = new Map(measuredHeights.current)
-          startTransition(() => setWindowState({ start: next.start, end: next.end, heights }))
+          if (next.start !== prev.start) {
+            captureScrollAnchor(view, column)
+          }
+          const heights = measuredHeights.current
+          const widthBucket = activeWidthBucket.current
+          startTransition(() =>
+            setWindowState({ start: next.start, end: next.end, widthBucket, heights }),
+          )
         }
       }
     }
@@ -1022,6 +1297,7 @@ export const Thread = memo(function Thread({
     keyToIndex,
     windowConfig,
     measureBeforeEvict,
+    captureScrollAnchor,
     scheduleIdleEvict,
   ])
 
@@ -1030,20 +1306,69 @@ export const Thread = memo(function Thread({
   const needsWindowSync =
     gapOpen || items.length - shownFrom > windowConfig.windowThreshold || windowState !== null
   const pendingCheckStart = useRef(false)
+  const restingAutoLoadsRef = useRef(0)
+  const lastAutoLoadRef = useRef<{
+    older: number | null
+    scrollHeight: number
+    resting: boolean
+  } | null>(null)
+  const stalledWithoutScrollRef = useRef(false)
+  const [olderAutoPausedSession, setOlderAutoPausedSession] = useState<string | null>(null)
+  const olderAutoPaused = olderAutoPausedSession === sessionId
+
+  useEffect(() => {
+    restingAutoLoadsRef.current = 0
+    lastAutoLoadRef.current = null
+    stalledWithoutScrollRef.current = false
+  }, [sessionId])
 
   const checkNearStart = useCallback(() => {
+    const view = viewport.current
+    const replica = useThreadsStore.getState().replicas[sessionId]
+    const loadedEntries = replica?.state?.order.length ?? order.length
     const restingAtBottom =
       followBottomRef.current && !detachedRef.current && !userScrolledRef.current
-    const action = nearStartAction(viewport.current, {
+
+    const lastLoad = lastAutoLoadRef.current
+    if (lastLoad && view && !replica?.loadingOlder && replica?.older !== lastLoad.older) {
+      if (!lastLoad.resting && view.scrollHeight - lastLoad.scrollHeight < 80) {
+        stalledWithoutScrollRef.current = true
+      }
+      lastAutoLoadRef.current = null
+    }
+
+    const nearOptions = {
       held,
       returnPending,
       shownFrom,
       hasOlder,
       restingAtBottom,
-    })
-    if (action === 'show-more') startTransition(() => showFrom(shownFrom - MORE_ITEMS))
-    else if (action === 'load-older') loadOlder(sessionId)
-  }, [sessionId, held, returnPending, hasOlder, shownFrom, showFrom])
+      restingAutoLoads: restingAutoLoadsRef.current,
+      loadedEntries,
+      stalledWithoutScroll: stalledWithoutScrollRef.current,
+    }
+    const action = nearStartAction(view, nearOptions)
+    const nextPaused =
+      action === 'none' && isLoadOlderAutoPaused(view, nearOptions) ? sessionId : null
+    setOlderAutoPausedSession((prev) => (prev === nextPaused ? prev : nextPaused))
+
+    if (action === 'show-more') {
+      startTransition(() => showFrom(shownFrom - MORE_ITEMS))
+    } else if (action === 'load-older') {
+      if (replica?.loadingOlder) return
+      const started = loadOlder(sessionId)
+      if (started) {
+        if (restingAtBottom) restingAutoLoadsRef.current += 1
+        if (view) {
+          lastAutoLoadRef.current = {
+            older: replica?.older ?? null,
+            scrollHeight: view.scrollHeight,
+            resting: restingAtBottom,
+          }
+        }
+      }
+    }
+  }, [sessionId, order.length, held, returnPending, hasOlder, shownFrom, showFrom])
 
   const scheduleScrollSync = useCallback(
     (options?: { checkStart?: boolean }) => {
@@ -1061,21 +1386,73 @@ export const Thread = memo(function Thread({
     [canCheckNearStart, needsWindowSync, syncWindowActive, checkNearStart],
   )
 
+  const stepOlderAtNonScrollableTop = useCallback((): boolean => {
+    const view = viewport.current
+    if (!view || view.scrollTop > 0 || view.scrollHeight > view.clientHeight + 80) return false
+    if (held || returnPending) return true
+    if (shownFrom > 0) {
+      startTransition(() => showFrom(shownFrom - MORE_ITEMS))
+      return true
+    }
+    if (hasOlder) {
+      const replica = useThreadsStore.getState().replicas[sessionId]
+      if (!replica?.loadingOlder) void loadOlder(sessionId)
+      return true
+    }
+    return false
+  }, [sessionId, held, returnPending, shownFrom, showFrom, hasOlder])
+
   const markUserScroll = useCallback(() => {
     userScrolledRef.current = true
+    restingAutoLoadsRef.current = 0
+    stalledWithoutScrollRef.current = false
+    lastAutoLoadRef.current = null
   }, [])
+
+  const onViewportWheel = useCallback(
+    (event: ReactWheelEvent<HTMLDivElement>) => {
+      const wasStalled = stalledWithoutScrollRef.current
+      stalledWithoutScrollRef.current = false
+      lastAutoLoadRef.current = null
+      if (event.deltaY < 0 && stepOlderAtNonScrollableTop()) return
+      userScrolledRef.current = true
+      restingAutoLoadsRef.current = 0
+      if (wasStalled && event.deltaY < 0) scheduleScrollSync()
+    },
+    [stepOlderAtNonScrollableTop, scheduleScrollSync],
+  )
 
   const onViewportPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button === 0 && event.target === event.currentTarget) {
       userScrolledRef.current = true
+      restingAutoLoadsRef.current = 0
+      stalledWithoutScrollRef.current = false
+      lastAutoLoadRef.current = null
     }
   }, [])
 
-  const onViewportKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (SCROLL_INTENT_KEYS.has(event.key)) userScrolledRef.current = true
-  }, [])
+  const onViewportKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (!SCROLL_INTENT_KEYS.has(event.key)) return
+      const wasStalled = stalledWithoutScrollRef.current
+      stalledWithoutScrollRef.current = false
+      lastAutoLoadRef.current = null
+      const upward = event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home'
+      if (upward && stepOlderAtNonScrollableTop()) return
+      userScrolledRef.current = true
+      restingAutoLoadsRef.current = 0
+      if (wasStalled && upward) scheduleScrollSync()
+    },
+    [stepOlderAtNonScrollableTop, scheduleScrollSync],
+  )
 
   const onViewportScroll = useCallback(() => {
+    const anchor = pendingScrollAnchor.current
+    if (anchor?.kind === 'item' && viewport.current) {
+      const st = viewport.current.scrollTop
+      anchor.viewportTop -= st - anchor.scrollTop
+      anchor.scrollTop = st
+    }
     const state: ViewportScrollFollowState = {
       followBottom: followBottomRef.current,
       detached: detachedRef.current,
@@ -1106,6 +1483,7 @@ export const Thread = memo(function Thread({
   useEffect(
     () => () => {
       pendingCheckStart.current = false
+      pendingScrollAnchor.current = null
       if (windowFrame.current !== 0) {
         cancelAnimationFrame(windowFrame.current)
         windowFrame.current = 0
@@ -1192,7 +1570,7 @@ export const Thread = memo(function Thread({
         <MessageScrollerViewport
           ref={viewport}
           onScroll={onViewportScroll}
-          onWheel={markUserScroll}
+          onWheel={onViewportWheel}
           onTouchMove={markUserScroll}
           onPointerDown={onViewportPointerDown}
           onKeyDown={onViewportKeyDown}
@@ -1213,6 +1591,9 @@ export const Thread = memo(function Thread({
               {shownFrom === 0 && !hasOlder && <SubSessionStart sessionId={sessionId} />}
               {shownFrom === 0 && !hasOlder && <GroupChatIntro sessionId={sessionId} />}
               {shownFrom === 0 && hasOlder && <OlderFailed sessionId={sessionId} />}
+              {shownFrom === 0 && hasOlder && olderAutoPaused && (
+                <OlderLoadMore sessionId={sessionId} />
+              )}
               {items.slice(shownFrom).map((item, shownIndex) => {
                 const index = shownFrom + shownIndex
                 const estimate = estimateOf(item, byId)

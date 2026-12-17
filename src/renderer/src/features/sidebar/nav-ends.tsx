@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { Alert02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import type { SidebarMarketplaceSignal } from '@shared/marketplace-updates'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { formatBadgeCount } from '@renderer/features/overview/inbox-model'
@@ -42,6 +43,29 @@ export function OverviewBadge({ waiting }: { waiting: number }) {
 }
 
 /**
+ * Marketplace nav row end (dual-tier):
+ * - Fox-orange count pill when blocking/review items exist (`attention`)
+ * - Single quiet 7px Kettu-blue dot when only routine updates are available (`updates`)
+ */
+export function MarketplaceSignalMark({ signal }: { signal: SidebarMarketplaceSignal }) {
+  const { t } = useTranslation('sidebar')
+  if (!signal) return null
+  if (signal.kind === 'attention') {
+    const label = t('nav.marketplaceAttention', { count: signal.count })
+    return (
+      <>
+        <span className="kettu-overview-badge__pill" title={label} aria-label={label}>
+          {formatBadgeCount(signal.count)}
+        </span>
+        <span aria-hidden className="kettu-overview-badge__dot" />
+      </>
+    )
+  }
+  const label = t('nav.marketplaceUpdates', { count: signal.count })
+  return <span className="kettu-market-signal__dot" title={label} aria-label={label} />
+}
+
+/**
  * 侧边栏条目右侧实时运行状态标记：脉冲圆点 + 实时运行计数。
  * 在折叠窄轨（data-rail）导航行上自动收拢为右上角 6px 脉冲运行圆点。
  */
@@ -49,28 +73,21 @@ export function SidebarRunningPill({
   count,
   label,
   railDot = false,
-  tone = 'accent',
   className,
 }: {
   count: number
   label: string
   railDot?: boolean
-  tone?: 'accent' | 'subtle'
   className?: string
 }) {
   if (count <= 0) return null
   return (
     <>
       <span
-        className={cn(
-          'kettu-nav-running',
-          tone === 'subtle' && 'kettu-nav-running--subtle',
-          className,
-        )}
+        className={cn('kettu-nav-running', className)}
         title={label}
         aria-label={label}
         data-running-count={count}
-        data-tone={tone}
       >
         <span aria-hidden className="kettu-nav-running__dot" />
         <span className="kettu-nav-running__count">{formatBadgeCount(count)}</span>
@@ -128,6 +145,48 @@ export function RoutineSignalMark({
       )}
     </span>
   )
+}
+
+/** Remote Desktop nav row end: agent nine-dot matrix > live green dot > paused hollow ring. */
+export function RemoteDesktopSignalMark({
+  liveCount,
+  pausedCount,
+  agentCount,
+}: {
+  liveCount: number
+  pausedCount: number
+  agentCount: number
+}) {
+  const { t } = useTranslation('remoteDesktop')
+  const total = liveCount + pausedCount
+  if (agentCount > 0) {
+    const label = t('hub.nav.agentActive', { count: agentCount })
+    return (
+      <span className="k-rd-nav-signal" title={label} aria-label={label}>
+        <TurnDots phase="working" />
+        <span>{Math.max(total, agentCount)}</span>
+      </span>
+    )
+  }
+  if (liveCount > 0) {
+    const label = t('hub.nav.liveCount', { count: liveCount })
+    return (
+      <span className="k-rd-nav-signal" title={label} aria-label={label}>
+        <span aria-hidden className="size-1.5 rounded-full bg-success" />
+        <span>{total}</span>
+      </span>
+    )
+  }
+  if (pausedCount > 0) {
+    const label = t('hub.nav.pausedCount', { count: pausedCount })
+    return (
+      <span className="k-rd-nav-signal" title={label} aria-label={label}>
+        <span aria-hidden className="size-1.5 rounded-full ring-[1.5px] ring-success" />
+        <span>{pausedCount}</span>
+      </span>
+    )
+  }
+  return null
 }
 
 const ROW_END = 'ml-auto shrink-0 text-[12px] font-normal text-(--faint) tabular-nums'

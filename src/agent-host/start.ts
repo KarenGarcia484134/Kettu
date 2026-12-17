@@ -9,12 +9,14 @@ import { setLogLevel, setVerboseRecords, writeLog } from '@shared/log/process-lo
 import { ARTIFACT_ID } from '@shared/artifacts'
 import type { AttachmentGrant } from '@shared/attachments'
 import { parseSessionBrowserTabs, type SessionBrowserTab } from '@shared/browser'
+import { isControlOutcome } from '@shared/control'
 import type { HostToMain, MainToHost } from '@shared/host-control'
 import type { AgentToPluginHost } from '@shared/plugin-host'
 import { isProtocolBridgeFailureCode } from '@shared/protocol-bridge'
 import type { ControlChannel, PortChannel } from '@shared/port-channel'
 import type { FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
+import { configureAgyWorker } from './acp/agy-worker-client'
 import type { ProtocolBridgeAnswer } from './bridge'
 import { createGitService } from './git'
 import { AgentHost } from './host'
@@ -74,6 +76,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       writeLog('warn', 'host', 'host:init arrived twice; ignored')
       return
     }
+    configureAgyWorker(message.agyWorkerPath ?? null)
     host = AgentHost.start({
       userDataPath: message.userDataPath,
       appVersion: message.appVersion,
@@ -94,6 +97,9 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       canResolveSystemProxy: message.canResolveSystemProxy === true,
       hasMainBrowser: message.hasMainBrowser === true,
       isDesktopApp: message.isDesktopApp === true,
+      ...(typeof message.liveActivityEnabled === 'boolean'
+        ? { liveActivityEnabled: message.liveActivityEnabled }
+        : {}),
       send,
       onCreated: (created) => {
         createdHost = created
@@ -539,6 +545,11 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withHost((h) => h.browserHandedBack(message.sessionId, message.durationMs))
         }
         break
+      case 'host:browser-ask-answered':
+        if (typeof message.sessionId === 'string' && isControlOutcome(message.outcome)) {
+          withHost((h) => h.browserAskAnswered(message.sessionId, message.outcome))
+        }
+        break
       case 'host:browser-tabs': {
         const tabs = parseSessionBrowserTabs(message.tabs)
         if (typeof message.sessionId === 'string' && message.sessionId.length > 0 && tabs) {
@@ -615,6 +626,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       case 'host:window-pace':
         if (Number.isSafeInteger(message.windowId) && typeof message.paceMs === 'number') {
           withHost((h) => h.setWindowPace(message.windowId, message.paceMs))
+        }
+        break
+      case 'host:live-activity-enabled':
+        if (typeof message.enabled === 'boolean') {
+          const { enabled } = message
+          withHost((h) => h.setLiveActivityEnabled(enabled))
         }
         break
       case 'host:shutdown':

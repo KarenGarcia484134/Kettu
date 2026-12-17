@@ -5,6 +5,12 @@
 import { randomBytes } from 'node:crypto'
 import type { Locale } from '@shared/locale'
 import { PLUGIN_API_VERSIONS } from '@shared/plugins'
+import {
+  cryptoHmacSha256,
+  cryptoSha256,
+  encodingBase64Decode,
+  encodingBase64Encode,
+} from '../../plugin-host/host-functions'
 import type { PluginApiCall } from './call'
 import { relayCall, type PluginChannels } from './channels'
 import type { PluginFiles } from './files'
@@ -70,7 +76,7 @@ export interface PluginApiDeps {
   transport?: HttpTransport
   customOrigins?: (pluginId: string) => readonly string[]
   customTransport?: HttpTransport
-  /** Where `network.download` keeps what it fetched, until `bots.inbound` takes it. */
+  /** Where `network.download` keeps what it fetched, until `bots.inbound` or `remote.inbox.send` takes it. */
   files?: PluginFiles
   binaryTransport?: BinaryHttpTransport
   customBinaryTransport?: BinaryHttpTransport
@@ -134,6 +140,10 @@ export function createPluginApi(deps: PluginApiDeps): Readonly<Record<string, Pl
     'app.locale': { permission: null, run: () => deps.locale() },
     'app.colorMode': { permission: null, run: () => deps.colorMode() },
     'random.bytes': { permission: null, run: (_, args) => randomHex(args) },
+    'crypto.sha256': { permission: null, run: (_, [input]) => cryptoSha256(input) },
+    'crypto.hmacSha256': { permission: null, run: (_, [input]) => cryptoHmacSha256(input) },
+    'encoding.base64Encode': { permission: null, run: (_, [input]) => encodingBase64Encode(input) },
+    'encoding.base64Decode': { permission: null, run: (_, [input]) => encodingBase64Decode(input) },
     'network.fetch': networkFetch(deps.transport ?? httpsTransport, {
       customOrigins: deps.customOrigins,
       customTransport: deps.customTransport,
@@ -151,7 +161,7 @@ export function createPluginApi(deps: PluginApiDeps): Readonly<Record<string, Pl
     ...sessionCalls(deps.sessions),
     ...botCalls,
     ...connectorCalls,
-    ...remoteCalls(deps.remote),
+    ...remoteCalls(deps.remote, deps.files),
     ...usageCalls(deps.usage),
   })
 }

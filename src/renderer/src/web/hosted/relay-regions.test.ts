@@ -4,9 +4,10 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HostLink, LinkState } from '@shared/remote/link'
+import { decodeRelayBytes, encodeRelayBytes, importRelayKey } from '@shared/remote/relay'
 import { REGIONS_CHANNEL_FEATURE, REGION_KEYS } from '@shared/remote/relay-regions'
 import vectors from '@shared/remote/relay-vectors.json'
-import type { HostedAccount } from './account'
+import { HostedAccount, type AccountEnv } from './account'
 import { HostedRelay, RELAY_PREFERENCE_STORAGE_KEY } from './relay-regions'
 
 const MAIN = vectors.regions.main
@@ -87,6 +88,8 @@ function mockNetwork(
     pingDelays?: Record<string, number>
     features?: string[]
     relayToken?: string
+    relayTokenGroups?: unknown
+    signedRegions?: unknown
   } = {},
 ) {
   const pinged: string[] = []
@@ -108,7 +111,7 @@ function mockNetwork(
     }
     if (pathname === '/v1/regions') {
       regionFetches++
-      return new Response(JSON.stringify(vectors.regions.signed), {
+      return new Response(JSON.stringify(options.signedRegions ?? vectors.regions.signed), {
         status: 200,
         headers: { 'content-type': 'application/json', etag: '"42"' },
       })
@@ -124,6 +127,9 @@ function mockNetwork(
         JSON.stringify({
           token: options.relayToken ?? 'relay-token',
           expiresAt: Date.now() + 3_600_000,
+          ...(options.relayTokenGroups !== undefined
+            ? { relayGroups: options.relayTokenGroups }
+            : {}),
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       )
@@ -270,5 +276,278 @@ describe('HostedRelay preference persistence, routing, and relay.own handling', 
       type: 'relay.prefer',
       regions: ['main'],
     })
+  })
+
+  it('supports multi-relay owns, policy priority ordering, and token: null isolation', async () => {
+    const OWN_TWO = 'https://own-2.example.com'
+    const { pinged } = mockNetwork()
+    const storage = memoryStorage()
+    const relay = new HostedRelay(fakeAccount, MAIN, 'https://account.test', KEYS, storage)
+
+    expect(await relay.token()).toBe('relay-token')
+    await relay.refreshSpeeds()
+
+    const { link, connect, emit } = fakeLink()
+    relay.attach(link, { id: 'host-2', urls: [MAIN, HK] })
+    connect()
+
+    emit({
+      type: 'relay.regions',
+      list: vectors.regions.signed,
+      regions: [
+        { id: 'main', rtt: 150 },
+        { id: 'hk-1', rtt: 20 },
+      ],
+    })
+    await expect
+      .poll(() => relay.devices.ranked('host-2')?.map((r) => r.id))
+      .toEqual(['hk-1', 'main'])
+
+    emit({
+      type: 'relay.own',
+      own: { url: OWN_DOMAIN, rtt: 30 },
+      owns: [
+        { id: 'home', name: 'Home VPS', url: OWN_DOMAIN, rtt: 30 },
+        { id: 'ip-only', url: OWN_IP, pin: PIN, rtt: 5 },
+        { id: 'backup', name: 'Backup VPS', url: OWN_TWO, rtt: 50 },
+      ],
+      groups: ['community'],
+      policy: { mode: 'priority', order: [`own:${OWN_TWO}`, 'community', `own:${OWN_DOMAIN}`] },
+    })
+    await expect.poll(() => pinged.includes(OWN_TWO)).toBe(true)
+
+    const snap = relay.snapshot(OWN_TWO)
+    expect(snap.own).toEqual([
+      { id: 'home', name: 'Home VPS', origin: OWN_DOMAIN, rtt: expect.any(Number), inUse: false },
+      { id: 'backup', name: 'Backup VPS', origin: OWN_TWO, rtt: expect.any(Number), inUse: true },
+    ])
+
+    // Priority policy puts OWN_TWO first, then community cloud regions, then OWN_DOMAIN — all own endpoints keep token: null.
+    expect(relay.endpoints('host-2', [MAIN, HK])).toEqual([
+      { url: OWN_TWO, token: null },
+      { url: HK },
+      { url: MAIN },
+      { url: OWN_DOMAIN, token: null },
+    ])
+  })
+
+  it('falls back to verified domain-based active official regions on cold start when ranked is empty', async () => {
+    const OFFICIAL_DOMAIN = 'https://sg-official.relay.kettu.sh'
+    const OFFICIAL_IP = 'https://203.0.113.8:7443'
+    const key = await importRelayKey(decodeRelayBytes(vectors.regions.key.seed)!)
+    const payload = encodeRelayBytes(
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 1,
+          serial: vectors.regions.list.serial + 1,
+          issuedAt: 1763300000000,
+          place: { country: 'SG', asn: 13335 },
+          regions: [
+            {
+              id: 'sg-off',
+              name: 'Singapore Official',
+              url: OFFICIAL_DOMAIN,
+              group: 'official',
+              state: 'active',
+            },
+            {
+              id: 'sh-off-ip',
+              name: 'Shanghai Official IP',
+              url: OFFICIAL_IP,
+              pin: PIN,
+              group: 'official',
+              state: 'active',
+            },
+            {
+              id: 'hk-1',
+              name: 'Hong Kong',
+              url: HK,
+              group: 'community',
+              state: 'active',
+            },
+            {
+              id: 'main',
+              name: 'Global',
+              url: MAIN,
+              state: 'active',
+            },
+          ],
+          stun: [],
+        }),
+      ),
+    )
+    const sig = encodeRelayBytes(
+      await key.sign(new TextEncoder().encode(`${vectors.regions.context}${payload}`)),
+    )
+    const signedRegions = { key: vectors.regions.key.id, payload, signature: sig }
+
+    mockNetwork({ signedRegions })
+    const relay = new HostedRelay(fakeAccount, MAIN, 'https://account.test', KEYS, memoryStorage())
+    expect(await relay.token()).toBe('relay-token')
+    await relay.refreshSpeeds()
+    expect(relay.source.list).not.toBeNull()
+
+    // Official-only host on cold start (no relay.regions received yet, named has only MAIN or empty):
+    // must pick verified domain-based official region, exclude pinned bare-IP, and exclude community/MAIN.
+    const offLink = fakeLink()
+    relay.attach(offLink.link, {
+      id: 'host-official-cold',
+      urls: [],
+      groups: ['official'],
+      policy: { mode: 'priority', order: ['official'] },
+    })
+    expect(relay.devices.ranked('host-official-cold')).toBeNull()
+    expect(relay.endpoints('host-official-cold', [MAIN])).toEqual([{ url: OFFICIAL_DOMAIN }])
+    expect(relay.endpoints('host-official-cold', [])).toEqual([{ url: OFFICIAL_DOMAIN }])
+
+    // Hybrid official + community host on cold start includes domain official first (priority) then community + MAIN.
+    const hybridLink = fakeLink()
+    relay.attach(hybridLink.link, {
+      id: 'host-hybrid-cold',
+      urls: [MAIN],
+      groups: ['official', 'community'],
+      policy: { mode: 'priority', order: ['official', 'community'] },
+    })
+    expect(relay.endpoints('host-hybrid-cold', [MAIN])).toEqual([
+      { url: OFFICIAL_DOMAIN },
+      { url: HK },
+      { url: MAIN },
+    ])
+  })
+
+  it('propagates relayGroups from /api/v1/relay/token response and kr1 g claim back to HostedAccount', async () => {
+    const kr1ProPayload = encodeRelayBytes(
+      new TextEncoder().encode(
+        JSON.stringify({ k: 'k1', a: 'acct_1', g: ['official', 'community'] }),
+      ),
+    )
+    const kr1ProToken = `kr1.${kr1ProPayload}.sig`
+
+    let storedRecord: unknown = {
+      refreshToken: 'r1',
+      profile: { id: 'acct_1', email: 'pro@example.com', name: 'Pro', avatarUrl: null },
+      subscription: 'active',
+      plan: null,
+      usage: null,
+    }
+    const env: AccountEnv = {
+      api: {
+        exchangeCode: vi.fn(),
+        refresh: vi.fn(async () => ({
+          accessToken: 'access-1',
+          refreshToken: 'r2',
+          accessExpiresAt: Date.now() + 3_600_000,
+        })),
+        revoke: vi.fn(async () => {}),
+        me: vi.fn(),
+      },
+      record: {
+        get: async () => storedRecord,
+        put: async (value) => {
+          storedRecord = structuredClone(value)
+        },
+        remove: async () => {
+          storedRecord = undefined
+        },
+      },
+      session: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      lock: (work) => work(),
+      page: {
+        origin: 'https://app.kettu.sh',
+        pathname: '/',
+        href: 'https://app.kettu.sh/',
+        assign: () => {},
+      },
+      broadcast: () => {},
+      changed: () => {},
+    }
+    const account = new HostedAccount({
+      accountUrl: 'https://account.test',
+      client: { name: 'Safari', os: 'iPhone', version: '1.0.0' },
+      locale: () => 'en',
+      env,
+    })
+    await account.load()
+    const before = account.status()
+    expect(before.state === 'signed-in' ? before.relayGroups : null).toBeUndefined()
+
+    const emitted: ReturnType<HostedAccount['status']>[] = []
+    account.onChanged((status) => emitted.push(status))
+
+    mockNetwork({ relayToken: kr1ProToken, relayTokenGroups: [] })
+    const relay = new HostedRelay(account, MAIN, 'https://account.test', KEYS, memoryStorage())
+    expect(await relay.token()).toBe(kr1ProToken)
+    expect(account.status()).toMatchObject({
+      state: 'signed-in',
+      relayGroups: ['official', 'community'],
+    })
+    expect(emitted.at(-1)).toMatchObject({
+      state: 'signed-in',
+      relayGroups: ['official', 'community'],
+    })
+
+    // Also propagates explicit response body relayGroups for non-kr1 tokens.
+    const updateRelayGroups = vi.fn(async () => {})
+    const freeAccount = {
+      accountId: 'acct_free',
+      accessToken: async () => 'access-free',
+      updateRelayGroups,
+    } as unknown as HostedAccount
+    mockNetwork({ relayToken: 'opaque-token', relayTokenGroups: ['community'] })
+    const freeRelay = new HostedRelay(
+      freeAccount,
+      MAIN,
+      'https://account.test',
+      KEYS,
+      memoryStorage(),
+    )
+    expect(await freeRelay.token()).toBe('opaque-token')
+    expect(updateRelayGroups).toHaveBeenCalledWith(['community'])
+
+    // Discards token and skips propagation if account signed out while relayToken() was in flight.
+    let activeAccountId: string | null = 'acct_race'
+    const racedUpdate = vi.fn(async () => {})
+    const racedAccount = {
+      get accountId() {
+        return activeAccountId
+      },
+      accessToken: async () => 'access-race',
+      updateRelayGroups: racedUpdate,
+    } as unknown as HostedAccount
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const { pathname } = new URL(String(input))
+      if (pathname === '/v1') {
+        return new Response(
+          JSON.stringify({
+            relay: 'kettu',
+            protocol: 1,
+            regions: [],
+            features: ['regions', 'relay-tokens'],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (pathname === '/api/v1/relay/token') {
+        activeAccountId = null
+        return new Response(
+          JSON.stringify({
+            token: kr1ProToken,
+            expiresAt: Date.now() + 3_600_000,
+            relayGroups: ['official', 'community'],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(null, { status: 404 })
+    }) as unknown as typeof fetch
+    const racedRelay = new HostedRelay(
+      racedAccount,
+      MAIN,
+      'https://account.test',
+      KEYS,
+      memoryStorage(),
+    )
+    expect(await racedRelay.token()).toBeNull()
+    expect(racedUpdate).not.toHaveBeenCalled()
   })
 })

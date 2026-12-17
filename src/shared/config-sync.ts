@@ -2,6 +2,8 @@
 // 新机可执行资产审批门禁、本地回滚快照、可插拔存储后端以及在线对端热推通知接口。
 
 import { sha256 } from '@noble/hashes/sha2.js'
+import type { HarnessId } from './agents'
+import type { BotAvatar, BotLimits, BotSyncMode } from './bots'
 
 /** 默认与可选配置同步域的稳定枚举顺序（与 cloud#299 及 relay#38 全 13 域严格对齐）。 */
 export const CONFIG_SYNC_DOMAINS = [
@@ -594,6 +596,49 @@ export interface ConfigSyncResolveConflictInput {
   strategy: ConfigSyncConflictStrategy
 }
 
+/**
+ * Summary of a Bot persona backed up in E2EE config sync that lives on another Home Host
+ * (not auto-instantiated locally). Used to show offline availability and explicit local takeover.
+ */
+export interface SyncedRemoteBotBackup {
+  id: string
+  name: string
+  handle: string
+  description: string
+  avatar: Exclude<BotAvatar, { kind: 'image' }>
+  agentId: HarnessId
+  model: string | null
+  effort: string | null
+  syncMode: BotSyncMode
+  homeHostId: string | null
+  homeHostName: string | null
+  homeDeviceId: string | null
+  homeClaimedAt?: number
+  updatedAt: number
+}
+
+/**
+ * Optional fallback persona snapshot passed by the renderer when taking over an offline
+ * single-host Bot whose Home Host is away and cloud sync has not yet cached its backup.
+ */
+export interface ConfigSyncBotTakeoverFallback {
+  name: string
+  handle: string
+  description: string
+  avatar: Exclude<BotAvatar, { kind: 'image' }>
+  agentId: HarnessId
+  model: string | null
+  effort: string | null
+  roleMarkdown: string
+  limits?: BotLimits
+}
+
+/** Result returned after explicitly taking over a Bot onto the current host. */
+export interface ConfigSyncTakeoverBotResult {
+  botId: string
+  state: ConfigSyncState
+}
+
 /** 面向渲染层的配置 E2EE 云同步完整状态快照。 */
 export interface ConfigSyncState {
   enabled: boolean
@@ -611,6 +656,13 @@ export interface ConfigSyncState {
   quotaBytes: number | null
   coreDomains: Record<ConfigSyncCoreDomain, boolean>
   optionalDomains: SyncOptionalDomains
+  /**
+   * When true, Bot personas from other devices are backed up in the vault only and never
+   * auto-instantiated locally (even for `replica` Bots) until explicitly taken over.
+   */
+  botPersonasBackupOnly?: boolean
+  /** Deferred Bot personas owned by other hosts cached in the local sync state. */
+  remoteBotBackups?: SyncedRemoteBotBackup[]
   backendId: string
   availableBackends: ConfigSyncBackendOption[]
   relayPushEnabled: boolean
@@ -639,6 +691,11 @@ export interface ConfigSyncApi {
   getRecoveryCode(): Promise<ConfigSyncRecoveryCodeResult>
   setEnabled(enabled: boolean): Promise<ConfigSyncState>
   setDomainEnabled(domain: ConfigSyncDomainKey, enabled: boolean): Promise<ConfigSyncState>
+  setBotPersonasBackupOnly(backupOnly: boolean): Promise<ConfigSyncState>
+  takeoverBot(
+    botId: string,
+    fallback?: ConfigSyncBotTakeoverFallback,
+  ): Promise<ConfigSyncTakeoverBotResult>
   setRelayPushEnabled(enabled: boolean): Promise<ConfigSyncState>
   setAutoTrustKeyHandoff(enabled: boolean): Promise<ConfigSyncState>
   setRequireExecutableGate(enabled: boolean): Promise<ConfigSyncState>
@@ -654,8 +711,31 @@ export interface ConfigSyncApi {
 /** 官方默认云端密文存储后端 ID。 */
 export const OFFICIAL_SYNC_BACKEND_ID = 'kettu-cloud'
 
-/** 自建 Relay 零知识密文存储后端 ID。 */
+/** Legacy single self-hosted relay sync backend ID (resolves to `'default'` or first enabled sync-capable relay). */
 export const OWN_RELAY_SYNC_BACKEND_ID = 'own-relay'
+
+/** Prefix for per-entry self-hosted relay sync backend IDs (`own-relay:<id>`). */
+export const OWN_RELAY_SYNC_BACKEND_PREFIX = 'own-relay:'
+
+/** Builds the sync backend ID for a specific self-hosted relay entry. */
+export function ownRelaySyncBackendId(relayId: string): string {
+  return `${OWN_RELAY_SYNC_BACKEND_PREFIX}${relayId}`
+}
+
+/** Extracts the self-hosted relay entry ID from a sync backend ID, or null if not an own-relay backend. */
+export function parseOwnRelaySyncBackendId(backendId: string): string | null {
+  if (backendId === OWN_RELAY_SYNC_BACKEND_ID) return 'default'
+  if (backendId.startsWith(OWN_RELAY_SYNC_BACKEND_PREFIX)) {
+    const id = backendId.slice(OWN_RELAY_SYNC_BACKEND_PREFIX.length)
+    return id.length > 0 ? id : null
+  }
+  return null
+}
+
+/** True when `backendId` targets any self-hosted relay sync backend (`own-relay` or `own-relay:<id>`). */
+export function isOwnRelaySyncBackendId(backendId: string): boolean {
+  return parseOwnRelaySyncBackendId(backendId) !== null
+}
 
 /** 云同步设置页三种视图形态：开启态 / 首次引导态 / 未登录（需登录或选后端）引导态。 */
 export type SyncPageMode = 'active' | 'onboarding' | 'free'
@@ -683,21 +763,22 @@ export function isUsingPluginSyncBackend(state: ConfigSyncState | null): boolean
   if (!state) return false
   return (
     state.backendId !== OFFICIAL_SYNC_BACKEND_ID &&
-    state.backendId !== OWN_RELAY_SYNC_BACKEND_ID &&
+    !isOwnRelaySyncBackendId(state.backendId) &&
     state.availableBackends.some((item) => item.id === state.backendId && item.kind === 'plugin')
   )
 }
 
-/** 判断当前是否正在使用可用的自建 Relay 密文同步后端。 */
+/** Returns whether an available self-hosted relay sync backend (`'own-relay'` or `'own-relay:<id>'`) is active. */
 export function isUsingOwnRelaySyncBackend(state: ConfigSyncState | null): boolean {
-  if (!state) return false
-  return (
-    state.backendId === OWN_RELAY_SYNC_BACKEND_ID &&
-    state.availableBackends.some(
-      (item) =>
-        item.id === OWN_RELAY_SYNC_BACKEND_ID && item.kind === 'own-relay' && !item.disabled,
-    )
+  if (!state || !isOwnRelaySyncBackendId(state.backendId)) return false
+  const exact = state.availableBackends.find(
+    (item) => item.id === state.backendId && item.kind === 'own-relay' && !item.disabled,
   )
+  if (exact) return true
+  if (state.backendId === OWN_RELAY_SYNC_BACKEND_ID) {
+    return state.availableBackends.some((item) => item.kind === 'own-relay' && !item.disabled)
+  }
+  return false
 }
 
 /** 列出当前已安装的第三方同步存储后端插件选项。 */
@@ -761,15 +842,19 @@ export function buildSyncBackendOptions(
         label: labels.officialOption,
       }
     }
-    if (backend.id === OWN_RELAY_SYNC_BACKEND_ID) {
+    if (backend.kind === 'own-relay' || isOwnRelaySyncBackendId(backend.id)) {
       const reasonHint =
         backend.disabled && backend.unavailableReason
           ? labels.ownRelayUnavailableHints?.[backend.unavailableReason]?.trim()
           : undefined
       const hint = reasonHint || backend.description?.trim()
+      const label =
+        backend.id === OWN_RELAY_SYNC_BACKEND_ID
+          ? (labels.ownRelayOption ?? backend.name)
+          : backend.name
       return {
         value: backend.id,
-        label: labels.ownRelayOption ?? backend.name,
+        label,
         ...(hint ? { hint } : {}),
         ...(backend.disabled ? { disabled: true } : {}),
       }

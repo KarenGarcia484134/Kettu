@@ -3,6 +3,184 @@
 import type { BusySession, BusyTerminal } from './host-control'
 import type { Locale } from './locale'
 
+export const UPDATE_CHANNELS = ['stable', 'beta'] as const
+export type UpdateChannel = (typeof UPDATE_CHANNELS)[number]
+
+export const BETA_GATE_STATUSES = [
+  'testing',
+  'blocked',
+  'abandoned',
+  'rolling_out',
+  'paused',
+  'full',
+  'rolled_back',
+] as const
+export type BetaGateStatus = (typeof BETA_GATE_STATUSES)[number]
+
+export const BETA_VERDICTS = ['approve', 'block'] as const
+export type BetaVerdict = (typeof BETA_VERDICTS)[number]
+
+export const BETA_SETTLEMENT_STATUSES = ['pending', 'settled'] as const
+export type BetaSettlementStatus = (typeof BETA_SETTLEMENT_STATUSES)[number]
+
+export interface BetaVerificationSummary {
+  approves: number
+  blocks: number
+  totalVoters: number
+  approvalRate: number
+  minVoters: number
+  minApprovalRate: number
+  gateMet: boolean
+}
+
+export interface BetaVerificationRewards {
+  approveAccuratePoints: number
+  blockAccuratePoints: number
+  wrongConsolationPoints: number
+  settleObserveHours: number
+}
+
+export interface BetaVerificationMyVote {
+  verdict: BetaVerdict
+  reason: string | null
+  reportId: string | null
+  activeMinutes: number
+  updatedAt: string
+  settlementStatus: BetaSettlementStatus
+  settledPoints: number | null
+}
+
+export interface BetaVerificationStatus {
+  version: string
+  isActiveBeta: boolean
+  gateStatus: BetaGateStatus | null
+  minActiveMinutes: number
+  summary: BetaVerificationSummary
+  rewards: BetaVerificationRewards
+  myVote: BetaVerificationMyVote | null
+}
+
+export interface BetaVoteInput {
+  version: string
+  verdict: BetaVerdict
+  os: string
+  arch: string
+  activeMinutes: number
+  reason?: string | null
+  reportId?: string | null
+}
+
+/** Renderer IPC input for submitting or changing a beta verification vote. */
+export interface BetaVoteRequest {
+  verdict: BetaVerdict
+  reason?: string | null
+  attachReport?: boolean
+}
+
+/** Main-process beta verification state broadcast to renderers. */
+export interface BetaVerificationSnapshot {
+  version: string
+  activeMinutes: number
+  dismissedPrompt: boolean
+  signedIn: boolean
+  cloudEnabled: boolean
+  status: BetaVerificationStatus | null
+  error?: string
+}
+
+/** Maximum reason length accepted when reporting an issue on a beta build. */
+export const BETA_VOTE_REASON_MAX = 2_000
+
+/** Stable error code emitted across IPC when beta voting is closed or the release is settled. */
+export const BETA_VOTING_CLOSED_ERROR_CODE = 'beta_voting_closed'
+
+const BETA_VOTING_CLOSED_CODES: ReadonlySet<string> = new Set([
+  BETA_VOTING_CLOSED_ERROR_CODE,
+  'beta_closed',
+  'voting_closed',
+  'beta_settled',
+  'beta_not_active',
+  'beta_inactive',
+  'not_active_beta',
+  'version_not_active',
+  'release_settled',
+  'not_in_testing',
+  'release_not_found',
+])
+
+const BETA_VOTING_CLOSED_MESSAGE_RE =
+  /voting\s+is\s+closed|beta\s+version\s+is\s+settled|no\s+longer\s+in\s+testing|not\s+an?\s+active\s+beta|beta\s+verification\s+is\s+closed/i
+
+export function isBetaVerdict(value: unknown): value is BetaVerdict {
+  return value === 'approve' || value === 'block'
+}
+
+export function isBetaGateStatus(value: unknown): value is BetaGateStatus {
+  return (BETA_GATE_STATUSES as readonly unknown[]).includes(value)
+}
+
+export function isBetaSettlementStatus(value: unknown): value is BetaSettlementStatus {
+  return value === 'pending' || value === 'settled'
+}
+
+/** Whether voting is currently open for a beta build (active beta still in the `testing` gate). */
+export function isBetaVotingOpen(status: BetaVerificationStatus | null | undefined): boolean {
+  if (!status || !status.isActiveBeta) return false
+  return status.gateStatus === 'testing'
+}
+
+/** Whether a vote submission failure indicates that voting for this beta version has closed. */
+export function isBetaVotingClosedError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const rec = error as { code?: unknown; status?: unknown }
+    if (typeof rec.code === 'string' && BETA_VOTING_CLOSED_CODES.has(rec.code)) {
+      return true
+    }
+    if (rec.status === 404 || rec.status === 409 || rec.status === 410) {
+      return true
+    }
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' && error !== null && 'message' in error
+        ? String((error as { message: unknown }).message)
+        : typeof error === 'string'
+          ? error
+          : ''
+  const trimmed = message.trim()
+  if (!trimmed) return false
+  if (trimmed === BETA_VOTING_CLOSED_ERROR_CODE || BETA_VOTING_CLOSED_CODES.has(trimmed)) {
+    return true
+  }
+  return BETA_VOTING_CLOSED_MESSAGE_RE.test(trimmed)
+}
+
+/** Whether the quiet bottom-left beta confirmation card is eligible to appear. */
+export function isBetaPromptEligible(snapshot: BetaVerificationSnapshot | null): boolean {
+  if (!snapshot) return false
+  if (!snapshot.cloudEnabled || !snapshot.signedIn) return false
+  if (snapshot.dismissedPrompt) return false
+  const status = snapshot.status
+  if (!isBetaVotingOpen(status)) return false
+  if (status!.myVote !== null) return false
+  return snapshot.activeMinutes >= status!.minActiveMinutes
+}
+
+/** Formats a summary's approval rate as an integer percentage (0-100), handling 0..1 or 0..100 inputs. */
+export function betaApprovalPercent(summary: BetaVerificationSummary): number {
+  const total = summary.totalVoters > 0 ? summary.totalVoters : summary.approves + summary.blocks
+  if (total === 0) return 100
+  const rate = summary.approvalRate
+  if (Number.isFinite(rate) && rate >= 0) {
+    if (rate > 1 || summary.minApprovalRate > 1) {
+      return Math.max(0, Math.min(100, Math.round(rate)))
+    }
+    return Math.max(0, Math.min(100, Math.round(rate * 100)))
+  }
+  return Math.max(0, Math.min(100, Math.round((summary.approves / total) * 100)))
+}
+
 export type UpdateState =
   | { kind: 'off'; reason: 'development' | 'unsupported' }
   | { kind: 'idle'; checkedAt: number | null } // up to date, or not checked yet
@@ -176,6 +354,8 @@ export interface UpdateStatus {
   hostConfirmation?: UpdateHostConfirmation | null
   /** Present when an update or restart operation ended in cancellation or failure. */
   outcome?: UpdateOutcome | null
+  /** Active update channel (`'stable'` or `'beta'`); absent from older hosts. */
+  channel?: UpdateChannel
   /** Download progress percentage (0-100) while downloading, null otherwise. */
   progress?: number | null
 }
@@ -370,4 +550,148 @@ export function releaseApiUrl(version: string): string {
 
 export function releaseIssueUrl(number: number | string): string {
   return `https://github.com/KettuAI/Kettu/issues/${number}`
+}
+
+/** Where the in-app release notes modal was opened from, controlling header badges and footer CTAs. */
+export type ReleaseNotesContext = 'updated' | 'pending' | 'about'
+
+/**
+ * Returns whether closing the in-app release notes modal should mark the post-update sidebar
+ * notice as read and dismiss it. Only `'updated'` sessions for the currently running updated
+ * version auto-dismiss the notice; Settings > About and pending-update previews stay untouched.
+ */
+export function shouldDismissUpdatedNoticeOnReleaseNotesClose(
+  target: { version: string; context: ReleaseNotesContext } | null,
+  status: Pick<UpdateStatus, 'current' | 'updatedFrom'> | null,
+): boolean {
+  if (!target || target.context !== 'updated') return false
+  if (!status?.updatedFrom) return false
+  const targetVersion = normalizeReleaseVersion(target.version) ?? target.version.replace(/^v/i, '')
+  const currentVersion =
+    normalizeReleaseVersion(status.current) ?? status.current.replace(/^v/i, '')
+  return targetVersion === currentVersion
+}
+
+/**
+ * Whether the Settings > Updates page header should render its action bar (including the
+ * "Check for updates" button). Applies to both desktop and web clients whenever the connected
+ * host supports updates and its updater is not turned off.
+ */
+export function shouldShowUpdatesHeroActions(input: {
+  hasRemoteHosts: boolean
+  updatable: boolean | null
+  statusKind: UpdateState['kind'] | null
+}): boolean {
+  return input.hasRemoteHosts || (input.updatable !== false && input.statusKind !== 'off')
+}
+
+export interface AboutUpdatesSummaryInput {
+  isWeb: boolean
+  status: UpdateStatus | null
+  justChecked?: boolean
+  updatable?: boolean | null
+  githubOnly?: boolean
+  fleetAttentionCount?: number
+  fleetAvailableCount?: number
+  fleetLastCheckedAt?: number | null
+}
+
+export type AboutUpdatesSummary =
+  | { kind: 'attention'; count: number; showDot: true; highlight: true; checkedAt: null }
+  | { kind: 'available'; count: number; showDot: false; highlight: true; checkedAt: null }
+  | { kind: 'none'; showDot: false; highlight: false; checkedAt: null }
+  | { kind: 'notChecked'; showDot: false; highlight: false; checkedAt: null }
+  | { kind: 'checking'; showDot: false; highlight: false; checkedAt: null }
+  | { kind: 'downloading'; version: string; showDot: false; highlight: false; checkedAt: null }
+  | { kind: 'moving'; showDot: false; highlight: false; checkedAt: null }
+  | {
+      kind: 'failed' | 'moveFailed' | 'githubUnreachable'
+      showDot: true
+      highlight: true
+      checkedAt: null
+    }
+  | {
+      kind: 'offDevelopment' | 'offPackageManager'
+      showDot: false
+      highlight: false
+      checkedAt: null
+    }
+  | { kind: 'upToDate'; showDot: false; highlight: false; checkedAt: number | null }
+
+/**
+ * Derives the Settings > About update summary state so Web and Desktop only claim "up to date"
+ * after a check has actually succeeded (showing the last-checked timestamp when available),
+ * rather than falling back to "up to date" for unchecked idle, checking, error, or off states.
+ */
+export function deriveAboutUpdatesSummary(input: AboutUpdatesSummaryInput): AboutUpdatesSummary {
+  const attentionCount = !input.isWeb ? (input.fleetAttentionCount ?? 0) : 0
+  if (attentionCount > 0) {
+    return {
+      kind: 'attention',
+      count: attentionCount,
+      showDot: true,
+      highlight: true,
+      checkedAt: null,
+    }
+  }
+  const fleetAvailableCount = !input.isWeb ? (input.fleetAvailableCount ?? 0) : 0
+  if (fleetAvailableCount > 0) {
+    return {
+      kind: 'available',
+      count: fleetAvailableCount,
+      showDot: false,
+      highlight: true,
+      checkedAt: null,
+    }
+  }
+  if (input.updatable === false) {
+    return { kind: 'none', showDot: false, highlight: false, checkedAt: null }
+  }
+  const state = input.status?.state ?? null
+  if (!state) {
+    return { kind: 'notChecked', showDot: false, highlight: false, checkedAt: null }
+  }
+  switch (state.kind) {
+    case 'available':
+    case 'ready':
+      return { kind: 'available', count: 1, showDot: false, highlight: true, checkedAt: null }
+    case 'downloading':
+      return {
+        kind: 'downloading',
+        version: state.version,
+        showDot: false,
+        highlight: false,
+        checkedAt: null,
+      }
+    case 'moving':
+      return { kind: 'moving', showDot: false, highlight: false, checkedAt: null }
+    case 'checking':
+      return { kind: 'checking', showDot: false, highlight: false, checkedAt: null }
+    case 'error':
+      return {
+        kind: state.move
+          ? 'moveFailed'
+          : state.githubUnreachable && input.githubOnly
+            ? 'githubUnreachable'
+            : 'failed',
+        showDot: true,
+        highlight: true,
+        checkedAt: null,
+      }
+    case 'off':
+      return {
+        kind: state.reason === 'development' ? 'offDevelopment' : 'offPackageManager',
+        showDot: false,
+        highlight: false,
+        checkedAt: null,
+      }
+    case 'idle': {
+      const checkedAt =
+        state.checkedAt ?? (!input.isWeb ? (input.fleetLastCheckedAt ?? null) : null)
+      if (input.justChecked || checkedAt !== null) {
+        return { kind: 'upToDate', showDot: false, highlight: false, checkedAt }
+      }
+      return { kind: 'notChecked', showDot: false, highlight: false, checkedAt: null }
+    }
+  }
 }

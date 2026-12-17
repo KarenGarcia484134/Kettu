@@ -24,7 +24,7 @@ import type {
 } from '@shared/git'
 import type { GitEntry, ToolEntry, ToolKind } from '@shared/thread'
 import type { CommitContext } from './commit-context'
-import type { PullRequestContext } from './pull-request-context'
+import type { PullRequestContext, PullRequestContextOptions } from './pull-request-context'
 import type { RepositoryTarget } from './repositories'
 import type { StarCheck } from './star'
 
@@ -107,11 +107,11 @@ export interface GitServiceApi {
     options?: { message?: string; includeUntracked?: boolean },
   ): Promise<GitOperation>
   /** Applies a stash entry onto the working tree while keeping it on the stack. */
-  stashApply(projectPath: string, ref: string): Promise<GitOperation>
+  stashApply(projectPath: string, ref: string, oid?: string): Promise<GitOperation>
   /** Applies a stash entry and removes it from the stack on clean apply. */
-  stashPop(projectPath: string, ref: string): Promise<GitOperation>
+  stashPop(projectPath: string, ref: string, oid?: string): Promise<GitOperation>
   /** Permanently removes a stash entry from the stack. */
-  stashDrop(projectPath: string, ref: string): Promise<GitOperation>
+  stashDrop(projectPath: string, ref: string, oid?: string): Promise<GitOperation>
   createPullRequest(
     projectPath: string,
     draft: { title: string; body: string; base: string; draft: boolean },
@@ -127,7 +127,11 @@ export interface GitServiceApi {
    * What a pull request's title and description are written from: the commits and files of the
    * branch against `base`, the default branch's remote tracking ref while `base` is that branch.
    */
-  pullRequestContext(projectPath: string, base: string): Promise<PullRequestContext>
+  pullRequestContext(
+    projectPath: string,
+    base: string,
+    options?: PullRequestContextOptions,
+  ): Promise<PullRequestContext>
   incoming(projectPath: string, from: 'upstream' | 'base'): Promise<LogCommit[]>
   fileDiff(
     projectPath: string,

@@ -18,6 +18,12 @@ import {
   SquareLock02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import {
+  computeThumbGeometry,
+  hitTestSegments,
+  normalizeSegmentBounds,
+  type SegmentBound,
+} from '@shared/effort-geometry'
 import { EFFORT_STYLES, normalizeEffortStyle, type EffortStyle } from '@shared/settings'
 import {
   ContextMenu,
@@ -111,6 +117,7 @@ function useHorizontalScrub({
   trackRef,
   count,
   enabled,
+  measureSegments,
   onMove,
   onCommit,
   onHover,
@@ -118,6 +125,7 @@ function useHorizontalScrub({
   trackRef: RefObject<HTMLElement | null>
   count: number
   enabled: boolean
+  measureSegments?: () => readonly SegmentBound[]
   onMove: (sample: ScrubSample) => void
   onCommit: (sample: ScrubSample) => void
   onHover?: (sample: ScrubSample | null) => void
@@ -127,6 +135,19 @@ function useHorizontalScrub({
     startX: number
     active: boolean
   }>({ pointerId: null, startX: 0, active: false })
+
+  const sampleAt = useCallback(
+    (el: HTMLElement, clientX: number): ScrubSample => {
+      if (measureSegments) {
+        const segments = measureSegments()
+        if (segments.length === count && segments.length > 0) {
+          return hitTestSegments(segments, clientX)
+        }
+      }
+      return sampleTrack(el, count, clientX)
+    },
+    [measureSegments, count],
+  )
 
   const onPointerDown = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
@@ -140,7 +161,7 @@ function useHorizontalScrub({
     (e: ReactPointerEvent<HTMLElement>) => {
       const el = trackRef.current
       if (!el || count <= 0) return
-      const sample = sampleTrack(el, count, e.clientX)
+      const sample = sampleAt(el, e.clientX)
       onHover?.(sample)
       const st = dragState.current
       if (!enabled || st.pointerId !== e.pointerId) return
@@ -156,7 +177,7 @@ function useHorizontalScrub({
       }
       onMove(sample)
     },
-    [trackRef, count, enabled, onHover, onMove],
+    [trackRef, count, enabled, sampleAt, onHover, onMove],
   )
 
   const finishDrag = useCallback(
@@ -173,9 +194,9 @@ function useHorizontalScrub({
       } catch {
         // Ignore capture release errors on detached targets.
       }
-      onCommit(sampleTrack(el, count, e.clientX))
+      onCommit(sampleAt(el, e.clientX))
     },
-    [trackRef, count, onCommit],
+    [trackRef, sampleAt, onCommit],
   )
 
   const onPointerLeave = useCallback(() => {
@@ -384,6 +405,60 @@ interface VariantSharedProps {
   onRadioKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void
 }
 
+const MAX_COMPACT_WIDTH_CACHE = 64
+const compactWidthCache = new Map<string, number>()
+let effortThemeVersion = 0
+let effortInvalidationAttached = false
+
+function ensureEffortCacheInvalidation(): void {
+  if (effortInvalidationAttached || typeof document === 'undefined') return
+  effortInvalidationAttached = true
+  onThemeStyleChange(() => {
+    effortThemeVersion += 1
+    compactWidthCache.clear()
+  })
+  document.fonts?.addEventListener?.('loadingdone', () => {
+    compactWidthCache.clear()
+  })
+}
+
+function compactWidthCacheKey(label: string): string {
+  if (typeof document === 'undefined') return label
+  const root = document.documentElement
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  const fonts = typeof document.fonts !== 'undefined' ? document.fonts.status : ''
+  return [
+    root.dataset.textSize ?? '',
+    root.style.getPropertyValue('--zoom'),
+    root.hasAttribute('data-installed-theme') ? '1' : '0',
+    root.getAttribute('data-theme') ?? '',
+    root.getAttribute('data-font-ui') ?? '',
+    root.style.getPropertyValue('--user-ui-face'),
+    fonts,
+    String(dpr),
+    String(effortThemeVersion),
+    label,
+  ].join('|')
+}
+
+function readCachedCompactWidth(label: string): number | null {
+  if (!label) return null
+  ensureEffortCacheInvalidation()
+  return compactWidthCache.get(compactWidthCacheKey(label)) ?? null
+}
+
+function writeCachedCompactWidth(label: string, width: number): void {
+  if (!label || width <= 20) return
+  ensureEffortCacheInvalidation()
+  const key = compactWidthCacheKey(label)
+  compactWidthCache.delete(key)
+  compactWidthCache.set(key, width)
+  if (compactWidthCache.size > MAX_COMPACT_WIDTH_CACHE) {
+    const oldest = compactWidthCache.keys().next().value
+    if (oldest !== undefined) compactWidthCache.delete(oldest)
+  }
+}
+
 function MorphEffort({
   levels,
   activeIdx,
@@ -396,28 +471,172 @@ function MorphEffort({
   onRadioKeyDown,
 }: VariantSharedProps & { defaultExpanded: boolean }) {
   const n = levels.length
+  const activeLabel = levels[activeIdx]?.label ?? ''
   const capsuleRef = useRef<HTMLDivElement>(null)
   const compactRef = useRef<HTMLDivElement>(null)
+  const thumbRef = useRef<HTMLSpanElement>(null)
   const collapseTimerRef = useRef<number | null>(null)
+  const lastThumbIdxRef = useRef<number | null>(null)
+  const wasExpandedRef = useRef(false)
+  const activeIdxRef = useRef(activeIdx)
+  const lastThumbStyleRef = useRef<{ x: string; w: string; snap: boolean } | null>(null)
+  const lastTrackSizeRef = useRef<{ clientWidth: number; scrollWidth: number }>({
+    clientWidth: -1,
+    scrollWidth: -1,
+  })
   const [hovered, setHovered] = useState(false)
   const [focusedWithin, setFocusedWithin] = useState(false)
   const [touchExpanded, setTouchExpanded] = useState(false)
-  const [compactWidth, setCompactWidth] = useState<number | null>(null)
+  const [measuredCompact, setMeasuredCompact] = useState<{ label: string; width: number } | null>(
+    null,
+  )
+  const cachedCompactWidth = readCachedCompactWidth(activeLabel)
+  const compactWidth =
+    cachedCompactWidth ?? (measuredCompact?.label === activeLabel ? measuredCompact.width : null)
 
   const expanded = defaultExpanded || hovered || focusedWithin || touchExpanded
+
+  const measureClientSegments = useCallback((): SegmentBound[] => {
+    const full = groupRef.current
+    if (!full) return []
+    const btns = full.querySelectorAll<HTMLButtonElement>('[data-ef-idx]')
+    const out: SegmentBound[] = []
+    for (const btn of btns) {
+      const rect = btn.getBoundingClientRect()
+      out.push({ left: rect.left, width: rect.width })
+    }
+    return out
+  }, [groupRef])
+
+  const syncThumb = useCallback(
+    (idx: number, snap: boolean) => {
+      const full = groupRef.current
+      const thumb = thumbRef.current
+      if (!full || !thumb) return
+      const btns = full.querySelectorAll<HTMLButtonElement>('[data-ef-idx]')
+      if (btns.length === 0) return
+      // Phase 1: perform all geometry reads before any style or dataset writes.
+      const fullRect = full.getBoundingClientRect()
+      const fullClientWidth = full.clientWidth
+      const fullScrollWidth = full.scrollWidth
+      const fullScrollLeft = full.scrollLeft
+      const segments: SegmentBound[] =
+        fullRect.width > 0
+          ? normalizeSegmentBounds(
+              fullRect.left,
+              fullClientWidth,
+              fullRect.width,
+              fullScrollLeft,
+              Array.from(btns, (btn) => {
+                const rect = btn.getBoundingClientRect()
+                return { left: rect.left, width: rect.width }
+              }),
+            )
+          : Array.from(btns, (btn) => ({ left: btn.offsetLeft, width: btn.offsetWidth }))
+      lastTrackSizeRef.current = { clientWidth: fullClientWidth, scrollWidth: fullScrollWidth }
+      const geom = computeThumbGeometry(segments, idx)
+      if (!geom) return
+      // Phase 2: write style properties only when changed.
+      const nextX = `${geom.x}px`
+      const nextW = `${geom.width}px`
+      const prevStyle = lastThumbStyleRef.current
+      if (prevStyle && prevStyle.x === nextX && prevStyle.w === nextW && prevStyle.snap === snap) {
+        return
+      }
+      lastThumbStyleRef.current = { x: nextX, w: nextW, snap }
+      if (snap) {
+        thumb.dataset.snap = ''
+      } else {
+        delete thumb.dataset.snap
+      }
+      full.style.setProperty('--ef-thumb-x', nextX)
+      full.style.setProperty('--ef-thumb-w', nextW)
+    },
+    [groupRef],
+  )
 
   useLayoutEffect(() => {
     const el = compactRef.current
     if (!el) return
-    const measure = () => {
-      const w = Math.ceil(el.offsetWidth) + 4
-      if (w > 20) setCompactWidth(w)
+    const commitWidth = (w: number) => {
+      if (w <= 20) return
+      writeCachedCompactWidth(activeLabel, w)
+      setMeasuredCompact((prev) =>
+        prev !== null && prev.label === activeLabel && prev.width === w
+          ? prev
+          : { label: activeLabel, width: w },
+      )
     }
-    measure()
-    const ro = new ResizeObserver(measure)
+    if (readCachedCompactWidth(activeLabel) === null) {
+      commitWidth(Math.ceil(el.offsetWidth) + 4)
+    }
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1]
+      const inlineSize = entry?.borderBoxSize?.[0]?.inlineSize ?? entry?.contentRect.width
+      const w =
+        typeof inlineSize === 'number' && inlineSize > 0
+          ? Math.round(inlineSize) + 4
+          : Math.ceil(el.offsetWidth) + 4
+      commitWidth(w)
+    })
     ro.observe(el)
     return () => ro.disconnect()
-  }, [activeIdx, levels])
+  }, [activeLabel])
+
+  useLayoutEffect(() => {
+    activeIdxRef.current = activeIdx
+    const wasExpanded = wasExpandedRef.current
+    wasExpandedRef.current = expanded
+    if (!expanded) return
+    const isInitial = lastThumbIdxRef.current === null || !wasExpanded
+    const idxChanged = lastThumbIdxRef.current !== activeIdx
+    lastThumbIdxRef.current = activeIdx
+    syncThumb(activeIdx, isInitial || !idxChanged)
+
+    const full = groupRef.current
+    const track = lastTrackSizeRef.current
+    if (full && track.scrollWidth > track.clientWidth) {
+      const activeBtn = full.querySelector<HTMLButtonElement>(`[data-ef-idx="${activeIdx}"]`)
+      if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+        activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+      }
+    }
+  }, [activeIdx, levels, expanded, groupRef, syncThumb])
+
+  useLayoutEffect(() => {
+    if (!expanded) return
+    const full = groupRef.current
+    const capsule = capsuleRef.current
+    if (!full) return
+    let lastInlineWidth = -1
+    const onResize = (entries: ResizeObserverEntry[]) => {
+      const entry = entries[entries.length - 1]
+      const inlineSize = entry?.borderBoxSize?.[0]?.inlineSize ?? entry?.contentRect.width
+      if (typeof inlineSize === 'number' && inlineSize === lastInlineWidth) {
+        const prev = lastTrackSizeRef.current
+        if (full.clientWidth === prev.clientWidth && full.scrollWidth === prev.scrollWidth) return
+      }
+      if (typeof inlineSize === 'number') lastInlineWidth = inlineSize
+      syncThumb(activeIdxRef.current, true)
+    }
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null
+    ro?.observe(full)
+    const onTransitionEnd = (e: TransitionEvent) => {
+      if (e.propertyName === 'width') {
+        syncThumb(activeIdxRef.current, true)
+        if (thumbRef.current) {
+          delete thumbRef.current.dataset.snap
+          if (lastThumbStyleRef.current) lastThumbStyleRef.current.snap = false
+        }
+      }
+    }
+    capsule?.addEventListener('transitionend', onTransitionEnd)
+    return () => {
+      ro?.disconnect()
+      capsule?.removeEventListener('transitionend', onTransitionEnd)
+    }
+  }, [expanded, levels, groupRef, syncThumb])
 
   useEffect(
     () => () => {
@@ -439,6 +658,7 @@ function MorphEffort({
     trackRef: capsuleRef,
     count: n,
     enabled: !disabled && expanded,
+    measureSegments: measureClientSegments,
     onMove: (sample) => onChoose(sample.snapIdx),
     onCommit: (sample) => {
       onChoose(sample.snapIdx)
@@ -501,6 +721,14 @@ function MorphEffort({
             role="radiogroup"
             aria-labelledby={labelId}
             onKeyDown={onRadioKeyDown}
+            onWheel={(e) => {
+              const full = e.currentTarget
+              if (full.scrollWidth <= full.clientWidth) return
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                full.scrollLeft += e.deltaY
+                e.preventDefault()
+              }
+            }}
             onFocus={() => setFocusedWithin(true)}
             onBlur={(e) => {
               if (!e.currentTarget.contains(e.relatedTarget as Node)) {
@@ -508,7 +736,7 @@ function MorphEffort({
               }
             }}
           >
-            <span className="k-ef-morph__thumb" aria-hidden="true" />
+            <span ref={thumbRef} className="k-ef-morph__thumb" aria-hidden="true" />
             {levels.map((lv, i) => (
               <button
                 key={lv.id}
@@ -518,7 +746,13 @@ function MorphEffort({
                 aria-checked={i === activeIdx}
                 tabIndex={i === activeIdx ? 0 : -1}
                 data-ef-idx={i}
+                title={lv.label}
                 className="k-ef-morph__btn"
+                onFocus={(e) => {
+                  if (typeof e.currentTarget.scrollIntoView === 'function') {
+                    e.currentTarget.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+                  }
+                }}
                 onClick={(e) => {
                   e.stopPropagation()
                   onChoose(i)

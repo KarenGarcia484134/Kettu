@@ -363,7 +363,12 @@ function parseLocales(value: unknown): { locales?: Record<string, MarketLocaleTe
   for (const [lang, raw] of Object.entries(fields)) {
     const entry = record(raw)
     if (!entry) continue
-    const title = text(entry.title) ?? undefined
+    const rawTitle = text(entry.title)
+    const rawName = text(entry.name)
+    const title =
+      (rawTitle !== null && rawTitle.trim() !== '' ? rawTitle : null) ??
+      (rawName !== null && rawName.trim() !== '' ? rawName : null) ??
+      undefined
     const description = text(entry.description) ?? undefined
     const about = text(entry.about) ?? undefined
     if (title !== undefined || description !== undefined || about !== undefined) {
@@ -1035,6 +1040,15 @@ export async function runMarketCall(
           )
           return { result }
         } catch (anonError) {
+          if (anonError instanceof MarketUnauthorized) {
+            return {
+              error: {
+                code: 'signed_out',
+                status: 401,
+                message: t('market.signedOut'),
+              },
+            }
+          }
           if (anonError instanceof MarketApiError) return { error: anonError.failure }
           return {
             error: { code: 'failed', status: null, message: (anonError as Error).message },

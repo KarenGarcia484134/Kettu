@@ -6,22 +6,39 @@
 import path from 'node:path'
 import { MAX_PINNED_MODELS, MAX_RECENT_MODELS, type AgentOptions } from '@shared/agent-host'
 import { harnessOf, isStartMode } from '@shared/agents'
-import { carriedLevel } from '@shared/effort'
+import { carriedLevel, modelHasNoLevels } from '@shared/effort'
 import { modeOptionIdFor } from '@shared/permission-modes'
 import { piPermissionModesEnabled, type HostSettings } from '@shared/settings'
 import { findSpeedOption } from '@shared/speed-option'
-import { isAgentId, isConfigValue, type AgentId, type ConfigOption } from '@shared/thread'
+import {
+  isAgentId,
+  isConfigValue,
+  type AgentId,
+  type ConfigOption,
+  type SlashCommand,
+} from '@shared/thread'
+import { hasEmptyAgyModelTable, isSuspiciousAgyModelShrink } from './acp/agy-model'
+import { fallbackClaudeEffortOption, resolveClaudeModelChoiceValue } from './claude/config'
 import { peerSpeedOptionId, resolveCrossSpeedOption } from './codex/config'
 import { HostError, notFound } from './errors'
 import { t } from './i18n'
 import { SYNTHETIC_MODE_ID } from './session-updates'
 import { JsonFile, type LogFn } from './storage'
 
+export interface CachedAgentCommands {
+  /** Last observed agent-native slash commands for this agent (fallback for new/scratch folders). */
+  latest: SlashCommand[]
+  /** Last observed agent-native slash commands by normalized folder key, newest last. */
+  byFolder?: Record<string, SlashCommand[]>
+}
+
 export interface AgentOptionsFile {
   version: 1
   agents: Partial<Record<AgentId, AgentOptions>>
   /** Last observed external config fingerprint per agent (host-only, never broadcast). */
   configFingerprints?: Partial<Record<AgentId, string>>
+  /** Last observed agent-native slash commands per agent and folder (host-only, never broadcast). */
+  commands?: Partial<Record<AgentId, CachedAgentCommands>>
 }
 
 /** The categories whose values carry over to the next session. */
@@ -45,6 +62,76 @@ const FOLDER_DEFAULT_CATEGORIES: ReadonlySet<ConfigOption['category']> = new Set
 const MAX_LEVELS = 200
 // Folders whose own values are kept per agent, the latest first to stay.
 const MAX_FOLDERS = 50
+// Folders whose observed slash commands are kept per agent, newest last.
+const MAX_COMMAND_FOLDERS = 8
+
+/** Removes Kettu-injected `read_skill` tool skills so only agent-native commands are cached. */
+export function stripKettuToolSkills(commands: readonly SlashCommand[]): SlashCommand[] {
+  const out: SlashCommand[] = []
+  for (const command of commands) {
+    if (command.kind === 'skill' && command.source?.kind === 'kettu') continue
+    out.push({
+      name: command.name,
+      description: command.description,
+      ...(command.inputHint !== undefined ? { inputHint: command.inputHint } : {}),
+      ...(command.kind !== undefined ? { kind: command.kind } : {}),
+      ...(command.source !== undefined ? { source: { ...command.source } } : {}),
+    })
+  }
+  return out
+}
+
+/** Updates an agent's cached slash commands map in place; returns true when the entry changed. */
+export function updateCachedCommandsEntry(
+  cache: Map<AgentId, CachedAgentCommands>,
+  agentId: AgentId,
+  commands: readonly SlashCommand[],
+  folderKey?: string,
+  options?: { onlyIfMissing?: boolean },
+): boolean {
+  const native = stripKettuToolSkills(commands)
+  if (native.length === 0) return false
+  const existing = cache.get(agentId)
+  if (options?.onlyIfMissing) {
+    if (folderKey !== undefined && existing?.byFolder?.[folderKey]?.length) return false
+    if (folderKey === undefined && existing && existing.latest.length > 0) return false
+  }
+  const beforeJson = existing ? JSON.stringify(existing) : null
+  const nextByFolder: Record<string, SlashCommand[]> | undefined =
+    folderKey !== undefined
+      ? (() => {
+          const map = { ...(existing?.byFolder ?? {}) }
+          delete map[folderKey]
+          map[folderKey] = native
+          const keys = Object.keys(map)
+          for (const key of keys.slice(0, Math.max(0, keys.length - MAX_COMMAND_FOLDERS))) {
+            delete map[key]
+          }
+          return map
+        })()
+      : existing?.byFolder
+  const next: CachedAgentCommands = {
+    latest: options?.onlyIfMissing && existing?.latest.length ? existing.latest : native,
+    ...(nextByFolder && Object.keys(nextByFolder).length > 0 ? { byFolder: nextByFolder } : {}),
+  }
+  if (beforeJson === JSON.stringify(next)) return false
+  cache.set(agentId, next)
+  return true
+}
+
+/** Reads cached agent-native slash commands for `(agentId, folderKey)`, falling back to `latest`. */
+export function readCachedCommandsEntry(
+  cache: ReadonlyMap<AgentId, CachedAgentCommands>,
+  agentId: AgentId,
+  folderKey?: string,
+): SlashCommand[] | null {
+  const entry = cache.get(agentId)
+  if (!entry) return null
+  const found =
+    (folderKey !== undefined ? entry.byFolder?.[folderKey] : undefined) ?? entry.latest ?? null
+  if (!found || found.length === 0) return null
+  return stripKettuToolSkills(found)
+}
 
 /** The start mode the settings name for the agent, when it takes one. */
 export function startModeIn(
@@ -88,10 +175,12 @@ export const isValueOf = isConfigValue
 
 /**
  * Resolves a requested model string against a select model option's choices:
- * - exact `choice.value` match wins immediately;
+ * - exact (or case-insensitive) `choice.value` match wins immediately;
  * - otherwise falls back to a unique `choice.modelId` match (disambiguating `shownAs` aliases
  *   such as Claude Code's `default` -> `opus`, while returning `null` when multiple distinct
- *   routes/providers expose the same bare `modelId`).
+ *   routes/providers expose the same bare `modelId`);
+ * - finally resolves Claude model aliases <-> canonical model ids (e.g. `fable` <->
+ *   `claude-fable-5-2`) when unambiguously matched.
  */
 export function resolveModelChoiceValue(
   option: Pick<ConfigOption, 'type' | 'choices'>,
@@ -99,13 +188,16 @@ export function resolveModelChoiceValue(
 ): string | null {
   if (option.type !== 'select' || !option.choices?.length) return null
   if (option.choices.some((choice) => choice.value === wanted)) return wanted
+  const lower = wanted.toLowerCase()
+  const byCase = option.choices.filter((choice) => choice.value.toLowerCase() === lower)
+  if (byCase.length === 1) return byCase[0]!.value
   const byModelId = option.choices.filter((choice) => choice.modelId === wanted)
   if (byModelId.length === 1) return byModelId[0]!.value
   if (byModelId.length > 1) {
     const canonical = byModelId.filter((choice) => !choice.shownAs)
     if (canonical.length === 1) return canonical[0]!.value
   }
-  return null
+  return resolveClaudeModelChoiceValue(option.choices, wanted)
 }
 
 export interface ResolvedStartOption {
@@ -170,6 +262,189 @@ export function resolveStartOption(
         value = carriedLevel(option, asked) ?? asked
       }
       return { option, value, mapped: true }
+    }
+  }
+
+  return null
+}
+
+const THOUGHT_LEVEL_ALIASES: ReadonlySet<string> = new Set([
+  'thought_level',
+  'effort',
+  'reasoning_effort',
+])
+
+const PRE_VALIDATE_NAMED_VALUES = 30
+
+function startOptionConflictGroup(
+  key: string,
+  knownOptions: readonly ConfigOption[],
+): string | null {
+  const match = knownOptions.find((option) => option.id === key)
+  if (match) {
+    if (match.category === 'thought_level') return 'cat:thought_level'
+    if (match.category === 'model') return 'cat:model'
+    if (match.category === 'mode') return 'cat:mode'
+    if (peerSpeedOptionId(key) !== null) return 'cat:codex_speed'
+    return null
+  }
+  if (THOUGHT_LEVEL_ALIASES.has(key)) return 'cat:thought_level'
+  if (key === 'model') return 'cat:model'
+  if (key === 'mode' || key === SYNTHETIC_MODE_ID) return 'cat:mode'
+  if (peerSpeedOptionId(key) !== null) return 'cat:codex_speed'
+  return null
+}
+
+/**
+ * Merges ordered start-option layers (lowest precedence first) while deduplicating aliases that
+ * target the same option slot (such as `effort` / `reasoning_effort` vs `thought_level`, `model`,
+ * `mode` vs `__mode`, or Codex peer speed options). Later entries always evict earlier conflicting
+ * keys and retain their relative insertion order for `startOrder`.
+ */
+export function mergeStartValues(
+  knownOptions: readonly ConfigOption[],
+  ...layers: readonly (Readonly<Record<string, string | boolean>> | null | undefined)[]
+): Record<string, string | boolean> {
+  const merged: Record<string, string | boolean> = {}
+  const keyByGroup = new Map<string, string>()
+  for (const layer of layers) {
+    if (!layer) continue
+    for (const [key, value] of Object.entries(layer)) {
+      if (value === undefined) continue
+      const group = startOptionConflictGroup(key, knownOptions)
+      if (group !== null) {
+        const previousKey = keyByGroup.get(group)
+        if (previousKey !== undefined && previousKey !== key) {
+          delete merged[previousKey]
+        }
+        keyByGroup.set(group, key)
+      }
+      delete merged[key]
+      merged[key] = value
+    }
+  }
+  return merged
+}
+
+/**
+ * Resolves `startValues` against `finalConfig` in `startOrder` and deduplicates by resolved option
+ * id (last writer wins, matching `applyStartOptions`), so ghost aliases from lower-precedence
+ * layers never trigger false `lostValues` mismatches.
+ */
+export function wantedStartOptions(
+  startValues: Readonly<Record<string, string | boolean>>,
+  finalConfig: readonly ConfigOption[],
+  fallbackConfigs: readonly (readonly ConfigOption[])[],
+  shouldSkip?: (id: string, value: string | boolean) => boolean,
+): ConfigOption[] {
+  const byId = new Map<string, ConfigOption>()
+  for (const id of startOrder(finalConfig, Object.keys(startValues))) {
+    const value = startValues[id]
+    if (value === undefined || shouldSkip?.(id, value)) continue
+    const resolved = resolveStartOption(finalConfig, id, value)
+    if (resolved) {
+      byId.delete(resolved.option.id)
+      byId.set(resolved.option.id, { ...resolved.option, value: resolved.value })
+      continue
+    }
+    let fallback: ConfigOption | undefined
+    for (const list of fallbackConfigs) {
+      fallback = list.find(
+        (option) =>
+          option.id === id &&
+          option.category !== 'thought_level' &&
+          option.category !== 'model_config',
+      )
+      if (fallback) break
+    }
+    if (fallback) {
+      byId.delete(fallback.id)
+      byId.set(fallback.id, { ...fallback, value })
+    }
+  }
+  return [...byId.values()]
+}
+
+function cachedLevelForModel(
+  agentId: AgentId,
+  cached: AgentOptions,
+  modelOpt: ConfigOption | undefined,
+  modelValue: string | null,
+): ConfigOption | undefined {
+  const generic = cached.config.find(
+    (option) => option.category === 'thought_level' && option.type === 'select',
+  )
+  if (!modelOpt) return generic
+  if (modelValue === null || modelHasNoLevels(cached.noLevels, modelValue)) return undefined
+  const direct = cached.levels[modelValue]
+  if (direct) return direct
+  if (modelValue === modelOpt.value && generic) return generic
+  const choice = modelOpt.choices?.find((item) => item.value === modelValue)
+  const peer =
+    choice?.shownAs ?? modelOpt.choices?.find((item) => item.shownAs === modelValue)?.value
+  if (peer && !modelHasNoLevels(cached.noLevels, peer)) {
+    const peerLevel = cached.levels[peer] ?? (peer === modelOpt.value ? generic : undefined)
+    if (peerLevel) return peerLevel
+  }
+  if (harnessOf(agentId) === 'claude-code') {
+    return fallbackClaudeEffortOption(choice ?? { value: modelValue, name: modelValue })
+  }
+  return undefined
+}
+
+function formatPreValidateChoices(values: readonly string[], what: string): string {
+  return values.length <= PRE_VALIDATE_NAMED_VALUES ? ` Its ${what}: ${values.join(', ')}.` : ''
+}
+
+/**
+ * Pre-validates start option values against fresh cached options before launching an agent
+ * process for a non-interactive start. Returns an error message only when a requested model or
+ * thought_level value is guaranteed to fail post-start `lostValues` validation, avoiding wasted
+ * SDK cold-starts and upstream auth bursts.
+ */
+export function preValidateStartValues(
+  agentId: AgentId,
+  agentName: string,
+  startValues: Readonly<Record<string, string | boolean>>,
+  cached: AgentOptions | null,
+): string | null {
+  if (!cached || cached.config.length === 0) return null
+  const knownOptions: ConfigOption[] = [...cached.config, ...Object.values(cached.levels)]
+  const modelOpt = cached.config.find(
+    (option) => option.category === 'model' && option.type === 'select',
+  )
+  let requestedModel: [string, string | boolean] | null = null
+  let requestedEffort: [string, string | boolean] | null = null
+  for (const [key, value] of Object.entries(startValues)) {
+    if (value === undefined) continue
+    const group = startOptionConflictGroup(key, knownOptions)
+    if (group === 'cat:model') requestedModel = [key, value]
+    else if (group === 'cat:thought_level') requestedEffort = [key, value]
+  }
+
+  let effectiveModel: string | null = typeof modelOpt?.value === 'string' ? modelOpt.value : null
+  if (requestedModel && modelOpt && (modelOpt.choices?.length ?? 0) > 0) {
+    const [modelKey, modelVal] = requestedModel
+    const resolved = resolveStartOption([modelOpt], modelKey, modelVal)
+    if (!resolved || !isValueOf(modelOpt, resolved.value)) {
+      const offered = modelOpt.choices!.map((choice) => choice.value)
+      return `${agentName} has no model ${String(modelVal)}.${formatPreValidateChoices(offered, 'models')}`
+    }
+    effectiveModel = typeof resolved.value === 'string' ? resolved.value : effectiveModel
+  }
+
+  if (requestedEffort) {
+    const [effortKey, effortVal] = requestedEffort
+    const levelOpt = cachedLevelForModel(agentId, cached, modelOpt, effectiveModel)
+    if (levelOpt && levelOpt.type === 'select' && (levelOpt.choices?.length ?? 0) > 0) {
+      const resolved = resolveStartOption([levelOpt], effortKey, effortVal, {
+        carryThoughtLevel: true,
+      })
+      if (!resolved || !isValueOf(levelOpt, resolved.value)) {
+        const offered = levelOpt.choices!.map((choice) => choice.value)
+        const whose = effectiveModel !== null ? `${agentName}'s model ${effectiveModel}` : agentName
+        return `${whose} has no effort ${String(effortVal)}.${formatPreValidateChoices(offered, 'efforts')}`
+      }
     }
   }
 
@@ -305,6 +580,7 @@ function withModelSpeeds<T extends Pick<AgentOptions, 'speeds' | 'noSpeeds'>>(
 export class AgentOptionsStore {
   private readonly byAgent = new Map<AgentId, AgentOptions>()
   private readonly fingerprints = new Map<AgentId, string>()
+  private readonly commands = new Map<AgentId, CachedAgentCommands>()
 
   constructor(
     private readonly deps: {
@@ -325,6 +601,14 @@ export class AgentOptionsStore {
     ][]) {
       if (typeof fingerprint === 'string' && fingerprint.length > 0) {
         this.fingerprints.set(agentId, fingerprint)
+      }
+    }
+    for (const [agentId, entry] of Object.entries(file.commands ?? {}) as [
+      AgentId,
+      CachedAgentCommands,
+    ][]) {
+      if (entry && entry.latest.length > 0) {
+        this.commands.set(agentId, entry)
       }
     }
   }
@@ -355,6 +639,23 @@ export class AgentOptionsStore {
     this.saveFile()
   }
 
+  /** Returns cached agent-native slash commands for `(agentId, folderKey)` with per-agent fallback. */
+  commandsOf(agentId: AgentId, folderKey?: string): SlashCommand[] | null {
+    return readCachedCommandsEntry(this.commands, agentId, folderKey)
+  }
+
+  /** Records non-empty agent-native slash commands for `(agentId, folderKey)` without broadcasting. */
+  commandsSeen(
+    agentId: AgentId,
+    commands: readonly SlashCommand[],
+    folderKey?: string,
+    options?: { onlyIfMissing?: boolean },
+  ): void {
+    if (updateCachedCommandsEntry(this.commands, agentId, commands, folderKey, options)) {
+      this.saveFile()
+    }
+  }
+
   /**
    * The options of a new session in the folder `folderKey`, at the agent's own values, before any
    * start value is set. A remembered value whose option's own value in that folder changed since
@@ -367,9 +668,31 @@ export class AgentOptionsStore {
     folderKey?: string,
     modelLevels?: Readonly<Record<string, ConfigOption | null>>,
     modelSpeeds?: Readonly<Record<string, ConfigOption | null>>,
+    options?: { allowAgyShrink?: boolean },
   ): ReplacedValue[] {
     if (config.length === 0) return []
     const current = this.byAgent.get(agentId)
+    // Transient network or upstream model-table errors can cause Antigravity `session/new` to
+    // return a degraded mode-only config or a single-model fallback (e.g. Hydrogen-only); never
+    // let it wipe an existing cached multi-model catalog unless a switch or downgrade allows it.
+    if (
+      harnessOf(agentId) === 'antigravity' &&
+      current &&
+      hasModelOption(current.config) &&
+      (hasEmptyAgyModelTable(config, { requireModelOption: true }) ||
+        !hasModelOption(config) ||
+        (!options?.allowAgyShrink && isSuspiciousAgyModelShrink(current.config, config)))
+    ) {
+      return []
+    }
+    if (
+      harnessOf(agentId) === 'codebuddy' &&
+      current &&
+      hasModelOption(current.config) &&
+      !hasModelOption(config)
+    ) {
+      return []
+    }
     const remembered = { ...current?.remembered }
     const replaced: ReplacedValue[] = []
     const before = folderKey === undefined ? undefined : current?.defaults?.[folderKey]
@@ -432,6 +755,24 @@ export class AgentOptionsStore {
   ): void {
     const current = this.byAgent.get(agentId)
     if (current) {
+      // Do not let an old pre-upgrade session update or a transient degraded Antigravity response
+      // clobber an existing cached model catalog with an empty or single-model fallback list.
+      if (
+        harnessOf(agentId) === 'antigravity' &&
+        hasModelOption(current.config) &&
+        (hasEmptyAgyModelTable(config, { requireModelOption: true }) ||
+          !hasModelOption(config) ||
+          isSuspiciousAgyModelShrink(current.config, config))
+      ) {
+        return
+      }
+      if (
+        harnessOf(agentId) === 'codebuddy' &&
+        hasModelOption(current.config) &&
+        !hasModelOption(config)
+      ) {
+        return
+      }
       // The models it lists are what the agent offers now; the values stay its own.
       const hadSpeed = Boolean(findSpeedOption(current.config))
       this.put(
@@ -491,6 +832,20 @@ export class AgentOptionsStore {
     if (REMEMBERED_CATEGORIES.has(option.category)) {
       const peer = peerSpeedOptionId(option.id)
       if (peer !== null) delete remembered[peer]
+      // agy 1.5.31+ assigns each model family its own server-configured default reasoning effort
+      // (and persists per-family user picks). Drop stale cross-model `thought_level` memory when
+      // switching Antigravity models so the next session respects the new family's default unless
+      // the user explicitly picks an effort afterwards.
+      if (
+        harnessOf(agentId) === 'antigravity' &&
+        option.category === 'model' &&
+        current.remembered[option.id] !== value
+      ) {
+        for (const candidate of [...current.config, ...config, ...Object.values(current.levels)]) {
+          if (candidate.category === 'thought_level') delete remembered[candidate.id]
+        }
+        delete remembered.thought_level
+      }
     }
     const hadSpeed = Boolean(findSpeedOption(current.config))
     const next = withModelSpeeds(
@@ -622,7 +977,12 @@ export class AgentOptionsStore {
   private put(next: AgentOptions): void {
     const before = this.byAgent.get(next.agentId)
     this.byAgent.set(next.agentId, next)
-    if (before && contentOf(before) === contentOf(next)) return
+    if (before && contentOf(before) === contentOf(next)) {
+      if (next.observedAt - before.observedAt >= OBSERVED_AT_PERSIST_MS) {
+        this.saveFile()
+      }
+      return
+    }
     this.saveFile()
     this.deps.changed(next)
   }
@@ -634,6 +994,7 @@ export class AgentOptionsStore {
       ...(this.fingerprints.size > 0
         ? { configFingerprints: Object.fromEntries(this.fingerprints) }
         : {}),
+      ...(this.commands.size > 0 ? { commands: Object.fromEntries(this.commands) } : {}),
     })
   }
 
@@ -642,6 +1003,8 @@ export class AgentOptionsStore {
   }
 }
 
+// Persist an unchanged entry's refreshed observedAt once it ages past an hour so restarts do not re-probe.
+const OBSERVED_AT_PERSIST_MS = 60 * 60_000
 // Everything but the time it was seen, which alone is no reason to write or send.
 const contentOf = (o: AgentOptions): string =>
   JSON.stringify([
@@ -656,6 +1019,14 @@ const contentOf = (o: AgentOptions): string =>
     o.pinned ?? [],
     o.recent ?? [],
   ])
+
+/** Whether `config` lists at least one selectable model choice. */
+export function hasModelOption(config: readonly ConfigOption[]): boolean {
+  return config.some(
+    (option) =>
+      option.category === 'model' && option.type === 'select' && (option.choices?.length ?? 0) > 0,
+  )
+}
 
 /**
  * The model a session's options are on, as its model menu lists it: a choice shown as another
@@ -703,12 +1074,18 @@ function withModels(
   cached: readonly ConfigOption[],
   seen: readonly ConfigOption[],
 ): ConfigOption[] {
-  return cached.map((option) => {
+  const updated = cached.map((option) => {
     if (option.category !== 'model') return option
     const fresh = seen.find((o) => o.id === option.id && o.type === option.type)
     if (!fresh) return option
     return { ...fresh, value: isValueOf(fresh, option.value) ? option.value : fresh.value }
   })
+  const added = seen.filter(
+    (option) =>
+      option.category === 'model' &&
+      !cached.some((existing) => existing.id === option.id && existing.type === option.type),
+  )
+  return added.length > 0 ? [...updated, ...added] : updated
 }
 
 /**
@@ -725,15 +1102,35 @@ export function withFreshModels(
     if (option.category !== 'model' || option.type !== 'select' || !option.choices) return option
     const seen = fresh.find((o) => o.id === option.id && o.type === 'select')
     if (!seen?.choices || seen.choices.length === 0) return option
-    const kept = seen.choices.some((c) => c.value === option.value)
-      ? []
-      : option.choices.filter((c) => c.value === option.value)
+    let value = option.value
+    let kept: NonNullable<ConfigOption['choices']> = []
+    if (!seen.choices.some((c) => c.value === option.value)) {
+      const currentChoice =
+        typeof option.value === 'string'
+          ? option.choices.find((c) => c.value === option.value)
+          : undefined
+      const mapped =
+        typeof option.value === 'string' && option.value.toLowerCase() !== 'default'
+          ? (resolveModelChoiceValue(seen, option.value) ??
+            (currentChoice?.shownAs && currentChoice.shownAs.toLowerCase() !== 'default'
+              ? resolveModelChoiceValue(seen, currentChoice.shownAs)
+              : null) ??
+            (currentChoice?.modelId ? resolveModelChoiceValue(seen, currentChoice.modelId) : null))
+          : null
+      if (mapped !== null) {
+        value = mapped
+      } else {
+        kept = option.choices.filter((c) => c.value === option.value)
+      }
+    }
     const choices = [...seen.choices, ...kept]
-    if (JSON.stringify(choices) === JSON.stringify(option.choices)) return option
+    if (value === option.value && JSON.stringify(choices) === JSON.stringify(option.choices)) {
+      return option
+    }
     const before = new Set(option.choices.map((c) => c.value))
     added.push(...choices.filter((c) => !before.has(c.value)).map((c) => c.value))
     changed = true
-    return { ...option, choices }
+    return { ...option, value, choices }
   })
   return changed ? { config, added } : null
 }
@@ -794,6 +1191,46 @@ function modelList(value: unknown, max: number): string[] {
   if (!Array.isArray(value)) return []
   const values = value.filter((v): v is string => typeof v === 'string' && v.length > 0)
   return [...new Set(values)].slice(0, max)
+}
+
+function slashCommandOf(value: unknown): SlashCommand | null {
+  if (!isRecord(value)) return null
+  if (typeof value.name !== 'string' || value.name.length === 0) return null
+  if (typeof value.description !== 'string') return null
+  const kind = value.kind === 'command' || value.kind === 'skill' ? value.kind : undefined
+  let source: SlashCommand['source']
+  if (isRecord(value.source)) {
+    if (value.source.kind === 'user') {
+      source = { kind: 'user' }
+    } else if (
+      value.source.kind === 'plugin' &&
+      typeof value.source.id === 'string' &&
+      typeof value.source.name === 'string' &&
+      typeof value.source.title === 'string'
+    ) {
+      source = {
+        kind: 'plugin',
+        id: value.source.id,
+        name: value.source.name,
+        title: value.source.title,
+      }
+    } else if (value.source.kind === 'kettu') {
+      if (kind === 'skill') return null
+      source = { kind: 'kettu' }
+    }
+  }
+  return {
+    name: value.name,
+    description: value.description,
+    ...(typeof value.inputHint === 'string' ? { inputHint: value.inputHint } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(source !== undefined ? { source } : {}),
+  }
+}
+
+function slashCommandList(value: unknown): SlashCommand[] {
+  if (!Array.isArray(value)) return []
+  return value.map(slashCommandOf).filter((entry): entry is SlashCommand => entry !== null)
 }
 
 // A cache of what the agents offered: an entry that does not parse is dropped, not the file.
@@ -864,10 +1301,35 @@ export function parseAgentOptionsFile(data: Record<string, unknown>): AgentOptio
       if (typeof value === 'string' && value.length > 0) configFingerprints[agentId] = value
     }
   }
+  const commands: Partial<Record<AgentId, CachedAgentCommands>> = {}
+  if (isRecord(data.commands)) {
+    for (const agentId of Object.keys(data.commands).filter(isAgentId)) {
+      const entry = data.commands[agentId]
+      if (!isRecord(entry)) continue
+      const latest = slashCommandList(entry.latest)
+      if (latest.length === 0) continue
+      const byFolder: Record<string, SlashCommand[]> = {}
+      if (isRecord(entry.byFolder)) {
+        for (const [folder, rawList] of Object.entries(entry.byFolder)) {
+          const parsed = slashCommandList(rawList)
+          if (parsed.length > 0) byFolder[folder] = parsed
+        }
+      }
+      const folderKeys = Object.keys(byFolder)
+      for (const key of folderKeys.slice(0, Math.max(0, folderKeys.length - MAX_COMMAND_FOLDERS))) {
+        delete byFolder[key]
+      }
+      commands[agentId] = {
+        latest,
+        ...(Object.keys(byFolder).length > 0 ? { byFolder } : {}),
+      }
+    }
+  }
   return {
     version: 1,
     agents,
     ...(Object.keys(configFingerprints).length > 0 ? { configFingerprints } : {}),
+    ...(Object.keys(commands).length > 0 ? { commands } : {}),
   }
 }
 

@@ -1,20 +1,20 @@
 // A Bot's grants as rows of a settings card, and the popover that adds more: shared by New Bot
 // and the Access section of Bot Settings.
 
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
   ArrowDown01Icon,
   Cancel01Icon,
-  ComputerIcon,
+  CodeFolderIcon,
   Folder01Icon,
   FolderAddIcon,
-  LaptopIcon,
   Search01Icon,
   ServerStack02Icon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { botGrantRowDisplay } from '@shared/bot-grants'
 import {
   BOT_GRANT_LEVELS,
   BOT_SSH_GRANT_LEVELS,
@@ -28,11 +28,14 @@ import {
 import type { Platform } from '@shared/platform'
 import type { ManagedSshServer } from '@shared/ssh-vault'
 import { Dropdown, Icon, Popover } from '@renderer/components/affect/app-shell'
-import { Button } from '@renderer/components/affect/button'
 import { toast } from '@renderer/components/ui/toast'
+import { useHostInfo } from '@renderer/features/session/composer/host-info'
 import { HostFolderDialog } from '@renderer/features/session/new-session/host-folder-dialog'
-import { Pill, Segmented } from '@renderer/features/settings/controls'
+import { IconAction, Pill, Segmented, SetButton } from '@renderer/features/settings/controls'
+import { RowGroup } from '@renderer/features/settings/rows'
 import { openHostSettingsItem } from '@renderer/features/settings/host-sections'
+import { HostIcon } from '@renderer/features/settings/remote-parts'
+import { attachGlideFill, supportsFineHover } from '@renderer/lib/glide-fill'
 import { errorMessage } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
@@ -166,14 +169,18 @@ export function GrantRow({
     fallbackHost,
     home,
   )
+  const hostLookupId =
+    grant.kind === 'computer' ? (grant.hostId === null ? home : grant.hostId) : null
+  const hostInfo = useHostInfo(hostLookupId)
   if (grant.kind === 'mcp_tool') return null
-  let icon = Folder01Icon
+  const display = botGrantRowDisplay(grant, { detail })
+  let lead: ReactNode
   let name: string
   let line: string
   let production = false
   if (grant.kind === 'ssh') {
     const server = servers.find((s) => s.id === grant.serverId)
-    icon = ServerStack02Icon
+    lead = <Icon icon={ServerStack02Icon} size={16} />
     name = server?.alias ?? grant.name ?? grant.serverId
     production = server?.tier === 'production'
     const parts: string[] = []
@@ -184,13 +191,17 @@ export function GrantRow({
   } else {
     const host = liveHost
     if (grant.kind === 'computer') {
-      icon = ComputerIcon
+      const computerPlatform = hostOf(targets, grant.hostId)?.platform ?? hostInfo.platform
+      lead = <HostIcon platform={computerPlatform} className="size-4" />
       name = host
       line = detail
         ? `${t('grants.wholeComputer')} · ${t('grants.wholeComputerHint')}`
         : t('grants.wholeComputer')
     } else {
       const platform = hostOf(targets, grant.hostId)?.platform ?? 'linux'
+      lead = (
+        <Icon icon={display.iconKind === 'project' ? CodeFolderIcon : Folder01Icon} size={16} />
+      )
       name = grant.name ?? botProjectBasename(grant.path, platform)
       line = detail
         ? `${host} · ${grant.path}`
@@ -199,15 +210,24 @@ export function GrantRow({
           : `${host} · ${t('grants.folderKind')}`
     }
   }
+  const kindBadge =
+    display.badgeKind === 'project'
+      ? t('grants.projectKind')
+      : display.badgeKind === 'folder'
+        ? t('grants.folderKind')
+        : null
   return (
     <div className="k-row">
-      <div className="ui-sg-row kbg-row">
+      <div className="ui-sg-row kbg-row" data-grant-kind={grant.kind}>
         <span className="kbg-row__lead" aria-hidden>
-          <Icon icon={icon} size={16} />
+          {lead}
         </span>
         <span className="ui-sg-label">
           <b>
-            {name}
+            <span className="kbg-row__name" title={name}>
+              {name}
+            </span>
+            {kindBadge && <Pill>{kindBadge}</Pill>}
             {production && <Pill tone="warning">{t('grants.production')}</Pill>}
           </b>
           <small title={line}>{line}</small>
@@ -233,13 +253,10 @@ export function GrantRow({
             />
           )}
           {!detail && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="md"
-              icon={<Icon icon={Cancel01Icon} size={14} />}
-              aria-label={t('grants.removeNamed', { name })}
-              title={t('grants.remove')}
+            <IconAction
+              label={t('grants.removeNamed', { name })}
+              icon={Cancel01Icon}
+              danger
               onClick={onRemove}
             />
           )}
@@ -415,6 +432,20 @@ function AddGrantPanel({
   const [level, setLevel] = useState<BotGrantLevel>(startLevel)
   const [sshLevel, setSshLevel] = useState<BotSshGrantLevel>('read')
   const [folderOpen, setFolderOpen] = useState(false)
+  const listRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!list || !supportsFineHover()) return
+    return attachGlideFill(list, {
+      resolve: (target) => {
+        const row = target.closest('.kbg-pick')
+        if (row && list.contains(row)) return row.matches(':disabled') ? null : row
+        if (target.closest('.kbg-group__head, .kbg-pop__empty, .kbg-pop__none')) return null
+        return undefined
+      },
+      followFocus: true,
+    })
+  }, [])
   const needle = query.trim().toLowerCase()
 
   const toggle = (pick: Pick) => {
@@ -495,7 +526,7 @@ function AddGrantPanel({
           onChange={(e) => setQuery(e.target.value)}
         />
       </label>
-      <div className="kbg-pop__list">
+      <div ref={listRef} className="kbg-pop__list">
         {tab === 'projects' ? (
           <>
             {hosts.map((host) => {
@@ -531,7 +562,7 @@ function AddGrantPanel({
                   </div>
                   {hostMatches && (
                     <PickRow
-                      icon={ComputerIcon}
+                      lead={<HostIcon platform={host.platform} className="size-[15px]" />}
                       name={t('grants.wholeComputer')}
                       sub={t('grants.wholeComputerHint')}
                       granted={computerGranted}
@@ -550,7 +581,7 @@ function AddGrantPanel({
                     return (
                       <PickRow
                         key={project.path}
-                        icon={Folder01Icon}
+                        icon={CodeFolderIcon}
                         name={project.name}
                         title={project.path}
                         granted={isGranted(
@@ -616,9 +647,9 @@ function AddGrantPanel({
           />
         )}
         <span className="kbg-pop__gap" />
-        <Button size="md" disabled={pickedHere.length === 0} onClick={add}>
+        <SetButton variant="primary" size="md" disabled={pickedHere.length === 0} onClick={add}>
           {t('grants.addCount', { count: pickedHere.length })}
-        </Button>
+        </SetButton>
       </footer>
     </div>
   )
@@ -626,6 +657,7 @@ function AddGrantPanel({
 
 function PickRow({
   icon,
+  lead,
   name,
   sub,
   title,
@@ -633,7 +665,8 @@ function PickRow({
   checked,
   onToggle,
 }: {
-  icon: typeof Folder01Icon
+  icon?: typeof Folder01Icon
+  lead?: ReactNode
   name: string
   sub?: string
   title?: string
@@ -657,7 +690,7 @@ function PickRow({
         {on && <Icon icon={Tick02Icon} size={11} />}
       </span>
       <span className="kbg-pick__lead" aria-hidden>
-        <Icon icon={icon} size={15} />
+        {lead ?? (icon && <Icon icon={icon} size={15} />)}
       </span>
       <span className="kbg-pick__name">{name}</span>
       {sub && <span className="kbg-pick__sub">{sub}</span>}
@@ -851,6 +884,7 @@ function FolderPicker({
                 title={t('grants.folderComputer')}
                 items={hosts.map((host) => ({
                   label: host.name,
+                  logo: <HostIcon platform={host.platform} className="size-4" />,
                   description: host.online
                     ? host.self && home === null
                       ? t('grants.thisComputer')
@@ -871,22 +905,22 @@ function FolderPicker({
                     aria-expanded={menuOpen}
                     onClick={toggle}
                   >
-                    <Icon icon={LaptopIcon} size={13} />
+                    <HostIcon platform={selectedHost?.platform ?? ''} className="size-3.5" />
                     <span className="truncate">{targetName}</span>
                     <Icon icon={ArrowDown01Icon} size={12} />
                   </button>
                 )}
               />
               {canBrowse && (
-                <Button
-                  size="sm"
+                <SetButton
+                  size="md"
                   variant="ghost"
                   type="button"
                   disabled={busy}
                   onClick={() => void browse()}
                 >
                   {t('grants.folderBrowse')}
-                </Button>
+                </SetButton>
               )}
             </div>
           )}
@@ -906,15 +940,15 @@ function FolderPicker({
               aria-label={t('grants.folderPath', { host: targetName })}
               onChange={(e) => setPath(e.target.value)}
             />
-            <Button
-              size="sm"
+            <SetButton
+              size="md"
               variant="secondary"
               type="submit"
               loading={busy}
               disabled={!path.trim() || selectedHost?.online === false}
             >
               {t('grants.folderAdd')}
-            </Button>
+            </SetButton>
           </form>
         </div>
       ) : (
@@ -937,5 +971,5 @@ function FolderPicker({
 
 /** A grants card: its rows and the add row last. */
 export function GrantsCard({ children }: { children: ReactNode }) {
-  return <div className="ui-sg-card kbg-card">{children}</div>
+  return <RowGroup>{children}</RowGroup>
 }

@@ -68,11 +68,15 @@ import {
   applySubmenuLayout,
   deepActiveElement,
   eventTargetsContainer,
+  resolvePopoverAnchor,
 } from "../../lib/affect-popover";
 import { useBackLayer } from "@renderer/stores/back-layers";
 import { ThemeRegionBackground } from "@renderer/components/theme-region-background";
 import { armStopGuard } from "@renderer/features/session/composer/stop-guard";
 import { attachGlideFill, supportsFineHover } from "@renderer/lib/glide-fill";
+import { useProtectedContainer, useProtectedHostMode } from "@renderer/components/ui/protected-surface-context";
+import { useHostModalLayerId } from "@renderer/components/ui/top-layer-context";
+import { activateTopLayer, deactivateTopLayer, nextTopLayerId } from "@renderer/lib/top-layer";
 
 /*
  * App Shell – the frame every affectUI screen sits in, in a single file.
@@ -264,6 +268,8 @@ export type AppShellProps = {
   onDrawerChange?: (open: boolean) => void;
   /** Collapsed on a wide screen: the sidebar floats over the page for now, and the columns stay as they are */
   peek?: boolean;
+  /** True while the peeking sidebar is fading out so elevated surfaces inside it suppress cleanly */
+  peekClosing?: boolean;
   /** Called with the sidebar's width after a drag or a key, e.g. to keep it */
   onSidebarWidthChange?: (width: number) => void;
   /** Called by the search field and ⌘K in place of opening the built-in search */
@@ -335,6 +341,7 @@ export function AppShell({
   drawer: drawerProp,
   onDrawerChange,
   peek,
+  peekClosing,
   onSidebarWidthChange,
   onSearch,
   sidebarActions,
@@ -810,7 +817,7 @@ export function AppShell({
           </span>}
         </div>
       )}
-      <aside ref={sideRef} data-kettu-region="sidebar" className="ui-as-side" data-rail={(collapsed && !narrow && !peek) || undefined} inert={sideHidden || overlay === "panel"}>
+      <aside ref={sideRef} data-kettu-region="sidebar" className="ui-as-side" data-rail={(collapsed && !narrow && !peek) || undefined} data-protected-suppressed={collapsed && !narrow && peekClosing ? "" : undefined} inert={sideHidden || overlay === "panel"}>
         <ThemeRegionBackground region="sidebar" />
         {chrome === "mac" ? (
           <>
@@ -1547,8 +1554,24 @@ export function Popover({
   className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const protectedContainer = useProtectedContainer();
+  const protectedMode = useProtectedHostMode();
+  const ownerModalId = useHostModalLayerId();
+  const useTopLayer = protectedContainer === null || protectedMode !== "overlay";
+  const [layerId] = useState(() => nextTopLayerId("as-popover"));
   const [place, setPlace] = useState({ side, align });
   useBackLayer(open, onClose);
+
+  // Promote into the controlled host Top Layer while open so popovers stack cleanly above
+  // inline protected surfaces and inside modals stay above their owning dialog.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!useTopLayer || !open || !el) return;
+    activateTopLayer({ id: layerId, element: el, tier: "popover", ownerId: ownerModalId });
+    return () => {
+      deactivateTopLayer(layerId);
+    };
+  }, [useTopLayer, open, layerId, ownerModalId]);
 
   // Mark enclosing virtualized thread items while a popover is open so paint containment lifts
   // without relying on a per-item `:has(.ui-as-popover)` selector across heavy thread subtrees.
@@ -1617,6 +1640,9 @@ export function Popover({
     window.addEventListener("scroll", onScroll, true);
     shadowRoot?.addEventListener("scroll", onScroll, true);
     el.addEventListener("animationend", onAnimationEnd);
+    const anchor = resolvePopoverAnchor(el);
+    const ro = typeof ResizeObserver !== "undefined" && anchor ? new ResizeObserver(schedule) : null;
+    if (anchor) ro?.observe(anchor);
     const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(schedule) : null;
     mo?.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-open", "hidden"] });
 
@@ -1626,6 +1652,7 @@ export function Popover({
       window.removeEventListener("scroll", onScroll, true);
       shadowRoot?.removeEventListener("scroll", onScroll, true);
       el.removeEventListener("animationend", onAnimationEnd);
+      ro?.disconnect();
       mo?.disconnect();
     };
   }, [open, side, align]);
@@ -1682,7 +1709,16 @@ export function Popover({
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div ref={ref} data-overlay-layer="" className={["ui-as-popover", className].filter(Boolean).join(" ")} data-align={place.align} data-side={place.side} role="dialog">
+    <div
+      ref={ref}
+      popover={useTopLayer ? "manual" : undefined}
+      data-kettu-top-layer={useTopLayer ? "popover" : undefined}
+      data-overlay-layer=""
+      className={["ui-as-popover", className].filter(Boolean).join(" ")}
+      data-align={place.align}
+      data-side={place.side}
+      role="dialog"
+    >
       {children}
     </div>
   );
@@ -3125,9 +3161,18 @@ export const css = /* css */ `
 .ui-as-app[data-collapsed] > .ui-as-bar--side > .ui-as-icon-btn { position: absolute; top: 0; left: 0; opacity: 0; transition: opacity 140ms ease; }
 .ui-as-app[data-collapsed] > .ui-as-bar--side > .ui-as-icon-btn { top: 10px; left: 10px; margin: 0; }
 .ui-as-app[data-collapsed] :is(.ui-as-side__tools, .ui-as-bar--side) .ui-as-icon-btn { width: 30px; }
-.ui-as-app[data-collapsed]:has(> :is(.ui-as-side, .ui-as-bar--side):hover, :is(.ui-as-side__head, .ui-as-bar--side) :focus-visible) :is(.ui-as-side__tools, .ui-as-bar--side > .ui-as-icon-btn),
+.ui-as-app[data-collapsed] > .ui-as-side:hover .ui-as-side__tools,
+.ui-as-app[data-collapsed] > .ui-as-side > .ui-as-side__head:has(:focus-visible) .ui-as-side__tools,
+.ui-as-app[data-collapsed] > .ui-as-bar--side:is(:hover, :has(:focus-visible)) > .ui-as-icon-btn,
+.ui-as-app[data-collapsed] > .ui-as-bar--side:is(:hover, :has(:focus-visible)) ~ .ui-as-side .ui-as-side__tools,
+.ui-as-app[data-collapsed] > .ui-as-bar--side:has(~ .ui-as-side:hover) > .ui-as-icon-btn,
 .ui-as-app[data-collapsed] :is(.ui-as-side__head, .ui-as-bar--side):has(> .ui-as-side__back) :is(.ui-as-side__tools, .ui-as-icon-btn) { opacity: 1; }
-.ui-as-app[data-collapsed]:has(> :is(.ui-as-side, .ui-as-bar--side):hover, :is(.ui-as-side__head, .ui-as-bar--side) :focus-visible) .ui-as-side__logo { opacity: 0; }
+.ui-as-app[data-collapsed] > .ui-as-side:hover .ui-as-side__logo,
+.ui-as-app[data-collapsed] > .ui-as-side > .ui-as-side__head:has(:focus-visible) .ui-as-side__logo,
+.ui-as-app[data-collapsed] > .ui-as-side > .ui-as-side__head:has(:focus-visible) ~ * .ui-as-side__logo,
+.ui-as-app[data-collapsed] > .ui-as-bar--side:is(:hover, :has(:focus-visible)) .ui-as-side__logo,
+.ui-as-app[data-collapsed] > .ui-as-bar--side:is(:hover, :has(:focus-visible)) ~ .ui-as-side .ui-as-side__logo,
+.ui-as-app[data-collapsed] > .ui-as-bar--side:has(~ .ui-as-side:hover) .ui-as-side__logo { opacity: 0; }
 .ui-as-app[data-collapsed] .ui-as-side__logo { transition: opacity 140ms ease; }
 .ui-as-app[data-collapsed] .ui-as-side__back { visibility: hidden; }
 
@@ -3178,8 +3223,8 @@ export const css = /* css */ `
 .ui-as-user-menu { display: flex; align-items: center; gap: 2px; }
 .ui-as-user-action { flex: none; }
 .ui-as-user-menu > .ui-as-user { flex: 1; min-width: 0; }
-.ui-as-user-menu .ui-as-menu { width: 100%; }
-.ui-as-user-menu .ui-as-user-pop { width: 100%; min-width: 260px; }
+.ui-as-user-menu .ui-as-popover.ui-as-menu { width: var(--as-popover-anchor-w, 100%); }
+.ui-as-user-menu .ui-as-user-pop { width: var(--as-popover-anchor-w, 100%); min-width: min(260px, var(--as-popover-max-w, calc(100vw - 16px))); }
 /* The account menu's head: picture, name and email */
 .ui-as-account { display: flex; align-items: center; gap: 10px; padding: 8px 10px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .ui-as-account img, .ui-as-account .ui-as-user__initials { flex: none; width: 30px; height: 30px; border-radius: 50%; font-size: 11px; }
@@ -3720,6 +3765,8 @@ a.ui-as-side__item { text-decoration: none; cursor: pointer; }
 .ui-as-popover[data-side="top"] { top: auto; bottom: calc(100% + 6px); transform-origin: bottom left; animation-name: ui-as-popover-up; }
 .ui-as-popover[data-side="top"][data-align="end"] { transform-origin: bottom right; }
 .ui-as-popover[data-side="right"] { top: auto; bottom: 0; left: calc(100% + 12px); transform-origin: bottom left; }
+:where(.ui-as-popover[popover]) { inset: auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; color: inherit; max-width: var(--as-popover-max-w, calc(100vw - 16px)); }
+.ui-as-popover[popover]:popover-open { position: fixed; }
 .ui-as-popover[data-overflow]:not(:has(> .ui-as-menu__list, .ui-pmc)) { overflow-y: auto; overscroll-behavior: contain; }
 /* ProfileMenu scrolls its own card when constrained so its flyout side submenu (.ui-pmc__side) stays unclipped */
 .ui-as-popover[data-overflow] .ui-pmc__card { max-height: var(--as-popover-max-h); overflow-y: auto; overscroll-behavior: contain; }

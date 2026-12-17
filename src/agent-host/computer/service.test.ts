@@ -1,18 +1,44 @@
+import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ErrorCode, McpError, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import type { ComputerApp, ComputerHold, ComputerUseSettings } from '@shared/computer-use'
+import {
+  isRefusedScreenShortcut,
+  normalizeScreenKeyCode,
+  parseComputerScreenCall,
+} from '@shared/computer-screen'
+import type {
+  ComputerApp,
+  ComputerHold,
+  ComputerUseSettings,
+  RemoteComputerCaller,
+} from '@shared/computer-use'
 import { COMPUTER_APP_WAIT_MS } from '@shared/computer-use'
 import { CONTROL_WAIT_MS } from '@shared/control'
-import type { DriverCallOptions } from './driver'
+import type { HostBridgeCall } from '@shared/host-dispatch'
+import type { ComputerUseView } from '@shared/thread'
 import {
+  ComputerDriver,
+  ComputerDriverCrashError,
+  isDriverCrashError,
+  type DriverCallOptions,
+  type DriverClientLike,
+  type DriverConnection,
+  type DriverTransportLike,
+} from './driver'
+import { ComputerToolsRouter } from './remote-router'
+import {
+  APP_ACT_CRASH_LIMIT,
   ComputerUse,
   FRAME_CALL_MS,
   PAUSE_CHECK_MS,
   PAUSE_POLL_MS,
   PAUSE_SETTLE_MS,
+  isMacOs14,
+  remoteComputerSessionKey,
   type ComputerUseDeps,
   type DriverLike,
 } from './service'
+import { COMPUTER_TOOLS, computerCall, extractComputerHost } from './tools'
 
 const APPS = [
   {
@@ -95,11 +121,17 @@ interface Harness {
   notes: string[]
 }
 
-function harness(): Harness {
+function harness(overrides?: Partial<Pick<ComputerUseDeps, 'platform' | 'osRelease'>>): Harness {
   const driver = new FakeDriver()
   const h: Omit<Harness, 'service'> = {
     driver,
-    settings: { enabled: true, allowedApps: [], pauseOnUse: true, stopShortcut: '' },
+    settings: {
+      enabled: true,
+      allowedApps: [],
+      pauseOnUse: true,
+      stopShortcut: '',
+      allowRemoteAgentAutomation: false,
+    },
     asked: [],
     settled: [],
     always: [],
@@ -107,7 +139,8 @@ function harness(): Harness {
     notes: [],
   }
   const deps: ComputerUseDeps = {
-    platform: 'darwin',
+    platform: overrides?.platform ?? 'darwin',
+    ...(overrides?.osRelease !== undefined ? { osRelease: overrides.osRelease } : {}),
     driver,
     self: { pids: [13], ids: ['sh.kettu.app'] },
     settings: () => h.settings,
@@ -557,6 +590,7 @@ describe('timeout recovery and call isolation', () => {
         pauseOnUse: true,
         stopShortcut: 'CommandOrControl+Alt+.',
         allowedApps: [],
+        allowRemoteAgentAutomation: false,
       }),
       allowAppsDirectly: () => allowDirectly,
       turnRefusal: () => null,
@@ -610,5 +644,1232 @@ describe('timeout recovery and call isolation', () => {
         options: { timeoutMs: PAUSE_CHECK_MS, resetOnTimeout: false },
       },
     ])
+  })
+})
+
+describe('cross-host computer use (#5903)', () => {
+  const CALLER: RemoteComputerCaller = {
+    sourceHostName: 'Office Mac',
+    sourceSessionId: 'remote-sess-1',
+    agentId: 'claude-code',
+    agentName: 'Claude Code',
+    sessionTitle: 'Cross-host task',
+  }
+
+  function remoteHarness(overrides?: {
+    strictPermissions?: boolean
+    allowRemote?: boolean
+    enabled?: boolean
+    permissions?: { accessibility: boolean; screenRecording: boolean }
+  }) {
+    const driver = new FakeDriver()
+    const settings: ComputerUseSettings = {
+      enabled: overrides?.enabled ?? true,
+      allowedApps: [{ id: 'com.apple.textedit', name: 'TextEdit' }],
+      pauseOnUse: true,
+      stopShortcut: '',
+      allowRemoteAgentAutomation: overrides?.allowRemote ?? true,
+    }
+    let strict = overrides?.strictPermissions ?? false
+    const holds: (ComputerHold | null)[] = []
+    const localViews: { sessionId: string; view: ComputerUseView | null }[] = []
+    const localStopped: string[] = []
+    const service = new ComputerUse({
+      platform: 'darwin',
+      driver,
+      self: { pids: [13], ids: ['sh.kettu.app'] },
+      settings: () => settings,
+      hostName: () => 'Studio Mac',
+      strictPermissions: () => strict,
+      turnRefusal: () => null,
+      sessionTitle: (id) => `Local ${id}`,
+      asked: () => {},
+      settled: () => {},
+      allowAlways: () => {},
+      using: (sessionId, view) => localViews.push({ sessionId, view }),
+      permissions: async () =>
+        overrides?.permissions ?? { accessibility: true, screenRecording: true },
+      setupAsked: () => {},
+      setupDone: () => {},
+      setupSettled: () => {},
+      stopped: (sessionId) => localStopped.push(sessionId),
+      handedBack: () => {},
+      paused: () => {},
+      agent: () => ({ id: 'codex', name: 'Codex' }),
+      held: (hold) => holds.push(hold),
+      log: () => {},
+    })
+    return {
+      service,
+      driver,
+      settings,
+      holds,
+      localViews,
+      localStopped,
+      setStrict: (v: boolean) => {
+        strict = v
+      },
+    }
+  }
+
+  it('exposes optional host schema on all 12 computer_* tools and strips host before calling driver', () => {
+    expect(COMPUTER_TOOLS).toHaveLength(12)
+    for (const tool of COMPUTER_TOOLS) {
+      const props = (tool.inputSchema.properties ?? {}) as Record<string, { type?: string }>
+      expect(props.host?.type).toBe('string')
+    }
+    expect(extractComputerHost({ pid: 10, host: '  Studio Mac  ' })).toEqual({
+      host: 'Studio Mac',
+      rest: { pid: 10 },
+    })
+    expect(extractComputerHost({ pid: 10, host: '' })).toEqual({
+      host: null,
+      rest: { pid: 10 },
+    })
+    expect(() => extractComputerHost({ host: 123 })).toThrow(/computer id or display name/i)
+    expect(() => extractComputerHost({ host: 'x'.repeat(201) })).toThrow(/at most 200 characters/i)
+    expect(
+      computerCall('computer_list_windows', { pid: 10, host: 'Studio Mac' }, 'darwin'),
+    ).toMatchObject({
+      tool: 'computer_list_windows',
+      driverTool: 'list_windows',
+      args: { pid: 10 },
+      pid: 10,
+      acts: false,
+    })
+  })
+
+  it('refuses remote calls when allowRemoteAgentAutomation is off, computer use is off, or permissions are missing', async () => {
+    const offSwitch = remoteHarness({ allowRemote: false })
+    const r1 = await offSwitch.service.callRemote('dev-1', CALLER, 'computer_list_apps', {})
+    expect(r1.isError).toBe(true)
+    expect(r1.structuredContent?.code).toBe('unavailable')
+    expect(String(r1.structuredContent?.message ?? '')).toMatch(/Remote Agent automation/i)
+    expect(offSwitch.driver.calls).toHaveLength(0)
+
+    const offCu = remoteHarness({ enabled: false, allowRemote: true })
+    const r2 = await offCu.service.callRemote('dev-1', CALLER, 'computer_list_apps', {})
+    expect(r2.isError).toBe(true)
+    expect(r2.structuredContent?.code).toBe('unavailable')
+
+    const noPerm = remoteHarness({
+      allowRemote: true,
+      permissions: { accessibility: false, screenRecording: true },
+    })
+    const r3 = await noPerm.service.callRemote('dev-1', CALLER, 'computer_list_apps', {})
+    expect(r3.isError).toBe(true)
+    expect(r3.structuredContent?.code).toBe('unavailable')
+    expect(String(r3.structuredContent?.message ?? '')).toMatch(/Accessibility/i)
+  })
+
+  it('enforces target-host blocklist, strictPermissions allowlist, single-holder mutex, live switch revocation, and control actions', async () => {
+    const h = remoteHarness({ allowRemote: true, strictPermissions: false })
+
+    // Hard-blocked apps (Kettu, Terminal) stay blocked remotely.
+    const blockedKettu = await h.service.callRemote('dev-1', CALLER, 'computer_list_windows', {
+      pid: 13,
+    })
+    expect(blockedKettu.isError).toBe(true)
+    expect(blockedKettu.structuredContent?.code).toBe('blocked')
+
+    const blockedTerm = await h.service.callRemote('dev-1', CALLER, 'computer_list_windows', {
+      pid: 11,
+    })
+    expect(blockedTerm.isError).toBe(true)
+    expect(blockedTerm.structuredContent?.code).toBe('blocked')
+
+    // Allowed app succeeds, publishes hold with sourceHostName/sourceSessionId, and never pollutes local session callbacks.
+    const ok = await h.service.callRemote('dev-1', CALLER, 'computer_get_window_state', READ)
+    expect(ok.isError).toBeUndefined()
+    expect(ok.hold).toMatchObject({ app: 'TextEdit', control: 'agent' })
+    expect(h.localViews).toHaveLength(0)
+    expect(h.localStopped).toHaveLength(0)
+    const remoteKey = remoteComputerSessionKey('dev-1', CALLER.sourceSessionId)
+    expect(h.holds.at(-1)).toMatchObject({
+      sessionId: remoteKey,
+      agentName: 'Claude Code',
+      sourceHostName: 'Office Mac',
+      sourceSessionId: 'remote-sess-1',
+    })
+
+    // Single-holder lock blocks another local session and names the remote source host.
+    const localBusy = await h.service.call('local-sess', 'computer_get_window_state', READ)
+    expect(code(localBusy)).toBe('busy')
+    expect((localBusy.structuredContent as { message?: string }).message).toContain('Office Mac')
+
+    // Remote take-over pauses remote calls until hand-back resumes them.
+    const taken = h.service.controlRemote('dev-1', CALLER.sourceSessionId, 'take-over')
+    expect(taken?.control).toBe('you')
+    const callsBefore = h.driver.calls.length
+    const pendingWhilePaused = h.service.callRemote(
+      'dev-1',
+      CALLER,
+      'computer_get_window_state',
+      READ,
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(h.driver.calls.filter((c) => c.tool === 'get_window_state').length).toBe(1)
+    const handed = h.service.controlRemote('dev-1', CALLER.sourceSessionId, 'hand-back')
+    expect(handed?.control).toBe('agent')
+    const resumed = await pendingWhilePaused
+    expect(resumed.isError).toBeUndefined()
+    expect(h.driver.calls.length).toBeGreaterThan(callsBefore)
+
+    // strictPermissions requires the app to be pre-approved in settings.allowedApps.
+    h.setStrict(true)
+    const unapproved = await h.service.callRemote('dev-1', CALLER, 'computer_list_windows', {
+      pid: 12,
+    })
+    expect(unapproved.isError).toBe(true)
+    expect(unapproved.structuredContent?.code).toBe('not_allowed')
+
+    // Turning allowRemoteAgentAutomation off immediately tears down the active remote hold.
+    h.settings.allowRemoteAgentAutomation = false
+    h.service.settingsChanged()
+    expect(h.holds.at(-1)).toBeNull()
+    const afterOff = await h.service.callRemote('dev-1', CALLER, 'computer_get_window_state', READ)
+    expect(afterOff.isError).toBe(true)
+    expect(afterOff.structuredContent?.code).toBe('unavailable')
+  })
+
+  it('routes local vs remote calls in ComputerToolsRouter, enforces local turnRefusal, and syncs view/control lifecycle', async () => {
+    const localH = remoteHarness({ allowRemote: false })
+    let refusal: string | null = null
+    const bridgeCalls: HostBridgeCall[] = []
+    const syncedViews: { sessionId: string; view: ComputerUseView | null }[] = []
+    const stoppedSessions: string[] = []
+    const router = new ComputerToolsRouter({
+      local: localH.service,
+      resolveHost: async (ref) => {
+        if (ref === 'local') {
+          return {
+            hostId: null,
+            name: 'Local Mac',
+            platform: 'darwin',
+            online: true,
+            self: true,
+            projects: [],
+            agents: [],
+            load: null,
+          }
+        }
+        if (ref === 'offline-mac') {
+          return {
+            hostId: 'h-off',
+            name: 'Offline Mac',
+            platform: 'darwin',
+            online: false,
+            self: false,
+            projects: [],
+            agents: [],
+            load: null,
+          }
+        }
+        return {
+          hostId: 'h-studio',
+          name: 'Studio Mac',
+          platform: 'darwin',
+          online: true,
+          self: false,
+          projects: [],
+          agents: [],
+          load: null,
+        }
+      },
+      bridge: async (call) => {
+        bridgeCalls.push(call)
+        if (call.kind === 'computer_call') {
+          return {
+            ok: true,
+            data: {
+              content: [{ type: 'text', text: 'remote ok' }],
+              hold: {
+                app: 'TextEdit',
+                appPath: null,
+                action: 'read',
+                control: 'agent',
+                window: null,
+                act: null,
+              },
+            },
+          }
+        }
+        if (call.kind === 'computer_control') {
+          if (call.action === 'take-over') {
+            return {
+              ok: true,
+              data: {
+                hold: {
+                  app: 'TextEdit',
+                  appPath: null,
+                  action: 'read',
+                  control: 'you',
+                  window: null,
+                  act: null,
+                },
+              },
+            }
+          }
+          return { ok: true, data: { hold: null } }
+        }
+        return { ok: false, code: 'failed', message: 'unexpected' }
+      },
+      localHostName: () => 'Office Mac',
+      turnRefusal: () => refusal,
+      sessionTitle: () => 'My Task',
+      agent: () => ({ id: 'claude-code', name: 'Claude Code' }),
+      using: (sessionId, view) => syncedViews.push({ sessionId, view }),
+      stopped: (sessionId) => stoppedSessions.push(sessionId),
+      log: () => {},
+    })
+
+    // 1. Local turnRefusal blocks cross-host pivot before hitting HostBridge.
+    refusal = 'Isolated Bot sessions cannot use computer use.'
+    const blocked = await router.call('s1', 'computer_list_apps', { host: 'Studio Mac' })
+    expect(code(blocked)).toBe('unavailable')
+    expect(bridgeCalls).toHaveLength(0)
+
+    // 2. Offline target fails cleanly with unavailable.
+    refusal = null
+    const offline = await router.call('s1', 'computer_list_apps', { host: 'offline-mac' })
+    expect(code(offline)).toBe('unavailable')
+    expect(bridgeCalls).toHaveLength(0)
+
+    // 3. Online remote target routes over HostBridge and updates local session view with remoteHost.
+    const ok = await router.call('s1', 'computer_get_window_state', {
+      host: 'Studio Mac',
+      pid: 10,
+      window_id: 1,
+    })
+    expect(ok.isError).toBeUndefined()
+    expect(bridgeCalls[0]).toMatchObject({
+      kind: 'computer_call',
+      hostId: 'h-studio',
+      tool: 'computer_get_window_state',
+      input: { pid: 10, window_id: 1 },
+    })
+    expect(syncedViews.at(-1)?.view).toMatchObject({
+      app: 'TextEdit',
+      control: 'agent',
+      remoteHost: { hostId: 'h-studio', hostName: 'Studio Mac' },
+    })
+
+    // 4. Local take-over forwards computer_control and updates view to control='you'.
+    router.control('s1', 'take-over')
+    await vi.waitFor(() => expect(syncedViews.at(-1)?.view?.control).toBe('you'))
+
+    // 5. Local stop clears view, marks stopped, and blocks subsequent calls for the turn until turnEnded.
+    router.control('s1', 'stop')
+    expect(syncedViews.at(-1)?.view).toBeNull()
+    expect(stoppedSessions).toEqual(['s1'])
+    const afterStop = await router.call('s1', 'computer_list_apps', { host: 'Studio Mac' })
+    expect(code(afterStop)).toBe('stopped')
+
+    // 6. turnEnded resets stopped state for the next turn.
+    router.turnEnded('s1')
+    const nextTurn = await router.call('s1', 'computer_list_apps', { host: 'Studio Mac' })
+    expect(nextTurn.isError).toBeUndefined()
+
+    // 7. shutdown releases remaining remote holds.
+    await router.shutdown()
+    expect(bridgeCalls.at(-1)).toMatchObject({
+      kind: 'computer_control',
+      hostId: 'h-studio',
+      sourceSessionId: 's1',
+      action: 'release',
+    })
+  })
+
+  it('validates computer_screen_* calls, normalizes keys, and blocks dangerous shortcuts (#5904)', () => {
+    expect(
+      parseComputerScreenCall('computer_screen_snapshot', { display_index: 1 }, 'darwin'),
+    ).toEqual({
+      tool: 'computer_screen_snapshot',
+      displayIndex: 1,
+    })
+    expect(() =>
+      parseComputerScreenCall('computer_screen_snapshot', { display_index: -1 }, 'darwin'),
+    ).toThrow(/display_index/)
+
+    expect(
+      parseComputerScreenCall(
+        'computer_screen_act',
+        {
+          action: 'click',
+          x: 0.25,
+          y: 0.75,
+          button: 'right',
+          modifiers: ['cmd', 'shift'],
+        },
+        'darwin',
+      ),
+    ).toEqual({
+      tool: 'computer_screen_act',
+      action: 'click',
+      events: [
+        {
+          kind: 'mouseButton',
+          button: 'right',
+          action: 'click',
+          x: 0.25,
+          y: 0.75,
+          modifiers: ['meta', 'shift'],
+        },
+      ],
+      actKind: 'click',
+      actPoint: { x: 0.25, y: 0.75 },
+      includeScreenshot: false,
+    })
+    expect(() =>
+      parseComputerScreenCall('computer_screen_act', { action: 'click', x: 1.5, y: 0.2 }, 'darwin'),
+    ).toThrow(/0 to 1/)
+
+    expect(
+      parseComputerScreenCall(
+        'computer_screen_act',
+        {
+          action: 'drag',
+          x: 0.1,
+          y: 0.2,
+          to_x: 0.8,
+          to_y: 0.9,
+        },
+        'darwin',
+      ),
+    ).toMatchObject({
+      action: 'drag',
+      actKind: 'drag',
+      actPoint: { x: 0.8, y: 0.9 },
+      events: [
+        { kind: 'mouseButton', button: 'left', action: 'down', x: 0.1, y: 0.2 },
+        { kind: 'mouseMove', x: 0.8, y: 0.9 },
+        { kind: 'mouseButton', button: 'left', action: 'up', x: 0.8, y: 0.9 },
+      ],
+    })
+
+    expect(normalizeScreenKeyCode('enter')).toBe('Enter')
+    expect(normalizeScreenKeyCode('a')).toBe('KeyA')
+    expect(normalizeScreenKeyCode('5')).toBe('Digit5')
+    expect(normalizeScreenKeyCode('ArrowDown')).toBe('ArrowDown')
+
+    expect(
+      parseComputerScreenCall(
+        'computer_screen_act',
+        {
+          action: 'key',
+          key: 'c',
+          modifiers: ['cmd'],
+        },
+        'darwin',
+      ),
+    ).toMatchObject({
+      tool: 'computer_screen_act',
+      action: 'key',
+      actKind: 'key',
+      events: [{ kind: 'key', code: 'KeyC', action: 'press', modifiers: ['meta'] }],
+    })
+
+    // Dangerous system shortcuts must be refused before reaching input injection.
+    expect(isRefusedScreenShortcut('KeyQ', ['meta'], 'darwin')).toBe(true)
+    expect(isRefusedScreenShortcut('KeyQ', ['meta', 'ctrl'], 'darwin')).toBe(true)
+    expect(isRefusedScreenShortcut('F4', ['alt'], 'win32')).toBe(true)
+    expect(isRefusedScreenShortcut('Delete', ['ctrl', 'alt'], 'win32')).toBe(true)
+    expect(() =>
+      parseComputerScreenCall(
+        'computer_screen_act',
+        { action: 'key', key: 'q', modifiers: ['cmd'] },
+        'darwin',
+      ),
+    ).toThrow(/quits an app/i)
+    expect(() =>
+      parseComputerScreenCall(
+        'computer_screen_act',
+        { action: 'key', key: 'f4', modifiers: ['alt'] },
+        'win32',
+      ),
+    ).toThrow(/quits an app/i)
+
+    expect(
+      parseComputerScreenCall(
+        'computer_screen_act',
+        { action: 'type', text: '你好 Kettu!' },
+        'darwin',
+      ),
+    ).toMatchObject({
+      tool: 'computer_screen_act',
+      action: 'type',
+      actKind: 'type',
+      events: [{ kind: 'text', text: '你好 Kettu!' }],
+    })
+
+    expect(
+      parseComputerScreenCall(
+        'computer_screen_act',
+        {
+          action: 'ask_user',
+          step: 'sign_in',
+          reason: 'Please enter your Apple ID password.',
+          target: 'System Settings',
+        },
+        'darwin',
+      ),
+    ).toEqual({
+      tool: 'computer_screen_act',
+      action: 'ask_user',
+      step: 'sign_in',
+      reason: 'Please enter your Apple ID password.',
+      target: 'System Settings',
+    })
+  })
+
+  it('routes local & remote computer_screen_* tools, syncs ask/surface, and publishes calling-host targetHostName hold (#5904)', async () => {
+    const localH = remoteHarness({ allowRemote: false })
+    const bridgeCalls: HostBridgeCall[] = []
+    const syncedViews: { sessionId: string; view: ComputerUseView | null }[] = []
+    const outgoingHolds: (ComputerHold | null)[] = []
+    const router = new ComputerToolsRouter({
+      local: localH.service,
+      resolveHost: async () => ({
+        hostId: 'h-studio',
+        name: 'Studio Mac',
+        platform: 'darwin',
+        online: true,
+        self: false,
+        projects: [],
+        agents: [],
+        load: null,
+      }),
+      bridge: async (call) => {
+        bridgeCalls.push(call)
+        if (call.kind === 'remote_desktop_agent_call') {
+          return {
+            ok: true,
+            data: {
+              content: [{ type: 'text', text: 'local screen ok' }],
+              hold: {
+                app: 'Built-in Retina Display',
+                appPath: null,
+                action: 'read',
+                control: 'agent',
+                surface: 'screen',
+                window: null,
+                act: null,
+                ask: { step: 'sign_in', reason: 'Sign in locally', target: 'Safari' },
+              },
+            },
+          }
+        }
+        if (call.kind === 'computer_call') {
+          return {
+            ok: true,
+            data: {
+              content: [{ type: 'text', text: 'remote screen ok' }],
+              hold: {
+                app: 'Studio Display',
+                appPath: null,
+                action: 'act',
+                control: 'agent',
+                surface: 'screen',
+                window: null,
+                act: { seq: 1, kind: 'click', x: 0.4, y: 0.5 },
+              },
+            },
+          }
+        }
+        if (call.kind === 'remote_desktop_agent_control' || call.kind === 'computer_control') {
+          return { ok: true, data: { hold: null } }
+        }
+        return { ok: false, code: 'failed', message: 'unexpected' }
+      },
+      localHostName: () => 'Office Mac',
+      turnRefusal: () => null,
+      sessionTitle: () => 'Vision Task',
+      agent: () => ({ id: 'claude-code', name: 'Claude Code' }),
+      using: (sessionId, view) => syncedViews.push({ sessionId, view }),
+      stopped: () => {},
+      held: (hold) => outgoingHolds.push(hold),
+      log: () => {},
+    })
+
+    // 1. Local computer_screen_snapshot routes through remote_desktop_agent_call and syncs surface + ask.
+    const localSnap = await router.call('s-local', 'computer_screen_snapshot', {})
+    expect(localSnap.isError).toBeUndefined()
+    expect(bridgeCalls[0]).toMatchObject({
+      kind: 'remote_desktop_agent_call',
+      deviceId: 'local',
+      tool: 'computer_screen_snapshot',
+    })
+    expect(syncedViews.at(-1)?.view).toMatchObject({
+      app: 'Built-in Retina Display',
+      surface: 'screen',
+      ask: { step: 'sign_in', reason: 'Sign in locally', target: 'Safari' },
+    })
+
+    router.control('s-local', 'stop')
+    expect(bridgeCalls.at(-1)).toMatchObject({
+      kind: 'remote_desktop_agent_control',
+      deviceId: 'local',
+      sourceSessionId: 's-local',
+      action: 'stop',
+    })
+    expect(code(await router.call('s-local', 'computer_screen_snapshot', {}))).toBe('stopped')
+    router.turnEnded('s-local')
+
+    // 2. Cross-host computer_screen_act publishes outgoing targetHostName hold for calling-host emergency stop.
+    const remoteAct = await router.call('s-remote', 'computer_screen_act', {
+      host: 'Studio Mac',
+      action: 'click',
+      x: 0.4,
+      y: 0.5,
+    })
+    expect(remoteAct.isError).toBeUndefined()
+    expect(syncedViews.at(-1)?.view).toMatchObject({
+      surface: 'screen',
+      remoteHost: { hostId: 'h-studio', hostName: 'Studio Mac' },
+      act: { seq: 1, kind: 'click', x: 0.4, y: 0.5 },
+    })
+    expect(outgoingHolds.at(-1)).toMatchObject({
+      sessionId: 's-remote',
+      agentName: 'Claude Code',
+      targetHostName: 'Studio Mac',
+    })
+
+    // Stopping clears the outgoing hold immediately.
+    router.control('s-remote', 'stop')
+    expect(outgoingHolds.at(-1)).toBeNull()
+  })
+})
+
+describe('strict computerUse.enabled enforcement (#6145)', () => {
+  it('refuses local execution immediately when computerUse.enabled is false without calling setUp, probing permissions, or starting the driver', async () => {
+    const driver = new FakeDriver()
+    const permissions = vi.fn(async () => ({ accessibility: false, screenRecording: false }))
+    const setupAsked = vi.fn()
+    const holds: (ComputerHold | null)[] = []
+    let enabled = false
+    const service = new ComputerUse({
+      platform: 'darwin',
+      driver,
+      self: { pids: [13], ids: ['sh.kettu.app'] },
+      settings: () => ({
+        enabled,
+        allowedApps: [{ id: 'com.apple.textedit', name: 'TextEdit' }],
+        pauseOnUse: true,
+        stopShortcut: '',
+        allowRemoteAgentAutomation: false,
+      }),
+      turnRefusal: () => null,
+      sessionTitle: () => 'Session',
+      asked: () => {},
+      settled: () => {},
+      allowAlways: () => {},
+      using: () => {},
+      permissions,
+      setupAsked,
+      setupDone: () => {},
+      setupSettled: () => {},
+      stopped: () => {},
+      handedBack: () => {},
+      paused: () => {},
+      agent: () => ({ id: 'codex', name: 'Codex' }),
+      held: (hold) => holds.push(hold),
+      log: () => {},
+    })
+
+    expect(service.isEnabled()).toBe(false)
+    const res = await service.call('s1', 'computer_list_apps', {})
+    expect(res.isError).toBe(true)
+    expect(code(res)).toBe('unavailable')
+    expect(String((res.structuredContent as { message?: string }).message ?? '')).toMatch(
+      /disabled/i,
+    )
+    expect(setupAsked).not.toHaveBeenCalled()
+    expect(permissions).not.toHaveBeenCalled()
+    expect(driver.calls).toHaveLength(0)
+    expect(holds).toHaveLength(0)
+
+    // Turning enabled back on with missing OS permissions still allows the OS permission setup flow,
+    // and flipping enabled back off settles that waiting setup immediately.
+    const setupSettled = vi.fn()
+    enabled = true
+    const service2 = new ComputerUse({
+      platform: 'darwin',
+      driver,
+      self: { pids: [13], ids: ['sh.kettu.app'] },
+      settings: () => ({
+        enabled,
+        allowedApps: [],
+        pauseOnUse: true,
+        stopShortcut: '',
+        allowRemoteAgentAutomation: false,
+      }),
+      turnRefusal: () => null,
+      sessionTitle: () => 'Session',
+      asked: () => {},
+      settled: () => {},
+      allowAlways: () => {},
+      using: () => {},
+      permissions,
+      setupAsked,
+      setupDone: () => {},
+      setupSettled,
+      stopped: () => {},
+      handedBack: () => {},
+      paused: () => {},
+      agent: () => ({ id: 'codex', name: 'Codex' }),
+      held: () => {},
+      log: () => {},
+    })
+    const pending = service2.call('s2', 'computer_list_apps', {})
+    await vi.waitFor(() => expect(setupAsked).toHaveBeenCalledTimes(1))
+    enabled = false
+    service2.settingsChanged()
+    const afterOff = await pending
+    expect(afterOff.isError).toBe(true)
+    expect(code(afterOff)).toBe('unavailable')
+    expect(setupSettled).toHaveBeenCalledWith(1, 'declined')
+  })
+
+  it('refuses local, screen vision, and cross-host calls in ComputerToolsRouter when computerUse.enabled is false', async () => {
+    const localH = harness()
+    localH.settings.enabled = false
+    const bridge = vi.fn(async () => ({ ok: true as const, data: {} }))
+    const router = new ComputerToolsRouter({
+      local: localH.service,
+      enabled: () => localH.settings.enabled,
+      resolveHost: async () => ({
+        hostId: 'h-studio',
+        name: 'Studio Mac',
+        platform: 'darwin',
+        online: true,
+        self: false,
+        projects: [],
+        agents: [],
+        load: null,
+      }),
+      bridge,
+      localHostName: () => 'Office Mac',
+      turnRefusal: () => null,
+      sessionTitle: () => 'Task',
+      agent: () => ({ id: 'codex', name: 'Codex' }),
+      using: () => {},
+      stopped: () => {},
+      log: () => {},
+    })
+
+    expect(router.enabled()).toBe(false)
+    for (const [tool, input] of [
+      ['computer_list_apps', {}],
+      ['computer_screen_snapshot', {}],
+      ['computer_list_apps', { host: 'Studio Mac' }],
+    ] as const) {
+      const res = await router.call('s1', tool, input)
+      expect(res.isError).toBe(true)
+      expect(code(res)).toBe('unavailable')
+    }
+    expect(localH.driver.calls).toHaveLength(0)
+    expect(bridge).not.toHaveBeenCalled()
+  })
+})
+
+class FakeDriverStderr extends EventEmitter {
+  pushText(text: string): void {
+    this.emit('data', Buffer.from(text))
+  }
+}
+
+interface FakeDriverConnectionHandle {
+  readonly index: number
+  readonly pid: number
+  readonly stderr: FakeDriverStderr
+  readonly client: DriverClientLike
+  readonly transport: DriverTransportLike
+  emitClose: () => void
+}
+
+function makeFakeDriverConnection(
+  index: number,
+  config: {
+    connectHandler?: (handle: FakeDriverConnectionHandle) => Promise<void>
+    callHandler?: (
+      name: string,
+      args: Record<string, unknown>,
+      handle: FakeDriverConnectionHandle,
+    ) => Promise<CallToolResult>
+  } = {},
+): FakeDriverConnectionHandle {
+  const pid = 2000 + index
+  let exposedPid: number | null = null
+  const stderr = new FakeDriverStderr()
+  let closed = false
+  const pendingRejects = new Set<(error: Error) => void>()
+
+  const transport: DriverTransportLike = {
+    get pid() {
+      return exposedPid
+    },
+    stderr,
+    async start() {
+      exposedPid = pid
+    },
+    async close() {
+      exposedPid = null
+      if (!closed) {
+        closed = true
+        transport.onclose?.()
+      }
+    },
+  }
+
+  const client: DriverClientLike = {
+    async connect(t) {
+      const prevOnClose = t.onclose
+      t.onclose = () => {
+        prevOnClose?.()
+        const error = new McpError(ErrorCode.ConnectionClosed, 'Connection closed')
+        for (const reject of [...pendingRejects]) reject(error)
+        pendingRejects.clear()
+        client.onclose?.()
+      }
+      await t.start?.()
+      if (config.connectHandler) {
+        await config.connectHandler(handle)
+      }
+    },
+    async callTool(params) {
+      if (config.callHandler) {
+        return new Promise<CallToolResult>((resolve, reject) => {
+          const onReject = (error: Error) => {
+            pendingRejects.delete(onReject)
+            reject(error)
+          }
+          pendingRejects.add(onReject)
+          config.callHandler!(params.name, params.arguments, handle).then(
+            (result) => {
+              pendingRejects.delete(onReject)
+              resolve(result)
+            },
+            (error: unknown) => {
+              pendingRejects.delete(onReject)
+              reject(error)
+            },
+          )
+        })
+      }
+      return { content: [{ type: 'text', text: `${params.name} ok #${index}` }] }
+    },
+    async close() {
+      await transport.close()
+    },
+  }
+
+  const handle: FakeDriverConnectionHandle = {
+    index,
+    pid,
+    stderr,
+    client,
+    transport,
+    emitClose: () => {
+      if (!closed) {
+        closed = true
+        transport.onclose?.()
+      }
+    },
+  }
+  return handle
+}
+
+describe('cua-driver crash resilience (#6121)', () => {
+  const TEXTEDIT = [{ id: 'com.apple.textedit', name: 'TextEdit' }]
+  const NOTES = [{ id: 'com.apple.notes', name: 'Notes' }]
+
+  it('detects macOS 14 (Darwin 23.x) accurately', () => {
+    expect(isMacOs14('darwin', '23.6.0')).toBe(true)
+    expect(isMacOs14('darwin', '23.0.0')).toBe(true)
+    expect(isMacOs14('darwin', '24.1.0')).toBe(false)
+    expect(isMacOs14('darwin', '22.6.0')).toBe(false)
+    expect(isMacOs14('win32', '23.6.0')).toBe(false)
+    expect(isMacOs14('linux', '23.6.0')).toBe(false)
+  })
+
+  it('opens a cooldown circuit breaker in ComputerDriver after repeated crashes even with read-only polls interleaved', async () => {
+    vi.useFakeTimers()
+    let spawns = 0
+    const killed: number[] = []
+    const driver = new ComputerDriver({
+      path: '/fake/cua-driver',
+      log: () => {},
+      crashLimit: 3,
+      crashWindowMs: 60_000,
+      crashCooldownMs: 30_000,
+      killPid: async (pid) => {
+        killed.push(pid)
+      },
+      createConnection: async (): Promise<DriverConnection> => {
+        spawns += 1
+        const handle = makeFakeDriverConnection(spawns, {
+          callHandler: async (name, _args, current) => {
+            if (name === 'list_apps' || name === 'list_windows') {
+              return { content: [{ type: 'text', text: `${name} ok` }] }
+            }
+            current.stderr.pushText('fatal: segmentation fault')
+            current.emitClose()
+            return new Promise<CallToolResult>(() => {})
+          },
+        })
+        return { client: handle.client, transport: handle.transport }
+      },
+    })
+
+    // Crash 1 on click while a background list_windows succeeds before it.
+    await expect(driver.call('list_apps', {})).resolves.toMatchObject({
+      content: [{ text: 'list_apps ok' }],
+    })
+    const err1 = await driver.call('click', {}).catch((e: unknown) => e)
+    expect(isDriverCrashError(err1)).toBe(true)
+    expect(err1).toMatchObject({
+      crashCount: 1,
+      circuitOpen: false,
+      blockedByCircuit: false,
+      tool: 'click',
+      detail: 'fatal: segmentation fault',
+    })
+
+    // Interleaved read-only poll respawns and succeeds, but must NOT wipe the sliding crash window.
+    await expect(driver.call('list_windows', {})).resolves.toMatchObject({
+      content: [{ text: 'list_windows ok' }],
+    })
+    const err2 = await driver.call('press_key', {}).catch((e: unknown) => e)
+    expect(err2).toBeInstanceOf(ComputerDriverCrashError)
+    expect(err2).toMatchObject({ crashCount: 2, circuitOpen: false, blockedByCircuit: false })
+
+    // Crash 3 opens the circuit breaker.
+    const err3 = await driver.call('type_text', {}).catch((e: unknown) => e)
+    expect(err3).toBeInstanceOf(ComputerDriverCrashError)
+    expect(err3).toMatchObject({ crashCount: 3, circuitOpen: true, blockedByCircuit: false })
+    expect(spawns).toBe(3)
+
+    // Subsequent calls during cooldown are refused immediately WITHOUT spawning another process.
+    const blocked = await driver.call('list_windows', {}).catch((e: unknown) => e)
+    expect(blocked).toBeInstanceOf(ComputerDriverCrashError)
+    expect(blocked).toMatchObject({ crashCount: 3, circuitOpen: true, blockedByCircuit: true })
+    expect((blocked as ComputerDriverCrashError).retryAfterMs).toBeGreaterThan(0)
+    expect(spawns).toBe(3)
+
+    // Once cooldown expires, a fresh process can start again.
+    await vi.advanceTimersByTimeAsync(30_000)
+    await expect(driver.call('list_apps', {})).resolves.toMatchObject({
+      content: [{ text: 'list_apps ok' }],
+    })
+    expect(spawns).toBe(4)
+
+    await driver.stop()
+    expect(killed).toEqual([])
+  })
+
+  it('deduplicates concurrent failures from one driver crash and never counts intentional stop() or MCP timeouts as crashes', async () => {
+    let spawns = 0
+    let activeHandle: FakeDriverConnectionHandle | null = null
+    let mode: 'hang-then-crash' | 'hang-then-stop' | 'timeout' | 'epipe' = 'hang-then-crash'
+    const driver = new ComputerDriver({
+      path: '/fake/cua-driver',
+      log: () => {},
+      crashLimit: 2,
+      crashWindowMs: 60_000,
+      crashCooldownMs: 30_000,
+      killPid: async () => {},
+      createConnection: async (): Promise<DriverConnection> => {
+        spawns += 1
+        const handle = makeFakeDriverConnection(spawns, {
+          callHandler: async (_name, _args, current) => {
+            activeHandle = current
+            if (mode === 'timeout') {
+              throw new McpError(ErrorCode.RequestTimeout, 'Request timed out')
+            }
+            if (mode === 'epipe') {
+              const err = new Error('write EPIPE') as NodeJS.ErrnoException
+              err.code = 'EPIPE'
+              throw err
+            }
+            return new Promise<CallToolResult>(() => {})
+          },
+        })
+        return { client: handle.client, transport: handle.transport }
+      },
+    })
+
+    // Two concurrent calls on the same crashed session count as ONE crash (not two).
+    const p1 = driver.call('click', {})
+    const p2 = driver.call('list_windows', {})
+    await vi.waitFor(() => expect(activeHandle).not.toBeNull())
+    activeHandle!.emitClose()
+    const [r1, r2] = await Promise.all([p1.catch((e: unknown) => e), p2.catch((e: unknown) => e)])
+    expect(r1).toMatchObject({ crashCount: 1, circuitOpen: false, blockedByCircuit: false })
+    expect(r2).toMatchObject({ crashCount: 1, circuitOpen: false, blockedByCircuit: false })
+
+    // MCP -32001 timeout resets the driver but must NOT count as a crash.
+    mode = 'timeout'
+    const timedOut = await driver.call('click', {}).catch((e: unknown) => e)
+    expect(isDriverCrashError(timedOut)).toBe(false)
+    expect((timedOut as McpError).code).toBe(ErrorCode.RequestTimeout)
+
+    // EPIPE before onclose counts once (bringing total to 2 and opening the breaker).
+    mode = 'epipe'
+    const epipe = await driver.call('type_text', {}).catch((e: unknown) => e)
+    expect(epipe).toBeInstanceOf(ComputerDriverCrashError)
+    expect(epipe).toMatchObject({ crashCount: 2, circuitOpen: true, blockedByCircuit: false })
+
+    // Explicit stop() clears crash state, and stopping an in-flight call is NOT classified as a crash.
+    await driver.stop()
+    activeHandle = null
+    mode = 'hang-then-stop'
+    const stoppedCall = driver.call('click', {})
+    await vi.waitFor(() => expect(activeHandle).not.toBeNull())
+    await driver.stop()
+    const stopErr = await stoppedCall.catch((e: unknown) => e)
+    expect(isDriverCrashError(stopErr)).toBe(false)
+  })
+
+  it('classifies startup crashes during connect() as ComputerDriverCrashError', async () => {
+    let spawns = 0
+    const driver = new ComputerDriver({
+      path: '/fake/cua-driver',
+      log: () => {},
+      crashLimit: 2,
+      killPid: async () => {},
+      createConnection: async (): Promise<DriverConnection> => {
+        spawns += 1
+        const handle = makeFakeDriverConnection(spawns, {
+          connectHandler: async (current) => {
+            current.emitClose()
+            throw new McpError(ErrorCode.ConnectionClosed, 'Connection closed')
+          },
+        })
+        return { client: handle.client, transport: handle.transport }
+      },
+    })
+
+    const err1 = await driver.call('list_apps', {}).catch((e: unknown) => e)
+    expect(err1).toBeInstanceOf(ComputerDriverCrashError)
+    expect(err1).toMatchObject({ crashCount: 1, circuitOpen: false, blockedByCircuit: false })
+
+    const err2 = await driver.call('list_apps', {}).catch((e: unknown) => e)
+    expect(err2).toBeInstanceOf(ComputerDriverCrashError)
+    expect(err2).toMatchObject({ crashCount: 2, circuitOpen: true, blockedByCircuit: false })
+
+    const blocked = await driver.call('list_apps', {}).catch((e: unknown) => e)
+    expect(blocked).toMatchObject({ crashCount: 2, circuitOpen: true, blockedByCircuit: true })
+    expect(spawns).toBe(2)
+    await driver.stop()
+  })
+
+  it('clears stale snapshots on driver crash, pauses acting on an app after repeated crashes, and includes macOS 14 guidance', async () => {
+    const h = harness({ platform: 'darwin', osRelease: '23.6.0' })
+    h.settings.allowedApps = [...TEXTEDIT, ...NOTES]
+
+    // Read window first to populate apps cache + snapshot token.
+    const read = await h.service.call('a', 'computer_get_window_state', READ)
+    expect(read.isError).toBeUndefined()
+
+    // Crash 1 during computer_click: clears stale snapshots and reports macOS 14 + screen fallback guidance.
+    h.driver.override = (tool) => {
+      if (tool === 'click' || tool === 'press_key') {
+        return Promise.reject(
+          new ComputerDriverCrashError('Cua Driver crashed during click', {
+            tool,
+            crashCount: 1,
+            circuitOpen: false,
+            blockedByCircuit: false,
+          }),
+        )
+      }
+      return null
+    }
+
+    const crash1 = await h.service.call('a', 'computer_click', {
+      ...READ,
+      element_token: 's00000010:1',
+    })
+    expect(crash1.isError).toBe(true)
+    expect(code(crash1)).toBe('failed')
+    const msg1 = String((crash1.structuredContent as { message?: string }).message ?? '')
+    expect(msg1).toMatch(/crashed unexpectedly/i)
+    expect(msg1).toMatch(/macOS 14/i)
+    expect(msg1).toContain('computer_screen_snapshot')
+    expect(msg1).toContain('computer_screen_act')
+
+    // Stale element token from before the crash is now rejected before reaching the driver.
+    const callsBeforeStale = h.driver.calls.length
+    const stale = await h.service.call('a', 'computer_click', {
+      ...READ,
+      element_token: 's00000010:1',
+    })
+    expect(code(stale)).toBe('invalid')
+    expect(h.driver.calls.slice(callsBeforeStale).map((c) => c.tool)).toEqual(['list_apps'])
+
+    // Crash 2 on TextEdit reaches APP_ACT_CRASH_LIMIT (2).
+    expect(APP_ACT_CRASH_LIMIT).toBe(2)
+    const crash2 = await h.service.call('a', 'computer_press_key', { ...READ, key: 'return' })
+    expect(crash2.isError).toBe(true)
+    expect(code(crash2)).toBe('failed')
+    expect(String((crash2.structuredContent as { message?: string }).message ?? '')).toMatch(
+      /paused for the rest of this turn/i,
+    )
+
+    // Attempts 3, 4, 5 on TextEdit are refused BEFORE invoking the driver (no crash loop).
+    const actedBefore = h.driver.acted().length
+    for (let i = 0; i < 3; i++) {
+      const blocked = await h.service.call('a', 'computer_click', { ...READ, x: 10, y: 10 })
+      expect(blocked.isError).toBe(true)
+      expect(code(blocked)).toBe('failed')
+      expect(String((blocked.structuredContent as { message?: string }).message ?? '')).toMatch(
+        /paused for the rest of this turn/i,
+      )
+    }
+    expect(h.driver.acted()).toHaveLength(actedBefore)
+
+    // Read-only calls on TextEdit and acting calls on another app (Notes) still work.
+    h.driver.override = null
+    expect((await h.service.call('a', 'computer_get_window_state', READ)).isError).toBeUndefined()
+    expect(
+      (await h.service.call('a', 'computer_click', { pid: 12, window_id: 2, x: 5, y: 5 })).isError,
+    ).toBeUndefined()
+
+    // Next turn resets the per-app crash guard so TextEdit can be used again.
+    h.service.turnEnded('a')
+    expect(
+      (await h.service.call('a', 'computer_click', { ...READ, x: 10, y: 10 })).isError,
+    ).toBeUndefined()
+  })
+
+  it('omits macOS 14 note outside Darwin 23.x and avoids exact-window bring_to_front only on macOS 14', async () => {
+    const mac14 = harness({ platform: 'darwin', osRelease: '23.6.0' })
+    mac14.settings.allowedApps = TEXTEDIT
+    await mac14.service.call('a', 'computer_get_window_state', READ)
+    await mac14.service.show('a')
+    expect(mac14.driver.calls.at(-1)).toMatchObject({
+      tool: 'bring_to_front',
+      args: { pid: 10 },
+    })
+
+    const mac15 = harness({ platform: 'darwin', osRelease: '24.2.0' })
+    mac15.settings.allowedApps = TEXTEDIT
+    await mac15.service.call('a', 'computer_get_window_state', READ)
+    await mac15.service.show('a')
+    expect(mac15.driver.calls.at(-1)).toMatchObject({
+      tool: 'bring_to_front',
+      args: { pid: 10, window_id: 1 },
+    })
+
+    mac15.driver.override = (tool) =>
+      tool === 'click'
+        ? Promise.reject(new McpError(ErrorCode.ConnectionClosed, 'Connection closed'))
+        : null
+    const crash = await mac15.service.call('a', 'computer_click', { ...READ, x: 5, y: 5 })
+    const msg = String((crash.structuredContent as { message?: string }).message ?? '')
+    expect(msg).toMatch(/crashed unexpectedly/i)
+    expect(msg).not.toMatch(/macOS 14/i)
+  })
+
+  it('degrades frame() cleanly on driver crash, respects stop() mid-call, and guards blockedByCircuit without blaming the app', async () => {
+    const h = harness({ platform: 'darwin', osRelease: '23.6.0' })
+    h.settings.allowedApps = TEXTEDIT
+    await h.service.call('a', 'computer_get_window_state', READ)
+
+    // When the global driver breaker is open, frame() returns null cleanly instead of throwing.
+    const circuitErr = new ComputerDriverCrashError('Cua Driver is paused after 3 recent crashes', {
+      tool: 'click',
+      crashCount: 3,
+      circuitOpen: true,
+      blockedByCircuit: true,
+      retryAfterMs: 25_000,
+    })
+    h.driver.override = () => Promise.reject(circuitErr)
+    await expect(h.service.frame()).resolves.toBeNull()
+
+    // Circuit-blocked calls return cooldown guidance without consuming the per-app crash budget.
+    h.driver.override = (tool) => (tool === 'click' ? Promise.reject(circuitErr) : null)
+    const blocked1 = await h.service.call('a', 'computer_click', { ...READ, x: 5, y: 5 })
+    const blocked2 = await h.service.call('a', 'computer_click', { ...READ, x: 5, y: 5 })
+    expect(String((blocked1.structuredContent as { message?: string }).message ?? '')).toMatch(
+      /temporarily paused for 25s/i,
+    )
+    expect(String((blocked2.structuredContent as { message?: string }).message ?? '')).toMatch(
+      /temporarily paused for 25s/i,
+    )
+    h.driver.override = null
+    expect(
+      (await h.service.call('a', 'computer_click', { ...READ, x: 5, y: 5 })).isError,
+    ).toBeUndefined()
+
+    // Pressing stop() while a driver call is in flight returns 'stopped' instead of a crash error.
+    let rejectInFlight!: (error: Error) => void
+    h.driver.override = (tool) => {
+      if (tool !== 'click') return null
+      return new Promise<CallToolResult>((_resolve, reject) => {
+        rejectInFlight = reject
+      })
+    }
+    const pending = h.service.call('a', 'computer_click', { ...READ, x: 5, y: 5 })
+    await vi.waitFor(() => expect(rejectInFlight).toBeTypeOf('function'))
+    h.service.stop('a')
+    rejectInFlight(new McpError(ErrorCode.ConnectionClosed, 'Connection closed'))
+    expect(code(await pending)).toBe('stopped')
+  })
+
+  it('enforces per-app acting crash pauses on callRemote and resets them on remote release', async () => {
+    const h = harness({ platform: 'darwin', osRelease: '23.6.0' })
+    h.settings.allowRemoteAgentAutomation = true
+    h.settings.allowedApps = TEXTEDIT
+    const caller: RemoteComputerCaller = {
+      sourceHostName: 'Office Mac',
+      sourceSessionId: 'remote-crash-1',
+      agentId: 'codex',
+      agentName: 'Codex',
+      sessionTitle: 'Remote crash test',
+    }
+    h.driver.override = (tool) =>
+      tool === 'click'
+        ? Promise.reject(new McpError(ErrorCode.ConnectionClosed, 'Connection closed'))
+        : null
+
+    const first = await h.service.callRemote('dev-1', caller, 'computer_click', {
+      ...READ,
+      x: 5,
+      y: 5,
+    })
+    expect(first.isError).toBe(true)
+    expect(first.structuredContent?.code).toBe('failed')
+    expect(String(first.structuredContent?.message ?? '')).toMatch(/macOS 14/i)
+
+    const second = await h.service.callRemote('dev-1', caller, 'computer_click', {
+      ...READ,
+      x: 5,
+      y: 5,
+    })
+    expect(second.isError).toBe(true)
+    expect(String(second.structuredContent?.message ?? '')).toMatch(
+      /paused for the rest of this turn/i,
+    )
+
+    const actedBefore = h.driver.acted().length
+    const third = await h.service.callRemote('dev-1', caller, 'computer_click', {
+      ...READ,
+      x: 5,
+      y: 5,
+    })
+    expect(third.isError).toBe(true)
+    expect(h.driver.acted()).toHaveLength(actedBefore)
+
+    // Releasing the remote session clears the per-app crash guard.
+    h.service.controlRemote('dev-1', caller.sourceSessionId, 'release')
+    h.driver.override = null
+    const recovered = await h.service.callRemote('dev-1', caller, 'computer_click', {
+      ...READ,
+      x: 5,
+      y: 5,
+    })
+    expect(recovered.isError).toBeUndefined()
   })
 })

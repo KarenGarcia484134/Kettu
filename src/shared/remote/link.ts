@@ -25,6 +25,18 @@ import {
 } from './keepalive'
 import type { KeyPair } from './noise'
 import {
+  isP2pMessage,
+  P2P_DATA_FEATURE,
+  P2P_DATA_LABEL,
+  P2P_FEATURE,
+  P2pBackoff,
+  P2pPunchError,
+  parseP2p,
+  PeerOffer,
+  type P2pFailureReason,
+  type PeerSystem,
+} from './p2p'
+import {
   CompareTimer,
   PathTimes,
   PROBE_TIMEOUT_MS,
@@ -252,18 +264,32 @@ export async function openChannel(
  * connection itself when the welcome does not come within `timeoutMs`; null waits as long as the
  * owner takes to decide on a pairing.
  */
-export function awaitWelcome(opened: Opened, timeoutMs: number | null): Promise<Answer> {
+export function awaitWelcome(
+  opened: Opened,
+  timeoutMs: number | null,
+  signal?: AbortSignal,
+): Promise<Answer> {
   return new Promise((resolve) => {
     let closing: ClosingReason | null = null
     let done = false
     const later: Later[] = []
+    const onAbort = (): void => {
+      opened.channel.close()
+      settle({ closing })
+    }
     const timer = timeoutMs === null ? null : setTimeout(() => opened.channel.close(), timeoutMs)
     const settle = (value: Answer): void => {
       if (done) return
       done = true
       if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       resolve(value)
     }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     opened.channel.onMessage((value) => {
       // What follows the welcome before its taker listens, for the taker.
       if (done) return void later.push({ kind: 'json', value })
@@ -329,6 +355,10 @@ export interface HostLinkOptions {
   retryDelay?: (failures: number) => number
   /** When a quiet host is pinged and given up, DEVICE_KEEPALIVE unless a test shortens it. */
   keepalive?: KeepaliveTimings
+  /** WebRTC peer-to-peer backend for direct NAT traversal; null/absent disables P2P. */
+  peers?: PeerSystem | null
+  /** Reports anonymous aggregate P2P punch outcomes for the daily relay report. */
+  punched?: (opened: boolean, reason?: P2pFailureReason) => void
 }
 
 /** The host protocol over the channel, kept connected. */
@@ -337,6 +367,9 @@ export class HostLink {
   private current: LinkState = { kind: 'connecting' }
   private connecting = false
   private stopped = false
+  private generation = 0
+  private readonly stopController = new AbortController()
+  private readonly pendingClose = new Set<() => void>()
   private failures = 0
   private drops = 0
   private timer: ReturnType<typeof setTimeout> | null = null
@@ -371,6 +404,12 @@ export class HostLink {
   private readonly compares = new CompareTimer(() => void this.compare())
   /** The connection a move left, until its move is welcomed or it takes the session back. */
   private aside: Aside | null = null
+  /** Active outbound P2P offers keyed by attempt id. */
+  private readonly p2pOffers = new Map<string, PeerOffer>()
+  /** Reusable established RTCPeerConnection for single-PC dual-channel sharing. */
+  private activePeer: PeerOffer | null = null
+  /** Exponential backoff after failed P2P punches. */
+  private readonly p2pBackoff = new P2pBackoff()
 
   constructor(private readonly options: HostLinkOptions) {}
 
@@ -387,6 +426,119 @@ export class HostLink {
     return this.session?.route ?? null
   }
 
+  /** Features advertised in the host's latest welcome (empty while disconnected). */
+  get welcomeFeatures(): readonly string[] {
+    return this.session?.welcome.features ?? []
+  }
+
+  /** Credentials needed to open a companion `role: 'data'` channel to the same host. */
+  get dataCredentials(): {
+    hostKey: Uint8Array
+    key: KeyPair
+    hello: Hello
+  } {
+    return {
+      hostKey: this.options.hostKey,
+      key: this.options.key,
+      hello: { ...this.options.hello, role: 'data' },
+    }
+  }
+
+  /**
+   * Opens a WebRTC `kettu-data` DataChannel transport over this active Control Lane session.
+   * Reuses an already-open `RTCPeerConnection` when possible (single-PC dual-channel) and reports
+   * anonymous punch outcomes via `options.punched`.
+   */
+  async openP2pDataTransport(
+    signal?: AbortSignal,
+    options?: { bypassBackoff?: boolean },
+  ): Promise<Transport> {
+    const session = this.session
+    if (this.stopped || !session) {
+      throw new P2pPunchError('closed', 'Host session is offline')
+    }
+    const features = session.welcome.features
+    if (!features.includes(P2P_DATA_FEATURE) && !features.includes(P2P_FEATURE)) {
+      throw new P2pPunchError('unsupported', 'Host does not support WebRTC P2P')
+    }
+    const system = this.options.peers ?? null
+    if (!system) {
+      throw new P2pPunchError('unsupported', 'Browser WebRTC is unavailable')
+    }
+    if (signal?.aborted) throw aborted()
+
+    if (this.activePeer?.isReusable) {
+      try {
+        const transport = await this.activePeer.openChannel(P2P_DATA_LABEL)
+        if (this.stopped) {
+          transport.close()
+          throw new P2pPunchError('closed', 'Host session is offline')
+        }
+        if (signal?.aborted) {
+          transport.close()
+          throw aborted()
+        }
+        this.p2pBackoff.recordSuccess()
+        this.options.punched?.(true)
+        return transport
+      } catch (error) {
+        if (this.stopped || signal?.aborted) throw error
+        this.activePeer = null
+      }
+    }
+
+    if (options?.bypassBackoff) {
+      this.p2pBackoff.reset()
+    } else if (!this.p2pBackoff.canAttempt()) {
+      const waitMs = this.p2pBackoff.retryAfterMs()
+      const err = new P2pPunchError('rate_limited', `P2P punch cooling down (${waitMs}ms)`)
+      throw Object.assign(err, { retryAfterMs: waitMs })
+    }
+
+    const offer = new PeerOffer({
+      system,
+      label: P2P_DATA_LABEL,
+      send: (message) => {
+        if (this.session === session) this.send({ ...message })
+      },
+    })
+    this.p2pOffers.set(offer.id, offer)
+    const onAbort = (): void => offer.close()
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      const transport = await offer.opened
+      if (this.stopped) {
+        transport.close()
+        throw new P2pPunchError('closed', 'Host session is offline')
+      }
+      if (signal?.aborted) {
+        transport.close()
+        throw aborted()
+      }
+      this.activePeer = offer
+      this.p2pBackoff.recordSuccess()
+      this.options.punched?.(true)
+      return transport
+    } catch (error) {
+      if (signal?.aborted) throw aborted()
+      if (this.stopped) throw new P2pPunchError('closed', 'Host session is offline')
+      const reason: P2pFailureReason = error instanceof P2pPunchError ? error.reason : 'ice_failed'
+      this.p2pBackoff.recordFailure(reason)
+      this.options.punched?.(false, reason)
+      throw error instanceof P2pPunchError ? error : new P2pPunchError(reason)
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+      this.p2pOffers.delete(offer.id)
+    }
+  }
+
+  private closeP2pOffers(): void {
+    for (const offer of [...this.p2pOffers.values()]) offer.close()
+    this.p2pOffers.clear()
+    this.activePeer = null
+  }
+
   /** Triggers an immediate route comparison (or reconnect try) after a relay preference change. */
   recheckRoutes(): void {
     if (this.stopped || this.connecting || this.taking) return
@@ -401,7 +553,33 @@ export class HostLink {
     }
   }
 
+  private isStale(gen: number): boolean {
+    return this.stopped || this.generation !== gen
+  }
+
+  private trackPending(close: () => void): () => void {
+    this.pendingClose.add(close)
+    return () => {
+      this.pendingClose.delete(close)
+    }
+  }
+
+  private closePendingAttempts(): void {
+    for (const close of [...this.pendingClose]) {
+      this.pendingClose.delete(close)
+      try {
+        close()
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+
   start(): void {
+    if (this.stopped) {
+      this.options.adopt?.opened.channel.close()
+      return
+    }
     const adopted = this.options.adopt
     if (adopted) {
       const route = adopted.route ?? this.routes()[0]!
@@ -414,6 +592,7 @@ export class HostLink {
    * pings the host, so a connection that went is noticed soon, and compares the routes again.
    */
   wake(): void {
+    this.p2pBackoff.reset()
     if (this.stopped || this.connecting || this.taking) return
     const session = this.session
     if (session) {
@@ -427,10 +606,23 @@ export class HostLink {
 
   stop(): void {
     this.stopped = true
-    if (this.timer) clearTimeout(this.timer)
+    this.generation++
+    if (!this.stopController.signal.aborted) {
+      this.stopController.abort()
+    }
+    this.closeP2pOffers()
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
     this.compares.stop()
     this.acks.pause()
-    if (this.keptTimer) clearTimeout(this.keptTimer)
+    if (this.keptTimer) {
+      clearTimeout(this.keptTimer)
+      this.keptTimer = null
+    }
+    this.closePendingAttempts()
+    this.session?.keepalive?.stop()
     this.session?.channel.close()
     if (this.session) {
       this.session = null
@@ -574,6 +766,7 @@ export class HostLink {
 
   private async connect(): Promise<void> {
     if (this.stopped || this.session || this.connecting || this.taking) return
+    const gen = this.generation
     this.connecting = true
     let opened: Opened
     let route: LinkRoute
@@ -593,12 +786,22 @@ export class HostLink {
       const primaryKeys = new Set(primary.map((entry) => entry.key))
       const fallback = routes.filter((entry) => !primaryKeys.has(entry.key))
       try {
-        ;({ opened, route } = await this.race(primary.length > 0 ? primary : routes))
+        ;({ opened, route } = await this.race(primary.length > 0 ? primary : routes, gen))
       } catch (primaryError) {
-        if (this.stopped || fallback.length === 0 || primaryError instanceof HandshakeDropped) {
+        if (
+          this.isStale(gen) ||
+          fallback.length === 0 ||
+          primaryError instanceof HandshakeDropped
+        ) {
           throw primaryError
         }
-        ;({ opened, route } = await this.race(fallback))
+        ;({ opened, route } = await this.race(fallback, gen))
+      }
+      if (this.isStale(gen)) {
+        opened.channel.close()
+        opened.transport.close()
+        this.connecting = false
+        return
       }
       // Said on the winner alone, so a losing route never spends the token.
       void opened.channel
@@ -606,6 +809,7 @@ export class HostLink {
         .catch(() => opened.channel.close())
     } catch (error) {
       this.connecting = false
+      if (this.isStale(gen)) return
       // The host took the WebSocket and dropped the handshake: it may not know this key now.
       if (error instanceof HandshakeDropped && ++this.drops >= DROPS_UNKNOWN) {
         return this.end('removed')
@@ -615,8 +819,22 @@ export class HostLink {
     }
     this.drops = 0
     this.times.sample(route.key, opened.channel.handshakeMs)
-    const answer = await awaitWelcome(opened, WELCOME_TIMEOUT_MS)
+    const untrackOpened = this.trackPending(() => {
+      opened.channel.close()
+      opened.transport.close()
+    })
+    let answer: Answer
+    try {
+      answer = await awaitWelcome(opened, WELCOME_TIMEOUT_MS, this.stopController.signal)
+    } finally {
+      untrackOpened()
+    }
     this.connecting = false
+    if (this.isStale(gen)) {
+      opened.channel.close()
+      opened.transport.close()
+      return
+    }
     if ('welcome' in answer) {
       return this.welcomed(opened, answer.welcome, answer.later, resume !== null, route)
     }
@@ -642,8 +860,25 @@ export class HostLink {
   }
 
   private end(reason: LinkStop): void {
+    if (this.stopped) return
     this.stopped = true
-    if (this.keptTimer) clearTimeout(this.keptTimer)
+    this.generation++
+    if (!this.stopController.signal.aborted) {
+      this.stopController.abort()
+    }
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    this.compares.stop()
+    this.acks.pause()
+    if (this.keptTimer) {
+      clearTimeout(this.keptTimer)
+      this.keptTimer = null
+    }
+    this.closePendingAttempts()
+    this.aside?.close()
+    this.aside = null
     this.resumeToken = null
     const ended = linkError('host_restarted', 'This browser no longer connects to the host')
     this.lose(ended)
@@ -659,6 +894,11 @@ export class HostLink {
     askedResume: boolean,
     route: LinkRoute,
   ): void {
+    if (this.stopped) {
+      opened.channel.close()
+      opened.transport.close()
+      return
+    }
     const session: Session = {
       ...opened,
       route,
@@ -866,63 +1106,120 @@ export class HostLink {
 
   /** A route's connection past its handshake, without a hello, or null within the probe's time. */
   private async probe(route: LinkRoute): Promise<LinkRoute & { opened: Opened | null }> {
+    const gen = this.generation
+    if (this.isStale(gen)) return { ...route, opened: null }
     let transport: Transport | null = null
+    let untrackTransport: (() => void) | null = null
     let late = false
+    const onStop = (): void => {
+      late = true
+      transport?.close()
+    }
+    this.stopController.signal.addEventListener('abort', onStop, { once: true })
     const timer = setTimeout(() => {
       late = true
       transport?.close()
     }, PROBE_TIMEOUT_MS)
     try {
       transport = await route.dial()
-      if (late) throw new Error('Too late')
+      if (late || this.isStale(gen)) throw new Error('Too late')
+      const dialed = transport
+      untrackTransport = this.trackPending(() => dialed.close())
       const { opened } = await startDeviceChannel({
         transport,
         hostKey: this.options.hostKey,
         key: this.options.key,
         hello: null,
       })
-      return { ...route, opened: { channel: await opened, transport } }
+      if (late || this.isStale(gen)) {
+        void opened.then(
+          (lateChannel) => lateChannel.close(),
+          () => {},
+        )
+        throw new Error('Too late')
+      }
+      const channel = await opened
+      if (late || this.isStale(gen)) {
+        channel.close()
+        throw new Error('Too late')
+      }
+      return { ...route, opened: { channel, transport } }
     } catch {
       transport?.close()
       return { ...route, opened: null }
     } finally {
+      untrackTransport?.()
+      this.stopController.signal.removeEventListener('abort', onStop)
       clearTimeout(timer)
     }
   }
 
   /** Every route at once; the first to finish its handshake wins and the others are closed. */
-  private race(routes: LinkRoute[]): Promise<{ opened: Opened; route: LinkRoute }> {
+  private race(routes: LinkRoute[], gen: number): Promise<{ opened: Opened; route: LinkRoute }> {
     return new Promise((resolve, reject) => {
+      if (this.isStale(gen)) return reject(aborted())
+      if (routes.length === 0) return reject(new Error('No route to the host'))
       let failed = 0
       let dropped = false
       let done = false
+      const signal = this.stopController.signal
+      const onStop = (): void => {
+        if (done) return
+        done = true
+        reject(aborted())
+      }
+      signal.addEventListener('abort', onStop, { once: true })
+      const finish = (): void => {
+        signal.removeEventListener('abort', onStop)
+      }
       for (const route of routes) {
         void (async () => {
           let transport: Transport | null = null
+          let untrackTransport: (() => void) | null = null
           try {
             transport = await route.dial()
-            if (done) return transport.close()
+            if (done || this.isStale(gen)) {
+              transport.close()
+              return
+            }
+            const dialed = transport
+            untrackTransport = this.trackPending(() => dialed.close())
             const { opened } = await startDeviceChannel({
               transport,
               hostKey: this.options.hostKey,
               key: this.options.key,
               hello: null,
             })
+            if (done || this.isStale(gen)) {
+              transport.close()
+              void opened.then(
+                (lateChannel) => lateChannel.close(),
+                () => {},
+              )
+              return
+            }
             const channel = await opened
-            if (done) return channel.close()
+            if (done || this.isStale(gen)) {
+              channel.close()
+              transport.close()
+              return
+            }
             done = true
+            finish()
             resolve({ opened: { channel, transport }, route })
           } catch (error) {
             transport?.close()
             if (error instanceof HandshakeDropped) dropped = true
             if (++failed === routes.length && !done) {
               done = true
+              finish()
               reject(dropped ? new HandshakeDropped() : error)
             }
+          } finally {
+            untrackTransport?.()
           }
         })()
       }
-      if (routes.length === 0) reject(new Error('No route to the host'))
     })
   }
 
@@ -933,9 +1230,14 @@ export class HostLink {
    * the old connection.
    */
   private async move(opened: Opened, route: LinkRoute): Promise<void> {
+    const gen = this.generation
     const from = this.session
     const token = this.resumeToken
-    if (!from || token === null) return opened.channel.close()
+    if (this.isStale(gen) || !from || token === null) {
+      opened.channel.close()
+      opened.transport.close()
+      return
+    }
     this.taking = true
     from.keepalive?.stop()
     this.session = null
@@ -948,9 +1250,22 @@ export class HostLink {
     void opened.channel
       .send({ ...this.options.hello, resume: { token, received: this.acks.received } })
       .catch(() => opened.channel.close())
-    const answer = await awaitWelcome(opened, WELCOME_TIMEOUT_MS)
+    const untrackOpened = this.trackPending(() => {
+      opened.channel.close()
+      opened.transport.close()
+    })
+    let answer: Answer
+    try {
+      answer = await awaitWelcome(opened, WELCOME_TIMEOUT_MS, this.stopController.signal)
+    } finally {
+      untrackOpened()
+    }
     this.taking = false
-    if (this.stopped) return opened.channel.close()
+    if (this.isStale(gen)) {
+      opened.channel.close()
+      opened.transport.close()
+      return
+    }
     if ('welcome' in answer) return this.welcomed(opened, answer.welcome, answer.later, true, route)
     this.times.failed(route.key)
     this.options.onRouteFailed?.(route)
@@ -971,14 +1286,29 @@ export class HostLink {
 
   /** Takes the session over on a connection kept aside; nothing shows a drop meanwhile. */
   private async promote(aside: Aside): Promise<void> {
+    const gen = this.generation
+    if (this.isStale(gen)) return aside.close()
     this.taking = true
     const opened: Opened = {
       channel: aside.promote(this.acks.received),
       transport: aside.via.transport,
     }
-    const answer = await awaitWelcome(opened, PROMOTE_TIMEOUT_MS)
+    const untrackOpened = this.trackPending(() => {
+      opened.channel.close()
+      opened.transport.close()
+    })
+    let answer: Answer
+    try {
+      answer = await awaitWelcome(opened, PROMOTE_TIMEOUT_MS, this.stopController.signal)
+    } finally {
+      untrackOpened()
+    }
     this.taking = false
-    if (this.stopped) return opened.channel.close()
+    if (this.isStale(gen)) {
+      opened.channel.close()
+      opened.transport.close()
+      return
+    }
     if ('welcome' in answer) {
       return this.welcomed(opened, answer.welcome, answer.later, true, aside.via.route)
     }
@@ -1002,6 +1332,7 @@ export class HostLink {
    * never went wait for the next.
    */
   private lose(error: LinkError): void {
+    this.closeP2pOffers()
     this.acks.reset()
     for (const outgoing of [...this.outgoing]) {
       if (outgoing.id !== null) this.settle(outgoing).reject(error)
@@ -1086,6 +1417,11 @@ export class HostLink {
     }
     const message = value as Record<string, unknown>
     if (message.type !== 'closing' && resumable(session)) this.acks.counted()
+    if (isP2pMessage(message)) {
+      const signal = parseP2p(message)
+      if (signal) this.p2pOffers.get(signal.id)?.signal(signal)
+      return
+    }
     switch (message.type) {
       case 'response': {
         const outgoing = this.takeOutgoing(message.id)

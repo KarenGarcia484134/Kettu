@@ -11,6 +11,7 @@ import { Popover } from '@base-ui/react/popover'
 import { useTranslation } from 'react-i18next'
 import { isSkillCommand, type SlashCommand } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
+import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { foldersOf } from '@renderer/features/session/composer/mentions'
 import { usePane } from '@renderer/features/split/pane-context'
 import { onHost } from '@renderer/lib/host-paths'
@@ -102,6 +103,13 @@ export function projectOf(
   return sets
 }
 
+const EMPTY_BOT_REFS: BotMentionRef[] = []
+
+function parseGitHubRepoSlug(raw: string): { owner: string; repo: string } | null {
+  const slash = raw.indexOf('/')
+  return slash > 0 ? { owner: raw.slice(0, slash), repo: raw.slice(slash + 1) } : null
+}
+
 /**
  * The chips of a prompt box: what they resolve against, the attachments they stand for (which the
  * tray leaves out), the preview a chip shows under the pointer, the note after a link is pasted,
@@ -147,35 +155,43 @@ export function usePromptChips({
     [projectPath, projects],
   )
   const ownerPath = ownerProject?.path ?? null
-  const summaries = useGitStore((s) => (ownerPath ? s.repositories[ownerPath] : undefined))
-  const selectedRepo = useGitStore((s) => (ownerPath ? s.selectedRepo[ownerPath] : undefined))
-  const statusMap = useGitStore((s) => s.status)
-  const activeRepoRoot = useMemo(
-    () =>
-      projectPath
-        ? resolveActiveRepository({
-            project: ownerProject,
-            summaries,
-            sessionFolder: projectPath,
-            selectedRepo,
-          })
-        : null,
-    [projectPath, ownerProject, summaries, selectedRepo],
-  )
-  const { githubRepo, githubRepos } = useMemo(() => {
-    if (!projectPath) return { githubRepo: null, githubRepos: undefined }
+  // Select only the serialized GitHub repo slugs so unrelated git status updates never re-render or reconfigure CodeMirror.
+  const githubReposKey = useGitStore((s) => {
+    if (!projectPath) return ''
+    const summaries = ownerPath ? s.repositories[ownerPath] : undefined
+    const selectedRepo = ownerPath ? s.selectedRepo[ownerPath] : undefined
+    const activeRepoRoot = resolveActiveRepository({
+      project: ownerProject,
+      summaries,
+      sessionFolder: projectPath,
+      selectedRepo,
+    })
     const { repos, currentRepo } = collectProjectGitHubRepos({
       project: ownerProject,
       sessionFolder: projectPath,
       activeRepoRoot,
-      statusMap,
+      statusMap: s.status,
       summaries,
     })
+    const cur = currentRepo ? `${currentRepo.owner}/${currentRepo.repo}` : ''
+    return `${cur}\0${repos.map((r) => `${r.owner}/${r.repo}`).join(',')}`
+  })
+  const { githubRepo, githubRepos } = useMemo(() => {
+    if (!githubReposKey) return { githubRepo: null, githubRepos: undefined }
+    const sep = githubReposKey.indexOf('\0')
+    const curStr = githubReposKey.slice(0, sep)
+    const listStr = githubReposKey.slice(sep + 1)
+    const repos = listStr
+      ? listStr
+          .split(',')
+          .map(parseGitHubRepoSlug)
+          .filter((item): item is { owner: string; repo: string } => item !== null)
+      : []
     return {
-      githubRepo: currentRepo,
+      githubRepo: curStr ? parseGitHubRepoSlug(curStr) : null,
       githubRepos: repos.length > 0 ? repos : undefined,
     }
-  }, [projectPath, ownerProject, activeRepoRoot, statusMap, summaries])
+  }, [githubReposKey])
   const mentions = useBoxText({ source }, (text) => /[@＠]/.test(text))
   useEffect(() => {
     if (projectPath && mentions) ensureFiles(projectPath)
@@ -186,18 +202,24 @@ export function usePromptChips({
   const plugins = useDraftMentions(draft)
   const quotes = useDraftQuotes(draft)
   const sessionMentions = useDraftSessionMentions(draft)
-  const botsById = useBotsStore((s) => s.byId)
-  const bots = useMemo<BotMentionRef[]>(
-    () =>
-      Object.values(botsById).map((bot) => ({
-        id: bot.id,
-        handle: bot.handle,
-        name: bot.name,
-        avatar: bot.avatar,
-        description: bot.description,
-      })),
-    [botsById],
-  )
+  // Narrow bot subscription to mention metadata so bot status/activity updates keep `chipContext` stable.
+  const botsMetaKey = useBotsStore((s) => {
+    let key = ''
+    for (const bot of Object.values(s.byId)) {
+      key += `${bot.id}\0${bot.handle}\0${bot.name}\0${JSON.stringify(bot.avatar)}\0${bot.description ?? ''}\n`
+    }
+    return key
+  })
+  const bots = useMemo<BotMentionRef[]>(() => {
+    if (!botsMetaKey) return EMPTY_BOT_REFS
+    return Object.values(useBotsStore.getState().byId).map((bot) => ({
+      id: bot.id,
+      handle: bot.handle,
+      name: bot.name,
+      avatar: bot.avatar,
+      description: bot.description,
+    }))
+  }, [botsMetaKey])
   const resolve = useMemo(
     () => mentionResolver(attachments, project, surfaces, plugins, bots),
     [attachments, project, surfaces, plugins, bots],
@@ -455,133 +477,139 @@ export function usePromptChips({
       {links.dialog}
       <Popover.Root open={!!hover}>
         <Popover.Portal>
-          <Popover.Positioner
-            anchor={hover?.element}
-            side="top"
-            align="start"
-            sideOffset={8}
-            collisionBoundary={hoverBoundary}
-            collisionPadding={collisionPadding}
-            collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
-            className={cn(
-              'isolate z-(--layer-menu) outline-none',
-              !interactiveHover && 'pointer-events-none',
-            )}
-          >
-            <Popover.Popup
-              data-overlay-layer=""
-              initialFocus={false}
-              finalFocus={false}
-              onPointerEnter={
-                interactiveHover ? () => window.clearTimeout(closeTimer.current) : undefined
-              }
-              onPointerLeave={
-                interactiveHover
-                  ? () => {
-                      window.clearTimeout(closeTimer.current)
-                      closeTimer.current = window.setTimeout(
-                        () => setHover(null),
-                        FILE_HOVER_CLOSE_DELAY_MS,
-                      )
-                    }
-                  : undefined
-              }
+          <HostPopoverTopLayer>
+            <Popover.Positioner
+              anchor={hover?.element}
+              side="top"
+              align="start"
+              sideOffset={8}
+              collisionBoundary={hoverBoundary}
+              collisionPadding={collisionPadding}
+              collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
               className={cn(
-                POPUP,
-                scrollableFileHover
-                  ? cn('flex flex-col overflow-hidden p-0', FILE_HOVER_POPUP_SIZE)
-                  : interactiveQuoteHover
-                    ? 'max-w-[min(var(--available-width,100vw),calc(100vw-24px))] overflow-hidden'
-                    : 'pointer-events-none max-w-[min(var(--available-width,100vw),calc(100vw-24px))] overflow-hidden',
+                'isolate z-(--layer-menu) outline-none',
+                !interactiveHover && 'pointer-events-none',
               )}
             >
-              {hover && (
-                <ChipPreview
-                  chip={hover.chip}
-                  item={attachments.find(
-                    (a) => 'attachmentKey' in hover.chip && a.key === hover.chip.attachmentKey,
-                  )}
-                  commands={commands}
-                  agentName={agentName}
-                  sessionId={sessionId}
-                  projectPath={projectPath}
-                  hostId={hostId}
-                  inSession={!!panelBrowserSession(panel) && !isWeb}
-                  onOpen={() => open(hover.chip)}
-                />
-              )}
-            </Popover.Popup>
-          </Popover.Positioner>
+              <Popover.Popup
+                data-overlay-layer=""
+                initialFocus={false}
+                finalFocus={false}
+                onPointerEnter={
+                  interactiveHover ? () => window.clearTimeout(closeTimer.current) : undefined
+                }
+                onPointerLeave={
+                  interactiveHover
+                    ? () => {
+                        window.clearTimeout(closeTimer.current)
+                        closeTimer.current = window.setTimeout(
+                          () => setHover(null),
+                          FILE_HOVER_CLOSE_DELAY_MS,
+                        )
+                      }
+                    : undefined
+                }
+                className={cn(
+                  POPUP,
+                  scrollableFileHover
+                    ? cn('flex flex-col overflow-hidden p-0', FILE_HOVER_POPUP_SIZE)
+                    : interactiveQuoteHover
+                      ? 'max-w-[min(var(--available-width,100vw),calc(100vw-24px))] overflow-hidden'
+                      : 'pointer-events-none max-w-[min(var(--available-width,100vw),calc(100vw-24px))] overflow-hidden',
+                )}
+              >
+                {hover && (
+                  <ChipPreview
+                    chip={hover.chip}
+                    item={attachments.find(
+                      (a) => 'attachmentKey' in hover.chip && a.key === hover.chip.attachmentKey,
+                    )}
+                    commands={commands}
+                    agentName={agentName}
+                    sessionId={sessionId}
+                    projectPath={projectPath}
+                    hostId={hostId}
+                    inSession={!!panelBrowserSession(panel) && !isWeb}
+                    onOpen={() => open(hover.chip)}
+                  />
+                )}
+              </Popover.Popup>
+            </Popover.Positioner>
+          </HostPopoverTopLayer>
         </Popover.Portal>
       </Popover.Root>
       <Popover.Root open={!!pasted}>
         <Popover.Portal>
-          <Popover.Positioner
-            anchor={() =>
-              pasted ? (editor.current?.chipElement(pasted.from) ?? anchor.current) : null
-            }
-            side="top"
-            align="start"
-            sideOffset={4}
-            collisionBoundary={pastedBoundary}
-            collisionPadding={collisionPadding}
-            collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
-            className="isolate z-(--layer-menu) outline-none app-region-no-drag"
-          >
-            <Popover.Popup
-              data-overlay-layer=""
-              initialFocus={false}
-              finalFocus={false}
-              className="flex items-center gap-2.5 rounded-lg bg-toast py-1.5 pr-1.5 pl-2.5 text-hint text-toast-foreground shadow-toast outline-none data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 motion-reduce:animate-none"
+          <HostPopoverTopLayer>
+            <Popover.Positioner
+              anchor={() =>
+                pasted ? (editor.current?.chipElement(pasted.from) ?? anchor.current) : null
+              }
+              side="top"
+              align="start"
+              sideOffset={4}
+              collisionBoundary={pastedBoundary}
+              collisionPadding={collisionPadding}
+              collisionAvoidance={HOVER_COLLISION_AVOIDANCE}
+              className="isolate z-(--layer-menu) outline-none app-region-no-drag"
             >
-              {t('chips.pastedLink')}
-              <button
-                type="button"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={keepPasted}
-                className="flex h-5.5 items-center gap-1.5 rounded-lg bg-toast-foreground/12 px-1.75 text-small font-semibold outline-none focus-ring hover:bg-toast-foreground/20"
+              <Popover.Popup
+                data-overlay-layer=""
+                initialFocus={false}
+                finalFocus={false}
+                className="flex items-center gap-2.5 rounded-lg bg-toast py-1.5 pr-1.5 pl-2.5 text-hint text-toast-foreground shadow-toast outline-none data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 motion-reduce:animate-none"
               >
-                {t('chips.pasteAsText')}
-                <span className="opacity-80">{formatShortcut('Mod+Shift+V')}</span>
-              </button>
-            </Popover.Popup>
-          </Popover.Positioner>
+                {t('chips.pastedLink')}
+                <button
+                  type="button"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={keepPasted}
+                  className="flex h-5.5 items-center gap-1.5 rounded-lg bg-toast-foreground/12 px-1.75 text-small font-semibold outline-none focus-ring hover:bg-toast-foreground/20"
+                >
+                  {t('chips.pasteAsText')}
+                  <span className="opacity-80">{formatShortcut('Mod+Shift+V')}</span>
+                </button>
+              </Popover.Popup>
+            </Popover.Positioner>
+          </HostPopoverTopLayer>
         </Popover.Portal>
       </Popover.Root>
       <Popover.Root open={strip}>
         <Popover.Portal>
-          <Popover.Positioner
-            anchor={anchor}
-            side="top"
-            align="start"
-            sideOffset={4}
-            className="pointer-events-none isolate z-(--layer-menu) w-(--anchor-width) outline-none"
-          >
-            <Popover.Popup
-              data-overlay-layer=""
-              initialFocus={false}
-              finalFocus={false}
-              className={cn(
-                POPUP,
-                'pointer-events-none flex items-center gap-2 rounded-code px-2.5 py-1.75 text-hint text-secondary',
-              )}
+          <HostPopoverTopLayer>
+            <Popover.Positioner
+              anchor={anchor}
+              side="top"
+              align="start"
+              sideOffset={4}
+              className="pointer-events-none isolate z-(--layer-menu) w-(--anchor-width) outline-none"
             >
-              {activeCommand && commandChip && (
-                <>
-                  <ChipView chip={commandChip} />
-                  <span className="min-w-0 flex-1 truncate">{activeCommand.description}</span>
-                  <span className="shrink-0 text-tertiary">
-                    {[
-                      commandSourceName(activeCommand.source, t) ?? agentName,
-                      activeCommand.inputHint,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
-                </>
-              )}
-            </Popover.Popup>
-          </Popover.Positioner>
+              <Popover.Popup
+                data-overlay-layer=""
+                initialFocus={false}
+                finalFocus={false}
+                className={cn(
+                  POPUP,
+                  'pointer-events-none flex items-center gap-2 rounded-code px-2.5 py-1.75 text-hint text-secondary',
+                )}
+              >
+                {activeCommand && commandChip && (
+                  <>
+                    <ChipView chip={commandChip} />
+                    <span className="min-w-0 flex-1 truncate">{activeCommand.description}</span>
+                    <span className="shrink-0 text-tertiary">
+                      {[
+                        commandSourceName(activeCommand.source, t) ?? agentName,
+                        activeCommand.inputHint,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </>
+                )}
+              </Popover.Popup>
+            </Popover.Positioner>
+          </HostPopoverTopLayer>
         </Popover.Portal>
       </Popover.Root>
     </>

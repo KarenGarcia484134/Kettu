@@ -1,8 +1,12 @@
+import { EventEmitter } from 'node:events'
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import type WebSocket from 'ws'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { createRedactor, REDACTED } from '@shared/log/redact'
 import {
+  PLUGIN_LOG_BUFFER_LIMIT,
   PluginRequestError,
   type AgentToPluginHost,
   type PluginHostToAgent,
@@ -11,6 +15,7 @@ import { PLUGIN_HOOK_EVENTS, PLUGIN_PERMISSIONS } from '@shared/plugins'
 import { PLUGIN_BOT_CHANNEL_EVENTS, PLUGIN_WS_EVENTS } from '@shared/plugin-bot-channels'
 import { PLUGIN_REMOTE_MESSAGE_EVENT } from '@shared/plugin-remote'
 import { PLUGIN_SYNC_EVENTS } from '@shared/plugin-sync'
+import { PLUGIN_MEMORY_EVENTS } from '@shared/plugin-memory'
 import { PLUGIN_REF_EVENTS } from '@shared/plugin-refs'
 import { PLUGIN_CHANNEL_EVENT } from '@shared/plugin-channels'
 import { PLUGIN_VIEW_EVENTS } from '@shared/plugin-views'
@@ -20,9 +25,12 @@ import { readPackage, readPackageFolder } from '../plugins/package'
 import { createPluginService, type PluginService } from '../../plugin-host/start'
 import type { PluginApiCall } from './call'
 import { PluginHostClient } from './client'
+import { PluginFiles } from './files'
 import { PLUGIN_EVENTS, RANDOM_BYTES_MAX, createPluginApi, type PluginApiDeps } from './functions'
+import { InstalledScripts } from './installed'
 import type { HttpTransport } from './network'
 import { PluginStorage } from './storage'
+import { PluginWebSockets } from './ws'
 import { tempFolder } from '../testing/temp'
 
 let engine: Engine
@@ -89,7 +97,10 @@ interface Setup {
   add(id: string, source: string, activation?: string[], permissions?: string[]): void
 }
 
-function setup(functions: Record<string, PluginApiCall> = {}): Setup {
+function setup(
+  functions: Record<string, PluginApiCall> = {},
+  options?: { redact?: (pluginId: string, text: string) => string },
+): Setup {
   const scripts = new Map<string, string>()
   const wants: boolean[] = []
   const logs: string[] = []
@@ -114,6 +125,7 @@ function setup(functions: Record<string, PluginApiCall> = {}): Setup {
       else service?.stop()
     },
     functions,
+    ...(options?.redact ? { redact: options.redact } : {}),
     log: () => {},
     timings: { startMs: 1000, idleStopMs: 50, crashWindowMs: 200 },
   })
@@ -280,6 +292,37 @@ describe('the plugin host over its port', () => {
     expect(client.status().find((plugin) => plugin.id === 'wild')?.state).toBe('active')
   })
 
+  it('recovers a crash-disabled plugin after unregister/register while another plugin keeps plugin-host alive', async () => {
+    const { client, add } = setup()
+    add('steady', `let calls = 0; exports.next = () => ++calls`)
+    add('wild', `exports.spin = () => { for (;;) {} }`)
+
+    await client.activate('steady', 'command:run')
+    expect(await client.call('steady', 'next', [])).toBe(1)
+
+    for (let crash = 0; crash < 3; crash++) {
+      await client.activate('wild', 'command:run')
+      expect(await code(client.call('wild', 'spin', []))).toBe('crashed')
+    }
+    expect(client.status().find((plugin) => plugin.id === 'wild')?.state).toBe('disabled')
+
+    // Disabling or reloading unregisters 'wild' (clearing client.statuses) while 'steady' keeps plugin-host alive.
+    await client.unregister('wild')
+    expect(client.status().find((plugin) => plugin.id === 'wild')).toBeUndefined()
+    expect(await client.call('steady', 'next', [])).toBe(2)
+
+    // Re-registering and enabling must clear the circuit breaker inside the still-running plugin-host.
+    add('wild', `exports.ok = () => 'recovered'`)
+    await client.enable('wild')
+    await client.activate('wild', 'command:run')
+    expect(await client.call('wild', 'ok', [])).toBe('recovered')
+    expect(client.status().find((plugin) => plugin.id === 'wild')).toMatchObject({
+      state: 'active',
+      crashes: 0,
+      reason: null,
+    })
+  })
+
   it('fails what waits when it stops', async () => {
     const { client, add, wants } = setup()
     add('slow', `exports.never = () => new Promise(() => {})`)
@@ -289,6 +332,276 @@ describe('the plugin host over its port', () => {
     expect(await waiting).toBe('unavailable')
     expect(wants).toEqual([true, false])
     expect(await code(client.start())).toBe('unavailable')
+  })
+
+  it('closes plugin WebSockets and clears held files when the plugin host disconnects or drops a plugin', async () => {
+    class FakeSocket extends EventEmitter {
+      readyState = 1
+      terminated = 0
+      terminate(): void {
+        this.terminated++
+        this.readyState = 3
+      }
+      close(): void {
+        this.terminate()
+      }
+    }
+    const created: FakeSocket[] = []
+    const sockets = new PluginWebSockets({
+      deliver: () => {},
+      createSocket: () => {
+        const ws = new FakeSocket()
+        created.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    const files = new PluginFiles()
+    const client = new PluginHostClient({
+      want: () => {},
+      functions: {},
+      log: () => {},
+      onStatus: (statuses, dropped) => {
+        const active = new Set<string>()
+        for (const st of statuses) {
+          if (st.state === 'active') active.add(st.id)
+          else {
+            sockets.closeAll(st.id)
+            files.clear(st.id)
+          }
+        }
+        for (const id of dropped) {
+          if (active.has(id)) continue
+          sockets.closeAll(id)
+          files.clear(id)
+        }
+      },
+      timings: { startMs: 1000, idleStopMs: 10_000, crashWindowMs: 10_000 },
+    })
+
+    const attachFakePort = () => {
+      let onMsg: (data: unknown) => void = () => {}
+      let onClose: () => void = () => {}
+      const port: PortChannel<AgentToPluginHost> = {
+        send: () => {},
+        onMessage: (cb) => {
+          onMsg = cb
+        },
+        onClose: (cb) => {
+          onClose = cb
+        },
+        close: () => {},
+      }
+      const starting = client.start()
+      client.attach(port)
+      return { starting, emit: (data: unknown) => onMsg(data), disconnect: () => onClose() }
+    }
+
+    client.register({ id: 'example', scriptPath: '/example.js', activation: ['command:run'] })
+    const first = attachFakePort()
+    await first.starting
+    first.emit({
+      type: 'status',
+      plugins: [{ id: 'example', state: 'active', crashes: 0, reason: null }],
+    })
+    const ws1 = sockets.open('example', ['network:example.com'], { url: 'wss://example.com' })
+    const file1 = files.put('example', new Uint8Array([1, 2, 3]))
+    expect(created).toHaveLength(1)
+    expect(created[0]!.terminated).toBe(0)
+    expect(files.has('example', file1.handle)).toBe(true)
+
+    // Plugin-host process disconnects while agent host stays alive.
+    first.disconnect()
+    expect(client.status()).toEqual([])
+    expect(created[0]!.terminated).toBe(1)
+    expect(files.has('example', file1.handle)).toBe(false)
+    expect(() => sockets.send('example', { id: ws1.id, data: 'hi' })).toThrow(
+      'Unknown WebSocket id',
+    )
+
+    // Reconnecting and opening one replacement socket leaves only the replacement open.
+    const second = attachFakePort()
+    await second.starting
+    second.emit({
+      type: 'status',
+      plugins: [{ id: 'example', state: 'active', crashes: 0, reason: null }],
+    })
+    const ws2 = sockets.open('example', ['network:example.com'], { url: 'wss://example.com' })
+    expect(created).toHaveLength(2)
+    expect(created[1]!.terminated).toBe(0)
+
+    // Vanishing from a status update also closes sockets owned by the dropped plugin.
+    second.emit({ type: 'status', plugins: [] })
+    expect(created[1]!.terminated).toBe(1)
+    expect(() => sockets.send('example', { id: ws2.id, data: 'hi' })).toThrow(
+      'Unknown WebSocket id',
+    )
+
+    client.stop()
+    sockets.dispose()
+    files.dispose()
+  })
+
+  it('cancels pending activation when disabled or updated while awaiting plugin-host start', async () => {
+    const runCase = async (kind: 'disable' | 'update') => {
+      const readPaths: string[] = []
+      const scriptsMap = new Map<string, string>([
+        ['/v1.js', `exports.version = () => 'v1'`],
+        ['/v2.js', `exports.version = () => 'v2'`],
+      ])
+      let wakeWant: () => void = () => {}
+      const wanted = new Promise<void>((resolve) => {
+        wakeWant = resolve
+      })
+      const client = new PluginHostClient({
+        want: (run) => {
+          if (run) wakeWant()
+        },
+        functions: {},
+        log: () => {},
+        timings: { startMs: 1000, idleStopMs: 5000, crashWindowMs: 5000 },
+      })
+      const installed = new InstalledScripts(client, (_id, error) => {
+        throw error
+      })
+      await installed.sync([
+        {
+          id: 'demo',
+          scriptPath: '/v1.js',
+          activation: ['session.started'],
+          revision: 'rev-1',
+          permissions: [],
+        },
+      ])
+
+      const pendingActivate = client.activate('demo', 'session.started')
+      await wanted
+
+      if (kind === 'disable') {
+        await installed.sync([])
+      } else {
+        await installed.sync([
+          {
+            id: 'demo',
+            scriptPath: '/v2.js',
+            activation: ['session.started'],
+            revision: 'rev-2',
+            permissions: [],
+          },
+        ])
+      }
+
+      const service = createPluginService({
+        engine,
+        readScript: async (scriptPath) => {
+          readPaths.push(scriptPath)
+          return scriptsMap.get(scriptPath)!
+        },
+        log: () => {},
+        limits: { callMs: 100, answerMs: 1000 },
+      })
+      const [agentEnd, hostEnd] = pair()
+      service.connect(hostEnd)
+      client.attach(agentEnd)
+
+      const errCode = await code(pendingActivate)
+      expect(errCode).toBe(kind === 'disable' ? 'invalid' : 'not_active')
+      expect(readPaths).toEqual([])
+      expect(client.status()).toEqual([])
+
+      if (kind === 'disable') {
+        expect(await code(client.activate('demo', 'session.started'))).toBe('invalid')
+        expect(readPaths).toEqual([])
+      } else {
+        await client.activate('demo', 'session.started')
+        expect(readPaths).toEqual(['/v2.js'])
+        expect(await client.call('demo', 'version', [])).toBe('v2')
+      }
+
+      service.stop()
+      client.stop()
+    }
+
+    await runCase('disable')
+    await runCase('update')
+  })
+
+  it('aborts an in-flight activation on an attached port when unregistered or updated mid-load', async () => {
+    const readPaths: string[] = []
+    let releaseV1: () => void = () => {}
+    const v1Gate = new Promise<void>((resolve) => {
+      releaseV1 = resolve
+    })
+    let v1Started: () => void = () => {}
+    const v1Reading = new Promise<void>((resolve) => {
+      v1Started = resolve
+    })
+
+    const service = createPluginService({
+      engine,
+      readScript: async (scriptPath) => {
+        readPaths.push(scriptPath)
+        if (scriptPath === '/v1.js') {
+          v1Started()
+          await v1Gate
+          return `exports.version = () => 'v1'`
+        }
+        return `exports.version = () => 'v2'`
+      },
+      log: () => {},
+      limits: { callMs: 100, answerMs: 1000 },
+    })
+    const client = new PluginHostClient({
+      want: () => {},
+      functions: {},
+      log: () => {},
+      timings: { startMs: 1000, idleStopMs: 5000, crashWindowMs: 5000 },
+    })
+    const [agentEnd, hostEnd] = pair()
+    service.connect(hostEnd)
+    const starting = client.start()
+    client.attach(agentEnd)
+    await starting
+
+    const installed = new InstalledScripts(client, (_id, error) => {
+      throw error
+    })
+    await installed.sync([
+      {
+        id: 'demo',
+        scriptPath: '/v1.js',
+        activation: ['session.started'],
+        revision: 'rev-1',
+        permissions: [],
+      },
+    ])
+
+    // Start v1 activation; it suspends inside readScript before status becomes active.
+    const v1Activate = client.activate('demo', 'session.started')
+    await v1Reading
+    expect(client.status()).toEqual([])
+
+    // Update to v2 while v1 is still loading on the plugin host.
+    await installed.sync([
+      {
+        id: 'demo',
+        scriptPath: '/v2.js',
+        activation: ['session.started'],
+        revision: 'rev-2',
+        permissions: [],
+      },
+    ])
+
+    // Activate v2 immediately while v1's readScript is still unresolved, then release v1.
+    const v2Activate = client.activate('demo', 'session.started')
+    await v2Activate
+    releaseV1()
+
+    expect(await code(v1Activate)).toBe('not_active')
+    expect(readPaths).toEqual(['/v1.js', '/v2.js'])
+    expect(await client.call('demo', 'version', [])).toBe('v2')
+
+    service.stop()
+    client.stop()
   })
 })
 
@@ -522,6 +835,10 @@ describe('the plugin API', () => {
     for (const [name, permission] of Object.entries(shipped)) {
       expect(api[name]?.permission, name).toBe(permission)
     }
+    expect(api['crypto.sha256']?.permission).toBeNull()
+    expect(api['crypto.hmacSha256']?.permission).toBeNull()
+    expect(api['encoding.base64Encode']?.permission).toBeNull()
+    expect(api['encoding.base64Decode']?.permission).toBeNull()
   })
 })
 
@@ -644,7 +961,7 @@ describe('the sample plugin and the published types', () => {
     const types = await readFile(path.join(folder, 'index.d.ts'), 'utf8')
     const names = (block: string): string[] => {
       const body = types.split(`export interface ${block} {`)[1]!.split('\n}\n')[0]!
-      return [...body.matchAll(/^ {2}'([A-Za-z.]+)': /gm)].map((match) => match[1]!)
+      return [...body.matchAll(/^ {2}'([A-Za-z0-9.]+)': /gm)].map((match) => match[1]!)
     }
     expect(names('KettuCalls').sort()).toEqual(Object.keys(createPluginApi(apiDeps().deps)).sort())
     expect(names('KettuEvents').sort()).toEqual(
@@ -657,8 +974,95 @@ describe('the sample plugin and the published types', () => {
         ...Object.values(PLUGIN_WS_EVENTS),
         PLUGIN_REMOTE_MESSAGE_EVENT,
         ...Object.values(PLUGIN_SYNC_EVENTS),
+        ...Object.values(PLUGIN_MEMORY_EVENTS),
         ...Object.keys(PLUGIN_HOOK_EVENTS),
       ].sort(),
     )
+  })
+})
+
+describe('plugin runtime log ring buffer and secret redaction', () => {
+  it('caps buffered logs at 200 entries per plugin in chronological order and supports clearLogs', async () => {
+    const { client, add } = setup()
+    add(
+      'noisy',
+      `exports.spam = () => {
+        for (let i = 1; i <= 240; i++) console.log('line-' + i)
+        console.debug('dbg-final')
+        console.warn('warn-final')
+        console.error('err-final')
+        return 'ok'
+      }`,
+    )
+    await client.activate('noisy', 'command:run')
+    expect(await client.call('noisy', 'spam', [])).toBe('ok')
+    await wait(20)
+
+    const entries = client.logs('noisy')
+    expect(entries).toHaveLength(PLUGIN_LOG_BUFFER_LIMIT)
+    expect(entries[0]!.text).toBe('line-44')
+    expect(entries.at(-3)).toMatchObject({ level: 'debug', text: 'dbg-final', source: 'plugin' })
+    expect(entries.at(-2)).toMatchObject({ level: 'warn', text: 'warn-final', source: 'plugin' })
+    expect(entries.at(-1)).toMatchObject({ level: 'error', text: 'err-final', source: 'plugin' })
+
+    // Another plugin's buffer is completely isolated.
+    expect(client.logs('other')).toEqual([])
+
+    client.clearLogs('noisy')
+    expect(client.logs('noisy')).toEqual([])
+  })
+
+  it('redacts plugin secrets, bearer tokens, API keys, and URL passwords before buffering', async () => {
+    const pluginSecret = 's3-super-secret-key-987654'
+    const redactor = createRedactor({
+      home: '/Users/alice',
+      platform: 'darwin',
+      secrets: () => [pluginSecret],
+    })
+    const { client, add } = setup({}, { redact: (_id, text) => redactor(text) })
+    add(
+      'leaky',
+      `exports.emit = () => {
+        console.info('key=' + '${pluginSecret}')
+        console.warn('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678')
+        console.error('https://bob:topsecretpass@s3.example.com/bucket api_key=sk-ant-api03-abcdef1234567890 /Users/alice/work')
+        return 'done'
+      }`,
+    )
+    await client.activate('leaky', 'command:run')
+    expect(await client.call('leaky', 'emit', [])).toBe('done')
+    await wait(20)
+
+    const joined = client
+      .logs('leaky')
+      .map((entry) => entry.text)
+      .join('\n')
+    expect(joined).not.toContain(pluginSecret)
+    expect(joined).not.toContain('eyJhbGciOiJIUzI1NiJ9')
+    expect(joined).not.toContain('topsecretpass')
+    expect(joined).not.toContain('sk-ant-api03-abcdef1234567890')
+    expect(joined).not.toContain('/Users/alice')
+    expect(joined).toContain(REDACTED)
+    expect(joined).toContain('~/work')
+  })
+
+  it('records crash and circuit breaker disable events and retains them across host idle stop', async () => {
+    const { client, add } = setup()
+    add('spin', 'exports.hang = () => { while (true) {} }')
+    for (let i = 0; i < 3; i++) {
+      await client.activate('spin', 'command:run')
+      expect(await code(client.call('spin', 'hang', []))).toBe('crashed')
+    }
+    await wait(120)
+
+    const entries = client.logs('spin')
+    expect(
+      entries.some(
+        (entry) => entry.level === 'error' && /disabled after 3 crashes/i.test(entry.text),
+      ),
+    ).toBe(true)
+
+    await client.enable('spin')
+    expect(client.logs('spin').some((entry) => /re-enabled/i.test(entry.text))).toBe(true)
   })
 })

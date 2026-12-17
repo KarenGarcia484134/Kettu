@@ -11,16 +11,23 @@ import type {
   ClientRelayOfficialNode,
   ClientRelayOwnNode,
 } from '@shared/remote/hosts'
+import type { P2pFailureReason } from '@shared/remote/p2p'
 import { effectiveRtt, failurePenalty } from '@shared/remote/paths'
 import {
+  MAX_REGIONS,
   RELAY_TOKENS_FEATURE,
   REGIONS_FEATURE,
   REPORTS_FEATURE,
+  hostOwnRelays,
+  parseAccountRelayGroups,
   parseRelayInfo,
   relayInfoPath,
+  relayTokenGroups,
   reportsPath,
   trustedRelay,
   type HostRelay,
+  type RelayGroup,
+  type RelayPolicy,
   type RelayRegion,
 } from '@shared/remote/relay'
 import type { RelayAttempt, RelayEndpoint } from '@shared/remote/relay-device'
@@ -29,8 +36,10 @@ import {
   parseRelayOwn,
   parseRelayPreference,
   parseRelayRegions,
+  regionGroupOf,
   serializeRelayPreference,
   sortOfficialRelayNodes,
+  type RelayOwnEntry,
   type RelayPreferMessage,
   type RelayPreference,
   type RelayRegionsMessage,
@@ -49,8 +58,17 @@ const FEATURES_MS = 10 * 60_000
 const TICK_MS = 60 * 60_000
 const TIMEOUT_MS = 15_000
 const STATS = 'relay-stats'
+/** Maximum cold-start community domain regions included when ranked host regions are empty. */
+const COLD_START_COMMUNITY_REGIONS = 3
 /** localStorage key persisting the hosted web client's preferred relay node. */
 export const RELAY_PREFERENCE_STORAGE_KEY = 'kettu.relayPreference'
+
+interface HostedOwnRelayState {
+  id?: string
+  name?: string
+  url: string
+  hostRtt: number | null
+}
 
 const visible = (): boolean =>
   typeof document === 'undefined' || document.visibilityState === 'visible'
@@ -89,11 +107,14 @@ export class HostedRelay {
   private stats: RelayStats | null = null
   private features: string[] | null = null
   private featuresAt = -Infinity
-  private relay: { token: string; expiresAt: number } | null = null
+  private relay: { token: string; expiresAt: number; relayGroups?: RelayGroup[] } | null = null
+  private relayAccountId: string | null | undefined = undefined
   private relayOnly = false
   private readonly api: AccountApi
   private readonly links = new Map<string, HostLink>()
-  private readonly ownRelays = new Map<string, { url: string; hostRtt: number | null }>()
+  private readonly ownRelays = new Map<string, HostedOwnRelayState[]>()
+  private readonly hostPolicies = new Map<string, RelayPolicy>()
+  private readonly hostGroups = new Map<string, RelayGroup[]>()
   private readonly listeners = new Set<() => void>()
   private readonly storage: Pick<Storage, 'getItem' | 'setItem'> | null
   private sentPrefer = ''
@@ -223,6 +244,7 @@ export class HostedRelay {
       url: this.main,
       ...(listedMain?.name !== undefined ? { name: listedMain.name } : {}),
       ...(listedMain?.names ? { names: listedMain.names } : {}),
+      ...(listedMain?.group ? { group: listedMain.group } : {}),
       rtt: this.times.rtt({ url: this.main }),
       inUse: currentRelayUrl === this.main,
     })
@@ -234,20 +256,25 @@ export class HostedRelay {
         url: region.url,
         name: region.name,
         ...(region.names ? { names: region.names } : {}),
+        ...(region.group ? { group: region.group } : {}),
         rtt: this.times.rtt(region),
         inUse: currentRelayUrl === region.url,
       })
     }
     const own: ClientRelayOwnNode[] = []
     const seenOwn = new Set<string>()
-    for (const entry of this.ownRelays.values()) {
-      if (seenOwn.has(entry.url)) continue
-      seenOwn.add(entry.url)
-      own.push({
-        origin: entry.url,
-        rtt: this.times.rtt({ url: entry.url }),
-        inUse: currentRelayUrl === entry.url,
-      })
+    for (const entries of this.ownRelays.values()) {
+      for (const entry of entries) {
+        if (seenOwn.has(entry.url)) continue
+        seenOwn.add(entry.url)
+        own.push({
+          ...(entry.id ? { id: entry.id } : {}),
+          ...(entry.name ? { name: entry.name } : {}),
+          origin: entry.url,
+          rtt: this.times.rtt({ url: entry.url }),
+          inUse: currentRelayUrl === entry.url,
+        })
+      }
     }
     return {
       preference: serializeRelayPreference(this.preference()),
@@ -264,8 +291,9 @@ export class HostedRelay {
     const pref = this.preference()
     if (pref.kind === 'automatic') return null
     if (pref.kind === 'own') {
-      const own = this.ownRelays.get(hostId)
-      return own && own.url === pref.origin ? `relay ${own.url}` : null
+      const owns = this.ownRelays.get(hostId) ?? []
+      const matched = owns.find((entry) => entry.url === pref.origin)
+      return matched ? `relay ${matched.url}` : null
     }
     const targetUrl = this.officialUrlForId(pref.id, hostId)
     if (!targetUrl) return null
@@ -280,8 +308,14 @@ export class HostedRelay {
     const access = await this.account.accessToken()
     if (!access) {
       this.relay = null
+      this.relayAccountId = undefined
       this.relayOnly = false
       return null
+    }
+    const accountId = this.account.accountId
+    if (this.relay && this.relayAccountId !== accountId) {
+      this.relay = null
+      this.relayAccountId = undefined
     }
     await this.readFeatures()
     if (!this.features?.includes(RELAY_TOKENS_FEATURE)) {
@@ -291,7 +325,20 @@ export class HostedRelay {
     const now = Date.now()
     if (!this.relay || this.relay.expiresAt - now < RENEW_MS) {
       try {
-        this.relay = await this.api.relayToken(access)
+        const fetched = await this.api.relayToken(access)
+        if (this.account.accountId !== accountId) {
+          this.relay = null
+          this.relayAccountId = undefined
+          this.relayOnly = false
+          return null
+        }
+        this.relay = fetched
+        this.relayAccountId = accountId
+        const groups =
+          parseAccountRelayGroups(fetched.relayGroups) ?? relayTokenGroups(fetched.token)
+        if (groups) {
+          await this.account.updateRelayGroups?.(groups).catch(() => undefined)
+        }
       } catch {
         // The one held while it lasts; else the access token, for the main relay alone.
         if (this.relay && this.relay.expiresAt - now < 30_000) this.relay = null
@@ -311,36 +358,130 @@ export class HostedRelay {
     return urls.filter((url) => url === this.main)
   }
 
-  /** A host's regions to try, honoring manual preference and composite stability score otherwise. */
+  /** A host's regions to try, honoring manual preference, host priority policy, and stability score. */
   endpoints(hostId: string, named: string[]): RelayEndpoint[] {
-    const ranked = this.relayOnly ? (this.devices.ranked(hostId) ?? []) : []
-    const official = [
-      ...ranked.map(({ url, rtt, penaltyMs }, order) => {
-        const penalty = penaltyMs ?? this.devices.regionPenalty(url)
-        const failPenalty = failurePenalty(this.devices.recentFailureCount(url))
-        return {
-          endpoint: { url } as RelayEndpoint,
-          tier: this.devices.isDrained(url) ? 2 : this.devices.isCoolingDown(url) ? 1 : 0,
-          score: rtt !== null ? effectiveRtt(rtt) + penalty + failPenalty : null,
-          unknownPenalty: penalty + failPenalty,
-          order,
-        }
-      }),
-      ...this.allowed(named)
-        .filter((url) => !ranked.some((region) => region.url === url))
-        .map((url, idx) => {
-          const penalty = this.devices.regionPenalty(url)
-          const failPenalty = failurePenalty(this.devices.recentFailureCount(url))
+    const activeGroups = this.hostGroups.get(hostId)
+    const cloudPermitted = activeGroups === undefined || activeGroups.length > 0
+    const groupPermitted = (url: string, id?: string, group?: RelayGroup): boolean => {
+      if (!activeGroups) return true
+      if (activeGroups.length === 0) return false
+      if (url === this.main || id === 'main') return activeGroups.includes('community')
+      const listed = group === undefined ? this.source.regionByUrl(url) : null
+      const resolvedGroup =
+        group !== undefined || id !== undefined
+          ? regionGroupOf({ id: id ?? listed?.id ?? '', group: group ?? listed?.group })
+          : listed
+            ? regionGroupOf(listed)
+            : 'community'
+      return activeGroups.includes(resolvedGroup === 'official' ? 'official' : 'community')
+    }
+    const ranked =
+      this.relayOnly && cloudPermitted
+        ? (this.devices.ranked(hostId) ?? []).filter((region) =>
+            groupPermitted(region.url, region.id, region.group),
+          )
+        : []
+    const official: {
+      endpoint: RelayEndpoint
+      slot: RelayGroup
+      tier: number
+      score: number | null
+      unknownPenalty: number
+      order: number
+    }[] = ranked.map(({ url, id, group, rtt, penaltyMs }, order) => {
+      const penalty = penaltyMs ?? this.devices.regionPenalty(url)
+      const failPenalty = failurePenalty(this.devices.recentFailureCount(url))
+      const slotGroup: RelayGroup =
+        regionGroupOf({ id, group }) === 'official' ? 'official' : 'community'
+      return {
+        endpoint: { url } as RelayEndpoint,
+        slot: slotGroup,
+        tier: this.devices.isDrained(url) ? 2 : this.devices.isCoolingDown(url) ? 1 : 0,
+        score: rtt !== null ? effectiveRtt(rtt) + penalty + failPenalty : null,
+        unknownPenalty: penalty + failPenalty,
+        order,
+      }
+    })
+    if (this.relayOnly && ranked.length === 0 && cloudPermitted && this.source.list) {
+      let officialCount = 0
+      let communityCount = 0
+      const candidates = this.source.list.regions
+        .filter(
+          (region) =>
+            region.state === 'active' &&
+            !region.pin &&
+            region.url !== this.main &&
+            trustedRelay(region.url, this.main) &&
+            groupPermitted(region.url, region.id, region.group),
+        )
+        .map((region, idx) => {
+          const rtt = this.times.rtt(region)
+          const failPenalty = failurePenalty(this.devices.recentFailureCount(region.url))
+          const slotGroup: RelayGroup =
+            regionGroupOf(region) === 'official' ? 'official' : 'community'
           return {
-            endpoint: { url } as RelayEndpoint,
-            tier: this.devices.isDrained(url) ? 2 : this.devices.isCoolingDown(url) ? 1 : 0,
-            score: null as number | null,
-            unknownPenalty: penalty + failPenalty,
-            order: ranked.length + idx,
+            region,
+            slot: slotGroup,
+            tier: this.devices.isDrained(region.url)
+              ? 2
+              : this.devices.isCoolingDown(region.url)
+                ? 1
+                : 0,
+            score: rtt !== null ? effectiveRtt(rtt) + region.penaltyMs + failPenalty : null,
+            unknownPenalty: region.penaltyMs + failPenalty,
+            order: idx,
           }
-        }),
-    ]
-    const compare = (a: (typeof official)[number], b: (typeof official)[number]): number => {
+        })
+      candidates.sort((a, b) => {
+        if (a.tier !== b.tier) return a.tier - b.tier
+        if (a.score !== null && b.score !== null && a.score !== b.score) return a.score - b.score
+        if (a.score === null && b.score !== null) return 1
+        if (a.score !== null && b.score === null) return -1
+        if (a.unknownPenalty !== b.unknownPenalty) return a.unknownPenalty - b.unknownPenalty
+        return a.order - b.order
+      })
+      for (const candidate of candidates) {
+        if (official.some((entry) => entry.endpoint.url === candidate.region.url)) continue
+        if (candidate.slot === 'official') {
+          if (officialCount >= MAX_REGIONS) continue
+          officialCount++
+        } else {
+          if (communityCount >= COLD_START_COMMUNITY_REGIONS) continue
+          communityCount++
+        }
+        official.push({
+          endpoint: { url: candidate.region.url },
+          slot: candidate.slot,
+          tier: candidate.tier,
+          score: candidate.score,
+          unknownPenalty: candidate.unknownPenalty,
+          order: official.length,
+        })
+      }
+    }
+    if (cloudPermitted) {
+      for (const url of this.allowed(named)) {
+        if (!groupPermitted(url)) continue
+        if (official.some((entry) => entry.endpoint.url === url)) continue
+        const penalty = this.devices.regionPenalty(url)
+        const failPenalty = failurePenalty(this.devices.recentFailureCount(url))
+        const listed = this.source.regionByUrl(url)
+        const slotGroup: RelayGroup =
+          listed && regionGroupOf(listed) === 'official' ? 'official' : 'community'
+        official.push({
+          endpoint: { url },
+          slot: slotGroup,
+          tier: this.devices.isDrained(url) ? 2 : this.devices.isCoolingDown(url) ? 1 : 0,
+          score: null,
+          unknownPenalty: penalty + failPenalty,
+          order: official.length,
+        })
+      }
+    }
+    const compare = (
+      a: { tier: number; score: number | null; unknownPenalty: number; order: number },
+      b: { tier: number; score: number | null; unknownPenalty: number; order: number },
+    ): number => {
       if (a.tier !== b.tier) return a.tier - b.tier
       if (a.score !== null && b.score !== null && a.score !== b.score) return a.score - b.score
       if (a.score === null && b.score !== null) return 1
@@ -350,12 +491,31 @@ export class HostedRelay {
     }
     official.sort(compare)
 
-    const own = this.ownRelays.get(hostId) ?? null
+    const owns = this.ownRelays.get(hostId) ?? []
     // Browser own-relay endpoints strictly carry `token: null` so Kettu tokens are never leaked.
-    const ownEndpoint: RelayEndpoint | null = own ? { url: own.url, token: null } : null
+    const ownEntries = owns.map((own, idx) => {
+      const deviceOwnRtt = this.times.rtt({ url: own.url })
+      const ownTotalRtt =
+        deviceOwnRtt !== null && own.hostRtt !== null ? deviceOwnRtt + own.hostRtt : null
+      return {
+        endpoint: { url: own.url, token: null } as RelayEndpoint,
+        slot: `own:${own.url}`,
+        tier: 0,
+        score: ownTotalRtt !== null ? effectiveRtt(ownTotalRtt) : null,
+        unknownPenalty: 0,
+        order: official.length + idx,
+      }
+    })
+
     const pref = this.preference()
-    if (pref.kind === 'own' && ownEndpoint && ownEndpoint.url === pref.origin) {
-      return [ownEndpoint, ...official.map((entry) => entry.endpoint)]
+    if (pref.kind === 'own') {
+      const preferredOwn = ownEntries.find((entry) => entry.endpoint.url === pref.origin)
+      if (preferredOwn) {
+        const restOwns = ownEntries
+          .filter((entry) => entry.endpoint.url !== pref.origin)
+          .map((entry) => entry.endpoint)
+        return [preferredOwn.endpoint, ...official.map((entry) => entry.endpoint), ...restOwns]
+      }
     }
     if (pref.kind === 'official') {
       const targetUrl = this.officialUrlForId(pref.id, hostId)
@@ -370,22 +530,26 @@ export class HostedRelay {
           orderedOfficial.unshift(chosen)
         }
       }
-      return ownEndpoint ? [...orderedOfficial, ownEndpoint] : orderedOfficial
+      return [...orderedOfficial, ...ownEntries.map((entry) => entry.endpoint)]
     }
-    if (!ownEndpoint || !own) return official.map((entry) => entry.endpoint)
-    const deviceOwnRtt = this.times.rtt({ url: own.url })
-    const ownTotalRtt =
-      deviceOwnRtt !== null && own.hostRtt !== null ? deviceOwnRtt + own.hostRtt : null
-    const combined = [
-      ...official,
-      {
-        endpoint: ownEndpoint,
-        tier: 0,
-        score: ownTotalRtt !== null ? effectiveRtt(ownTotalRtt) : null,
-        unknownPenalty: 0,
-        order: official.length,
-      },
-    ].sort(compare)
+
+    const policy = this.hostPolicies.get(hostId)
+    if (policy?.mode === 'priority' && policy.order.length > 0) {
+      const slotRank = new Map(policy.order.map((slot, idx) => [slot, idx]))
+      const fallbackRank = policy.order.length
+      const combined = [...official, ...ownEntries].map((entry) => ({
+        ...entry,
+        policyRank: slotRank.get(entry.slot) ?? fallbackRank,
+      }))
+      combined.sort((a, b) => {
+        if (a.policyRank !== b.policyRank) return a.policyRank - b.policyRank
+        return compare(a, b)
+      })
+      return combined.map((entry) => entry.endpoint)
+    }
+
+    if (ownEntries.length === 0) return official.map((entry) => entry.endpoint)
+    const combined = [...official, ...ownEntries].sort(compare)
     return combined.map((entry) => entry.endpoint)
   }
 
@@ -401,12 +565,22 @@ export class HostedRelay {
     this.timesChanged()
   }
 
-  /** The link to a host: hears its regions and own relay, and tells it this browser's preference. */
+  /** The link to a host: hears its regions and own relays, and tells it this browser's preference. */
   attach(link: HostLink, host: HostRelay): void {
     this.links.set(host.id, link)
-    if (host.own && !host.own.pin && !trustedRelay(host.own.url, this.main)) {
-      this.ownRelays.set(host.id, { url: host.own.url, hostRtt: null })
-      void this.times.measure([{ id: 'own', url: host.own.url }])
+    if (host.policy) this.hostPolicies.set(host.id, host.policy)
+    if (host.groups) this.hostGroups.set(host.id, [...host.groups])
+    const initialOwns: HostedOwnRelayState[] = hostOwnRelays(host, this.main)
+      .filter((entry) => !entry.pin && !trustedRelay(entry.url, this.main))
+      .map((entry) => ({
+        ...(entry.id ? { id: entry.id } : {}),
+        ...(entry.name ? { name: entry.name } : {}),
+        url: entry.url,
+        hostRtt: null,
+      }))
+    if (initialOwns.length > 0) {
+      this.ownRelays.set(host.id, initialOwns)
+      void this.times.measure(initialOwns.map((entry) => ({ id: 'own', url: entry.url })))
       this.notify()
     }
     // The link hands on what followed the welcome before it says it is connected; the host sends
@@ -416,7 +590,12 @@ export class HostedRelay {
       if (message.type === 'relay.own') {
         const parsed = parseRelayOwn(message, this.main)
         if (!parsed) return
-        this.applyOwnRelay(host.id, parsed.own)
+        this.applyOwnRelays(
+          host.id,
+          parsed.owns ?? (parsed.own ? [parsed.own] : []),
+          parsed.groups,
+          parsed.policy,
+        )
         return
       }
       if (message.type !== 'relay.regions') return
@@ -433,19 +612,47 @@ export class HostedRelay {
     })
   }
 
-  private applyOwnRelay(
+  private applyOwnRelays(
     hostId: string,
-    own: { url: string; pin?: string; rtt: number | null } | null,
+    owns: readonly RelayOwnEntry[],
+    groups?: readonly RelayGroup[],
+    policy?: RelayPolicy,
   ): void {
-    // Browsers cannot verify self-signed certificate pins; ignore IP-only pinned own relays.
-    if (!own || own.pin !== undefined) {
-      if (this.ownRelays.delete(hostId)) this.notify()
-      return
+    let changed = false
+    if (groups !== undefined) {
+      const prev = this.hostGroups.get(hostId)
+      if (JSON.stringify(prev) !== JSON.stringify(groups)) {
+        this.hostGroups.set(hostId, [...groups])
+        changed = true
+      }
     }
-    const previous = this.ownRelays.get(hostId)
-    this.ownRelays.set(hostId, { url: own.url, hostRtt: own.rtt })
-    void this.times.measure([{ id: 'own', url: own.url }])
-    if (previous?.url !== own.url || previous?.hostRtt !== own.rtt) this.notify()
+    if (policy !== undefined) {
+      const prev = this.hostPolicies.get(hostId)
+      if (JSON.stringify(prev) !== JSON.stringify(policy)) {
+        this.hostPolicies.set(hostId, policy)
+        changed = true
+      }
+    }
+    // Browsers cannot verify self-signed certificate pins; ignore IP-only pinned own relays.
+    const usable: HostedOwnRelayState[] = owns
+      .filter((entry) => entry.pin === undefined && !trustedRelay(entry.url, this.main))
+      .map((entry) => ({
+        ...(entry.id ? { id: entry.id } : {}),
+        ...(entry.name ? { name: entry.name } : {}),
+        url: entry.url,
+        hostRtt: entry.rtt,
+      }))
+    const previous = this.ownRelays.get(hostId) ?? []
+    if (usable.length === 0) {
+      if (this.ownRelays.delete(hostId)) changed = true
+    } else {
+      if (JSON.stringify(previous) !== JSON.stringify(usable)) {
+        this.ownRelays.set(hostId, usable)
+        changed = true
+      }
+      void this.times.measure(usable.map((entry) => ({ id: 'own', url: entry.url })))
+    }
+    if (changed) this.notify()
   }
 
   private regionsOf(hostId: string, message: RelayRegionsMessage): void {
@@ -461,8 +668,8 @@ export class HostedRelay {
   }
 
   /** A peer to peer attempt ended, for the day's report. */
-  punched(opened: boolean): void {
-    this.stats?.punched(opened)
+  punched(opened: boolean, reason?: P2pFailureReason): void {
+    this.stats?.punched(opened, reason)
   }
 
   dialed(url: string, outcome: RelayAttempt): void {
@@ -493,10 +700,12 @@ export class HostedRelay {
   private measurableTargets(): RelayRegion[] {
     const targets: RelayRegion[] = [...this.measurableOfficialRegions()]
     const seen = new Set(targets.map((region) => region.url))
-    for (const own of this.ownRelays.values()) {
-      if (seen.has(own.url)) continue
-      seen.add(own.url)
-      targets.push({ id: 'own', url: own.url })
+    for (const entries of this.ownRelays.values()) {
+      for (const own of entries) {
+        if (seen.has(own.url)) continue
+        seen.add(own.url)
+        targets.push({ id: 'own', url: own.url })
+      }
     }
     return targets
   }

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -16,9 +16,11 @@ import {
 import type { AgentId } from '@shared/thread'
 import { createExec } from '../git/exec'
 import { createWorktreeGit } from '../worktrees/git'
+import { formatWorkflowCompletionReport } from './completion-report'
 import {
   ReportAbortError,
   TaskEngine,
+  type PendingSessionRequest,
   type StepSendOptions,
   type TaskEngineDeps,
   type TaskSessions,
@@ -227,7 +229,10 @@ async function harness(
     agents?: WorkflowAgent[]
     stored?: TaskRecord[]
     titleTask?: TaskEngineDeps['titleTask']
+    titleStep?: TaskEngineDeps['titleStep']
     createWorktree?: NonNullable<TaskEngineDeps['worktrees']>['create']
+    removeWorktree?: NonNullable<TaskEngineDeps['worktrees']>['remove']
+    storePut?: (task: TaskRecord, put: () => void) => Promise<void>
     git?: Partial<TaskGit>
     merge?: (branch: string) => MergeResult | Promise<MergeResult>
     /** 覆盖文档只读校验逻辑，便于模拟慢文档查询。 */
@@ -265,6 +270,7 @@ async function harness(
     /** 为 true 时使用宿主真实默认策略（Follow session），否则沿用 Auto 兼容既有测试矩阵。 */
     useRealDefault?: boolean
     hasPending?: (sessionId: string) => boolean
+    pendingRequests?: (sessionId: string) => readonly PendingSessionRequest[]
     /** Marks step sessions that report via structured fenced JSON instead of MCP tools. */
     usesStructuredReport?: (sessionId: string) => boolean
     optionsOf?: TaskEngineDeps['optionsOf']
@@ -318,6 +324,7 @@ async function harness(
   } = { changed: [], removed: [], attention: [], ended: [], sessionBound: [] }
   const files = new Set(options.files ?? [])
   const logs: { level: 'info' | 'warn' | 'error'; message: string }[] = []
+  const metaUpdates: { sessionId: string; patch: Record<string, unknown> }[] = []
   let n = 0
   let ids = 0
   const git: TaskGit = {
@@ -336,7 +343,11 @@ async function harness(
   const deps: TaskEngineDeps = {
     store: {
       put: async (task) => {
-        store.set(task.id, structuredClone(task))
+        const write = () => {
+          store.set(task.id, structuredClone(task))
+        }
+        if (options.storePut) await options.storePut(task, write)
+        else write()
         return null
       },
       all: async () => [...store.values()].map((task) => structuredClone(task)),
@@ -367,6 +378,7 @@ async function harness(
         withdrawn.push(sessionId)
       },
       ...(options.hasPending ? { hasPending: options.hasPending } : {}),
+      ...(options.pendingRequests ? { pendingRequests: options.pendingRequests } : {}),
       delete: async (sessionId) => {
         sessions.delete(sessionId)
       },
@@ -374,6 +386,9 @@ async function harness(
       ...(options.usesStructuredReport
         ? { usesStructuredReport: options.usesStructuredReport }
         : {}),
+      updateTaskMeta: (sessionId, patch) => {
+        metaUpdates.push({ sessionId, patch: { ...patch } })
+      },
     },
     worktrees: {
       create:
@@ -384,9 +399,10 @@ async function harness(
           base: request.base,
           baseOid: 'c0ffee',
         })),
-      remove: async () => {},
+      remove: options.removeWorktree ?? (async () => {}),
     },
     titleTask: options.titleTask ?? (async () => null),
+    ...(options.titleStep ? { titleStep: options.titleStep } : {}),
     git,
     documents: {
       written:
@@ -499,6 +515,7 @@ async function harness(
     uncommitted,
     documents,
     logs,
+    metaUpdates,
     events,
     start,
     sessionOf,
@@ -616,7 +633,7 @@ describe('the task engine', () => {
       next: { kind: 'pick', steps: ['front', 'back'] },
     })
     expect(report.facts?.agents.map((a) => a.id)).toEqual(['claude-code', 'codex'])
-    expect(report.facts?.task.pace).toBe('balanced')
+    expect(report.facts?.task.text).toBe('Add an export button')
 
     const bad = await h.engine.pick(session, [
       { step: 'front', agent: 'opencode', model: null, effort: null, reason: 'fast' },
@@ -3638,6 +3655,47 @@ describe('Workflow v2 P0: Follow session default, custom models and deadlock rec
     expect(roundId).toBeTruthy()
   })
 
+  it('reconciles empty-answer settled questions in report_step and reports live blocking request diagnostics', async () => {
+    let liveRequests: PendingSessionRequest[] = [
+      { id: 'p7', entryId: 't:ask-empty', summary: 'Which deployment target should be used?' },
+    ]
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      useRealDefault: true,
+      pendingRequests: () => liveRequests,
+    })
+    const task = await h.start('parallel', { model: 'opus' })
+    const sid = h.sessionOf(task.id, 'split')
+    h.engine.waiting(sid, true)
+    await h.settle()
+
+    // While a genuine live pending question exists, report_step fails with actionable context.
+    const blocked = await h.engine.report(sid, {
+      outcome: 'done',
+      note: 'premature report',
+      artifactId: null,
+    })
+    expect(blocked.accepted).toBe(false)
+    const answeredCheck = blocked.checks.find((c) => c.check === 'answered')
+    expect(answeredCheck).toMatchObject({ ok: false })
+    expect(answeredCheck?.detail).toContain('p7')
+    expect(answeredCheck?.detail).toContain('t:ask-empty')
+    expect(answeredCheck?.detail).toContain('Which deployment target should be used?')
+    expect(answeredCheck?.detail).toContain('report_step')
+    expect(h.engine.get(task.id).rounds[0]?.asking).toBe(true)
+
+    // Once the empty-answer request_user_input settles (no live pending requests remain),
+    // report_step reconciles stale asking automatically and accepts the report.
+    liveRequests = []
+    const accepted = await h.engine.report(sid, {
+      outcome: 'done',
+      note: 'settled after empty answers',
+      artifactId: null,
+    })
+    expect(accepted.accepted).toBe(true)
+    expect(h.engine.get(task.id).rounds[0]?.asking).toBe(false)
+  })
+
   it('KR-N4KHC3 回归：已结束轮次调用 report_step 返回 stop 阻止死循环，且支持 isActiveStepSession 与 reopenRound', async () => {
     const h = await harness({
       workflows: { parallel: PARALLEL },
@@ -5775,9 +5833,13 @@ describe('workflow activityViews (#4753)', () => {
     await hs.engine.answer(droppedTask.id, shipDrop.id, 'No', null)
     expect(hs.engine.get(droppedTask.id).status).toBe('dropped')
 
-    // 4. 归档任务立即排除
+    // 4. Archived tasks are excluded immediately without bumping their original updatedAt (#6076).
     const archivedTask = await hs.start('reviewed')
+    const archivedBefore = hs.engine.get(archivedTask.id).updatedAt
     await hs.engine.update(archivedTask.id, { archived: true })
+    const archivedAfter = hs.engine.get(archivedTask.id)
+    expect(archivedAfter.archivedAt).not.toBeNull()
+    expect(archivedAfter.updatedAt).toBe(archivedBefore)
 
     expect(
       hs.engine
@@ -6788,6 +6850,1326 @@ steps:
       model: '6-luna',
       reasoning_effort: 'high',
     })
+    h.engine.close()
+  })
+})
+
+describe('Workflow data integrity, merge, deliverables and cleanup regressions (#6012-#6015)', () => {
+  const HUMAN_JOIN = `format: 1
+name: Human join
+steps:
+  - id: split
+    name: Split
+    prompt: Split work.
+    outcomes:
+      - name: Done
+        to: [a, b]
+  - id: a
+    name: Branch A
+    prompt: Do A.
+    outcomes:
+      - name: Done
+        to: join
+  - id: b
+    name: Branch B
+    prompt: Do B.
+    outcomes:
+      - name: Done
+        to: join
+  - id: join
+    name: Approve
+    by: you
+    prompt: Review both branches.
+    outcomes:
+      - name: Approve
+        end: done
+      - name: Drop
+        end: dropped
+`
+
+  const HUMAN_JOIN_FORWARD = `format: 1
+name: Human join forward
+steps:
+  - id: split
+    name: Split
+    prompt: Split work.
+    outcomes:
+      - name: Done
+        to: [a, b]
+  - id: a
+    name: Branch A
+    prompt: Do A.
+    outcomes:
+      - name: Done
+        to: gate
+  - id: b
+    name: Branch B
+    prompt: Do B.
+    outcomes:
+      - name: Done
+        to: gate
+  - id: gate
+    name: Gate
+    by: you
+    prompt: Continue?
+    outcomes:
+      - name: Continue
+        to: finish
+      - name: Drop
+        end: dropped
+  - id: finish
+    name: Finish
+    prompt: Finish.
+    outcomes:
+      - name: Done
+        end: done
+`
+
+  const AGENT_JOIN = `format: 1
+name: Agent join
+steps:
+  - id: split
+    name: Split
+    prompt: Split work.
+    outcomes:
+      - name: Done
+        to: [a, b]
+  - id: a
+    name: Branch A
+    prompt: Do A.
+    outcomes:
+      - name: Done
+        to: join
+  - id: b
+    name: Branch B
+    prompt: Do B.
+    outcomes:
+      - name: Done
+        to: join
+  - id: join
+    name: Join
+    prompt: Join work.
+    outcomes:
+      - name: Done
+        end: done
+`
+
+  function makeGitRepoFixture(prefix: string) {
+    const fixture = mkdtempSync(path.join(os.tmpdir(), prefix))
+    dirs.push(fixture)
+    const repo = path.join(fixture, 'repo')
+    mkdirSync(repo)
+    const emptyConfig = path.join(fixture, 'empty.gitconfig')
+    writeFileSync(emptyConfig, '')
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+      GIT_COMMITTER_NAME: 'Fixture',
+      GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: emptyConfig,
+    }
+    const runGit = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, env: gitEnv, encoding: 'utf8' }).trim()
+    const commitFile = (cwd: string, relFile: string, content: string, message: string): void => {
+      const full = path.join(cwd, relFile)
+      mkdirSync(path.dirname(full), { recursive: true })
+      writeFileSync(full, content)
+      runGit(cwd, 'add', relFile)
+      runGit(cwd, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message)
+    }
+    runGit(repo, 'init', '-q', '-b', 'main')
+    commitFile(repo, 'seed.txt', 'seed\n', 'seed')
+
+    const exec = createExec(() => gitEnv).exec
+    const realGit = createTaskGit(exec)
+    let wtSeq = 0
+    const createWorktree: NonNullable<TaskEngineDeps['worktrees']>['create'] = async (
+      _projectPath,
+      request,
+    ) => {
+      const branch = request.branch ?? `wt-main-${++wtSeq}`
+      const dir = path.join(fixture, `wt-${branch.replace(/[^A-Za-z0-9_-]/g, '-')}`)
+      runGit(repo, 'worktree', 'add', '-q', '-b', branch, dir, request.base)
+      return {
+        path: dir,
+        branch,
+        base: request.base,
+        baseOid: runGit(dir, 'rev-parse', 'HEAD'),
+      }
+    }
+    const removeWorktree: NonNullable<TaskEngineDeps['worktrees']>['remove'] = async (
+      _projectPath,
+      wt,
+    ) => {
+      expect(runGit(wt.path, 'status', '--porcelain')).toBe('')
+      runGit(repo, 'worktree', 'remove', wt.path)
+    }
+
+    return { fixture, repo, runGit, commitFile, realGit, createWorktree, removeWorktree }
+  }
+
+  async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+    const start = Date.now()
+    while (!check()) {
+      if (Date.now() - start > timeoutMs) throw new Error('Timed out waiting for condition')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+  }
+
+  it('#6015: background lane cleanup cannot resurrect a task deleted while removal is in flight', async () => {
+    let releaseRemoval!: () => void
+    const removalStarted = new Promise<void>((resolve) => {
+      releaseRemoval = resolve
+    })
+    let finishRemoval!: () => void
+    const removalGate = new Promise<void>((resolve) => {
+      finishRemoval = resolve
+    })
+    let removeCalls = 0
+
+    const h = await harness({
+      workflows: { parallel: AGENT_JOIN },
+      useRealDefault: true,
+      removeWorktree: async () => {
+        removeCalls++
+        if (removeCalls === 1) {
+          releaseRemoval()
+          await removalGate
+        }
+      },
+    })
+
+    const task = await h.start('parallel')
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'split' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await waitFor(
+      () =>
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'a' && r.state === 'working') &&
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'b' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'a'), {
+      outcome: 'Done',
+      note: 'a',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task.id, 'b'), {
+      outcome: 'Done',
+      note: 'b',
+      artifactId: null,
+    })
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'join' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'join'), {
+      outcome: 'Done',
+      note: 'joined',
+      artifactId: null,
+    })
+
+    await removalStarted
+    expect(h.engine.get(task.id).status).toBe('done')
+
+    // Delete the completed task while background cleanLanes is still awaiting worktree removal.
+    const changedCountBeforeDelete = h.events.changed.length
+    await h.engine.delete(task.id)
+    expect(h.store.has(task.id)).toBe(false)
+    expect(h.engine.list()).toEqual([])
+
+    // Allow background cleanLanes to finish all worktree removals and attempt its trailing save.
+    finishRemoval()
+    await waitFor(() => removeCalls === 2)
+    await h.settle()
+
+    expect(removeCalls).toBe(2)
+    expect(h.store.has(task.id)).toBe(false)
+    expect(h.engine.list()).toEqual([])
+    expect(h.events.changed.length).toBe(changedCountBeforeDelete)
+
+    // Reloading a fresh TaskEngine from storage must still see zero tasks.
+    const reloaded = await harness({
+      workflows: { parallel: AGENT_JOIN },
+      stored: [...h.store.values()],
+    })
+    expect(reloaded.engine.list()).toEqual([])
+    reloaded.engine.close()
+    h.engine.close()
+  })
+
+  it('#6015: delete waits for an already in-flight store.put before removing the task', async () => {
+    let releasePut!: () => void
+    let slowPutStarted!: () => void
+    const slowPutInFlight = new Promise<void>((resolve) => {
+      slowPutStarted = resolve
+    })
+    const slowPutGate = new Promise<void>((resolve) => {
+      releasePut = resolve
+    })
+    let holdNextPut = false
+
+    const h = await harness({
+      workflows: { tools: TOOLS },
+      known: { mcp: ['docs'], skills: ['review-kit'] },
+      storePut: async (_task, write) => {
+        if (holdNextPut) {
+          holdNextPut = false
+          slowPutStarted()
+          await slowPutGate
+        }
+        write()
+      },
+    })
+
+    const task = await h.start('tools')
+    holdNextPut = true
+    await h.engine.cancel(task.id)
+    await slowPutInFlight
+
+    const deleting = h.engine.delete(task.id)
+    releasePut()
+    await deleting
+
+    expect(h.store.has(task.id)).toBe(false)
+    expect(h.engine.list()).toEqual([])
+    h.engine.close()
+  })
+
+  it('#6013: plugin-contributed workflow tasks persist workflowSource=plugin and survive reload', async () => {
+    const h = await harness({
+      known: { mcp: ['docs'], skills: ['review-kit'] },
+    })
+    const pluginWorkflowId = await h.library.installPlugin(TOOLS, {
+      kind: 'plugin',
+      pluginId: 'plug-demo',
+      name: 'research',
+      plugin: 'Demo Plugin',
+    })
+    const entry = (await h.library.list()).find((item) => item.id === pluginWorkflowId)
+    expect(entry?.source).toBe('plugin')
+    await h.library.approve(pluginWorkflowId, entry!.hash)
+
+    const task = await h.start(pluginWorkflowId)
+    const persisted = h.store.get(task.id)
+    expect(persisted?.workflowSource).toBe('plugin')
+    expect(taskRecordOf(structuredClone(persisted))?.workflowSource).toBe('plugin')
+
+    const reloaded = await harness({
+      stored: persisted ? [taskRecordOf(structuredClone(persisted))!] : [],
+      known: { mcp: ['docs'], skills: ['review-kit'] },
+    })
+    expect(reloaded.engine.list().map((item) => item.id)).toEqual([task.id])
+    expect(reloaded.store.get(task.id)?.workflowSource).toBe('plugin')
+    reloaded.engine.close()
+    h.engine.close()
+  })
+
+  it('#6014: relocates branch worktree file deliverables to the retained main worktree before cleanup', async () => {
+    const gitFixture = makeGitRepoFixture('kettu-wf-deliverable-')
+    const h = await harness({
+      projectPath: gitFixture.repo,
+      workflows: { parallel: AGENT_JOIN },
+      useRealDefault: true,
+      git: gitFixture.realGit,
+      createWorktree: gitFixture.createWorktree,
+      removeWorktree: gitFixture.removeWorktree,
+      exists: async (file) => existsSync(file),
+    })
+
+    const task = await h.start('parallel', { model: 'opus' }, { sessionId: 'chat-origin' })
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'split' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await waitFor(
+      () =>
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'a' && r.state === 'working') &&
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'b' && r.state === 'working'),
+    )
+
+    const mainWt = h.created.find((entry) => entry.task.stepId === 'split')!.worktree!
+    const branchAWt = h.created.find((entry) => entry.task.stepId === 'a')!.worktree!
+    gitFixture.commitFile(branchAWt.path, 'out/a.txt', 'Committed deliverable\n', 'add a.txt')
+
+    const reportA = await h.engine.report(h.sessionOf(task.id, 'a'), {
+      outcome: 'Done',
+      note: 'a done',
+      artifactId: null,
+      deliverables: [{ kind: 'file', title: 'Result A', detail: null, path: 'out/a.txt' }],
+    })
+    expect(reportA.accepted).toBe(true)
+
+    const reportB = await h.engine.report(h.sessionOf(task.id, 'b'), {
+      outcome: 'Done',
+      note: 'b done',
+      artifactId: null,
+    })
+    expect(reportB.accepted).toBe(true)
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'join' && r.state === 'working'),
+    )
+
+    await h.engine.report(h.sessionOf(task.id, 'join'), {
+      outcome: 'Done',
+      note: 'merged all',
+      artifactId: null,
+    })
+    await waitFor(() =>
+      h.store
+        .get(task.id)!
+        .lanes.filter((lane) => lane.id !== 'main')
+        .every((lane) => lane.state === 'removed'),
+    )
+
+    const stored = h.store.get(task.id)!
+    expect(
+      stored.lanes.filter((lane) => lane.id !== 'main').every((lane) => lane.state === 'removed'),
+    ).toBe(true)
+    expect(existsSync(branchAWt.path)).toBe(false)
+
+    const expectedPath = path.join(mainWt.path, 'out/a.txt')
+    const view = h.engine.get(task.id)
+    const fileDeliverable = view.deliverables?.find((item) => item.kind === 'file')
+    expect(fileDeliverable).toEqual({
+      kind: 'file',
+      title: 'Result A',
+      detail: null,
+      path: expectedPath,
+    })
+    expect(existsSync(expectedPath)).toBe(true)
+    expect(readFileSync(expectedPath, 'utf8')).toBe('Committed deliverable\n')
+
+    // Completion delivery and formatted report also receive the relocated path.
+    expect(h.events.ended).toHaveLength(1)
+    expect(h.events.ended[0]!.view.deliverables).toContainEqual(fileDeliverable)
+    const reportText = formatWorkflowCompletionReport(h.events.ended[0]!.view, [])
+    expect(reportText).toContain(expectedPath)
+    expect(reportText).not.toContain(branchAWt.path)
+
+    // Persisted record keeps the relocated path across reload.
+    expect(
+      taskRecordOf(structuredClone(stored))?.rounds.find((r) => r.stepId === 'a')?.deliverables,
+    ).toEqual([fileDeliverable])
+    h.engine.close()
+  })
+
+  it('#6014: relocates multi-repo nested and same-basename deliverables by repo identity and checks destination', async () => {
+    const repoA = '/ws/team-a/service'
+    const repoSub = '/ws/team-a/service/sub'
+    const repoB = '/ws/team-b/service'
+    const existingFiles = new Set<string>([
+      '/wt-a/service/summary.md',
+      '/wt-a/service/sub/nested.txt',
+      '/wt-a/service/dist/ignored.bin',
+      '/wt-b/service-2/summary.md',
+      // Main worktree swaps flat folder names to verify repo-identity pairing rather than basename.
+      '/wt-main/service-2/summary.md',
+      '/wt-main/service-2/sub/nested.txt',
+      '/wt-main/service/summary.md',
+      // Deliberately omit /wt-main/service-2/dist/ignored.bin to verify destination check.
+    ])
+
+    const h = await harness({
+      workflows: { parallel: AGENT_JOIN },
+      useRealDefault: true,
+      exists: async (file) => existingFiles.has(file),
+      createWorktree: async (_project, req) => {
+        const branch = req.branch ?? 'kettu/main'
+        if (!req.branch) {
+          return {
+            path: '/wt-main',
+            cwd: '/wt-main/service-2',
+            branch,
+            base: req.base,
+            baseOid: 'c0ffee',
+            repositories: [
+              { repo: repoB, path: '/wt-main/service', base: req.base, baseOid: 'c0ffee' },
+              { repo: repoA, path: '/wt-main/service-2', base: req.base, baseOid: 'c0ffee' },
+              { repo: repoSub, path: '/wt-main/service-2/sub', base: req.base, baseOid: 'c0ffee' },
+            ],
+          }
+        }
+        const root = branch.endsWith('-a') ? '/wt-a' : '/wt-b'
+        return {
+          path: root,
+          cwd: `${root}/service`,
+          branch,
+          base: req.base,
+          baseOid: 'c0ffee',
+          repositories: [
+            { repo: repoA, path: `${root}/service`, base: req.base, baseOid: 'c0ffee' },
+            { repo: repoSub, path: `${root}/service/sub`, base: req.base, baseOid: 'c0ffee' },
+            { repo: repoB, path: `${root}/service-2`, base: req.base, baseOid: 'c0ffee' },
+          ],
+        }
+      },
+    })
+
+    const task = await h.start('parallel')
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'split' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await waitFor(
+      () =>
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'a' && r.state === 'working') &&
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'b' && r.state === 'working'),
+    )
+
+    await h.engine.report(h.sessionOf(task.id, 'a'), {
+      outcome: 'Done',
+      note: 'a',
+      artifactId: null,
+      deliverables: [
+        {
+          kind: 'file',
+          title: 'Service A Summary',
+          detail: null,
+          path: '/wt-a/service/summary.md',
+        },
+        { kind: 'file', title: 'Nested Sub', detail: null, path: '/wt-a/service/sub/nested.txt' },
+        {
+          kind: 'file',
+          title: 'Ignored Build',
+          detail: null,
+          path: '/wt-a/service/dist/ignored.bin',
+        },
+      ],
+    })
+    await h.engine.report(h.sessionOf(task.id, 'b'), {
+      outcome: 'Done',
+      note: 'b',
+      artifactId: null,
+      deliverables: [
+        {
+          kind: 'file',
+          title: 'Service B Summary',
+          detail: null,
+          path: '/wt-b/service-2/summary.md',
+        },
+      ],
+    })
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'join' && r.state === 'working'),
+    )
+
+    await h.engine.report(h.sessionOf(task.id, 'join'), {
+      outcome: 'Done',
+      note: 'done',
+      artifactId: null,
+    })
+    await waitFor(() =>
+      h.store
+        .get(task.id)!
+        .lanes.filter((lane) => lane.id !== 'main')
+        .every((lane) => lane.state === 'removed'),
+    )
+
+    const deliverables = h.engine.get(task.id).deliverables ?? []
+    expect(deliverables).toEqual([
+      {
+        kind: 'file',
+        title: 'Service A Summary',
+        detail: null,
+        path: '/wt-main/service-2/summary.md',
+      },
+      {
+        kind: 'file',
+        title: 'Nested Sub',
+        detail: null,
+        path: '/wt-main/service-2/sub/nested.txt',
+      },
+      {
+        kind: 'file',
+        title: 'Ignored Build',
+        detail: null,
+        path: '/wt-a/service/dist/ignored.bin',
+      },
+      {
+        kind: 'file',
+        title: 'Service B Summary',
+        detail: null,
+        path: '/wt-main/service/summary.md',
+      },
+    ])
+    h.engine.close()
+  })
+
+  it('#6012: human join done merges all pending branch worktrees and relocates deliverables before cleanup', async () => {
+    const gitFixture = makeGitRepoFixture('kettu-wf-human-join-')
+    const h = await harness({
+      projectPath: gitFixture.repo,
+      workflows: { humanJoin: HUMAN_JOIN },
+      useRealDefault: true,
+      git: gitFixture.realGit,
+      createWorktree: gitFixture.createWorktree,
+      removeWorktree: gitFixture.removeWorktree,
+      exists: async (file) => existsSync(file),
+    })
+
+    const task = await h.start('humanJoin')
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'split' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await waitFor(
+      () =>
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'a' && r.state === 'working') &&
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'b' && r.state === 'working'),
+    )
+
+    const mainWt = h.created.find((entry) => entry.task.stepId === 'split')!.worktree!
+    const wtA = h.created.find((entry) => entry.task.stepId === 'a')!.worktree!
+    const wtB = h.created.find((entry) => entry.task.stepId === 'b')!.worktree!
+    gitFixture.commitFile(wtA.path, 'a.txt', 'from branch A\n', 'branch a change')
+    gitFixture.commitFile(wtB.path, 'b.txt', 'from branch B\n', 'branch b change')
+
+    await h.engine.report(h.sessionOf(task.id, 'a'), {
+      outcome: 'Done',
+      note: 'a ready',
+      artifactId: null,
+      deliverables: [{ kind: 'file', title: 'Artifact A', detail: null, path: 'a.txt' }],
+    })
+    await h.engine.report(h.sessionOf(task.id, 'b'), {
+      outcome: 'Done',
+      note: 'b ready',
+      artifactId: null,
+    })
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'join' && r.state === 'person'),
+    )
+
+    const joinRound = h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')!
+    expect(joinRound.state).toBe('person')
+    expect(joinRound.merge?.branches).toHaveLength(2)
+
+    const ended = await h.engine.answer(task.id, joinRound.id, 'Approve', 'Looks good')
+    await waitFor(() =>
+      h.store
+        .get(task.id)!
+        .lanes.filter((lane) => lane.id !== 'main')
+        .every((lane) => lane.state === 'removed'),
+    )
+
+    expect(ended.status).toBe('done')
+    expect(readFileSync(path.join(mainWt.path, 'a.txt'), 'utf8')).toBe('from branch A\n')
+    expect(readFileSync(path.join(mainWt.path, 'b.txt'), 'utf8')).toBe('from branch B\n')
+    expect(existsSync(wtA.path)).toBe(false)
+    expect(existsSync(wtB.path)).toBe(false)
+    expect(ended.deliverables).toEqual([
+      { kind: 'file', title: 'Artifact A', detail: null, path: path.join(mainWt.path, 'a.txt') },
+    ])
+    h.engine.close()
+  })
+
+  it('#6012: human join done keeps task open on merge conflict and finishes after conflict resolution and retry', async () => {
+    const gitFixture = makeGitRepoFixture('kettu-wf-human-join-conflict-')
+    const h = await harness({
+      projectPath: gitFixture.repo,
+      workflows: { humanJoin: HUMAN_JOIN },
+      useRealDefault: true,
+      git: gitFixture.realGit,
+      createWorktree: gitFixture.createWorktree,
+      removeWorktree: gitFixture.removeWorktree,
+      exists: async (file) => existsSync(file),
+    })
+
+    const task = await h.start('humanJoin')
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'split' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await waitFor(
+      () =>
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'a' && r.state === 'working') &&
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'b' && r.state === 'working'),
+    )
+
+    const mainWt = h.created.find((entry) => entry.task.stepId === 'split')!.worktree!
+    const wtA = h.created.find((entry) => entry.task.stepId === 'a')!.worktree!
+    const wtB = h.created.find((entry) => entry.task.stepId === 'b')!.worktree!
+    gitFixture.commitFile(wtA.path, 'shared.txt', 'version A\n', 'branch a shared')
+    gitFixture.commitFile(wtB.path, 'shared.txt', 'version B\n', 'branch b shared')
+
+    await h.engine.report(h.sessionOf(task.id, 'a'), {
+      outcome: 'Done',
+      note: 'a ready',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task.id, 'b'), {
+      outcome: 'Done',
+      note: 'b ready',
+      artifactId: null,
+    })
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'join' && r.state === 'person'),
+    )
+
+    const joinRound = h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')!
+    const afterAnswer = await h.engine.answer(task.id, joinRound.id, 'Approve', null)
+    await h.settle()
+
+    expect(afterAnswer.status).toBe('running')
+    expect(afterAnswer.needs).toContainEqual({
+      kind: 'end_merge',
+      stepId: 'join',
+      conflicts: ['shared.txt'],
+      error: null,
+    })
+    // Both branch worktrees stay intact while the merge conflict is unresolved.
+    expect(existsSync(wtA.path)).toBe(true)
+    expect(existsSync(wtB.path)).toBe(true)
+
+    // Retrying before resolving and committing the merge keeps the task open.
+    const stillBlocked = await h.engine.retry(task.id, 'join', null)
+    expect(stillBlocked.status).toBe('running')
+    expect(stillBlocked.needs).toContainEqual({
+      kind: 'end_merge',
+      stepId: 'join',
+      conflicts: ['shared.txt'],
+      error: null,
+    })
+
+    // Resolve and commit the merge in the retained main worktree, then retry to complete.
+    writeFileSync(path.join(mainWt.path, 'shared.txt'), 'resolved A+B\n')
+    gitFixture.runGit(mainWt.path, 'add', 'shared.txt')
+    gitFixture.runGit(mainWt.path, '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-edit')
+
+    const completed = await h.engine.retry(task.id, 'join', null)
+    await waitFor(() =>
+      h.store
+        .get(task.id)!
+        .lanes.filter((lane) => lane.id !== 'main')
+        .every((lane) => lane.state === 'removed'),
+    )
+    expect(completed.status).toBe('done')
+    expect(readFileSync(path.join(mainWt.path, 'shared.txt'), 'utf8')).toBe('resolved A+B\n')
+    expect(existsSync(wtA.path)).toBe(false)
+    expect(existsSync(wtB.path)).toBe(false)
+    h.engine.close()
+  })
+
+  it('#6012: human join forwarding to another step carries pending branch arrivals to that step', async () => {
+    const h = await harness({
+      workflows: { forward: HUMAN_JOIN_FORWARD },
+      useRealDefault: true,
+    })
+
+    const task = await h.start('forward')
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'split' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'split'), {
+      outcome: 'Done',
+      note: 'split',
+      artifactId: null,
+    })
+    await waitFor(
+      () =>
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'a' && r.state === 'working') &&
+        h.engine.get(task.id).rounds.some((r) => r.stepId === 'b' && r.state === 'working'),
+    )
+    await h.engine.report(h.sessionOf(task.id, 'a'), {
+      outcome: 'Done',
+      note: 'a',
+      artifactId: null,
+    })
+    await h.engine.report(h.sessionOf(task.id, 'b'), {
+      outcome: 'Done',
+      note: 'b',
+      artifactId: null,
+    })
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'gate' && r.state === 'person'),
+    )
+
+    const gateRound = h.engine.get(task.id).rounds.find((r) => r.stepId === 'gate')!
+    await h.engine.answer(task.id, gateRound.id, 'Continue', null)
+    await waitFor(() =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === 'finish' && r.state === 'working'),
+    )
+
+    expect(h.merges.map((m) => m.branch)).toEqual(['kettu/task-a', 'kettu/task-b'])
+    await h.engine.report(h.sessionOf(task.id, 'finish'), {
+      outcome: 'Done',
+      note: 'done',
+      artifactId: null,
+    })
+    await waitFor(() => h.engine.get(task.id).status === 'done')
+    expect(h.engine.get(task.id).status).toBe('done')
+    h.engine.close()
+  })
+
+  it('#6212: respects worktree: false and forwards selected repositories to worktrees.create', async () => {
+    const worktreeCalls: {
+      projectPath: string
+      request: { base: string; branch?: string; repositories?: string[]; text: string }
+    }[] = []
+    const h = await harness({
+      workflows: { reviewed: REVIEWED },
+      git: { isRepo: async () => true },
+      createWorktree: async (projectPath, request) => {
+        worktreeCalls.push({ projectPath, request })
+        return {
+          path: '/wt/main',
+          branch: request.branch ?? 'kettu/task',
+          base: request.base,
+          baseOid: 'c0ffee',
+        }
+      },
+    })
+
+    // 1. Explicit worktree: false skips worktree creation even inside a Git repository.
+    const localTask = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: h.workflowIds.reviewed!,
+      text: 'Run directly in project folder',
+      pace: 'balanced',
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      worktree: false,
+    })
+    await h.settle()
+    expect(worktreeCalls).toHaveLength(0)
+    expect(h.store.get(localTask.id)?.lanes[0]?.worktree).toBeNull()
+    expect(localTask.branch).toBeNull()
+
+    // 2. Selected repositories are forwarded to worktrees.create.
+    const multiTask = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: h.workflowIds.reviewed!,
+      text: 'Run in selected repositories',
+      pace: 'balanced',
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      worktree: { base: 'dev', repositories: ['/repo/app', '/repo/api'] },
+    })
+    await h.settle()
+    expect(worktreeCalls).toHaveLength(1)
+    expect(worktreeCalls[0]?.request).toMatchObject({
+      base: 'dev',
+      repositories: ['/repo/app', '/repo/api'],
+    })
+    expect(h.store.get(multiTask.id)?.lanes[0]?.worktree?.path).toBe('/wt/main')
+    h.engine.close()
+
+    // 3. Plain-folder multi-repo project (git.isRepo === false) still creates a worktree when repositories are passed.
+    const plainCalls: { repositories?: string[]; base: string }[] = []
+    const hPlain = await harness({
+      workflows: { reviewed: REVIEWED },
+      git: { isRepo: async () => false },
+      createWorktree: async (_projectPath, request) => {
+        plainCalls.push({ base: request.base, repositories: request.repositories })
+        return {
+          path: '/wt/plain',
+          branch: 'kettu/plain',
+          base: request.base,
+          baseOid: 'c0ffee',
+        }
+      },
+    })
+    const plainTask = await hPlain.engine.start({
+      projectPath: '/repo',
+      workflowId: hPlain.workflowIds.reviewed!,
+      text: 'Plain folder multi-repo task',
+      pace: 'balanced',
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      worktree: { repositories: ['/repo/sub'] },
+    })
+    await hPlain.settle()
+    expect(plainCalls).toEqual([{ base: 'HEAD', repositories: ['/repo/sub'] }])
+    expect(hPlain.store.get(plainTask.id)?.lanes[0]?.worktree?.path).toBe('/wt/plain')
+    hPlain.engine.close()
+  })
+})
+
+describe('Workflow v2 (#6221): format: 2, 2-layer model policy, trigger RPCs & structured titles', () => {
+  const V2_FLOW = `format: 2
+name: Ship Feature
+short_name: Ship
+description: Gather brief, collaborate on spec, and build.
+steps:
+  - id: brief
+    name: Brief
+    prefix: "01 Brief"
+    mode: input
+    prompt: Share your target scope and references.
+    input:
+      placeholder: Enter requirements
+      allow_attachments: true
+      required: true
+      choices: [Desktop, Web]
+    next: design
+  - id: design
+    name: Design
+    mode: collab
+    prompt: Discuss design options with the user.
+    next: build
+  - id: build
+    name: Build
+    mode: auto
+    prompt: Implement and verify.
+    next: done
+`
+
+  it('executes format: 2 input -> collab -> auto via triggerInput, completeStep and retriggerStep without stalling in Auto mode', async () => {
+    const h = await harness({
+      workflows: { v2: V2_FLOW },
+      defaultStepAgent: () => ({ mode: 'auto' }),
+      titleStep: async ({ stepName }) => `Focus on ${stepName}`,
+    })
+
+    const task = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: h.workflowIds.v2!,
+      text: 'Build workflow redesign',
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      stepModel: { mode: 'auto' },
+    })
+    expect(task.pace).toBeUndefined()
+    expect(task.workflowShortName).toBe('Ship')
+    expect(task.rounds[0]).toMatchObject({ stepId: 'brief', state: 'person' })
+
+    // Required input step rejects empty triggerInput.
+    await expect(h.engine.triggerInput(task.id, { stepId: 'brief' })).rejects.toMatchObject({
+      code: 'invalid_params',
+    })
+
+    // Submitting text + choice + attachment advances immediately into collab step without no_picker.
+    const afterInput = await h.engine.triggerInput(task.id, {
+      stepId: 'brief',
+      text: 'Support vertical layout',
+      choice: 'Desktop',
+      attachments: [{ kind: 'file', name: 'wireframe.png', path: '/repo/wireframe.png' }],
+    })
+    await h.settle()
+    expect(afterInput.rounds[0]).toMatchObject({
+      stepId: 'brief',
+      state: 'done',
+      outcome: 'Done',
+      userInput: {
+        text: 'Support vertical layout',
+        choice: 'Desktop',
+        attachments: [{ kind: 'file', name: 'wireframe.png', path: '/repo/wireframe.png' }],
+      },
+    })
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]!.prompt).toContain('Support vertical layout')
+    expect(h.created[0]!.prompt).toContain('Choice: Desktop')
+    expect(h.created[0]!.prompt).toContain('wireframe.png')
+    expect(h.created[0]!.task).toMatchObject({
+      taskId: task.id,
+      stepId: 'design',
+      stepIndex: 1,
+      stepPrefix: '02 Design',
+      workflowShortName: 'Ship',
+      stepMode: 'collab',
+    })
+
+    // Collab step waits gracefully on normal turn end, then advances deterministically via completeStep.
+    const designSession = h.sessionOf(task.id, 'design')
+    h.engine.turnEnded(designSession, {
+      byUser: false,
+      output: 'Drafted vertical canvas structure and node modes for review.',
+    })
+    await h.settle()
+    const duringCollab = h.engine.get(task.id)
+    expect(duringCollab.rounds.find((r) => r.stepId === 'design')?.state).toBe('working')
+    expect(duringCollab.rounds.find((r) => r.stepId === 'design')?.generatedTitle).toBe(
+      'Focus on Design',
+    )
+
+    await h.engine.completeStep(task.id, {
+      stepId: 'design',
+      note: 'Design confirmed by maintainer.',
+    })
+    await h.settle()
+    expect(h.cancelled).toContain(designSession)
+    expect(h.engine.get(task.id).rounds.find((r) => r.stepId === 'build')?.state).toBe('working')
+
+    // Finish build so task ends as done.
+    const buildSession = h.sessionOf(task.id, 'build')
+    await h.engine.report(buildSession, done)
+    await h.settle()
+    expect(h.engine.get(task.id).status).toBe('done')
+
+    // Retrigger completed build step on an ended task with new instructions + attachment.
+    const reopened = await h.engine.retriggerStep(task.id, {
+      stepId: 'build',
+      text: 'Also polish dark mode contrast',
+      attachments: [{ kind: 'file', name: 'tokens.css', path: '/repo/tokens.css' }],
+    })
+    await h.settle()
+    expect(reopened.status).toBe('running')
+    const latestBuild = h.engine.get(task.id).rounds.findLast((r) => r.stepId === 'build')!
+    expect(latestBuild.n).toBe(2)
+    expect(latestBuild.state).toBe('working')
+    expect(latestBuild.userInput).toMatchObject({
+      text: 'Also polish dark mode contrast',
+      attachments: [{ kind: 'file', name: 'tokens.css', path: '/repo/tokens.css' }],
+    })
+    expect(
+      h.sent.some(
+        (s) => s.text.includes('Also polish dark mode contrast') && s.text.includes('tokens.css'),
+      ),
+    ).toBe(true)
+    h.engine.close()
+  })
+
+  it('supports 2-layer follow + stepOverrides policy, async direct task titling, and locked step suffix renames', async () => {
+    const TWO_AGENT_V2 = `format: 2
+name: Two Step
+short_name: Two
+steps:
+  - id: plan
+    name: Plan
+    mode: auto
+    prompt: Plan it.
+    next: code
+  - id: code
+    name: Code
+    mode: auto
+    prompt: Code it.
+    next: done
+`
+    let resolveTaskTitle!: (value: string | null) => void
+    const titlePromise = new Promise<string | null>((resolve) => {
+      resolveTaskTitle = resolve
+    })
+    const h = await harness({
+      workflows: { two: TWO_AGENT_V2 },
+      titleTask: async (sessionId) => {
+        expect(sessionId).toBeNull()
+        return await titlePromise
+      },
+      titleStep: async () => '[01 Plan] Draft API schema',
+    })
+
+    const started = await h.engine.start({
+      projectPath: '/repo',
+      workflowId: h.workflowIds.two!,
+      text: 'Implement v2 workflow schema\nWith full backward compatibility',
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      stepModel: { mode: 'follow' },
+      stepOverrides: {
+        code: { agentId: 'codex', model: 'gpt', effort: 'high' },
+      },
+    })
+    await h.settle()
+    // Placeholder title is immediate; step 1 follows tray pick; step 2 override is stored.
+    expect(started.title).toBe('Implement v2 workflow schema')
+    expect(started.stepOverrides?.code).toEqual({ agentId: 'codex', model: 'gpt', effort: 'high' })
+    expect(h.created[0]).toMatchObject({
+      agentId: 'claude-code',
+      options: { model: 'opus' },
+      title: null,
+      task: {
+        stepPrefix: '01 Plan',
+        workflowShortName: 'Two',
+        taskTitle: 'Implement v2 workflow schema',
+      },
+    })
+
+    // Resolving async task title updates the task and propagates taskTitle to step session metadata.
+    resolveTaskTitle('Workflow v2 Schema')
+    await h.settle()
+    expect(h.engine.get(started.id).title).toBe('Workflow v2 Schema')
+    expect(h.metaUpdates).toContainEqual({
+      sessionId: h.sessionOf(started.id, 'plan'),
+      patch: { taskTitle: 'Workflow v2 Schema' },
+    })
+
+    // Step report generates stripped dynamic suffix (removing echoed "[01 Plan]" prefix) and moves to overridden step 2.
+    const planSession = h.sessionOf(started.id, 'plan')
+    await h.engine.report(planSession, done)
+    await h.settle()
+    const afterPlan = h.engine.get(started.id)
+    expect(afterPlan.rounds[0]?.generatedTitle).toBe('Draft API schema')
+    expect(h.created[1]).toMatchObject({
+      agentId: 'codex',
+      options: { model: 'gpt', effort: 'high' },
+      task: { stepPrefix: '02 Code', taskTitle: 'Workflow v2 Schema' },
+    })
+
+    // User renaming a step session locks its suffix while keeping immutable prefix intact.
+    const codeSession = h.sessionOf(started.id, 'code')
+    h.engine.stepRenamed(codeSession, 'Custom build suffix')
+    await h.settle()
+    h.engine.turnEnded(codeSession, {
+      byUser: false,
+      output: 'A very long output that must not overwrite the locked custom suffix title.',
+    })
+    await h.settle()
+    const codeRound = h.engine.get(started.id).rounds.find((r) => r.stepId === 'code')!
+    expect(codeRound.generatedTitle).toBe('Custom build suffix')
+    expect(codeRound.titleLocked).toBe(true)
+
+    // Manually renaming the task locks titleManuallySet.
+    const renamed = await h.engine.update(started.id, { title: 'Maintainer Custom Title' })
+    expect(renamed.title).toBe('Maintainer Custom Title')
+    expect(renamed.titleManuallySet).toBe(true)
+    h.engine.close()
+  })
+
+  it('preserves reused branch lane and completed sibling arrivals when retriggering a parallel branch', async () => {
+    const removed: { branch: string; mode: string }[] = []
+    const h = await harness({
+      workflows: { parallel: PARALLEL },
+      removeWorktree: async (_project, wt, mode) => {
+        removed.push({ branch: wt.branch, mode })
+      },
+    })
+    const task = await h.start('parallel')
+    const split = h.sessionOf(task.id, 'split')
+    await h.engine.report(split, done)
+    await h.engine.pick(split, [
+      { step: 'front', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'a' },
+      { step: 'back', agent: 'codex', model: 'gpt', effort: null, reason: 'b' },
+    ])
+    await h.settle()
+
+    // Sibling branch `back` finishes first and registers its arrival at `join`.
+    const back = h.sessionOf(task.id, 'back')
+    const backRes = await h.engine.report(back, done)
+    expect(backRes.next).toEqual({ kind: 'wait', steps: ['join'] })
+
+    // Retrigger `front` twice while `back` is waiting at `join`.
+    await h.engine.retriggerStep(task.id, { stepId: 'front', text: 'Add edge case check' })
+    await h.settle()
+    const frontR2 = h.engine.get(task.id).rounds.findLast((r) => r.stepId === 'front')!
+    expect(frontR2).toMatchObject({ n: 2, state: 'working', branch: 'kettu/task-front' })
+
+    await h.engine.retriggerStep(task.id, { stepId: 'front', text: 'Also update error text' })
+    await h.settle()
+    const frontR3 = h.engine.get(task.id).rounds.findLast((r) => r.stepId === 'front')!
+    expect(frontR3).toMatchObject({ n: 3, state: 'working', branch: 'kettu/task-front' })
+
+    // Once retriggered `front` finishes, `join` must merge BOTH `back` and `front` into main.
+    const frontSession = h.sessionOf(task.id, 'front')
+    const frontRes = await h.engine.report(frontSession, done)
+    expect(frontRes.next).toEqual({ kind: 'pick', steps: ['join'] })
+    await h.engine.pick(frontSession, [
+      { step: 'join', agent: 'claude-code', model: 'opus', effort: null, reason: 'c' },
+    ])
+    await h.settle()
+
+    expect(h.merges).toEqual([
+      { cwd: '/wt/task', branch: 'kettu/task-back' },
+      { cwd: '/wt/task', branch: 'kettu/task-front' },
+    ])
+    const joinRound = h.engine.get(task.id).rounds.find((r) => r.stepId === 'join')!
+    expect(joinRound).toMatchObject({ state: 'working', branch: 'kettu/task' })
+
+    const joinSession = h.sessionOf(task.id, 'join')
+    await h.engine.report(joinSession, {
+      outcome: 'Pass',
+      note: 'Verified both branches',
+      artifactId: null,
+    })
+    await h.settle()
+
+    expect(h.engine.get(task.id).status).toBe('done')
+    expect(removed).toEqual(
+      expect.arrayContaining([
+        { branch: 'kettu/task-front', mode: 'delete' },
+        { branch: 'kettu/task-back', mode: 'delete' },
+      ]),
+    )
+    h.engine.close()
+  })
+
+  it('strips only the retriggered branch arrival from a blocked join and abandons old lanes on split retrigger', async () => {
+    const blockedJoin = `format: 1
+name: Blocked Join
+steps:
+  - id: split
+    name: Split
+    prompt: Split it.
+    outcomes:
+      - name: Done
+        to: [front, back]
+  - id: front
+    name: Front
+    prompt: Front.
+    outcomes:
+      - name: Done
+        to: join
+  - id: back
+    name: Back
+    prompt: Back.
+    outcomes:
+      - name: Done
+        to: join
+  - id: join
+    name: Join
+    tools:
+      mcp: [special-mcp]
+    prompt: Join it.
+    outcomes:
+      - name: Pass
+        end: done
+`
+    const h = await harness({
+      workflows: { blockedJoin },
+      known: { mcp: ['special-mcp'], skills: [] },
+    })
+    const task = await h.start('blockedJoin')
+    await h.engine.pinStep(task.id, 'join', { agentId: 'codex', model: 'gpt', effort: null })
+    const split = h.sessionOf(task.id, 'split')
+    await h.engine.report(split, done)
+    await h.engine.pick(split, [
+      { step: 'front', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'a' },
+      { step: 'back', agent: 'codex', model: 'gpt', effort: null, reason: 'b' },
+    ])
+    await h.settle()
+
+    await h.engine.report(h.sessionOf(task.id, 'back'), done)
+    await h.engine.report(h.sessionOf(task.id, 'front'), done)
+    await h.settle()
+
+    // Both branches arrived at `join`, which is blocked on missing MCP server.
+    const storedBefore = h.store.get(task.id)!
+    const joinWaitingBefore = storedBefore.waiting.find((w) => w.stepId === 'join')!
+    expect(joinWaitingBefore.arrivals).toEqual(['back~2', 'front~1'])
+    expect(joinWaitingBefore.blocked).toMatchObject({ kind: 'tools', missing: ['special-mcp'] })
+
+    // Retriggering `front` strips only `front~1` while keeping `back~2` waiting and both lanes open.
+    await h.engine.retriggerStep(task.id, { stepId: 'front', text: 'Re-check front' })
+    await h.settle()
+
+    const storedAfterFront = h.store.get(task.id)!
+    const joinWaitingAfterFront = storedAfterFront.waiting.find((w) => w.stepId === 'join')!
+    expect(joinWaitingAfterFront.arrivals).toEqual(['back~2'])
+    expect(joinWaitingAfterFront.blocked).toBeNull()
+    expect(storedAfterFront.lanes.find((l) => l.id === 'front~1')?.state).toBe('open')
+    expect(storedAfterFront.lanes.find((l) => l.id === 'back~2')?.state).toBe('open')
+
+    // Retriggering `split` (before the fork) clears `join` waiting completely and abandons both old branch lanes.
+    await h.engine.retriggerStep(task.id, { stepId: 'split', text: 'Redo split' })
+    await h.settle()
+
+    const storedAfterSplit = h.store.get(task.id)!
+    expect(storedAfterSplit.waiting.some((w) => w.stepId === 'join')).toBe(false)
+    expect(storedAfterSplit.lanes.find((l) => l.id === 'front~1')?.state).toBe('abandoned')
+    expect(storedAfterSplit.lanes.find((l) => l.id === 'back~2')?.state).toBe('abandoned')
+    h.engine.close()
+  })
+
+  it('preserves completed sibling arrival at join when another parallel branch sends back within itself', async () => {
+    const branchLoop = `format: 1
+name: Branch Loop
+steps:
+  - id: split
+    name: Split
+    prompt: Split it.
+    outcomes:
+      - name: Done
+        to: [a1, back]
+  - id: a1
+    name: A1
+    prompt: Build A.
+    outcomes:
+      - name: Done
+        to: a2
+  - id: a2
+    name: A2
+    prompt: Check A.
+    outcomes:
+      - name: Fix
+        to: a1
+        limit: 2
+      - name: Ok
+        to: join
+  - id: back
+    name: Back
+    prompt: Build Back.
+    outcomes:
+      - name: Done
+        to: join
+  - id: join
+    name: Join
+    prompt: Join it.
+    outcomes:
+      - name: Pass
+        end: done
+`
+    const h = await harness({ workflows: { branchLoop } })
+    const task = await h.start('branchLoop')
+    const split = h.sessionOf(task.id, 'split')
+    await h.engine.report(split, done)
+    await h.engine.pick(split, [
+      { step: 'a1', agent: 'claude-code', model: 'sonnet', effort: null, reason: 'a' },
+      { step: 'back', agent: 'codex', model: 'gpt', effort: null, reason: 'b' },
+    ])
+    await h.settle()
+
+    // `back` finishes first and waits at `join`.
+    await h.engine.report(h.sessionOf(task.id, 'back'), done)
+    await h.settle()
+
+    // `a1 -> a2` loops back to `a1` inside branch A.
+    const a1 = h.sessionOf(task.id, 'a1')
+    await h.engine.report(a1, done)
+    await h.engine.pick(a1, [
+      { step: 'a2', agent: 'claude-code', model: 'opus', effort: null, reason: 'check' },
+    ])
+    await h.settle()
+    await h.engine.report(h.sessionOf(task.id, 'a2'), {
+      outcome: 'Fix',
+      note: 'Fix edge case',
+      artifactId: null,
+    })
+    await h.settle()
+
+    // `back`'s arrival at `join` must still be waiting and open.
+    const storedMid = h.store.get(task.id)!
+    expect(storedMid.waiting.find((w) => w.stepId === 'join')?.arrivals).toEqual(['back~2'])
+    expect(storedMid.lanes.find((l) => l.id === 'back~2')?.state).toBe('open')
+
+    // Complete branch A and verify `join` merges both branches.
+    await h.engine.report(h.sessionOf(task.id, 'a1'), done)
+    await h.settle()
+    const a2Session = h.sessionOf(task.id, 'a2')
+    const a2Res = await h.engine.report(a2Session, {
+      outcome: 'Ok',
+      note: 'Ready',
+      artifactId: null,
+    })
+    expect(a2Res.next).toEqual({ kind: 'pick', steps: ['join'] })
+    await h.engine.pick(a2Session, [
+      { step: 'join', agent: 'claude-code', model: 'opus', effort: null, reason: 'join' },
+    ])
+    await h.settle()
+
+    expect(h.merges).toEqual([
+      { cwd: '/wt/task', branch: 'kettu/task-back' },
+      { cwd: '/wt/task', branch: 'kettu/task-a1' },
+    ])
     h.engine.close()
   })
 })

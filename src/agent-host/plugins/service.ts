@@ -24,6 +24,7 @@ import {
   toolTrigger,
   type InstalledKettuPlugin,
   type PluginContents,
+  type PluginHeldServer,
   type PluginPlan,
   type PluginResource,
   type PluginSettingValue,
@@ -31,6 +32,14 @@ import {
   type PluginSource,
   type PluginTool,
 } from '@shared/plugins'
+import type { MemoryLayer } from '@shared/memory'
+import {
+  memoryBackendTrigger,
+  pluginMemoryBackendId,
+  type PluginMemoryBackendDecl,
+  type PluginMemoryBackendInfo,
+  type PluginMemoryBackendState,
+} from '@shared/plugin-memory'
 import { PLUGIN_REMOTE_MESSAGE_EVENT } from '@shared/plugin-remote'
 import {
   pluginSyncBackendId,
@@ -70,8 +79,8 @@ import {
 } from '../marketplace/tarball'
 import { renameWithRetry, type JsonFile, type LogFn } from '../storage'
 import type { InstalledScript } from '../plugin-runtime/installed'
-import { refusal } from './manifest'
-import { serverSpec } from './mcp'
+import { packagePath, refusal } from './manifest'
+import { serverSpec, type PortableServer } from './mcp'
 import {
   MANIFEST_FILE,
   PACKAGE_LIMITS,
@@ -80,7 +89,12 @@ import {
   type PackageFile,
   type PluginPackage,
 } from './package'
-import { emptyPluginsFile, type PluginRecord, type PluginsFile } from './store'
+import {
+  emptyPluginsFile,
+  type PluginAccessDigests,
+  type PluginRecord,
+  type PluginsFile,
+} from './store'
 
 const TAR_LIMITS: TarLimits = {
   downloadBytes: 64 * 1024 * 1024,
@@ -198,10 +212,14 @@ export interface PluginsDeps {
   scriptState?(pluginId: string): 'idle' | 'active' | 'disabled'
   /** The keys of a plugin's secrets that are set, from the key store; never their values. */
   secretsSet?(pluginId: string): string[]
-  /** A plugin was removed, so what it kept elsewhere goes: its secrets and its storage. */
-  removed?(pluginId: string): void
+  /** A plugin was removed, so what it kept elsewhere goes: its secrets, storage, and active memory routing. */
+  removed?(pluginId: string): unknown
+  /** Returns memory layers currently routed to this plugin (for uninstall impact previews). */
+  activeMemoryLayers?(pluginId: string): MemoryLayer[]
   /** A setting of a plugin was set, which its script is told of when it is loaded. */
   settingChanged?(pluginId: string, key: string): void | Promise<void>
+  /** Whether low-risk unchanged-permission updates should auto-install; defaults to true. */
+  autoUpdateSafeExtensions?(): boolean
   fetch?: typeof fetch
   now?: () => number
   platform?: Platform
@@ -226,6 +244,14 @@ export interface InstalledBotChannel {
   channel: PluginBotChannelDecl
   permissions: readonly string[]
   missingRequiredSettings: string[]
+}
+
+/** Installed memory backend declaration paired with its live host-evaluated readiness state. */
+export interface InstalledMemoryBackend {
+  pluginId: string
+  decl: PluginMemoryBackendDecl
+  state: PluginMemoryBackendState
+  statusText: string | null
 }
 
 /** A tool of a plugin that is on, with the plugin it belongs to. */
@@ -268,14 +294,168 @@ function taken(
   })
 }
 
-/** What a newer version asks for that the one in place does not. */
+function sha256Hex(value: string | Buffer): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(',')}}`
+}
+
+/** Package-relative paths referenced by a stdio server's arguments (`./...` or `${PLUGIN_ROOT}/...`). */
+function serverReferencedPaths(server: Extract<PortableServer, { type: 'stdio' }>): string[] {
+  const paths = new Set<string>()
+  const add = (candidate: string): void => {
+    const resolved = packagePath(candidate)
+    if (resolved !== null) paths.add(resolved)
+  }
+  for (const arg of server.args) {
+    if (arg.startsWith('./')) {
+      add(arg)
+    } else if (arg.startsWith('${PLUGIN_ROOT}/')) {
+      add(`./${arg.slice('${PLUGIN_ROOT}/'.length)}`)
+    }
+  }
+  return [...paths].sort()
+}
+
+/**
+ * Computes canonical SHA-256 digests of every MCP server definition (including `env`, `headers`,
+ * `command`, `args`, `cwd`, `url`, and bundled executable/script file contents) and any Tier 3
+ * `native` declaration or native binary files in the package.
+ */
+export function computePackageAccessDigests(pkg: PluginPackage): PluginAccessDigests {
+  const fileHashes = new Map<string, string>()
+  const hashFile = (relPath: string): string | null => {
+    const cached = fileHashes.get(relPath)
+    if (cached !== undefined) return cached
+    const file = pkg.files.find((entry) => entry.path === relPath)
+    if (!file) return null
+    const digest = sha256Hex(file.data)
+    fileHashes.set(relPath, digest)
+    return digest
+  }
+
+  const servers: Record<string, string> = {}
+  for (const srv of pkg.servers) {
+    const payload =
+      srv.type === 'stdio'
+        ? {
+            type: srv.type,
+            command: srv.command,
+            bundled: srv.bundled,
+            bundledHash: srv.bundled ? hashFile(srv.command) : null,
+            args: srv.args,
+            argFiles: serverReferencedPaths(srv)
+              .map((relPath) => [relPath, hashFile(relPath)] as const)
+              .filter(([, digest]) => digest !== null),
+            env: [...srv.env].sort(([a], [b]) => a.localeCompare(b)),
+            cwd: srv.cwd,
+          }
+        : {
+            type: srv.type,
+            url: srv.url,
+            headers: [...srv.headers].sort(([a], [b]) =>
+              a.toLowerCase().localeCompare(b.toLowerCase()),
+            ),
+          }
+    servers[srv.name] = sha256Hex(stableJson(payload))
+  }
+
+  const nativeJsonFiles = ['native.json', 'sh.kettu/native.json']
+    .map((relPath) => [relPath, hashFile(relPath)] as const)
+    .filter(([, digest]) => digest !== null)
+  const nativeBinaries = pkg.files
+    .filter((entry) => isNativeBinaryPackagePath(entry.path))
+    .map((entry) => [entry.path, hashFile(entry.path)] as const)
+    .sort(([a], [b]) => a.localeCompare(b))
+  const manifestNative = pkg.manifest.kettu?.native ?? null
+  const hasNative = pkg.contents.native === true || nativeBinaries.length > 0
+  const native = hasNative
+    ? sha256Hex(
+        stableJson({
+          manifestNative,
+          nativeJsonFiles,
+          nativeBinaries,
+        }),
+      )
+    : null
+
+  return { servers, native }
+}
+
+export interface AddedAccess {
+  script: boolean
+  permissions: string[]
+  servers: PluginHeldServer[]
+  native: boolean
+  nativeDigest?: string
+}
+
+/** What a newer version asks for or changes in privileged capabilities compared to the installed one. */
 export function addedAccess(
-  before: Pick<PluginContents, 'script' | 'permissions'>,
-  after: Pick<PluginContents, 'script' | 'permissions'>,
-): { script: boolean; permissions: string[] } {
+  before: Pick<PluginContents, 'script' | 'permissions'> &
+    Partial<Pick<PluginContents, 'servers' | 'native'>>,
+  after: Pick<PluginContents, 'script' | 'permissions'> &
+    Partial<Pick<PluginContents, 'servers' | 'native'>>,
+  digests?: {
+    before?: PluginAccessDigests | null
+    after?: PluginAccessDigests | null
+  },
+): AddedAccess {
+  const beforeServers = new Map((before.servers ?? []).map((srv) => [srv.name, srv]))
+  const beforeServerDigests = digests?.before?.servers
+  const afterServerDigests = digests?.after?.servers
+  const servers: PluginHeldServer[] = []
+  for (const srv of after.servers ?? []) {
+    const prev = beforeServers.get(srv.name)
+    const afterDigest = afterServerDigests?.[srv.name]
+    const beforeDigest = beforeServerDigests?.[srv.name]
+    if (!prev) {
+      servers.push({
+        name: srv.name,
+        type: srv.type,
+        runs: srv.runs,
+        change: 'added',
+        ...(afterDigest ? { digest: afterDigest } : {}),
+      })
+      continue
+    }
+    const changed =
+      prev.type !== srv.type ||
+      prev.runs !== srv.runs ||
+      (afterDigest !== undefined && beforeDigest !== afterDigest)
+    if (changed) {
+      servers.push({
+        name: srv.name,
+        type: srv.type,
+        runs: srv.runs,
+        change: 'changed',
+        ...(afterDigest ? { digest: afterDigest } : {}),
+      })
+    }
+  }
+
+  const afterNativeDigest = digests?.after?.native ?? undefined
+  const beforeNativeDigest = digests?.before?.native ?? undefined
+  const beforeHasNative = before.native === true || beforeNativeDigest !== undefined
+  const afterHasNative = after.native === true || afterNativeDigest !== undefined
+  const native =
+    afterHasNative &&
+    (!beforeHasNative ||
+      (afterNativeDigest !== undefined && beforeNativeDigest !== afterNativeDigest))
+
   return {
     script: before.script === null && after.script !== null,
     permissions: after.permissions.filter((item) => !before.permissions.includes(item)),
+    servers,
+    native,
+    ...(native && afterNativeDigest ? { nativeDigest: afterNativeDigest } : {}),
   }
 }
 
@@ -456,6 +636,9 @@ export class PluginsService {
                 ...(record.contents.syncBackend
                   ? [syncBackendTrigger(record.contents.syncBackend.id)]
                   : []),
+                ...(record.contents.memoryBackend
+                  ? [memoryBackendTrigger(record.contents.memoryBackend.id)]
+                  : []),
                 ...(record.contents.permissions.includes('remote.stream')
                   ? [PLUGIN_REMOTE_MESSAGE_EVENT]
                   : []),
@@ -587,6 +770,61 @@ export class PluginsService {
     return record.contents.syncBackend ?? null
   }
 
+  /** Evaluates the live readiness state of an installed memory backend plugin. */
+  private memoryBackendState(record: PluginRecord): PluginMemoryBackendState {
+    if (!record.enabled) return 'disabled'
+    if ((this.deps.scriptState?.(record.id) ?? 'idle') === 'disabled') return 'error'
+    const secrets = new Set(this.deps.secretsSet?.(record.id) ?? [])
+    const missingRequired = record.contents.settings.some((setting) => {
+      if (!setting.required) return false
+      if (setting.type === 'secret') return !secrets.has(setting.key)
+      if (setting.type !== 'string' && setting.type !== 'url') return false
+      const value = effectiveSetting(setting, record.values[setting.key])
+      return typeof value !== 'string' || value.trim() === ''
+    })
+    return missingRequired ? 'needs_setup' : 'ready'
+  }
+
+  /** Lists all installed script plugins declaring `memoryBackend` with live health state (ordered stably). */
+  memoryBackends(locale: string): PluginMemoryBackendInfo[] {
+    return Object.values(this.data?.plugins ?? {})
+      .filter(
+        (record) =>
+          record.contents.script !== null &&
+          record.contents.memoryBackend !== null &&
+          record.contents.memoryBackend !== undefined,
+      )
+      .sort((a, b) => a.installedAt - b.installedAt || a.id.localeCompare(b.id))
+      .map((record) => {
+        const decl = record.contents.memoryBackend!
+        const name = pluginText(decl.title, record.contents.title, locale)
+        const description = decl.description ? pluginText(decl.description, '', locale).trim() : ''
+        return {
+          id: pluginMemoryBackendId(record.id, decl.id),
+          pluginId: record.id,
+          backendId: decl.id,
+          name,
+          ...(description ? { description } : {}),
+          layers: [...decl.layers],
+          capabilities: { ...decl.capabilities },
+          state: this.memoryBackendState(record),
+          statusText: record.status,
+        }
+      })
+  }
+
+  /** Returns the declared memory backend and live readiness state for an installed plugin; null if absent. */
+  memoryBackendOf(id: string): InstalledMemoryBackend | null {
+    const record = this.data?.plugins[id]
+    if (!record?.contents.script || !record.contents.memoryBackend) return null
+    return {
+      pluginId: record.id,
+      decl: record.contents.memoryBackend,
+      state: this.memoryBackendState(record),
+      statusText: record.status,
+    }
+  }
+
   /**
    * 导出所有已启用且带脚本的插件权限映射与展示标题，供主进程同步至 `remote-host`
    * 执行 `PluginStreamBus` 鉴权与活跃隧道展示。
@@ -611,14 +849,15 @@ export class PluginsService {
     return record?.enabled ? record.contents.permissions : []
   }
 
-  /** Normalized origins (`http(s)://host[:port]`) explicitly entered in `url` settings of a plugin. */
+  /** Normalized origins (`http(s)://host[:port]`) explicitly saved in `url` settings of a plugin. */
   customOrigins(pluginId: string): string[] {
     const record = this.data?.plugins[pluginId]
     if (!record) return []
     const origins: string[] = []
     for (const setting of record.contents.settings) {
       if (setting.type !== 'url') continue
-      const value = effectiveSetting(setting, record.values[setting.key])
+      // Only explicitly user-saved values authorize custom origins; never trust manifest defaults.
+      const value = record.values[setting.key]
       if (typeof value !== 'string' || !value.trim()) continue
       const origin = customUrlOrigin(value)
       if (origin && !origins.includes(origin)) origins.push(origin)
@@ -704,7 +943,9 @@ export class PluginsService {
       if (!setting) throw new HostError('invalid_params', t('plugins.noSetting', { key }))
       const checked = checkSetting(setting, value)
       if ('error' in checked) throw new HostError('invalid_params', checked.error)
-      if (effectiveSetting(setting, record.values[key]) !== checked.value) {
+      const needsExplicitUrlSave =
+        setting.type === 'url' && record.values[key] === undefined && checked.value !== ''
+      if (needsExplicitUrlSave || effectiveSetting(setting, record.values[key]) !== checked.value) {
         record.values[key] = checked.value
         this.touch(record)
         await this.deps.settingChanged?.(id, key)
@@ -812,7 +1053,7 @@ export class PluginsService {
     const file = await this.load()
     delete file.plugins[id]
     this.save()
-    this.deps.removed?.(id)
+    await this.deps.removed?.(id)
   }
 
   /**
@@ -927,6 +1168,7 @@ export class PluginsService {
       // 纵深防线：核对实际下载包的能力未超出 S6 审批清单，防范远端包能力膨胀绕过门禁
       const actualHasScript = fetched.pkg.contents.script !== null
       const actualHasNative =
+        fetched.pkg.contents.native === true ||
         fetched.pkg.contents.servers.some((server) => server.type === 'stdio') ||
         fetched.pkg.files.some((entry) => isNativeBinaryPackagePath(entry.path))
       const approvedPerms = new Set(item.permissions ?? [])
@@ -1005,7 +1247,9 @@ export class PluginsService {
       if (!setting || setting.type === 'secret') continue
       const checked = checkSetting(setting, rawValue)
       if ('error' in checked) continue
-      if (effectiveSetting(setting, record.values[key]) !== checked.value) {
+      const needsExplicitUrlSave =
+        setting.type === 'url' && record.values[key] === undefined && checked.value !== ''
+      if (needsExplicitUrlSave || effectiveSetting(setting, record.values[key]) !== checked.value) {
         record.values[key] = checked.value
         settingKeys.push(key)
       }
@@ -1076,11 +1320,12 @@ export class PluginsService {
     })
   }
 
-  /** Installs the update that waits, once the user agreed to what it adds. */
+  /** Installs the update that waits (either permission-held or manual-available), once confirmed. */
   applyUpdate(id: string): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
       const record = await this.record(id)
-      if (!record.held) throw new HostError('conflict', t('plugins.noUpdate'))
+      if (!record.held && !record.availableUpdate)
+        throw new HostError('conflict', t('plugins.noUpdate'))
       await this.update(record, true)
       record.updateError = null
       this.save()
@@ -1092,9 +1337,11 @@ export class PluginsService {
   declineUpdate(id: string): Promise<InstalledKettuPlugin> {
     return this.queued(async () => {
       const record = await this.record(id)
-      if (!record.held) throw new HostError('conflict', t('plugins.noUpdate'))
-      record.declined = record.held.revision
+      const pending = record.held ?? record.availableUpdate
+      if (!pending) throw new HostError('conflict', t('plugins.noUpdate'))
+      record.declined = pending.revision
       record.held = null
+      record.availableUpdate = null
       this.save()
       return this.installed(record)
     })
@@ -1114,11 +1361,26 @@ export class PluginsService {
       record.previous = null
       record.declined = left.revision
       record.held = null
+      record.availableUpdate = null
       this.touch(record)
       this.save()
       await rm(this.packageDir({ id, dir: left.dir }), RM_DIR)
       return this.installed(record)
     })
+  }
+
+  /** Resolves the installed package's access digests, reading from disk for legacy persisted records. */
+  private async baselineAccessDigests(record: PluginRecord): Promise<PluginAccessDigests | null> {
+    if (record.accessDigests) return record.accessDigests
+    try {
+      const files = await readPackageFolder(this.packageDir(record))
+      const pkg = readPackage(files, this.deps.appVersion)
+      const digests = computePackageAccessDigests(pkg)
+      record.accessDigests = digests
+      return digests
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -1130,26 +1392,67 @@ export class PluginsService {
     const fetched = await this.fetch(record.source)
     if (fetched.revision === record.revision) {
       record.held = null
+      record.availableUpdate = null
       return
     }
     if (!agreed && fetched.revision === record.declined) return
-    const added = addedAccess(record.contents, fetched.pkg.contents)
+    const beforeDigests = await this.baselineAccessDigests(record)
+    const afterDigests = computePackageAccessDigests(fetched.pkg)
+    const added = addedAccess(record.contents, fetched.pkg.contents, {
+      before: beforeDigests,
+      after: afterDigests,
+    })
     const shown = record.held
-    const waits = added.script || added.permissions.length > 0
-    const grew =
-      shown !== null &&
-      ((added.script && !shown.script) ||
-        added.permissions.some((item) => !shown.permissions.includes(item)))
-    if (waits && (!agreed || grew)) {
+    const waits =
+      added.script || added.permissions.length > 0 || added.servers.length > 0 || added.native
+    const serverApproved = (srv: PluginHeldServer): boolean => {
+      const prev = (shown?.servers ?? []).find((item) => item.name === srv.name)
+      return (
+        prev !== undefined &&
+        prev.type === srv.type &&
+        prev.runs === srv.runs &&
+        prev.change === srv.change &&
+        prev.digest !== undefined &&
+        prev.digest === srv.digest
+      )
+    }
+    const nativeApproved =
+      !added.native ||
+      (shown?.native === true &&
+        shown.nativeDigest !== undefined &&
+        shown.nativeDigest === added.nativeDigest)
+    const unapproved =
+      shown === null ||
+      (added.script && !shown.script) ||
+      added.permissions.some((item) => !shown.permissions.includes(item)) ||
+      added.servers.some((srv) => !serverApproved(srv)) ||
+      !nativeApproved
+    if (waits && (!agreed || unapproved)) {
       record.held = {
         version: fetched.pkg.contents.version,
         revision: fetched.revision ?? '',
-        ...added,
+        script: added.script,
+        permissions: added.permissions,
         declared: [...fetched.pkg.contents.permissions],
+        ...(added.servers.length > 0 ? { servers: added.servers } : {}),
+        ...(added.native ? { native: true } : {}),
+        ...(added.native && added.nativeDigest ? { nativeDigest: added.nativeDigest } : {}),
         foundAt: shown?.revision === fetched.revision ? shown.foundAt : this.now(),
       }
+      record.availableUpdate = null
       this.save()
       if (agreed) throw new HostError('conflict', t('plugins.updateChanged'))
+      return
+    }
+    if (!agreed && this.deps.autoUpdateSafeExtensions?.() === false) {
+      const prevAvail = record.availableUpdate ?? null
+      record.availableUpdate = {
+        version: fetched.pkg.contents.version,
+        revision: fetched.revision ?? '',
+        foundAt: prevAvail?.revision === fetched.revision ? prevAvail.foundAt : this.now(),
+      }
+      record.held = null
+      this.save()
       return
     }
     await this.put(record.id, record.source, fetched, record, true)
@@ -1190,6 +1493,7 @@ export class PluginsService {
     before: PluginRecord | undefined,
     keep: boolean,
   ): Promise<PluginRecord> {
+    const was = before ? await this.snapshot(before) : null
     const dir = `v-${randomBytes(6).toString('hex')}`
     await this.writePackage(this.packageDir({ id, dir }), fetched.pkg.files)
     const file = await this.load()
@@ -1209,6 +1513,7 @@ export class PluginsService {
       wasOn: [],
       previous: null,
       held: null,
+      availableUpdate: null,
       declined: null,
       updateError: null,
       values: {},
@@ -1216,7 +1521,6 @@ export class PluginsService {
       status: null,
       toolAgents: 'all',
     }
-    const was = before ? { dir: before.dir, contents: before.contents } : null
     try {
       await this.apply(record, fetched.pkg, dir)
     } catch (error) {
@@ -1232,6 +1536,7 @@ export class PluginsService {
     record.revision = fetched.revision
     record.origin = fetched.origin
     record.held = null
+    record.availableUpdate = null
     record.declined = null
     if (before) this.touch(record)
     else record.updatedAt = this.now()
@@ -1245,15 +1550,64 @@ export class PluginsService {
     return record
   }
 
+  /** Captures a plugin's package pointer and per-item user settings before an update mutates them. */
+  private async snapshot(record: PluginRecord): Promise<{
+    dir: string
+    contents: PluginContents
+    skills: Map<string, MarketSkill>
+    servers: Map<string, MarketServer>
+    wasOn: string[]
+    channelKinds: Record<string, PluginNoticeKind[]>
+  }> {
+    const settings = await this.deps.settings()
+    const prefix = `plugin:${record.id}:`
+    const keptSkills = new Set(record.kept.skills)
+    const keptServers = new Set(record.kept.servers)
+    const skills = new Map<string, MarketSkill>()
+    for (const item of settings.skills) {
+      if (!keptSkills.has(item.id) && !item.id.startsWith(prefix)) continue
+      skills.set(item.id, {
+        ...item,
+        agents: item.agents === 'all' ? 'all' : [...item.agents],
+      })
+    }
+    const servers = new Map<string, MarketServer>()
+    for (const item of settings.servers) {
+      if (!keptServers.has(item.id) && !item.id.startsWith(prefix)) continue
+      servers.set(item.id, {
+        ...item,
+        agents: item.agents === 'all' ? 'all' : [...item.agents],
+      })
+    }
+    const channelKinds = Object.fromEntries(
+      Object.entries(record.channelKinds).map(([channel, kinds]) => [channel, [...kinds]]),
+    )
+    return {
+      dir: record.dir,
+      contents: record.contents,
+      skills,
+      servers,
+      wasOn: [...record.wasOn],
+      channelKinds,
+    }
+  }
+
   /** After a failed change: the version before is applied again, or a first install removed. */
   private async undo(
     record: PluginRecord,
-    was: { dir: string; contents: PluginContents } | null,
+    was: {
+      dir: string
+      contents: PluginContents
+      skills: Map<string, MarketSkill>
+      servers: Map<string, MarketServer>
+      wasOn: string[]
+      channelKinds: Record<string, PluginNoticeKind[]>
+    } | null,
   ): Promise<void> {
     try {
       if (was) {
         const files = await readPackageFolder(this.packageDir({ id: record.id, dir: was.dir }))
-        await this.apply(record, readPackage(files, this.deps.appVersion), was.dir)
+        await this.apply(record, readPackage(files, this.deps.appVersion), was.dir, was)
         return
       }
       await this.deps.editSettings({
@@ -1273,7 +1627,17 @@ export class PluginsService {
    * workflows in the library; what the package no longer holds goes. A skill whose name is
    * taken stays out until a later change finds the name free.
    */
-  private async apply(record: PluginRecord, pkg: PluginPackage, dir: string): Promise<void> {
+  private async apply(
+    record: PluginRecord,
+    pkg: PluginPackage,
+    dir: string,
+    restore?: {
+      skills: Map<string, MarketSkill>
+      servers: Map<string, MarketServer>
+      wasOn: string[]
+      channelKinds: Record<string, PluginNoticeKind[]>
+    },
+  ): Promise<void> {
     const { id } = record
     const root = this.packageDir({ id, dir })
     const data = this.dataDir(id)
@@ -1292,7 +1656,7 @@ export class PluginsService {
         .filter((file) => file.path.startsWith(prefix))
         .map((file) => ({ ...file, path: file.path.slice(prefix.length) }))
       await this.deps.keepSkill(itemId, skill.name, files)
-      const kept = settings.skills.find((item) => item.id === itemId)
+      const kept = restore?.skills.get(itemId) ?? settings.skills.find((item) => item.id === itemId)
       if (!kept) added.push(itemId)
       skills.push({
         id: itemId,
@@ -1301,7 +1665,7 @@ export class PluginsService {
         source: 'plugin',
         origin: contents.name,
         version: contents.version,
-        agents: kept?.agents ?? 'all',
+        agents: kept ? (kept.agents === 'all' ? 'all' : [...kept.agents]) : 'all',
         on: kept?.on ?? record.enabled,
       })
     }
@@ -1309,7 +1673,8 @@ export class PluginsService {
     const others = settings.servers.filter((item) => !record.kept.servers.includes(item.id))
     for (const portable of pkg.servers) {
       const itemId = pluginItemId(id, portable.name)
-      const kept = settings.servers.find((item) => item.id === itemId)
+      const kept =
+        restore?.servers.get(itemId) ?? settings.servers.find((item) => item.id === itemId)
       if (!kept) added.push(itemId)
       servers.push({
         id: itemId,
@@ -1318,7 +1683,7 @@ export class PluginsService {
         source: 'plugin',
         version: contents.version,
         spec: serverSpec(portable, root, data),
-        agents: kept?.agents ?? 'all',
+        agents: kept ? (kept.agents === 'all' ? 'all' : [...kept.agents]) : 'all',
         on: kept?.on ?? record.enabled,
       })
     }
@@ -1351,18 +1716,26 @@ export class PluginsService {
     record.kept.workflows = workflows
     record.dir = dir
     record.contents = contents
-    // A channel the new version no longer declares takes its picks with it.
-    for (const channel of Object.keys(record.channelKinds)) {
-      if (!(contents.channels ?? []).some((item) => item.id === channel)) {
-        delete record.channelKinds[channel]
+    record.accessDigests = computePackageAccessDigests(pkg)
+    if (restore) {
+      record.channelKinds = Object.fromEntries(
+        Object.entries(restore.channelKinds).map(([channel, kinds]) => [channel, [...kinds]]),
+      )
+      record.wasOn = [...restore.wasOn]
+    } else {
+      // A channel the new version no longer declares takes its picks with it.
+      for (const channel of Object.keys(record.channelKinds)) {
+        if (!(contents.channels ?? []).some((item) => item.id === channel)) {
+          delete record.channelKinds[channel]
+        }
       }
+      record.wasOn = [
+        ...record.wasOn.filter((itemId) =>
+          [...record.kept.skills, ...record.kept.servers].includes(itemId),
+        ),
+        ...(record.enabled ? [] : added),
+      ]
     }
-    record.wasOn = [
-      ...record.wasOn.filter((itemId) =>
-        [...record.kept.skills, ...record.kept.servers].includes(itemId),
-      ),
-      ...(record.enabled ? [] : added),
-    ]
   }
 
   /** A source's package, read and checked. */
@@ -1448,6 +1821,7 @@ export class PluginsService {
         ? { version: record.previous.version, revision: record.previous.revision }
         : null,
       held: record.held,
+      availableUpdate: record.availableUpdate ?? null,
       updateError: record.updateError,
       skipped: record.skipped.map((item) => ({ ...item })),
       values: Object.fromEntries(
@@ -1468,6 +1842,9 @@ export class PluginsService {
       secretsSet: (this.deps.secretsSet?.(record.id) ?? []).filter((key) =>
         record.contents.settings.some((item) => item.key === key && item.type === 'secret'),
       ),
+      ...(record.contents.memoryBackend
+        ? { activeMemoryLayers: this.deps.activeMemoryLayers?.(record.id) ?? [] }
+        : {}),
     }
   }
 

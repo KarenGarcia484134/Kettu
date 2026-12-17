@@ -6,6 +6,7 @@ import type { OutlineTitle } from '@shared/agent-host'
 import { loweredLevel } from '@shared/effort'
 import type { ConfigOption } from '@shared/thread'
 import { LocalizedError } from './localized-error'
+import type { SessionProviderLaunchSpec } from './providers/adapters'
 import { REPORT_TIMEOUT_MS, type HiddenRuntime } from './reports'
 
 /** At most this many messages go in one summary, the newest first... */
@@ -116,6 +117,8 @@ export interface SummaryRequest {
   instruction?: string
   log(message: string): void
   timeoutMs?: number
+  /** Optional custom model provider launch config for this hidden session. */
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 export interface SmallModelRequest {
@@ -126,7 +129,21 @@ export interface SmallModelRequest {
   /** What the reply is for, in its log lines. */
   name: string
   log(message: string): void
+  /**
+   * Maximum time without agent activity (or fixed total wait when `maxTimeoutMs` is omitted).
+   * Defaults to `REPORT_TIMEOUT_MS` (60 s).
+   */
   timeoutMs?: number
+  /**
+   * Optional hard ceiling when incoming agent output/reasoning activity extends the inactivity
+   * timer. When set, errors distinguish no initial answer (`light.noAnswer`), mid-generation stall
+   * (`light.stalled`), and hitting the total ceiling (`light.timedOut`).
+   */
+  maxTimeoutMs?: number
+  /** Optional abort signal to cancel an in-flight hidden session. */
+  signal?: AbortSignal
+  /** Optional custom model provider launch config for this hidden session. */
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 export interface SmallModelAnswer {
@@ -147,26 +164,101 @@ export async function askSmallModelWithModel(
 ): Promise<SmallModelAnswer> {
   const { connection } = runtime
   if (!connection.hiddenSessions) {
+    request.providerLaunch?.bridgeLease?.release()
     throw new LocalizedError({ key: 'light.noRemoval' })
   }
-  const timeoutMs = request.timeoutMs ?? REPORT_TIMEOUT_MS
+  if (request.signal?.aborted) {
+    request.providerLaunch?.bridgeLease?.release()
+    throw new LocalizedError({ key: 'light.cancelled' })
+  }
+  const activityAware = request.maxTimeoutMs !== undefined
+  const requestedIdleMs = Math.max(1, request.timeoutMs ?? REPORT_TIMEOUT_MS)
+  const maxTimeoutMs = activityAware ? Math.max(1, request.maxTimeoutMs!) : requestedIdleMs
+  const idleTimeoutMs = activityAware ? Math.min(requestedIdleMs, maxTimeoutMs) : requestedIdleMs
+  const toSeconds = (ms: number): number => {
+    const raw = ms / 1000
+    return Number.isInteger(raw) ? raw : Math.max(1, Math.round(raw))
+  }
   const remove = (sessionId: string): Promise<void> =>
     connection.removeHidden(sessionId, (message) =>
       request.log(`Could not remove the session of ${request.name}: ${message}`),
     )
-  const opening = connection.newSession(request.dir, { hidden: 'titles' })
+  const opening = connection.newSession(request.dir, {
+    hidden: 'titles',
+    ...(request.providerLaunch ? { providerLaunch: request.providerLaunch } : {}),
+  })
   let sessionId: string | null = null
-  let timer: ReturnType<typeof setTimeout> | null = null
+  let settled = false
+  let sawActivity = false
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let totalTimer: ReturnType<typeof setTimeout> | null = null
+  let failGuard!: (error: Error) => void
+
+  const clearTimers = (): void => {
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+    if (totalTimer) {
+      clearTimeout(totalTimer)
+      totalTimer = null
+    }
+  }
+
+  const abortWith = (error: Error): void => {
+    if (settled) return
+    settled = true
+    clearTimers()
+    if (sessionId) void connection.cancel(sessionId).catch(() => {})
+    failGuard(error)
+  }
+
+  const armIdleTimer = (): void => {
+    if (settled) return
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      if (activityAware && sawActivity) {
+        abortWith(
+          new LocalizedError({
+            key: 'light.stalled',
+            params: { seconds: toSeconds(idleTimeoutMs) },
+          }),
+        )
+        return
+      }
+      abortWith(
+        new LocalizedError({
+          key: 'light.noAnswer',
+          params: { seconds: toSeconds(idleTimeoutMs) },
+        }),
+      )
+    }, idleTimeoutMs)
+  }
+
+  const onActivity = (): void => {
+    if (settled) return
+    sawActivity = true
+    if (activityAware) armIdleTimer()
+  }
+
+  const onAbort = (): void => {
+    abortWith(new LocalizedError({ key: 'light.cancelled' }))
+  }
+
   const work = async (): Promise<SmallModelAnswer> => {
     const setup = await opening
     sessionId = setup.sessionId
+    if (settled) return { messages: [], model: null }
     const option = modelOption(setup.config)
-    const model = pickModel(setup.config, request.model)
+    // When launching with a Kettu-managed model provider, providerLaunch already binds the
+    // provider endpoint and model; do not let pickModel switch to an official catalog model.
+    const model = request.providerLaunch ? null : pickModel(setup.config, request.model)
     let activeConfig: readonly ConfigOption[] = setup.config
     if (option && model !== null && model !== option.value) {
       const updated = await connection.setConfigOption(setup.sessionId, option.id, model)
       if (Array.isArray(updated) && updated.length > 0) activeConfig = updated
     }
+    if (settled) return { messages: [], model: null }
     // Lower thinking effort for lightweight single-turn utility requests so titles/translations do
     // not inherit high reasoning tiers and burn extra reasoning tokens.
     const effortOption = activeConfig.find(
@@ -182,6 +274,7 @@ export async function askSmallModelWithModel(
         )
       }
     }
+    if (settled) return { messages: [], model: null }
     const optionValue = typeof option?.value === 'string' ? option.value : null
     const effectiveValue = model ?? optionValue
     const resolvedModel =
@@ -189,30 +282,43 @@ export async function askSmallModelWithModel(
         ? (option?.choices?.find((choice) => choice.value === effectiveValue)?.name ??
           effectiveValue)
         : null
-    const messages = await connection.collect(setup.sessionId, request.prompt)
+    const messages = activityAware
+      ? await connection.collect(setup.sessionId, request.prompt, { onActivity })
+      : await connection.collect(setup.sessionId, request.prompt)
     return { messages, model: resolvedModel }
   }
+  const guard = new Promise<never>((_, reject) => {
+    failGuard = reject
+    armIdleTimer()
+    if (activityAware) {
+      totalTimer = setTimeout(() => {
+        abortWith(
+          new LocalizedError({
+            key: sawActivity ? 'light.timedOut' : 'light.noAnswer',
+            params: { seconds: toSeconds(maxTimeoutMs) },
+          }),
+        )
+      }, maxTimeoutMs)
+    }
+    request.signal?.addEventListener('abort', onAbort, { once: true })
+  })
   try {
-    return await Promise.race([
-      work(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          if (sessionId) void connection.cancel(sessionId).catch(() => {})
-          reject(
-            new LocalizedError({ key: 'light.noAnswer', params: { seconds: timeoutMs / 1000 } }),
-          )
-        }, timeoutMs)
-      }),
-    ])
+    return await Promise.race([work(), guard])
   } finally {
-    if (timer) clearTimeout(timer)
-    if (sessionId) await remove(sessionId)
-    // One that opens after the timeout goes the same way.
-    else
-      void opening.then(
-        (setup) => remove(setup.sessionId),
-        () => {},
-      )
+    settled = true
+    clearTimers()
+    request.signal?.removeEventListener('abort', onAbort)
+    try {
+      if (sessionId) await remove(sessionId)
+      // One that opens after the timeout goes the same way.
+      else
+        void opening.then(
+          (setup) => remove(setup.sessionId),
+          () => {},
+        )
+    } finally {
+      request.providerLaunch?.bridgeLease?.release()
+    }
   }
 }
 
@@ -246,6 +352,7 @@ export async function writeTitles(
     name: request.name ?? 'the outline titles',
     log: request.log,
     ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+    ...(request.providerLaunch ? { providerLaunch: request.providerLaunch } : {}),
   })
   const titles = parseTitles(messages.join('\n'), new Set(positions))
   if (!titles) throw new Error('its reply holds no JSON object of titles')

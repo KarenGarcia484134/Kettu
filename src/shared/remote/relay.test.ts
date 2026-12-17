@@ -13,7 +13,9 @@ import {
   hostsPath,
   importRelayKey,
   isJoined,
+  isOwnRelay,
   newRelaySeed,
+  parseAccountRelayGroups,
   parseDeviceToRelay,
   parseHostToRelay,
   parseRelayHosts,
@@ -25,6 +27,7 @@ import {
   relayList,
   relayRefusal,
   relayTokenFamily,
+  relayTokenGroups,
   signInMessage,
   signInText,
   trustedRelay,
@@ -240,5 +243,65 @@ describe('relayTokenFamily', () => {
     ]) {
       expect(relayTokenFamily(token)).toBeNull()
     }
+  })
+})
+
+describe('parseAccountRelayGroups', () => {
+  it('preserves valid deduplicated groups and returns undefined for missing, empty, or invalid input', () => {
+    expect(parseAccountRelayGroups(['official', 'community'])).toEqual(['official', 'community'])
+    expect(parseAccountRelayGroups(['community', 'unknown', 'official', 'community'])).toEqual([
+      'community',
+      'official',
+    ])
+    expect(parseAccountRelayGroups(['community'])).toEqual(['community'])
+    expect(parseAccountRelayGroups(['official'])).toEqual(['official'])
+    expect(parseAccountRelayGroups([])).toBeUndefined()
+    expect(parseAccountRelayGroups(['bogus'])).toBeUndefined()
+    expect(parseAccountRelayGroups(undefined)).toBeUndefined()
+    expect(parseAccountRelayGroups(null)).toBeUndefined()
+    expect(parseAccountRelayGroups('official')).toBeUndefined()
+  })
+})
+
+describe('relayTokenGroups', () => {
+  const encodePayload = (value: unknown): string =>
+    encodeRelayBytes(new TextEncoder().encode(JSON.stringify(value)))
+
+  it('extracts valid relay groups from kr1 payload without verifying signature', () => {
+    const both = `kr1.${encodePayload({ k: 'k1', a: 'acc-1', g: ['official', 'community'] })}.sig`
+    expect(relayTokenGroups(both)).toEqual(['official', 'community'])
+
+    const dedup = `kr1.${encodePayload({ g: ['community', 'unknown', 'official', 'community'] })}.sig`
+    expect(relayTokenGroups(dedup)).toEqual(['community', 'official'])
+  })
+
+  it('returns null when g is absent, empty, or token is malformed', () => {
+    expect(relayTokenGroups(null)).toBeNull()
+    expect(relayTokenGroups('not-a-relay-token')).toBeNull()
+    expect(relayTokenGroups(`kr1.${encodePayload({ a: 'acc-1' })}.sig`)).toBeNull()
+    expect(relayTokenGroups(`kr1.${encodePayload({ g: [] })}.sig`)).toBeNull()
+    expect(relayTokenGroups(`kr1.${encodePayload({ g: ['bogus'] })}.sig`)).toBeNull()
+  })
+})
+
+describe('isOwnRelay', () => {
+  const main = 'https://relay.kettu.sh'
+  const id = vectors.key.id
+  const own = { url: 'https://own.example.com' }
+
+  it('returns false when cloud relay groups are active even with empty urls (bare-IP official)', () => {
+    expect(isOwnRelay({ id, urls: [], own, groups: ['official'] }, main)).toBe(false)
+    expect(isOwnRelay({ id, urls: [], groups: ['official'] }, main)).toBe(false)
+    expect(isOwnRelay({ id, urls: [], owns: [own], groups: ['official', 'community'] }, main)).toBe(
+      false,
+    )
+  })
+
+  it('returns true for pure own-only relays with empty or absent cloud groups', () => {
+    expect(isOwnRelay({ id, urls: [], own, groups: [] }, main)).toBe(true)
+    expect(isOwnRelay({ id, urls: [], owns: [own], groups: [] }, main)).toBe(true)
+    expect(isOwnRelay({ id, urls: [], own }, main)).toBe(true)
+    expect(isOwnRelay({ id, urls: [own.url] }, main)).toBe(true)
+    expect(isOwnRelay({ id, urls: [main], own }, main)).toBe(false)
   })
 })

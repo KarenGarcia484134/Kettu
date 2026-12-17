@@ -2,6 +2,7 @@
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
 import { isAgentId, type AgentId } from './agents'
+import type { PublishThemeCheckSummary } from './market-inspect'
 import { AGENT_INBOX_LIMITS, isAgentInboxKind, type AgentInboxKind } from './agent-inbox'
 import {
   normalizeBotAvatar,
@@ -28,6 +29,7 @@ import type { Platform } from './platform'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { LastRequest } from './model-requests'
 import type { PromptCacheDrop, TurnCacheTotals } from './prompt-cache'
+import type { SuggestionSkippedReason } from './prompt-suggestions'
 import type { ProviderProtocol } from './providers'
 import type {
   HighRiskMatch,
@@ -41,6 +43,7 @@ import {
   isControlOutcome,
   isControlStep,
   isControlSurface,
+  type ControlAsk,
   type ControlOutcome,
   type ControlStep,
   type ControlSurface,
@@ -178,6 +181,12 @@ export interface PendingSessionProvider {
   sameProtocol: boolean
 }
 
+/** Read-only metadata of the active role on a session, without its instructions body. */
+export interface SessionRoleView {
+  name: string
+  title: string
+}
+
 export interface SessionView {
   id: string // Kettu id; ACP ids are only unique per agent
   agentId: AgentId
@@ -185,6 +194,8 @@ export interface SessionView {
   acpSessionId: string | null
   status: SessionStatus
   title: string | null
+  /** Active role metadata; null or omitted when running without a role. */
+  role?: SessionRoleView | null
   /** 会话选用的模型服务商；为 null 或缺省时不注入服务商覆盖。 */
   provider?: SessionProviderView | null
   /** Ephemeral：会话运行中预约在当前回合结束后切换的模型服务商目标；无预约时为 null 或缺省。 */
@@ -250,6 +261,11 @@ export interface SessionView {
    * composer offers; null once the next turn starts.
    */
   suggestion?: string | null
+  /**
+   * Ephemeral: why next-message suggestion generation was skipped after the latest eligible turn
+   * (such as exceeding the fork-route context threshold); null once cleared or a suggestion arrives.
+   */
+  suggestionSkippedReason?: SuggestionSkippedReason | null
   /** Questions asked beside the session, never part of its conversation. Absent for subagents. */
   sideChat?: SideChatView
   /** Ephemeral: a program outside Kettu, such as a terminal, has the agent's session open. */
@@ -258,6 +274,11 @@ export interface SessionView {
   rewound?: RewoundView | null
   /** The agent said this conversation cannot be cut, as a Codex thread of the older format. */
   noRewind?: boolean
+  /**
+   * The agent cannot fork this conversation to rewind past its first prompt (for example, an
+   * Antigravity session that has invoked subagents); only editing the first prompt remains valid.
+   */
+  noForkRewind?: boolean
   /**
    * Ephemeral: live extension status entries and text widgets for this session (such as Pi
    * `setStatus` and `setWidget`). Absent or null when none are active.
@@ -471,6 +492,8 @@ export interface BackgroundTaskView {
   stopCapability?: BackgroundTaskStopCapability
   /** 是否支持通过 sessions.taskOutput 读取任务实时输出；缺失时按历史约定推断（无 entryId 为 true）。 */
   outputReadable?: boolean
+  /** Whether this task is a passive daemon (e.g. dev/preview server or daemon cron) that outlives its turn without reporting completion back. */
+  daemon?: boolean
   /** Optional timer, cron, or timeout-watch metadata. */
   schedule?: BackgroundTaskSchedule
 }
@@ -501,10 +524,16 @@ export interface ComputerUseView {
   action?: 'read' | 'act' | null
   /** The agent, or the user once they took the app over: the agent's calls then wait. */
   control?: ComputerControl
+  /** Set when the agent asked the user to do a human-only step (sign-in, 2FA, approval). */
+  ask?: ControlAsk | null
+  /** Whether the active hold uses window-level AX tree or full-screen Remote Desktop vision. */
+  surface?: 'window' | 'screen'
   /** The window it last read or drove, for the Computer pane; null before its first. */
   window?: { id: number; title: string | null } | null
   /** Its latest action in that window, where the pane draws its pointer. */
   act?: ComputerAct | null
+  /** When this local session is automating a paired remote computer via `host`, that target host. */
+  remoteHost?: { hostId: string; hostName: string } | null
 }
 
 /** Maximum code points kept in a pending inter-session task preview summary. */
@@ -1261,6 +1290,8 @@ export type ThreadEntry =
       // Structured metadata for an agent configuration warning; optional so older clients still
       // render `title` and `description` cleanly.
       configWarning?: ConfigWarningDetail
+      /** True when the user permanently dismissed a recovered `turn_failed` notice. */
+      dismissed?: boolean
     }
   | {
       kind: 'compaction'
@@ -1392,6 +1423,10 @@ export interface TakeoverEntry {
   carried: string
   /** The agent was asked to summarize the earlier conversation before carrying on. */
   summarize?: boolean
+  /** Display title of the role entered or switched to during this handover. */
+  roleTitle?: string
+  /** Display title of the role exited during this handover. */
+  clearedRoleTitle?: string
   after: string | null
 }
 
@@ -1881,6 +1916,8 @@ export interface MarketPublishEntry {
     permissions: string[]
     notes: string[]
   }
+  /** Theme package verification metadata for the publish wizard; absent for non-theme kinds. */
+  theme?: PublishThemeCheckSummary
   /** A plugin Kettu made from a Claude Code or Codex plugin: what came over and what did not. */
   converted?: PluginConversion
   /**
@@ -2028,10 +2065,16 @@ export interface RoutineCardFields {
   name: string
   prompt: string
   schedule: Schedule
-  /** Null for the Routine's own folder. */
+  /** Null for the Routine's own folder (or the owning Bot's workspace when `botId` is set). */
   projectPath: string | null
   /** 允许定时任务在项目目录外只读与搜索的额外文件夹路径。 */
   readRoots?: string[]
+  /** Owning Bot ID when bound to a Bot; null or omitted for standalone routines. */
+  botId?: string | null
+  /** Owning Bot display name snapshot for confirmation cards. */
+  botName?: string | null
+  /** Owning Bot handle snapshot (without leading @) for confirmation cards. */
+  botHandle?: string | null
   agentId: AgentId
   /** The model's and effort's names in the agent's menus; null for the agent's own. */
   model: string | null
@@ -2286,6 +2329,12 @@ export interface BotTargetAccessEntry {
   requestedFolder?: boolean
   /** True when the card specifically proposes registering an unregistered local folder as a sidebar project. */
   registerProjectOnly?: true
+  /**
+   * Present when the requested registered project already has an exact same-path permanent `folder`
+   * grant on this host (for example, a paired remote directory later registered as a project),
+   * carrying that folder grant's level so the card can offer one-click migration to a project grant.
+   */
+  existingFolderGrantLevel?: BotGrantLevel
   /** Registered projects on the target computer loaded by Home Host for local UI picking only. */
   availableProjects: { path: string; name: string }[]
   /** Project paths already authorized on this computer prior to this request. */
@@ -3175,6 +3224,7 @@ function turnEndedOn(
     if (!entry) continue
     if (entry.kind === 'user' && !entry.steered) return notice && { notice, prompt: entry }
     if (notice) continue
+    if (entry.kind === 'notice' && entry.dismissed) continue
     if (entry.kind === 'notice' && entry.cause && causes.includes(entry.cause)) notice = entry
     // A retry runs under the same prompt, so work after the notice means it went through.
     else if (entry.kind !== 'notice' && entry.kind !== 'git') return null
@@ -3206,6 +3256,7 @@ export function trailingRetryableNotice(state: Pick<ThreadState, 'order' | 'byId
     if (!entry) continue
     if (entry.kind === 'user' && !entry.steered) return null
     if (notice) continue
+    if (entry.kind === 'notice' && entry.dismissed) continue
     if (
       entry.kind === 'notice' &&
       entry.cause &&
@@ -3242,6 +3293,7 @@ export function lastVisibleEntry(state: Pick<ThreadState, 'order' | 'byId'>): Th
     if (!entry) continue
     if (entry.kind === 'plan') continue
     if (entry.kind === 'user' && entry.approval) continue
+    if (entry.kind === 'notice' && entry.dismissed) continue
     return entry
   }
   return null
@@ -3266,13 +3318,72 @@ export function trailingSameErrorNotice(
   return existing === expected ? entry : null
 }
 
-/** 倒序查找线程中最后一条错误级别（`severity === 'error'`）的提示卡。 */
+/** 倒序查找线程中最后一条未关闭的错误级别（`severity === 'error'`）提示卡。 */
 export function latestErrorNotice(state: Pick<ThreadState, 'order' | 'byId'>): Notice | null {
   for (let i = state.order.length - 1; i >= 0; i--) {
     const entry = state.byId[state.order[i]!]
-    if (entry?.kind === 'notice' && entry.severity === 'error') return entry
+    if (entry?.kind === 'notice' && entry.severity === 'error' && !entry.dismissed) return entry
   }
   return null
+}
+
+/** Presentation state of a `turn_failed` notice entry. */
+export type TurnFailedNoticeState = 'active' | 'recovered' | 'dismissed'
+
+const TURN_ENDING_NOTICE_CAUSES: ReadonlySet<NonNullable<Notice['cause']>> = new Set([
+  'agent_stopped',
+  'out_of_credit',
+  'turn_failed',
+  'protocol_conversion_failed',
+  'update_resume_blocked',
+])
+
+/**
+ * Returns the trailing unrecovered `turn_failed` notice at the end of a thread, or `null` when
+ * subsequent user input, agent output, tool/thought/turn_end work, or another terminal notice
+ * followed it. Trailing `git` events, dismissed notices, and non-causal notices do not mark the
+ * failure recovered, matching `turnEndedOn`.
+ */
+export function trailingTurnFailedNotice(
+  state: Pick<ThreadState, 'order' | 'byId'>,
+): Notice | null {
+  for (let i = state.order.length - 1; i >= 0; i--) {
+    const entry = state.byId[state.order[i]!]
+    if (!entry) continue
+    if (entry.kind === 'notice') {
+      if (entry.dismissed) continue
+      if (entry.cause === 'turn_failed') return entry
+      if (entry.cause && TURN_ENDING_NOTICE_CAUSES.has(entry.cause)) return null
+      continue
+    }
+    if (entry.kind === 'git') continue
+    return null
+  }
+  return null
+}
+
+/**
+ * Classifies a `turn_failed` notice as still trailing/active (`'active'`), recovered or superseded
+ * by subsequent activity (`'recovered'`), or permanently dismissed (`'dismissed'`). Returns `null`
+ * when `entryId` is missing or not a `turn_failed` notice.
+ */
+export function turnFailedNoticeState(
+  state: Pick<ThreadState, 'order' | 'byId'> | null | undefined,
+  entryId: string,
+): TurnFailedNoticeState | null {
+  if (!state) return null
+  const entry = state.byId[entryId]
+  if (entry?.kind !== 'notice' || entry.cause !== 'turn_failed') return null
+  if (entry.dismissed) return 'dismissed'
+  return trailingTurnFailedNotice(state)?.id === entryId ? 'active' : 'recovered'
+}
+
+/** Whether a notice entry can be permanently dismissed via `sessions.dismissNotice`. */
+export function canDismissTurnFailedNotice(
+  state: Pick<ThreadState, 'order' | 'byId'> | null | undefined,
+  entryId: string,
+): boolean {
+  return turnFailedNoticeState(state, entryId) === 'recovered'
 }
 
 /** 分页截断导致起始用户消息在页外时，供失败卡片重试按钮使用的稳定空内容引用。 */
@@ -3985,7 +4096,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           value.cause === 'update_resume_blocked') &&
         (value.model === undefined || typeof value.model === 'string') &&
         (value.after === undefined || value.after === null || typeof value.after === 'string') &&
-        (value.configWarning === undefined || isConfigWarningDetail(value.configWarning))
+        (value.configWarning === undefined || isConfigWarningDetail(value.configWarning)) &&
+        (value.dismissed === undefined || typeof value.dismissed === 'boolean')
       )
     case 'compaction':
       return typeof value.status === 'string' && typeof value.summary === 'string'
@@ -4004,6 +4116,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.omitted === 'number' &&
         typeof value.carried === 'string' &&
         (value.summarize === undefined || typeof value.summarize === 'boolean') &&
+        (value.roleTitle === undefined || typeof value.roleTitle === 'string') &&
+        (value.clearedRoleTitle === undefined || typeof value.clearedRoleTitle === 'string') &&
         (value.after === null || typeof value.after === 'string')
       )
     case 'git':
@@ -4224,6 +4338,9 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.requestedProjectPath === null || typeof value.requestedProjectPath === 'string') &&
         (value.requestedProjectName === null || typeof value.requestedProjectName === 'string') &&
         (value.requestedFolder === undefined || typeof value.requestedFolder === 'boolean') &&
+        (value.registerProjectOnly === undefined || value.registerProjectOnly === true) &&
+        (value.existingFolderGrantLevel === undefined ||
+          isBotGrantLevel(value.existingFolderGrantLevel)) &&
         Array.isArray(value.availableProjects) &&
         value.availableProjects.every(
           (item) =>
@@ -4873,6 +4990,11 @@ function isRoutineCardFields(value: unknown): value is RoutineCardFields {
             item.length <= ROUTINE_PATH_CHARS &&
             !item.includes('\0'),
         ))) &&
+    (value.botId === undefined || value.botId === null || typeof value.botId === 'string') &&
+    (value.botName === undefined || value.botName === null || typeof value.botName === 'string') &&
+    (value.botHandle === undefined ||
+      value.botHandle === null ||
+      typeof value.botHandle === 'string') &&
     isAgentId(value.agentId) &&
     (value.model === null || typeof value.model === 'string') &&
     (value.effort === null || typeof value.effort === 'string') &&

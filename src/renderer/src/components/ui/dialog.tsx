@@ -5,11 +5,13 @@ import { cn } from 'cn'
 import { Button } from '@renderer/components/ui/button'
 import {
   ProtectedDialogContext,
+  ProtectedHostModeContext,
   ProtectedPortalContext,
   useProtectedContainer,
   useProtectedDialogState,
   useProtectedOverlayContainer,
 } from '@renderer/components/ui/protected-surface'
+import { HostModalLayerContext, useHostModalContainer } from '@renderer/components/ui/top-layer'
 import type { ProtectedSurfaceKind } from '@renderer/lib/protected-surface-core'
 import { Cancel01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -63,14 +65,27 @@ function DialogPortal({
   const dialogState = useProtectedDialogState()
   const outerProtected = useProtectedContainer()
   const isolate = Boolean(isProtected ?? dialogState?.protected) && container === undefined
+  const hostTopLayer = !isolate && outerProtected === null && container === undefined
   const resolvedSurface = surface ?? dialogState?.surface ?? 'confirm'
   const overlay = useProtectedOverlayContainer(isolate, dialogState?.open ?? true, resolvedSurface)
+  const hostModal = useHostModalContainer(hostTopLayer, dialogState?.open ?? true)
   if (isolate) {
     if (!overlay.container) return null
     return (
       <DialogPrimitive.Portal data-slot="dialog-portal" container={overlay.container} {...props}>
         {overlay.portalProbe}
-        <ProtectedPortalContext value={overlay.container}>{children}</ProtectedPortalContext>
+        <ProtectedPortalContext value={overlay.container}>
+          <ProtectedHostModeContext value="overlay">{children}</ProtectedHostModeContext>
+        </ProtectedPortalContext>
+      </DialogPrimitive.Portal>
+    )
+  }
+  if (hostTopLayer) {
+    if (!hostModal.container) return null
+    return (
+      <DialogPrimitive.Portal data-slot="dialog-portal" container={hostModal.container} {...props}>
+        {hostModal.portalProbe}
+        <HostModalLayerContext value={hostModal.layerId}>{children}</HostModalLayerContext>
       </DialogPrimitive.Portal>
     )
   }
@@ -129,7 +144,7 @@ function DialogContent({
         data-kettu-slot="dialog"
         data-overlay-layer=""
         className={cn(
-          'fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 rounded-2xl bg-(--shell-card) p-5 text-ui text-(--shell-ink) shadow-(--shell-dialog-shadow) duration-(--duration-fast) ease-standard outline-none sm:max-w-sm phone:max-h-[calc(100dvh-2rem)] phone:overflow-y-auto data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',
+          'fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 rounded-dialog bg-(--shell-card) p-5 text-ui text-(--shell-ink) shadow-(--shell-dialog-shadow) duration-(--duration-fast) ease-standard outline-none sm:max-w-sm phone:max-h-[calc(100dvh-2rem)] phone:overflow-y-auto data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',
           className,
         )}
         {...props}

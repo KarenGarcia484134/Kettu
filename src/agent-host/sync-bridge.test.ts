@@ -2,13 +2,16 @@
 // 覆盖 plugins、skills.custom、optional.bots、optional.routines、optional.providers 的
 // 真实读取、安全应用、删除同步、广播事件与单模块故障降级隔离。
 
+import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentStatus, HostEvent, Project, SessionSummary } from '@shared/agent-host'
+import type { AgentProvidersConfig } from '@shared/agent-providers'
 import { DEFAULT_BOT_LIMITS, type BotRemoteAnswer } from '@shared/bots'
+import type { AgentId } from '@shared/thread'
 import { decodeSyncItemId, encodeSyncItemId, isValidSyncItemId } from '@shared/config-sync'
 import type {
   HostSyncBotPersonaItem,
@@ -24,18 +27,23 @@ import type { MarketListing } from '@shared/market-publish'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import { applyListEdit, DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { BotManager, type BotSessionBridge } from './bots/manager'
+import { configBackupsLedgerFile, SealedConfigBackups } from './config-backup'
 import { MarketSkillsService, skillFolder, skillsCatalogFile } from './marketplace/skills'
 import { MemoryService } from './memory/service'
 import { PluginsService } from './plugins/service'
 import { emptyPluginsFile, type PluginsFile } from './plugins/store'
 import { ProviderLibrary } from './providers/library'
+import { AgentProviderManager } from './providers/manager'
 import { RoutinesManager } from './routines/manager'
 import { routinesFile } from './storage'
 import {
   AgentHostSyncBridge,
+  disambiguatedPortableProjectKey,
   normalizePortableProjectLabel,
+  normalizePortableRepoId,
   portableProjectKeyForLabel,
 } from './sync-bridge'
+import { exportPortableWorkspace } from '../main/sync/provider'
 import { emptyWorkflowsFile, WorkflowLibrary } from './workflow/library'
 
 const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
@@ -879,6 +887,7 @@ describe('AgentHostSyncBridge', () => {
         effort: null,
         roleMarkdown: '# 文档规范\n保持简洁准确。',
         limits: { ...DEFAULT_BOT_LIMITS },
+        syncMode: 'replica',
       }
 
       const res = await h.bridge.applyChanges({
@@ -915,9 +924,10 @@ describe('AgentHostSyncBridge', () => {
         '# 文档规范\n保持简洁准确。',
       )
 
-      // 删除同步移除对应模板 Bot 并广播 bot.removed
-      await h.bridge.applyChanges({ botDeletes: ['bot-remotetpl1'] })
+      // Remote delete removes replica Bots and emits bot.removed while protecting active local single-host Bots.
+      await h.bridge.applyChanges({ botDeletes: ['bot-remotetpl1', created.id] })
       expect(await getBotOrNull(h.bots, 'bot-remotetpl1')).toBeNull()
+      expect(await getBotOrNull(h.bots, created.id)).not.toBeNull()
       expect(h.events.some((e) => e.type === 'bot.removed' && e.botId === 'bot-remotetpl1')).toBe(
         true,
       )
@@ -1621,7 +1631,7 @@ describe('AgentHostSyncBridge', () => {
     }
   }, 15_000)
 
-  it('syncs portable project groupName across devices and omits groupName when ungrouped', async () => {
+  it('syncs portable project groupName and scripts clears across devices while keeping legacy omitted fields non-destructive', async () => {
     const devA = await createTestHarness({
       projects: [
         {
@@ -1630,6 +1640,7 @@ describe('AgentHostSyncBridge', () => {
           missing: false,
           lastOpenedAt: 2000,
           groupId: 'local-grp-ai',
+          scripts: [{ id: 's1', name: 'Test', command: 'pnpm test' }],
         },
         { path: '/Users/alice/work/Blog', name: 'Blog', missing: false, lastOpenedAt: 1000 },
       ],
@@ -1647,7 +1658,9 @@ describe('AgentHostSyncBridge', () => {
       const kettuMeta = snapA.projectMetas?.find((m) => m.key === 'kettu')
       const blogMeta = snapA.projectMetas?.find((m) => m.key === 'blog')
       expect(kettuMeta?.groupName).toBe('AI Tools')
-      expect(blogMeta?.groupName).toBeUndefined()
+      expect(kettuMeta?.scripts).toEqual([{ id: 's1', name: 'Test', command: 'pnpm test' }])
+      expect(blogMeta?.groupName).toBeNull()
+      expect(blogMeta?.scripts).toEqual([])
 
       const res = await devB.bridge.applyChanges({
         projectMetaUpserts: snapA.projectMetas ?? [],
@@ -1655,18 +1668,721 @@ describe('AgentHostSyncBridge', () => {
       expect(res.warnings).toEqual([])
       expect(devB.projectGroups).toEqual([{ id: 'grp-1', name: 'AI Tools', order: 0 }])
       expect(devB.projects.find((p) => p.path === '/home/bob/src/Kettu')?.groupId).toBe('grp-1')
+      expect(devB.projects.find((p) => p.path === '/home/bob/src/Kettu')?.scripts).toEqual([
+        { id: 's1', name: 'Test', command: 'pnpm test' },
+      ])
       expect(devB.projects.find((p) => p.path === '/home/bob/src/Blog')?.groupId).toBeUndefined()
 
-      // Explicitly clearing groupName ungroups the project on the receiving host.
+      // Legacy remote payloads omitting scripts and groupName must preserve receiver state.
       await devB.bridge.applyChanges({
-        projectMetaUpserts: [
-          { kind: 'project_meta', key: 'kettu', name: 'Kettu', groupName: null },
-        ],
+        projectMetaUpserts: [{ kind: 'project_meta', key: 'kettu', name: 'Kettu Legacy' }],
       })
+      expect(devB.projects.find((p) => p.path === '/home/bob/src/Kettu')?.name).toBe('Kettu Legacy')
+      expect(devB.projects.find((p) => p.path === '/home/bob/src/Kettu')?.groupId).toBe('grp-1')
+      expect(devB.projects.find((p) => p.path === '/home/bob/src/Kettu')?.scripts).toEqual([
+        { id: 's1', name: 'Test', command: 'pnpm test' },
+      ])
+
+      // Removing the last script and ungrouping on A must emit explicit clears that propagate to B.
+      const aliceKettu = devA.projects.find((p) => p.path === '/Users/alice/work/Kettu')!
+      delete aliceKettu.scripts
+      delete aliceKettu.groupId
+
+      const clearedSnapA = await devA.bridge.readSnapshot()
+      const clearedKettuMeta = clearedSnapA.projectMetas?.find((m) => m.key === 'kettu')
+      expect(clearedKettuMeta?.scripts).toEqual([])
+      expect(clearedKettuMeta?.groupName).toBeNull()
+
+      const clearRes = await devB.bridge.applyChanges({
+        projectMetaUpserts: clearedSnapA.projectMetas ?? [],
+      })
+      expect(clearRes.warnings).toEqual([])
       expect(devB.projects.find((p) => p.path === '/home/bob/src/Kettu')?.groupId).toBeUndefined()
+      expect(devB.projects.find((p) => p.path === '/home/bob/src/Kettu')?.scripts).toEqual([])
     } finally {
       await devA.dispose()
       await devB.dispose()
     }
   }, 15_000)
+
+  it('disambiguates projects sharing the same folder basename without overwriting memories or mis-mapping imports', async () => {
+    const devA = await createMemoryBridgeHarness([
+      { path: '/customer-a/app', name: 'Customer A', missing: false, lastOpenedAt: 2000 },
+      { path: '/customer-b/app', name: 'Customer B', missing: false, lastOpenedAt: 1000 },
+    ])
+    const devB = await createMemoryBridgeHarness([
+      { path: '/work/customer-a/app', name: 'Customer A', missing: false, lastOpenedAt: 2000 },
+      { path: '/work/customer-b/app', name: 'Customer B', missing: false, lastOpenedAt: 1000 },
+    ])
+
+    await devA.memory.syncUpsert(
+      { layer: 'project', project: '/customer-a/app' },
+      {
+        id: 'same-note',
+        title: 'Note A',
+        description: 'Customer A only',
+        body: 'A only',
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_001,
+      },
+    )
+    await devA.memory.syncUpsert(
+      { layer: 'project', project: '/customer-b/app' },
+      {
+        id: 'same-note',
+        title: 'Note B',
+        description: 'Customer B only',
+        body: 'B only',
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_002,
+      },
+    )
+
+    const snapA = await devA.bridge.readSnapshot()
+    const projectMemoriesA = (snapA.memories ?? []).filter((m) => m.layer === 'project')
+    const projectMetasA = snapA.projectMetas ?? []
+    expect(projectMemoriesA).toHaveLength(2)
+    expect(projectMetasA).toHaveLength(2)
+
+    const keyA = projectMemoriesA.find((m) => m.projectName === 'Customer A')!.projectKey!
+    const keyB = projectMemoriesA.find((m) => m.projectName === 'Customer B')!.projectKey!
+    expect(keyA).not.toBe(keyB)
+    expect(keyA).toBe(disambiguatedPortableProjectKey('app', 'name:customer a'))
+    expect(keyB).toBe(disambiguatedPortableProjectKey('app', 'name:customer b'))
+    expect(isValidSyncItemId(encodeSyncItemId(`project:${keyA}:same-note`))).toBe(true)
+    expect(decodeSyncItemId(encodeSyncItemId(`project:${keyB}:same-note`))).toBe(
+      `project:${keyB}:same-note`,
+    )
+
+    // Portable export keeps both projects' same-ID memories and metadata without collision.
+    const exported = exportPortableWorkspace({
+      memories: snapA.memories,
+      tasksBoard: snapA.projectMetas,
+    })
+    expect(Object.keys(exported.memory)).toHaveLength(2)
+    expect(Object.keys(exported['tasks-board'])).toHaveLength(2)
+    expect(exported.memory[`project:${keyA}:same-note`]?.body).toBe('A only')
+    expect(exported.memory[`project:${keyB}:same-note`]?.body).toBe('B only')
+
+    // Applying only Customer B's memory must land exclusively in /work/customer-b/app.
+    const memB = projectMemoriesA.find((m) => m.projectName === 'Customer B')!
+    await devB.bridge.applyChanges({ memoryUpserts: [memB] })
+    expect(await devB.memory.list({ layer: 'project', project: '/work/customer-a/app' })).toEqual(
+      [],
+    )
+    expect(
+      (await devB.memory.list({ layer: 'project', project: '/work/customer-b/app' }))[0]?.body,
+    ).toBe('B only')
+
+    // Applying both memories and key-only tombstone delete keeps the two projects strictly isolated.
+    await devB.bridge.applyChanges({
+      memoryUpserts: projectMemoriesA,
+      projectMetaUpserts: projectMetasA,
+    })
+    expect(
+      (await devB.memory.list({ layer: 'project', project: '/work/customer-a/app' }))[0]?.body,
+    ).toBe('A only')
+    expect(
+      (await devB.memory.list({ layer: 'project', project: '/work/customer-b/app' }))[0]?.body,
+    ).toBe('B only')
+
+    await devB.bridge.applyChanges({
+      memoryDeletes: [{ layer: 'project', projectKey: keyB, id: 'same-note' }],
+    })
+    expect(
+      (await devB.memory.list({ layer: 'project', project: '/work/customer-a/app' }))[0]?.body,
+    ).toBe('A only')
+    expect(await devB.memory.list({ layer: 'project', project: '/work/customer-b/app' })).toEqual(
+      [],
+    )
+
+    // Legacy plain-key payload with projectName disambiguates to Customer B instead of picking first.
+    await devB.bridge.applyChanges({
+      memoryUpserts: [
+        {
+          kind: 'memory',
+          layer: 'project',
+          id: 'legacy-note',
+          projectKey: 'app',
+          folderName: 'app',
+          projectName: 'Customer B',
+          title: 'Legacy B',
+          description: 'disambiguated by name',
+          body: 'Legacy B body',
+          source: { agentId: null, sessionId: null },
+          updatedAt: 1_700_000_000_003,
+        },
+        // Truly ambiguous payload (plain key + folderName only) must be deferred safely.
+        {
+          kind: 'memory',
+          layer: 'project',
+          id: 'ambiguous-note',
+          projectKey: 'app',
+          folderName: 'app',
+          title: 'Ambiguous',
+          description: 'must skip',
+          body: 'Should land nowhere',
+          source: { agentId: null, sessionId: null },
+          updatedAt: 1_700_000_000_004,
+        },
+      ],
+    })
+    const finalA = await devB.memory.list({ layer: 'project', project: '/work/customer-a/app' })
+    const finalB = await devB.memory.list({ layer: 'project', project: '/work/customer-b/app' })
+    expect(finalA.some((m) => m.id === 'legacy-note' || m.id === 'ambiguous-note')).toBe(false)
+    expect(finalB.find((m) => m.id === 'legacy-note')?.body).toBe('Legacy B body')
+    expect(finalB.some((m) => m.id === 'ambiguous-note')).toBe(false)
+
+    // A receiver with only Customer B must ignore Customer A's disambiguated entry.
+    const devOnlyB = await createMemoryBridgeHarness([
+      { path: '/solo/customer-b/app', name: 'Customer B', missing: false, lastOpenedAt: 1000 },
+    ])
+    await devOnlyB.bridge.applyChanges({ memoryUpserts: projectMemoriesA })
+    const soloEntries = await devOnlyB.memory.list({
+      layer: 'project',
+      project: '/solo/customer-b/app',
+    })
+    expect(soloEntries).toHaveLength(1)
+    expect(soloEntries[0]?.body).toBe('B only')
+  }, 15_000)
+
+  it('disambiguates same-basename same-name projects via Git origin identity and parent folder suffix', async () => {
+    expect(normalizePortableRepoId('git@github.com:OrgA/App.git')).toBe('github.com/orga/app')
+    expect(
+      normalizePortableRepoId('https://ghp_secretToken123456789012@github.com/OrgA/App.git?x=1'),
+    ).toBe('github.com/orga/app')
+    expect(normalizePortableRepoId('file:///tmp/local-repo')).toBeNull()
+    expect(normalizePortableRepoId('/Users/alice/app')).toBeNull()
+
+    const senderRepoA = path.join(root, 'sender-a', 'app')
+    const senderRepoB = path.join(root, 'sender-b', 'app')
+    const recvRepoA = path.join(root, 'recv-x', 'app')
+    const recvRepoB = path.join(root, 'recv-y', 'app')
+    await mkdir(path.join(senderRepoA, '.git'), { recursive: true })
+    await mkdir(path.join(senderRepoB, '.git'), { recursive: true })
+    await mkdir(path.join(recvRepoA, '.git'), { recursive: true })
+    await mkdir(path.join(recvRepoB, '.git'), { recursive: true })
+    await writeFile(
+      path.join(senderRepoA, '.git', 'config'),
+      '[remote "origin"]\n\turl = git@github.com:org-a/app.git\n',
+    )
+    await writeFile(
+      path.join(senderRepoB, '.git', 'config'),
+      '[remote "origin"]\n\turl = https://ghp_secretToken123456789012@github.com/org-b/app.git\n',
+    )
+    await writeFile(
+      path.join(recvRepoA, '.git', 'config'),
+      '[remote "origin"]\n\turl = https://github.com/org-a/app.git\n',
+    )
+    await writeFile(
+      path.join(recvRepoB, '.git', 'config'),
+      '[remote "origin"]\n\turl = ssh://git@github.com:22/org-b/app.git\n',
+    )
+
+    const senderGit = await createMemoryBridgeHarness([
+      { path: senderRepoA, name: 'app', missing: false, lastOpenedAt: 2000 },
+      { path: senderRepoB, name: 'app', missing: false, lastOpenedAt: 1000 },
+    ])
+    const recvGit = await createMemoryBridgeHarness([
+      { path: recvRepoA, name: 'app', missing: false, lastOpenedAt: 2000 },
+      { path: recvRepoB, name: 'app', missing: false, lastOpenedAt: 1000 },
+    ])
+
+    await senderGit.memory.syncUpsert(
+      { layer: 'project', project: senderRepoA },
+      {
+        id: 'repo-note',
+        title: 'Repo A',
+        description: 'from org-a',
+        body: 'Org A secret-free body',
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_010,
+      },
+    )
+    await senderGit.memory.syncUpsert(
+      { layer: 'project', project: senderRepoB },
+      {
+        id: 'repo-note',
+        title: 'Repo B',
+        description: 'from org-b',
+        body: 'Org B secret-free body',
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_011,
+      },
+    )
+
+    const gitSnap = await senderGit.bridge.readSnapshot()
+    const gitMems = (gitSnap.memories ?? []).filter((m) => m.layer === 'project')
+    expect(gitMems).toHaveLength(2)
+    expect(gitMems.map((m) => m.repoId).sort()).toEqual([
+      'github.com/org-a/app',
+      'github.com/org-b/app',
+    ])
+    // Export must pass leak scanning (stripped embedded credentials from origin URL).
+    const gitExported = exportPortableWorkspace({
+      memories: gitSnap.memories,
+      tasksBoard: gitSnap.projectMetas,
+    })
+    expect(Object.keys(gitExported.memory)).toHaveLength(2)
+    expect(Object.keys(gitExported['tasks-board'])).toHaveLength(2)
+
+    await recvGit.bridge.applyChanges({ memoryUpserts: gitMems })
+    expect((await recvGit.memory.list({ layer: 'project', project: recvRepoA }))[0]?.body).toBe(
+      'Org A secret-free body',
+    )
+    expect((await recvGit.memory.list({ layer: 'project', project: recvRepoB }))[0]?.body).toBe(
+      'Org B secret-free body',
+    )
+
+    // Non-git same-basename same-name projects fall back to parent folder suffix disambiguation.
+    const senderParent = await createMemoryBridgeHarness([
+      { path: '/alice/client-a/app', name: 'app', missing: false, lastOpenedAt: 2000 },
+      { path: '/alice/client-b/app', name: 'app', missing: false, lastOpenedAt: 1000 },
+    ])
+    const recvParent = await createMemoryBridgeHarness([
+      { path: '/bob/client-a/app', name: 'app', missing: false, lastOpenedAt: 2000 },
+      { path: '/bob/client-b/app', name: 'app', missing: false, lastOpenedAt: 1000 },
+    ])
+    await senderParent.memory.syncUpsert(
+      { layer: 'project', project: '/alice/client-a/app' },
+      {
+        id: 'p-note',
+        title: 'Client A',
+        description: 'parent disambig',
+        body: 'Parent A body',
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_020,
+      },
+    )
+    await senderParent.memory.syncUpsert(
+      { layer: 'project', project: '/alice/client-b/app' },
+      {
+        id: 'p-note',
+        title: 'Client B',
+        description: 'parent disambig',
+        body: 'Parent B body',
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_021,
+      },
+    )
+    const parentSnap = await senderParent.bridge.readSnapshot()
+    const parentMems = (parentSnap.memories ?? []).filter((m) => m.layer === 'project')
+    expect(parentMems).toHaveLength(2)
+    expect(new Set(parentMems.map((m) => m.projectKey)).size).toBe(2)
+
+    await recvParent.bridge.applyChanges({ memoryUpserts: parentMems })
+    expect(
+      (await recvParent.memory.list({ layer: 'project', project: '/bob/client-a/app' }))[0]?.body,
+    ).toBe('Parent A body')
+    expect(
+      (await recvParent.memory.list({ layer: 'project', project: '/bob/client-b/app' }))[0]?.body,
+    ).toBe('Parent B body')
+  }, 15_000)
+
+  it('reports deferred outcomes for unmapped project memories and metadata until the project is registered', async () => {
+    const sender = await createMemoryBridgeHarness([
+      {
+        path: '/device-a/alpha',
+        name: 'Alpha',
+        missing: false,
+        lastOpenedAt: 2_000,
+        pinnedAt: 1_500,
+      },
+    ])
+    await sender.memory.syncUpsert(
+      { layer: 'project', project: '/device-a/alpha' },
+      {
+        id: 'm-one',
+        title: 'Alpha note',
+        description: 'Project context',
+        body: 'Saved on device A',
+        source: { agentId: null, sessionId: null },
+        updatedAt: 1_700_000_000_100,
+      },
+    )
+    const snap = await sender.bridge.readSnapshot()
+    const projMem = (snap.memories ?? []).find((m) => m.layer === 'project')!
+    const projMeta = (snap.projectMetas ?? [])[0]!
+
+    const receiver = await createMemoryBridgeHarness([])
+    const deferred = await receiver.bridge.applyChanges({
+      memoryUpserts: [projMem],
+      projectMetaUpserts: [projMeta],
+    })
+    expect(deferred.outcomes?.memoryUpserts).toEqual([
+      { status: 'deferred', reason: 'unmapped_project' },
+    ])
+    expect(deferred.outcomes?.projectMetaUpserts).toEqual([
+      { status: 'deferred', reason: 'unmapped_project' },
+    ])
+
+    const matchedReceiver = await createMemoryBridgeHarness([
+      { path: '/device-b/alpha', name: 'Alpha', missing: false, lastOpenedAt: 3_000 },
+    ])
+    const applied = await matchedReceiver.bridge.applyChanges({
+      memoryUpserts: [projMem],
+      projectMetaUpserts: [projMeta],
+    })
+    expect(applied.outcomes?.memoryUpserts).toEqual([{ status: 'applied' }])
+    expect(applied.outcomes?.projectMetaUpserts).toEqual([{ status: 'applied' }])
+    expect(
+      await matchedReceiver.memory.list({ layer: 'project', project: '/device-b/alpha' }),
+    ).toHaveLength(1)
+  })
+
+  it('defers Bot-layer memory entries when the target Bot is not hosted locally', async () => {
+    const localBots = new Set<string>()
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-sync-bot-mem-'))
+    const memory = new MemoryService({
+      root: path.join(dir, 'memory'),
+      log: () => {},
+      projects: () => [],
+      claudeAgents: () => [],
+    })
+    await memory.load()
+    const bridge = new AgentHostSyncBridge({
+      plugins: {
+        listForSync: async () => [],
+        syncUpsert: async () => ({ status: 'skipped' }),
+        syncRemove: async () => ({ removed: false }),
+      },
+      marketSkills: {
+        exportCustomSkillsForSync: async () => [],
+        syncUpsertCustomSkill: async (skill) => ({
+          id: skill.id,
+          originalId: skill.id,
+          name: skill.name,
+          description: skill.description,
+          managedDir: dir,
+          agents: skill.agents,
+          on: skill.on,
+        }),
+        syncDeleteCustomSkill: async () => false,
+        sync: async () => {},
+      },
+      bots: {
+        exportPersonasForSync: async () => [],
+        syncUpsertPersona: async () => ({ status: 'skipped' }),
+        syncDeletePersona: async () => false,
+        hasSyncableBot: async (botId) => localBots.has(botId),
+      },
+      routines: {
+        listRawForSync: async () => [],
+        syncUpsertTemplate: async () => ({ status: 'skipped' }),
+        syncDeleteTemplate: async () => false,
+      },
+      providers: {
+        list: () => [],
+        syncUpsertStructure: async () => ({ status: 'skipped' }),
+        syncRemoveStructure: async () => false,
+      },
+      memory,
+      listProjects: () => [],
+    })
+
+    const botMemory = {
+      kind: 'memory' as const,
+      layer: 'bot' as const,
+      id: 'mem-1',
+      botId: 'bot-remote1',
+      title: 'Release cadence',
+      description: 'Weekly dev to main promotion',
+      body: 'Always promote from dev after full CI.',
+      source: { agentId: null, sessionId: null },
+      updatedAt: 10_000,
+    }
+
+    try {
+      const deferred = await bridge.applyChanges({ memoryUpserts: [botMemory] })
+      expect(deferred.outcomes?.memoryUpserts).toEqual([
+        { status: 'deferred', reason: 'unmapped_bot' },
+      ])
+      expect(await memory.list({ layer: 'bot', botId: 'bot-remote1' })).toHaveLength(0)
+
+      localBots.add('bot-remote1')
+      const applied = await bridge.applyChanges({ memoryUpserts: [botMemory] })
+      expect(applied.outcomes?.memoryUpserts).toEqual([{ status: 'applied' }])
+      expect(await memory.list({ layer: 'bot', botId: 'bot-remote1' })).toHaveLength(1)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('exports/imports memory E2EE entries only for builtin-routed layers and syncs memoryProviders config', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-sync-mem-providers-'))
+    const projPath = path.join(dir, 'repo-demo')
+    const pluginId = 'p1234567890ab'
+    const externalBackendId = `plugin:${pluginId}:mem0` as const
+    const memory = new MemoryService({
+      root: path.join(dir, 'memory'),
+      log: () => {},
+      projects: () => [{ path: projPath, name: 'Repo Demo' }],
+      claudeAgents: () => [],
+    })
+    await memory.load()
+    await memory.save(
+      { layer: 'global' },
+      null,
+      { title: 'Global builtin', description: 'g', body: 'Global body' },
+      { agentId: null, sessionId: null },
+    )
+    await memory.save(
+      { layer: 'project', project: projPath },
+      null,
+      { title: 'Project builtin', description: 'p', body: 'Project body' },
+      { agentId: null, sessionId: null },
+    )
+    // Route global to an external plugin via syncApplyProviders while keeping project on builtin.
+    await memory.syncApplyProviders({
+      defaultBackend: 'builtin',
+      layerOverrides: { global: externalBackendId },
+    })
+
+    const bridge = new AgentHostSyncBridge({
+      plugins: {
+        listForSync: async () => [],
+        syncUpsert: async () => ({ status: 'skipped' }),
+        syncRemove: async () => ({ removed: false }),
+      },
+      marketSkills: {
+        exportCustomSkillsForSync: async () => [],
+        syncUpsertCustomSkill: async () => {
+          throw new Error('unused')
+        },
+        syncDeleteCustomSkill: async () => false,
+        sync: async () => {},
+      },
+      bots: {
+        exportPersonasForSync: async () => [],
+        syncUpsertPersona: async () => ({ status: 'skipped' }),
+        syncDeletePersona: async () => false,
+      },
+      routines: {
+        listRawForSync: async () => [],
+        syncUpsertTemplate: async () => ({ status: 'skipped' }),
+        syncDeleteTemplate: async () => false,
+      },
+      providers: {
+        list: () => [],
+        syncUpsertStructure: async () => ({ status: 'skipped' }),
+        syncRemoveStructure: async () => false,
+      },
+      memory,
+      listProjects: () => [{ path: projPath, name: 'Repo Demo' }],
+    })
+
+    try {
+      const snap = await bridge.readSnapshot()
+      // Only builtin-routed project layer is exported; externally routed global layer is omitted!
+      expect(snap.memories?.map((m) => m.layer)).toEqual(['project'])
+      expect(snap.memoryProviders).toEqual({
+        defaultBackend: 'builtin',
+        layerOverrides: { global: externalBackendId },
+      })
+
+      // Incoming global upsert is deferred while global is routed externally; project upsert applies!
+      const applied = await bridge.applyChanges({
+        memoryUpserts: [
+          {
+            kind: 'memory',
+            layer: 'global',
+            id: 'remote-global',
+            title: 'Remote global',
+            description: '',
+            body: 'Should defer',
+            source: { agentId: null, sessionId: null },
+            updatedAt: 20_000,
+          },
+          {
+            kind: 'memory',
+            layer: 'project',
+            id: 'remote-proj',
+            projectKey: 'repo-demo',
+            projectName: 'Repo Demo',
+            folderName: 'repo-demo',
+            title: 'Remote proj',
+            description: '',
+            body: 'Should apply',
+            source: { agentId: null, sessionId: null },
+            updatedAt: 20_000,
+          },
+        ],
+      })
+      expect(applied.outcomes?.memoryUpserts).toEqual([
+        { status: 'deferred', reason: 'external_memory_backend' },
+        { status: 'applied' },
+      ])
+
+      // Applying memoryProviders back to builtin immediately restores global sync eligibility.
+      await bridge.applyChanges({
+        memoryProviders: { defaultBackend: 'builtin' },
+      })
+      expect(memory.providersConfig()).toEqual({ defaultBackend: 'builtin' })
+      expect(memory.isBuiltinLayer('global')).toBe(true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('cleans up agent provider bindings, defaultSelection fallback, and isolates per-provider errors on providerDeletes', async () => {
+    const h = await createTestHarness()
+    try {
+      const providerA = await h.providers.create({
+        name: 'Primary Synced Provider',
+        icon: 'anthropic',
+        endpoints: { anthropic: 'https://primary.example.com' },
+        authKind: 'bearer',
+        headers: {},
+        apiKey: 'sk-primary-test-key',
+        models: [
+          {
+            id: 'claude-sonnet-4-5',
+            contextWindow: 200_000,
+            price: null,
+            enabled: true,
+            source: 'custom',
+          },
+        ],
+      })
+      const providerB = await h.providers.create({
+        name: 'Fallback Synced Provider',
+        icon: 'anthropic',
+        endpoints: { anthropic: 'https://fallback.example.com' },
+        authKind: 'bearer',
+        headers: {},
+        apiKey: 'sk-fallback-test-key',
+        models: [
+          {
+            id: 'claude-opus-4-5',
+            contextWindow: 200_000,
+            price: null,
+            enabled: true,
+            source: 'custom',
+          },
+        ],
+      })
+
+      const persisted: Partial<Record<AgentId, AgentProvidersConfig>> = {
+        'claude-code': {
+          bindings: [
+            { providerId: providerA.id, mainModel: 'claude-sonnet-4-5' },
+            { providerId: providerB.id, mainModel: 'claude-opus-4-5' },
+          ],
+          defaultSelection: {
+            kind: 'provider',
+            providerId: providerA.id,
+            model: 'claude-sonnet-4-5',
+          },
+          officialDisabled: true,
+        },
+      }
+      const changedConfigs: AgentProvidersConfig[] = []
+      const agentProviders = new AgentProviderManager({
+        agents: {
+          harnessOf: (id) => (id === 'claude-code' ? 'claude-code' : null),
+          nameOf: () => 'Claude Code',
+          envOf: () => ({}),
+          configDirOf: () => null,
+          listAgentIds: () => ['claude-code'],
+        },
+        persistence: {
+          read: (id) => persisted[id] ?? { bindings: [] },
+          write: async (id, cfg) => {
+            persisted[id] = cfg
+          },
+          readAll: () => ({ ...persisted }),
+        },
+        platform: 'darwin',
+        home: h.userDataPath,
+        port: {
+          listProviders: async () => h.providers.list(),
+          getProvider: async (id) => h.providers.get(id),
+          getProviderSync: (id) => h.providers.get(id),
+          listPresets: async () => [],
+          readProviderKey: async (id) => h.providerKeys[id] ?? null,
+          importProvider: async () => providerA,
+        },
+        backups: new SealedConfigBackups({
+          folder: path.join(h.userDataPath, 'provider-backups'),
+          ledger: configBackupsLedgerFile(path.join(h.userDataPath, 'provider-backups.json'), log),
+          log,
+          key: () => randomBytes(32),
+        }),
+        onChange: (_agentId, cfg) => changedConfigs.push(cfg),
+      })
+
+      const bridgeWithCleanup = new AgentHostSyncBridge({
+        plugins: h.plugins,
+        marketSkills: h.marketSkills,
+        bots: h.bots,
+        routines: h.routines,
+        providers: h.providers,
+        listProjects: () => [],
+        onProviderRemoved: (providerId) => agentProviders.handleProviderRemoved(providerId),
+        log,
+      })
+
+      // Deleting the active default provider cleans its binding, falls back defaultSelection to providerB,
+      // preserves officialDisabled, and emits an agent-provider change event.
+      const res1 = await bridgeWithCleanup.applyChanges({ providerDeletes: [providerA.id] })
+      expect(res1.warnings).toEqual([])
+      expect(h.providers.get(providerA.id)).toBeNull()
+      expect(agentProviders.getConfig('claude-code')).toEqual({
+        bindings: [{ providerId: providerB.id, mainModel: 'claude-opus-4-5' }],
+        defaultSelection: {
+          kind: 'provider',
+          providerId: providerB.id,
+          model: 'claude-opus-4-5',
+        },
+        officialDisabled: true,
+      })
+      expect(changedConfigs).toHaveLength(1)
+
+      // Deleting the last bound provider clears bindings and defaultSelection cleanly.
+      const res2 = await bridgeWithCleanup.applyChanges({ providerDeletes: [providerB.id] })
+      expect(res2.warnings).toEqual([])
+      expect(h.providers.get(providerB.id)).toBeNull()
+      expect(agentProviders.getConfig('claude-code')).toEqual({
+        bindings: [],
+        officialDisabled: true,
+      })
+      expect(changedConfigs).toHaveLength(2)
+
+      // Per-provider cleanup failure must not abort subsequent providerDeletes, and a failed
+      // syncRemoveStructure must skip onProviderRemoved for that failed id while continuing.
+      const removedIds: string[] = []
+      const cleanedIds: string[] = []
+      const isolatedBridge = new AgentHostSyncBridge({
+        plugins: h.plugins,
+        marketSkills: h.marketSkills,
+        bots: h.bots,
+        routines: h.routines,
+        providers: {
+          list: () => [],
+          syncUpsertStructure: async () => ({ status: 'skipped' }),
+          syncRemoveStructure: async (id) => {
+            if (id === 'prov-remove-fails') throw new Error('disk write failed')
+            removedIds.push(id)
+            return true
+          },
+        },
+        listProjects: () => [],
+        onProviderRemoved: async (id) => {
+          cleanedIds.push(id)
+          if (id === 'prov-cleanup-fails') throw new Error('terminal restore failed')
+        },
+        log,
+      })
+
+      const res3 = await isolatedBridge.applyChanges({
+        providerDeletes: ['prov-cleanup-fails', 'prov-remove-fails', 'prov-ok'],
+      })
+      expect(removedIds).toEqual(['prov-cleanup-fails', 'prov-ok'])
+      expect(cleanedIds).toEqual(['prov-cleanup-fails', 'prov-ok'])
+      expect(res3.warnings.some((w) => w.includes('prov-cleanup-fails'))).toBe(true)
+      expect(res3.warnings.some((w) => w.includes('prov-remove-fails'))).toBe(true)
+    } finally {
+      await h.dispose()
+    }
+  })
 })

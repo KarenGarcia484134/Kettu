@@ -21,6 +21,13 @@ import type {
   AutoFixWatch,
 } from './autofix'
 import type { DeviceAccessDecision } from './device-agent'
+import type {
+  ComputerToolName,
+  RemoteComputerCallResult,
+  RemoteComputerCaller,
+  RemoteComputerControlAction,
+  RemoteComputerHoldSnapshot,
+} from './computer-use'
 import type { ExternalMcpStatus } from './external-mcp'
 import type {
   SshAccessLease,
@@ -55,7 +62,13 @@ import type {
 } from './providers'
 import type { GenUiState } from './genui'
 import type { DecisionAnswerKind } from './decision'
-import type { AgentInboxAnswer, AgentInboxItem, AgentInboxListStatus } from './agent-inbox'
+import type {
+  AgentInboxAnswer,
+  AgentInboxArchiveReportsParams,
+  AgentInboxArchiveReportsResult,
+  AgentInboxItem,
+  AgentInboxListStatus,
+} from './agent-inbox'
 import type { ArtifactChanges } from './artifact-changes'
 import type { OfficeSummary } from './artifact-office-file'
 import type { ArtifactConsentAsk, ArtifactConsentRow, RuntimeAnswer } from './artifact-capabilities'
@@ -185,6 +198,25 @@ import type {
   SkillUpdatesResult,
 } from './marketplace'
 import type {
+  LocalThemePublishCandidate,
+  MarketInspectGithubResult,
+  MarketInspectItem,
+  MarketInspectLocalResult,
+  MarketInspectSummary,
+  PublishCandidate,
+  PublishThemeCheckSummary,
+} from './market-inspect'
+export type {
+  LocalThemePublishCandidate,
+  MarketInspectGithubResult,
+  MarketInspectItem,
+  MarketInspectLocalResult,
+  MarketInspectSummary,
+  PublishCandidate,
+  PublishThemeCheckSummary,
+}
+import type { ThemeInstallResult } from './themes'
+import type {
   ListingChange,
   MarketAccount,
   MarketDirectorySort,
@@ -222,6 +254,7 @@ import type {
 } from './plugin-views'
 import type {
   InstalledKettuPlugin,
+  PluginLogEntry,
   PluginPlan,
   PluginResource,
   PluginSource,
@@ -241,11 +274,15 @@ import type {
 import type { ModelRequestRaw, ModelRequestsOverview, ModelRequestsPage } from './model-requests'
 import type {
   MemoryDecision,
+  MemoryBackendId,
+  MemoryBackendStatusResponse,
   MemoryDraft,
   MemoryEntry,
   MemoryImportResult,
   MemoryImportScan,
+  MemoryListResult,
   MemoryOverview,
+  MemoryProvidersConfig,
   MemoryScope,
 } from './memory'
 import type {
@@ -325,6 +362,8 @@ import type {
   ApprovedWorkflow,
   SessionTaskRef,
   WorkflowAddSource,
+  WorkflowPlanParams,
+  WorkflowPlanResult,
   WorkflowSaveParams,
   WorkflowSaveResult,
   WireWorkflowEntry,
@@ -332,11 +371,13 @@ import type {
   WorkflowSettings,
   WorkflowSettingsChange,
   WorkflowSuggestion,
+  StepInputAttachment,
   StepPick,
   TaskStart,
   TaskStepModelPolicy,
   TaskSummary,
   TaskView,
+  TaskWorktreeChoice,
 } from './workflow'
 import type {
   ClockRequest,
@@ -396,12 +437,6 @@ export interface AgentAccount {
   email: string | null
   /** The subscription's multiple of the base plan, such as "5x" of Claude Max; absent when unknown. */
   tier?: string
-  /**
-   * The latest a stored subscription sign-in is expected to end, in ms; it can end up to 3 days
-   * sooner, and only signing in again moves it. Absent when unknown, for other kinds of sign-in
-   * and on older hosts.
-   */
-  signInEnds?: number
 }
 
 export interface PlanLimit {
@@ -1193,6 +1228,21 @@ export interface PublishPlan {
   problems: MarketProblem[]
   /** The folder is a plugin of this harness, which converts into a Kettu plugin. */
   convertible?: ConvertFrom
+  /** Multi-package root folder or GitHub repo: valid publishable subpackages to choose from. */
+  candidates?: PublishCandidate[]
+  /** Managed temp folder staged from a GitHub snapshot or `.zip` archive; passed to `publishFolder`. */
+  stagedPath?: string
+  /** Human-readable origin label for staged snapshots (e.g. `github.com/owner/repo@a4f91c2`). */
+  sourceLabel?: string
+  /** GitHub repository metadata when checked via `market.checkGithubPublish`. */
+  github?: {
+    owner: string
+    repo: string
+    ref: string | null
+    commit: string | null
+    canonicalUrl: string
+    subpath: string
+  }
 }
 
 /** For Marketplace › Installed: Kettu's own server, and where each agent keeps its own servers. */
@@ -1291,6 +1341,8 @@ export interface Project {
   missingFolders?: string[]
   missing: boolean // the folder no longer exists
   lastOpenedAt: number
+  /** Most recent conversation or workflow task activity timestamp (ms), including archived items. */
+  lastActivityAt?: number
   pinnedAt?: number | null // absent on hosts that do not support project pins
   archivedAt?: number | null // absent on hosts that do not support project archiving
   // Its place in the host's order: null until the user moves a project there, absent on hosts
@@ -1374,6 +1426,8 @@ export interface ProjectAddRepositoryResult {
 /** The sidebar's No project group, which holds the sessions started without a project. */
 export interface NoProject {
   pinnedAt: number | null
+  /** Most recent scratch conversation activity timestamp (ms), including archived sessions. */
+  lastActivityAt?: number
   /** How the No project group's sessions are ordered; absent on older hosts. */
   sessionSort?: SessionSortMode
   /** Ordered row IDs kept for the No project group's `custom` sort. */
@@ -1458,6 +1512,8 @@ export interface SessionSummary {
   dismissedReferences?: string[] // GitHub PR/issue/stack URLs manually detached from this session
   cache: PromptCache | null // the main thread's prompt cache as its last turn or request left it
   model: string | null // the model option then, for an estimate of the cache's lifetime
+  /** Confirmed active reasoning effort of this session; null when unsupported or unconfirmed, absent on older hosts. */
+  effort?: string | null
   /** 会话选用的第三方模型服务商；为 null 或缺省表示走默认透传或官方登录。 */
   provider?: SessionProviderView | null
   pinnedAt: number | null // when the user pinned it; a top-level session only
@@ -1521,6 +1577,29 @@ export interface StillRunning {
  */
 export function isWaitingBackground(summary: Pick<SessionSummary, 'status' | 'phase'>): boolean {
   return summary.status === 'running' && summary.phase === 'waiting_background'
+}
+
+/**
+ * Whether a session currently has active background work expected to finish or report back
+ * (non-daemon commands, sub-agents, monitors, schedules, or an unnamed wait). When the host
+ * explicitly reports `stillRunning: null`, passive waits (such as idle Swarm workers or daemon
+ * preview servers) do not count as active background work even while the prompt stays open.
+ */
+export function hasActiveBackgroundWork(
+  summary: Pick<SessionSummary, 'status' | 'phase' | 'stillRunning'>,
+): boolean {
+  const still = summary.stillRunning
+  if (still != null) {
+    return (
+      still.commands > 0 ||
+      still.subagents > 0 ||
+      (still.monitors ?? 0) > 0 ||
+      (still.scheduled ?? 0) > 0 ||
+      still.unnamed === true
+    )
+  }
+  if (still === null) return false
+  return isWaitingBackground(summary)
 }
 
 /**
@@ -1766,6 +1845,41 @@ export interface KettuRole {
   origin: CommandOrigin
 }
 
+/** Skill and MCP server names a role declares in its front matter. */
+export interface RoleNeeds {
+  skills: string[]
+  mcp: string[]
+}
+
+/** Full editable/inspectable representation of a role on a host. */
+export interface EditableKettuRole {
+  /** Role reference (`<slug>` or `<qualifier>:<slug>` when duplicated). */
+  ref: string
+  /** File slug (`<slug>` from `<slug>.md` or plugin resource name). */
+  slug: string
+  title: string
+  description: string
+  suggests: RoleSuggests
+  needs: RoleNeeds
+  /** Instructions Markdown body injected into sessions using this role. */
+  body: string
+  origin: CommandOrigin
+  /** Absolute file path on the host. */
+  file: string
+}
+
+/** Input to create or update a user-owned role under `marketplace/roles/<slug>.md`. */
+export interface SaveKettuRoleParams {
+  slug: string
+  /** Previous slug when renaming an existing user role; omitted when creating or saving in place. */
+  previousSlug?: string
+  title: string
+  description?: string
+  suggests?: RoleSuggests
+  needs?: RoleNeeds
+  body: string
+}
+
 /**
  * What only a prepared session carries: New session shows its options and slash commands before
  * the first message.
@@ -1818,6 +1932,8 @@ export interface AgentDiagnostics {
 export interface RoutineList {
   routines: RoutineView[]
   problem: RoutinesProblem | null
+  /** The host's IANA time zone, used when previewing legacy schedules that store none. */
+  timeZone?: string
 }
 
 export interface DiagnosticsBundle {
@@ -1842,8 +1958,10 @@ export interface DiagnosticsBundle {
 export interface RetrySwitchAgentParams {
   agentId: AgentId
   options?: Record<string, string | boolean>
-  /** 交接目标使用的模型服务商；传 null 表示显式切回官方账号。 */
+  /** Target third-party model provider; null switches explicitly back to official login. */
   provider?: SessionProviderView | null
+  /** Target role reference, null to exit the current role, or undefined to keep it. */
+  role?: string | null
   summarize?: boolean
   language?: string
 }
@@ -2176,6 +2294,34 @@ export interface HostContract {
   // From a folder: the check and what to confirm, then the publish once the user confirmed it, as
   // a session's card does; a draft's own notes, visibility and session go with it.
   'market.checkFolder': { params: { path: string; draftId?: string }; result: PublishPlan }
+  // Inspects a public GitHub repo/branch/tag/subpath for single or multi-package install candidates.
+  'market.inspectGithub': { params: { url: string }; result: MarketInspectGithubResult }
+  // Inspects a local folder or file (.zip/.json/.yaml/.mcpb) to identify its asset kind(s).
+  'market.inspectLocal': { params: { path: string }; result: MarketInspectLocalResult }
+  // Installs a validated theme package or single JSON theme directly from a GitHub URL.
+  'market.installGithubTheme': {
+    params: { url: string; use?: boolean }
+    result: ThemeInstallResult
+  }
+  // Installs a validated theme folder, .zip, or .json file at an absolute path on this host.
+  'market.installLocalTheme': {
+    params: { path: string; use?: boolean }
+    result: ThemeInstallResult
+  }
+  // Lists local user-installed themes on this host with their publishable paths.
+  'market.localThemes': { params: void; result: { themes: LocalThemePublishCandidate[] } }
+  // Downloads a public GitHub repo/ref/subpath snapshot into managed temp staging and checks it for publish.
+  'market.checkGithubPublish': {
+    params: { url: string; subpath?: string }
+    result: PublishPlan
+  }
+  // Safely unpacks an uploaded .zip archive into managed temp staging and checks it for publish.
+  'market.checkZipPublish': {
+    params: { fileName: string; dataBase64: string }
+    result: PublishPlan
+  }
+  // Removes a previously staged publish temp directory when the user cancels or steps back.
+  'market.discardPublishStaging': { params: { path: string }; result: void }
   // A Claude Code or Codex plugin's folder, or one of the account's own listings of such a plugin,
   // written as a Kettu plugin into a new folder; the original is not changed.
   'market.convertFolder': { params: { path: string }; result: PluginConverted }
@@ -2497,7 +2643,10 @@ export interface HostContract {
     result: BotView
   }
   'bots.readAvatar': { params: { botId: string }; result: { dataUrl: string } | null }
-  'bots.listTargets': { params: { botId?: string } | void; result: { targets: BotHostTarget[] } }
+  'bots.listTargets': {
+    params: { botId?: string; force?: boolean } | void
+    result: { targets: BotHostTarget[] }
+  }
   /** Validates a local or remote extra folder path for safety and existence without adding it to sidebar projects. */
   'bots.checkFolder': {
     params: { hostId: string | null; path: string }
@@ -2724,10 +2873,23 @@ export interface HostContract {
   }
   // Validated artifact templates provided by enabled plugins.
   'plugins.templates': { params: void; result: { templates: PluginTemplateSummary[] } }
+  // Recent redacted runtime and lifecycle log entries buffered in memory for one plugin.
+  'plugins.logs': {
+    params: { pluginId: string }
+    result: { logs: PluginLogEntry[]; limit: number }
+  }
+  // Clears the in-memory runtime log buffer for one plugin.
+  'plugins.clearLogs': { params: { pluginId: string }; result: void }
   // Kettu's commands that the plugins that are on and the user's own folder hold, for the slash list.
   'commands.list': { params: void; result: { commands: KettuCommand[] } }
-  // Kettu's roles that the plugins that are on and the user's own folder hold, for New session.
+  // Kettu's roles that the plugins that are on and the user's own folder hold, for New session and sessions.
   'roles.list': { params: void; result: { roles: KettuRole[] } }
+  // Full role definitions (including instructions and dependencies) for Settings > Roles.
+  'roles.listEditable': { params: void; result: { roles: EditableKettuRole[]; rolesDir: string } }
+  // Creates or updates a user-authored role Markdown file under marketplace/roles/<slug>.md.
+  'roles.save': { params: SaveKettuRoleParams; result: { role: EditableKettuRole } }
+  // Deletes a user-authored role Markdown file under marketplace/roles/<slug>.md.
+  'roles.delete': { params: { slug: string }; result: void }
   // Workflows: the user's library. See workflow; an older host also sends the ones it shipped with.
   'workflows.list': { params: void; result: WireWorkflowEntry[] }
   'workflows.read': {
@@ -2746,6 +2908,10 @@ export interface HostContract {
   'workflows.add': { params: WorkflowAddSource; result: WireWorkflowEntry }
   // Creates or updates a user-authored workflow YAML from the editor and optionally approves it.
   'workflows.save': { params: WorkflowSaveParams; result: WorkflowSaveResult }
+  // Generates or refines a format: 2 workflow YAML in place for Stage 1 planning.
+  'workflows.plan': { params: WorkflowPlanParams; result: WorkflowPlanResult }
+  // Cancels an in-flight `workflows.plan` request identified by its client-provided `planId`.
+  'workflows.cancelPlan': { params: { planId: string }; result: { cancelled: boolean } }
   // Reads a GitHub workflow again; a changed file waits for approval again.
   'workflows.update': {
     params: { workflowId: string }
@@ -2788,6 +2954,8 @@ export interface HostContract {
       // Optional global circuit breaker overrides for `start` (`null` clears workflow default).
       maxRounds?: number | null
       maxDurationMinutes?: number | null
+      // Optional workspace selection for `start`: `false` runs in the project folder, or worktree options.
+      worktree?: TaskWorktreeChoice
       // Optional BCP 47 UI language tag of the client starting the task, for auto-generated titles.
       language?: string
     }
@@ -2808,6 +2976,42 @@ export interface HostContract {
   // The user's outcome on a step the workflow gives them.
   'tasks.answer': {
     params: { taskId: string; roundId: string; outcome: string; note?: string }
+    result: TaskView
+  }
+  // Submits user input (text, choice, attachments) on an `input` step and immediately advances.
+  'tasks.triggerInput': {
+    params: {
+      taskId: string
+      stepId: string
+      roundId?: string
+      text?: string
+      choice?: string
+      outcome?: string
+      attachments?: StepInputAttachment[]
+    }
+    result: TaskView
+  }
+  // Explicitly completes an active `collab` (interactive) step and advances to the next step.
+  'tasks.completeStep': {
+    params: {
+      taskId: string
+      stepId: string
+      roundId?: string
+      outcome?: string
+      note?: string
+    }
+    result: TaskView
+  }
+  // Retriggers any step with new user instructions/attachments, stopping downstream work and re-running.
+  'tasks.retriggerStep': {
+    params: {
+      taskId: string
+      stepId: string
+      text?: string
+      choice?: string
+      outcome?: string
+      attachments?: StepInputAttachment[]
+    }
     result: TaskView
   }
   // Lets a step that waits for the user go on.
@@ -3028,6 +3232,8 @@ export interface HostContract {
   'sessions.resumeInterrupted': { params: { sessionId: string }; result: { resumed: boolean } }
   // Dismisses the interrupted-by-restart marker on a session without sending a prompt.
   'sessions.dismissInterrupted': { params: { sessionId: string }; result: void }
+  // Permanently dismisses a recovered `turn_failed` notice entry and broadcasts the update.
+  'sessions.dismissNotice': { params: { sessionId: string; entryId: string }; result: void }
   // Asks a side question, answered beside the session; the answer arrives in `sideChat` patches.
   // While an answer is running, `mode: 'steer'` attempts live steering into the active turn (Codex)
   // and safely falls back to queuing when steering is unavailable or fails; otherwise it queues.
@@ -3124,7 +3330,7 @@ export interface HostContract {
     params: { sessionId: string; repositoryPath: string; base?: string }
     result: SessionWorktree
   }
-  // Hands the session to another agent between turns and sends `content` as its first turn;
+  // Hands the session to another agent or role between turns and sends `content` as its first turn;
   // `options` are the values chosen for that agent, `summarize` asks it to summarize first.
   'sessions.switchAgent': {
     params: {
@@ -3132,8 +3338,10 @@ export interface HostContract {
       agentId: AgentId
       content: UserContent[]
       options?: Record<string, string | boolean>
-      /** 交接目标使用的模型服务商；传 null 表示显式切回官方账号。 */
+      /** Target third-party model provider; null switches explicitly back to official login. */
       provider?: SessionProviderView | null
+      /** Target role reference, null to exit the current role, or undefined to keep it. */
+      role?: string | null
       summarize?: boolean
       language?: string
     }
@@ -3328,6 +3536,17 @@ export interface HostContract {
    * own until it is restored; without it, its whole tree is archived.
    */
   'sessions.archive': { params: { sessionId: string; subSessions?: boolean }; result: void }
+  /**
+   * Archives all idle/completed direct sub-sessions started by `sessionId` without affecting
+   * running sub-sessions or unrelated user sessions.
+   */
+  'sessions.archiveCompletedSubsessions': {
+    params: { sessionId: string; includeFailed?: boolean; excludeIds?: string[] }
+    result: {
+      archived: Array<{ id: string; title: string }>
+      skipped: Array<{ id: string; title: string; reason: string }>
+    }
+  }
   'sessions.unarchive': { params: { sessionId: string }; result: void }
   // unread false: seen, as showing it would mark it.
   'sessions.markUnread': { params: { sessionId: string; unread: boolean }; result: void }
@@ -3432,11 +3651,20 @@ export interface HostContract {
     result: GitOperation
   }
   // Applies a stash entry onto the working tree while keeping it on the stack.
-  'git.stashApply': { params: { projectPath: string; ref: string }; result: GitOperation }
+  'git.stashApply': {
+    params: { projectPath: string; ref: string; oid?: string }
+    result: GitOperation
+  }
   // Applies a stash entry and removes it from the stack when it applies cleanly.
-  'git.stashPop': { params: { projectPath: string; ref: string }; result: GitOperation }
+  'git.stashPop': {
+    params: { projectPath: string; ref: string; oid?: string }
+    result: GitOperation
+  }
   // Permanently removes a stash entry from the stack.
-  'git.stashDrop': { params: { projectPath: string; ref: string }; result: GitOperation }
+  'git.stashDrop': {
+    params: { projectPath: string; ref: string; oid?: string }
+    result: GitOperation
+  }
   'git.pullRequest': { params: { url: string; fresh?: boolean }; result: PullRequest }
   // A github.com issue URL, which may turn out to be a pull request.
   'git.issue': { params: { url: string; fresh?: boolean }; result: IssueLookup }
@@ -3826,6 +4054,8 @@ export interface HostContract {
   }
   // The desktop app's user handed its page back after taking it over in the session's turn.
   'browser.handedBack': { params: { sessionId: string; durationMs: number }; result: void }
+  // The desktop app's user answered a step on its page while no ask call waited for it.
+  'browser.askSettled': { params: { sessionId: string; outcome: ControlOutcome }; result: void }
   // The session's browser tabs reported by a desktop app, for any client to list and reference.
   'browser.tabs': { params: { sessionId: string }; result: { tabs: SessionBrowserTab[] } }
   // A paired desktop app reports its current browser tabs for one session; empty clears them.
@@ -3861,7 +4091,7 @@ export interface HostContract {
   }
   // Promotes an inline GenUI card (especially Tier-2 HTML) into a versioned project Artifact.
   'genui.promote': {
-    params: { sessionId: string; entryId: string }
+    params: { sessionId: string; entryId: string; state?: GenUiState }
     result: { artifactId: string; version: number }
   }
   // Answers a visual decision card (`pick`, `revise` with required note, or `none`); first answer wins.
@@ -3908,6 +4138,10 @@ export interface HostContract {
   'agentInbox.archive': {
     params: { id: string }
     result: { item: AgentInboxItem }
+  }
+  'agentInbox.archiveReports': {
+    params: AgentInboxArchiveReportsParams
+    result: AgentInboxArchiveReportsResult
   }
   // Any window's or device's answer to a new site's card, `entryId`, which goes to the page that
   // asked; the first counts, as for `permissions.respond`.
@@ -4010,7 +4244,17 @@ export interface HostContract {
   // Settings › Memory: the switch, global memory, the projects with their counts, and how many
   // entries the agents' own memories hold that could be imported.
   'memory.overview': { params: void; result: MemoryOverview }
-  'memory.list': { params: { scope: MemoryScope }; result: MemoryEntry[] }
+  'memory.list': {
+    params: { scope: MemoryScope; query?: string; offset?: number; limit?: number }
+    result: MemoryEntry[]
+  }
+  // Paged / semantic memory listing with `hasMore`, `total`, and search `mode` metadata.
+  'memory.query': {
+    params: { scope: MemoryScope; query?: string; offset?: number; limit?: number }
+    result: MemoryListResult
+  }
+  // Reads one entry by scope and ID (builtin or external backend ID); null when absent.
+  'memory.get': { params: { scope: MemoryScope; id: string }; result: MemoryEntry | null }
   // Writes the user's entry: a new one when `id` is null, else that entry changed.
   'memory.save': {
     params: { scope: MemoryScope; id: string | null; draft: MemoryDraft }
@@ -4021,6 +4265,13 @@ export interface HostContract {
   'memory.moveToGlobal': { params: { project: string; id: string }; result: MemoryEntry }
   // Off: no index and no memory tools, and each harness keeps its own memory as it had it.
   'memory.setEnabled': { params: { enabled: boolean }; result: void }
+  // Updates per-layer memory backend routing (`defaultBackend` + optional `layerOverrides`).
+  'memory.setProviders': { params: MemoryProvidersConfig; result: MemoryProvidersConfig }
+  // Probes live health, counts, and quota for `'builtin'` or an installed memory backend plugin.
+  'memory.backendStatus': {
+    params: { backendId: MemoryBackendId }
+    result: MemoryBackendStatusResponse
+  }
   // What the agents' own memories hold for projects Kettu knows, not yet imported.
   'memory.importScan': { params: void; result: MemoryImportScan }
   // Copies those sources into their projects' memory; `global` names the entries the user ticked
@@ -4052,6 +4303,23 @@ export interface HostContract {
   'computer.declineSetup': {
     params: { sessionId: string; entryId: string }
     result: void
+  }
+  // Cross-host Computer use: a paired computer's local Agent invokes a `computer_*` tool on this host.
+  'computer.remoteCall': {
+    params: {
+      caller: RemoteComputerCaller
+      tool: ComputerToolName
+      input: Record<string, unknown>
+    }
+    result: RemoteComputerCallResult
+  }
+  // Cross-host Computer use control: Take over, Hand back, Stop or Release from the calling session.
+  'computer.remoteControl': {
+    params: {
+      sourceSessionId: string
+      action: RemoteComputerControlAction
+    }
+    result: { hold: RemoteComputerHoldSnapshot | null }
   }
   // macOS file access cards: decline, single-file picker copy, live probe, reopen, and fallback actions.
   'fileAccess.decline': {
@@ -4178,6 +4446,10 @@ export interface HostContract {
   }
   'agentProviders.setDefault': {
     params: { agentId: AgentId; choice: AgentDefaultProviderChoice | null }
+    result: AgentProvidersConfig
+  }
+  'agentProviders.setOfficialDisabled': {
+    params: { agentId: AgentId; disabled: boolean }
     result: AgentProvidersConfig
   }
   'agentProviders.discover': {
@@ -4351,6 +4623,14 @@ export const HOST_METHODS = [
   'market.deleteListing',
   'market.versionFiles',
   'market.checkFolder',
+  'market.inspectGithub',
+  'market.inspectLocal',
+  'market.installGithubTheme',
+  'market.installLocalTheme',
+  'market.localThemes',
+  'market.checkGithubPublish',
+  'market.checkZipPublish',
+  'market.discardPublishStaging',
   'market.convertFolder',
   'market.convertListing',
   'market.publishFolder',
@@ -4428,6 +4708,7 @@ export const HOST_METHODS = [
   'sessions.cancelContinue',
   'sessions.resumeInterrupted',
   'sessions.dismissInterrupted',
+  'sessions.dismissNotice',
   'sessions.rewind',
   'sessions.putBack',
   'sessions.previewUndoTurn',
@@ -4482,6 +4763,7 @@ export const HOST_METHODS = [
   'sessions.close',
   'sessions.pin',
   'sessions.archive',
+  'sessions.archiveCompletedSubsessions',
   'sessions.unarchive',
   'sessions.markUnread',
   'sessions.dismissReference',
@@ -4585,12 +4867,19 @@ export const HOST_METHODS = [
   'links.preview',
   'plugins.resources',
   'plugins.templates',
+  'plugins.logs',
+  'plugins.clearLogs',
   'commands.list',
   'roles.list',
+  'roles.listEditable',
+  'roles.save',
+  'roles.delete',
   'workflows.list',
   'workflows.read',
   'workflows.add',
   'workflows.save',
+  'workflows.plan',
+  'workflows.cancelPlan',
   'workflows.update',
   'workflows.approve',
   'workflows.remove',
@@ -4607,6 +4896,9 @@ export const HOST_METHODS = [
   'tasks.start',
   'tasks.review',
   'tasks.answer',
+  'tasks.triggerInput',
+  'tasks.completeStep',
+  'tasks.retriggerStep',
   'tasks.retry',
   'tasks.clearAsking',
   'tasks.reopenRound',
@@ -4753,6 +5045,7 @@ export const HOST_METHODS = [
   'browser.origin',
   'browser.originSettled',
   'browser.handedBack',
+  'browser.askSettled',
   'browser.tabs',
   'browser.reportTabs',
   'control.answerAsk',
@@ -4769,6 +5062,7 @@ export const HOST_METHODS = [
   'agentInbox.later',
   'agentInbox.reopen',
   'agentInbox.archive',
+  'agentInbox.archiveReports',
   'browser.answerOrigin',
   'devices.answerAccess',
   'devices.revokeAccess',
@@ -4791,10 +5085,14 @@ export const HOST_METHODS = [
   'sessions.undoMemory',
   'memory.overview',
   'memory.list',
+  'memory.query',
+  'memory.get',
   'memory.save',
   'memory.remove',
   'memory.moveToGlobal',
   'memory.setEnabled',
+  'memory.setProviders',
+  'memory.backendStatus',
   'memory.importScan',
   'memory.import',
   'computer.stop',
@@ -4802,6 +5100,8 @@ export const HOST_METHODS = [
   'computer.handBack',
   'computer.show',
   'computer.declineSetup',
+  'computer.remoteCall',
+  'computer.remoteControl',
   'fileAccess.decline',
   'fileAccess.pickFile',
   'fileAccess.probe',
@@ -4837,6 +5137,7 @@ export const HOST_METHODS = [
   'agentProviders.updateBinding',
   'agentProviders.disconnect',
   'agentProviders.setDefault',
+  'agentProviders.setOfficialDisabled',
   'agentProviders.discover',
   'agentProviders.import',
   'protocolBridge.ensure',

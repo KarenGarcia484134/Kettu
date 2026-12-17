@@ -10,6 +10,7 @@ import {
   AlertCircleIcon,
   ArrowDown01Icon,
   ArrowLeft01Icon,
+  ArrowRight01Icon,
   Clock01Icon,
   Copy01Icon,
   Delete02Icon,
@@ -24,7 +25,10 @@ import {
   SquareLockPasswordIcon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { useShallow } from 'zustand/react/shallow'
+import type { SessionSummary } from '@shared/agent-host'
+import { Trans } from '@renderer/components/trans'
 import {
   isConfigSshServer,
   serverSignInMode,
@@ -71,9 +75,13 @@ import {
   effectiveServerStatus,
   formatCredentialRowSummary,
   formatCredentialType,
+  formatProbeErrorSummary,
   formatServerAddress,
   formatSignInFailureReason,
+  formatSignInStatusLabel,
+  formatUnreachableStatusLabel,
   isNeedsYouStatus,
+  probeRawErrorText,
   serverOsLogo,
   shortHostKeyAlgo,
   type SshRowDisplayStatus,
@@ -266,7 +274,20 @@ export function SshServersPage() {
   const { t } = useTranslation('settings')
   const scope = useHostScope()
   const { snapshot, leases, forwards, loaded, loading, error } = useHostSshState(scope.hostId)
-  const sessionsById = useSessionsStore((s) => s.byId)
+  const leaseSessionIds = useMemo(
+    () => [...new Set(leases.map((lease) => lease.sessionId))],
+    [leases],
+  )
+  const sessionsById = useSessionsStore(
+    useShallow((s) => {
+      const map: Record<string, SessionSummary | undefined> = {}
+      for (const id of leaseSessionIds) {
+        const summary = s.byId[id]
+        if (summary) map[id] = summary
+      }
+      return map
+    }),
+  )
 
   useEffect(() => {
     void refreshSshVault(scope)
@@ -1052,6 +1073,7 @@ function ServerRow({
   onCopyBoth: (expected?: string, received?: string) => void
 }) {
   const { t } = useTranslation('settings')
+  const { t: tSsh } = useTranslation('ssh')
   const mode = serverSignInMode(server)
   const fromConfig = isConfigSshServer(server)
   const cred = server.credentialId ? credById.get(server.credentialId) : undefined
@@ -1065,15 +1087,40 @@ function ServerRow({
 
   const offered = server.lastCheck?.offeredKey
   const expected = server.lastCheck?.expectedKey
+  const rawError = probeRawErrorText(server)
+  const checkStamp = server.lastCheck?.checkedAt ?? 0
+  const [expandedRawStamp, setExpandedRawStamp] = useState<number | null>(null)
+  const rawOpen = expandedRawStamp !== null && expandedRawStamp === checkStamp
 
   const showNewKeyFix = status === 'new_host_key' && !dismissedNewKey && Boolean(offered)
+  const showNewKeyFallbackFix = status === 'new_host_key' && !offered
   const showSigninFix = status === 'signin_failed'
   const showChangedFix = status === 'host_key_changed' && Boolean(offered)
+  const showChangedFallbackFix = status === 'host_key_changed' && !offered
+  const showUnreachableFix = status === 'unreachable'
 
-  const unreachableCause = server.lastCheck?.unreachableCause
-  const unreachableLabel = unreachableCause
-    ? `${t('sshServers.status.unreachable')} · ${unreachableCause}`
-    : t('sshServers.status.unreachable')
+  const unreachableLabel = formatUnreachableStatusLabel(server, t, tSsh)
+  const signinLabel = formatSignInStatusLabel(server, t, tSsh)
+
+  const rawErrorToggle = rawError ? (
+    <button
+      type="button"
+      className="ss-raw-toggle"
+      aria-expanded={rawOpen}
+      onClick={() => setExpandedRawStamp((prev) => (prev === checkStamp ? null : checkStamp))}
+    >
+      <Icon icon={ArrowRight01Icon} size={13} />
+      <span>{tSsh('probeError.rawToggle')}</span>
+    </button>
+  ) : null
+
+  const rawErrorPanel =
+    rawError && rawOpen ? (
+      <div className="ss-raw-error">
+        <pre data-selectable="">{rawError}</pre>
+        <CopyAction text={rawError} label={tSsh('probeError.copyRawError')} />
+      </div>
+    ) : null
 
   return (
     <div className="k-row ss-server" data-dim={status === 'git_only' ? '' : undefined}>
@@ -1104,7 +1151,11 @@ function ServerRow({
         </span>
 
         <span className="k-end">
-          <ServerStatusMark status={status} unreachableLabel={unreachableLabel} />
+          <ServerStatusMark
+            status={status}
+            signinLabel={signinLabel}
+            unreachableLabel={unreachableLabel}
+          />
           <span className="ss-tools">
             <IconAction
               label={t('sshServers.actions.check')}
@@ -1171,9 +1222,22 @@ function ServerRow({
         </div>
       )}
 
+      {showNewKeyFallbackFix && (
+        <div className="ss-fix">
+          <p>{formatProbeErrorSummary(server, t, tSsh)}</p>
+          <span className="ss-acts">
+            <button type="button" className="ss-link" onClick={onCheck}>
+              {t('sshServers.fix.checkAgain')}
+            </button>
+            {rawErrorToggle}
+          </span>
+          {rawErrorPanel}
+        </div>
+      )}
+
       {showSigninFix && (
         <div className="ss-fix">
-          <p>{formatSignInFailureReason(server, t)}</p>
+          <p>{formatSignInFailureReason(server, t, tSsh)}</p>
           <span className="ss-acts">
             <DropdownMenu>
               <DropdownMenuTrigger
@@ -1247,7 +1311,22 @@ function ServerRow({
             <button type="button" className="ss-link" onClick={onCheck}>
               {t('sshServers.fix.checkAgain')}
             </button>
+            {rawErrorToggle}
           </span>
+          {rawErrorPanel}
+        </div>
+      )}
+
+      {showUnreachableFix && (
+        <div className="ss-fix">
+          <p>{formatProbeErrorSummary(server, t, tSsh)}</p>
+          <span className="ss-acts">
+            <button type="button" className="ss-link" onClick={onCheck}>
+              {t('sshServers.fix.checkAgain')}
+            </button>
+            {rawErrorToggle}
+          </span>
+          {rawErrorPanel}
         </div>
       )}
 
@@ -1303,15 +1382,29 @@ function ServerRow({
           </div>
         </div>
       )}
+      {showChangedFallbackFix && (
+        <div className="ss-fix">
+          <p>{formatProbeErrorSummary(server, t, tSsh)}</p>
+          <span className="ss-acts">
+            <button type="button" className="ss-link" onClick={onCheck}>
+              {t('sshServers.fix.checkAgain')}
+            </button>
+            {rawErrorToggle}
+          </span>
+          {rawErrorPanel}
+        </div>
+      )}
     </div>
   )
 }
 
 function ServerStatusMark({
   status,
+  signinLabel,
   unreachableLabel,
 }: {
   status: SshRowDisplayStatus
+  signinLabel: string
   unreachableLabel: string
 }) {
   const { t } = useTranslation('settings')
@@ -1352,7 +1445,7 @@ function ServerStatusMark({
     return (
       <span className="ss-status" data-kind="signin">
         <i />
-        {t('sshServers.status.signinFailed')}
+        {signinLabel}
       </span>
     )
   }

@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from 'vitest'
 import { ALREADY_ANSWERED } from '@shared/agent-host'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { startTestHost, type TestHost, type TestPort } from '../testing/harness'
 import { tempFolder } from '../testing/temp'
 
@@ -680,7 +681,281 @@ it('routes notification answerPermission for bot_work through BotManager and sur
     sessionId: workId,
     outcome: 'done',
   })
+
+  // 5. sessions.cancelContinue is allowed on bot_private bot_work sessions (never rejected with
+  //    `restricted`), while write actions like sessions.prompt remain restricted (#6531).
+  const cancelContinueTarget = (
+    host.host as unknown as {
+      sessions: {
+        records: Map<
+          string,
+          {
+            lastTurn?: {
+              reason: string
+              endedAt: number
+              error?: string
+              limit?: { window: string; label: string; account: string; resetsAt: number | null }
+              continuesAt?: number | null
+            }
+          }
+        >
+        live: Map<
+          string,
+          {
+            record: {
+              lastTurn?: {
+                reason: string
+                endedAt: number
+                error?: string
+                limit?: { window: string; label: string; account: string; resetsAt: number | null }
+                continuesAt?: number | null
+              }
+            }
+          }
+        >
+        touch: (sessionId: string) => void
+      }
+    }
+  ).sessions
+  const resetAt = Date.now() + 72 * 3_600_000
+  const limitLastTurn = {
+    reason: 'limit',
+    endedAt: Date.now(),
+    error: 'Third-party quota reached. Resets in 72h31m53s.',
+    limit: {
+      window: 'seven_day',
+      label: 'Weekly',
+      account: 'fake-agent',
+      resetsAt: resetAt,
+    },
+    continuesAt: resetAt,
+  }
+  const workRecord =
+    cancelContinueTarget.live.get(workId)?.record ?? cancelContinueTarget.records.get(workId)
+  if (!workRecord) throw new Error('Expected bot_work record')
+  workRecord.lastTurn = limitLastTurn
+  cancelContinueTarget.touch(workId)
+  await window.until(() => window.summary(workId)?.lastTurn?.continuesAt === resetAt)
+
+  await expect(
+    window.request('sessions.cancelContinue', { sessionId: workId }),
+  ).resolves.toBeUndefined()
+  await window.until(() => window.summary(workId)?.lastTurn?.continuesAt === null)
+
+  // Write actions on bot_private bot_work still fail closed with `restricted`.
+  await expect(
+    window.request('sessions.prompt', {
+      sessionId: workId,
+      content: [{ type: 'text', text: 'unauthorized write' }],
+    }),
+  ).rejects.toMatchObject({ code: 'restricted' })
 }, 20_000)
+
+it('silences bot_work turn-ended and error attention by default, restores with opt-in and subtask sound, and keeps user and bot_main unaffected (#5503)', async () => {
+  const baseSettings: HostSettings = {
+    locale: 'en',
+    agents: { 'fake-agent': { enabled: true } },
+    addedAgents: DEFAULT_SETTINGS.addedAgents,
+    disabledAgents: DEFAULT_SETTINGS.disabledAgents,
+    proxy: DEFAULT_SETTINGS.proxy,
+    git: DEFAULT_SETTINGS.git,
+    mcp: DEFAULT_SETTINGS.mcp,
+    marketplace: DEFAULT_SETTINGS.marketplace,
+    startModes: DEFAULT_SETTINGS.startModes,
+    idleSessions: DEFAULT_SETTINGS.idleSessions,
+    workflow: DEFAULT_SETTINGS.workflow,
+    startedSessions: DEFAULT_SETTINGS.startedSessions,
+    usage: { fromComputer: false },
+    sessionTitles: true,
+    promptSuggestions: true,
+    continueAfterLimit: true,
+    agentPasswords: false,
+    lightModel: { mode: 'small' },
+    localizeUpstreamTitles: true,
+    sessionTitleConstraints: '',
+    thinkingTranslationModel: { mode: 'follow' },
+    initialSetupDone: true,
+    defaultAgent: null,
+    computerUse: DEFAULT_SETTINGS.computerUse,
+    downloadService: false,
+    botWorkNotifications: false,
+  }
+  const host = await startTestHost({ settings: baseSettings })
+  hosts.push(host)
+  const window = host.connect()
+  await window.request('projects.add', { path: host.project })
+
+  const attentionsFor = (since: number, sessionId: string) =>
+    host.sent
+      .slice(since)
+      .filter(
+        (
+          m,
+        ): m is Extract<
+          typeof m,
+          { type: 'host:attention'; kind: 'permission' | 'turn-ended' | 'error' | 'routine-ended' }
+        > =>
+          m.type === 'host:attention' &&
+          (m.kind === 'permission' ||
+            m.kind === 'turn-ended' ||
+            m.kind === 'error' ||
+            m.kind === 'routine-ended') &&
+          m.sessionId === sessionId,
+      )
+
+  // 1. Regular user session: turn-ended and error always emit host:attention when botWorkNotifications is off.
+  const { id: userId } = await window.request('sessions.create', {
+    agentId: 'fake-agent',
+    projectPath: host.project,
+  })
+  await window.open(userId)
+  await window.untilStatus(userId, 'ready')
+
+  let mark = host.sent.length
+  await window.request('sessions.prompt', {
+    sessionId: userId,
+    content: [{ type: 'text', text: 'Hello user session' }],
+  })
+  await window.untilStatus(userId, 'ready')
+  const userDone = attentionsFor(mark, userId).find((m) => m.kind === 'turn-ended')
+  expect(userDone).toBeDefined()
+  expect(userDone?.soundScenario).toBeUndefined()
+
+  mark = host.sent.length
+  await window.request('sessions.prompt', {
+    sessionId: userId,
+    content: [{ type: 'text', text: '/error' }],
+  })
+  await window.until(() => attentionsFor(mark, userId).some((m) => m.kind === 'error'))
+  await window.untilStatus(userId, 'ready')
+
+  // 2. Bot main conversation (bot_main): turn-ended (soundScenario: 'bot') and error stay active.
+  const bot = await window.request('bots.create', {
+    name: 'Orchestrator',
+    handle: 'orchestrator',
+    agentId: 'fake-agent',
+    grants: [{ kind: 'project', hostId: null, path: host.project, level: 'read' }],
+  })
+  mark = host.sent.length
+  const { sessionId: mainId } = await window.request('bots.sendMain', {
+    botId: bot.id,
+    text: 'Check status',
+  })
+  await window.open(mainId)
+  await window.untilStatus(mainId, 'ready')
+  const mainDone = attentionsFor(mark, mainId).find((m) => m.kind === 'turn-ended')
+  expect(mainDone).toBeDefined()
+  expect(mainDone?.soundScenario).toBe('bot')
+
+  mark = host.sent.length
+  await window.request('sessions.prompt', {
+    sessionId: mainId,
+    content: [{ type: 'text', text: '/error' }],
+  })
+  await window.until(() => attentionsFor(mark, mainId).some((m) => m.kind === 'error'))
+  await window.untilStatus(mainId, 'ready')
+
+  // 3. Bot work session (bot_work) with default botWorkNotifications: false -> turn-ended and error stay silent.
+  mark = host.sent.length
+  const workOk = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Silent run',
+    prompt: 'Do background check',
+    agentId: 'fake-agent',
+  })
+  const workOkId = workOk.sessionId!
+  await window.open(workOkId)
+  await window.untilStatus(workOkId, 'ready')
+  expect(attentionsFor(mark, workOkId).filter((m) => m.kind === 'turn-ended')).toEqual([])
+
+  mark = host.sent.length
+  const workErr = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Silent failure',
+    prompt: '/error',
+    agentId: 'fake-agent',
+  })
+  const workErrId = workErr.sessionId!
+  await window.open(workErrId)
+  await window.until(() => {
+    const summary = window.summary(workErrId)
+    return summary?.status === 'ready' && summary.lastTurn?.reason === 'failed'
+  })
+  expect(attentionsFor(mark, workErrId).filter((m) => m.kind === 'error')).toEqual([])
+
+  // 4. Opt-in botWorkNotifications: true -> bot_work emits turn-ended with soundScenario: 'subtask' and error.
+  await host.host.updateSettings({ ...baseSettings, botWorkNotifications: true })
+
+  mark = host.sent.length
+  const workOptInOk = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Opt-in run',
+    prompt: 'Report progress',
+    agentId: 'fake-agent',
+  })
+  const workOptInOkId = workOptInOk.sessionId!
+  await window.open(workOptInOkId)
+  await window.untilStatus(workOptInOkId, 'ready')
+  const workDoneNotice = attentionsFor(mark, workOptInOkId).find((m) => m.kind === 'turn-ended')
+  expect(workDoneNotice).toBeDefined()
+  expect(workDoneNotice?.soundScenario).toBe('subtask')
+
+  mark = host.sent.length
+  const workOptInErr = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Opt-in failure',
+    prompt: '/error',
+    agentId: 'fake-agent',
+  })
+  const workOptInErrId = workOptInErr.sessionId!
+  await window.open(workOptInErrId)
+  await window.until(() => attentionsFor(mark, workOptInErrId).some((m) => m.kind === 'error'))
+
+  // 5. Even with botWorkNotifications: true, per-Bot notify switches (done/failed) are still respected.
+  await window.request('bots.update', {
+    botId: bot.id,
+    changes: { notify: { waiting: true, done: false, failed: false } },
+  })
+
+  mark = host.sent.length
+  const workBotMuted = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Bot muted run',
+    prompt: 'Muted by bot config',
+    agentId: 'fake-agent',
+  })
+  const workBotMutedId = workBotMuted.sessionId!
+  await window.open(workBotMutedId)
+  await window.untilStatus(workBotMutedId, 'ready')
+  expect(attentionsFor(mark, workBotMutedId).filter((m) => m.kind === 'turn-ended')).toEqual([])
+
+  mark = host.sent.length
+  const workBotMutedErr = await window.request('bots.dispatch', {
+    botId: bot.id,
+    targetHostId: null,
+    projectPath: host.project,
+    title: 'Bot muted failure',
+    prompt: '/error',
+    agentId: 'fake-agent',
+  })
+  const workBotMutedErrId = workBotMutedErr.sessionId!
+  await window.open(workBotMutedErrId)
+  await window.until(() => {
+    const summary = window.summary(workBotMutedErrId)
+    return summary?.status === 'ready' && summary.lastTurn?.reason === 'failed'
+  })
+  expect(attentionsFor(mark, workBotMutedErrId).filter((m) => m.kind === 'error')).toEqual([])
+}, 30_000)
 
 const WORKFLOW = `format: 1
 name: Fix a bug

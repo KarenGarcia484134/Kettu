@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BusySession, BusyTerminal } from '@shared/host-control'
 import type { HostAdminEvent } from '@shared/remote/host-admin'
@@ -6,7 +9,12 @@ import type { RemoteStatus } from '@shared/remote/status'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import type { UpdateStatus } from '@shared/updates'
 import type { AppStateStore } from './app-state'
+import { readUpdateHandoff } from './update-handoff'
 import type { WindowsInstallOptions, WindowsInstallResult } from './windows-installer'
+import type {
+  DetectWindowsLockedFilesOptions,
+  WindowsLockedFilesCheckResult,
+} from './windows-locked-files'
 
 class FakeCancellationToken extends EventEmitter {
   cancelled = false
@@ -39,6 +47,7 @@ class FakeAutoUpdater extends EventEmitter {
     file?: string | null
     packageFile?: string | null
     downloadedFileInfo?: { isAdminRightsRequired?: boolean } | null
+    clear?: () => Promise<void>
   } | null = null
 }
 
@@ -126,7 +135,9 @@ vi.stubEnv('APPIMAGE', '/tmp/Kettu.AppImage')
 
 const { HostAdmin } = await import('./host-admin')
 const { QuitFlow } = await import('./quit')
+const { nextState } = await import('./update-state')
 const { Updater } = await import('./updater')
+const { queryUtilityHostBusy } = await import('./utility-host-core')
 
 const DEVICE_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 const DEVICE_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
@@ -169,7 +180,12 @@ function makeAppState(): AppStateStore {
       updateSources: null,
       notifiedUpdate: null,
       askedClients: [],
+      windowsPinnedAppId: null,
+      rolloutSeed: '0123456789abcdef0123456789abcdef',
+      versionActiveMinutes: null,
+      dismissedBetaPromptVersion: null,
     }),
+    ensureRolloutSeed: () => '0123456789abcdef0123456789abcdef',
     update: vi.fn(),
   } as unknown as AppStateStore
 }
@@ -243,7 +259,14 @@ interface HarnessOptions {
   devices?: { id: string; name: string }[]
   canUpdateDevice?: (deviceId: string) => boolean
   runWindowsInstaller?: (options: WindowsInstallOptions) => Promise<WindowsInstallResult>
+  checkWindowsLockedFiles?: (
+    options: DetectWindowsLockedFilesOptions,
+  ) => Promise<WindowsLockedFilesCheckResult>
   confirmQuitWhileRunning?: boolean
+  waitableSessions?: () => Promise<number | null>
+  busyTerminals?: () => Promise<number | null>
+  userDataDir?: string
+  now?: () => number
 }
 
 function createHarness(options: HarnessOptions = {}) {
@@ -291,8 +314,10 @@ function createHarness(options: HarnessOptions = {}) {
     requestRestart: (confirmed, resumeAfterUpdate = true, reqOptions) =>
       refs.quit!.request('update', confirmed, resumeAfterUpdate, reqOptions),
     clearUpdateResume,
-    waitableSessions: async () => busySessions.filter((s) => s.turnStartedAt !== null).length,
-    busyTerminals: async () => busyTerminals.length,
+    waitableSessions:
+      options.waitableSessions ??
+      (async () => busySessions.filter((s) => s.turnStartedAt !== null).length),
+    busyTerminals: options.busyTerminals ?? (async () => busyTerminals.length),
     requestMove: (reqOptions) => refs.quit!.request('move', false, false, reqOptions),
     respondUpdateConfirmation: (requestId, action, by) =>
       refs.quit!.respondUpdate(requestId, action, by),
@@ -300,6 +325,9 @@ function createHarness(options: HarnessOptions = {}) {
       refs.quit!.cancelPendingUpdate(requestId, code),
     flushRemoteEvents,
     runWindowsInstaller: options.runWindowsInstaller,
+    checkWindowsLockedFiles: options.checkWindowsLockedFiles,
+    userDataDir: options.userDataDir,
+    now: options.now,
     changed: (status) => {
       refs.admin?.updatesChanged(status)
     },
@@ -971,6 +999,164 @@ describe('Remote update lifecycle & authorization flow (#2786)', () => {
     expect(mockState.quit).not.toHaveBeenCalled()
   })
 
+  it('aborts remote Windows update with localized process details when an external process locks Kettu.exe', async () => {
+    const runWindowsInstaller = vi.fn()
+    const checkWindowsLockedFiles = vi.fn(async (): Promise<WindowsLockedFilesCheckResult> => ({
+      checkedFiles: ['C:\\Program Files\\Kettu\\Kettu.exe'],
+      locks: [
+        {
+          file: 'C:\\Program Files\\Kettu\\Kettu.exe',
+          pid: 27028,
+          processName: 'DeltaForceClient-Win64-Shipping.exe',
+          appName: 'DeltaForce',
+          serviceName: null,
+          executablePath: 'D:\\Games\\DeltaForceClient-Win64-Shipping.exe',
+        },
+      ],
+    }))
+    const h = createHarness({
+      platform: 'win32',
+      confirmQuitWhileRunning: false,
+      runWindowsInstaller,
+      checkWindowsLockedFiles,
+    })
+    await makeUpdateReady(h.updater)
+    mockState.autoUpdater!.installerPath = 'C:\\Temp\\Kettu-0.1.29-x64-setup.exe'
+    mockState.autoUpdater!.installDirectory = 'C:\\Program Files\\Kettu'
+
+    await h.admin.answer(DEVICE_A, 'updates.restart', undefined)
+    await flushMicrotasks()
+
+    const failed = h.updater.getStatus()
+    expect(failed.phase).toBe('failed')
+    expect(failed.state.kind).toBe('ready')
+    expect(failed.outcome).toMatchObject({
+      kind: 'failed',
+      code: 'install_failed',
+      by: 'host',
+    })
+    expect(failed.outcome?.message).toContain('Kettu.exe')
+    expect(failed.outcome?.message).toContain('DeltaForceClient-Win64-Shipping.exe')
+    expect(failed.outcome?.message).toContain('PID 27028')
+    // Remote-initiated restarts must never block on a local modal dialog on the host.
+    expect(mockState.showMessageBox).not.toHaveBeenCalled()
+    expect(runWindowsInstaller).not.toHaveBeenCalled()
+    expect(h.onExitCommitted).not.toHaveBeenCalled()
+    expect(h.shutDown).not.toHaveBeenCalled()
+    expect(mockState.quit).not.toHaveBeenCalled()
+  })
+
+  it('prompts local Windows users with locked file details and proceeds after Retry once the lock clears', async () => {
+    let attempts = 0
+    const checkWindowsLockedFiles = vi.fn(async (): Promise<WindowsLockedFilesCheckResult> => {
+      attempts += 1
+      if (attempts === 1) {
+        return {
+          checkedFiles: ['C:\\Program Files\\Kettu\\Kettu.exe'],
+          locks: [
+            {
+              file: 'C:\\Program Files\\Kettu\\Kettu.exe',
+              pid: 27028,
+              processName: 'DeltaForceClient-Win64-Shipping.exe',
+              appName: null,
+              serviceName: null,
+              executablePath: 'D:\\Games\\DeltaForceClient-Win64-Shipping.exe',
+            },
+          ],
+        }
+      }
+      return { checkedFiles: ['C:\\Program Files\\Kettu\\Kettu.exe'], locks: [] }
+    })
+    const runWindowsInstaller = vi.fn(async (): Promise<WindowsInstallResult> => ({
+      kind: 'launched',
+      elevated: false,
+      pid: 8888,
+    }))
+    mockState.showMessageBox.mockResolvedValueOnce({ response: 0 })
+
+    const h = createHarness({
+      platform: 'win32',
+      confirmQuitWhileRunning: false,
+      runWindowsInstaller,
+      checkWindowsLockedFiles,
+    })
+    await makeUpdateReady(h.updater)
+    mockState.autoUpdater!.installerPath = 'C:\\Temp\\Kettu-0.1.29-x64-setup.exe'
+    mockState.autoUpdater!.installDirectory = 'C:\\Program Files\\Kettu'
+
+    h.updater.restart()
+    await flushMicrotasks()
+
+    expect(checkWindowsLockedFiles).toHaveBeenCalledTimes(2)
+    expect(mockState.showMessageBox).toHaveBeenCalledTimes(1)
+    const dialogOpts = mockState.showMessageBox.mock.calls[0]![0] as {
+      message?: string
+      detail?: string
+    }
+    expect(dialogOpts.message).toContain('Kettu.exe')
+    expect(dialogOpts.message).toContain('DeltaForceClient-Win64-Shipping.exe (PID 27028)')
+    expect(dialogOpts.detail).toContain('C:\\Program Files\\Kettu\\Kettu.exe')
+    expect(runWindowsInstaller).toHaveBeenCalledTimes(1)
+    expect(h.shutDown).toHaveBeenCalledTimes(1)
+    expect(mockState.quit).toHaveBeenCalledTimes(1)
+  })
+
+  it('aborts local Windows update cleanly when user cancels the locked-file dialog and fails open on probe errors', async () => {
+    const checkWindowsLockedFiles = vi
+      .fn<(options: DetectWindowsLockedFilesOptions) => Promise<WindowsLockedFilesCheckResult>>()
+      .mockResolvedValueOnce({
+        checkedFiles: ['C:\\Program Files\\Kettu\\resources\\app.asar'],
+        locks: [
+          {
+            file: 'C:\\Program Files\\Kettu\\resources\\app.asar',
+            pid: 9012,
+            processName: 'scanner.exe',
+            appName: null,
+            serviceName: null,
+            executablePath: null,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        checkedFiles: ['C:\\Program Files\\Kettu\\resources\\app.asar'],
+        locks: [],
+        probeError: 'PowerShell restricted',
+      })
+    const runWindowsInstaller = vi.fn(async (): Promise<WindowsInstallResult> => ({
+      kind: 'launched',
+      elevated: false,
+    }))
+    mockState.showMessageBox.mockResolvedValueOnce({ response: 1 })
+
+    const h = createHarness({
+      platform: 'win32',
+      confirmQuitWhileRunning: false,
+      runWindowsInstaller,
+      checkWindowsLockedFiles,
+    })
+    await makeUpdateReady(h.updater)
+    mockState.autoUpdater!.installerPath = 'C:\\Temp\\Kettu-0.1.29-x64-setup.exe'
+    mockState.autoUpdater!.installDirectory = 'C:\\Program Files\\Kettu'
+
+    // 1. Cancel on locked-file dialog aborts cleanly without quitting.
+    h.updater.restart()
+    await flushMicrotasks()
+
+    expect(mockState.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(runWindowsInstaller).not.toHaveBeenCalled()
+    expect(h.updater.getStatus().phase).toBe('failed')
+    expect(h.updater.getStatus().outcome?.message).toContain('resources\\app.asar')
+    expect(h.updater.getStatus().outcome?.message).toContain('scanner.exe (PID 9012)')
+    expect(mockState.quit).not.toHaveBeenCalled()
+
+    // 2. Retry when the lock probe itself fails -> fail open and launch installer.
+    h.updater.restart()
+    await flushMicrotasks()
+
+    expect(runWindowsInstaller).toHaveBeenCalledTimes(1)
+    expect(mockState.quit).toHaveBeenCalledTimes(1)
+  })
+
   it('synchronously reflects consumed confirmation on updates.confirm and updates.cancel without returning stale awaiting_confirmation (#4008)', async () => {
     vi.useFakeTimers()
     try {
@@ -1273,6 +1459,753 @@ describe('Remote update lifecycle & authorization flow (#2786)', () => {
       expect(mockState.hide).toHaveBeenCalledTimes(1)
       expect(win.hide).not.toHaveBeenCalled()
       await flushMicrotasks()
+      expect(mockState.quit).toHaveBeenCalledTimes(1)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true })
+    }
+  })
+
+  it('distinguishes confirmed idle, confirmed busy, and timeout/unavailable in queryUtilityHostBusy (#5951)', async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = new Map<
+        number,
+        (
+          result:
+            { ok: true; items: BusySession[] } | { ok: false; reason: 'timeout' | 'unavailable' },
+        ) => void
+      >()
+      let nextId = 1
+
+      // Non-running host states have no live process and confirm empty.
+      for (const state of ['idle', 'stopped', 'failed'] as const) {
+        const res = await queryUtilityHostBusy<BusySession>({
+          state,
+          timeoutMs: 2_000,
+          nextRequestId: () => nextId++,
+          pending,
+          post: () => true,
+        })
+        expect(res).toEqual({ ok: true, items: [] })
+      }
+
+      // Transitioning host states are unknown/unavailable.
+      for (const state of ['starting', 'waiting', 'stopping'] as const) {
+        const res = await queryUtilityHostBusy<BusySession>({
+          state,
+          timeoutMs: 2_000,
+          nextRequestId: () => nextId++,
+          pending,
+          post: () => true,
+        })
+        expect(res).toEqual({ ok: false, reason: 'unavailable' })
+      }
+
+      // Ready host with timely busy reply returns confirmed items.
+      const busyRes = await queryUtilityHostBusy<BusySession>({
+        state: 'ready',
+        timeoutMs: 2_000,
+        nextRequestId: () => nextId++,
+        pending,
+        post: (requestId) => {
+          queueMicrotask(() => {
+            pending.get(requestId)?.({ ok: true, items: [BUSY_SESSION] })
+            pending.delete(requestId)
+          })
+          return true
+        },
+      })
+      expect(busyRes).toEqual({ ok: true, items: [BUSY_SESSION] })
+
+      // Ready host that fails to post returns unavailable.
+      const postFailRes = await queryUtilityHostBusy<BusySession>({
+        state: 'ready',
+        timeoutMs: 2_000,
+        nextRequestId: () => nextId++,
+        pending,
+        post: () => false,
+      })
+      expect(postFailRes).toEqual({ ok: false, reason: 'unavailable' })
+
+      // Ready host that never answers times out with ok: false instead of empty [].
+      const timeoutPromise = queryUtilityHostBusy<BusySession>({
+        state: 'ready',
+        timeoutMs: 2_000,
+        nextRequestId: () => nextId++,
+        pending,
+        post: () => true,
+      })
+      await vi.advanceTimersByTimeAsync(2_050)
+      expect(await timeoutPromise).toEqual({ ok: false, reason: 'timeout' })
+      expect(pending.size).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('never restarts during wait-until-idle when busy queries time out, and requires consecutive confirmed idle polls (#5951)', async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = new Map<
+        number,
+        (
+          result:
+            { ok: true; items: BusySession[] } | { ok: false; reason: 'timeout' | 'unavailable' },
+        ) => void
+      >()
+      let nextId = 1
+      let sessionMode: 'busy' | 'timeout' | 'idle' = 'busy'
+      let terminalCount: number | null = 0
+      let pollCount = 0
+
+      const h = createHarness({
+        sessions: [BUSY_SESSION],
+        waitableSessions: async () => {
+          pollCount += 1
+          const res = await queryUtilityHostBusy<BusySession>({
+            state: 'ready',
+            timeoutMs: 2_000,
+            nextRequestId: () => nextId++,
+            pending,
+            post: (requestId) => {
+              if (sessionMode === 'timeout') return true
+              const items = sessionMode === 'busy' ? [BUSY_SESSION] : []
+              queueMicrotask(() => {
+                pending.get(requestId)?.({ ok: true, items })
+                pending.delete(requestId)
+              })
+              return true
+            },
+          })
+          return res.ok ? res.items.filter((s) => s.turnStartedAt !== null).length : null
+        },
+        busyTerminals: async () => terminalCount,
+      })
+      await makeUpdateReady(h.updater)
+
+      // Enter wait-until-idle via normal confirmation flow while session is running.
+      await h.admin.answer(DEVICE_A, 'updates.restart', undefined)
+      await flushMicrotasks()
+      const requestId = h.updater.getStatus().confirmation!.requestId
+      await h.admin.answer(DEVICE_A, 'updates.confirm', { requestId, action: 'whenIdle' })
+      await flushMicrotasks()
+      expect(h.updater.getStatus().phase).toBe('waiting_for_idle')
+      expect(h.updater.getStatus().restartWhenIdle).toEqual({ sessions: 1 })
+
+      // 1. Normal busy response blocks restart.
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(pollCount).toBeGreaterThanOrEqual(2)
+      expect(h.shutDown).not.toHaveBeenCalled()
+      expect(mockState.autoUpdater!.quitAndInstall).not.toHaveBeenCalled()
+
+      // 2. Three consecutive busy-query timeouts (2000ms timeout + 3000ms poll interval each)
+      // must be treated as unknown, preserve known busy count, and never trigger restart.
+      sessionMode = 'timeout'
+      const pollsBeforeTimeouts = pollCount
+      await vi.advanceTimersByTimeAsync(16_000)
+      expect(pollCount).toBeGreaterThanOrEqual(pollsBeforeTimeouts + 2)
+      expect(h.shutDown).not.toHaveBeenCalled()
+      expect(mockState.autoUpdater!.quitAndInstall).not.toHaveBeenCalled()
+      expect(h.updater.getStatus().phase).toBe('waiting_for_idle')
+      expect(h.updater.getStatus().restartWhenIdle).toEqual({ sessions: 1 })
+
+      // 3. One confirmed idle poll followed by a terminal timeout resets consecutive idle count.
+      sessionMode = 'idle'
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(h.shutDown).not.toHaveBeenCalled()
+
+      terminalCount = null
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(h.shutDown).not.toHaveBeenCalled()
+
+      // 4. First confirmed idle poll after timeout is still only 1/2 consecutive idle polls.
+      terminalCount = 0
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(h.shutDown).not.toHaveBeenCalled()
+
+      // 5. Second consecutive confirmed idle poll commits restart cleanly.
+      await vi.advanceTimersByTimeAsync(3_100)
+      await flushMicrotasks()
+      expect(h.shutDown).toHaveBeenCalledTimes(1)
+      expect(mockState.autoUpdater!.quitAndInstall).toHaveBeenCalledWith(true, true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('writes update-handoff.json on Windows installer launch and pending autoInstallOnAppQuit, but not on UAC cancel (#6239)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-remote-update-handoff-'))
+    const fixedNow = 1_800_000_000_000
+    try {
+      // 1. UAC cancellation must NOT write a handoff marker.
+      const cancelledH = createHarness({
+        platform: 'win32',
+        confirmQuitWhileRunning: false,
+        userDataDir: dir,
+        now: () => fixedNow,
+        runWindowsInstaller: async () => ({
+          kind: 'cancelled',
+          code: 'host_confirmation_cancelled',
+          exitCode: 1223,
+          message: 'cancelled',
+        }),
+      })
+      await makeUpdateReady(cancelledH.updater)
+      mockState.autoUpdater!.installerPath =
+        'C:\\Users\\me\\AppData\\Local\\kettu-updater\\pending\\Kettu-0.1.29-x64-setup.exe'
+      await cancelledH.admin.answer(DEVICE_A, 'updates.restart', undefined)
+      await flushMicrotasks()
+      expect(await readUpdateHandoff(dir)).toBeNull()
+
+      // 2. Successful direct Windows installer launch records PID, installerName, and target version.
+      const launchedH = createHarness({
+        platform: 'win32',
+        confirmQuitWhileRunning: false,
+        userDataDir: dir,
+        now: () => fixedNow,
+        runWindowsInstaller: async () => ({ kind: 'launched', elevated: false, pid: 4242 }),
+      })
+      await makeUpdateReady(launchedH.updater)
+      mockState.autoUpdater!.installerPath =
+        'C:\\Users\\me\\AppData\\Local\\kettu-updater\\pending\\Kettu-0.1.29-x64-setup.exe'
+      await launchedH.admin.answer(DEVICE_A, 'updates.restart', undefined)
+      await flushMicrotasks()
+
+      expect(await readUpdateHandoff(dir)).toEqual({
+        fromVersion: '0.1.28',
+        toVersion: '0.1.29',
+        startedAt: fixedNow,
+        installerPid: 4242,
+        installerName: 'Kettu-0.1.29-x64-setup.exe',
+        relaunchAfterInstall: true,
+      })
+
+      // 3. Normal quit with autoInstallOnAppQuit enabled records handoff without force-run.
+      const quitDir = await mkdtemp(join(tmpdir(), 'kettu-quit-handoff-'))
+      try {
+        const quitH = createHarness({
+          platform: 'win32',
+          confirmQuitWhileRunning: false,
+          userDataDir: quitDir,
+          now: () => fixedNow + 1000,
+        })
+        await makeUpdateReady(quitH.updater)
+        mockState.autoUpdater!.autoInstallOnAppQuit = true
+        mockState.autoUpdater!.installerPath =
+          'C:\\Users\\me\\AppData\\Local\\kettu-updater\\pending\\Kettu-0.1.29-x64-setup.exe'
+        quitH.updater.recordPendingQuitInstall()
+        expect(await readUpdateHandoff(quitDir)).toEqual({
+          fromVersion: '0.1.28',
+          toVersion: '0.1.29',
+          startedAt: fixedNow + 1000,
+          installerPid: null,
+          installerName: 'Kettu-0.1.29-x64-setup.exe',
+          relaunchAfterInstall: false,
+        })
+      } finally {
+        await rm(quitDir, { recursive: true, force: true })
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('tracks status.channel, checks automatically on stable -> beta switch, and never downgrades on beta -> stable', async () => {
+    let currentSettings = makeSettings()
+    const updater = new Updater({
+      appState: makeAppState(),
+      settings: () => currentSettings,
+      requestRestart: () => false,
+      waitableSessions: async () => 0,
+      requestMove: () => false,
+    })
+
+    expect(updater.getStatus().channel).toBe('stable')
+
+    // Switching stable -> beta updates status.channel and triggers a check immediately.
+    currentSettings = {
+      ...currentSettings,
+      updates: { ...currentSettings.updates, channel: 'beta' },
+    }
+    updater.settingsChanged(currentSettings, new Set(['updates']))
+    await vi.waitFor(() => {
+      expect(mockState.autoUpdater!.checkForUpdates).toHaveBeenCalledTimes(1)
+    })
+
+    expect(updater.getStatus().channel).toBe('beta')
+    expect(mockState.autoUpdater).not.toBeNull()
+    expect(mockState.autoUpdater!.allowDowngrade).toBe(false)
+
+    // Switching beta -> stable updates status.channel without triggering a downgrade check.
+    currentSettings = {
+      ...currentSettings,
+      updates: { ...currentSettings.updates, channel: 'stable' },
+    }
+    updater.settingsChanged(currentSettings, new Set(['updates']))
+    await flushMicrotasks()
+
+    expect(updater.getStatus().channel).toBe('stable')
+    expect(mockState.autoUpdater!.allowDowngrade).toBe(false)
+    expect(mockState.autoUpdater!.checkForUpdates).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears available beta update without auto-downloading it when switching beta -> stable (#6492)', async () => {
+    const cacheDir = await mkdtemp(join(tmpdir(), 'kettu-updater-cache-'))
+    const userDataDir = await mkdtemp(join(tmpdir(), 'kettu-updater-data-'))
+    try {
+      let currentSettings: SettingsFile = {
+        ...makeSettings(),
+        updates: { ...DEFAULT_SETTINGS.updates, channel: 'beta', automatic: 'notify' },
+      }
+      const updater = new Updater({
+        appState: makeAppState(),
+        settings: () => currentSettings,
+        platform: 'win32',
+        userDataDir,
+        cacheDir,
+        requestRestart: () => true,
+        waitableSessions: async () => 0,
+        requestMove: () => false,
+      })
+
+      mockState.autoUpdater!.checkForUpdates.mockImplementationOnce(async () => {
+        mockState.autoUpdater!.emit('update-available', {
+          version: '0.1.78',
+          files: [],
+          releaseNotes: null,
+        })
+        return { isUpdateAvailable: true, updateInfo: { version: '0.1.78', files: [] } }
+      })
+      await updater.check()
+      expect(updater.getStatus().state).toEqual({
+        kind: 'available',
+        version: '0.1.78',
+        mode: 'install',
+      })
+
+      mockState.autoUpdater!.checkForUpdates.mockImplementationOnce(async () => {
+        mockState.autoUpdater!.emit('update-not-available', { version: '0.1.28' })
+        return { isUpdateAvailable: false, updateInfo: { version: '0.1.28', files: [] } }
+      })
+      currentSettings = {
+        ...currentSettings,
+        updates: { ...currentSettings.updates, channel: 'stable', automatic: 'download' },
+      }
+      updater.settingsChanged(currentSettings, new Set(['updates']))
+
+      expect(updater.getStatus().state.kind).toBe('idle')
+      expect(mockState.autoUpdater!.downloadUpdate).not.toHaveBeenCalled()
+      await vi.waitFor(() => {
+        expect(mockState.autoUpdater!.checkForUpdates).toHaveBeenCalledTimes(2)
+      })
+      expect(updater.getStatus().state.kind).toBe('idle')
+      expect(mockState.autoUpdater!.autoInstallOnAppQuit).toBe(false)
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true })
+      await rm(userDataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('cancels an in-flight beta download and discards late update-downloaded events on beta -> stable (#6492)', async () => {
+    const cacheDir = await mkdtemp(join(tmpdir(), 'kettu-updater-cache-'))
+    const userDataDir = await mkdtemp(join(tmpdir(), 'kettu-updater-data-'))
+    try {
+      const restartSpy = vi.fn(() => true)
+      let currentSettings: SettingsFile = {
+        ...makeSettings(),
+        updates: { ...DEFAULT_SETTINGS.updates, channel: 'beta', automatic: 'notify' },
+      }
+      const updater = new Updater({
+        appState: makeAppState(),
+        settings: () => currentSettings,
+        platform: 'win32',
+        userDataDir,
+        cacheDir,
+        requestRestart: restartSpy,
+        waitableSessions: async () => 0,
+        requestMove: () => false,
+      })
+
+      mockState.autoUpdater!.checkForUpdates.mockImplementationOnce(async () => {
+        mockState.autoUpdater!.emit('update-available', {
+          version: '0.1.78',
+          files: [],
+          releaseNotes: null,
+        })
+        return { isUpdateAvailable: true, updateInfo: { version: '0.1.78', files: [] } }
+      })
+      await updater.check()
+
+      let observedCancelToken: FakeCancellationToken | undefined
+      mockState.autoUpdater!.downloadUpdate.mockImplementationOnce(
+        (token?: FakeCancellationToken) =>
+          new Promise<string[]>((_resolve, reject) => {
+            observedCancelToken = token
+            token?.once('cancel', () => reject(new Error('cancelled')))
+          }),
+      )
+      const dlPromise = updater.download()
+      await vi.waitFor(() => {
+        expect(updater.getStatus().state.kind).toBe('downloading')
+        expect(observedCancelToken).toBeDefined()
+      })
+
+      mockState.autoUpdater!.checkForUpdates.mockImplementationOnce(async () => {
+        mockState.autoUpdater!.emit('update-not-available', { version: '0.1.28' })
+        return { isUpdateAvailable: false, updateInfo: { version: '0.1.28', files: [] } }
+      })
+      currentSettings = {
+        ...currentSettings,
+        updates: { ...currentSettings.updates, channel: 'stable', automatic: 'download' },
+      }
+      updater.settingsChanged(currentSettings, new Set(['updates']))
+
+      expect(observedCancelToken!.cancelled).toBe(true)
+      expect(updater.getStatus().state.kind).toBe('idle')
+      // Even if a late update-downloaded event races in from the cancelled beta download, ignore it.
+      mockState.autoUpdater!.emit('update-downloaded', { version: '0.1.78', releaseNotes: null })
+      expect(updater.getStatus().state.kind).toBe('idle')
+      expect(restartSpy).not.toHaveBeenCalled()
+      expect(mockState.autoUpdater!.autoInstallOnAppQuit).toBe(false)
+      await dlPromise
+      await vi.waitFor(() => {
+        expect(mockState.autoUpdater!.checkForUpdates).toHaveBeenCalledTimes(2)
+      })
+      expect(updater.getStatus().state.kind).toBe('idle')
+      expect(mockState.autoUpdater!.autoInstallOnAppQuit).toBe(false)
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true })
+      await rm(userDataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('clears staged beta ready package, disables autoInstallOnAppQuit, and exits ready on beta -> stable (#6492)', async () => {
+    const cacheDir = await mkdtemp(join(tmpdir(), 'kettu-updater-cache-'))
+    const userDataDir = await mkdtemp(join(tmpdir(), 'kettu-updater-data-'))
+    try {
+      const pendingDir = join(cacheDir, 'pending')
+      await mkdir(pendingDir, { recursive: true })
+      await writeFile(
+        join(pendingDir, 'update-info.json'),
+        '{"fileName":"Kettu-0.1.78-x64-setup.exe"}',
+      )
+      const clearHelper = vi.fn(async () => {})
+      mockState.autoUpdater!.downloadedUpdateHelper = {
+        file: join(pendingDir, 'Kettu-0.1.78-x64-setup.exe'),
+        clear: clearHelper,
+      }
+
+      let currentSettings: SettingsFile = {
+        ...makeSettings(),
+        updates: { ...DEFAULT_SETTINGS.updates, channel: 'beta', automatic: 'download' },
+      }
+      const updater = new Updater({
+        appState: makeAppState(),
+        settings: () => currentSettings,
+        platform: 'win32',
+        userDataDir,
+        cacheDir,
+        requestRestart: () => true,
+        waitableSessions: async () => 0,
+        requestMove: () => false,
+      })
+      mockState.autoUpdater!.checkForUpdates.mockImplementationOnce(async () => {
+        mockState.autoUpdater!.emit('update-available', {
+          version: '0.1.78',
+          files: [],
+          releaseNotes: null,
+        })
+        return { isUpdateAvailable: true, updateInfo: { version: '0.1.78', files: [] } }
+      })
+      mockState.autoUpdater!.downloadUpdate.mockImplementationOnce(async () => {
+        mockState.autoUpdater!.emit('update-downloaded', {
+          version: '0.1.78',
+          releaseNotes: null,
+        })
+        return []
+      })
+      await updater.check()
+      await vi.waitFor(() => {
+        expect(updater.getStatus().state.kind).toBe('ready')
+      })
+      await flushMicrotasks()
+      expect(mockState.autoUpdater!.autoInstallOnAppQuit).toBe(true)
+
+      mockState.autoUpdater!.checkForUpdates.mockImplementationOnce(async () => {
+        mockState.autoUpdater!.emit('update-not-available', { version: '0.1.28' })
+        return { isUpdateAvailable: false, updateInfo: { version: '0.1.28', files: [] } }
+      })
+      currentSettings = {
+        ...currentSettings,
+        updates: { ...currentSettings.updates, channel: 'stable', automatic: 'download' },
+      }
+      updater.settingsChanged(currentSettings, new Set(['updates']))
+
+      expect(updater.getStatus().state.kind).toBe('idle')
+      expect(mockState.autoUpdater!.autoInstallOnAppQuit).toBe(false)
+      await vi.waitFor(() => {
+        expect(clearHelper).toHaveBeenCalledTimes(1)
+        expect(mockState.autoUpdater!.checkForUpdates).toHaveBeenCalledTimes(2)
+      })
+      await expect(stat(pendingDir)).rejects.toThrow()
+      expect(updater.getStatus().state.kind).toBe('idle')
+      expect(mockState.autoUpdater!.autoInstallOnAppQuit).toBe(false)
+      updater.recordPendingQuitInstall()
+      expect(await readUpdateHandoff(userDataDir)).toBeNull()
+
+      // Pure state transition check: channel-reset and not-available(clearReady: true) exit ready.
+      const readyState = { kind: 'ready' as const, version: '0.1.78' }
+      const ctx = {
+        mode: 'install' as const,
+        autoDownload: true,
+        lastCheckedAt: null,
+        lastAvailable: null,
+      }
+      expect(nextState(readyState, { type: 'not-available', at: 100 }, ctx)).toEqual(readyState)
+      expect(
+        nextState(readyState, { type: 'not-available', at: 100, clearReady: true }, ctx),
+      ).toEqual({ kind: 'idle', checkedAt: 100 })
+      expect(nextState(readyState, { type: 'channel-reset', checkedAt: null }, ctx)).toEqual({
+        kind: 'idle',
+        checkedAt: null,
+      })
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true })
+      await rm(userDataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rolls back acceptedPhase on macOS readOnly beginDownload when requestMove returns false (#6474)', async () => {
+    const requestMove = vi.fn<() => boolean | undefined>(() => false)
+    const updater = new Updater({
+      appState: makeAppState(),
+      settings: () => makeSettings(),
+      platform: 'darwin',
+      checkBundleWritable: async () => {
+        const err = Object.assign(new Error('read-only file system'), { code: 'EROFS' })
+        throw err
+      },
+      requestRestart: () => false,
+      waitableSessions: async () => 0,
+      requestMove,
+    })
+
+    await vi.waitFor(() => {
+      expect(updater.getStatus().readOnly).toBe(true)
+    })
+
+    mockState.autoUpdater!.checkForUpdates.mockImplementationOnce(async () => {
+      mockState.autoUpdater!.emit('update-available', {
+        version: '0.1.29',
+        files: [],
+        releaseNotes: null,
+      })
+      return { isUpdateAvailable: true, updateInfo: { version: '0.1.29', files: [] } }
+    })
+    await updater.check()
+    expect(updater.getStatus().state.kind).toBe('available')
+
+    // First attempt rejected by QuitFlow (another quit/move in progress): must not stick in accepted.
+    await updater.download()
+    expect(requestMove).toHaveBeenCalledTimes(1)
+    expect(updater.getStatus().phase).toBe('failed')
+    expect(updater.getStatus().outcome?.code).toBe('move_failed')
+    expect(updater.getStatus().state.kind).toBe('available')
+
+    // Subsequent attempt once QuitFlow is idle succeeds and enters accepted phase cleanly.
+    requestMove.mockReturnValueOnce(true)
+    await updater.download()
+    expect(requestMove).toHaveBeenCalledTimes(2)
+    expect(updater.getStatus().phase).toBe('accepted')
+    expect(updater.getStatus().outcome).toBeNull()
+  })
+
+  it('escalates Cmd+Q / before-quit during renderer confirmClose instead of swallowing it (#6473)', async () => {
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+    try {
+      const win = makeFakeWindow()
+      mockState.currentWindow = win
+      mockState.allWindows = [win]
+      mockState.appWindows = [win]
+
+      const shutDown = vi.fn(async () => {})
+      const quit = new QuitFlow({
+        settings: () => makeSettings({ confirmQuitWhileRunning: false }),
+        busySessions: async () => [],
+        busyTerminals: async () => [],
+        clearUpdateResume: async () => {},
+        shutDown,
+        installUpdate: async () => {},
+        moveApp: async () => false,
+        restartWhenIdle: () => {},
+      })
+
+      quit.watchWindow(win as never)
+      quit.setUnsaved(win.webContents as never, [{ projectPath: '/work', path: '/work/notes.md' }])
+
+      // Closing the window with unsaved edits opens the renderer confirmClose dialog.
+      const closeEvent = { preventDefault: vi.fn() }
+      win.emit('close', closeEvent)
+      expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
+      await flushMicrotasks()
+
+      const closePrompt = mockState.sendEvent.mock.calls.find(
+        ([, channel]) => channel === 'app:confirm-quit',
+      )?.[2] as { id: number; reason: string } | undefined
+      expect(closePrompt?.reason).toBe('close')
+
+      // Triggering Cmd+Q (before-quit) while confirmClose is open must dismiss the close prompt
+      // and escalate straight to an app-wide quit prompt without closing the window prematurely.
+      const beforeQuitEvent = { preventDefault: vi.fn() }
+      mockState.appEmitter!.emit('before-quit', beforeQuitEvent)
+      expect(beforeQuitEvent.preventDefault).toHaveBeenCalledTimes(1)
+      await flushMicrotasks()
+
+      expect(mockState.sendEvent).toHaveBeenCalledWith(
+        win.webContents,
+        'app:confirm-quit-resolved',
+        closePrompt!.id,
+      )
+      expect(win.close).not.toHaveBeenCalled()
+
+      const quitPrompt = mockState.sendEvent.mock.calls.findLast(
+        ([, channel]) => channel === 'app:confirm-quit',
+      )?.[2] as { id: number; reason: string; unsaved: { path: string }[] } | undefined
+      expect(quitPrompt).toMatchObject({
+        reason: 'quit',
+        unsaved: [{ projectPath: '/work', path: '/work/notes.md' }],
+      })
+
+      quit.respond(quitPrompt!.id, true)
+      await flushMicrotasks()
+      expect(shutDown).toHaveBeenCalledTimes(1)
+      expect(mockState.quit).toHaveBeenCalledTimes(1)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true })
+    }
+  })
+
+  it('queues tray quit during native confirmClose and runs quit once the native dialog settles (#6473)', async () => {
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+    try {
+      const win = makeFakeWindow()
+      mockState.currentWindow = win
+      mockState.allWindows = [win]
+      mockState.appWindows = [win]
+
+      let resolveNativeClose!: (res: { response: number }) => void
+      mockState.showMessageBox.mockImplementationOnce(
+        () =>
+          new Promise<{ response: number }>((resolve) => {
+            resolveNativeClose = resolve
+          }),
+      )
+
+      const shutDown = vi.fn(async () => {})
+      const quit = new QuitFlow({
+        settings: () => makeSettings({ confirmQuitWhileRunning: false }),
+        busySessions: async () => [],
+        busyTerminals: async () => [],
+        clearUpdateResume: async () => {},
+        shutDown,
+        installUpdate: async () => {},
+        moveApp: async () => false,
+        restartWhenIdle: () => {},
+      })
+
+      quit.watchWindow(win as never)
+      quit.setUnsaved(win.webContents as never, [{ projectPath: '/work', path: '/work/draft.md' }])
+
+      const closeEvent = { preventDefault: vi.fn() }
+      win.emit('close', closeEvent)
+      await flushMicrotasks()
+
+      const closePrompt = mockState.sendEvent.mock.calls.find(
+        ([, channel]) => channel === 'app:confirm-quit',
+      )?.[2] as { id: number } | undefined
+      // Fall back to a native dialog (cannot be dismissed programmatically).
+      quit.unhandled(closePrompt!.id, win.webContents as never)
+      await flushMicrotasks()
+      expect(mockState.showMessageBox).toHaveBeenCalledTimes(1)
+
+      // Tray quit arrives while the native close dialog is still open -> queued, not dropped.
+      expect(quit.request('quit')).toBe(true)
+      // Duplicate quit while already queued returns false.
+      expect(quit.request('quit')).toBe(false)
+
+      // User confirms closing the window without saving -> window closes and queued quit completes
+      // without asking a second time about the already-closed window's unsaved edits.
+      resolveNativeClose({ response: 1 })
+      await flushMicrotasks()
+
+      expect(win.close).toHaveBeenCalledTimes(1)
+      expect(shutDown).toHaveBeenCalledTimes(1)
+      expect(mockState.quit).toHaveBeenCalledTimes(1)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true })
+    }
+  })
+
+  it('still runs queued quit and preserves unsaved edits when native confirmClose is cancelled (#6473)', async () => {
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+    try {
+      const win = makeFakeWindow()
+      mockState.currentWindow = win
+      mockState.allWindows = [win]
+      mockState.appWindows = [win]
+
+      let resolveNativeClose!: (res: { response: number }) => void
+      mockState.showMessageBox.mockImplementationOnce(
+        () =>
+          new Promise<{ response: number }>((resolve) => {
+            resolveNativeClose = resolve
+          }),
+      )
+
+      const shutDown = vi.fn(async () => {})
+      const quit = new QuitFlow({
+        settings: () => makeSettings({ confirmQuitWhileRunning: false }),
+        busySessions: async () => [],
+        busyTerminals: async () => [],
+        clearUpdateResume: async () => {},
+        shutDown,
+        installUpdate: async () => {},
+        moveApp: async () => false,
+        restartWhenIdle: () => {},
+      })
+
+      quit.watchWindow(win as never)
+      quit.setUnsaved(win.webContents as never, [{ projectPath: '/work', path: '/work/keep.md' }])
+
+      win.emit('close', { preventDefault: vi.fn() })
+      await flushMicrotasks()
+      const closePrompt = mockState.sendEvent.mock.calls.find(
+        ([, channel]) => channel === 'app:confirm-quit',
+      )?.[2] as { id: number } | undefined
+      quit.unhandled(closePrompt!.id, win.webContents as never)
+      await flushMicrotasks()
+
+      expect(quit.request('quit')).toBe(true)
+
+      // User cancels the single-window close dialog -> window stays open and queued quit still asks.
+      resolveNativeClose({ response: 0 })
+      await flushMicrotasks()
+
+      expect(win.close).not.toHaveBeenCalled()
+      const quitPrompt = mockState.sendEvent.mock.calls.findLast(
+        ([, channel]) => channel === 'app:confirm-quit',
+      )?.[2] as { id: number; reason: string; unsaved: { path: string }[] } | undefined
+      expect(quitPrompt).toMatchObject({
+        reason: 'quit',
+        unsaved: [{ projectPath: '/work', path: '/work/keep.md' }],
+      })
+
+      quit.respond(quitPrompt!.id, true)
+      await flushMicrotasks()
+      expect(shutDown).toHaveBeenCalledTimes(1)
       expect(mockState.quit).toHaveBeenCalledTimes(1)
     } finally {
       Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true })

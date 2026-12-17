@@ -4,7 +4,7 @@ import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import type { Project } from '@shared/agent-host'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { useSessionsStore, type SidebarTabStop } from '@renderer/stores/sessions'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { RUNNING_GROUP, useViewStore } from '@renderer/stores/view'
 import {
@@ -18,6 +18,7 @@ import { showsHostAcrossHosts } from './host-pill-model'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
 import { SessionRow } from './session-row'
+import { useIsGroupTabStop } from './tab-stop-store'
 import { TaskRow } from './task-row'
 
 /**
@@ -27,19 +28,18 @@ import { TaskRow } from './task-row'
  */
 export function RunningGroup({
   projects,
-  stop,
   hosts = null,
   away = [],
   onToggle,
 }: {
   projects: readonly Project[]
-  stop: SidebarTabStop | null
   hosts?: readonly (string | null)[] | null
   away?: readonly string[]
   onToggle: (key: string) => void
 }) {
   const { t } = useTranslation('sidebar')
   const open = useViewStore((s) => !s.collapsedProjects[RUNNING_GROUP])
+  const groupStop = useIsGroupTabStop(RUNNING_GROUP)
   const byId = useSessionsStore((s) => s.byId)
   const tasks = useTasksStore((s) => s.summaries)
   const taskHosts = useTasksStore((s) => s.hosts)
@@ -53,7 +53,6 @@ export function RunningGroup({
 
   const showHost = showsHostAcrossHosts(hosts)
   const toggle = () => onToggle(RUNNING_GROUP)
-  const tabStopId = stop?.kind === 'session' && stop.inRunning ? stop.id : null
 
   return (
     <section
@@ -65,7 +64,7 @@ export function RunningGroup({
         type="button"
         data-sidebar-row=""
         data-sidebar-group={RUNNING_GROUP}
-        tabIndex={stop?.kind === 'group' && stop.key === RUNNING_GROUP ? 0 : -1}
+        tabIndex={groupStop ? 0 : -1}
         aria-expanded={open}
         onClick={toggle}
         onKeyDown={(event) => {
@@ -86,19 +85,9 @@ export function RunningGroup({
             <AnimatePresence initial={false}>
               {items.map((item) =>
                 item.kind === 'task' ? (
-                  <RunningTaskItem
-                    key={`task:${item.id}`}
-                    item={item}
-                    tabStopId={tabStopId}
-                    showHost={showHost}
-                  />
+                  <RunningTaskItem key={`task:${item.id}`} item={item} showHost={showHost} />
                 ) : (
-                  <RunningSessionItem
-                    key={item.id}
-                    item={item}
-                    tabStopId={tabStopId}
-                    showHost={showHost}
-                  />
+                  <RunningSessionItem key={item.id} item={item} showHost={showHost} />
                 ),
               )}
             </AnimatePresence>
@@ -112,11 +101,9 @@ export function RunningGroup({
 
 function RunningSessionItem({
   item,
-  tabStopId,
   showHost,
 }: {
   item: ActivitySession
-  tabStopId: string | null
   showHost: boolean
 }) {
   const { t } = useTranslation('sidebar')
@@ -127,16 +114,14 @@ function RunningSessionItem({
     showHost,
     separator: t('activity.separator'),
   })
-  return <SessionRow node={item.node} tabStopId={tabStopId} context={context} />
+  return <SessionRow node={item.node} tabStopInRunning context={context} />
 }
 
 function RunningTaskItem({
   item,
-  tabStopId,
   showHost,
 }: {
   item: ActivityTask
-  tabStopId: string | null
   showHost: boolean
 }) {
   const { t } = useTranslation('sidebar')
@@ -147,5 +132,5 @@ function RunningTaskItem({
     showHost,
     separator: t('activity.separator'),
   })
-  return <TaskRow task={item.task} tabStopId={tabStopId} context={context} flat />
+  return <TaskRow task={item.task} tabStopInRunning context={context} flat />
 }

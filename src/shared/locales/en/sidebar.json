@@ -34,7 +34,11 @@
     "customize": "Customize sidebar…",
     "more": "More",
     "moreAria": "More hidden pages",
-    "hiddenMeta": "Hidden"
+    "hiddenMeta": "Hidden",
+    "marketplaceAttention_one": "1 Marketplace item needs review",
+    "marketplaceAttention_other": "{{count}} Marketplace items need review",
+    "marketplaceUpdates_one": "1 extension update available",
+    "marketplaceUpdates_other": "{{count}} extension updates available"
   },
   "search": {
     "placeholder": "Search sessions, Bots, tasks and more",
@@ -68,6 +72,8 @@
       "newSession": "New session",
       "newBot": "New Bot",
       "newWorkflow": "New workflow",
+      "manageRoles": "Manage roles",
+      "newRole": "New role",
       "openProject": "Open project…",
       "openOverview": "Open Overview",
       "openUsage": "Open Usage",
@@ -75,6 +81,7 @@
       "openArtifacts": "Open Artifacts",
       "openRoutines": "Open Routines",
       "openMarketplace": "Open Marketplace",
+      "openRemoteDesktop": "Open Remote Desktop",
       "openSettings": "Open Settings",
       "showShortcuts": "Show keyboard shortcuts",
       "toggleSidebar": "Toggle sidebar",
@@ -658,15 +665,6 @@
     "noticesName": "Notices: {{list}}",
     "listSeparator": ", "
   },
-  "signInEnds": {
-    "inDays_one": "{{name}} sign-in ends in {{count}} day",
-    "inDays_other": "{{name}} sign-in ends in {{count}} days",
-    "anyDay": "{{name}} sign-in may end any day now",
-    "ended": "{{name}} sign-in probably ended",
-    "detail": "The sign-in ends by {{latest}}, as early as {{earliest}}. Signing in again renews it.",
-    "endedDetail": "The sign-in was due to end by {{latest}}, so it has probably ended. Sign in again to keep using it.",
-    "signIn": "Sign in again"
-  },
   "countdown": {
     "minutes": "{{count}}m",
     "hours": "{{count}}h",
@@ -679,7 +677,12 @@
   },
   "pinned": {
     "label": "Pinned",
-    "sortLabel": "Sort pinned items"
+    "sortLabel": "Sort pinned items",
+    "placementLabel": "Pinned items",
+    "placement": {
+      "byHost": "By computer",
+      "global": "Global top"
+    }
   },
   "sort": {
     "pin": "Pin order",

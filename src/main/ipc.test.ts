@@ -41,6 +41,7 @@ vi.mock('@electron-toolkit/utils', () => ({ is: { dev: true } }))
 vi.stubEnv('ELECTRON_RENDERER_URL', 'http://localhost:5173')
 
 const {
+  absolutePath,
   browserDevToolsMode,
   browserFindOptions,
   browserFindText,
@@ -50,7 +51,9 @@ const {
   isValidBrowserSessionId,
   mayUse,
   notificationSoundPresetArg,
+  optionalNotificationSoundScenarioArg,
   openSessionBrowserLink,
+  openSshConfigFile,
   registerTrayIpc,
   registerWindowReloadIpc,
   whenSettled,
@@ -374,6 +377,7 @@ describe('mayUse', () => {
     for (const channel of [
       'settings:update',
       'shell:open-file',
+      'editors:open-default',
       'terminal-host:connect',
       'host-sessions:connect',
       'hosts:status',
@@ -589,6 +593,8 @@ describe('browser find and DevTools IPC validation', () => {
     windows.set(contents, dtWindow)
     expect(mayUse(eventFrom(contents), 'settings:get')).toBe(false)
     expect(mayUse(eventFrom(contents), 'browser:set-devtools')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'browser:freeze-devtools')).toBe(false)
+    expect(mayUse(eventFrom(contents), 'browser:thaw-devtools')).toBe(false)
     expect(mayUse(eventFrom(contents), 'window:color-mode')).toBe(false)
     expect(mayUse(eventFrom(contents), 'app:quit-shortcut')).toBe(false)
   })
@@ -619,6 +625,19 @@ describe('notificationSoundPresetArg', () => {
     }
     for (const bad of [undefined, null, '', 'Glass', '../glass.wav', 'beep', 42, {}]) {
       expect(() => notificationSoundPresetArg(bad)).toThrow()
+    }
+  })
+})
+
+describe('optionalNotificationSoundScenarioArg', () => {
+  it('accepts null/undefined and valid scenarios, rejecting arbitrary values', () => {
+    expect(optionalNotificationSoundScenarioArg(null)).toBeUndefined()
+    expect(optionalNotificationSoundScenarioArg(undefined)).toBeUndefined()
+    for (const scenario of ['approval', 'turnEnded', 'bot', 'subtask', 'error'] as const) {
+      expect(optionalNotificationSoundScenarioArg(scenario)).toBe(scenario)
+    }
+    for (const bad of ['', 'Approval', '../approval', 'other', 42, {}]) {
+      expect(() => optionalNotificationSoundScenarioArg(bad)).toThrow()
     }
   })
 })
@@ -758,6 +777,106 @@ describe('openSessionBrowserLink', () => {
       )
     } finally {
       await rm(userData, { recursive: true, force: true })
+    }
+  })
+
+  it('normalizes Windows URL-style drive paths in absolutePath for Show in Explorer while keeping POSIX untouched', () => {
+    expect(absolutePath('/C:/Users/Administrator/.gemini/rules/AGENTS.md', 'win32')).toBe(
+      'C:\\Users\\Administrator\\.gemini\\rules\\AGENTS.md',
+    )
+    expect(absolutePath('/c%3A/Users/Administrator/My%20Docs/notes.md', 'win32')).toBe(
+      'C:\\Users\\Administrator\\My Docs\\notes.md',
+    )
+    expect(absolutePath('/C:/literal/posix.md', 'darwin')).toBe('/C:/literal/posix.md')
+    expect(absolutePath('/C:/literal/linux.md', 'linux')).toBe('/C:/literal/linux.md')
+    expect(() => absolutePath('/C:/Users/Administrator/bad%00.md', 'win32')).toThrow(/NUL/i)
+    expect(() => absolutePath('relative\\file.md', 'win32')).toThrow(/absolute/i)
+  })
+})
+
+describe('openSshConfigFile', () => {
+  it('routes ssh-vault:open-config through openLocalFile and refuses executables, .app bundles, symlinks to executables, and UNC paths without showItemInFolder fallback', async () => {
+    const { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } =
+      await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-ssh-open-cfg-'))
+    try {
+      const configFile = join(dir, 'config')
+      const execScript = join(dir, 'run.sh')
+      const execBitFile = join(dir, 'config-exec')
+      const appBundle = join(dir, 'Calculator.app')
+      const symlinkToExec = join(dir, 'config-link')
+      await writeFile(configFile, 'Host demo\n  HostName 127.0.0.1\n', {
+        encoding: 'utf8',
+        mode: 0o644,
+      })
+      await writeFile(execScript, '#!/bin/sh\necho pwn\n', { encoding: 'utf8', mode: 0o755 })
+      await writeFile(execBitFile, 'Host x\n', { encoding: 'utf8', mode: 0o755 })
+      await chmod(execScript, 0o755)
+      await chmod(execBitFile, 0o755)
+      await mkdir(appBundle)
+      await symlink(execScript, symlinkToExec)
+
+      const openPath = vi.fn(async () => '')
+      const showItemInFolder = vi.fn()
+
+      // Valid non-executable config opens via openLocalFile -> openPath.
+      await openSshConfigFile({ configFileFor: async () => configFile }, 'srv-ok', {
+        openPath,
+        showItemInFolder,
+      })
+      expect(openPath).toHaveBeenCalledTimes(1)
+      expect(openPath).toHaveBeenCalledWith(await realpath(configFile))
+      expect(showItemInFolder).not.toHaveBeenCalled()
+
+      // Only when openLocalFile security checks pass and the OS has no default app does
+      // showItemInFolder reveal the verified file.
+      openPath.mockResolvedValueOnce('No application set')
+      await openSshConfigFile({ configFileFor: async () => configFile }, 'srv-ok', {
+        openPath,
+        showItemInFolder,
+      })
+      expect(showItemInFolder).toHaveBeenCalledTimes(1)
+      expect(showItemInFolder).toHaveBeenCalledWith(await realpath(configFile))
+
+      openPath.mockClear()
+      showItemInFolder.mockClear()
+
+      // Security rejections from openLocalFile or configFileFor must never invoke openPath
+      // or fall back to showItemInFolder.
+      const blockedTargets = [
+        execScript,
+        ...(process.platform === 'win32' ? [] : [execBitFile]),
+        appBundle,
+        symlinkToExec,
+        '\\\\attacker\\share\\payload.exe',
+      ]
+      for (const bad of blockedTargets) {
+        await expect(
+          openSshConfigFile({ configFileFor: async () => bad }, 'srv-bad', {
+            openPath,
+            showItemInFolder,
+          }),
+        ).rejects.toThrow()
+      }
+      await expect(
+        openSshConfigFile(
+          {
+            configFileFor: async () => {
+              throw new Error('Refused to open untrusted SSH config file.')
+            },
+          },
+          'srv-poison',
+          { openPath, showItemInFolder },
+        ),
+      ).rejects.toThrow(/untrusted SSH config/i)
+
+      expect(openPath).not.toHaveBeenCalled()
+      expect(showItemInFolder).not.toHaveBeenCalled()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })

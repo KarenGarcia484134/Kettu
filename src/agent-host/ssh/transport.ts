@@ -2,13 +2,15 @@
 // the pure-JS ssh2 transport and the system-ssh transport for Managed SSH Servers.
 
 import type { Duplex } from 'node:stream'
-import type {
-  ManagedSshServer,
-  SshAuthFailureReason,
-  SshCredentialMeta,
-  SshRemoteOsFamily,
-  SshSecretsPush,
-  SshTestResult,
+import {
+  classifySshProbeError,
+  isSshCredentialErrorCode,
+  type ManagedSshServer,
+  type SshAuthFailureReason,
+  type SshCredentialMeta,
+  type SshRemoteOsFamily,
+  type SshSecretsPush,
+  type SshTestResult,
 } from '@shared/ssh-vault'
 
 export class SshUnverifiedHostError extends Error {
@@ -33,6 +35,35 @@ export class SshHostKeyMismatchError extends Error {
   }
 }
 
+export class SshExecAbortedError extends Error {
+  readonly remoteStarted: boolean
+  readonly stdout: string
+  readonly stderr: string
+  readonly truncated: boolean
+  readonly durationMs: number
+
+  constructor(options: {
+    remoteStarted: boolean
+    alias?: string
+    stdout?: string
+    stderr?: string
+    truncated?: boolean
+    durationMs?: number
+    message?: string
+  }) {
+    const defaultMessage = options.remoteStarted
+      ? `SSH execution waiting was aborted after the command had already started${options.alias ? ` on ${options.alias}` : ''}. The remote command may still be running; check remote process and lock state before retrying.`
+      : 'SSH execution was cancelled before starting on the remote host.'
+    super(options.message ?? defaultMessage)
+    this.name = 'SshExecAbortedError'
+    this.remoteStarted = options.remoteStarted
+    this.stdout = options.stdout ?? ''
+    this.stderr = options.stderr ?? ''
+    this.truncated = options.truncated ?? false
+    this.durationMs = options.durationMs ?? 0
+  }
+}
+
 export interface SshExecOutput {
   exitCode: number | null
   signal?: string
@@ -41,6 +72,12 @@ export interface SshExecOutput {
   truncated: boolean
   timedOut: boolean
   durationMs: number
+  /** True once the remote command channel or SSH client process was started. */
+  remoteStarted?: boolean
+  /** True when the SSH channel or connection closed after launch without a confirmed remote exit. */
+  disconnectedAfterLaunch?: boolean
+  /** Optional transport error detail when disconnected after launch. */
+  transportError?: string
 }
 
 export interface SshReadFileOutput {
@@ -88,6 +125,8 @@ export interface SshExecRequest extends SshTransportContext {
   cwd?: string
   timeoutSec?: number
   signal?: AbortSignal
+  /** Keeps the underlying SSH connection and exec stream alive across normal turn ends. */
+  surviveTurnEnd?: boolean
 }
 
 export interface SshReadFileRequest extends SshTransportContext {
@@ -235,29 +274,31 @@ export function classifyUnreachableCause(message: string): string {
 }
 
 /** Classifies why SSH authentication failed from OpenSSH stderr or ssh2 error messages. */
-export function classifyAuthFailureReason(message: string): SshAuthFailureReason {
-  if (/No credential bound|Credential for server .+ was not found/i.test(message)) {
-    return 'no_credential'
+export function classifyAuthFailureReason(
+  message: string,
+  errnoCode?: string,
+): SshAuthFailureReason {
+  const code = classifySshProbeError(message, { errnoCode, status: 'auth_failed' })
+  switch (code) {
+    case 'no_credential':
+    case 'too_many_failures':
+    case 'password_required':
+    case 'publickey_rejected':
+    case 'unsupported_key_format':
+    case 'key_file_missing':
+    case 'key_file_unreadable':
+    case 'passphrase_required':
+    case 'passphrase_invalid':
+    case 'agent_unavailable':
+      return code
+    default:
+      return 'other'
   }
-  if (/Too many authentication failures/i.test(message)) {
-    return 'too_many_failures'
-  }
-  if (
-    /Permission denied \([^)]*(?:password|keyboard-interactive)[^)]*\)/i.test(message) ||
-    /No more authentication methods to try/i.test(message)
-  ) {
-    return 'password_required'
-  }
-  if (/Permission denied \(publickey\)/i.test(message)) {
-    return 'publickey_rejected'
-  }
-  return 'other'
 }
 
-/** Returns true when an ssh2 error represents an authentication failure rather than a network outage. */
-export function isSsh2AuthError(error: Error & { level?: string }): boolean {
+/** Returns true when an ssh2 error represents a credential or auth failure rather than a network outage. */
+export function isSsh2AuthError(error: Error & { level?: string; code?: string }): boolean {
   if (error.level === 'client-authentication' || error.level === 'agent') return true
-  return /All configured authentication methods failed|No credential bound|Credential for server .+ was not found|missing from the secret store|SSH agent|Pinned public key/i.test(
-    error.message,
-  )
+  const classified = classifySshProbeError(error.message, { errnoCode: error.code })
+  return isSshCredentialErrorCode(classified)
 }

@@ -606,6 +606,58 @@ describe('runMarketCall', () => {
     expect(sent).toHaveLength(1)
   })
 
+  it('allows anonymous version and file downloads without Authorization and maps 401 to signed_out', async () => {
+    const bytes = new TextEncoder().encode('hello')
+    const hash = 'a'.repeat(64)
+    const { fetch, sent } = fake(({ url }) => {
+      if (url.endsWith('/versions/1.0.0')) {
+        return json(200, { files: [{ path: 'SKILL.md', size: bytes.byteLength, sha256: hash }] })
+      }
+      if (url.includes('/files/SKILL.md')) {
+        return new Response(bytes, { status: 200, headers: { 'x-content-sha256': hash } })
+      }
+      return json(401, { error: 'unauthorized', message: 'Sign in required' })
+    })
+    const deps = {
+      base: BASE,
+      fetch,
+      withToken: () => Promise.reject(new SignedOut()),
+      signedOut: (error: unknown) => error instanceof SignedOut,
+      allowAnonymous: () => true,
+    }
+
+    const versionRes = await runMarketCall(
+      { kind: 'version', id: 'abcdefgh23', version: '1.0.0' },
+      deps,
+    )
+    expect('result' in versionRes).toBe(true)
+    const fileRes = await runMarketCall(
+      { kind: 'file', id: 'abcdefgh23', version: '1.0.0', path: 'SKILL.md' },
+      deps,
+    )
+    expect('result' in fileRes).toBe(true)
+    expect(sent).toHaveLength(2)
+    for (const req of sent) {
+      expect((req.init.headers as Record<string, string>).authorization).toBeUndefined()
+    }
+
+    const privateRes = await runMarketCall(
+      { kind: 'version', id: 'privitem23', version: '2.0.0' },
+      deps,
+    )
+    expect(privateRes).toEqual({
+      error: expect.objectContaining({ code: 'signed_out', status: 401 }),
+    })
+
+    // Install stat writes are never sent anonymously.
+    const countRes = await runMarketCall(
+      { kind: 'install', id: 'abcdefgh23', version: '1.0.0', reason: 'install' },
+      deps,
+    )
+    expect(countRes).toEqual({ error: expect.objectContaining({ code: 'signed_out' }) })
+    expect(sent).toHaveLength(3)
+  })
+
   it('支持 POST /listings/standings 批量查询状态', async () => {
     const { fetch, sent } = fake(() =>
       json(200, {
@@ -678,6 +730,65 @@ describe('runMarketCall', () => {
     expect(dir.items[0]?.locales).toEqual(listing.locales)
   })
 
+  it('maps workflow locale name keys to title while preferring explicit title (#5700)', async () => {
+    const rawWorkflowListing = {
+      id: 'wf23456723',
+      handle: 'community',
+      slug: 'code-review',
+      name: 'Code Review',
+      kind: 'workflow',
+      description: 'Review changes safely.',
+      locales: {
+        'zh-CN': {
+          name: '代码审查',
+          description: '安全审查改动。',
+        },
+        ja: {
+          title: 'コードレビュー',
+          name: 'fallback-should-not-win',
+          description: '変更をレビューします。',
+        },
+        ko: {
+          title: '   ',
+          name: '코드 리뷰',
+        },
+        fr: {
+          name: 42,
+        },
+      },
+      visibility: 'public',
+      official: false,
+      version: '1.0.0',
+      versions: ['1.0.0'],
+      installs: 3,
+      updatedAt: '2026-12-14T00:00:00Z',
+      mine: false,
+    }
+    const { fetch } = fake((sent) =>
+      sent.url.includes('/directory')
+        ? json(200, { items: [rawWorkflowListing], next: null })
+        : json(200, { listing: rawWorkflowListing }),
+    )
+
+    const listing = await api(fetch).listing('wf23456723')
+    expect(listing.locales).toEqual({
+      'zh-CN': {
+        title: '代码审查',
+        description: '安全审查改动。',
+      },
+      ja: {
+        title: 'コードレビュー',
+        description: '変更をレビューします。',
+      },
+      ko: {
+        title: '코드 리뷰',
+      },
+    })
+
+    const dir = await api(fetch).directory({ kind: 'workflow' })
+    expect(dir.items[0]?.locales).toEqual(listing.locales)
+  })
+
   it('parses theme listings and sanitizes MarketThemeSummary fields', async () => {
     const rawThemeListing = {
       id: 'themeaaa23',
@@ -699,6 +810,7 @@ describe('runMarketCall', () => {
           light: {
             'bg-app': '#ffffff',
             'primary-to': '#112233',
+            'primary-foreground': '#f8f9fc',
             'not-a-token': '#000000',
             'bg-sidebar': 'javascript:alert(1)',
           },
@@ -727,7 +839,11 @@ describe('runMarketCall', () => {
     expect(listing.theme).toEqual({
       modes: ['light', 'dark'],
       preview: {
-        light: { 'bg-app': '#ffffff', 'primary-to': '#112233' },
+        light: {
+          'bg-app': '#ffffff',
+          'primary-to': '#112233',
+          'primary-foreground': '#f8f9fc',
+        },
         dark: { 'bg-app': '#101218' },
       },
       image: {

@@ -6,6 +6,7 @@ import {
   classifyCollapsedFolderTask,
   collectCollapsedFolderStatus,
   collectVisibleSidebarOrder,
+  resolveParentRowExpansion,
   type CollapsedSessionNode,
   type CollapsedSidebarRow,
   type VisibleOrderHostEntry,
@@ -220,6 +221,24 @@ describe('collectCollapsedFolderStatus', () => {
     )
     expect(collectCollapsedFolderStatus([interruptedNode, unreadNode])?.kind).toBe('interrupted')
     expect(collectCollapsedFolderStatus([unreadNode])?.kind).toBe('unread')
+
+    // Explicit `stillRunning: null` on a `waiting_background` unread session (e.g. passive daemon
+    // preview server or idle Swarm workers) surfaces unread instead of background dots (#5478/#5796).
+    const passiveWaitUnread = makeNode({
+      id: 'passive-wait',
+      status: 'running',
+      phase: 'waiting_background',
+      attention: 'unread',
+      stillRunning: null,
+    })
+    expect(classifyCollapsedFolderSession(passiveWaitUnread)).toBe('unread')
+    expect(collectCollapsedFolderStatus([passiveWaitUnread])).toMatchObject({
+      kind: 'unread',
+      hasWaiting: false,
+      hasRunning: false,
+      background: null,
+      counts: { background: 0, unread: 1 },
+    })
   })
 
   it('surfaces waiting approval alongside running work when both exist across sessions, sub-agents, or tasks', () => {
@@ -511,6 +530,34 @@ describe('collectVisibleSidebarOrder (visibleOrder)', () => {
         view: { main: { kind: 'launch' }, collapsedProjects: {}, expandedParents: {} },
       }),
     ).toEqual(['pinned-proj-run', 'pin-local', 'pin-remote', 'local-run'])
+
+    // With globalPins enabled in multi-host view, pins collect into the top-level Pinned group
+    // above host sections: folding a host keeps its pins visible, while folding Pinned hides them.
+    expect(
+      runOrder({
+        ...sources,
+        view: {
+          main: { kind: 'launch' },
+          hosts: [null, REMOTE_HOST_ID],
+          globalPins: true,
+          collapsedProjects: { [hostGroupKey(REMOTE_HOST_ID)]: true },
+          expandedParents: {},
+        },
+      }),
+    ).toEqual(['pinned-proj-run', 'pin-local', 'pin-remote', 'local-run'])
+
+    expect(
+      runOrder({
+        ...sources,
+        view: {
+          main: { kind: 'launch' },
+          hosts: [null, REMOTE_HOST_ID],
+          globalPins: true,
+          collapsedProjects: { [SIDEBAR_PINNED_GROUP]: true },
+          expandedParents: {},
+        },
+      }),
+    ).toEqual(['local-run', 'remote-run'])
   })
 
   it('flattens expanded sub-sessions and workflow tasks in open projects and deduplicates Needs you', () => {
@@ -549,5 +596,80 @@ describe('collectVisibleSidebarOrder (visibleOrder)', () => {
     })
 
     expect(order).toEqual(['parent', 'child-wait', 'task-1', 'origin-s', 'step-build'])
+  })
+})
+
+describe('resolveParentRowExpansion', () => {
+  it('latches expansion the first time a Swarm becomes active so idle/working flickers stay open', () => {
+    // Initially idle Swarm with no user override stays collapsed without latching.
+    expect(
+      resolveParentRowExpansion({
+        hasChildren: true,
+        userExpanded: undefined,
+        childActive: false,
+        swarmActive: false,
+      }),
+    ).toEqual({ expanded: false, shouldLatch: false })
+
+    // First active Swarm worker expands and requests latching expandedParents[id] = true.
+    expect(
+      resolveParentRowExpansion({
+        hasChildren: true,
+        userExpanded: undefined,
+        childActive: false,
+        swarmActive: true,
+      }),
+    ).toEqual({ expanded: true, shouldLatch: true })
+
+    // Once latched as true, workers briefly going idle never collapse the member list.
+    expect(
+      resolveParentRowExpansion({
+        hasChildren: true,
+        userExpanded: true,
+        childActive: false,
+        swarmActive: false,
+      }),
+    ).toEqual({ expanded: true, shouldLatch: false })
+  })
+
+  it('still latches on active sub-sessions and respects explicit user collapse', () => {
+    expect(
+      resolveParentRowExpansion({
+        hasChildren: true,
+        userExpanded: undefined,
+        childActive: true,
+        swarmActive: false,
+      }),
+    ).toEqual({ expanded: true, shouldLatch: true })
+
+    // Explicit user collapse stays collapsed even while Swarm or sub-session is active.
+    expect(
+      resolveParentRowExpansion({
+        hasChildren: true,
+        userExpanded: false,
+        childActive: true,
+        swarmActive: true,
+      }),
+    ).toEqual({ expanded: false, shouldLatch: false })
+  })
+
+  it('never expands or latches when there are no visible children or Swarm rows', () => {
+    expect(
+      resolveParentRowExpansion({
+        hasChildren: false,
+        userExpanded: true,
+        childActive: false,
+        swarmActive: false,
+      }),
+    ).toEqual({ expanded: false, shouldLatch: false })
+
+    expect(
+      resolveParentRowExpansion({
+        hasChildren: false,
+        userExpanded: undefined,
+        childActive: false,
+        swarmActive: true,
+      }),
+    ).toEqual({ expanded: false, shouldLatch: false })
   })
 })

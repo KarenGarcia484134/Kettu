@@ -8,7 +8,12 @@
 import os from 'node:os'
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { Platform } from '@shared/platform'
-import { isSensitiveReadPath, normalizePath, type AgyAskRule } from './agy-auto-policy'
+import {
+  canonicalizePathSync,
+  isSensitiveReadPath,
+  normalizePath,
+  type AgyAskRule,
+} from './agy-auto-policy'
 import { agyMcpOrigin } from './agy-tools'
 
 /** 兼容 ACP v1 与 v2 的权限请求工具调用最小视图。 */
@@ -198,7 +203,13 @@ function matchesPathAskRule(
   if (target === '*') return true
   const normFile = normalizePath(filePath, cwd, platform, homeDir)
   const normTarget = normalizePath(target, cwd, platform, homeDir)
-  return isInsideDir(normFile, normTarget, platform)
+  if (isInsideDir(normFile, normTarget, platform)) return true
+  const canonicalFile = canonicalizePathSync(filePath, cwd, platform, homeDir)
+  const canonicalTarget = canonicalizePathSync(target, cwd, platform, homeDir)
+  if (canonicalFile !== null && canonicalTarget !== null) {
+    return isInsideDir(canonicalFile, canonicalTarget, platform)
+  }
+  return false
 }
 
 function matchesUrlAskRule(rawUrl: string, target: string): boolean {
@@ -283,6 +294,8 @@ export function isSafeHiddenReadOnlyTool(
   const home = ctx.homeDir ?? os.homedir()
   const paths = extractPaths(toolCall, input)
   for (const p of paths) {
+    const canonical = canonicalizePathSync(p, ctx.cwd, platform, home)
+    if (canonical === null) return false
     if (isSensitiveReadPath(p, ctx.cwd, platform, home)) return false
   }
   if (ctx.agy && ctx.userAskRules && ctx.userAskRules.length > 0) {
@@ -329,4 +342,40 @@ export function resolveHiddenPermission(
     decision: 'cancelled',
     response: { outcome: { outcome: 'cancelled' } },
   }
+}
+
+/**
+ * Returns a concise, safe identifier for a denied tool call in a hidden session without leaking
+ * file paths, command lines, or raw tool arguments.
+ */
+export function describeHiddenDeniedTool(
+  toolCall: HiddenPermissionToolCall | null | undefined,
+  fallback?: string | null,
+): string | null {
+  const name = toolCall ? toolName(toolCall) : null
+  if (name) return name
+  const kind =
+    typeof toolCall?.kind === 'string' && toolCall.kind.trim() !== '' ? toolCall.kind.trim() : null
+  if (kind) return kind
+  const alt = typeof fallback === 'string' && fallback.trim() !== '' ? fallback.trim() : null
+  return alt
+}
+
+/**
+ * Builds a one-shot plain-text recovery prompt for hidden ACP sessions whose harness aborts the
+ * active turn with an empty `end_turn` right after receiving `reject_once`.
+ */
+export function hiddenPermissionRecoveryPrompt(deniedTools: readonly string[]): string {
+  const unique = [...new Set(deniedTools.map((name) => name.trim()).filter((name) => name !== ''))]
+  const subject =
+    unique.length > 0
+      ? `Your previous tool request (${unique.join(', ')}) was`
+      : 'Your previous tool request was'
+  return (
+    `${subject} denied because this hidden side conversation is read-only and cannot run shell ` +
+    'commands, call MCP/external tools, or modify state. Do not call any tools on this turn. ' +
+    'Reply directly in plain text to the side question using only the conversation history and ' +
+    'your own knowledge; if answering requires running commands, fetching external resources, ' +
+    'or making changes, briefly state that limitation and suggest asking in the main conversation.'
+  )
 }

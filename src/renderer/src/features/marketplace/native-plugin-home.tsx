@@ -52,7 +52,8 @@ import { errorMessage } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { ConfirmDialog } from './dialogs'
-import { useNativePlugin } from './native-plugin-hooks'
+import { NativePluginSessionGuardDialog } from './update-dialogs'
+import { useNativePlugin, useNativePluginsStore } from './native-plugin-hooks'
 import { ListingFrame, ListingSkeleton, Missing } from './parts'
 import { PluginSide } from './plugin-ui'
 import { KindTag } from './rows'
@@ -487,9 +488,18 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
   const locale = currentLocale()
   const { plugin, loading, error } = useNativePlugin(id)
   const [busy, setBusy] = useState<
-    'install' | 'toggle' | 'restart' | 'uninstall' | 'check' | 'update' | 'rollback' | null
+    | 'install'
+    | 'toggle'
+    | 'restart'
+    | 'uninstall'
+    | 'check'
+    | 'update'
+    | 'rollback'
+    | 'defer'
+    | null
   >(null)
   const [confirmUninstall, setConfirmUninstall] = useState(false)
+  const [sessionGuardOpen, setSessionGuardOpen] = useState(false)
 
   if (!plugin) {
     return (
@@ -571,7 +581,7 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
   const handleCheckUpdates = async (): Promise<void> => {
     setBusy('check')
     try {
-      const list = await window.kettu.nativePlugins.checkUpdates(plugin.id)
+      const list = await useNativePluginsStore.getState().checkUpdates(plugin.id)
       const updated = list.find((item) => item.id === plugin.id)
       if (updated?.updateAvailable && updated.latestVersion) {
         toast(
@@ -595,6 +605,10 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
   }
 
   const handleUpdate = async (): Promise<void> => {
+    if ((plugin.activeSessionCount ?? 0) > 0) {
+      setSessionGuardOpen(true)
+      return
+    }
     setBusy('update')
     try {
       const next = await window.kettu.nativePlugins.update(plugin.id)
@@ -606,6 +620,19 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
         undefined,
         { tone: 'success' },
       )
+    } catch (err) {
+      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
+        tone: 'warning',
+      })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleCancelDefer = async (): Promise<void> => {
+    setBusy('defer')
+    try {
+      await window.kettu.nativePlugins.deferUpdate(plugin.id, false)
     } catch (err) {
       toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
         tone: 'warning',
@@ -775,8 +802,11 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
                 align="end"
                 items={[
                   {
-                    label: t('nativePlugins.checkUpdates'),
-                    icon: Download04Icon,
+                    label:
+                      busy === 'check' || Boolean(plugin.checkingUpdate)
+                        ? t('updates.checking')
+                        : t('nativePlugins.checkUpdates'),
+                    icon: ArrowReloadHorizontalIcon,
                     disabled: busy !== null || Boolean(plugin.checkingUpdate),
                     onSelect: () => void handleCheckUpdates(),
                   },
@@ -850,25 +880,51 @@ export function NativePluginHome({ id, back, backLabel, onUninstalled }: NativeP
       {installed && !installing && plugin.updateAvailable && plugin.latestVersion && (
         <div className="k-native-progress" role="status" aria-live="polite">
           <div className="k-native-progress__text">
-            <b>{t('nativePlugins.updateBanner.title', { version: plugin.latestVersion })}</b>
+            <b>
+              {plugin.updateDeferred
+                ? t('updates.afterDisconnectTitle', { version: plugin.latestVersion })
+                : t('nativePlugins.updateBanner.title', { version: plugin.latestVersion })}
+            </b>
             <small>
-              {localizedField(
-                t('nativePlugins.updateBanner.fallbackBody'),
-                plugin.updateNotes ?? undefined,
-                locale,
-              )}
+              {plugin.updateDeferred
+                ? t('updates.afterDisconnectBody')
+                : localizedField(
+                    t('nativePlugins.updateBanner.fallbackBody'),
+                    plugin.updateNotes ?? undefined,
+                    locale,
+                  )}
             </small>
           </div>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={busy !== null}
-            icon={<Icon icon={Download04Icon} size={13} />}
-            onClick={() => void handleUpdate()}
-          >
-            {t('nativePlugins.updateBanner.action')}
-          </Button>
+          {plugin.updateDeferred ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy !== null}
+              onClick={() => void handleCancelDefer()}
+            >
+              {t('updates.cancelDeferred')}
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy !== null}
+              icon={<Icon icon={Download04Icon} size={13} />}
+              onClick={() => void handleUpdate()}
+            >
+              {(plugin.activeSessionCount ?? 0) > 0
+                ? t('updates.updateEllipsis')
+                : t('nativePlugins.updateBanner.action')}
+            </Button>
+          )}
         </div>
+      )}
+      {sessionGuardOpen && (
+        <NativePluginSessionGuardDialog
+          plugin={plugin}
+          open={sessionGuardOpen}
+          onOpenChange={setSessionGuardOpen}
+        />
       )}
 
       {installing && installProgress && (

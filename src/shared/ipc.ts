@@ -14,6 +14,7 @@ import type {
   BrowserBounds,
   BrowserConsoleError,
   BrowserConsoleErrorsEvent,
+  BrowserDevToolsFreezeResult,
   BrowserDevToolsMode,
   BrowserElementAnnotatedEvent,
   BrowserFindOptions,
@@ -31,12 +32,18 @@ import type {
   SessionBrowserEngine,
 } from './browser'
 import type {
+  BrowserExtensionDownloadTarget,
+  BrowserExtensionUpdateStatus,
+} from './browser-extension-updates'
+import type {
   ConfigSyncApi,
+  ConfigSyncBotTakeoverFallback,
   ConfigSyncDomainKey,
   ConfigSyncRecoveryCodeResult,
   ConfigSyncResolveConflictInput,
   ConfigSyncResolveGateInput,
   ConfigSyncState,
+  ConfigSyncTakeoverBotResult,
 } from './config-sync'
 import type { ControlAgent, ControlOutcome } from './control'
 import type { DebugStatus } from './debug'
@@ -49,7 +56,7 @@ import type { HostSessionChange } from './host-sessions'
 import type { Locale } from './locale'
 import type { MarketKeysPatch, MarketKeyState } from './marketplace'
 import type { CarriedMedia } from './media'
-import type { NotificationSoundPreset } from './notification-sounds'
+import type { NotificationSoundPreset, NotificationSoundScenario } from './notification-sounds'
 import type { Platform } from './platform'
 import type { DeviceActivity } from './remote/activity'
 import type { HostAdminMethod, JoinedDevice, JoinedVia } from './remote/host-admin'
@@ -82,8 +89,13 @@ import type {
   RemoteTransferItem,
   UploadRemoteFileInput,
 } from './remote/transfers'
-import type { OwnRelayCheck, OwnRelayInput } from './remote/own-relay'
-import type { AgentColor, SettingsFile, SettingsPatch } from './settings'
+import type {
+  AddOwnRelayInput,
+  OwnRelayCheck,
+  OwnRelayInput,
+  UpdateOwnRelayInput,
+} from './remote/own-relay'
+import type { AgentColor, RelayRoutingMode, SettingsFile, SettingsPatch } from './settings'
 import type {
   BroughtSite,
   SignInChoice,
@@ -110,6 +122,7 @@ import type {
   SshCredentialMeta,
   SshCredentialUpsertInput,
   SshImportCandidate,
+  SshKeyFileInspection,
   SshServerUpsertInput,
   SshTrustHostKeyEntry,
   SshVaultSnapshot,
@@ -124,7 +137,11 @@ import type { AgentProvidersApi } from './agent-providers'
 import type { ProvidersApi } from './providers'
 import type { TerminalMethod, TerminalsApi } from './terminal-host'
 import type { DeviceCaptureKind, DevicesApi } from './device-host'
-import type { RemoteDesktopApi, RemoteDesktopRemoteMethod } from './remote-desktop'
+import type {
+  RemoteDesktopApi,
+  RemoteDesktopBinaryViewerOpenParams,
+  RemoteDesktopRemoteMethod,
+} from './remote-desktop'
 import type { PreparedReport, ReportFileView, ReportRequest, ReportSubmitResult } from './report'
 import type {
   ThemePackageExportOptions,
@@ -146,6 +163,8 @@ import type {
   TrayWidgetItem,
 } from './tray'
 import type {
+  BetaVerificationSnapshot,
+  BetaVoteRequest,
   ReleaseHighlightRequestOptions,
   ReleaseNotes,
   ReleaseNotesRange,
@@ -437,6 +456,8 @@ export interface IpcInvokeContract {
   // A folder for an agent to add, which `settings:add-agent` then accepts; null when cancelled.
   'dialog:choose-agent-folder': { args: []; result: string | null }
   'dialog:choose-mcpb-file': { args: []; result: string | null }
+  'dialog:choose-extension-file': { args: []; result: string | null }
+  'dialog:choose-publish-zip': { args: []; result: string | null }
   // `folder`: one the dialog returned, or null for a new folder Kettu makes. Resolves to the id.
   'settings:add-agent': {
     args: [
@@ -507,6 +528,8 @@ export interface IpcInvokeContract {
   'editors:list': { args: []; result: EditorList }
   // `editorId`: one `editors:list` gave; `path`: an existing file or folder, absolute.
   'editors:open': { args: [editorId: string, path: string]; result: void }
+  // Opens `path` in the best available editor, or the macOS default app for files when unset.
+  'editors:open-default': { args: [path: string]; result: void }
   // Asks for an app and opens `path` in it; null when the dialog was cancelled.
   'editors:choose': { args: [path: string]; result: EditorApp | null }
   // A media URL main still grants, never a path; copy and save also take the bytes the thread
@@ -516,7 +539,10 @@ export interface IpcInvokeContract {
   'media:reveal': { args: [url: string]; result: void }
   'media:open-external': { args: [url: string]; result: void }
   'notifications:test': { args: []; result: boolean }
-  'notifications:preview-sound': { args: [sound: NotificationSoundPreset]; result: boolean }
+  'notifications:preview-sound': {
+    args: [sound: NotificationSoundPreset, scenario: NotificationSoundScenario | null]
+    result: boolean
+  }
   'island:status': { args: []; result: IslandState }
   'island:retry': { args: []; result: void }
   /** 客户端原生插件（Tier 3）：列出、安装、卸载、启停与重启本机原生插件。 */
@@ -533,6 +559,10 @@ export interface IpcInvokeContract {
     result: NativePluginRecord[]
   }
   'native-plugins:update': { args: [id: NativePluginId]; result: NativePluginRecord }
+  'native-plugins:defer-update': {
+    args: [id: NativePluginId, defer: boolean]
+    result: NativePluginRecord
+  }
   'native-plugins:rollback': { args: [id: NativePluginId]; result: NativePluginRecord }
   'update:get-status': { args: []; result: UpdateStatus }
   'update:check': { args: []; result: UpdateStatus }
@@ -556,6 +586,9 @@ export interface IpcInvokeContract {
     args: [version: string, options: ReleaseHighlightRequestOptions]
     result: string | null
   }
+  'update:beta-status': { args: [revalidate?: boolean]; result: BetaVerificationSnapshot }
+  'update:beta-vote': { args: [input: BetaVoteRequest]; result: BetaVerificationSnapshot }
+  'update:dismiss-beta-prompt': { args: []; result: BetaVerificationSnapshot }
   'agent-host:restart': { args: []; result: void }
   'terminal-host:restart': { args: []; result: void }
   'terminal-host:running': { args: []; result: boolean }
@@ -676,6 +709,8 @@ export interface IpcInvokeContract {
   'ssh-vault:query-audit': { args: [query?: SshAuditQuery]; result: SshAuditRecord[] }
   'ssh-vault:export-audit': { args: []; result: string }
   'ssh-vault:open-config': { args: [serverId?: string]; result: void }
+  'ssh-vault:choose-key-file': { args: [defaultPath?: string]; result: string | null }
+  'ssh-vault:inspect-key-file': { args: [filePath: string]; result: SshKeyFileInspection }
   'remote:status': { args: []; result: RemoteStatus }
   // A pairing code for this page, voiding any other; null while remote access is not on. Its
   // progress comes as `remote:pairing` under the id.
@@ -711,6 +746,11 @@ export interface IpcInvokeContract {
   // Measures latency to every official relay region and refreshes host region status.
   'remote:measure-relays': { args: []; result: void }
   'remote:use-own-relay': { args: [input: OwnRelayInput]; result: OwnRelayCheck }
+  'remote:add-own-relay': { args: [input: AddOwnRelayInput]; result: OwnRelayCheck }
+  'remote:update-own-relay': { args: [input: UpdateOwnRelayInput]; result: OwnRelayCheck }
+  'remote:remove-own-relay': { args: [id: string]; result: void }
+  'remote:reorder-relays': { args: [order: string[]]; result: void }
+  'remote:set-relay-mode': { args: [mode: RelayRoutingMode]; result: void }
   /** 查询本机受控回环端口转发实时状态与活跃隧道列表。 */
   'remote:user-forwards-status': { args: []; result: UserForwardsStatus }
   /** 一键断开本机当前所有活跃的受控回环端口转发隧道。 */
@@ -766,6 +806,14 @@ export interface IpcInvokeContract {
   'config-sync:set-domain-enabled': {
     args: [domain: ConfigSyncDomainKey, enabled: boolean]
     result: ConfigSyncState
+  }
+  'config-sync:set-bot-personas-backup-only': {
+    args: [backupOnly: boolean]
+    result: ConfigSyncState
+  }
+  'config-sync:takeover-bot': {
+    args: [botId: string, fallback: ConfigSyncBotTakeoverFallback | null]
+    result: ConfigSyncTakeoverBotResult
   }
   'config-sync:set-relay-push-enabled': { args: [enabled: boolean]; result: ConfigSyncState }
   'config-sync:set-auto-trust-handoff': { args: [enabled: boolean]; result: ConfigSyncState }
@@ -892,6 +940,12 @@ export interface IpcInvokeContract {
   'browser:freeze': { args: [sessionId: string]; result: string | null }
   'browser:capture': { args: [sessionId: string]; result: Uint8Array | null }
   'browser:thaw': { args: [sessionId: string]; result: void }
+  // The docked DevTools view as it looks now, for the dock to show while an overlay covers it.
+  'browser:freeze-devtools': {
+    args: [sessionId: string]
+    result: BrowserDevToolsFreezeResult | null
+  }
+  'browser:thaw-devtools': { args: [sessionId: string]; result: void }
   /** Take over: the page is the user's, and the agent's calls wait, until Hand back. */
   'browser:take-over': { args: [sessionId: string]; result: void }
   /** Hand back: the agent goes on with the page. */
@@ -960,6 +1014,11 @@ export interface IpcInvokeContract {
     args: [sessionId: string, engine: SessionBrowserEngine]
     result: ExternalBrowserSessionState
   }
+  /** Switches a session directly to a specific connected browser extension profile. */
+  'browser:set-session-extension-instance': {
+    args: [sessionId: string, instanceId: string]
+    result: ExternalBrowserSessionState
+  }
   /** Lists open Chrome tabs for the user's own share-tab picker UI (never exposed to agents). */
   'browser:external-chrome-tabs': {
     args: [sessionId: string]
@@ -994,6 +1053,31 @@ export interface IpcInvokeContract {
     args: [instanceId: string]
     result: ExternalExtensionPingResult
   }
+  /** Reads the current offline browser extension update status. */
+  'browser:extension-update-status': {
+    args: []
+    result: BrowserExtensionUpdateStatus
+  }
+  /** Checks for newer official offline browser extension releases. */
+  'browser:check-extension-updates': {
+    args: []
+    result: BrowserExtensionUpdateStatus
+  }
+  /** Downloads and verifies the offline browser extension archive for `target` (null = auto-inferred). */
+  'browser:download-extension-update': {
+    args: [target: BrowserExtensionDownloadTarget | null]
+    result: BrowserExtensionUpdateStatus
+  }
+  /** Reveals the most recently verified downloaded extension archive in Finder / Explorer. */
+  'browser:reveal-extension-download': {
+    args: []
+    result: boolean
+  }
+  /** Persists or clears the dismissed offline browser extension release version. */
+  'browser:dismiss-extension-update': {
+    args: [version: string | null]
+    result: BrowserExtensionUpdateStatus
+  }
   /** Other connected hosts' agents for the menu bar panel, taken from the panel's page alone. */
   'tray:host-agents': { args: []; result: TrayHostAgents[] }
   /** A switch tile's action in the menu bar panel. */
@@ -1018,6 +1102,7 @@ export interface IpcEventContract {
   'themes:changed': ThemesState
   'power:changed': PowerState
   'update:changed': UpdateStatus
+  'update:beta-changed': BetaVerificationSnapshot
   'app:confirm-quit': QuitRequest
   /** Dismisses an open quit confirmation dialog when resolved remotely or cancelled by main. */
   'app:confirm-quit-resolved': number
@@ -1066,6 +1151,10 @@ export interface IpcEventContract {
   'browser:external-state': ExternalBrowserSessionState
   /** 浏览器扩展共享、暂存、收回或拒绝标签时的轻提示事件。 */
   'browser:external-notice': ExternalBrowserNotice
+  /** Broadcast whenever offline browser extension update status changes. */
+  'browser:extension-update-changed': BrowserExtensionUpdateStatus
+  /** Sent when the extension popup requests opening Kettu's in-app extension update guide dialog. */
+  'browser:open-extension-update-dialog': { target?: BrowserExtensionDownloadTarget } | null
   /** An agent's first navigation opened a session's page, so the pane may show it. */
   'browser:opened': { sessionId: string }
   /** The user picked a page element in annotation mode to reference in the session composer. */
@@ -1108,6 +1197,12 @@ export interface IpcSendContract {
   'terminal-host:connect': []
   'device-host:connect': []
   'remote-desktop:connect': []
+  /** Opens a zero-base64 binary Data Lane viewer MessagePort to a paired remote host. */
+  'remote-desktop:open-viewer': [
+    sessionId: number,
+    hostId: string,
+    params?: RemoteDesktopBinaryViewerOpenParams,
+  ]
   /** The window's port to the sessions on other hosts, as `host-sessions:port`. */
   'host-sessions:connect': []
   'perf:interactive': []
@@ -1154,6 +1249,7 @@ export interface PreloadEventContract {
   'device-host:port': []
   'device-host:reset': HostResetEvent
   'remote-desktop:port': []
+  'remote-desktop:viewer-port': [sessionId: number]
   'remote-desktop:reset': HostResetEvent
   'host-sessions:port': []
   /** remote-host 到渲染窗口的高频远端事件直连端口。 */
@@ -1363,6 +1459,8 @@ export interface KettuApi {
     queryAudit(query?: SshAuditQuery): Promise<SshAuditRecord[]>
     exportAudit(): Promise<string>
     openConfig(serverId?: string): Promise<void>
+    chooseKeyFile(defaultPath?: string): Promise<string | null>
+    inspectKeyFile(filePath: string): Promise<SshKeyFileInspection>
     onChanged(listener: (snapshot: SshVaultSnapshot) => void): () => void
   }
   /** Remote access: devices paired with this computer, and pairing more. */
@@ -1416,6 +1514,16 @@ export interface KettuApi {
      * key is written to the host alone and never read back.
      */
     useOwnRelay(input: OwnRelayInput): Promise<OwnRelayCheck>
+    /** Validates and adds a new self-hosted relay entry, storing its access key under its own ID. */
+    addOwnRelay(input: AddOwnRelayInput): Promise<OwnRelayCheck>
+    /** Updates an existing self-hosted relay entry (name, URL, pin, key, or enabled toggle). */
+    updateOwnRelay(input: UpdateOwnRelayInput): Promise<OwnRelayCheck>
+    /** Removes a saved self-hosted relay entry and immediately purges its access key. */
+    removeOwnRelay(id: string): Promise<void>
+    /** Updates the host's priority order across `'official'`, `'community'`, and `'own:<id>'` slots. */
+    reorderRelays(order: string[]): Promise<void>
+    /** Switches the host's relay routing mode between `'priority'` and `'auto'`. */
+    setRelayMode(mode: RelayRoutingMode): Promise<void>
     /** 读取本机端口隧道开关与当前活跃隧道列表。 */
     userForwardsStatus(): Promise<UserForwardsStatus>
     /** 一键断开本机全部活跃端口隧道。 */
@@ -1600,6 +1708,10 @@ export interface KettuApi {
     /** Picks or creates a configuration folder for an agent to add, which `addAgent` accepts. */
     chooseAgentFolder(): Promise<string | null>
     chooseMcpbFile(): Promise<string | null>
+    /** Picks a local extension file (.zip, .json, .yaml, .yml, .mcpb) for smart auto-detection. */
+    chooseExtensionFile(): Promise<string | null>
+    /** Picks a local .zip archive for publishing to the Marketplace. */
+    choosePublishZip(): Promise<string | null>
     chooseShell(): Promise<string | null>
     /**
      * Asks where to save a session's conversation as Markdown, named after its title. The path
@@ -1671,6 +1783,8 @@ export interface KettuApi {
     list(): Promise<EditorList>
     /** Opens a file or folder, by its absolute path, in a listed editor, the last one from then. */
     open(editorId: string, path: string): Promise<void>
+    /** Opens a file or folder in the best available editor (macOS default app first for files when unset). */
+    openDefault(path: string): Promise<void>
     /** Asks for an app and opens the path in it, which `list` offers from then; null if cancelled. */
     choose(path: string): Promise<EditorApp | null>
   }
@@ -1688,8 +1802,14 @@ export interface KettuApi {
   notifications: {
     /** Shows a sample notification at once; false when the system does not support them. */
     test(): Promise<boolean>
-    /** Plays a short preview of a built-in notification sound preset; false if muted or unavailable. */
-    previewSound(sound: NotificationSoundPreset): Promise<boolean>
+    /**
+     * Plays a short preview of the scenario's active theme sound (if configured) or built-in
+     * notification sound preset; false if muted or unavailable.
+     */
+    previewSound(
+      sound: NotificationSoundPreset,
+      scenario?: NotificationSoundScenario,
+    ): Promise<boolean>
   }
   /** The macOS notch island, as its switch in Settings › Notifications shows it. */
   island: {
@@ -1707,6 +1827,7 @@ export interface KettuApi {
     restart(id: NativePluginId): Promise<NativePluginRecord>
     checkUpdates(id?: NativePluginId | null): Promise<NativePluginRecord[]>
     update(id: NativePluginId): Promise<NativePluginRecord>
+    deferUpdate(id: NativePluginId, defer?: boolean): Promise<NativePluginRecord>
     rollback(id: NativePluginId): Promise<NativePluginRecord>
     onChanged(listener: (snapshot: NativePluginsSnapshot) => void): () => void
   }
@@ -1740,7 +1861,11 @@ export interface KettuApi {
       version: string,
       options: ReleaseHighlightRequestOptions,
     ): Promise<string | null>
+    betaStatus(revalidate?: boolean): Promise<BetaVerificationSnapshot>
+    betaVote(input: BetaVoteRequest): Promise<BetaVerificationSnapshot>
+    dismissBetaPrompt(): Promise<BetaVerificationSnapshot>
     onChanged(listener: (status: UpdateStatus) => void): () => void
+    onBetaChanged(listener: (snapshot: BetaVerificationSnapshot) => void): () => void
   }
   /** Agents using the desktop apps of this computer. */
   computer: {
@@ -1802,6 +1927,9 @@ export interface KettuApi {
     /** A still of the page for the pane to show, after which main hides the view. */
     freeze(sessionId: string): Promise<string | null>
     thaw(sessionId: string): Promise<void>
+    /** A still of the docked DevTools view, after which main hides the native view. */
+    freezeDevTools(sessionId: string): Promise<BrowserDevToolsFreezeResult | null>
+    thawDevTools(sessionId: string): Promise<void>
     /** The page as PNG bytes, for attaching to a message; null when there is none to capture. */
     capture(sessionId: string): Promise<Uint8Array | null>
     /** Take over: the page is the user's until Hand back; the agent's calls wait meanwhile. */
@@ -1860,6 +1988,11 @@ export interface KettuApi {
       sessionId: string,
       engine: SessionBrowserEngine,
     ): Promise<ExternalBrowserSessionState>
+    /** Switches a session directly to a specific connected browser extension profile. */
+    setSessionExtensionInstance(
+      sessionId: string,
+      instanceId: string,
+    ): Promise<ExternalBrowserSessionState>
     /** Lists open user Chrome tabs strictly for the user's share-tab picker UI. */
     externalChromeTabs(sessionId: string): Promise<ExternalChromeTabChoice[]>
     /** Explicitly shares a user Chrome tab into `sessionId`. */
@@ -1882,6 +2015,24 @@ export interface KettuApi {
     onExternalState(listener: (state: ExternalBrowserSessionState) => void): () => void
     /** 订阅浏览器扩展共享/暂存/拒绝等轻提示事件。 */
     onExternalNotice(listener: (notice: ExternalBrowserNotice) => void): () => void
+    /** Reads the current offline browser extension update status. */
+    extensionUpdateStatus(): Promise<BrowserExtensionUpdateStatus>
+    /** Checks for newer offline browser extension releases. */
+    checkExtensionUpdates(): Promise<BrowserExtensionUpdateStatus>
+    /** Downloads and verifies the offline browser extension package into Downloads. */
+    downloadExtensionUpdate(
+      target?: BrowserExtensionDownloadTarget,
+    ): Promise<BrowserExtensionUpdateStatus>
+    /** Reveals the last verified downloaded extension package in Finder / Explorer. */
+    revealExtensionDownload(): Promise<boolean>
+    /** Dismisses or restores notifications for a specific offline browser extension version. */
+    dismissExtensionUpdate(version: string | null): Promise<BrowserExtensionUpdateStatus>
+    /** Subscribes to offline browser extension update status broadcasts. */
+    onExtensionUpdateChanged(listener: (status: BrowserExtensionUpdateStatus) => void): () => void
+    /** Subscribes to extension popup requests to open the in-app extension update dialog. */
+    onOpenExtensionUpdateDialog(
+      listener: (payload: { target?: BrowserExtensionDownloadTarget } | null) => void,
+    ): () => void
   }
   /** Sign-ins brought from the user's own browsers into Kettu's, by site. */
   signIns: {

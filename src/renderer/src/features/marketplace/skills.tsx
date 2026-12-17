@@ -4,6 +4,7 @@
 import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
 import {
   Alert02Icon,
+  ArrowReloadHorizontalIcon,
   Delete02Icon,
   File01Icon,
   File02Icon,
@@ -30,10 +31,11 @@ import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Markdown } from '@renderer/features/session/markdown'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { SettingSwitch } from '@renderer/features/settings/controls'
+import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { bytes } from '@renderer/lib/format'
 import { currentLocale } from '@renderer/lib/i18n'
 import { isWeb } from '@renderer/lib/platform'
-import { useHostScope } from '@renderer/stores/host-scope'
+import { scopeOfHost, useHostScope } from '@renderer/stores/host-scope'
 import { busyKey } from '@renderer/stores/marketplace'
 import { openMarketplace, type MarketplaceTab } from '@renderer/stores/view'
 import {
@@ -47,6 +49,7 @@ import {
   type AgentChoice,
 } from './actions'
 import { ConfirmDialog, SkillAgentsDialog } from './dialogs'
+import { checkInstalledSkillUpdate } from './detail-update-check'
 import { useAgentName, useBusy, useChoosableAgents, useKeptSkill } from './hooks'
 import { AgentPicker } from './install'
 import { backLabelForTab, type NeedItem } from './item-page-model'
@@ -54,12 +57,15 @@ import {
   BeforeYouInstallBox,
   ItemFactsStrip,
   ItemHero,
+  ItemHostsSection,
   PublisherBox,
   WorksWithValue,
 } from './item-page-parts'
 import { SkillDiscoverCard } from './market-card'
+import { runBatchHostInstall, useMarketplaceScopeInfo, useMultiHostSkillStatus } from './multi-host'
+import { MultiHostInstallAction } from './multi-host-ui'
 import { requestQuickAgents } from './quick-agents'
-import { BUILTIN_SKILL_PREFIX, catalogSkill, itemKey } from './model'
+import { BUILTIN_SKILL_PREFIX, catalogSkill, itemKey, keptItemKey } from './model'
 import { ListingFrame, ListingSkeleton, Missing } from './parts'
 import type { FolderChoice } from './published-hooks'
 
@@ -458,12 +464,15 @@ function ManagedSkillListing({
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
+  const { isMultiHost, targetHosts } = useMarketplaceScopeInfo()
   const { useMarketplaceStore, useSettingsStore } = scope
   const loaded = useMarketplaceStore((s) => s.skills)
   const loading = useMarketplaceStore((s) => s.skillsLoading)
   const kept = useSettingsStore((s) => s.settings.marketplace.skills.find((x) => x.id === id))
   const updateInfo = useMarketplaceStore((s) => s.skillUpdates[id])
   const entry = loaded ? catalogSkill(scope, id) : null
+  const showMultiHost = isMultiHost && Boolean(entry)
+  const multi = useMultiHostSkillStatus(id, entry?.name, showMultiHost)
   const agentsLine = useAgentsLine(kept?.agents ?? 'all')
   const busy = useBusy(busyKey('skill', id))
   const backLabel = backLabelForTab(tab, t)
@@ -546,6 +555,30 @@ function ManagedSkillListing({
         },
   ]
 
+  const installSkillOnHost = (targetHostId: string | null) => {
+    if (!entry) return
+    void installSkill(
+      scopeOfHost(targetHostId),
+      { kind: 'catalog', id: entry.id },
+      'all',
+      entry.id,
+      {
+        changeAgents: (installedId) =>
+          requestQuickAgents({ kind: 'skill', id: installedId, hostId: targetHostId }),
+      },
+    )
+  }
+
+  const installSkillAllOnline = (hostIds: (string | null)[]) => {
+    if (!entry) return
+    void runBatchHostInstall(title, targetHosts, hostIds, (targetScope) =>
+      installSkill(targetScope, { kind: 'catalog', id: entry.id }, 'all', entry.id, {
+        silentToast: true,
+        silentError: true,
+      }),
+    )
+  }
+
   return (
     <ListingFrame back={back} label={backLabel} rise>
       <ItemHero
@@ -556,52 +589,89 @@ function ManagedSkillListing({
         kindLabel={t('kind.skill')}
         description={description}
         actions={
-          <>
-            {kept && updateInfo?.hasUpdate && (
-              <Button size="md" loading={busy} onClick={() => void updateManagedSkill(scope, kept)}>
-                {t('skills.updateNow')}
-              </Button>
-            )}
-            {kept?.source === 'local' && (
-              <Button
-                size="md"
-                variant="secondary"
-                loading={busy}
-                icon={<Icon icon={RefreshIcon} size={14} />}
-                onClick={() => void reloadKeptSkill(scope, kept)}
-              >
-                {t('skills.reload')}
-              </Button>
-            )}
-            {kept ? (
-              <KeptSkillControls skill={kept} onRemoved={back} compact={!!updateInfo?.hasUpdate} />
-            ) : (
-              entry && (
+          showMultiHost ? (
+            <MultiHostInstallAction
+              itemName={title}
+              hosts={targetHosts}
+              summary={multi.summary}
+              busy={multi.busy}
+              size="md"
+              heroPrimary
+              allowInstallAllOnline
+              hostReason={(hostId) => {
+                const clash = multi.conflictNameForHost(hostId)
+                return clash ? t('multiHost.detail.nameTaken', { name: clash }) : null
+              }}
+              onInstallHost={installSkillOnHost}
+              onInstallAllOnline={installSkillAllOnline}
+            />
+          ) : (
+            <>
+              {kept && updateInfo?.hasUpdate && (
                 <Button
                   size="md"
-                  variant="primary"
                   loading={busy}
-                  disabled={Boolean(sameName)}
-                  onClick={() =>
-                    void installSkill(scope, { kind: 'catalog', id: entry.id }, 'all', entry.id, {
-                      changeAgents: (installedId) =>
-                        requestQuickAgents({
-                          kind: 'skill',
-                          id: installedId,
-                          hostId: scope.hostId,
-                        }),
-                    })
-                  }
+                  onClick={() => void updateManagedSkill(scope, kept)}
                 >
-                  {busy ? t('install.installing') : t('row.install')}
+                  {t('skills.updateNow')}
                 </Button>
-              )
-            )}
-          </>
+              )}
+              {kept?.source === 'local' && (
+                <Button
+                  size="md"
+                  variant="secondary"
+                  loading={busy}
+                  icon={<Icon icon={RefreshIcon} size={14} />}
+                  onClick={() => void reloadKeptSkill(scope, kept)}
+                >
+                  {t('skills.reload')}
+                </Button>
+              )}
+              {kept ? (
+                <KeptSkillControls
+                  skill={kept}
+                  onRemoved={back}
+                  compact={!!updateInfo?.hasUpdate}
+                />
+              ) : (
+                entry && (
+                  <Button
+                    size="md"
+                    variant="primary"
+                    loading={busy}
+                    disabled={Boolean(sameName)}
+                    onClick={() => installSkillOnHost(scope.hostId)}
+                  >
+                    {busy ? t('install.installing') : t('row.install')}
+                  </Button>
+                )
+              )}
+            </>
+          )
         }
       />
 
-      {sameName && !kept && (
+      {showMultiHost && (
+        <ItemHostsSection
+          hosts={targetHosts}
+          isHostInstalled={multi.isHostInstalled}
+          isHostBusy={multi.isHostBusy}
+          hostReason={(hostId) => {
+            const clash = multi.conflictNameForHost(hostId)
+            return clash ? t('multiHost.detail.nameTaken', { name: clash }) : null
+          }}
+          onInstallHost={installSkillOnHost}
+          onManageHost={(targetHostId) =>
+            openMarketplace({
+              item: keptItemKey('skill', id),
+              tab,
+              hostId: targetHostId,
+            })
+          }
+        />
+      )}
+
+      {!showMultiHost && sameName && !kept && (
         <div className="mx-note" data-tone="warn">
           <Icon icon={Alert02Icon} size={15} />
           <span className="mx-note__text">
@@ -675,11 +745,27 @@ export function KeptSkillControls({
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
+  const cloudOff = useCloudOffHere()
   const [dialog, setDialog] = useState<'agents' | 'remove' | null>(null)
   const [publishChoice, setPublishChoice] = useState<FolderChoice | null>(null)
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
   const fromPlugin = isPluginItem(skill.id)
   const pluginOff = usePluginItemOff(skill.id)
   const canPublish = !isWeb && !fromPlugin && skill.source === 'local' && Boolean(skill.origin)
+  const handleCheckUpdates = async () => {
+    if (checkingUpdates) return
+    setCheckingUpdates(true)
+    try {
+      await checkInstalledSkillUpdate({
+        scope,
+        skill,
+        name: displayTitle(skill.name),
+        cloudOff,
+      })
+    } finally {
+      setCheckingUpdates(false)
+    }
+  }
   return (
     <>
       {!compact && (
@@ -698,6 +784,16 @@ export function KeptSkillControls({
       <Dropdown
         align="end"
         items={[
+          ...(fromPlugin
+            ? []
+            : [
+                {
+                  label: checkingUpdates ? t('updates.checking') : t('updates.check'),
+                  icon: ArrowReloadHorizontalIcon,
+                  disabled: checkingUpdates,
+                  onSelect: () => void handleCheckUpdates(),
+                },
+              ]),
           {
             label: t('listing.chooseAgents'),
             icon: UserMultiple02Icon,

@@ -3,10 +3,15 @@ import type { FleetHarnessBatchEntry } from '@shared/fleet-harness-updates'
 import type { AgentId } from '@shared/thread'
 import {
   compareReleaseVersions,
+  isBetaVotingOpen,
   normalizeReleaseVersion,
+  shouldDismissUpdatedNoticeOnReleaseNotesClose,
+  type BetaVerificationSnapshot,
+  type BetaVoteRequest,
   type ReleaseHighlightLang,
   type ReleaseHighlightTheme,
   type ReleaseNotes,
+  type ReleaseNotesContext,
   type ReleaseNotesRange,
   type UpdateStatus,
 } from '@shared/updates'
@@ -21,8 +26,7 @@ export interface HarnessBatchEntry {
   ended: 'updated' | 'failed' | null
 }
 
-/** Where the in-app release notes modal was opened from, controlling header badges and footer CTAs. */
-export type ReleaseNotesContext = 'updated' | 'pending' | 'about'
+export type { ReleaseNotesContext }
 
 export interface ReleaseNotesTarget {
   version: string
@@ -35,6 +39,8 @@ export interface ReleaseNotesTarget {
 
 interface UpdatesStore {
   status: UpdateStatus | null
+  /** Beta verification state for the running build (null until read). */
+  beta: BetaVerificationSnapshot | null
   /** Set for 4 s after a check the user started found nothing. */
   justChecked: boolean
   /** Closed here, or initialized already by an earlier window of this version. */
@@ -70,6 +76,7 @@ const UPDATED_NOTICE_KEY = 'updates.updatedNotice'
 
 export const useUpdatesStore = create<UpdatesStore>()(() => ({
   status: null,
+  beta: null,
   justChecked: false,
   updatedDismissed: false,
   dialogOpen: false,
@@ -101,9 +108,29 @@ export function openReleaseNotes(target: ReleaseNotesTarget): void {
   useUpdatesStore.setState({ releaseNotesTarget: target })
 }
 
-/** Closes the in-app release notes modal while preserving underlying context. */
+/** Marks the current version's post-update sidebar notice as read so it stays hidden. */
+export function dismissUpdatedNotice(): void {
+  const { status, updatedDismissed } = useUpdatesStore.getState()
+  if (status?.current) {
+    writeJson(UPDATED_NOTICE_KEY, status.current)
+  }
+  if (!updatedDismissed) {
+    useUpdatesStore.setState({ updatedDismissed: true })
+  }
+}
+
+/** Closes the in-app release notes modal and marks the post-update notice read when opened from it. */
 export function closeReleaseNotes(): void {
-  useUpdatesStore.setState({ releaseNotesTarget: null })
+  const { releaseNotesTarget, status } = useUpdatesStore.getState()
+  const shouldDismiss = shouldDismissUpdatedNoticeOnReleaseNotesClose(releaseNotesTarget, status)
+  if (shouldDismiss && status?.current) {
+    writeJson(UPDATED_NOTICE_KEY, status.current)
+  }
+  useUpdatesStore.setState(
+    shouldDismiss
+      ? { releaseNotesTarget: null, updatedDismissed: true }
+      : { releaseNotesTarget: null },
+  )
 }
 
 // Renderer-side memory cache so revisiting a release renders synchronously without flicker.
@@ -277,9 +304,45 @@ function updatedNoticeDismissed(status: UpdateStatus): boolean {
   return false
 }
 
+export async function refreshBetaStatus(
+  revalidate = false,
+): Promise<BetaVerificationSnapshot | null> {
+  try {
+    const beta = await window.kettu.updates.betaStatus(revalidate)
+    useUpdatesStore.setState({ beta })
+    return beta
+  } catch {
+    return useUpdatesStore.getState().beta
+  }
+}
+
+export async function submitBetaVote(input: BetaVoteRequest): Promise<BetaVerificationSnapshot> {
+  const beta = await window.kettu.updates.betaVote(input)
+  useUpdatesStore.setState({ beta })
+  return beta
+}
+
+export async function dismissBetaPrompt(): Promise<void> {
+  const beta = await window.kettu.updates.dismissBetaPrompt()
+  useUpdatesStore.setState({ beta })
+  if (isBetaVotingOpen(beta.status) && beta.status?.myVote === null) {
+    setSettingsDot(true)
+  }
+}
+
+/** Returns whether this computer is currently running a Beta build. */
+export function useIsLocalBetaBuild(): boolean {
+  const beta = useUpdatesStore((s) => s.beta)
+  const statusChannel = useUpdatesStore((s) => s.status?.channel)
+  if (beta?.status) return beta.status.isActiveBeta
+  return statusChannel === 'beta'
+}
+
 export async function initUpdates(): Promise<void> {
   window.kettu.updates.onChanged((status) => useUpdatesStore.setState({ status }))
+  window.kettu.updates.onBetaChanged((beta) => useUpdatesStore.setState({ beta }))
   const status = await window.kettu.updates.getStatus()
   const updatedDismissed = updatedNoticeDismissed(status)
   useUpdatesStore.setState(updatedDismissed ? { status, updatedDismissed } : { status })
+  void refreshBetaStatus(false)
 }

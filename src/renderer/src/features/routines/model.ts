@@ -1,6 +1,8 @@
 // How routines, their schedules and their runs read in the interface.
 
 import type { AgentOptions, Project } from '@shared/agent-host'
+import { decodeProviderModelChoice, providerEffortOptionId } from '@shared/agent-providers'
+import { harnessOf } from '@shared/agents'
 import { markdownFirstLine } from '@shared/markdown-line'
 import {
   FAILED_RUN_STATUSES,
@@ -14,6 +16,7 @@ import {
   type RunView,
   type Schedule,
 } from '@shared/routines'
+import type { AgentId } from '@shared/thread'
 import { startConfig, startValues } from '@renderer/features/session/new-session/start-options'
 import { limitPhrase, shortDuration } from '@renderer/lib/format'
 import { currentLocale, i18n } from '@renderer/lib/i18n'
@@ -143,10 +146,10 @@ export function runsHint(routine: RoutineView, now = Date.now()): string {
 }
 
 /** Under New routine's empty history: what Run now does once it exists, and its first run. */
-export function firstRunHint(schedule: Schedule, now = Date.now()): string {
-  const first = validateSchedule(schedule, now)
+export function firstRunHint(schedule: Schedule, now = Date.now(), timeZone?: string): string {
+  const first = validateSchedule(schedule, now, timeZone)
     ? undefined
-    : nextRuns(schedule, now, { count: 1 })[0]
+    : nextRuns(schedule, now, { count: 1, ...(timeZone ? { timeZone } : {}) })[0]
   return first
     ? i18n.t('routines:runsHint.newAt', { when: runDay(first.at, now) })
     : i18n.t('routines:runsHint.new')
@@ -217,7 +220,8 @@ export function runEntries(runs: readonly RunView[]): RunEntry[] {
     if (
       run.status === 'skipped' &&
       last?.run.status === 'skipped' &&
-      last.run.reason === run.reason
+      last.run.reason === run.reason &&
+      (last.run.error?.message ?? null) === (run.error?.message ?? null)
     ) {
       last.skipped++
     } else {
@@ -256,9 +260,12 @@ export function runStatus(run: RoutineRun): string {
     case 'interrupted':
       return i18n.t('routines:run.interrupted')
     case 'skipped':
-      return run.reason === 'plan_limit'
-        ? i18n.t('routines:run.skippedLimit')
-        : i18n.t('routines:run.skippedOverlap')
+      if (run.reason === 'plan_limit') return i18n.t('routines:run.skippedLimit')
+      if (run.reason === 'overlap') return i18n.t('routines:run.skippedOverlap')
+      if (run.error?.message) {
+        return i18n.t('routines:run.skippedReason', { reason: run.error.message })
+      }
+      return i18n.t('routines:run.skippedOverlap')
   }
 }
 
@@ -545,12 +552,41 @@ export function optionValues(options: RoutineOption[]): OptionValues {
 }
 
 /** The model, model config and thought level values a routine saves for its agent. */
-export function routineOptions(entry: AgentOptions, values: OptionValues): RoutineOption[] {
+export function routineOptions(
+  entry: AgentOptions | undefined,
+  values: OptionValues,
+  agentId?: AgentId,
+): RoutineOption[] {
+  if (!entry) {
+    return Object.entries(values).map(([id, value]) => ({ id, value }))
+  }
   const wanted = startValues(entry, values)
   const kept = new Set(['model', 'model_config', 'thought_level'])
-  return startConfig(entry, values)
+  const out = startConfig(entry, values)
     .filter((option) => kept.has(option.category) && wanted[option.id] !== undefined)
     .map((option) => ({ id: option.id, value: wanted[option.id]! }))
+
+  const modelOpt = entry.config.find((o) => o.category === 'model')
+  const modelId = modelOpt?.id ?? 'model'
+  const rawModel =
+    typeof values[modelId] === 'string'
+      ? (values[modelId] as string)
+      : modelId !== 'model' && typeof values.model === 'string'
+        ? (values.model as string)
+        : null
+  if (rawModel && decodeProviderModelChoice(rawModel)) {
+    const upsert = (id: string, value: string | boolean) => {
+      const idx = out.findIndex((item) => item.id === id)
+      if (idx >= 0) out[idx] = { id, value }
+      else out.push({ id, value })
+    }
+    upsert(modelId, rawModel)
+    const effortId = providerEffortOptionId(harnessOf(agentId ?? entry.agentId))
+    if (effortId && typeof values[effortId] === 'string') {
+      upsert(effortId, values[effortId])
+    }
+  }
+  return out
 }
 
 /** The project a routine's runs work in, or null for its own scratch folder. */
@@ -574,13 +610,26 @@ export interface RoutineDuplicateDraft {
 export function cloneSchedule(schedule: Schedule): Schedule {
   switch (schedule.kind) {
     case 'once':
-      return { kind: 'once', at: schedule.at }
+      return {
+        kind: 'once',
+        at: schedule.at,
+        ...(schedule.timeZone ? { timeZone: schedule.timeZone } : {}),
+      }
     case 'every':
       return { kind: 'every', minutes: schedule.minutes, from: schedule.from }
     case 'weekly':
-      return { kind: 'weekly', days: [...schedule.days], time: schedule.time }
+      return {
+        kind: 'weekly',
+        days: [...schedule.days],
+        time: schedule.time,
+        ...(schedule.timeZone ? { timeZone: schedule.timeZone } : {}),
+      }
     case 'cron':
-      return { kind: 'cron', expression: schedule.expression }
+      return {
+        kind: 'cron',
+        expression: schedule.expression,
+        ...(schedule.timeZone ? { timeZone: schedule.timeZone } : {}),
+      }
   }
 }
 
@@ -608,6 +657,7 @@ export function duplicateRoutineDraft(routine: Routine): RoutineDraft {
       ? { readRoots: [...routine.readRoots] }
       : {}),
     ...(routine.botId !== undefined ? { botId: routine.botId } : {}),
+    ...(routine.inheritBotAgent ? { inheritBotAgent: true } : {}),
     options: routine.options.map((option) => ({ id: option.id, value: option.value })),
     trigger: { kind: 'schedule', schedule: cloneSchedule(routine.trigger.schedule) },
     scope: { level: routine.scope.level, web: routine.scope.web },

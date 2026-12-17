@@ -13,7 +13,9 @@ import type * as acp from '@agentclientprotocol/sdk/unstable'
 import {
   inferSwarmWorkerRole,
   normalizeSwarmWorkspaceMode,
+  parseSwarmMentions,
   type SwarmMemberInfo,
+  type SwarmMemberState,
   type SwarmSnapshot,
   type SwarmWorkspaceMode,
 } from '@shared/swarm'
@@ -56,6 +58,8 @@ const SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
   'send_message',
   'manage_subagents',
   'swarm',
+  'post_message',
+  'swarm_wait',
   'run_workflow',
 ])
 const RUNNING: ReadonlySet<string> = new Set([
@@ -70,6 +74,10 @@ const SELF = 'self'
 /** How soon the store is read after such a call, and how often while the work runs. */
 export const FIRST_READ_MS = 300
 export const READ_MS = 1_000
+/** Consecutive non-RUNNING SQLite polls required before marking a running subagent ended. */
+export const NON_RUNNING_CONFIRM_POLLS = 2
+/** Grace period after live ACP child activity during which a non-RUNNING SQLite read is deferred. */
+export const CHILD_ACTIVITY_GRACE_MS = 2_000
 /** 连续无子代理状态变化时的轮询退避阶梯（毫秒）：1s -> 2s -> 4s -> 6s。 */
 export const IDLE_BACKOFF_MS = [1_000, 2_000, 4_000, 6_000] as const
 /** 遭遇 SQLITE_BUSY 或读取异常时的轮询退避阶梯（毫秒，上限 8s）：1s -> 2s -> 4s -> 8s。 */
@@ -252,10 +260,36 @@ function oneLine(value: string): string {
 }
 
 /** The name agy gives the tool beside a call, which ACP has no field for. */
-function toolName(update: acp.ToolCallUpdate): string | null {
+function toolName(update: acp.SessionUpdate): string | null {
+  if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') {
+    return null
+  }
   const name = (update as { name?: unknown }).name
   if (typeof name === 'string') return name
   return update.title?.startsWith('Run ') ? update.title.slice('Run '.length) : null
+}
+
+/**
+ * Whether a live ACP `session/update` reflects active ongoing execution by a subagent (as opposed
+ * to metadata refreshes, empty chunks, `swarm_wait`, or trailing tool completion updates).
+ */
+export function isActiveSubagentUpdate(update: acp.SessionUpdate): boolean {
+  if (update.sessionUpdate === 'tool_call') {
+    return toolName(update) !== 'swarm_wait'
+  }
+  if (update.sessionUpdate === 'tool_call_update') {
+    if (toolName(update) === 'swarm_wait') return false
+    return (
+      update.status === undefined || update.status === 'pending' || update.status === 'in_progress'
+    )
+  }
+  if (
+    update.sessionUpdate === 'agent_thought_chunk' ||
+    update.sessionUpdate === 'agent_message_chunk'
+  ) {
+    return update.content.type === 'text' ? update.content.text.trim() !== '' : true
+  }
+  return update.sessionUpdate === 'plan'
 }
 
 /** An `invoke_subagent` call: what the child is to do, which names and describes it. */
@@ -266,6 +300,7 @@ interface StartCall {
   type: string | null
   /** The child it started, once the store showed one. */
   child: string | null
+  failed?: boolean
 }
 
 /** 一次 `swarm(action="add")` 调用展开出的单个 Worker 启动记录。 */
@@ -293,8 +328,18 @@ interface Known {
    * a non-running status or the child is messaged again.
    */
   staleRunning: boolean
+  /**
+   * Set when a Swarm worker parked itself via `swarm_wait` (or disk `members.json` reported
+   * `waiting` / `stopped`) so a lingering `CASCADE_RUN_STATUS_RUNNING` SQLite row does not keep
+   * it spinning until the worker genuinely wakes up.
+   */
+  swarmWaiting: boolean
   /** 若该子代理属于 Swarm，则保存最近一次下发的成员元数据。 */
   swarmMember: SwarmMemberInfo | null
+  /** Consecutive SQLite polls that reported this running child as non-RUNNING or missing. */
+  nonRunningStreak: number
+  /** Timestamp of the most recent live non-replay ACP execution update observed for this child. */
+  lastActivityAt: number
 }
 
 /** What the tracker needs of the connection. */
@@ -303,6 +348,8 @@ export interface SubagentHost {
   target(sessionId: string): SessionTarget | undefined
   /** Whether Kettu's prompt in the session runs. */
   prompting(sessionId: string): boolean
+  /** Whether the session is currently idle waiting on background work (open prompt in agy). */
+  waitingBackground?(sessionId: string): boolean
   /**
    * 查询宿主是否已记录指定历史子代理（即使该子代理已从活跃内存卸载）。
    */
@@ -327,7 +374,11 @@ export interface SubagentHost {
     childId: string,
     parentId: string,
     agentName: string,
-  ): Omit<SwarmMemberInfo, 'coordinatorSessionId' | 'directPromptable'> | null
+  ):
+    | (Omit<SwarmMemberInfo, 'coordinatorSessionId' | 'directPromptable'> & {
+        state?: SwarmMemberState
+      })
+    | null
   log(level: 'info' | 'warn', message: string): void
 }
 
@@ -339,6 +390,14 @@ export class AgySubagents {
   private readonly known = new Map<string, Known>()
   /** Sessions whose running turn called one of the tools that start or message sub-agents. */
   private readonly watching = new Set<string>()
+  /**
+   * Root sessions whose post-restart SQLite baseline seed failed (e.g. SQLITE_BUSY); until a
+   * subsequent read succeeds, pre-existing stored children reporting RUNNING are treated as stale
+   * unless explicitly messaged via `send_message`.
+   */
+  private readonly pendingRestartSeeds = new Set<string>()
+  /** Subagents explicitly messaged since the latest process restart. */
+  private readonly messagedSinceRestart = new Set<string>()
   private timer: ReturnType<typeof setTimeout> | null = null
   private timerDueAt = 0
   private reading = false
@@ -350,6 +409,8 @@ export class AgySubagents {
   private errorStreak = 0
   /** 在途读取期间收到 noted / turnEnded / restarted 快速探测信号时置位。 */
   private fastProbeRequested = false
+  /** Set during a tick when any running child deferred a non-RUNNING read awaiting confirmation. */
+  private pendingConfirm = false
 
   constructor(
     private readonly store: AgyStore,
@@ -361,13 +422,52 @@ export class AgySubagents {
    * the store is read soon; a replay's calls name the children the replay shows after it.
    */
   noted(sessionId: string, update: acp.SessionUpdate, replaying: boolean): void {
+    const selfKnown = this.known.get(sessionId)
+    if (selfKnown && !replaying) {
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        const selfTool = toolName(update)
+        if (selfTool === 'swarm_wait') {
+          if (update.status === 'completed') {
+            this.markChildSwarmWaiting(sessionId)
+          }
+        } else if (isActiveSubagentUpdate(update)) {
+          selfKnown.nonRunningStreak = 0
+          selfKnown.lastActivityAt = Date.now()
+          if (selfKnown.swarmWaiting && !selfKnown.killed && update.sessionUpdate === 'tool_call') {
+            this.markChildSwarmAwake(sessionId)
+          } else if (
+            !selfKnown.running &&
+            !selfKnown.killed &&
+            !selfKnown.swarmWaiting &&
+            selfKnown.loaded
+          ) {
+            this.reviveRunningChild(sessionId, selfKnown)
+          }
+        }
+      } else if (isActiveSubagentUpdate(update)) {
+        selfKnown.nonRunningStreak = 0
+        selfKnown.lastActivityAt = Date.now()
+        if (selfKnown.swarmWaiting && !selfKnown.killed) {
+          this.markChildSwarmAwake(sessionId)
+        } else if (
+          !selfKnown.running &&
+          !selfKnown.killed &&
+          !selfKnown.swarmWaiting &&
+          selfKnown.loaded
+        ) {
+          this.reviveRunningChild(sessionId, selfKnown)
+        }
+      }
+    }
+
     if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return
     const name = toolName(update)
     if (name === null || !SUBAGENT_TOOLS.has(name)) return
     if (name === 'invoke_subagent') this.noteStart(sessionId, update)
     else if (name === 'swarm') this.noteSwarm(sessionId, update)
     else if (name === 'send_message') this.noteSendMessage(update)
-    if (replaying || !this.host.prompting(sessionId)) return
+    else if (name === 'post_message' && !replaying) this.notePostMessage(sessionId, update)
+    if (replaying || name === 'swarm_wait' || !this.host.prompting(sessionId)) return
     this.watching.add(sessionId)
     this.requestFastProbe()
   }
@@ -376,8 +476,34 @@ export class AgySubagents {
     const input = record(update.rawInput) ?? record((update as { args?: unknown }).args)
     const recipient = text(input?.Recipient)?.trim() ?? text(input?.recipient)?.trim()
     if (!recipient) return
+    this.messagedSinceRestart.add(recipient)
     const known = this.known.get(recipient)
-    if (known && !known.killed) known.staleRunning = false
+    if (known && !known.killed) {
+      known.staleRunning = false
+      known.swarmWaiting = false
+    }
+  }
+
+  private notePostMessage(sessionId: string, update: acp.ToolCallUpdate): void {
+    const input = record(update.rawInput) ?? record((update as { args?: unknown }).args)
+    const body = text(input?.text) ?? text(input?.message) ?? text(input?.body)
+    if (!body) return
+    const mentions = parseSwarmMentions(body)
+    if (mentions.length === 0) return
+    const mentionsAll = mentions.includes('all')
+    const root = this.rootOf(sessionId)
+    let woke = false
+    for (const [childId, known] of this.known) {
+      if (childId === sessionId || known.killed || !known.swarmWaiting) continue
+      if (this.rootOf(childId) !== root) continue
+      const memberName = known.swarmMember?.name.trim().toLowerCase() ?? ''
+      if (!mentionsAll && (memberName === '' || !mentions.includes(memberName))) continue
+      known.swarmWaiting = false
+      known.staleRunning = false
+      this.watching.add(known.parentId)
+      woke = true
+    }
+    if (woke) this.requestFastProbe()
   }
 
   private noteStart(sessionId: string, update: acp.ToolCallUpdate): void {
@@ -396,6 +522,8 @@ export class AgySubagents {
     call.role = text(input?.Role) ?? call.role
     call.prompt = text(input?.Prompt) ?? call.prompt
     call.type = text(input?.TypeName) ?? call.type
+    if (update.status === 'failed') call.failed = true
+    else if (update.status === 'completed' || update.status === 'in_progress') call.failed = false
   }
 
   /** 解析 `swarm(action="add" | "model" | "kill")` 工具调用，提前记录成员元数据并同步移除/换模型状态。 */
@@ -489,6 +617,73 @@ export class AgySubagents {
     return known ? { running: known.running, killed: known.killed } : null
   }
 
+  /** Returns the tracked parent ACP session id of `childId`, or null when unknown. */
+  parentOf(childId: string): string | null {
+    return this.known.get(childId)?.parentId ?? null
+  }
+
+  /** Whether `childId` is known to have been explicitly killed. */
+  isKilled(childId: string): boolean {
+    return this.known.get(childId)?.killed === true
+  }
+
+  /** Whether `sessionId` has invoked any subagent or swarm worker in memory. */
+  hasInvoked(sessionId: string): boolean {
+    if (this.calls.get(sessionId)?.some((call) => call.child !== null || !call.failed)) {
+      return true
+    }
+    if ((this.swarmCalls.get(sessionId)?.length ?? 0) > 0) return true
+    for (const [childId, known] of this.known) {
+      if (known.parentId === sessionId || this.rootOf(childId) === sessionId) return true
+    }
+    return false
+  }
+
+  /** Whether `sessionId` has any tracked or persisted child subagents in agy's store. */
+  async hasStoredChildren(sessionId: string): Promise<boolean> {
+    if (this.hasInvoked(sessionId)) return true
+    try {
+      const rows = await this.store([sessionId])
+      return rows.length > 0
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Re-activates tracking and resumes polling when a live ACP stream update arrives for a known
+   * subagent that was prematurely marked ended or unloaded.
+   */
+  reviveFromLiveUpdate(childId: string, parentId: string): void {
+    if (this.stopped) return
+    let known = this.known.get(childId)
+    if (known?.killed) return
+    if (!known) {
+      known = {
+        parentId,
+        running: false,
+        killed: false,
+        loaded: true,
+        staleRunning: false,
+        swarmWaiting: false,
+        swarmMember: null,
+        nonRunningStreak: 0,
+        lastActivityAt: 0,
+      }
+      this.known.set(childId, known)
+    }
+    known.loaded = true
+    known.staleRunning = false
+    known.swarmWaiting = false
+    known.nonRunningStreak = 0
+    known.lastActivityAt = Date.now()
+    if (!known.running) {
+      this.reviveRunningChild(childId, known)
+    } else if (!this.timer && !this.reading) {
+      this.requestFastProbe()
+    }
+  }
+
   /** 查询指定子会话是否已在当前父进程中通过 `session/load` 加载。 */
   isLoaded(childId: string): boolean {
     return this.known.get(childId)?.loaded === true
@@ -507,24 +702,32 @@ export class AgySubagents {
       killed: false,
       loaded: true,
       staleRunning: false,
+      swarmWaiting: false,
       swarmMember: null,
+      nonRunningStreak: 0,
+      lastActivityAt: 0,
     })
   }
 
   /**
-   * 当 `AgySwarm` 从磁盘观测到成员 `killed` / `model` / `workspaceMode` 变更时，
-   * 同步刷新对应子代理的 `SubagentInfo.swarmMember`，确保 `directPromptable` 与磁盘一致。
+   * 当 `AgySwarm` 从磁盘观测到成员 `killed` / `waiting` / `stopped` / `model` / `workspaceMode` 变更时，
+   * 同步刷新对应子代理的运行态与 `SubagentInfo.swarmMember`，确保侧栏与 `directPromptable` 与磁盘一致。
    */
   syncSwarmSnapshot(coordinatorId: string, snapshot: SwarmSnapshot): void {
     const coordTarget = this.host.target(coordinatorId)
     const coordinatorSessionId = coordTarget?.context().thread.session.id ?? coordinatorId
     const endedRoots = new Set<string>()
+    let wakeProbe = false
     for (const member of snapshot.members) {
       if (member.role === 'coordinator' || !member.conversationId) continue
       const known = this.known.get(member.conversationId)
       if (!known) continue
       const killed = member.state === 'killed' || known.killed
-      const stopRunning = killed && known.running
+      const waitingOrStopped =
+        !killed &&
+        (member.state === 'waiting' || member.state === 'stopped') &&
+        !this.host.prompting(member.conversationId)
+      const stopRunning = (killed || waitingOrStopped) && known.running
       const next: SwarmMemberInfo = {
         coordinatorSessionId: known.swarmMember?.coordinatorSessionId ?? coordinatorSessionId,
         name: member.name,
@@ -538,13 +741,28 @@ export class AgySubagents {
         known.killed = true
         known.running = false
         known.staleRunning = false
+        known.swarmWaiting = false
+        known.nonRunningStreak = 0
+      } else if (waitingOrStopped) {
+        known.swarmWaiting = true
+        known.staleRunning = false
+        known.running = false
+        known.nonRunningStreak = 0
+      } else if (member.state === 'working' && known.swarmWaiting) {
+        known.swarmWaiting = false
+        this.watching.add(known.parentId)
+        wakeProbe = true
       }
       const swarmChanged = !sameSwarmMemberInfo(known.swarmMember, next)
       if (swarmChanged) known.swarmMember = next
       if (stopRunning || swarmChanged) {
         this.host.target(known.parentId)?.apply(
           subagent(member.conversationId, {
-            ...(stopRunning ? { state: cancelledState() } : {}),
+            ...(stopRunning
+              ? {
+                  state: killed || member.state === 'stopped' ? cancelledState() : idleState(),
+                }
+              : {}),
             ...(swarmChanged ? { swarmMember: next } : {}),
           }),
         )
@@ -557,6 +775,47 @@ export class AgySubagents {
     for (const root of endedRoots) {
       if (!this.running(root)) this.host.settled(root)
     }
+    if (wakeProbe) this.requestFastProbe()
+  }
+
+  private markChildSwarmWaiting(childId: string, stopped = false): void {
+    const known = this.known.get(childId)
+    if (!known || known.killed || this.host.prompting(childId)) return
+    const wasRunning = known.running
+    known.swarmWaiting = true
+    known.staleRunning = false
+    known.nonRunningStreak = 0
+    if (!wasRunning) return
+    known.running = false
+    this.host.target(known.parentId)?.apply(
+      subagent(childId, {
+        state: stopped ? cancelledState() : idleState(),
+      }),
+    )
+    this.host.childStateChanged?.(known.parentId, childId)
+    this.host.childEnded?.(known.parentId, childId)
+    const root = this.rootOf(childId)
+    if (!this.running(root)) this.host.settled(root)
+  }
+
+  private markChildSwarmAwake(childId: string): void {
+    const known = this.known.get(childId)
+    if (!known || known.killed || !known.swarmWaiting) return
+    known.swarmWaiting = false
+    known.staleRunning = false
+    known.nonRunningStreak = 0
+    if (known.running) return
+    this.reviveRunningChild(childId, known)
+  }
+
+  private reviveRunningChild(childId: string, known: Known): void {
+    if (known.running || known.killed) return
+    known.running = true
+    known.staleRunning = false
+    known.nonRunningStreak = 0
+    this.host.target(known.parentId)?.apply(subagent(childId, { state: { kind: 'running' } }))
+    this.host.childStateChanged?.(known.parentId, childId)
+    this.requestFastProbe()
   }
 
   private markChildKilled(childId: string): void {
@@ -567,6 +826,8 @@ export class AgySubagents {
     known.killed = true
     known.running = false
     known.staleRunning = false
+    known.swarmWaiting = false
+    known.nonRunningStreak = 0
     let nextSwarmMember: SwarmMemberInfo | undefined
     if (known.swarmMember && (!known.swarmMember.killed || known.swarmMember.directPromptable)) {
       known.swarmMember = {
@@ -639,10 +900,13 @@ export class AgySubagents {
     const stoppedIds: Array<{ id: string; parentId: string }> = []
     for (const [id, known] of this.known) {
       if (this.rootOf(id) !== root) continue
+      this.messagedSinceRestart.delete(id)
       known.loaded = false
       if (!known.running) continue
       known.running = false
       known.staleRunning = true
+      known.swarmWaiting = false
+      known.nonRunningStreak = 0
       stoppedIds.push({ id, parentId: known.parentId })
     }
     for (const { id, parentId } of stoppedIds) {
@@ -660,22 +924,150 @@ export class AgySubagents {
     }
   }
 
+  /**
+   * Converges in-memory children and seeds pre-restart rows from agy's SQLite store so a fresh
+   * `AgySubagents` instance after a process crash/reconnect never resurrects orphaned
+   * `CASCADE_RUN_STATUS_RUNNING` rows from the dead process.
+   */
+  async reconcileRestarted(sessionId: string): Promise<void> {
+    const root = this.rootOf(sessionId)
+    this.restarted(root)
+    if (this.stopped) return
+    let level = [root]
+    const visited = new Set<string>(level)
+    for (let depth = 0; depth < REPLAY_DEPTH && level.length > 0; depth++) {
+      const rows = await this.read(level)
+      if (this.stopped) return
+      if (rows === null) {
+        this.pendingRestartSeeds.add(root)
+        return
+      }
+      const nextLevel: string[] = []
+      for (const row of rows) {
+        if (!visited.has(row.id)) {
+          visited.add(row.id)
+          nextLevel.push(row.id)
+        }
+        this.seedPreRestartRow(row, root)
+      }
+      level = nextLevel
+    }
+    this.pendingRestartSeeds.delete(root)
+  }
+
+  private seedPreRestartRow(row: AgyChild, root: string): void {
+    const existing = this.known.get(row.id)
+    if (existing) {
+      existing.loaded = false
+      if (row.killed) {
+        existing.killed = true
+        existing.running = false
+        existing.staleRunning = false
+      } else if (!existing.running && RUNNING.has(row.status)) {
+        existing.staleRunning = true
+      }
+      return
+    }
+    const hostSwarm = this.host.swarmMemberFor?.(row.id, row.parentId, row.agent) ?? null
+    const killed =
+      row.killed || hostSwarm?.killed === true || this.isSwarmNameKilled(row.parentId, row.agent)
+    const hostSwarmWaiting =
+      !killed &&
+      !this.host.prompting(row.id) &&
+      (hostSwarm?.state === 'waiting' || hostSwarm?.state === 'stopped')
+    const staleRunning = !killed && !hostSwarmWaiting && RUNNING.has(row.status)
+    const parent = this.host.target(row.parentId)
+    let swarmMember: SwarmMemberInfo | null = null
+    if (hostSwarm) {
+      const rootTarget = this.host.target(root) ?? parent
+      const coordinatorSessionId = rootTarget?.context().thread.session.id ?? root
+      swarmMember = {
+        coordinatorSessionId,
+        name: hostSwarm.name,
+        role: inferSwarmWorkerRole(hostSwarm.name, hostSwarm.role),
+        model: hostSwarm.model ?? null,
+        workspaceMode: hostSwarm.workspaceMode,
+        killed,
+        directPromptable: !killed,
+      }
+    }
+    this.known.set(row.id, {
+      parentId: row.parentId,
+      running: false,
+      killed,
+      loaded: false,
+      staleRunning,
+      swarmWaiting: hostSwarmWaiting,
+      swarmMember,
+      nonRunningStreak: 0,
+      lastActivityAt: 0,
+    })
+    if (!parent) return
+    const childTarget = this.host.target(row.id)
+    const childSession = childTarget?.context().thread.session
+    const stored = this.host.hasStored?.(row.id, row.parentId) === true
+    const childNeedsConverge =
+      childTarget !== undefined &&
+      (childSession?.status === 'running' ||
+        childSession?.status === 'awaiting_permission' ||
+        (staleRunning && childSession?.subagent?.stopReason === null) ||
+        hasOpenTargetEntries(childTarget) ||
+        (killed && childSession?.subagent?.swarmMember?.killed === false))
+    if (!childNeedsConverge && !(staleRunning && !stored)) return
+    parent.apply(
+      subagent(row.id, {
+        state: cancelledState(),
+        ...(swarmMember ? { swarmMember } : {}),
+      }),
+    )
+    this.host.childStateChanged?.(row.parentId, row.id)
+    this.host.childEnded?.(row.parentId, row.id)
+    if (!this.running(root)) this.host.settled(root)
+  }
+
   /** Forgets a session and what is below it, as it closes or before it is replayed again. */
   forget(sessionId: string): void {
     this.calls.delete(sessionId)
     this.swarmCalls.delete(sessionId)
     this.killedSwarmNames.delete(sessionId)
     this.watching.delete(sessionId)
+    this.pendingRestartSeeds.delete(sessionId)
+    this.messagedSinceRestart.delete(sessionId)
     for (const [id, known] of [...this.known]) {
       if (known.parentId === sessionId && this.known.delete(id)) this.forget(id)
     }
   }
 
-  stop(): void {
+  stop(options?: { converge?: boolean }): void {
     this.stopped = true
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
     this.timerDueAt = 0
+    this.watching.clear()
+    this.pendingRestartSeeds.clear()
+    this.messagedSinceRestart.clear()
+    if (options?.converge !== true) return
+    const stoppedIds: Array<{ id: string; parentId: string; root: string }> = []
+    for (const [id, known] of this.known) {
+      known.loaded = false
+      if (!known.running) continue
+      const root = this.rootOf(id)
+      known.running = false
+      known.staleRunning = true
+      known.swarmWaiting = false
+      known.nonRunningStreak = 0
+      stoppedIds.push({ id, parentId: known.parentId, root })
+    }
+    const affectedRoots = new Set<string>()
+    for (const { id, parentId, root } of stoppedIds) {
+      affectedRoots.add(root)
+      this.host.target(parentId)?.apply(subagent(id, { state: cancelledState() }))
+      this.host.childStateChanged?.(parentId, id)
+      this.host.childEnded?.(parentId, id)
+    }
+    for (const root of affectedRoots) {
+      if (!this.running(root)) this.host.settled(root)
+    }
   }
 
   private rootOf(sessionId: string): string {
@@ -717,9 +1109,18 @@ export class AgySubagents {
     const ids = new Set<string>()
     for (const id of this.watching) if (this.host.target(id)) ids.add(id)
     for (const [id, known] of this.known) {
-      if (!known.running) continue
-      if (this.host.target(known.parentId)) ids.add(known.parentId)
-      if (this.host.target(id)) ids.add(id)
+      if (known.running) {
+        if (this.host.target(known.parentId)) ids.add(known.parentId)
+        if (this.host.target(id)) ids.add(id)
+      } else if (
+        !known.killed &&
+        !known.swarmWaiting &&
+        !known.staleRunning &&
+        this.host.waitingBackground?.(this.rootOf(id)) === true &&
+        this.host.target(known.parentId)
+      ) {
+        ids.add(known.parentId)
+      }
     }
     return [...ids]
   }
@@ -740,6 +1141,7 @@ export class AgySubagents {
     // A turn that ended before this read started everything it started by now.
     const ended = [...this.watching].filter((id) => !this.host.prompting(id))
     this.reading = true
+    this.pendingConfirm = false
     let nextDelay: number | undefined
     try {
       const rows = await this.read(parents)
@@ -769,10 +1171,28 @@ export class AgySubagents {
           }
           if (await this.see(row, false)) changed = true
         }
-        // 若某个先前运行中的子智能体记录已从存储中消失，及时结束其运行态以免永久阻塞模式切换。
+        // After consecutive confirmations that a previously running child row is gone from the store,
+        // settle its running state so mode switches are not blocked forever.
         const queried = new Set(parents)
+        for (const parentId of parents) {
+          this.pendingRestartSeeds.delete(this.rootOf(parentId))
+        }
+        const now = Date.now()
         for (const [id, known] of this.known) {
           if (!known.running || !queried.has(known.parentId) || seen.has(id)) continue
+          if (!known.killed) {
+            if (known.lastActivityAt > 0 && now - known.lastActivityAt < CHILD_ACTIVITY_GRACE_MS) {
+              known.nonRunningStreak = 0
+              this.pendingConfirm = true
+              continue
+            }
+            known.nonRunningStreak += 1
+            if (known.nonRunningStreak < NON_RUNNING_CONFIRM_POLLS) {
+              this.pendingConfirm = true
+              continue
+            }
+          }
+          known.nonRunningStreak = 0
           known.running = false
           changed = true
           this.host.target(known.parentId)?.apply(subagent(id, { state: cancelledState() }))
@@ -782,9 +1202,9 @@ export class AgySubagents {
           if (!this.running(root)) this.host.settled(root)
         }
 
-        if (changed || hasInitializing) {
-          // 观测到任何子代理状态变化（或尚在初始化的新记录）时立刻恢复最快 1s 探测，
-          // 若后续持续无变化则自然推进到 2s -> 4s -> 6s。
+        if (changed || hasInitializing || this.pendingConfirm) {
+          // Keep the fastest 1s probe interval after any state change, initializing child, or
+          // pending non-RUNNING confirmation; back off to 2s -> 4s -> 6s once quiet.
           nextDelay = IDLE_BACKOFF_MS[0]
           this.idleStreak = 1
         } else {
@@ -868,22 +1288,50 @@ export class AgySubagents {
   private async see(row: AgyChild, replay: boolean): Promise<boolean> {
     const known = this.known.get(row.id)
     if (known) {
-      const hostSwarmKilled =
-        this.host.swarmMemberFor?.(row.id, row.parentId, row.agent)?.killed === true
+      const hostSwarm = this.host.swarmMemberFor?.(row.id, row.parentId, row.agent) ?? null
+      const hostSwarmKilled = hostSwarm?.killed === true
       const killed =
         row.killed ||
         known.killed ||
         hostSwarmKilled ||
         this.isSwarmNameKilled(row.parentId, row.agent)
+      const hostSwarmWaiting =
+        !killed &&
+        !this.host.prompting(row.id) &&
+        (hostSwarm?.state === 'waiting' || hostSwarm?.state === 'stopped')
       if (killed || !RUNNING.has(row.status) || this.host.prompting(row.id)) {
         known.staleRunning = false
+        known.swarmWaiting = false
       }
-      const running = !killed && !known.staleRunning && RUNNING.has(row.status)
+      if (hostSwarmWaiting) {
+        known.swarmWaiting = true
+      }
+      const running =
+        !killed && !known.staleRunning && !known.swarmWaiting && RUNNING.has(row.status)
+      if (running) known.nonRunningStreak = 0
       const killedChanged = killed && !known.killed
       const runningChanged = known.running !== running
       // 已跟踪的子智能体只要不再处于运行态（无论是 IDLE、killed 还是其他非空终态），都应解除运行标记。
       if (!running && row.status === '' && !killed && !killedChanged) return false
       if ((!runningChanged && !killedChanged) || replay) return false
+      if (runningChanged && !running && !killed && !known.swarmWaiting && !known.staleRunning) {
+        // Require consecutive non-RUNNING SQLite polls (and no recent live ACP activity) before
+        // settling a running child, guarding against transient shared-SQLite clobbers.
+        const now = Date.now()
+        if (known.lastActivityAt > 0 && now - known.lastActivityAt < CHILD_ACTIVITY_GRACE_MS) {
+          known.nonRunningStreak = 0
+          this.pendingConfirm = true
+          return false
+        }
+        known.nonRunningStreak += 1
+        if (known.nonRunningStreak < NON_RUNNING_CONFIRM_POLLS) {
+          this.pendingConfirm = true
+          return false
+        }
+        known.nonRunningStreak = 0
+      } else if (!running) {
+        known.nonRunningStreak = 0
+      }
       known.running = running
       if (killed) known.killed = true
       if (running) {
@@ -902,7 +1350,11 @@ export class AgySubagents {
       this.host.target(known.parentId)?.apply(
         subagent(row.id, {
           ...(runningChanged
-            ? { state: running ? { kind: 'running' } : stopped(row, killed) }
+            ? {
+                state: running
+                  ? { kind: 'running' }
+                  : stopped(row, killed || hostSwarm?.state === 'stopped'),
+              }
             : {}),
           ...(nextSwarmMember ? { swarmMember: nextSwarmMember } : {}),
         }),
@@ -925,17 +1377,32 @@ export class AgySubagents {
       peekedSwarm?.killed === true ||
       hostSwarm?.killed === true ||
       this.isSwarmNameKilled(row.parentId, row.agent)
-    const running = !killed && RUNNING.has(row.status)
+    const hostSwarmWaiting =
+      !killed &&
+      !this.host.prompting(row.id) &&
+      (hostSwarm?.state === 'waiting' || hostSwarm?.state === 'stopped')
+    const running = !killed && !hostSwarmWaiting && RUNNING.has(row.status)
     // A child agy has not given a status yet is read again.
-    if (!running && row.status !== IDLE && !killed) return false
+    if (!running && row.status !== IDLE && !killed && !hostSwarmWaiting) return false
     const parent = this.host.target(row.parentId)
     if (!parent) return false
-    const runs = running && !replay
     const stored = this.host.hasStored?.(row.id, row.parentId) === true
-    const liveSession = this.host.target(row.id)?.context().thread.session
+    const staleAfterRestart =
+      !replay &&
+      running &&
+      stored &&
+      this.pendingRestartSeeds.has(this.rootOf(row.parentId)) &&
+      !this.messagedSinceRestart.has(row.id)
+    const runs = running && !replay && !staleAfterRestart
+    const liveTarget = this.host.target(row.id)
+    const liveSession = liveTarget?.context().thread.session
     const needsLiveConverge =
       liveSession !== undefined &&
       (liveSession.status === 'running' ||
+        liveSession.status === 'awaiting_permission' ||
+        (staleAfterRestart &&
+          (liveSession.subagent?.stopReason === null ||
+            (liveTarget !== undefined && hasOpenTargetEntries(liveTarget)))) ||
         (killed && liveSession.subagent?.swarmMember?.killed === false))
     // 非全量回放场景下，已结束且宿主已登记的历史子代理直接跳过，既不拉进活跃内存，也不向父 agy 发 session/load。
     if (!runs && !replay && stored && !needsLiveConverge) {
@@ -944,8 +1411,11 @@ export class AgySubagents {
         running: false,
         killed,
         loaded: false,
-        staleRunning: false,
+        staleRunning: staleAfterRestart,
+        swarmWaiting: hostSwarmWaiting,
         swarmMember: null,
+        nonRunningStreak: 0,
+        lastActivityAt: 0,
       })
       return false
     }
@@ -954,8 +1424,8 @@ export class AgySubagents {
       await this.host.prepareLive?.(row.id, row.parentId)
     }
 
-    const swarmCall = this.swarmStartOf(row)
-    const call = swarmCall || hostSwarm ? null : this.startOf(row)
+    const swarmCall = staleAfterRestart ? null : this.swarmStartOf(row)
+    const call = staleAfterRestart || swarmCall || hostSwarm ? null : this.startOf(row)
 
     let swarmMember: SwarmMemberInfo | null = null
     if (swarmCall || hostSwarm) {
@@ -980,8 +1450,11 @@ export class AgySubagents {
       running: runs,
       killed: swarmMember?.killed ?? killed,
       loaded: false,
-      staleRunning: replay && running,
+      staleRunning: (replay || staleAfterRestart) && running,
+      swarmWaiting: hostSwarmWaiting,
       swarmMember,
+      nonRunningStreak: 0,
+      lastActivityAt: 0,
     }
     this.known.set(row.id, shown)
 
@@ -1003,7 +1476,14 @@ export class AgySubagents {
         ...(description !== null ? { description } : {}),
         canCancel: false,
         // A child that ran in an earlier process stopped with it.
-        state: runs ? { kind: 'running' } : stopped(row, (replay && running) || shown.killed),
+        state: runs
+          ? { kind: 'running' }
+          : stopped(
+              row,
+              ((replay || staleAfterRestart) && running) ||
+                shown.killed ||
+                hostSwarm?.state === 'stopped',
+            ),
         ...(swarmMember ? { swarmMember } : {}),
       }),
     )
@@ -1041,6 +1521,21 @@ export class AgySubagents {
   }
 }
 
+function hasOpenTargetEntries(target: SessionTarget): boolean {
+  const { order, byId } = target.context().thread
+  for (const id of order) {
+    const entry = byId[id]
+    if (!entry) continue
+    if (entry.kind === 'tool' && (entry.status === 'pending' || entry.status === 'in_progress')) {
+      return true
+    }
+    if ((entry.kind === 'agent' || entry.kind === 'thought') && entry.streaming) {
+      return true
+    }
+  }
+  return false
+}
+
 function sameSwarmMemberInfo(a: SwarmMemberInfo | null, b: SwarmMemberInfo | null): boolean {
   if (a === b) return true
   if (!a || !b) return false
@@ -1072,6 +1567,15 @@ function cancelledState(): SubagentState {
   return {
     kind: 'idle',
     stopReason: 'cancelled',
+    error: null,
+    tokens: null,
+  }
+}
+
+function idleState(): SubagentState {
+  return {
+    kind: 'idle',
+    stopReason: 'end_turn',
     error: null,
     tokens: null,
   }

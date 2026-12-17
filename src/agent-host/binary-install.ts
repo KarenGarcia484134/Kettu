@@ -11,6 +11,7 @@ import type { AgentId } from '@shared/thread'
 import { findCommand, getEnv, type Env } from './find-command'
 import type { ManifestBinarySpec } from './manifest-binary-update'
 import { formatCommand, quotePowerShell } from './quote'
+import { isVersion } from './versions'
 
 /** One platform's release archive, as the ACP Registry lists it. */
 export interface ArchiveEntry {
@@ -42,8 +43,8 @@ export interface ArchiveRoute {
  * installed by its install script or standalone installer rather than npm or Homebrew.
  */
 export interface ProgramVersionCheck {
-  /** HTTPS endpoints tried in order for this platform and architecture; empty when unsupported. */
-  urls(platform: Platform, arch: string): readonly string[]
+  /** HTTPS endpoints tried in order for this platform, architecture and optional release channel; empty when unsupported. */
+  urls(platform: Platform, arch: string, channel?: string): readonly string[]
   /** Extracts the newest semver version from the response body, or null when unreadable. */
   parse(body: string): string | null
 }
@@ -74,6 +75,11 @@ export interface BinaryInstalls {
   scriptExtraHomes?: string[][]
   /** The program's own update command, for a script install that has one, such as `claude update`. */
   selfUpdate?: string[]
+  /**
+   * Builds version-pinned self-update arguments (such as `claude install <version>`) so execution
+   * installs the exact detected target version rather than drifting to a different channel.
+   */
+  selfUpdateVersion?(version: string): string[]
   /** Official release version endpoint for standalone/script installs. */
   versionCheck?: ProgramVersionCheck
   /** Direct release-manifest download/update spec for standalone single-binary CLIs. */
@@ -82,6 +88,12 @@ export interface BinaryInstalls {
   winget?: string
   /** The npm package, installed globally. */
   npm?: string
+  /**
+   * Optional platform-specific companion npm packages (such as `@openai/codex-win32-x64`) whose
+   * native binaries may be hoisted beside the meta-package in `node_modules` or inside pnpm's
+   * `.pnpm` store, so install-method detection still recognizes them as installs of `npm`.
+   */
+  npmPlatformPackages?: readonly string[]
   /**
    * The npm package does not ship a runnable native executable on Windows (for example, it only
    * writes a `.cmd` shim for a JS script), so Windows omits npm from offered install and update
@@ -481,7 +493,7 @@ export function installMethodOf(
     const base = ctx.platform === 'win32' ? folder.toLowerCase().replaceAll('\\', '/') : folder
     return file.startsWith(base.endsWith('/') ? base : `${base}/`)
   }
-  const global = installs.npm ? globalInstallOf(realPath, installs.npm, ctx.platform) : null
+  const global = packageGlobalInstallOf(installs, realPath, ctx.platform)
   // A package manager's global store (pnpm/yarn/bun, or Unix npm `<prefix>/lib/node_modules`)
   // always beats script folders, including a pnpm global store nested under ~/.local/bin.
   // Non-global node_modules trees (and Windows app-managed homes like ~/.pi/agent/install) yield
@@ -566,6 +578,47 @@ export function globalInstallOf(
 }
 
 /**
+ * The global package-manager install `file` belongs to, checking `installs.npm` first and then
+ * any companion `npmPlatformPackages` (such as hoisted `@openai/codex-win32-x64`).
+ */
+export function packageGlobalInstallOf(
+  installs: Pick<BinaryInstalls, 'npm' | 'npmPlatformPackages'>,
+  file: string,
+  platform: Platform,
+): GlobalInstall | null {
+  if (!installs.npm) return null
+  const direct = globalInstallOf(file, installs.npm, platform)
+  if (direct) return direct
+  for (const pkg of installs.npmPlatformPackages ?? []) {
+    const match = globalInstallOf(file, pkg, platform)
+    if (match) return match
+  }
+  return null
+}
+
+/**
+ * Whether `file` lives inside a desktop app or store package (such as Windows Microsoft Store /
+ * MSIX `WindowsApps` or a macOS `.app/Contents/` bundle) whose binaries are updated by the
+ * enclosing app rather than by a standalone CLI self-update command.
+ */
+export function isAppManagedBinaryPath(file: string, platform: Platform): boolean {
+  if (platform === 'win32') {
+    const normalized = file
+      .toLowerCase()
+      .replaceAll('\\', '/')
+      .replace(/^\/\/\?\//, '')
+    return (
+      /^[a-z]:\/(?:program files(?: \(x86\))?\/)?windowsapps\//.test(normalized) ||
+      normalized.includes('/appdata/local/microsoft/windowsapps/')
+    )
+  }
+  if (platform === 'darwin') {
+    return /\.app\/contents\//i.test(file)
+  }
+  return false
+}
+
+/**
  * The file a shell shim starts, as pnpm writes one for each global command: the last path it
  * quotes after `$basedir/`, other than Node.js itself, taken from the shim's folder. Null for any
  * other file.
@@ -610,19 +663,24 @@ export interface UpdatePlan {
  * so a copy-pasted command targets the exact active binary.
  */
 export function selfUpdatePlan(
-  installs: Pick<BinaryInstalls, 'selfUpdate'>,
+  installs: Pick<BinaryInstalls, 'selfUpdate' | 'selfUpdateVersion'>,
   program: string,
   platform: Platform,
   fullPath = false,
+  version?: string | null,
 ): UpdatePlan | null {
-  if (!installs.selfUpdate) return null
+  const args =
+    version && isVersion(version) && installs.selfUpdateVersion
+      ? installs.selfUpdateVersion(version)
+      : installs.selfUpdate
+  if (!args) return null
   const words = {
     command: fullPath ? program : platformPath(platform).basename(program),
-    args: installs.selfUpdate,
+    args,
   }
   return {
     command: formatCommand(words, platform),
-    run: { program, args: installs.selfUpdate },
+    run: { program, args },
   }
 }
 
@@ -647,7 +705,7 @@ export async function updatePlan(
   const { platform } = ctx
   switch (method) {
     case 'script': {
-      const selfPlan = selfUpdatePlan(installs, ctx.program, platform)
+      const selfPlan = selfUpdatePlan(installs, ctx.program, platform, false, ctx.version)
       if (selfPlan) return selfPlan
       if (platform === 'win32') {
         if (!installs.scriptWin) return null

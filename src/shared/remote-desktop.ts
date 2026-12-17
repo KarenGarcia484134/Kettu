@@ -1,6 +1,7 @@
 // Shared models, runtime validators, and binary/JSON stream codecs for Remote Desktop.
 // Uses only cross-platform standard primitives declared in `runtime.d.ts`.
 
+import { compareNativePluginVersions } from './native-plugins'
 import { PortRequestError, type PortConnectionState } from './port-rpc'
 
 /**
@@ -31,8 +32,14 @@ export const REMOTE_DESKTOP_MAX_CONTROL_MESSAGE_BYTES = 65_536
 /** Length header bytes for `rd/control` framing (uint32 Big-Endian). */
 export const REMOTE_DESKTOP_CONTROL_HEADER_BYTES = 4
 
-/** Maximum unacknowledged video frames per viewer on the JSON/base64 RPC path. */
+/** Maximum unacknowledged video frames per viewer on the JSON/base64 RPC path (legacy constant). */
 export const REMOTE_DESKTOP_MAX_IN_FLIGHT_FRAMES = 2
+
+/** Extreme runaway unacked frame ceiling on the RPC path before dropping cleanly to the next IDR once. */
+export const REMOTE_DESKTOP_RUNAWAY_IN_FLIGHT_FRAMES = 45
+
+/** Maximum underlying Data Lane / SCTP send buffer bytes before dropping whole delta frames to next IDR once. */
+export const REMOTE_DESKTOP_SCTP_MAX_BUFFERED_BYTES = 1_572_864
 
 /** Maximum display index allowed in the 24-byte video packet header. */
 export const REMOTE_DESKTOP_MAX_DISPLAY_INDEX = 15
@@ -92,6 +99,8 @@ export const REMOTE_DESKTOP_NOTICE_CODES = [
   'uipi_blocked',
   'permission_lost',
   'encoder_fallback',
+  'display_asleep',
+  'no_active_display',
 ] as const
 export type RemoteDesktopNoticeCode = (typeof REMOTE_DESKTOP_NOTICE_CODES)[number]
 
@@ -100,8 +109,12 @@ export const REMOTE_DESKTOP_CLOSE_REASONS = [
   'kicked_by_owner',
   'plugin_stopped',
   'disabled',
+  'idle_timeout',
 ] as const
 export type RemoteDesktopCloseReason = (typeof REMOTE_DESKTOP_CLOSE_REASONS)[number]
+
+/** Idle keep-alive timeout before a suspended background viewer session disconnects automatically. */
+export const REMOTE_DESKTOP_IDLE_SUSPEND_MS = 5 * 60_000
 
 export const REMOTE_DESKTOP_PERMISSION_KINDS = ['screenRecording', 'accessibility'] as const
 export type RemoteDesktopPermissionKind = (typeof REMOTE_DESKTOP_PERMISSION_KINDS)[number]
@@ -136,23 +149,43 @@ export interface RemoteDesktopDisplay {
   primary: boolean
 }
 
+export type RemoteDesktopRouteKind =
+  'lan-direct' | 'direct' | 'p2p' | 'own-relay' | 'ssh' | 'local' | 'relay'
+
+export type RemoteDesktopTransportHint = 'direct' | 'p2p' | 'relay'
+
 export interface RemoteDesktopControllerInfo {
   viewerId: string
   deviceId: string
   deviceName: string
-  via: 'direct' | 'relay' | 'local'
+  via: 'direct' | 'p2p' | 'relay' | 'local'
+  /** Distinguishes human viewers from automated `caller.kind = 'agent'` vision sessions. */
+  callerKind?: 'local' | 'remote' | 'agent'
+  /** Present when `callerKind === 'agent'`. */
+  agentName?: string
+  /** Display name of the paired computer driving an automated session, when cross-host. */
+  sourceHostName?: string
 }
 
 export interface RemoteDesktopAgentOperator {
   sessionId: string
   agentName: string
+  /** Display name of the paired computer whose local Agent is automating this host, if cross-host. */
+  sourceHostName?: string
+  /** Origin session id on the paired computer, if cross-host. */
+  sourceSessionId?: string
 }
 
 /** State shown in the host's non-dismissible top-of-screen Remote Desktop indicator pill. */
 export interface RemoteDesktopIndicatorState {
   mode: RemoteDesktopMode
+  deviceId?: string
   deviceName: string
   viewerCount: number
+  /** Present when the active controller is an Agent using Remote Desktop full-screen vision. */
+  agentName?: string
+  /** Present when a paired computer's Agent holds control via Remote Desktop vision. */
+  sourceHostName?: string
 }
 
 export interface RemoteDesktopHostStatus {
@@ -175,6 +208,43 @@ export interface RemoteDesktopOpenParams {
   codec?: RemoteDesktopCodec
   displayIndex?: number
   mapPrimaryModifier?: boolean
+  /** Request local cursor rendering (`cursorIncluded === false` on video frames); defaults to `true`. */
+  localCursor?: boolean
+}
+
+export interface RemoteDesktopIdrReasons {
+  initial: number
+  reconfigure: number
+  viewerRequest: number
+  postEncodeDrop: number
+}
+
+export interface RemoteDesktopFrameTiming {
+  captureToEncodeMs: number
+  encodeMs: number
+  encodeToSendMs: number
+  sendMs: number
+}
+
+/** Periodic (~1 Hz) encoder and transport diagnostics emitted by the native Remote Desktop plugin. */
+export interface RemoteDesktopSessionStats {
+  fps: number
+  bitrateBps: number
+  estimatedBandwidthBps: number
+  width: number
+  height: number
+  rttMs: number
+  minRttMs: number
+  queueDelayMs: number
+  decodeMs: number
+  inFlightFrames: number
+  inFlightBytes: number
+  droppedFrames: number
+  keyframesLastMinute: number
+  idrReasons: RemoteDesktopIdrReasons
+  timing: RemoteDesktopFrameTiming
+  hardware: boolean
+  localCursor: boolean
 }
 
 export interface RemoteDesktopOpenResult {
@@ -232,15 +302,99 @@ export type RemoteDesktopHostToPluginControl =
       codec: RemoteDesktopCodec
       displayIndex: number
       mapPrimaryModifier: boolean
+      localCursor?: boolean
+      transportHint?: RemoteDesktopTransportHint
     }
   | { type: 'session.setMode'; mode: RemoteDesktopMode }
   | { type: 'session.setQuality'; quality: RemoteDesktopQuality }
   | { type: 'session.selectDisplay'; displayIndex: number }
   | { type: 'session.setModifierMap'; mapPrimaryModifier: boolean }
+  | { type: 'session.setLocalCursor'; localCursor: boolean }
   | { type: 'video.pause'; paused: boolean }
   | { type: 'video.requestKeyframe' }
-  | { type: 'video.ack'; seq: number; decodeMs?: number }
+  | {
+      type: 'video.ack'
+      seq: number
+      /** Viewer monotonic receive timestamp in microseconds (immediate receive-ack). */
+      recvAtUs?: number
+      /** Wire packet byte length received for BWE estimation. */
+      bytes?: number
+      /** Optional decode latency reported asynchronously after decode completes. */
+      decodeMs?: number
+    }
   | { type: 'input'; event: RemoteDesktopInputEvent }
+  | { type: 'input.releaseAll' }
+
+/** Control messages sent from viewer to host over the binary Data Lane `rd/control` channel. */
+export type RemoteDesktopViewerToHostControl =
+  | { type: 'input'; event: RemoteDesktopInputEvent }
+  | { type: 'input.releaseAll' }
+  | {
+      type: 'video.ack'
+      seq: number
+      recvAtUs?: number
+      bytes?: number
+      decodeMs?: number
+    }
+  | { type: 'video.pause'; paused: boolean }
+  | { type: 'video.requestKeyframe' }
+  | { type: 'session.setQuality'; quality: RemoteDesktopQuality }
+  | { type: 'session.selectDisplay'; displayIndex: number }
+  | { type: 'session.setMode'; mode: RemoteDesktopMode }
+  | { type: 'session.setLocalCursor'; localCursor: boolean }
+  | { type: 'session.takeOver' }
+  | { type: 'session.ping'; id: number; sentAtMs: number }
+
+/** Control messages sent from host to viewer over the binary Data Lane `rd/control` channel. */
+export type RemoteDesktopHostToViewerControl =
+  | {
+      type: 'session.ready'
+      viewerId: string
+      mode?: RemoteDesktopMode
+      displays: RemoteDesktopDisplay[]
+      activeDisplayIndex: number
+      codec: RemoteDesktopCodec
+      hardware: boolean
+      width: number
+      height: number
+      activeController?: RemoteDesktopControllerInfo | null
+      agentOperator?: RemoteDesktopAgentOperator | null
+    }
+  | {
+      type: 'displays.changed'
+      displays: RemoteDesktopDisplay[]
+      activeDisplayIndex: number
+    }
+  | {
+      type: 'cursor.state'
+      x: number
+      y: number
+      visible: boolean
+      shape: RemoteDesktopCursorShape
+    }
+  | {
+      type: 'mode.changed'
+      viewerId: string
+      mode: RemoteDesktopMode
+      activeController: RemoteDesktopControllerInfo | null
+    }
+  | {
+      type: 'notice'
+      code: RemoteDesktopNoticeCode
+      message: string
+    }
+  | ({ type: 'session.stats' } & RemoteDesktopSessionStats)
+  | {
+      type: 'session.closed'
+      viewerId: string
+      reason: RemoteDesktopCloseReason
+    }
+  | {
+      type: 'session.pong'
+      id: number
+      sentAtMs: number
+      hostTimeMs: number
+    }
 
 /** Control messages sent from the native Remote Desktop plugin to host over `rd/control`. */
 export type RemoteDesktopPluginToHostControl =
@@ -271,6 +425,7 @@ export type RemoteDesktopPluginToHostControl =
       code: RemoteDesktopNoticeCode
       message: string
     }
+  | ({ type: 'session.stats' } & RemoteDesktopSessionStats)
 
 /** RPC methods exposed to paired owner clients and local renderer windows. */
 export interface RemoteDesktopRemoteContract {
@@ -308,11 +463,21 @@ export interface RemoteDesktopRemoteContract {
     result: { ok: true }
   }
   'remoteDesktop.ack': {
-    params: { viewerId: string; seq: number; decodeMs?: number }
+    params: {
+      viewerId: string
+      seq: number
+      recvAtUs?: number
+      bytes?: number
+      decodeMs?: number
+    }
     result: { ok: true }
   }
   'remoteDesktop.input': {
     params: { viewerId: string; event: RemoteDesktopInputEvent }
+    result: { ok: true }
+  }
+  'remoteDesktop.releaseAll': {
+    params: { viewerId: string }
     result: { ok: true }
   }
 }
@@ -352,6 +517,7 @@ export const REMOTE_DESKTOP_REMOTE_METHODS = [
   'remoteDesktop.requestKeyframe',
   'remoteDesktop.ack',
   'remoteDesktop.input',
+  'remoteDesktop.releaseAll',
 ] as const satisfies readonly RemoteDesktopRemoteMethod[]
 
 export const REMOTE_DESKTOP_LOCAL_METHODS = [
@@ -423,10 +589,58 @@ export type RemoteDesktopEvent =
       message: string
     }
   | {
+      type: 'remoteDesktop.stats'
+      viewerId: string
+      stats: RemoteDesktopSessionStats
+    }
+  | {
       type: 'remoteDesktop.closed'
       viewerId: string
       reason: RemoteDesktopCloseReason
     }
+
+/** Error payload returned when a binary Remote Desktop viewer session fails or is restricted. */
+export interface RemoteDesktopViewerError {
+  code: string
+  message: string
+  officialRelayRestricted?: boolean
+  p2pReason?: string
+  retryAfterMs?: number
+}
+
+/** Parameters passed when opening a binary Data Lane Remote Desktop viewer session. */
+export interface RemoteDesktopBinaryViewerOpenParams extends RemoteDesktopOpenParams {
+  bypassP2pBackoff?: boolean
+}
+
+/** Messages flowing from the binary viewer bridge (`remote-host` or `WebDataLane`) to the viewer UI. */
+export type RemoteDesktopViewerInbound =
+  | {
+      type: 'phase'
+      phase: 'connecting' | 'p2p' | 'live'
+      routeKind?: RemoteDesktopRouteKind
+    }
+  | { type: 'control'; message: RemoteDesktopHostToViewerControl }
+  | { type: 'video'; packet: RemoteDesktopVideoPacket }
+  | { type: 'fallback-rpc'; routeKind: RemoteDesktopRouteKind }
+  | { type: 'error'; error: RemoteDesktopViewerError }
+  | {
+      type: 'closed'
+      reason?: RemoteDesktopCloseReason
+      transportDropped?: boolean
+      routeKind?: RemoteDesktopRouteKind
+    }
+
+/** Messages flowing from the viewer UI to the binary viewer bridge. */
+export type RemoteDesktopViewerOutbound =
+  { type: 'control'; message: RemoteDesktopViewerToHostControl } | { type: 'close' }
+
+/** Live binary viewer session handle (raw `Uint8Array` frames, zero base64, fire-and-forget input). */
+export interface RemoteDesktopBinaryViewerHandle {
+  send(message: RemoteDesktopViewerToHostControl): void
+  onMessage(listener: (message: RemoteDesktopViewerInbound) => void): () => void
+  close(): void
+}
 
 /** Renderer bridge exposed as `window.kettu.remoteDesktop`. */
 export interface RemoteDesktopApi {
@@ -436,12 +650,40 @@ export interface RemoteDesktopApi {
   ): Promise<RemoteDesktopResult<M>>
   onEvent(listener: (event: RemoteDesktopEvent) => void): () => void
   onConnection(listener: (state: PortConnectionState) => void): () => void
+  /**
+   * Opens a zero-base64 binary Data Lane viewer session (`rd/control` + `rd/video`).
+   * On Desktop, `hostId` is the target paired host; on Web, `hostId` is `null` (the active host).
+   */
+  openBinaryViewer?(
+    hostId: string | null,
+    params?: RemoteDesktopBinaryViewerOpenParams,
+  ): RemoteDesktopBinaryViewerHandle
 }
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: true })
 const EMPTY_BYTES = new Uint8Array(0)
 const KEY_CODE_RE = /^[A-Za-z][A-Za-z0-9]{0,31}$/
+const PLUGIN_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]{1,64}))?$/
+
+/**
+ * Last `sh.kettu.remote-desktop` plugin version that did not recognize `input.releaseAll`.
+ * Binaries at or below this version reject unknown control variants and cancel `rd/control`.
+ */
+const INPUT_RELEASE_ALL_UNSUPPORTED_MAX_VERSION = '1.1.0'
+
+/**
+ * Returns true when the running `sh.kettu.remote-desktop` native plugin binary supports the
+ * `input.releaseAll` control message (> 1.1.0).
+ */
+export function pluginSupportsRemoteDesktopInputReleaseAll(
+  version: string | null | undefined,
+): boolean {
+  if (typeof version !== 'string') return false
+  const trimmed = version.trim()
+  if (!PLUGIN_SEMVER_RE.test(trimmed)) return false
+  return compareNativePluginVersions(trimmed, INPUT_RELEASE_ALL_UNSUPPORTED_MAX_VERSION) > 0
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -629,6 +871,81 @@ export function isRemoteDesktopInputEvent(value: unknown): value is RemoteDeskto
   if ('x' in sanitized && sanitized.x !== undefined && value.x !== sanitized.x) return false
   if ('y' in sanitized && sanitized.y !== undefined && value.y !== sanitized.y) return false
   return true
+}
+
+/**
+ * Validates and normalizes an untrusted viewer-to-host control message received over `rd/control`.
+ * Returns `null` when the message type is unknown or required fields are malformed.
+ */
+export function parseRemoteDesktopViewerControl(
+  value: unknown,
+): RemoteDesktopViewerToHostControl | null {
+  if (!isRecord(value) || typeof value.type !== 'string') return null
+  switch (value.type) {
+    case 'input': {
+      const event = sanitizeRemoteDesktopInputEvent(value.event)
+      return event ? { type: 'input', event } : null
+    }
+    case 'input.releaseAll':
+      return { type: 'input.releaseAll' }
+    case 'video.ack': {
+      if (typeof value.seq !== 'number' || !Number.isInteger(value.seq) || value.seq < 0) {
+        return null
+      }
+      const recvAtUs =
+        typeof value.recvAtUs === 'number' && Number.isFinite(value.recvAtUs) && value.recvAtUs >= 0
+          ? value.recvAtUs
+          : undefined
+      const bytes =
+        typeof value.bytes === 'number' && Number.isInteger(value.bytes) && value.bytes >= 0
+          ? value.bytes
+          : undefined
+      const decodeMs =
+        typeof value.decodeMs === 'number' && Number.isFinite(value.decodeMs) && value.decodeMs >= 0
+          ? value.decodeMs
+          : undefined
+      return {
+        type: 'video.ack',
+        seq: value.seq,
+        ...(recvAtUs !== undefined ? { recvAtUs } : {}),
+        ...(bytes !== undefined ? { bytes } : {}),
+        ...(decodeMs !== undefined ? { decodeMs } : {}),
+      }
+    }
+    case 'video.pause':
+      return typeof value.paused === 'boolean'
+        ? { type: 'video.pause', paused: value.paused }
+        : null
+    case 'video.requestKeyframe':
+      return { type: 'video.requestKeyframe' }
+    case 'session.setQuality':
+      return isRemoteDesktopQuality(value.quality)
+        ? { type: 'session.setQuality', quality: value.quality }
+        : null
+    case 'session.selectDisplay':
+      return typeof value.displayIndex === 'number' &&
+        Number.isInteger(value.displayIndex) &&
+        value.displayIndex >= 0
+        ? { type: 'session.selectDisplay', displayIndex: value.displayIndex }
+        : null
+    case 'session.setMode':
+      return isRemoteDesktopMode(value.mode) ? { type: 'session.setMode', mode: value.mode } : null
+    case 'session.setLocalCursor':
+      return typeof value.localCursor === 'boolean'
+        ? { type: 'session.setLocalCursor', localCursor: value.localCursor }
+        : null
+    case 'session.takeOver':
+      return { type: 'session.takeOver' }
+    case 'session.ping':
+      return typeof value.id === 'number' &&
+        Number.isInteger(value.id) &&
+        typeof value.sentAtMs === 'number' &&
+        Number.isFinite(value.sentAtMs)
+        ? { type: 'session.ping', id: value.id, sentAtMs: value.sentAtMs }
+        : null
+    default:
+      return null
+  }
 }
 
 export function frameKindToByte(kind: RemoteDesktopFrameKind): RemoteDesktopFrameKindByte {
@@ -1047,28 +1364,87 @@ export const REMOTE_DESKTOP_CAPTURE_BYPASS_CODES: ReadonlySet<string> = new Set(
   'PageDown',
 ])
 
-export interface RemoteDesktopKeyboardInputLike {
-  code: string
+/** Standalone system shortcut modifier key codes that can initiate OS/app focus switches. */
+export const REMOTE_DESKTOP_SYSTEM_MODIFIER_CODES: ReadonlySet<string> = new Set([
+  'MetaLeft',
+  'MetaRight',
+  'OSLeft',
+  'OSRight',
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+])
+
+export interface RemoteDesktopModifierFlagsLike {
   metaKey: boolean
   ctrlKey: boolean
   altKey: boolean
   shiftKey: boolean
+}
+
+export interface RemoteDesktopKeyboardInputLike extends RemoteDesktopModifierFlagsLike {
+  code: string
   isComposing?: boolean
   keyCode?: number
 }
 
+export type RemoteDesktopKeyInputEvent = Extract<RemoteDesktopInputEvent, { kind: 'key' }>
+
 export interface RemoteDesktopKeyPlan {
-  event: Extract<RemoteDesktopInputEvent, { kind: 'key' }> | null
+  event: RemoteDesktopKeyInputEvent | null
   intercept: boolean
 }
 
-function keyModifiersOf(key: RemoteDesktopKeyboardInputLike): RemoteDesktopModifier[] {
+export interface RemoteDesktopTrackedKeyPlan {
+  events: RemoteDesktopKeyInputEvent[]
+  intercept: boolean
+}
+
+function keyModifiersOf(key: RemoteDesktopModifierFlagsLike): RemoteDesktopModifier[] {
   const modifiers: RemoteDesktopModifier[] = []
   if (key.metaKey) modifiers.push('meta')
   if (key.ctrlKey) modifiers.push('ctrl')
   if (key.altKey) modifiers.push('alt')
   if (key.shiftKey) modifiers.push('shift')
   return modifiers
+}
+
+function modifierKindOfCode(code: string): RemoteDesktopModifier | null {
+  switch (code) {
+    case 'MetaLeft':
+    case 'MetaRight':
+    case 'OSLeft':
+    case 'OSRight':
+      return 'meta'
+    case 'ControlLeft':
+    case 'ControlRight':
+      return 'ctrl'
+    case 'AltLeft':
+    case 'AltRight':
+      return 'alt'
+    case 'ShiftLeft':
+    case 'ShiftRight':
+      return 'shift'
+    default:
+      return null
+  }
+}
+
+function isModifierFlagActive(
+  flags: RemoteDesktopModifierFlagsLike,
+  mod: RemoteDesktopModifier,
+): boolean {
+  switch (mod) {
+    case 'meta':
+      return flags.metaKey
+    case 'ctrl':
+      return flags.ctrlKey
+    case 'alt':
+      return flags.altKey
+    case 'shift':
+      return flags.shiftKey
+  }
 }
 
 /**
@@ -1083,16 +1459,24 @@ export function planRemoteDesktopKeyEvent(
   if (options.mode !== 'control') return { event: null, intercept: false }
   if (key.isComposing || key.keyCode === 229) return { event: null, intercept: false }
 
+  const captureShortcuts = options.captureShortcuts === true
+  const hasSystemMod = key.metaKey || key.ctrlKey || key.altKey
+  const isStandaloneSystemMod = REMOTE_DESKTOP_SYSTEM_MODIFIER_CODES.has(key.code)
+  // When shortcut capture is off, do not forward standalone OS-shortcut modifiers or local
+  // window/clipboard/app-switch combos; otherwise local focus switches swallow keyup and strand
+  // held modifiers on the remote host.
+  const isUncapturedLocalShortcut =
+    !captureShortcuts &&
+    (isStandaloneSystemMod ||
+      (hasSystemMod && (key.code === 'KeyW' || key.code === 'KeyQ')) ||
+      ((key.metaKey || key.ctrlKey) && key.code === 'KeyV') ||
+      ((key.metaKey || key.altKey) && key.code === 'Tab'))
+
+  if (isUncapturedLocalShortcut) {
+    return { event: null, intercept: false }
+  }
+
   if (action === 'down') {
-    const captureShortcuts = options.captureShortcuts === true
-    const hasSystemMod = key.metaKey || key.ctrlKey || key.altKey
-    if (!captureShortcuts && hasSystemMod && (key.code === 'KeyW' || key.code === 'KeyQ')) {
-      return { event: null, intercept: false }
-    }
-    // Allow native paste handler to forward full clipboard text on Cmd/Ctrl+V when not capturing all shortcuts.
-    if (!captureShortcuts && (key.metaKey || key.ctrlKey) && key.code === 'KeyV') {
-      return { event: null, intercept: false }
-    }
     const intercept =
       captureShortcuts || REMOTE_DESKTOP_CAPTURE_BYPASS_CODES.has(key.code) || hasSystemMod
     const event = key.code
@@ -1115,4 +1499,213 @@ export function planRemoteDesktopKeyEvent(
       }
     : null
   return { event, intercept: false }
+}
+
+interface TrackedPressedKey {
+  modKind: RemoteDesktopModifier | null
+  /** Whether the initial down event reported this modifier active in DOM modifier flags. */
+  reportedInModifiers: boolean
+}
+
+/**
+ * Tracks physical key codes currently held down by a Remote Desktop viewer session so that:
+ * - Unmatched `keyup` events (for keys suppressed by local shortcuts or IME) are never leaked.
+ * - Previously sent `keydown` events always receive a matching `keyup` even if `captureShortcuts`
+ *   changes mid-hold.
+ * - Stale held modifiers whose `keyup` was swallowed by the local OS are healed on the next key
+ *   or pointer event.
+ * - `releaseAll()` emits symmetric `up` events in reverse press order on blur, visibility hide,
+ *   capture toggle, mode switch, display switch, or disconnect.
+ */
+export class RemoteDesktopKeyTracker {
+  private readonly pressed = new Map<string, TrackedPressedKey>()
+
+  plan(
+    action: 'down' | 'up',
+    key: RemoteDesktopKeyboardInputLike,
+    options: { mode: RemoteDesktopMode; captureShortcuts?: boolean },
+  ): RemoteDesktopTrackedKeyPlan {
+    if (options.mode !== 'control' || key.isComposing || key.keyCode === 229) {
+      return { events: [], intercept: false }
+    }
+
+    const plan = planRemoteDesktopKeyEvent(action, key, options)
+    const events: RemoteDesktopKeyInputEvent[] = []
+
+    if (action === 'down') {
+      this.collectStaleModifiers(key, key.code, events)
+      if (!plan.event) {
+        return { events, intercept: plan.intercept }
+      }
+      const modKind = modifierKindOfCode(plan.event.code)
+      if (this.pressed.has(plan.event.code)) {
+        // Deduplicate key-repeat downs for held modifiers while preserving regular key repeat.
+        if (modKind !== null) {
+          return { events, intercept: plan.intercept }
+        }
+      } else {
+        this.pressed.set(plan.event.code, {
+          modKind,
+          reportedInModifiers: modKind !== null && isModifierFlagActive(key, modKind),
+        })
+      }
+      events.push(plan.event)
+      return { events, intercept: plan.intercept }
+    }
+
+    if (key.code && this.pressed.delete(key.code)) {
+      events.push(
+        plan.event ?? {
+          kind: 'key',
+          code: key.code,
+          action: 'up',
+          modifiers: keyModifiersOf(key),
+        },
+      )
+    }
+    this.collectStaleModifiers(key, undefined, events)
+    return { events, intercept: plan.intercept }
+  }
+
+  /** Heals any tracked modifier whose flag is now inactive (e.g. after a swallowed keyup). */
+  reconcileModifiers(flags: RemoteDesktopModifierFlagsLike): RemoteDesktopKeyInputEvent[] {
+    const events: RemoteDesktopKeyInputEvent[] = []
+    this.collectStaleModifiers(flags, undefined, events)
+    return events
+  }
+
+  /** Keeps tracker state in sync when raw `RemoteDesktopInputEvent`s bypass `plan()`. */
+  recordEvent(event: RemoteDesktopInputEvent): void {
+    if (event.kind !== 'key') return
+    if (event.action === 'down') {
+      if (!this.pressed.has(event.code)) {
+        const modKind = modifierKindOfCode(event.code)
+        this.pressed.set(event.code, {
+          modKind,
+          reportedInModifiers: modKind !== null && (event.modifiers?.includes(modKind) ?? false),
+        })
+      }
+    } else if (event.action === 'up') {
+      this.pressed.delete(event.code)
+    }
+  }
+
+  /** Releases every currently tracked pressed key in reverse press order (keys before modifiers). */
+  releaseAll(): RemoteDesktopKeyInputEvent[] {
+    if (this.pressed.size === 0) return []
+    const codes = [...this.pressed.keys()].reverse()
+    this.pressed.clear()
+    return codes.map((code) => ({
+      kind: 'key',
+      code,
+      action: 'up',
+      modifiers: [],
+    }))
+  }
+
+  clear(): void {
+    this.pressed.clear()
+  }
+
+  has(code: string): boolean {
+    return this.pressed.has(code)
+  }
+
+  pressedCodes(): string[] {
+    return [...this.pressed.keys()]
+  }
+
+  get size(): number {
+    return this.pressed.size
+  }
+
+  private collectStaleModifiers(
+    flags: RemoteDesktopModifierFlagsLike,
+    excludeCode: string | undefined,
+    out: RemoteDesktopKeyInputEvent[],
+  ): void {
+    for (const [code, tracked] of [...this.pressed.entries()].reverse()) {
+      if (code === excludeCode) continue
+      if (!tracked.reportedInModifiers || tracked.modKind === null) continue
+      if (!isModifierFlagActive(flags, tracked.modKind)) {
+        this.pressed.delete(code)
+        out.push({ kind: 'key', code, action: 'up', modifiers: [] })
+      }
+    }
+  }
+}
+
+export interface RemoteDesktopSize {
+  width: number
+  height: number
+}
+
+export interface RemoteDesktopRectLike {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+/**
+ * Computes the largest aspect-ratio-preserving (`contain`) viewport size inside `stage` for a
+ * video frame of size `frame`. Scales both down (native/high-DPI frames) and up (low-resolution
+ * smooth frames) so the viewport always fills the constraining stage axis.
+ */
+export function fitRemoteDesktopViewport(
+  stage: RemoteDesktopSize | null | undefined,
+  frame: RemoteDesktopSize | null | undefined,
+): RemoteDesktopSize | null {
+  if (!stage || !frame) return null
+  const { width: stageWidth, height: stageHeight } = stage
+  const { width: frameWidth, height: frameHeight } = frame
+  if (
+    !Number.isFinite(stageWidth) ||
+    !Number.isFinite(stageHeight) ||
+    !Number.isFinite(frameWidth) ||
+    !Number.isFinite(frameHeight) ||
+    stageWidth <= 0 ||
+    stageHeight <= 0 ||
+    frameWidth <= 0 ||
+    frameHeight <= 0
+  ) {
+    return null
+  }
+  if (stageWidth * frameHeight <= stageHeight * frameWidth) {
+    return {
+      width: stageWidth,
+      height: Math.min(stageHeight, (stageWidth * frameHeight) / frameWidth),
+    }
+  }
+  return {
+    width: Math.min(stageWidth, (stageHeight * frameWidth) / frameHeight),
+    height: stageHeight,
+  }
+}
+
+/**
+ * Maps client pointer coordinates onto normalized `[0, 1]` remote desktop coordinates relative to
+ * `rect`, clamping out-of-bounds and non-finite inputs.
+ */
+export function normalizeRemoteDesktopCoords(
+  rect: RemoteDesktopRectLike,
+  clientX: number,
+  clientY: number,
+): { x: number; y: number } {
+  if (
+    !Number.isFinite(rect.left) ||
+    !Number.isFinite(rect.top) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return { x: 0, y: 0 }
+  }
+  const clamp01 = (value: number): number =>
+    Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0
+  return {
+    x: clamp01((clientX - rect.left) / rect.width),
+    y: clamp01((clientY - rect.top) / rect.height),
+  }
 }

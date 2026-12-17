@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { ANTIGRAVITY } from './agents/antigravity'
-import { CLAUDE_CODE } from './agents/claude-code'
-import { CODEX } from './agents/codex'
+import { CLAUDE_CODE, claudeReleaseUrl, claudeUpdateChannel } from './agents/claude-code'
+import { CODEX, parseCodexReleaseVersion } from './agents/codex'
+import { GROK } from './agents/grok'
 import { PI } from './agents/pi'
 import {
   installMethodOf,
   installPlans,
+  isAppManagedBinaryPath,
+  packageGlobalInstallOf,
   routeFolder,
   selfUpdatePlan,
   updatePlan,
@@ -446,5 +449,261 @@ describe('CODEX and PI native selfUpdate & managed install detection (#5191)', (
       command: 'pi update --self',
       run: { program: '/Users/alice/.local/bin/pi', args: ['update', '--self'] },
     })
+  })
+})
+
+describe('CLAUDE_CODE update channel URLs and version-pinned selfUpdate (#6044)', () => {
+  it('resolves latest and stable release URLs from Claude settings channel', () => {
+    expect(claudeUpdateChannel({})).toBe('latest')
+    expect(claudeUpdateChannel({ autoUpdatesChannel: 'latest' })).toBe('latest')
+    expect(claudeUpdateChannel({ autoUpdatesChannel: 'stable' })).toBe('stable')
+    expect(claudeUpdateChannel({ autoUpdatesChannel: 'unknown' })).toBe('latest')
+
+    expect(claudeReleaseUrl('latest')).toBe(
+      'https://downloads.claude.ai/claude-code-releases/latest',
+    )
+    expect(claudeReleaseUrl('stable')).toBe(
+      'https://downloads.claude.ai/claude-code-releases/stable',
+    )
+    expect(CLAUDE_CODE.installs?.versionCheck?.urls('linux', 'x64')).toEqual([
+      'https://downloads.claude.ai/claude-code-releases/latest',
+    ])
+    expect(CLAUDE_CODE.installs?.versionCheck?.urls('linux', 'x64', 'stable')).toEqual([
+      'https://downloads.claude.ai/claude-code-releases/stable',
+    ])
+  })
+
+  it('pins claude install <version> when a valid target version is supplied and ignores unsafe values', async () => {
+    const installs = CLAUDE_CODE.installs!
+    const linuxPinned = await updatePlan(installs, 'script', {
+      ...planContext({ platform: 'linux' }),
+      program: '/home/alice/.local/bin/claude',
+      version: '2.1.347',
+    })
+    expect(linuxPinned).toEqual({
+      command: 'claude install 2.1.347',
+      run: { program: '/home/alice/.local/bin/claude', args: ['install', '2.1.347'] },
+    })
+
+    const winPinned = await updatePlan(installs, 'script', {
+      ...planContext({ platform: 'win32' }),
+      program: 'C:\\Users\\alice\\.local\\bin\\claude.exe',
+      version: '2.1.345',
+    })
+    expect(winPinned).toEqual({
+      command: 'claude.exe install 2.1.345',
+      run: { program: 'C:\\Users\\alice\\.local\\bin\\claude.exe', args: ['install', '2.1.345'] },
+    })
+
+    const customPinned = selfUpdatePlan(
+      installs,
+      '/opt/custom/bin/claude',
+      'linux',
+      true,
+      '2.1.345',
+    )
+    expect(customPinned).toEqual({
+      command: '/opt/custom/bin/claude install 2.1.345',
+      run: { program: '/opt/custom/bin/claude', args: ['install', '2.1.345'] },
+    })
+
+    // Rejects non-semver strings and falls back safely to `claude update`.
+    const unsafeFallback = selfUpdatePlan(
+      installs,
+      '/home/alice/.local/bin/claude',
+      'linux',
+      false,
+      '2.1.347; rm -rf /',
+    )
+    expect(unsafeFallback).toEqual({
+      command: 'claude update',
+      run: { program: '/home/alice/.local/bin/claude', args: ['update'] },
+    })
+  })
+})
+
+describe('GROK installer and script update URLs (#6133)', () => {
+  it('uses https://x.ai/cli/install.ps1 on Windows and https://x.ai/cli/install.sh on Unix', async () => {
+    const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+    const winCtx = planContext({ platform: 'win32', agentId: 'grok', executables: [pwsh] })
+
+    const winInstall = await installPlans(GROK.installs!, winCtx)
+    expect(winInstall).toHaveLength(1)
+    expect(winInstall[0]).toMatchObject({
+      id: 'script',
+      label: 'irm https://x.ai/cli/install.ps1 | iex',
+      command: 'irm https://x.ai/cli/install.ps1 | iex',
+      available: true,
+      tool: pwsh,
+    })
+    expect(winInstall[0]?.run?.args.at(-1)).toContain('https://x.ai/cli/install.ps1')
+
+    const winUpdate = await updatePlan(GROK.installs!, 'script', {
+      ...winCtx,
+      program: 'C:\\Users\\alice\\.grok\\bin\\grok.exe',
+    })
+    expect(winUpdate?.command).toBe('irm https://x.ai/cli/install.ps1 | iex')
+    expect(winUpdate?.run?.args.at(-1)).toContain('https://x.ai/cli/install.ps1')
+
+    for (const platform of ['darwin', 'linux'] as const) {
+      const unixCtx = planContext({
+        platform,
+        agentId: 'grok',
+        executables: ['/bin/bash', '/usr/bin/curl'],
+      })
+      const unixInstall = await installPlans(GROK.installs!, unixCtx)
+      expect(unixInstall[0]?.command).toBe('curl -fsSL https://x.ai/cli/install.sh | bash')
+
+      const unixUpdate = await updatePlan(GROK.installs!, 'script', {
+        ...unixCtx,
+        program: '/Users/alice/.grok/bin/grok',
+      })
+      expect(unixUpdate?.command).toBe('curl -fsSL https://x.ai/cli/install.sh | bash')
+    }
+  })
+})
+
+describe('CODEX HTTP versionCheck (#6423)', () => {
+  it('exposes official release channel and npm registry fallback URLs and parses both response shapes', () => {
+    const check = CODEX.installs?.versionCheck
+    expect(check?.urls('linux', 'x64')).toEqual([
+      'https://releases.openai.com/codex/channels/latest',
+      'https://registry.npmjs.org/@openai/codex/latest',
+    ])
+    expect(check?.parse('{"tag_name":"rust-v0.178.0","assets":[]}')).toBe('0.178.0')
+    expect(check?.parse('{"version":"0.178.0","name":"@openai/codex"}')).toBe('0.178.0')
+    expect(parseCodexReleaseVersion('{"tag_name":"v0.179.0"}')).toBe('0.179.0')
+    expect(parseCodexReleaseVersion('{"tag_name":"invalid"}')).toBeNull()
+    expect(parseCodexReleaseVersion('not-json')).toBeNull()
+  })
+})
+
+describe('CODEX Windows install plans, hoisted packages, and app-managed bundles (#6413)', () => {
+  it('prefers the official PowerShell installer before npm on Windows', async () => {
+    const pwsh = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+    const plans = await installPlans(
+      CODEX.installs!,
+      planContext({ platform: 'win32', agentId: 'codex', executables: [pwsh] }),
+    )
+
+    expect(plans.map((plan) => plan.id)).toEqual(['script', 'npm'])
+    expect(plans[0]).toMatchObject({
+      id: 'script',
+      label: 'irm https://chatgpt.com/codex/install.ps1 | iex',
+      command: 'irm https://chatgpt.com/codex/install.ps1 | iex',
+      available: true,
+      tool: pwsh,
+    })
+    expect(plans[0]?.run?.args.at(-1)).toContain('https://chatgpt.com/codex/install.ps1')
+    expect(plans[1]).toMatchObject({
+      id: 'npm',
+      command: "npm install -g '@openai/codex'",
+      available: true,
+    })
+  })
+
+  it('recognizes Windows standalone realpaths and nested or hoisted npm/pnpm/yarn/bun platform packages', () => {
+    const installs = CODEX.installs!
+    const winCtx = { platform: 'win32' as const, home: 'C:\\Users\\alice' }
+
+    expect(
+      installMethodOf(
+        installs,
+        'C:\\Users\\alice\\.codex\\packages\\standalone\\releases\\0.178.0-x86_64-pc-windows-msvc\\bin\\codex.exe',
+        winCtx,
+      ),
+    ).toBe('script')
+
+    const nestedNpm =
+      'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, nestedNpm, winCtx)).toBe('npm')
+    expect(packageGlobalInstallOf(installs, nestedNpm, 'win32')).toEqual({
+      manager: 'npm',
+      dir: 'C:\\Users\\alice\\AppData\\Roaming\\npm',
+    })
+
+    const hoistedNpm =
+      'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, hoistedNpm, winCtx)).toBe('npm')
+    expect(packageGlobalInstallOf(installs, hoistedNpm, 'win32')).toEqual({
+      manager: 'npm',
+      dir: 'C:\\Users\\alice\\AppData\\Roaming\\npm',
+    })
+
+    const pnpmWin =
+      'C:\\Users\\alice\\AppData\\Local\\pnpm\\global\\5\\.pnpm\\@openai+codex@0.178.0-win32-x64\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, pnpmWin, winCtx)).toBe('pnpm')
+    expect(packageGlobalInstallOf(installs, pnpmWin, 'win32')).toEqual({
+      manager: 'pnpm',
+      dir: 'C:\\Users\\alice\\AppData\\Local\\pnpm\\global',
+    })
+
+    const bunWin =
+      'C:\\Users\\alice\\.bun\\install\\global\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, bunWin, winCtx)).toBe('bun')
+
+    const yarnWin =
+      'C:\\Users\\alice\\AppData\\Local\\Yarn\\Data\\global\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe'
+    expect(installMethodOf(installs, yarnWin, winCtx)).toBe('yarn')
+
+    expect(
+      installMethodOf(
+        installs,
+        'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        winCtx,
+      ),
+    ).toBeNull()
+  })
+
+  it('distinguishes app-managed store/bundle binaries from standalone CLI paths', () => {
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        '\\\\?\\C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        'D:\\WindowsApps\\OpenAI.Codex_26.1212.5370.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\codex.exe',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Users\\alice\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe',
+        'win32',
+      ),
+    ).toBe(false)
+    expect(
+      isAppManagedBinaryPath(
+        'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WinGet\\Packages\\OpenAI.Codex\\codex.exe',
+        'win32',
+      ),
+    ).toBe(false)
+    expect(isAppManagedBinaryPath('D:\\tools\\codex.exe', 'win32')).toBe(false)
+
+    expect(
+      isAppManagedBinaryPath('/Applications/Codex.app/Contents/Resources/codex', 'darwin'),
+    ).toBe(true)
+    expect(
+      isAppManagedBinaryPath(
+        '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+        'darwin',
+      ),
+    ).toBe(true)
+    expect(isAppManagedBinaryPath('/Users/alice/.local/bin/codex', 'darwin')).toBe(false)
+    expect(isAppManagedBinaryPath('/opt/custom/bin/codex', 'linux')).toBe(false)
   })
 })

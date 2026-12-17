@@ -17,10 +17,12 @@ import { newTurnScope, type MapperContext, type MapperEffect } from '../session-
 import { ThreadDb } from '../threads/db'
 import { INLINE_MEDIA_LIMIT } from '../threads/model'
 import {
+  childThreads,
   commandFacts,
   diffHunks,
   fenced,
   IMAGE_GENERATION_MAX_BYTES,
+  isReservedCodexTitle,
   normalizeSubagentTitle,
   parseImageGenerationResult,
   stripShellPrefix,
@@ -126,7 +128,7 @@ describe('output speed', () => {
     exitCode: 0,
   }
 
-  it('times streamed output from its first delta, and hidden reasoning from the request going out', () => {
+  it('times each request from when it went out to its token usage, hidden reasoning included', () => {
     const user = { type: 'userMessage', id: 'u', content: [] }
     const { thread } = run(
       [
@@ -142,13 +144,44 @@ describe('output speed', () => {
       { turnStartedAt: 1_000 },
     )
     expect(thread.session.speed).toEqual({
-      last: { tokens: 1_000, ms: 10_000, approx: true, firstTokenMs: null },
+      basis: 'overall',
+      last: { tokens: 1_000, ms: 10_000, approx: false, firstTokenMs: 7_000 },
       recent: [
-        { rate: 150, approx: false },
-        { rate: 100, approx: true },
+        { rate: 60, approx: false, tokens: 300 },
+        { rate: 100, approx: false, tokens: 1_000 },
       ],
-      turn: { since: 1_000, tokens: 1_300, ms: 12_000, requests: 2, approx: 1 },
-      session: { tokens: 1_300, ms: 12_000, requests: 2, approx: 1 },
+      turn: { since: 1_000, tokens: 1_300, ms: 15_000, requests: 2, approx: 0 },
+      session: { tokens: 1_300, ms: 15_000, requests: 2, approx: 0 },
+    })
+  })
+
+  it('keeps a request its start when its own tools complete before its token usage (#6489)', () => {
+    const user = { type: 'userMessage', id: 'u', content: [] }
+    const reasoning = { type: 'reasoning', id: 'r', summary: [], content: [] }
+    const second = { ...command, id: 'y' }
+    const { thread } = run(
+      [
+        [...completed(user), 1_000],
+        // Hidden reasoning shows no delta; the item it starts is its first output.
+        [...started(reasoning), 3_000],
+        [...started(command), 20_000],
+        // Codex ran the call while the request was still streaming.
+        [...completed(command), 25_000],
+        usage(900, 600, 25_800),
+        // A slower call of the same request ends after its usage: the next request goes out then.
+        [...completed(second), 30_000],
+        [...started({ ...reasoning, id: 'r2' }), 31_000],
+        usage(400, 300, 34_000),
+      ],
+      { turnStartedAt: 1_000 },
+    )
+    expect(thread.session.speed).toMatchObject({
+      last: { tokens: 400, ms: 4_000, firstTokenMs: 1_000 },
+      recent: [
+        { rate: 36.3, tokens: 900 },
+        { rate: 100, tokens: 400 },
+      ],
+      turn: { tokens: 1_300, ms: 28_800, requests: 2 },
     })
   })
 
@@ -1508,7 +1541,111 @@ describe('subagent titles', () => {
     expect(normalized).toBe(`${'a'.repeat(80)}…`)
     expect(subagentPathTitle('/root/worker/scout')).toBe('scout')
     expect(subagentPathTitle('root\\nested\\reviewer_1\\')).toBe('reviewer_1')
+    expect(subagentPathTitle('/root')).toBeNull()
+    expect(subagentPathTitle('root')).toBeNull()
+    expect(subagentPathTitle('/ROOT/')).toBeNull()
     expect(subagentPathTitle('///')).toBeNull()
+    expect(isReservedCodexTitle('root')).toBe(true)
+    expect(isReservedCodexTitle('/root')).toBe(true)
+    expect(isReservedCodexTitle('  /ROOT/  ')).toBe(true)
+    expect(
+      isReservedCodexTitle(
+        '<kettu-guide>internal</kettu-guide>\n<subagent_notification>\n/root\n</subagent_notification>',
+      ),
+    ).toBe(true)
+    expect(
+      isReservedCodexTitle(
+        '<subagent_notification>\n<kettu-guide>internal</kettu-guide>\nroot\n</subagent_notification>',
+      ),
+    ).toBe(true)
+    expect(isReservedCodexTitle('Root cause analysis')).toBe(false)
+    expect(normalizeSubagentTitle('root')).toBeNull()
+    expect(normalizeSubagentTitle('/root')).toBeNull()
+  })
+
+  it('ignores reserved Codex root titles on thread/name/updated and root/self subAgentActivity (#5710, #6238)', () => {
+    for (const threadName of [
+      'root',
+      '/root',
+      '/root/',
+      '  /ROOT  ',
+      '<subagent_notification>\nroot\n</subagent_notification>',
+      '<kettu-guide>internal</kettu-guide>\n<subagent_notification>\n/root\n</subagent_notification>',
+    ]) {
+      const res = run([['thread/name/updated', { threadId: 't1', threadName }]], {
+        title: 'Explicit Session Title',
+      })
+      expect(res.thread.session.title).toBe('Explicit Session Title')
+      expect(res.effects).toEqual([])
+    }
+
+    // Omitted or null threadName notifications must never wipe an already-titled parent session.
+    const omitted = run([['thread/name/updated', { threadId: 't1' }]], {
+      title: 'Existing Parent Title',
+    })
+    expect(omitted.thread.session.title).toBe('Existing Parent Title')
+    expect(omitted.effects).toEqual([])
+
+    const cleared = run([['thread/name/updated', { threadId: 't1', threadName: null }]], {
+      title: 'Existing Parent Title',
+    })
+    expect(cleared.thread.session.title).toBe('Existing Parent Title')
+    expect(cleared.effects).toEqual([])
+
+    const legitimate = run(
+      [['thread/name/updated', { threadId: 't1', threadName: 'Root cause analysis' }]],
+      { title: 'Initial' },
+    )
+    expect(legitimate.thread.session.title).toBe('Root cause analysis')
+    expect(legitimate.effects).toEqual([{ kind: 'title', title: 'Root cause analysis' }])
+
+    const rootActivity = {
+      type: 'subAgentActivity' as const,
+      id: 'sa-root',
+      kind: 'started' as const,
+      agentThreadId: 't1',
+      agentPath: '/root',
+    }
+    const selfActivity = {
+      type: 'subAgentActivity' as const,
+      id: 'sa-self',
+      kind: 'interacted' as const,
+      agentThreadId: 't1',
+      agentPath: '/root/worker',
+    }
+    expect(childThreads(rootActivity, 't1')).toEqual([])
+    expect(childThreads(selfActivity, 't1')).toEqual([])
+
+    const ignored = run([
+      ['item/started', { threadId: 't1', turnId: 'turn-1', item: rootActivity }],
+      ['item/completed', { threadId: 't1', turnId: 'turn-1', item: selfActivity }],
+    ])
+    expect(ignored.effects).toEqual([])
+    expect(ignored.thread.session.title).toBeNull()
+
+    const selfCollab = {
+      type: 'collabAgentToolCall' as const,
+      id: 'call-self',
+      tool: 'spawnAgent' as const,
+      status: 'completed' as const,
+      senderThreadId: 't1',
+      receiverThreadIds: ['t1', 'child-real'],
+      prompt: 'Inspect parser',
+      agentsStates: {},
+    }
+    expect(childThreads(selfCollab, 't1')).toEqual(['child-real'])
+    const collabRes = run([
+      ['item/completed', { threadId: 't1', turnId: 'turn-1', item: selfCollab }],
+    ])
+    expect(collabRes.effects.filter((e) => e.kind === 'subagent')).toEqual([
+      {
+        kind: 'subagent',
+        sessionId: 'child-real',
+        canCancel: true,
+        title: 'Inspect parser',
+        description: 'Inspect parser',
+      },
+    ])
   })
 
   it('backfills a concise fallback title once on collabAgentToolCall without overwriting later formal titles', () => {

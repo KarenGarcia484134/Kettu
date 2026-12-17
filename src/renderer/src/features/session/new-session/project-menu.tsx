@@ -58,6 +58,7 @@ export function ProjectMenu({
   onChoose,
   chip = false,
   host,
+  disabled = false,
 }: {
   project: Project | null
   noProject: boolean
@@ -67,6 +68,7 @@ export function ProjectMenu({
   chip?: boolean
   /** Lists only this host's projects, null being this computer, as the chosen host's. */
   host?: string | null
+  disabled?: boolean
 }) {
   const { t } = useTranslation('session')
   const choose = onChoose ?? chooseNewSessionProject
@@ -89,7 +91,10 @@ export function ProjectMenu({
     listed.length === 0 &&
     !hosts.some((h) => h.id === host && h.connection.state === 'online')
   const Trigger = chip ? ComboboxPrimitive.Trigger : ComboboxTrigger
+  const [open, setOpen] = useState(false)
+  if (disabled && open) setOpen(false)
   const [browsing, setBrowsing] = useState<{ hostId: string; open: boolean } | null>(null)
+  if (disabled && browsing?.open) setBrowsing((b) => (b ? { ...b, open: false } : b))
   const hostName = (hostId: string | null) =>
     hostId === null
       ? t('newSession.thisComputer')
@@ -111,6 +116,7 @@ export function ProjectMenu({
             : t('newSession.openProject')
           : (byPath.get(value)?.name ?? value)
   const add = async () => {
+    if (disabled) return
     onError(null)
     try {
       const path = await addProjectFromDialog()
@@ -138,9 +144,13 @@ export function ProjectMenu({
 
   return (
     <Combobox
+      disabled={disabled}
+      open={!disabled && open}
+      onOpenChange={(next) => setOpen(!disabled && next)}
       items={groups}
       value={noProject ? NO_PROJECT : (project?.path ?? null)}
       onValueChange={(value: string | null) => {
+        if (disabled) return
         if (value === OPEN_PROJECT) void add()
         else if (value?.startsWith(OPEN_ON)) {
           onError(null)
@@ -261,36 +271,38 @@ export function ProjectMenu({
                 {index > 0 && <ComboboxSeparator className="shrink-0" />}
                 <ComboboxLabel className="shrink-0">{t('newSession.recent')}</ComboboxLabel>
                 {/* Only the projects scroll, leaving room for the search field and Open project… */}
-                <div className="relative -mx-1.5 max-h-72 scroll-fade-y overflow-y-auto overscroll-contain px-1.5">
-                  <ComboboxCollection>
-                    {(path: string) => {
-                      const p = byPath.get(path)
-                      return (
-                        p && (
-                          <ComboboxItem
-                            key={path}
-                            value={path}
-                            disabled={p.missing || scopeAway}
-                            title={hostPath(path)}
-                          >
-                            <span className="kettu-menu-mark">
-                              <ProjectMark
-                                icon={p.icon}
-                                repo={isProjectRepository(p)}
-                                folderSize={17}
-                              />
-                            </span>
-                            <ProjectName name={p.name} hint={hints.get(path)} />
-                            {p.missing && (
-                              <span className="ml-auto text-xs text-muted-foreground">
-                                {t('newSession.missing')}
+                <div className="relative -mx-1.5 flex min-h-0 flex-col scroll-fade-y-overlay [--scroll-fade-bg:var(--popover)]">
+                  <div className="relative max-h-72 overflow-y-auto overscroll-contain px-1.5 [scroll-timeline:--scroll-fade-y_y]">
+                    <ComboboxCollection>
+                      {(path: string) => {
+                        const p = byPath.get(path)
+                        return (
+                          p && (
+                            <ComboboxItem
+                              key={path}
+                              value={path}
+                              disabled={p.missing || scopeAway}
+                              title={hostPath(path)}
+                            >
+                              <span className="kettu-menu-mark">
+                                <ProjectMark
+                                  icon={p.icon}
+                                  repo={isProjectRepository(p)}
+                                  folderSize={17}
+                                />
                               </span>
-                            )}
-                          </ComboboxItem>
+                              <ProjectName name={p.name} hint={hints.get(path)} />
+                              {p.missing && (
+                                <span className="ml-auto text-xs text-muted-foreground">
+                                  {t('newSession.missing')}
+                                </span>
+                              )}
+                            </ComboboxItem>
+                          )
                         )
-                      )
-                    }}
-                  </ComboboxCollection>
+                      }}
+                    </ComboboxCollection>
+                  </div>
                 </div>
               </ComboboxGroup>
             ) : (
@@ -332,18 +344,20 @@ export function ProjectMenu({
       </ComboboxContent>
       <HostFolderDialog
         hostId={browsing?.hostId ?? null}
-        open={browsing?.open ?? false}
-        onOpenChange={(open) => setBrowsing((b) => (b ? { ...b, open } : b))}
+        open={!disabled && (browsing?.open ?? false)}
+        onOpenChange={(nextOpen) =>
+          setBrowsing((b) => (b ? { ...b, open: !disabled && nextOpen } : b))
+        }
         onOpened={(path) => {
           setBrowsing((b) => (b ? { ...b, open: false } : b))
-          choose(path)
+          if (!disabled) choose(path)
         }}
         onNoProject={
           !onChoose || host !== undefined
             ? () => {
                 const targetHost = browsing?.hostId ?? host ?? null
                 setBrowsing((b) => (b ? { ...b, open: false } : b))
-                selectNoProject(targetHost)
+                if (!disabled) selectNoProject(targetHost)
               }
             : undefined
         }
@@ -379,32 +393,34 @@ function HostProjects({
         {away && <span className="shrink-0">{t('newSession.hostOffline')}</span>}
       </ComboboxLabel>
       {/* Only the projects scroll, a host's at a time. */}
-      <div className="relative -mx-1.5 max-h-56 scroll-fade-y overflow-y-auto overscroll-contain px-1.5">
-        <ComboboxCollection>
-          {(path: string) => {
-            const p = byPath.get(path)
-            return (
-              p && (
-                <ComboboxItem
-                  key={path}
-                  value={path}
-                  disabled={p.missing || away}
-                  title={hostPath(path)}
-                >
-                  <span className="kettu-menu-mark">
-                    <ProjectMark icon={p.icon} repo={isProjectRepository(p)} folderSize={17} />
-                  </span>
-                  <ProjectName name={p.name} hint={hints.get(path)} />
-                  {p.missing && (
-                    <span className="ml-auto text-xs text-muted-foreground">
-                      {t('newSession.missing')}
+      <div className="relative -mx-1.5 flex min-h-0 flex-col scroll-fade-y-overlay [--scroll-fade-bg:var(--popover)]">
+        <div className="relative max-h-56 overflow-y-auto overscroll-contain px-1.5 [scroll-timeline:--scroll-fade-y_y]">
+          <ComboboxCollection>
+            {(path: string) => {
+              const p = byPath.get(path)
+              return (
+                p && (
+                  <ComboboxItem
+                    key={path}
+                    value={path}
+                    disabled={p.missing || away}
+                    title={hostPath(path)}
+                  >
+                    <span className="kettu-menu-mark">
+                      <ProjectMark icon={p.icon} repo={isProjectRepository(p)} folderSize={17} />
                     </span>
-                  )}
-                </ComboboxItem>
+                    <ProjectName name={p.name} hint={hints.get(path)} />
+                    {p.missing && (
+                      <span className="ml-auto text-xs text-muted-foreground">
+                        {t('newSession.missing')}
+                      </span>
+                    )}
+                  </ComboboxItem>
+                )
               )
-            )
-          }}
-        </ComboboxCollection>
+            }}
+          </ComboboxCollection>
+        </div>
       </div>
     </ComboboxGroup>
   )

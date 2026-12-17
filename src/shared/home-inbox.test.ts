@@ -1,25 +1,41 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionSummary } from './agent-host'
-import type { AgentInboxItem } from './agent-inbox'
-import type { BotView } from './bots'
+import { shouldNotifySessionOnInboxAnswer, type AgentInboxItem } from './agent-inbox'
+import type { BotDelivery } from './bot-delivery'
+import type { BotRequest, BotView } from './bots'
 import {
+  applyAgentInboxArchiveReports,
   applyAgentInboxEvent,
   applyAgentInboxList,
   applyAgentInboxMarkAllRead,
   blockingTagToneOf,
   buildRunningNowTasks,
+  classifyOverviewDecisionGroup,
   countBlockingHomeBadge,
   countUnreadOpenMessages,
   createEmptyAgentInboxState,
   formatHomeBadgeCount,
+  groupOverviewDecisions,
+  homeMessageViewModeOf,
+  isPendingBotWorktreeDelivery,
+  matchesOverviewHostFilter,
   messageTagToneOf,
+  OVERVIEW_THIS_COMPUTER,
   orderBlockingItems,
+  overviewHostFilterTarget,
   removeAgentInboxHost,
+  resolveDefaultOverviewTab,
   resolveHomeKeyAction,
+  resolveHomeMessagePrimary,
+  resolveHomeMessageSentFeedback,
+  resolveOverviewRefreshHosts,
   resolveTaskPanelStatus,
   selectDoneAgentInboxItems,
   selectOpenAgentInboxItems,
+  selectOverviewSignInAgents,
+  selectPendingBotWorktreeDeliveries,
   type HomeKeyInput,
+  type OverviewDecisionSource,
 } from './home-inbox'
 import type { RoutineView } from './routines'
 import type { TaskSummary } from './workflow'
@@ -578,6 +594,163 @@ describe('keyboard shortcut resolution', () => {
       resolveHomeKeyAction(baseKeyInput({ key: 'Enter', isComposing: true, typing: true })),
     ).toBeNull()
   })
+
+  it('supports I context drawer toggle, layered Escape closing, and review/panorama Overview tabs', () => {
+    // I toggles the context drawer on the review tab when a single item is selected.
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'i', tab: 'review' }))).toEqual({
+      type: 'toggle-drawer',
+    })
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'I', tab: 'review' }))).toEqual({
+      type: 'toggle-drawer',
+    })
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'i', tab: 'review', typing: true }))).toBeNull()
+    expect(
+      resolveHomeKeyAction(baseKeyInput({ key: 'i', tab: 'review', isBatching: true })),
+    ).toBeNull()
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'i', tab: 'done' }))).toBeNull()
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'i', tab: 'panorama' }))).toBeNull()
+
+    // Escape closes layers strictly in order: enlarge -> typing -> drawer -> batch -> decline.
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({
+          key: 'Escape',
+          tab: 'review',
+          isEnlarged: true,
+          typing: true,
+          drawerOpen: true,
+          isBatching: true,
+        }),
+      ),
+    ).toEqual({ type: 'close-enlarge' })
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({
+          key: 'Escape',
+          tab: 'review',
+          typing: true,
+          drawerOpen: true,
+          isBatching: true,
+        }),
+      ),
+    ).toEqual({ type: 'blur-reply' })
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({
+          key: 'Escape',
+          tab: 'review',
+          drawerOpen: true,
+          isBatching: true,
+        }),
+      ),
+    ).toEqual({ type: 'close-drawer' })
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({
+          key: 'Escape',
+          tab: 'review',
+          drawerOpen: false,
+          isBatching: true,
+        }),
+      ),
+    ).toEqual({ type: 'clear-batch' })
+    expect(
+      resolveHomeKeyAction(baseKeyInput({ key: 'Escape', tab: 'review', drawerOpen: false })),
+    ).toEqual({ type: 'decline' })
+
+    // Review tab keeps all review shortcuts active; panorama ignores them except Mod+Z undo.
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'j', tab: 'review' }))).toEqual({
+      type: 'move',
+      delta: 1,
+    })
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'l', tab: 'review' }))).toEqual({
+      type: 'later',
+    })
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'r', tab: 'review' }))).toEqual({
+      type: 'focus-reply',
+    })
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'Enter', mod: true, tab: 'review' }))).toEqual({
+      type: 'primary',
+    })
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'j', tab: 'panorama' }))).toBeNull()
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'l', tab: 'panorama' }))).toBeNull()
+    expect(resolveHomeKeyAction(baseKeyInput({ key: 'e', tab: 'panorama' }))).toBeNull()
+    expect(
+      resolveHomeKeyAction(baseKeyInput({ key: 'Escape', tab: 'panorama', isBatching: true })),
+    ).toBeNull()
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({ key: 'Enter', mod: true, tab: 'panorama', isBatching: true }),
+      ),
+    ).toBeNull()
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({ key: 'z', mod: true, meta: true, tab: 'panorama', hasUndoHold: true }),
+      ),
+    ).toEqual({ type: 'undo' })
+  })
+
+  it('ignores review-queue navigation and open shortcuts on the done (Resolved) tab', () => {
+    for (const key of [
+      'ArrowDown',
+      'ArrowUp',
+      'j',
+      'J',
+      'k',
+      'K',
+      'e',
+      'E',
+      'f',
+      'i',
+      'l',
+      'r',
+      '/',
+      '1',
+      'Enter',
+    ]) {
+      expect(
+        resolveHomeKeyAction(
+          baseKeyInput({
+            key,
+            tab: 'done',
+            hasSelected: true,
+            canEnlarge: true,
+            hasOptions: true,
+          }),
+        ),
+      ).toBeNull()
+    }
+
+    // Hidden Review batch selection must not fire from done either.
+    expect(
+      resolveHomeKeyAction(baseKeyInput({ key: 'Escape', tab: 'done', isBatching: true })),
+    ).toBeNull()
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({ key: 'Enter', mod: true, tab: 'done', isBatching: true }),
+      ),
+    ).toBeNull()
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({ key: 'Enter', mod: true, tab: 'done', hasSelected: true }),
+      ),
+    ).toBeNull()
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({ key: 'Enter', tab: 'done', typing: true, inReplyInput: true }),
+      ),
+    ).toBeNull()
+
+    // Undo during the hold window and blurring an active input still work on done.
+    expect(
+      resolveHomeKeyAction(
+        baseKeyInput({ key: 'z', mod: true, meta: true, tab: 'done', hasUndoHold: true }),
+      ),
+    ).toEqual({ type: 'undo' })
+    expect(
+      resolveHomeKeyAction(baseKeyInput({ key: 'Escape', tab: 'done', typing: true })),
+    ).toEqual({ type: 'blur-reply' })
+  })
 })
 
 describe('buildRunningNowTasks bot_private visibility filtering', () => {
@@ -635,6 +808,503 @@ describe('buildRunningNowTasks bot_private visibility filtering', () => {
     expect(running.map((item) => item.sessionId).sort()).toEqual([
       'bw-bot-shown',
       'bw-explicit-project',
+    ])
+  })
+})
+
+describe('Overview report/approval interaction and sent feedback (#5553)', () => {
+  it('treats auto-generated and plain reports as quiet archive when empty and switches to wake send when text is typed', () => {
+    const autoReport = makeInboxItem({
+      kind: 'report',
+      renderKind: 'report',
+      autoGenerated: true,
+    })
+    const legacyAutoReport = makeInboxItem({
+      kind: 'report',
+      renderKind: 'approval',
+      autoGenerated: true,
+    })
+    const plainReport = makeInboxItem({
+      kind: 'report',
+      renderKind: 'report',
+    })
+
+    for (const item of [autoReport, legacyAutoReport, plainReport]) {
+      expect(homeMessageViewModeOf(item)).toBe('report')
+
+      // Empty or whitespace-only input -> quiet Archive primary action, never wakes session.
+      const emptyPrimary = resolveHomeMessagePrimary(item, { text: '   ' })
+      expect(emptyPrimary).toEqual({ action: 'archive', ready: true, answer: 'archive' })
+      expect(shouldNotifySessionOnInboxAnswer(item, emptyPrimary.answer!)).toBe(false)
+      expect(resolveHomeMessageSentFeedback(item, emptyPrimary.answer!)).toBe('archived')
+
+      // Typing follow-up text -> switches to Send primary action and wakes session.
+      const typedPrimary = resolveHomeMessagePrimary(item, { text: '  Add one more test  ' })
+      expect(typedPrimary).toEqual({
+        action: 'send',
+        ready: true,
+        answer: { text: 'Add one more test' },
+      })
+      expect(shouldNotifySessionOnInboxAnswer(item, typedPrimary.answer!)).toBe(true)
+      expect(resolveHomeMessageSentFeedback(item, typedPrimary.answer!)).toBe('sent')
+    }
+  })
+
+  it('preserves explicit post_inbox approval Decline / Approve semantics and distinguishes silent decline feedback', () => {
+    const explicitApproval = makeInboxItem({
+      kind: 'report',
+      renderKind: 'approval',
+    })
+    const handOffApproval = makeInboxItem({
+      kind: 'hand_off',
+      renderKind: 'approval',
+    })
+
+    expect(homeMessageViewModeOf(explicitApproval)).toBe('approval')
+    expect(homeMessageViewModeOf(handOffApproval)).toBe('approval')
+
+    // Empty input on explicit approval keeps Approve primary and wakes session.
+    const approvePrimary = resolveHomeMessagePrimary(explicitApproval, { text: '' })
+    expect(approvePrimary).toEqual({ action: 'approve', ready: true, answer: 'approve' })
+    expect(shouldNotifySessionOnInboxAnswer(explicitApproval, approvePrimary.answer!)).toBe(true)
+    expect(resolveHomeMessageSentFeedback(explicitApproval, 'approve')).toBe('sent')
+
+    // Typed text switches explicit approval primary to Send.
+    expect(resolveHomeMessagePrimary(explicitApproval, { text: 'Deploy after CI' })).toEqual({
+      action: 'send',
+      ready: true,
+      answer: { text: 'Deploy after CI' },
+    })
+
+    // Silent decline on report/failed does NOT show "Sent – it'll take it from here".
+    expect(shouldNotifySessionOnInboxAnswer(explicitApproval, 'decline')).toBe(false)
+    expect(resolveHomeMessageSentFeedback(explicitApproval, 'decline')).toBe('declined')
+
+    const failedItem = makeInboxItem({ kind: 'failed', renderKind: 'question' })
+    expect(shouldNotifySessionOnInboxAnswer(failedItem, 'decline')).toBe(false)
+    expect(resolveHomeMessageSentFeedback(failedItem, 'decline')).toBe('declined')
+
+    // Waking decline on hand_off / default_chosen still shows 'sent'.
+    expect(shouldNotifySessionOnInboxAnswer(handOffApproval, 'decline')).toBe(true)
+    expect(resolveHomeMessageSentFeedback(handOffApproval, 'decline')).toBe('sent')
+
+    const defaultChosen = makeInboxItem({
+      kind: 'default_chosen',
+      renderKind: 'pick',
+      options: [
+        { id: 'rec', title: 'Compact', recommended: true },
+        { id: 'alt', title: 'Cozy' },
+      ],
+    })
+    expect(resolveHomeMessagePrimary(defaultChosen, { option: 'rec', text: '' })).toEqual({
+      action: 'keep_default',
+      ready: true,
+      answer: { option: 'rec' },
+    })
+    expect(resolveHomeMessageSentFeedback(defaultChosen, { option: 'rec' })).toBe('kept_default')
+    expect(resolveHomeMessageSentFeedback(defaultChosen, 'approve')).toBe('kept_default')
+    expect(resolveHomeMessageSentFeedback(defaultChosen, { option: 'alt' })).toBe('sent')
+    expect(resolveHomeMessageSentFeedback(defaultChosen, 'decline')).toBe('sent')
+  })
+})
+
+function makeBotDelivery(overrides: Partial<BotDelivery> = {}): BotDelivery {
+  return {
+    summary: 'Implemented fix and verified tests',
+    checks: [{ name: 'Vitest', ok: true, count: 12 }],
+    checksMs: 1_500,
+    rule: null,
+    steps: [],
+    base: 'dev',
+    added: 42,
+    removed: 8,
+    files: 3,
+    reportedAt: 5_000,
+    ...overrides,
+  }
+}
+
+function makeBotRequest(
+  overrides: Partial<
+    Pick<
+      BotRequest,
+      'id' | 'status' | 'archivedAt' | 'supersededBy' | 'delivery' | 'endedAt' | 'updatedAt'
+    >
+  > = {},
+): Pick<
+  BotRequest,
+  'id' | 'status' | 'archivedAt' | 'supersededBy' | 'delivery' | 'endedAt' | 'updatedAt'
+> {
+  return {
+    id: overrides.id ?? 'req-1',
+    status: overrides.status ?? 'delivered',
+    archivedAt: overrides.archivedAt ?? null,
+    supersededBy: overrides.supersededBy,
+    delivery: overrides.delivery,
+    endedAt: overrides.endedAt ?? 5_000,
+    updatedAt: overrides.updatedAt ?? 5_000,
+  }
+}
+
+describe('Overview Stage 1 shared models: archiveReports, Bot deliveries, 3-tier grouping, and default tab', () => {
+  it('optimistically bulk-archives only open reports across hosts via applyAgentInboxArchiveReports', () => {
+    let state = createEmptyAgentInboxState()
+    state = applyAgentInboxList(state, null, [
+      makeInboxItem({ id: 'rep-auto', kind: 'report', renderKind: 'report', autoGenerated: true }),
+      makeInboxItem({ id: 'rep-explicit', kind: 'report', renderKind: 'report' }),
+      makeInboxItem({ id: 'hand-off', kind: 'hand_off' }),
+    ])
+    state = applyAgentInboxList(state, 'host-b', [
+      makeInboxItem({ id: 'rep-remote', kind: 'report', renderKind: 'report' }),
+      makeInboxItem({ id: 'fail-remote', kind: 'failed', autoGenerated: true }),
+      makeInboxItem({
+        id: 'rep-done',
+        kind: 'report',
+        status: 'done',
+        done: { answer: 'archive', at: 1_000 },
+      }),
+    ])
+
+    const autoOnly = applyAgentInboxArchiveReports(state, { autoGeneratedOnly: true, at: 20_000 })
+    expect(autoOnly.count).toBe(1)
+    expect(autoOnly.affectedHosts).toEqual([null])
+    expect(autoOnly.state.byId['rep-auto']).toMatchObject({
+      status: 'done',
+      unread: false,
+      done: { answer: 'archive', at: 20_000, label: 'Archived', outcome: 'Archived' },
+    })
+    expect(autoOnly.state.byId['rep-explicit']?.status).toBe('open')
+    expect(autoOnly.state.byId['rep-remote']?.status).toBe('open')
+
+    const allReports = applyAgentInboxArchiveReports(autoOnly.state, { at: 21_000 })
+    expect(allReports.count).toBe(2)
+    expect(allReports.affectedHosts.sort()).toEqual(['host-b', null].sort())
+    expect(allReports.state.byId['rep-explicit']?.status).toBe('done')
+    expect(allReports.state.byId['rep-remote']?.status).toBe('done')
+    // Non-report items stay strictly untouched.
+    expect(allReports.state.byId['hand-off']?.status).toBe('open')
+    expect(allReports.state.byId['fail-remote']?.status).toBe('open')
+
+    // No-op when no open reports remain.
+    const noop = applyAgentInboxArchiveReports(allReports.state, { at: 22_000 })
+    expect(noop.count).toBe(0)
+    expect(noop.affectedHosts).toEqual([])
+    expect(noop.state).toBe(allReports.state)
+  })
+
+  it('identifies and sorts pending Bot worktree deliveries accurately', () => {
+    const awaitingChoice = makeBotRequest({
+      id: 'req-await',
+      delivery: makeBotDelivery({ reportedAt: 10_000 }),
+    })
+    const ruleWithoutSteps = makeBotRequest({
+      id: 'req-no-steps',
+      delivery: makeBotDelivery({ rule: 'Manual review', steps: [], reportedAt: 12_000 }),
+    })
+    const heldBeforeMerge = makeBotRequest({
+      id: 'req-held',
+      delivery: makeBotDelivery({
+        rule: 'Push, PR, CI, merge',
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'done', pr: 42 },
+          { kind: 'merge', state: 'todo' },
+        ],
+        held: true,
+        reportedAt: 11_000,
+      }),
+    })
+    const failedStep = makeBotRequest({
+      id: 'req-failed-step',
+      delivery: makeBotDelivery({
+        rule: 'Open PR',
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'failed' },
+        ],
+        reportedAt: 13_000,
+      }),
+    })
+    const stoppedShort = makeBotRequest({
+      id: 'req-stopped',
+      delivery: makeBotDelivery({
+        rule: 'Open PR',
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'todo' },
+        ],
+        stoppedAt: 14_000,
+        reportedAt: 9_000,
+      }),
+    })
+
+    // Non-pending cases that must return false:
+    const noDelivery = makeBotRequest({ id: 'req-none' })
+    const emptyDelivery = makeBotRequest({
+      id: 'req-empty',
+      delivery: makeBotDelivery({ empty: true }),
+    })
+    const chosenPushPr = makeBotRequest({
+      id: 'req-chosen',
+      delivery: makeBotDelivery({
+        choice: 'push_pr',
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'done', pr: 77 },
+        ],
+      }),
+    })
+    const discarded = makeBotRequest({
+      id: 'req-discarded',
+      delivery: makeBotDelivery({ choice: 'discard' }),
+    })
+    const cleaned = makeBotRequest({
+      id: 'req-cleaned',
+      delivery: makeBotDelivery({ cleanedAt: 15_000 }),
+    })
+    const merged = makeBotRequest({
+      id: 'req-merged',
+      delivery: makeBotDelivery({
+        rule: 'Auto merge',
+        steps: [{ kind: 'merge', state: 'done', into: 'dev' }],
+      }),
+    })
+    const autoRuleDone = makeBotRequest({
+      id: 'req-auto-done',
+      delivery: makeBotDelivery({
+        rule: 'Push and open PR',
+        steps: [
+          { kind: 'push', state: 'done' },
+          { kind: 'pr', state: 'done', pr: 88 },
+        ],
+      }),
+    })
+    const archivedReq = makeBotRequest({
+      id: 'req-archived',
+      archivedAt: 16_000,
+      delivery: makeBotDelivery(),
+    })
+    const supersededReq = makeBotRequest({
+      id: 'req-superseded',
+      supersededBy: 'req-next',
+      delivery: makeBotDelivery(),
+    })
+    const stillRunning = makeBotRequest({
+      id: 'req-running',
+      status: 'running',
+      delivery: makeBotDelivery(),
+    })
+
+    expect(isPendingBotWorktreeDelivery(null)).toBe(false)
+    expect(isPendingBotWorktreeDelivery(awaitingChoice)).toBe(true)
+    expect(isPendingBotWorktreeDelivery(ruleWithoutSteps)).toBe(true)
+    expect(isPendingBotWorktreeDelivery(heldBeforeMerge)).toBe(true)
+    expect(isPendingBotWorktreeDelivery(failedStep)).toBe(true)
+    expect(isPendingBotWorktreeDelivery(stoppedShort)).toBe(true)
+
+    for (const ignored of [
+      noDelivery,
+      emptyDelivery,
+      chosenPushPr,
+      discarded,
+      cleaned,
+      merged,
+      autoRuleDone,
+      archivedReq,
+      supersededReq,
+      stillRunning,
+    ]) {
+      expect(isPendingBotWorktreeDelivery(ignored)).toBe(false)
+    }
+
+    const selected = selectPendingBotWorktreeDeliveries([
+      awaitingChoice,
+      noDelivery,
+      emptyDelivery,
+      ruleWithoutSteps,
+      heldBeforeMerge,
+      autoRuleDone,
+      failedStep,
+      stoppedShort,
+      archivedReq,
+    ])
+    expect(selected.map((r) => r.id)).toEqual([
+      'req-failed-step',
+      'req-no-steps',
+      'req-held',
+      'req-await',
+      'req-stopped',
+    ])
+  })
+
+  it('classifies and partitions items into blocking, delivery, and failure tiers with strict blocking count', () => {
+    const samples: Array<{ id: string; meta: OverviewDecisionSource }> = [
+      { id: 'b1', meta: { source: 'blocking' } },
+      { id: 'd1', meta: { source: 'bot_delivery' } },
+      { id: 'd2', meta: { source: 'inbox', kind: 'hand_off' } },
+      { id: 'd3', meta: { source: 'inbox', kind: 'default_chosen' } },
+      { id: 'd4', meta: { source: 'inbox', kind: 'report' } },
+      { id: 'f1', meta: { source: 'inbox', kind: 'failed' } },
+      { id: 'f2', meta: { source: 'failure' } },
+      { id: 'b2', meta: { source: 'blocking' } },
+    ]
+
+    const grouped = groupOverviewDecisions(samples, (item) =>
+      classifyOverviewDecisionGroup(item.meta),
+    )
+
+    expect(grouped.blocking.map((i) => i.id)).toEqual(['b1', 'b2'])
+    expect(grouped.delivery.map((i) => i.id)).toEqual(['d1', 'd2', 'd3', 'd4'])
+    expect(grouped.failure.map((i) => i.id)).toEqual(['f1', 'f2'])
+    expect(grouped.counts).toEqual({
+      blocking: 2,
+      delivery: 4,
+      failure: 2,
+      total: 8,
+    })
+
+    // Strictly zero blocking count when only deliveries and failures exist.
+    const nonBlockingOnly = groupOverviewDecisions(
+      samples.filter((s) => s.meta.source !== 'blocking'),
+      (item) => classifyOverviewDecisionGroup(item.meta),
+    )
+    expect(nonBlockingOnly.counts.blocking).toBe(0)
+    expect(nonBlockingOnly.counts.delivery).toBe(4)
+    expect(nonBlockingOnly.counts.failure).toBe(2)
+    expect(nonBlockingOnly.counts.total).toBe(6)
+  })
+
+  it('resolves smart default Overview landing tab from open review count', () => {
+    expect(resolveDefaultOverviewTab(3)).toBe('review')
+    expect(resolveDefaultOverviewTab(1)).toBe('review')
+    expect(resolveDefaultOverviewTab(0)).toBe('panorama')
+    expect(resolveDefaultOverviewTab(-1)).toBe('panorama')
+    expect(resolveDefaultOverviewTab(Number.NaN)).toBe('panorama')
+  })
+
+  it('scopes bulk archiveReports strictly to the filtered host without touching other hosts', () => {
+    let state = createEmptyAgentInboxState()
+    state = applyAgentInboxList(state, null, [
+      makeInboxItem({ id: 'rep-local', kind: 'report', renderKind: 'report', unread: true }),
+      makeInboxItem({ id: 'hand-local', kind: 'hand_off', unread: true }),
+    ])
+    state = applyAgentInboxList(state, 'host-b', [
+      makeInboxItem({ id: 'rep-b', kind: 'report', renderKind: 'report', unread: true }),
+    ])
+    state = applyAgentInboxList(state, 'host-c', [
+      makeInboxItem({ id: 'rep-c', kind: 'report', renderKind: 'report', unread: true }),
+    ])
+
+    expect(overviewHostFilterTarget(null)).toBeUndefined()
+    expect(overviewHostFilterTarget(OVERVIEW_THIS_COMPUTER)).toBeNull()
+    expect(overviewHostFilterTarget('host-b')).toBe('host-b')
+
+    // Filtering to "This computer" archives only local reports and leaves remote hosts untouched.
+    const localOnly = applyAgentInboxArchiveReports(state, {
+      hostId: overviewHostFilterTarget(OVERVIEW_THIS_COMPUTER),
+      at: 30_000,
+    })
+    expect(localOnly.count).toBe(1)
+    expect(localOnly.affectedHosts).toEqual([null])
+    expect(localOnly.state.byId['rep-local']?.status).toBe('done')
+    expect(localOnly.state.byId['hand-local']?.status).toBe('open')
+    expect(localOnly.state.byId['rep-b']?.status).toBe('open')
+    expect(localOnly.state.byId['rep-b']?.unread).toBe(true)
+    expect(localOnly.state.byId['rep-c']?.status).toBe('open')
+
+    // Filtering to a single remote host archives only that remote host's reports.
+    const remoteOnly = applyAgentInboxArchiveReports(state, {
+      hostId: overviewHostFilterTarget('host-b'),
+      at: 31_000,
+    })
+    expect(remoteOnly.count).toBe(1)
+    expect(remoteOnly.affectedHosts).toEqual(['host-b'])
+    expect(remoteOnly.state.byId['rep-b']?.status).toBe('done')
+    expect(remoteOnly.state.byId['rep-local']?.status).toBe('open')
+    expect(remoteOnly.state.byId['rep-c']?.status).toBe('open')
+
+    // Filtering to "All computers" archives across all hosts with open reports.
+    const allHosts = applyAgentInboxArchiveReports(state, {
+      hostId: overviewHostFilterTarget(null),
+      at: 32_000,
+    })
+    expect(allHosts.count).toBe(3)
+    expect(allHosts.affectedHosts.sort()).toEqual(['host-b', 'host-c', null].sort())
+    expect(allHosts.state.byId['hand-local']?.status).toBe('open')
+  })
+
+  it('resolves Panorama refresh targets, host filter matches, and sign-in alerts per host scope', () => {
+    expect(matchesOverviewHostFilter(null, null)).toBe(true)
+    expect(matchesOverviewHostFilter('host-b', null)).toBe(true)
+    expect(matchesOverviewHostFilter(null, OVERVIEW_THIS_COMPUTER)).toBe(true)
+    expect(matchesOverviewHostFilter('host-b', OVERVIEW_THIS_COMPUTER)).toBe(false)
+    expect(matchesOverviewHostFilter(null, 'host-b')).toBe(false)
+    expect(matchesOverviewHostFilter('host-b', 'host-b')).toBe(true)
+    expect(matchesOverviewHostFilter('host-c', 'host-b')).toBe(false)
+
+    const remotes = [
+      { id: 'host-b', online: true },
+      { id: 'host-c', online: false },
+      { id: 'host-d', online: true },
+    ]
+    expect(resolveOverviewRefreshHosts(null, remotes)).toEqual([null, 'host-b', 'host-d'])
+    expect(resolveOverviewRefreshHosts(OVERVIEW_THIS_COMPUTER, remotes)).toEqual([null])
+    expect(resolveOverviewRefreshHosts('host-b', remotes)).toEqual(['host-b'])
+    expect(resolveOverviewRefreshHosts('host-c', remotes)).toEqual([])
+
+    const hosts = [
+      {
+        hostId: null,
+        online: true,
+        agents: [
+          { id: 'claude-code', name: 'Claude Code', signIn: 'required' },
+          { id: 'codex', name: 'Codex', signIn: 'required' },
+          { id: 'disabled-agent', name: 'Disabled', disabled: true, signIn: 'required' },
+        ],
+      },
+      {
+        hostId: 'host-b',
+        online: true,
+        agents: [
+          { id: 'claude-code', name: 'Claude Code', signIn: 'required' },
+          { id: 'gemini', name: 'Gemini', signIn: 'signed-in' },
+        ],
+      },
+      {
+        hostId: 'host-c',
+        online: false,
+        agents: [{ id: 'codex', name: 'Codex', signIn: 'required' }],
+      },
+    ]
+
+    // Local filter: respects local sidebar dismissals and ignores remote hosts.
+    expect(
+      selectOverviewSignInAgents({
+        hostFilter: OVERVIEW_THIS_COMPUTER,
+        hosts,
+        dismissedLocalAgentIds: ['claude-code'],
+      }).map((entry) => [entry.hostId, entry.agent.id]),
+    ).toEqual([[null, 'codex']])
+
+    // Remote filter: excludes local agents and does not let local dismissals hide remote sign-ins.
+    expect(
+      selectOverviewSignInAgents({
+        hostFilter: 'host-b',
+        hosts,
+        dismissedLocalAgentIds: ['claude-code'],
+      }).map((entry) => [entry.hostId, entry.agent.id]),
+    ).toEqual([['host-b', 'claude-code']])
+
+    // All computers: includes local (minus local dismissals) + online remotes, skips offline remotes.
+    expect(
+      selectOverviewSignInAgents({
+        hostFilter: null,
+        hosts,
+        dismissedLocalAgentIds: ['claude-code'],
+      }).map((entry) => [entry.hostId, entry.agent.id]),
+    ).toEqual([
+      [null, 'codex'],
+      ['host-b', 'claude-code'],
     ])
   })
 })

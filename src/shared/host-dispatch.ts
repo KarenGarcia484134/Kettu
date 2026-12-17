@@ -4,7 +4,14 @@
 import type { SessionAttention, SessionSummary } from './agent-host'
 import type { AgentId, HarnessId } from './agents'
 import type { BotWorkVisibility } from './bots'
+import type {
+  ComputerScreenToolName,
+  ComputerToolName,
+  RemoteComputerCaller,
+  RemoteComputerControlAction,
+} from './computer-use'
 import type { Platform } from './platform'
+import type { PortErrorCode } from './port-rpc'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
 
@@ -65,6 +72,8 @@ export interface RemoteAgentCatalogEntry {
   modes?: { id: string; name: string; description: string }[]
   models: { id: string; name: string; efforts: string[] | null }[] | null
   efforts: string[] | null
+  /** Underlying config option id for `thought_level` (e.g. `effort` or `reasoning_effort`). */
+  effortOptionId?: string
   /** Optional speed tiers offered by this agent (e.g. Codex fast-mode or proxy service_tier). */
   serviceTiers?: { id: string; name: string; description?: string }[] | null
   /** Underlying config option id for `serviceTiers` (`service_tier` or `fast-mode`). */
@@ -204,6 +213,8 @@ export type HostBridgeCall =
       text: string
       from?: FromSession
       now?: boolean
+      /** True when attributing a Bot's follow-up to its own `bot_work` session via `sessions.toolSend`. */
+      ownBotWork?: boolean
     }
   | { kind: 'stop_session'; hostId: string; sessionId: string; cascade: boolean }
   | { kind: 'archive_session'; hostId: string; sessionId: string; byAgent?: string }
@@ -216,11 +227,47 @@ export type HostBridgeCall =
       visibility: BotWorkVisibility
     }
   | { kind: 'mark_session_read'; hostId: string; sessionId: string }
+  | {
+      kind: 'computer_call'
+      hostId: string
+      caller: RemoteComputerCaller
+      tool: ComputerToolName
+      input: Record<string, unknown>
+    }
+  | {
+      kind: 'computer_control'
+      hostId: string
+      sourceSessionId: string
+      action: RemoteComputerControlAction
+    }
+  | {
+      kind: 'remote_desktop_agent_call'
+      /** `'local'` for this computer's own sessions, or the paired calling device id. */
+      deviceId: string
+      caller: RemoteComputerCaller
+      tool: ComputerScreenToolName
+      input: Record<string, unknown>
+    }
+  | {
+      kind: 'remote_desktop_agent_control'
+      /** `'local'` for this computer's own sessions, or the paired calling device id. */
+      deviceId: string
+      sourceSessionId: string
+      action: RemoteComputerControlAction
+    }
 
 /** The answer to a cross-host bridge call. */
 export type HostBridgeAnswer =
   | { ok: true; data: unknown }
-  | { ok: false; code: 'offline' | 'not_found' | 'conflict' | 'failed'; message: string }
+  | {
+      ok: false
+      code: 'offline' | 'not_found' | 'conflict' | 'invalid' | 'failed'
+      message: string
+      /** Original remote RPC / PortError code when the failure came from a peer host. */
+      remoteCode?: PortErrorCode
+      /** Optional structured error metadata forwarded from the remote RPC error. */
+      data?: unknown
+    }
 
 /** Remote host lifecycle and session events pushed to the agent host. */
 export type HostBridgeEvent =

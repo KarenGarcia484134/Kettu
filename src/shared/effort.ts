@@ -1,7 +1,7 @@
 // The effort a session keeps when its model changes: the same level when the new model offers it,
 // else the nearest lower one it offers, else none, so the new model's own default applies.
 
-import type { ConfigOption } from './thread'
+import { isConfigValue, type ConfigOption } from './thread'
 
 // The levels agents name alike, from least to most.
 const EFFORT_ORDER: readonly string[] = [
@@ -44,6 +44,158 @@ export function carriedEffort(offered: readonly string[], wanted: string): strin
 export function carriedLevel(level: ConfigOption | undefined, wanted: string): string | null {
   const offered = level?.type === 'select' ? (level.choices ?? []).map((c) => c.value) : []
   return carriedEffort(offered, wanted)
+}
+
+function sameSelectChoiceValues(a: ConfigOption, b: ConfigOption): boolean {
+  if (a.type !== 'select' || b.type !== 'select') return false
+  const ac = a.choices ?? []
+  const bc = b.choices ?? []
+  if (ac.length !== bc.length) return false
+  for (let i = 0; i < ac.length; i++) {
+    if (ac[i]!.value !== bc[i]!.value) return false
+  }
+  return true
+}
+
+/**
+ * Clamps any `thought_level` select option whose active value is not among its offered choices to
+ * the nearest supported lower effort level (or the first offered choice when unranked).
+ */
+export function clampConfigThoughtLevel(config: readonly ConfigOption[]): {
+  config: ConfigOption[]
+  clamped: { id: string; value: string } | null
+} {
+  let clamped: { id: string; value: string } | null = null
+  const next = config.map((option) => {
+    if (
+      option.category !== 'thought_level' ||
+      option.type !== 'select' ||
+      typeof option.value !== 'string' ||
+      !option.choices ||
+      option.choices.length === 0 ||
+      isConfigValue(option, option.value)
+    ) {
+      return option
+    }
+    const target = carriedLevel(option, option.value) ?? option.choices[0]!.value
+    clamped = { id: option.id, value: target }
+    return { ...option, value: target }
+  })
+  return { config: clamped ? next : [...config], clamped }
+}
+
+/**
+ * Reconciles a session's `thought_level` option after switching to `targetModel`:
+ * - When `preferKnown` is true (pending/offline switches) or upstream returned the exact same
+ *   effort choices as `previousConfig` on a different model (or omitted `thought_level`), applies
+ *   the target model's cached `knownLevels[targetModel]` / `noLevels` and carries/clamps the
+ *   active effort to a value supported by the target model.
+ * - Always clamps any `thought_level` select option whose value is outside its offered choices.
+ */
+export function reconcileThoughtLevelForModelSwitch(input: {
+  config: readonly ConfigOption[]
+  targetModel: string
+  previousConfig?: readonly ConfigOption[]
+  knownLevels?: Readonly<Record<string, ConfigOption>>
+  noLevels?: readonly string[]
+  preferKnown?: boolean
+  pickedEffort?: string | null
+}): {
+  config: ConfigOption[]
+  effortSync: { id: string; value: string } | null
+} {
+  const {
+    config,
+    targetModel,
+    previousConfig,
+    knownLevels,
+    noLevels,
+    preferKnown = false,
+    pickedEffort = null,
+  } = input
+  const currentThought = config.find(
+    (option) => option.category === 'thought_level' && option.type === 'select',
+  )
+  const prevModel = previousConfig?.find((option) => option.category === 'model')?.value
+  const prevThought = previousConfig?.find(
+    (option) => option.category === 'thought_level' && option.type === 'select',
+  )
+  const modelChanged = typeof prevModel === 'string' && prevModel !== targetModel
+  const known = knownLevels?.[targetModel]
+  const noLevel = modelHasNoLevels(noLevels, targetModel)
+  const upstreamUnchanged =
+    currentThought !== undefined &&
+    prevThought !== undefined &&
+    sameSelectChoiceValues(currentThought, prevThought)
+
+  const shouldApplyKnown =
+    preferKnown || (modelChanged && (currentThought === undefined || upstreamUnchanged))
+
+  const upstreamValue = typeof currentThought?.value === 'string' ? currentThought.value : null
+  const prevValue = typeof prevThought?.value === 'string' ? prevThought.value : null
+  const wantedEffort = pickedEffort ?? upstreamValue ?? prevValue
+
+  if (shouldApplyKnown && noLevel) {
+    return {
+      config: config.filter((option) => option.category !== 'thought_level'),
+      effortSync: null,
+    }
+  }
+
+  if (
+    shouldApplyKnown &&
+    known &&
+    known.type === 'select' &&
+    known.choices &&
+    known.choices.length > 0 &&
+    (preferKnown || currentThought === undefined || !sameSelectChoiceValues(currentThought, known))
+  ) {
+    const resolvedValue =
+      (wantedEffort ? carriedLevel(known, wantedEffort) : null) ??
+      (typeof known.value === 'string' && isConfigValue(known, known.value)
+        ? known.value
+        : known.choices[0]!.value)
+    const nextOption: ConfigOption = { ...known, value: resolvedValue }
+    const nextConfig =
+      currentThought !== undefined
+        ? config.map((option) => (option === currentThought ? nextOption : option))
+        : (() => {
+            const out = [...config]
+            const modelIdx = out.findIndex((option) => option.category === 'model')
+            out.splice(modelIdx >= 0 ? modelIdx + 1 : out.length, 0, nextOption)
+            return out
+          })()
+    const effortSync =
+      upstreamValue !== null && resolvedValue !== upstreamValue
+        ? { id: nextOption.id, value: resolvedValue }
+        : null
+    return { config: nextConfig, effortSync }
+  }
+
+  if (
+    pickedEffort &&
+    currentThought &&
+    currentThought.choices &&
+    currentThought.choices.length > 0
+  ) {
+    const resolvedValue =
+      carriedLevel(currentThought, pickedEffort) ??
+      (typeof currentThought.value === 'string' &&
+      isConfigValue(currentThought, currentThought.value)
+        ? currentThought.value
+        : currentThought.choices[0]!.value)
+    const nextConfig = config.map((option) =>
+      option === currentThought ? { ...option, value: resolvedValue } : option,
+    )
+    const effortSync =
+      upstreamValue !== null && resolvedValue !== upstreamValue
+        ? { id: currentThought.id, value: resolvedValue }
+        : null
+    return { config: nextConfig, effortSync }
+  }
+
+  const { config: clampedConfig, clamped } = clampConfigThoughtLevel(config)
+  return { config: clampedConfig, effortSync: clamped }
 }
 
 /**
@@ -108,4 +260,84 @@ export function modelHasNoLevels(
   model: string | null | undefined,
 ): boolean {
   return typeof model === 'string' && !!noLevels?.includes(model)
+}
+
+const KNOWN_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  none: 'None',
+  off: 'Off',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Xhigh',
+  max: 'Max',
+  ultra: 'Ultra',
+}
+
+/**
+ * Extracts the confirmed concrete reasoning effort value from a session's agent-reported config
+ * options, or returns `null` when the model does not offer `thought_level` or uses a bare
+ * `'default'` placeholder without a concrete active tier.
+ */
+export function effectiveEffortOf(config: readonly ConfigOption[]): string | null {
+  const option = config.find((o) => o.category === 'thought_level' && o.type === 'select')
+  if (!option || typeof option.value !== 'string') return null
+  if (option.choices && option.choices.length === 0) return null
+  const value = option.value.trim()
+  if (value === '' || /^default$/i.test(value)) return null
+  return value
+}
+
+/** Formats a confirmed reasoning effort value into a compact display label (e.g. `High`, `Xhigh`, `Max`). */
+export function formatEffortLabel(
+  effort: string | null | undefined,
+  option?: Pick<ConfigOption, 'name' | 'choices'> | null,
+): string | null {
+  if (typeof effort !== 'string') return null
+  const raw = effort.trim()
+  if (raw === '' || /^default$/i.test(raw)) return null
+  const known = KNOWN_EFFORT_LABELS[raw.toLowerCase()]
+  if (known) return known
+  const choiceName = option?.choices?.find((choice) => choice.value === raw)?.name?.trim()
+  if (choiceName) {
+    const heading = option?.name?.trim()
+    const stripped =
+      heading && choiceName.toLowerCase().startsWith(`${heading.toLowerCase()}:`)
+        ? choiceName.slice(heading.length + 1).trim()
+        : choiceName
+    if (stripped !== '') {
+      const strippedKnown = KNOWN_EFFORT_LABELS[stripped.toLowerCase()]
+      return strippedKnown ?? `${stripped[0]!.toUpperCase()}${stripped.slice(1)}`
+    }
+  }
+  return `${raw[0]!.toUpperCase()}${raw.slice(1)}`
+}
+
+/** Whether `config` contains at least one real agent-reported option (not only Kettu synthetic toggles). */
+function hasConfirmedAgentConfig(config: readonly ConfigOption[] | undefined): boolean {
+  if (!config || config.length === 0) return false
+  return config.some(
+    (option) =>
+      option.category === 'model' ||
+      option.category === 'thought_level' ||
+      option.category === 'mode' ||
+      option.category === 'model_config',
+  )
+}
+
+/**
+ * Resolves the compact confirmed reasoning effort label to show on delegate/task cards.
+ * Prefers live confirmed session config when loaded (returning `null` immediately for models
+ * without `thought_level`), otherwise falls back to the target host's confirmed `summaryEffort`.
+ * Never guesses from requested parameters or parent session defaults.
+ */
+export function resolveSessionEffectiveEffortLabel(input: {
+  summaryEffort?: string | null
+  config?: readonly ConfigOption[]
+}): string | null {
+  if (hasConfirmedAgentConfig(input.config)) {
+    const option = input.config!.find((o) => o.category === 'thought_level' && o.type === 'select')
+    return formatEffortLabel(effectiveEffortOf(input.config!), option)
+  }
+  return formatEffortLabel(input.summaryEffort)
 }

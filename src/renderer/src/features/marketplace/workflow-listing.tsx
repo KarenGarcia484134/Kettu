@@ -6,6 +6,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import {
   Alert02Icon,
   ArrowDown01Icon,
+  ArrowReloadHorizontalIcon,
   ArrowRight01Icon,
   CommandLineIcon,
   ComputerIcon,
@@ -15,7 +16,6 @@ import {
   MoreHorizontalIcon,
   PencilEdit02Icon,
   PlugSocketIcon,
-  RefreshIcon,
   Shield01Icon,
   SparklesIcon,
   Tick02Icon,
@@ -44,6 +44,7 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { IconAction, SettingSwitch } from '@renderer/features/settings/controls'
 import { PlaceAction } from '@renderer/features/settings/places'
+import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { splitName } from '@renderer/features/session/composer/levels'
 import { Diff } from '@renderer/features/session/markdown'
 import { AgentMenu } from '@renderer/features/session/new-session/agent-menu'
@@ -51,6 +52,7 @@ import { basename, fullTime, mediumAgo } from '@renderer/lib/format'
 import { errorCode, errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { optionsOn, picksOf, useAgentOptionsStore } from '@renderer/stores/agent-options'
+import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useOtherHosts } from '@renderer/stores/hosts'
@@ -63,6 +65,7 @@ import {
   type MarketplaceTab,
 } from '@renderer/stores/view'
 import { ConfirmDialog } from './dialogs'
+import { checkCommunityListingUpdate } from './detail-update-check'
 import { useChoosableAgents } from './hooks'
 import { catalogServers, homeShort, itemKey, parentPath } from './model'
 import { ExternalLink, ListingFrame, ListingSkeleton } from './parts'
@@ -290,7 +293,7 @@ function HeadUpdate({
   return <WorkflowUpdateButton entry={entry} name={name} tab={tab} version={update} />
 }
 
-/** Check for update on a GitHub workflow, and Delete on any of the user's. */
+/** Check for updates (Marketplace or GitHub), publish, and remove on a user's workflow. */
 function WorkflowMenu({
   entry,
   name,
@@ -302,6 +305,7 @@ function WorkflowMenu({
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
+  const cloudOff = useCloudOffHere()
   const [removing, setRemoving] = useState(false)
   const [checking, setChecking] = useState(false)
   const [publishChoice, setPublishChoice] = useState<FolderChoice | null>(null)
@@ -311,34 +315,52 @@ function WorkflowMenu({
   if (entry.origin?.kind === 'plugin') return <FromPluginOrigin origin={entry.origin} />
   const canPublish = !isWeb && Boolean(entry.file) && entry.origin?.kind !== 'community'
   const check = async () => {
-    setChecking(true)
-    try {
-      const { changed } = await scope.request('workflows.update', { workflowId: entry.id })
-      await retryWorkflows(scope)
-      toast(changed ? t('workflow.update.changed', { name }) : t('workflow.update.same', { name }))
-    } catch (error) {
-      toast(t('workflow.update.failed', { name, error: errorMessage(error) }), undefined, {
-        tone: 'warning',
-      })
-    } finally {
-      setChecking(false)
+    if (checking) return
+    if (entry.origin?.kind === 'community') {
+      setChecking(true)
+      try {
+        await checkCommunityListingUpdate({
+          scope,
+          listingId: entry.origin.listingId,
+          installedVersion: entry.origin.version,
+          name,
+          cloudOff,
+        })
+      } finally {
+        setChecking(false)
+      }
+      return
     }
+    if (entry.origin?.kind === 'github') {
+      setChecking(true)
+      try {
+        const { changed } = await scope.request('workflows.update', { workflowId: entry.id })
+        await retryWorkflows(scope)
+        toast(
+          changed ? t('workflow.update.changed', { name }) : t('workflow.update.same', { name }),
+        )
+      } catch (error) {
+        toast(t('workflow.update.failed', { name, error: errorMessage(error) }), undefined, {
+          tone: 'warning',
+        })
+      } finally {
+        setChecking(false)
+      }
+      return
+    }
+    toast(t('updates.notFromMarketplace'))
   }
   return (
     <>
       <Dropdown
         align="end"
         items={[
-          ...(entry.origin?.kind === 'github'
-            ? [
-                {
-                  label: checking ? t('workflow.update.checking') : t('workflow.update.check'),
-                  icon: RefreshIcon,
-                  disabled: checking,
-                  onSelect: () => void check(),
-                },
-              ]
-            : []),
+          {
+            label: checking ? t('updates.checking') : t('updates.check'),
+            icon: ArrowReloadHorizontalIcon,
+            disabled: checking,
+            onSelect: () => void check(),
+          },
           ...(canPublish
             ? [
                 {
@@ -353,7 +375,7 @@ function WorkflowMenu({
             label: t('workflow.remove.menu'),
             icon: Delete02Icon,
             danger: true,
-            divider: entry.origin?.kind === 'github' || canPublish,
+            divider: true,
             onSelect: () => setRemoving(true),
           },
         ]}
@@ -1113,7 +1135,8 @@ function PinLabel({ pick }: { pick: StepPick }) {
   const { hostId } = useHostScope()
   const others = useOtherHosts()
   const entry = useAgentOptionsStore((s) => optionsOn(s, hostId)[pick.agentId])
-  const names = pinNames(entry, pick)
+  const { providers } = useHostModelProviders(hostId)
+  const names = pinNames(entry, pick, providers)
   const hostName = pick.host
     ? (others.find((h) => h.id === pick.host || h.name === pick.host)?.name ?? pick.host)
     : null
@@ -1191,11 +1214,9 @@ function StepPin({ entry, step }: { entry: WireWorkflowEntry; step: WorkflowStep
       pin && pin.agentId === agentId
         ? pinValues(entryOptions, pin)
         : { ...(picksOf(useAgentOptionsStore.getState(), hostId, agentId) ?? {}) }
-    const modelOption = entryOptions?.config.find((o) => o.category === 'model')
-    if (modelOption) {
-      if (model === null) delete seed[modelOption.id]
-      else seed[modelOption.id] = model
-    }
+    const modelOptionId = entryOptions?.config.find((o) => o.category === 'model')?.id ?? 'model'
+    if (model === null) delete seed[modelOptionId]
+    else seed[modelOptionId] = model
     void save(pinOf(entryOptions, agentId, seed, model))
   }
 

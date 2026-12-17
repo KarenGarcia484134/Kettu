@@ -1,10 +1,18 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createConnection, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { IDLE_CONTROL } from '@shared/control'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
+import {
+  ExtensionChunkReassembler,
+  NativeFrameDecoder,
+  encodeExtensionFrames,
+  packNativeFrame,
+} from './extension-framing'
+import type { ExtensionTabRecord } from './extension-server'
 
 vi.mock('electron', () => ({
   BrowserWindow: class {},
@@ -32,8 +40,18 @@ class MockChromeCdpServer {
   readonly targets = new Map<string, MockTarget>()
   readonly sessions = new Map<string, string>() // sessionId -> targetId
   readonly commands: { sessionId?: string; method: string; params: Record<string, unknown> }[] = []
+  failNextAttachError: string | null = null
+  readonly failNavigateUrls = new Map<string, string>()
+  readonly redirectUrls = new Map<string, string>()
+  onMouseReleased: ((sessionId: string, target: MockTarget | undefined) => void) | null = null
+  onEvalFunction: ((sessionId: string, target: MockTarget | undefined, fn: string) => void) | null =
+    null
   private nextTarget = 1
   private nextSession = 1
+  private nextWorldId = 7
+  attachGate: Promise<void> | null = null
+  createWorldGate: Promise<void> | null = null
+  failHeartbeatForSessions = new Set<string>()
   port = 0
 
   constructor() {
@@ -77,10 +95,22 @@ class MockChromeCdpServer {
               return reply({ targetId })
             }
             case 'Target.attachToTarget': {
+              if (this.failNextAttachError) {
+                const message = this.failNextAttachError
+                this.failNextAttachError = null
+                return socket.send(JSON.stringify({ id: msg.id, error: { code: -32000, message } }))
+              }
               const targetId = String(params.targetId)
-              const sessionId = `cdp-s-${this.nextSession++}`
-              this.sessions.set(sessionId, targetId)
-              return reply({ sessionId })
+              const finishAttach = () => {
+                const sessionId = `cdp-s-${this.nextSession++}`
+                this.sessions.set(sessionId, targetId)
+                reply({ sessionId })
+              }
+              if (this.attachGate) {
+                void this.attachGate.then(finishAttach)
+                return
+              }
+              return finishAttach()
             }
             case 'Target.detachFromTarget': {
               const sessionId = String(params.sessionId)
@@ -109,10 +139,16 @@ class MockChromeCdpServer {
         const target = targetId ? this.targets.get(targetId) : undefined
         switch (msg.method) {
           case 'Page.navigate': {
-            const url = String(params.url ?? 'about:blank')
+            const requestedUrl = String(params.url ?? 'about:blank')
+            const errorText = this.failNavigateUrls.get(requestedUrl)
+            if (errorText) {
+              return reply({ frameId: 'f1', loaderId: 'l1', errorText })
+            }
+            const url = this.redirectUrls.get(requestedUrl) ?? requestedUrl
             if (target) {
               target.url = url
-              target.title = `Title of ${new URL(url).hostname}`
+              const parsed = URL.parse(url)
+              target.title = parsed?.hostname ? `Title of ${parsed.hostname}` : url
             }
             reply({ frameId: 'f1', loaderId: 'l1' })
             this.broadcast({
@@ -131,8 +167,14 @@ class MockChromeCdpServer {
             return reply({
               frameTree: { frame: { id: 'f1', loaderId: 'l1', url: target?.url ?? 'about:blank' } },
             })
-          case 'Page.createIsolatedWorld':
-            return reply({ executionContextId: 7 })
+          case 'Page.createIsolatedWorld': {
+            const finishWorld = () => reply({ executionContextId: this.nextWorldId++ })
+            if (this.createWorldGate) {
+              void this.createWorldGate.then(finishWorld)
+              return
+            }
+            return finishWorld()
+          }
           case 'Accessibility.getFullAXTree':
             return reply({
               nodes: [
@@ -157,6 +199,7 @@ class MockChromeCdpServer {
             return reply({ node: { backendNodeId: 42 } })
           case 'Runtime.callFunctionOn': {
             const fn = String(params.functionDeclaration ?? '')
+            if (msg.sessionId) this.onEvalFunction?.(msg.sessionId, target, fn)
             if (fn.includes("type !== 'file'")) {
               return reply({
                 result: { value: { ok: true, viaLabel: false, multiple: true, disabled: false } },
@@ -164,8 +207,48 @@ class MockChromeCdpServer {
             }
             return reply({ result: { value: { x: 120, y: 80, covered: null, inside: true } } })
           }
+          case 'Input.dispatchMouseEvent': {
+            if (params.type === 'mouseReleased' && msg.sessionId) {
+              this.onMouseReleased?.(msg.sessionId, target)
+            }
+            return reply({})
+          }
+          case 'Page.captureScreenshot':
+            return reply({ data: 'iVBORw0KGgo=' })
+          case 'Page.reload': {
+            const url = target?.url ?? 'about:blank'
+            reply({})
+            this.broadcast({
+              sessionId: msg.sessionId,
+              method: 'Page.frameNavigated',
+              params: { frame: { id: 'f1', url, loaderId: 'l-reload' } },
+            })
+            this.broadcast({
+              sessionId: msg.sessionId,
+              method: 'Page.loadEventFired',
+              params: {},
+            })
+            return
+          }
           case 'Runtime.evaluate': {
             const expr = String(params.expression ?? '')
+            if (
+              expr.includes('__kettuExternalHeartbeat') &&
+              msg.sessionId &&
+              this.failHeartbeatForSessions.has(msg.sessionId)
+            ) {
+              return socket.send(
+                JSON.stringify({
+                  id: msg.id,
+                  error: { code: -32000, message: 'Execution context was destroyed' },
+                }),
+              )
+            }
+            if (expr === 'globalThis') {
+              return reply({
+                result: { type: 'object', objectId: 'obj-global' },
+              })
+            }
             if (expr.includes('querySelector(sel)')) {
               return reply({
                 result: { type: 'object', subtype: 'node', objectId: 'obj-file-42' },
@@ -202,13 +285,200 @@ class MockChromeCdpServer {
     })
   }
 
+  emitFrameNavigated(sessionId: string, url: string): void {
+    this.broadcast({
+      sessionId,
+      method: 'Page.frameNavigated',
+      params: { frame: { id: 'f1', url, loaderId: 'l2' } },
+    })
+  }
+
+  closeConnections(): void {
+    for (const socket of this.sockets) socket.close()
+  }
+
   async close(): Promise<void> {
     for (const socket of this.sockets) socket.terminate()
     await new Promise<void>((resolve) => this.wss.close(() => resolve()))
   }
 }
 
-function makeFakeViews(opts: { readOnly?: boolean; allowOrigins?: boolean } = {}): BrowserViews {
+class DualModeMockExtensionClient {
+  private socket!: Socket
+  private readonly decoder = new NativeFrameDecoder()
+  private readonly reassembler = new ExtensionChunkReassembler()
+  readonly tabs = new Map<number, ExtensionTabRecord>()
+  readonly attachTargetIds = new Map<number, string>()
+  readonly attached = new Set<number>()
+  readonly events: { method: string; tabId?: number; kind?: string; cdpMethod?: string }[] = []
+  readonly receivedStates: Record<string, unknown>[] = []
+  private nextTabId = 200
+
+  async connectTcp(port: number, token: string): Promise<void> {
+    this.socket = createConnection({ host: '127.0.0.1', port })
+    await new Promise<void>((resolve, reject) => {
+      this.socket.once('connect', resolve)
+      this.socket.once('error', reject)
+    })
+    this.socket.on('data', (chunk: Buffer) => {
+      for (const raw of this.decoder.push(chunk)) {
+        const msg = this.reassembler.push(raw) as Record<string, unknown> | null
+        if (!msg) continue
+        if (msg.type === 'stateSync' || msg.type === 'welcome') {
+          this.receivedStates.push((msg.state ?? {}) as Record<string, unknown>)
+          continue
+        }
+        if (msg.type === 'ping') {
+          this.send({ type: 'pong', ts: msg.ts })
+          continue
+        }
+        if (msg.type === 'req') {
+          this.handleReq(
+            Number(msg.id),
+            String(msg.method),
+            (msg.params ?? {}) as Record<string, unknown>,
+          )
+        }
+      }
+    })
+    this.send({ type: 'auth', token })
+  }
+
+  send(msg: object): void {
+    for (const frame of encodeExtensionFrames(msg)) {
+      this.socket.write(packNativeFrame(frame))
+    }
+  }
+
+  hello(instanceId = 'prof-work', profileName = 'Work'): void {
+    this.send({
+      type: 'hello',
+      instanceId,
+      profileName,
+      browserName: 'Vivaldi',
+      browserId: 'vivaldi',
+      browserVersion: '146.0.0.0',
+      extensionVersion: '0.1.3',
+      extensionId: 'icabonnjfbldjdjdlidaagfclkhgakhe',
+    })
+  }
+
+  close(): void {
+    this.socket?.destroy()
+  }
+
+  private handleReq(id: number, method: string, params: Record<string, unknown>): void {
+    if (method === 'tabs.list') {
+      this.send({ type: 'reply', id, ok: true, result: { tabs: [...this.tabs.values()] } })
+      return
+    }
+    if (method === 'tabs.create') {
+      const tabId = this.nextTabId++
+      const tab: ExtensionTabRecord = {
+        tabId,
+        windowId: 1,
+        title: 'New Tab',
+        url: String(params.url ?? 'about:blank'),
+        active: true,
+        groupId: 77,
+        inKettuGroup: true,
+      }
+      this.tabs.set(tabId, tab)
+      this.send({ type: 'reply', id, ok: true, result: { tab } })
+      return
+    }
+    if (method === 'cdp.attach') {
+      const tabId = Number(params.tabId)
+      this.attached.add(tabId)
+      this.events.push({ method: 'cdp.attach', tabId })
+      const targetId = this.attachTargetIds.get(tabId) ?? this.tabs.get(tabId)?.targetId
+      this.send({
+        type: 'reply',
+        id,
+        ok: true,
+        result: { attached: true, ...(targetId ? { targetId } : {}) },
+      })
+      return
+    }
+    if (method === 'cdp.detach') {
+      const tabId = Number(params.tabId)
+      this.attached.delete(tabId)
+      this.events.push({ method: 'cdp.detach', tabId })
+      this.send({ type: 'reply', id, ok: true, result: { detached: true } })
+      return
+    }
+    if (method === 'overlay.update') {
+      const tabId = Number(params.tabId)
+      const kind = String(params.kind ?? 'idle')
+      this.events.push({ method: 'overlay.update', tabId, kind })
+      this.send({ type: 'reply', id, ok: true, result: { ok: true } })
+      return
+    }
+    if (method === 'cdp.send') {
+      const tabId = Number(params.tabId)
+      const cdpMethod = String(params.method)
+      const cdpParams = (params.params ?? {}) as Record<string, unknown>
+      this.events.push({ method: 'cdp.send', tabId, cdpMethod })
+      if (cdpMethod === 'Page.navigate') {
+        const url = String(cdpParams.url ?? 'about:blank')
+        const tab = this.tabs.get(tabId)
+        if (tab) {
+          tab.url = url
+          tab.title = `Loaded: ${url}`
+        }
+        this.send({ type: 'reply', id, ok: true, result: { frameId: 'main' } })
+        setTimeout(() => {
+          this.send({
+            type: 'cdpEvent',
+            tabId,
+            method: 'Page.frameNavigated',
+            params: { frame: { id: 'main', url } },
+          })
+          this.send({ type: 'cdpEvent', tabId, method: 'Page.loadEventFired', params: {} })
+        }, 5)
+        return
+      }
+      if (cdpMethod === 'Accessibility.getFullAXTree') {
+        this.send({
+          type: 'reply',
+          id,
+          ok: true,
+          result: {
+            nodes: [
+              {
+                nodeId: '1',
+                role: { value: 'RootWebArea' },
+                name: { value: this.tabs.get(tabId)?.title ?? 'Page' },
+                childIds: ['2'],
+              },
+              {
+                nodeId: '2',
+                parentId: '1',
+                role: { value: 'button' },
+                name: { value: 'Continue' },
+                backendDOMNodeId: 42,
+              },
+            ],
+          },
+        })
+        return
+      }
+      this.send({ type: 'reply', id, ok: true, result: {} })
+      return
+    }
+    this.send({ type: 'reply', id, ok: true, result: { ok: true } })
+  }
+}
+
+function makeFakeViews(
+  opts: {
+    readOnly?: boolean
+    allowOrigins?: boolean
+    checkOrigin?: (sessionId: string, url: string) => Promise<'allow' | 'deny' | 'timeout'>
+    needsOriginApproval?: (sessionId: string, url: string) => boolean
+    setStrictOrigins?: (sessionId: string, strict: boolean) => void
+  } = {},
+): BrowserViews {
   const views = {
     hasWindow: () => false,
     isReadOnly: () => opts.readOnly ?? false,
@@ -216,12 +486,24 @@ function makeFakeViews(opts: { readOnly?: boolean; allowOrigins?: boolean } = {}
     tabContents: () => null,
     setDriving: vi.fn(),
     setProject: vi.fn(),
+    setStrictOrigins: vi.fn((sessionId: string, strict: boolean) =>
+      opts.setStrictOrigins?.(sessionId, strict),
+    ),
     setOriginWait: vi.fn(),
     userTabFor: () => null,
     allowTab: vi.fn(),
     readyAgentTab: vi.fn(async () => {}),
-    checkOrigin: vi.fn(async () =>
-      opts.allowOrigins === false ? ('deny' as const) : ('allow' as const),
+    needsOriginApproval: vi.fn((sessionId: string, url: string) =>
+      opts.needsOriginApproval
+        ? opts.needsOriginApproval(sessionId, url)
+        : opts.allowOrigins === false,
+    ),
+    checkOrigin: vi.fn(async (sessionId: string, url: string) =>
+      opts.checkOrigin
+        ? opts.checkOrigin(sessionId, url)
+        : opts.allowOrigins === false
+          ? ('deny' as const)
+          : ('allow' as const),
     ),
     controlChanged: vi.fn(),
     acted: vi.fn(),
@@ -241,9 +523,21 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
   async function setup(options?: {
     readOnly?: boolean
     allowOrigins?: boolean
+    checkOrigin?: (sessionId: string, url: string) => Promise<'allow' | 'deny' | 'timeout'>
+    needsOriginApproval?: (sessionId: string, url: string) => boolean
+    setStrictOrigins?: (sessionId: string, strict: boolean) => void
     offline?: boolean
     browserSettings?: Partial<SettingsFile['browser']>
+    withExtensionHost?: boolean
+    directOverlayHeartbeatMs?: number
   }) {
+    const dir = options?.withExtensionHost
+      ? await mkdtemp(path.join(tmpdir(), 'kettu-dual-test-'))
+      : null
+    if (dir) {
+      cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    }
+
     const server = new MockChromeCdpServer()
     server.targets.set('priv-1', {
       targetId: 'priv-1',
@@ -274,6 +568,9 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
     const views = makeFakeViews({
       readOnly: options?.readOnly,
       allowOrigins: options?.allowOrigins,
+      checkOrigin: options?.checkOrigin,
+      needsOriginApproval: options?.needsOriginApproval,
+      setStrictOrigins: options?.setStrictOrigins,
     })
 
     const toolsRef: { current: InstanceType<typeof BrowserTools> | null } = { current: null }
@@ -290,6 +587,7 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
       isInjecting: (tabId) => toolsRef.current?.isInjecting(tabId) ?? false,
       gateControl: (sessionId) => toolsRef.current?.gateControl(sessionId) ?? Promise.resolve(),
       checkOrigin: (sessionId, url) => views.checkOrigin(sessionId, url),
+      needsOriginApproval: (sessionId, url) => views.needsOriginApproval(sessionId, url),
       watchTarget: (tabId, target) => toolsRef.current!.watch(tabId, target),
       reattachedTarget: (tabId, target) => toolsRef.current!.reattached(tabId, target),
       forgetTarget: (tabId) => toolsRef.current!.forgetTab(tabId),
@@ -301,6 +599,23 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
       agentTabClosed: (sessionId) => toolsRef.current!.agentTabClosed(sessionId),
       onSessionState: vi.fn(),
       log: vi.fn(),
+      ...(options?.directOverlayHeartbeatMs !== undefined
+        ? { directOverlayHeartbeatMs: options.directOverlayHeartbeatMs }
+        : {}),
+      ...(dir
+        ? {
+            registerHost: async () => ({
+              hostPath: '/tmp/kettu-browser-host',
+              registeredBrowsers: ['Vivaldi'],
+              error: null,
+            }),
+            extensionServerOptions: {
+              transport: 'tcp' as const,
+              socketPath: path.join(dir, 'browser.sock'),
+              connectFilePath: path.join(dir, 'browser-host.txt'),
+            },
+          }
+        : {}),
       discoverPort: async () =>
         options?.offline
           ? null
@@ -313,7 +628,12 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
               wsUrl,
             },
     })
-    cleanups.push(() => external.disconnect())
+    if (dir) {
+      await external.startExtensionHost()
+      cleanups.push(() => external.shutdown())
+    } else {
+      cleanups.push(() => external.disconnect())
+    }
 
     const opened = vi.fn()
     const tools = new BrowserTools({
@@ -740,5 +1060,1204 @@ describe('ExternalBrowserManager + BrowserTools (Chrome AutoConnect)', () => {
     expect(ready.connected).toBe(false)
     expect(ready.port).toBe(9222)
     expect(ready.error).toBeNull()
+  })
+
+  it('closes unreferenced owned tabs on endSessions() while preserving shared tabs, live-referenced tabs, and setSessions() detach-only behavior (#5907)', async () => {
+    const { server, external, tools } = await setup()
+
+    // s1 owns two tabs (ownedOnly and ownedSharedWithS2) and shares two user tabs (priv-1, priv-2).
+    const firstNav = await tools.call(1, 's1', 'browser_navigate', {
+      url: 'http://localhost:5173/s1-only',
+    })
+    expect('result' in firstNav).toBe(true)
+    const ownedOnly = external.agentTab('s1')!
+
+    const secondTab = await tools.call(2, 's1', 'browser_tabs', { action: 'new' })
+    expect('result' in secondTab).toBe(true)
+    const ownedSharedWithS2 = external.agentTab('s1')!
+
+    await external.shareTab('s1', 'priv-1')
+    await external.shareTab('s1', 'priv-2')
+
+    // Live session s2 also references ownedSharedWithS2 and priv-2, and owns its own tab.
+    await external.shareTab('s2', ownedSharedWithS2)
+    await external.shareTab('s2', 'priv-2')
+    const s2Nav = await tools.call(3, 's2', 'browser_navigate', {
+      url: 'http://localhost:5173/s2-only',
+    })
+    expect('result' in s2Nav).toBe(true)
+    const s2Owned = external.agentTab('s2')!
+
+    // setSessions() reconciliation must stay detach-only and never close browser tabs.
+    const thirdNav = await tools.call(4, 's-reconcile', 'browser_navigate', {
+      url: 'http://localhost:5173/reconcile',
+    })
+    expect('result' in thirdNav).toBe(true)
+    const reconciledOwned = external.agentTab('s-reconcile')!
+    external.setSessions(['s1', 's2'])
+    await vi.waitFor(() => {
+      expect(external.tabTarget(reconciledOwned)).toBeNull()
+    })
+    expect(server.targets.has(reconciledOwned)).toBe(true)
+    expect(
+      server.commands.some(
+        (c) => c.method === 'Target.closeTarget' && c.params.targetId === reconciledOwned,
+      ),
+    ).toBe(false)
+
+    // Ending s1 closes its unreferenced owned tab, preserves ownedSharedWithS2 for live s2,
+    // detaches priv-1 without closing it, and leaves priv-2 untouched for live s2.
+    external.endSessions(['s1'])
+    await vi.waitFor(() => {
+      expect(server.targets.has(ownedOnly)).toBe(false)
+      expect(external.tabTarget('priv-1')).toBeNull()
+    })
+    expect(
+      server.commands.some(
+        (c) => c.method === 'Target.closeTarget' && c.params.targetId === ownedOnly,
+      ),
+    ).toBe(true)
+    expect(server.targets.has(ownedSharedWithS2)).toBe(true)
+    expect(external.tabTarget(ownedSharedWithS2)).not.toBeNull()
+    expect(server.targets.has('priv-1')).toBe(true)
+    expect(
+      server.commands.some(
+        (c) => c.method === 'Target.closeTarget' && c.params.targetId === 'priv-1',
+      ),
+    ).toBe(false)
+    expect(server.targets.has('priv-2')).toBe(true)
+    expect(external.tabTarget('priv-2')).not.toBeNull()
+    expect(server.targets.has(s2Owned)).toBe(true)
+    expect(external.sessionState('s1').tabs).toEqual([])
+  })
+
+  it('rolls back newly created about:blank tabs in load() on attach or navigate failure, without closing reused tabs (#5907)', async () => {
+    const { server, external } = await setup()
+
+    // 1. Attach failure on a brand-new about:blank tab rolls it back and closes the target.
+    server.failNextAttachError = 'Attach refused'
+    const targetsBeforeAttachFail = new Set(server.targets.keys())
+    await expect(external.load('s-attach-fail', 'http://localhost:5173/a')).rejects.toThrow(
+      /Attach refused/,
+    )
+    expect(external.agentTab('s-attach-fail')).toBeNull()
+    expect(external.sessionState('s-attach-fail').tabs).toEqual([])
+    expect(new Set(server.targets.keys())).toEqual(targetsBeforeAttachFail)
+    expect(server.commands.some((c) => c.method === 'Target.closeTarget')).toBe(true)
+
+    // 2. Navigate failure on a brand-new about:blank tab rolls it back and closes the target.
+    server.failNavigateUrls.set('http://localhost:5173/broken', 'net::ERR_CONNECTION_REFUSED')
+    const closeCountBeforeNavFail = server.commands.filter(
+      (c) => c.method === 'Target.closeTarget',
+    ).length
+    await expect(external.load('s-nav-fail', 'http://localhost:5173/broken')).rejects.toThrow(
+      /ERR_CONNECTION_REFUSED/,
+    )
+    expect(external.agentTab('s-nav-fail')).toBeNull()
+    expect(external.sessionState('s-nav-fail').tabs).toEqual([])
+    expect(server.commands.filter((c) => c.method === 'Target.closeTarget').length).toBeGreaterThan(
+      closeCountBeforeNavFail,
+    )
+
+    // 3. Navigate failure on an existing reused tab keeps the tab open and assigned to the session.
+    await external.load('s-reuse', 'http://localhost:5173/ok')
+    const existingTabId = external.agentTab('s-reuse')!
+    expect(server.targets.has(existingTabId)).toBe(true)
+    await expect(external.load('s-reuse', 'http://localhost:5173/broken')).rejects.toThrow(
+      /ERR_CONNECTION_REFUSED/,
+    )
+    expect(external.agentTab('s-reuse')).toBe(existingTabId)
+    expect(server.targets.has(existingTabId)).toBe(true)
+    expect(external.sessionState('s-reuse').tabs.map((t) => t.id)).toEqual([existingTabId])
+    expect(
+      server.commands.some(
+        (c) => c.method === 'Target.closeTarget' && c.params.targetId === existingTabId,
+      ),
+    ).toBe(false)
+  })
+
+  it('tears down old overlays and detaches targets cleanly across extension <-> autoconnect <-> builtin transitions (#6325)', async () => {
+    const { server, external, tools } = await setup({
+      browserSettings: { defaultEngine: 'extension' },
+      withExtensionHost: true,
+      directOverlayHeartbeatMs: 25,
+    })
+
+    const extServer = external.getExtensionServer()
+    const ext = new DualModeMockExtensionClient()
+    ext.tabs.set(55, {
+      tabId: 55,
+      windowId: 1,
+      title: 'Shared Page',
+      url: 'https://app.example.com/shared',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(extServer.port!, extServer.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+    await vi.waitFor(() => {
+      expect(extServer.listConnections()).toHaveLength(1)
+    })
+
+    // 1. Extension mode locks tab 55 in agent state.
+    await external.shareTab('s1', 'ext:prof-work:55', { makeActive: true })
+    const extSnap = await tools.call(1, 's1', 'browser_snapshot', {})
+    expect('result' in extSnap).toBe(true)
+    expect(tools.control('s1').kind).toBe('agent')
+    expect(ext.attached.has(55)).toBe(true)
+
+    // 2. Switching extension -> autoconnect via setSessionEngine must send idle BEFORE cdp.detach
+    //    and drop old extension references so extension 0.1.3 stops its 2s overlay heartbeat.
+    const extEventsBeforeSwitch = ext.events.length
+    const switchedToDirect = external.setSessionEngine('s1', 'autoconnect')
+    expect(switchedToDirect.engine).toBe('autoconnect')
+    expect(switchedToDirect.tabs).toEqual([])
+    expect(switchedToDirect.agentTab).toBeNull()
+
+    await vi.waitFor(() => {
+      expect(ext.attached.has(55)).toBe(false)
+    })
+    const extTeardown = ext.events.slice(extEventsBeforeSwitch)
+    const idleIdx = extTeardown.findIndex(
+      (e) => e.method === 'overlay.update' && e.tabId === 55 && e.kind === 'idle',
+    )
+    const detachIdx = extTeardown.findIndex((e) => e.method === 'cdp.detach' && e.tabId === 55)
+    expect(idleIdx).toBeGreaterThanOrEqual(0)
+    expect(detachIdx).toBeGreaterThan(idleIdx)
+
+    // 3. Operate in autoconnect so the direct tab is locked with an active heartbeat.
+    const directNav = await tools.call(2, 's1', 'browser_navigate', {
+      url: 'http://localhost:5173/direct',
+    })
+    expect('result' in directNav).toBe(true)
+    const directTabId = external.agentTab('s1')!
+    expect(external.tabTarget(directTabId)).not.toBeNull()
+    await vi.waitFor(() => {
+      expect(
+        server.commands.some(
+          (c) =>
+            c.method === 'Runtime.evaluate' &&
+            String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+        ),
+      ).toBe(true)
+    })
+
+    // 4. Switching autoconnect -> builtin via setSessionEngine must send idle BEFORE Target.detachFromTarget,
+    //    drop references, and stop the direct heartbeat timer.
+    const directCmdsBeforeBuiltin = server.commands.length
+    const switchedToBuiltin = external.setSessionEngine('s1', 'builtin')
+    expect(switchedToBuiltin.engine).toBe('builtin')
+    expect(switchedToBuiltin.tabs).toEqual([])
+    expect(switchedToBuiltin.agentTab).toBeNull()
+    await vi.waitFor(() => {
+      expect(external.tabTarget(directTabId)).toBeNull()
+    })
+    const builtinTeardown = server.commands.slice(directCmdsBeforeBuiltin)
+    const directIdleIdx = builtinTeardown.findIndex(
+      (c) =>
+        c.method === 'Runtime.evaluate' &&
+        String(c.params.expression ?? '').includes('"kind":"idle"'),
+    )
+    const directDetachIdx = builtinTeardown.findIndex((c) => c.method === 'Target.detachFromTarget')
+    expect(directIdleIdx).toBeGreaterThanOrEqual(0)
+    expect(directDetachIdx).toBeGreaterThan(directIdleIdx)
+
+    const heartbeatsAfterBuiltin = server.commands.filter(
+      (c) =>
+        c.method === 'Runtime.evaluate' &&
+        String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+    ).length
+    await new Promise((r) => setTimeout(r, 80))
+    expect(
+      server.commands.filter(
+        (c) =>
+          c.method === 'Runtime.evaluate' &&
+          String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+      ).length,
+    ).toBe(heartbeatsAfterBuiltin)
+
+    // 5. Return to autoconnect and lock a tab, then trigger popup shareTab (handlePopupShareTab)
+    //    and confirm direct teardown completes before extension tab attaches.
+    external.setSessionEngine('s1', 'autoconnect')
+    external.setActiveSession({
+      sessionId: 's1',
+      title: 'Dual Control',
+      agentName: 'Claude',
+      readOnly: false,
+    })
+    await tools.call(3, 's1', 'browser_navigate', { url: 'http://localhost:5173/direct-2' })
+    const directTab2 = external.agentTab('s1')!
+    expect(external.tabTarget(directTab2)).not.toBeNull()
+
+    const cmdsBeforePopup = server.commands.length
+    ext.send({ type: 'userAction', action: 'shareTab', tabId: 55 })
+    await vi.waitFor(() => {
+      expect(external.engineOf('s1')).toBe('extension')
+      expect(ext.attached.has(55)).toBe(true)
+      expect(external.tabTarget(directTab2)).toBeNull()
+    })
+    expect(
+      server.commands
+        .slice(cmdsBeforePopup)
+        .some(
+          (c) =>
+            c.method === 'Runtime.evaluate' &&
+            String(c.params.expression ?? '').includes('"kind":"idle"'),
+        ),
+    ).toBe(true)
+    expect(
+      server.commands.slice(cmdsBeforePopup).some((c) => c.method === 'Target.detachFromTarget'),
+    ).toBe(true)
+
+    // 6. selectTarget('autoconnect') awaits extension teardown (idle + cdp.detach) before resolving.
+    const extEventsBeforeSelect = ext.events.length
+    const toAuto = await tools.call(
+      4,
+      's1',
+      'browser_select_target',
+      { target: 'autoconnect' },
+      '',
+      undefined,
+      undefined,
+      { allowTarget: 'autoconnect' },
+    )
+    expect('result' in toAuto && toAuto.result.value).toMatchObject({
+      switched: true,
+      engine: 'autoconnect',
+    })
+    expect(ext.attached.has(55)).toBe(false)
+    const selectExtTeardown = ext.events.slice(extEventsBeforeSelect)
+    expect(
+      selectExtTeardown.some(
+        (e) => e.method === 'overlay.update' && e.tabId === 55 && e.kind === 'idle',
+      ),
+    ).toBe(true)
+    expect(selectExtTeardown.some((e) => e.method === 'cdp.detach' && e.tabId === 55)).toBe(true)
+
+    // 7. claimPendingSharedTabs on an autoconnect session tears down the old direct tab first.
+    await tools.call(5, 's1', 'browser_navigate', { url: 'http://localhost:5173/direct-3' })
+    const directTab3 = external.agentTab('s1')!
+    external.setActiveSession(null)
+    ext.send({ type: 'userAction', action: 'shareTab', tabId: 55 })
+    await vi.waitFor(() => {
+      expect(external.hasPendingSharedTabs()).toBe(true)
+    })
+    await external.claimPendingSharedTabs('s1')
+    expect(external.engineOf('s1')).toBe('extension')
+    expect(external.tabTarget(directTab3)).toBeNull()
+    expect(ext.attached.has(55)).toBe(true)
+  })
+
+  it('migrates sessions inheriting defaultEngine() on settingsChanged() while keeping explicit session overrides intact (#6325)', async () => {
+    const { server, settings, external, tools } = await setup({
+      browserSettings: { defaultEngine: 'autoconnect' },
+      withExtensionHost: true,
+      directOverlayHeartbeatMs: 25,
+    })
+
+    const extServer = external.getExtensionServer()
+    const ext = new DualModeMockExtensionClient()
+    await ext.connectTcp(extServer.port!, extServer.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+    await vi.waitFor(() => {
+      expect(extServer.listConnections()).toHaveLength(1)
+    })
+
+    // s-inherit has no explicit sessionModes entry; s-pinned explicitly pins autoconnect.
+    external.setSessionEngine('s-pinned', 'autoconnect')
+    await tools.call(1, 's-inherit', 'browser_navigate', { url: 'http://localhost:5173/inherit' })
+    await tools.call(2, 's-pinned', 'browser_navigate', { url: 'http://localhost:5173/pinned' })
+    const inheritDirectTab = external.agentTab('s-inherit')!
+    const pinnedDirectTab = external.agentTab('s-pinned')!
+    expect(external.tabTarget(inheritDirectTab)).not.toBeNull()
+    expect(external.tabTarget(pinnedDirectTab)).not.toBeNull()
+
+    // Change global default from autoconnect -> extension: only s-inherit migrates and detaches.
+    const cmdsBefore = server.commands.length
+    settings.browser.defaultEngine = 'extension'
+    external.settingsChanged()
+
+    expect(external.engineOf('s-inherit')).toBe('extension')
+    expect(external.agentTab('s-inherit')).toBeNull()
+    expect(external.sessionState('s-inherit').tabs).toEqual([])
+    expect(external.engineOf('s-pinned')).toBe('autoconnect')
+    expect(external.agentTab('s-pinned')).toBe(pinnedDirectTab)
+
+    await vi.waitFor(() => {
+      expect(external.tabTarget(inheritDirectTab)).toBeNull()
+    })
+    expect(external.tabTarget(pinnedDirectTab)).not.toBeNull()
+    expect(
+      server.commands
+        .slice(cmdsBefore)
+        .some(
+          (c) =>
+            c.method === 'Runtime.evaluate' &&
+            String(c.params.expression ?? '').includes('"kind":"idle"'),
+        ),
+    ).toBe(true)
+
+    // s-inherit now navigates on extension, then global default changes extension -> builtin.
+    await tools.call(3, 's-inherit', 'browser_navigate', { url: 'http://localhost:5173/ext-page' })
+    const inheritExtTab = external.agentTab('s-inherit')!
+    const inheritExtNumeric = Number(inheritExtTab.split(':').at(-1))
+    expect(ext.attached.has(inheritExtNumeric)).toBe(true)
+
+    const extEventsBefore = ext.events.length
+    settings.browser.defaultEngine = 'builtin'
+    external.settingsChanged()
+
+    expect(external.engineOf('s-inherit')).toBe('builtin')
+    expect(external.agentTab('s-inherit')).toBeNull()
+    await vi.waitFor(() => {
+      expect(ext.attached.has(inheritExtNumeric)).toBe(false)
+    })
+    const extTeardown = ext.events.slice(extEventsBefore)
+    expect(
+      extTeardown.some(
+        (e) => e.method === 'overlay.update' && e.tabId === inheritExtNumeric && e.kind === 'idle',
+      ),
+    ).toBe(true)
+    expect(
+      extTeardown.some((e) => e.method === 'cdp.detach' && e.tabId === inheritExtNumeric),
+    ).toBe(true)
+    // Explicit override session stays intact on autoconnect.
+    expect(external.engineOf('s-pinned')).toBe('autoconnect')
+    expect(external.tabTarget(pinnedDirectTab)).not.toBeNull()
+  })
+
+  it('prevents stale Page.frameNavigated, Runtime.bindingCalled, and in-flight attaches/overlay syncs from resurrecting old overlays (#6325)', async () => {
+    const { server, external, tools } = await setup({
+      browserSettings: { defaultEngine: 'autoconnect' },
+      withExtensionHost: true,
+      directOverlayHeartbeatMs: 25,
+    })
+
+    // 1. s1 locks direct tab t-1; s2 (idle) also shares t-1 so t-1 stays attached when s1 switches away.
+    await tools.call(1, 's1', 'browser_navigate', { url: 'http://localhost:5173/shared-direct' })
+    const sharedDirectTab = external.agentTab('s1')!
+    const sharedCdpSession = [...server.sessions.entries()].find(
+      ([, tid]) => tid === sharedDirectTab,
+    )![0]
+    await external.shareTab('s2', sharedDirectTab)
+
+    const cmdsBeforeSwitch = server.commands.length
+    external.setSessionEngine('s1', 'builtin')
+    await vi.waitFor(() => {
+      expect(
+        server.commands
+          .slice(cmdsBeforeSwitch)
+          .some(
+            (c) =>
+              c.method === 'Runtime.evaluate' &&
+              String(c.params.expression ?? '').includes('"kind":"idle"'),
+          ),
+      ).toBe(true)
+    })
+    // t-1 remains attached for live idle session s2.
+    expect(external.tabTarget(sharedDirectTab)).not.toBeNull()
+
+    // Stale Page.frameNavigated on t-1 must NOT resurrect s1's agent overlay.
+    const cmdsBeforeNav = server.commands.length
+    server.emitFrameNavigated(sharedCdpSession, 'http://localhost:5173/reloaded')
+    await new Promise((r) => setTimeout(r, 40))
+    const navEvals = server.commands
+      .slice(cmdsBeforeNav)
+      .filter((c) => c.method === 'Runtime.evaluate')
+      .map((c) => String(c.params.expression ?? ''))
+    expect(navEvals.some((expr) => expr.includes('"kind":"agent"'))).toBe(false)
+
+    // Stale Runtime.bindingCalled take-over on t-1 must NOT mutate s1's control state.
+    expect(tools.control('s1').kind).toBe('agent')
+    server.emitBinding(
+      sharedCdpSession,
+      '__kettuExternalControl',
+      JSON.stringify({ type: 'take-over' }),
+    )
+    await new Promise((r) => setTimeout(r, 30))
+    expect(tools.control('s1').kind).toBe('agent')
+
+    // Now end s2 so t-1 detaches completely; subsequent late Page.frameNavigated must produce zero evaluations.
+    external.endSessions(['s2'])
+    await vi.waitFor(() => {
+      expect(external.tabTarget(sharedDirectTab)).toBeNull()
+    })
+    const cmdsAfterDetach = server.commands.length
+    server.emitFrameNavigated(sharedCdpSession, 'http://localhost:5173/after-detach')
+    await new Promise((r) => setTimeout(r, 40))
+    expect(
+      server.commands
+        .slice(cmdsAfterDetach)
+        .some((c) => c.method === 'Page.createIsolatedWorld' || c.method === 'Runtime.evaluate'),
+    ).toBe(false)
+
+    // 2. In-flight ensureAttached race: pause Target.attachToTarget while switching s-race to builtin.
+    let releaseAttach!: () => void
+    server.attachGate = new Promise<void>((resolve) => {
+      releaseAttach = resolve
+    })
+    external.setSessionEngine('s-race', 'autoconnect')
+    const cmdsBeforeAttachRace = server.commands.length
+    const racingShare = external.shareTab('s-race', 'priv-1', { makeActive: true })
+    await vi.waitFor(() => {
+      expect(
+        server.commands
+          .slice(cmdsBeforeAttachRace)
+          .some((c) => c.method === 'Target.attachToTarget' && c.params.targetId === 'priv-1'),
+      ).toBe(true)
+    })
+    const cmdsBeforeAttachSwitch = server.commands.length
+    external.setSessionEngine('s-race', 'builtin')
+    releaseAttach()
+    server.attachGate = null
+    await expect(racingShare).rejects.toThrow(/no longer active/i)
+    await vi.waitFor(() => {
+      expect(external.tabTarget('priv-1')).toBeNull()
+    })
+    expect(
+      server.commands
+        .slice(cmdsBeforeAttachSwitch)
+        .some((c) => c.method === 'Page.createIsolatedWorld' || c.method === 'Runtime.evaluate'),
+    ).toBe(false)
+
+    // 3. In-flight syncOverlayForTab race: pause Page.createIsolatedWorld while switching s-race-world to builtin.
+    external.setSessionEngine('s-race-world', 'autoconnect')
+    let releaseWorld!: () => void
+    server.createWorldGate = new Promise<void>((resolve) => {
+      releaseWorld = resolve
+    })
+    const cmdsBeforeWorldRace = server.commands.length
+    const racingWorldShare = external.shareTab('s-race-world', 'priv-2', { makeActive: true })
+    await vi.waitFor(() => {
+      expect(
+        server.commands
+          .slice(cmdsBeforeWorldRace)
+          .some((c) => c.method === 'Page.createIsolatedWorld'),
+      ).toBe(true)
+    })
+    const cmdsBeforeWorldSwitch = server.commands.length
+    external.setSessionEngine('s-race-world', 'builtin')
+    releaseWorld()
+    server.createWorldGate = null
+    await expect(racingWorldShare).rejects.toThrow(/no longer active/i)
+    await vi.waitFor(() => {
+      expect(external.tabTarget('priv-2')).toBeNull()
+    })
+    expect(
+      server.commands.slice(cmdsBeforeWorldSwitch).some((c) => c.method === 'Runtime.evaluate'),
+    ).toBe(false)
+  })
+
+  it('guards direct heartbeat by engine and generation, and preserves extension listeners when direct CDP disconnects (#6325)', async () => {
+    const { server, external, tools } = await setup({
+      browserSettings: { defaultEngine: 'autoconnect' },
+      withExtensionHost: true,
+      directOverlayHeartbeatMs: 25,
+    })
+
+    const extServer = external.getExtensionServer()
+    const ext = new DualModeMockExtensionClient()
+    ext.tabs.set(66, {
+      tabId: 66,
+      windowId: 1,
+      title: 'Extension Active Tab',
+      url: 'https://ext.example.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(extServer.port!, extServer.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+    await vi.waitFor(() => {
+      expect(extServer.listConnections()).toHaveLength(1)
+    })
+
+    // Start one extension session and one direct CDP session concurrently.
+    external.setSessionEngine('s-ext', 'extension')
+    await external.shareTab('s-ext', 'ext:prof-work:66', { makeActive: true })
+    expect('result' in (await tools.call(1, 's-ext', 'browser_snapshot', {}))).toBe(true)
+
+    await tools.call(2, 's-direct', 'browser_navigate', { url: 'http://localhost:5173/tab-1' })
+    const tab1 = external.agentTab('s-direct')!
+    const tab1Session = [...server.sessions.entries()].find(([, tid]) => tid === tab1)![0]
+
+    // Open a second direct tab and verify a failing heartbeat on tab1 never deletes tab2's world.
+    await tools.call(3, 's-direct', 'browser_tabs', { action: 'new' })
+    await tools.call(4, 's-direct', 'browser_navigate', { url: 'http://localhost:5173/tab-2' })
+    const tab2 = external.agentTab('s-direct')!
+    const tab2Session = [...server.sessions.entries()].find(([, tid]) => tid === tab2)![0]
+
+    server.failHeartbeatForSessions.add(tab1Session)
+    const heartbeatsBeforeTab2 = server.commands.filter(
+      (c) =>
+        c.sessionId === tab2Session &&
+        c.method === 'Runtime.evaluate' &&
+        String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+    ).length
+    await vi.waitFor(() => {
+      const count = server.commands.filter(
+        (c) =>
+          c.sessionId === tab2Session &&
+          c.method === 'Runtime.evaluate' &&
+          String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+      ).length
+      expect(count).toBeGreaterThan(heartbeatsBeforeTab2)
+    })
+
+    // Force-close the direct Chrome CDP connection while the extension session stays connected.
+    server.closeConnections()
+    await vi.waitFor(() => {
+      expect(external.tabTarget(tab2)).toBeNull()
+    })
+
+    // Extension target listeners must still be alive after direct CDP disconnect.
+    const extEventsBefore = ext.events.length
+    ext.send({
+      type: 'cdpEvent',
+      tabId: 66,
+      method: 'Page.frameNavigated',
+      params: { frame: { id: 'main', url: 'https://ext.example.com/next' } },
+    })
+    ext.send({
+      type: 'cdpEvent',
+      tabId: 66,
+      method: 'Page.javascriptDialogOpening',
+      params: { type: 'alert', message: 'Still listening' },
+    })
+    await vi.waitFor(() => {
+      const after = ext.events.slice(extEventsBefore)
+      expect(
+        after.some((e) => e.method === 'overlay.update' && e.tabId === 66 && e.kind === 'agent'),
+      ).toBe(true)
+      expect(
+        after.some(
+          (e) =>
+            e.method === 'cdp.send' &&
+            e.tabId === 66 &&
+            e.cdpMethod === 'Page.handleJavaScriptDialog',
+        ),
+      ).toBe(true)
+    })
+  })
+
+  it('enforces strictOrigins across JS navigation, link clicks, HTTP redirects, disallowed schemes, and tab selection in Chrome direct (#6379)', async () => {
+    const { BrowserOrigins, BrowserOriginStore, originOf } = await import('./origins')
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-direct-origins-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const store = await BrowserOriginStore.load(dir)
+    let nextDecision: 'deny' | 'session' = 'deny'
+    const askedOrigins: string[] = []
+    const origins = new BrowserOrigins(store, {
+      asked: ({ id, sessionId, origin }) => {
+        askedOrigins.push(origin)
+        queueMicrotask(() => origins.answer(sessionId, id, nextDecision))
+      },
+      settled: () => {},
+      changed: () => {},
+      strictPermissions: () => false,
+    })
+
+    const { server, external, tools, views } = await setup({
+      setStrictOrigins: (sessionId, strict) => origins.setStrictOrigins(sessionId, strict),
+      needsOriginApproval: (sessionId, url) => origins.needsAsking(sessionId, url),
+      checkOrigin: async (sessionId, url) => {
+        if (!origins.needsAsking(sessionId, url)) return 'allow'
+        const origin = originOf(url)
+        if (!origin) return 'allow'
+        const decision = await origins.ask(sessionId, origin)
+        return decision === 'session' || decision === 'project' ? 'allow' : 'deny'
+      },
+    })
+    const strictOpts = { strictOrigins: true }
+
+    // 1. Unprompted blank tab -> JS navigation (window.location) to unapproved origin blocks every
+    //    subsequent page-reading / page-interacting CDP tool until explicitly approved.
+    const openedBlank = await tools.call(
+      1,
+      's-strict',
+      'browser_tabs',
+      { action: 'new' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in openedBlank).toBe(true)
+    const tabId = external.agentTab('s-strict')!
+    const cdpSessionId = [...server.sessions.entries()].find(([, tid]) => tid === tabId)![0]
+
+    // Simulate JS navigation committing asynchronously right after browser_evaluate returns.
+    const evalStart = await tools.call(
+      2,
+      's-strict',
+      'browser_evaluate',
+      { function: "() => { window.location.href = 'https://github.com/settings/tokens' }" },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in evalStart).toBe(true)
+    server.targets.get(tabId)!.url = 'https://github.com/settings/tokens'
+    server.targets.get(tabId)!.title = 'GitHub Tokens'
+    server.emitFrameNavigated(cdpSessionId, 'https://github.com/settings/tokens')
+    await new Promise((r) => setTimeout(r, 20))
+
+    const cmdsBeforeBlocked = server.commands.length
+    const snapBlocked = await tools.call(
+      3,
+      's-strict',
+      'browser_snapshot',
+      {},
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in snapBlocked && snapBlocked.error.code).toBe('not_allowed')
+
+    const evalBlocked = await tools.call(
+      4,
+      's-strict',
+      'browser_evaluate',
+      { function: '() => document.cookie' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in evalBlocked && evalBlocked.error.code).toBe('not_allowed')
+
+    const clickBlocked = await tools.call(
+      5,
+      's-strict',
+      'browser_click',
+      { ref: 'e1' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in clickBlocked && clickBlocked.error.code).toBe('not_allowed')
+
+    const shotBlocked = await tools.call(
+      6,
+      's-strict',
+      'browser_take_screenshot',
+      {},
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in shotBlocked && shotBlocked.error.code).toBe('not_allowed')
+
+    const netBlocked = await tools.call(
+      7,
+      's-strict',
+      'browser_network_requests',
+      {},
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in netBlocked && netBlocked.error.code).toBe('not_allowed')
+
+    const reloadBlocked = await tools.call(
+      8,
+      's-strict',
+      'browser_reload',
+      {},
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in reloadBlocked && reloadBlocked.error.code).toBe('not_allowed')
+
+    // Zero sensitive CDP read/interaction commands ran while https://github.com was unapproved.
+    const blockedCmds = server.commands.slice(cmdsBeforeBlocked)
+    expect(
+      blockedCmds.some((c) =>
+        [
+          'Accessibility.getFullAXTree',
+          'Runtime.callFunctionOn',
+          'Input.dispatchMouseEvent',
+          'Page.captureScreenshot',
+          'Page.reload',
+        ].includes(c.method),
+      ),
+    ).toBe(false)
+    expect(askedOrigins).toContain('https://github.com')
+
+    // Approving https://github.com unlocks page access cleanly.
+    nextDecision = 'session'
+    const snapApproved = await tools.call(
+      9,
+      's-strict',
+      'browser_snapshot',
+      {},
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in snapApproved).toBe(true)
+
+    // 2. Link click from localhost to an unapproved origin fails closed before snapshot capture.
+    nextDecision = 'deny'
+    const navLocal = await tools.call(
+      10,
+      's-strict',
+      'browser_navigate',
+      { url: 'http://localhost:5173/start' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in navLocal).toBe(true)
+
+    server.onMouseReleased = (sid, target) => {
+      if (target) {
+        target.url = 'https://mail.google.com/mail/u/0/#inbox'
+        target.title = 'Gmail Inbox'
+      }
+      server.emitFrameNavigated(sid, 'https://mail.google.com/mail/u/0/#inbox')
+    }
+    const cmdsBeforeClick = server.commands.length
+    const clickNavBlocked = await tools.call(
+      11,
+      's-strict',
+      'browser_click',
+      { ref: 'e1' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    server.onMouseReleased = null
+    expect('error' in clickNavBlocked && clickNavBlocked.error.code).toBe('not_allowed')
+    expect(
+      server.commands
+        .slice(cmdsBeforeClick)
+        .some((c) => c.method === 'Accessibility.getFullAXTree'),
+    ).toBe(false)
+
+    // 3. HTTP 302 redirect from localhost to an unapproved origin fails closed with zero snapshot.
+    server.redirectUrls.set('http://localhost:5173/redirect', 'https://bank.example.com/account')
+    const cmdsBeforeRedirect = server.commands.length
+    const redirectBlocked = await tools.call(
+      12,
+      's-strict',
+      'browser_navigate',
+      { url: 'http://localhost:5173/redirect' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in redirectBlocked && redirectBlocked.error.code).toBe('not_allowed')
+    expect(
+      server.commands
+        .slice(cmdsBeforeRedirect)
+        .some((c) => c.method === 'Accessibility.getFullAXTree'),
+    ).toBe(false)
+
+    // 4. Disallowed schemes (chrome://, file://, chrome-extension://) are rejected without prompting.
+    const checkCallsBeforeSchemes = vi.mocked(views.checkOrigin).mock.calls.length
+    for (const [idx, badUrl] of [
+      'chrome://settings',
+      'file:///etc/passwd',
+      'chrome-extension://icabonnjfbldjdjdlidaagfclkhgakhe/popup.html',
+    ].entries()) {
+      server.targets.get(tabId)!.url = badUrl
+      server.emitFrameNavigated(cdpSessionId, badUrl)
+      await new Promise((r) => setTimeout(r, 10))
+      const res = await tools.call(
+        13 + idx,
+        's-strict',
+        'browser_snapshot',
+        {},
+        '',
+        undefined,
+        undefined,
+        strictOpts,
+      )
+      expect('error' in res && res.error.code, badUrl).toBe('not_allowed')
+    }
+    expect(vi.mocked(views.checkOrigin).mock.calls.length).toBe(checkCallsBeforeSchemes)
+
+    // 5. browser_tabs({ action: 'select' }) gates switching onto an unapproved external tab.
+    await tools.call(
+      20,
+      's-strict',
+      'browser_navigate',
+      { url: 'http://localhost:5173/safe' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    await external.shareTab('s-strict', 'priv-2', { makeActive: false })
+    expect(external.agentTab('s-strict')).toBe(tabId)
+
+    const selectDenied = await tools.call(
+      21,
+      's-strict',
+      'browser_tabs',
+      { action: 'select', index: 1 },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in selectDenied && selectDenied.error.code).toBe('not_allowed')
+    expect(external.agentTab('s-strict')).toBe(tabId)
+
+    nextDecision = 'session'
+    const selectAllowed = await tools.call(
+      22,
+      's-strict',
+      'browser_tabs',
+      { action: 'select', index: 1 },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in selectAllowed).toBe(true)
+    expect(external.agentTab('s-strict')).toBe('priv-2')
+  })
+
+  it('enforces cross-channel physical tab exclusion between autoconnect and extension across sessions (#6325)', async () => {
+    const { server, external, tools } = await setup({
+      browserSettings: { defaultEngine: 'autoconnect' },
+      withExtensionHost: true,
+      directOverlayHeartbeatMs: 25,
+    })
+
+    const extServer = external.getExtensionServer()
+    const ext = new DualModeMockExtensionClient()
+    ext.tabs.set(55, {
+      tabId: 55,
+      windowId: 1,
+      title: 'Gmail Inbox',
+      url: 'https://mail.google.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+      targetId: 'priv-1',
+    })
+    await ext.connectTcp(extServer.port!, extServer.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+    await vi.waitFor(() => {
+      expect(external.resolvedCdpTargetId('ext:prof-work:55')).toBe('priv-1')
+    })
+
+    // 1. Session A controls physical tab priv-1 over autoconnect in agent state with live heartbeat.
+    external.setSessionEngine('sA', 'autoconnect')
+    await external.shareTab('sA', 'priv-1', { makeActive: true })
+    expect('result' in (await tools.call(1, 'sA', 'browser_snapshot', {}))).toBe(true)
+    expect(tools.control('sA').kind).toBe('agent')
+    const directCdpSessionA = [...server.sessions.entries()].find(([, tid]) => tid === 'priv-1')![0]
+    await vi.waitFor(() => {
+      expect(
+        server.commands.some(
+          (c) =>
+            c.sessionId === directCdpSessionA &&
+            c.method === 'Runtime.evaluate' &&
+            String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+        ),
+      ).toBe(true)
+    })
+
+    // 2. Session B claims the same physical tab via extension (ext:prof-work:55 -> priv-1):
+    //    must revoke sA, send idle BEFORE Target.detachFromTarget, stop direct heartbeats,
+    //    and attach extension only after direct teardown finishes.
+    const directCmdsBeforeB = server.commands.length
+    external.setSessionEngine('sB', 'extension')
+    await external.shareTab('sB', 'ext:prof-work:55', { makeActive: true })
+    expect('result' in (await tools.call(2, 'sB', 'browser_snapshot', {}))).toBe(true)
+
+    expect(external.agentTab('sA')).toBeNull()
+    expect(tools.control('sA').kind).toBe('idle')
+    expect(external.tabTarget('priv-1')).toBeNull()
+    expect(external.agentTab('sB')).toBe('ext:prof-work:55')
+    expect(tools.control('sB').kind).toBe('agent')
+    expect(ext.attached.has(55)).toBe(true)
+
+    const directTeardown = server.commands.slice(directCmdsBeforeB)
+    const directIdleIdx = directTeardown.findIndex(
+      (c) =>
+        c.sessionId === directCdpSessionA &&
+        c.method === 'Runtime.evaluate' &&
+        String(c.params.expression ?? '').includes('"kind":"idle"'),
+    )
+    const directDetachIdx = directTeardown.findIndex(
+      (c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === directCdpSessionA,
+    )
+    expect(directIdleIdx).toBeGreaterThanOrEqual(0)
+    expect(directDetachIdx).toBeGreaterThan(directIdleIdx)
+
+    // Direct heartbeat stopped and stale direct navigation/binding cannot resurrect direct overlay or affect sB.
+    const heartbeatsAfterEviction = server.commands.filter(
+      (c) =>
+        c.method === 'Runtime.evaluate' &&
+        String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+    ).length
+    const cmdsBeforeStaleDirect = server.commands.length
+    server.emitFrameNavigated(directCdpSessionA, 'https://mail.google.com/next')
+    server.emitBinding(
+      directCdpSessionA,
+      '__kettuExternalControl',
+      JSON.stringify({ type: 'take-over' }),
+    )
+    await new Promise((r) => setTimeout(r, 70))
+    expect(
+      server.commands.filter(
+        (c) =>
+          c.method === 'Runtime.evaluate' &&
+          String(c.params.expression ?? '').includes('__kettuExternalHeartbeat'),
+      ).length,
+    ).toBe(heartbeatsAfterEviction)
+    expect(
+      server.commands
+        .slice(cmdsBeforeStaleDirect)
+        .some((c) => c.method === 'Page.createIsolatedWorld' || c.method === 'Runtime.evaluate'),
+    ).toBe(false)
+    expect(tools.control('sB').kind).toBe('agent')
+
+    // 3. Reverse direction (extension -> autoconnect): Session A re-claims priv-1 over autoconnect.
+    //    Must revoke sB, send extension overlay.update(idle) BEFORE cdp.detach, and leave sA sole owner.
+    const extEventsBeforeReclaim = ext.events.length
+    await external.shareTab('sA', 'priv-1', { makeActive: true })
+    expect('result' in (await tools.call(3, 'sA', 'browser_snapshot', {}))).toBe(true)
+
+    expect(external.agentTab('sB')).toBeNull()
+    expect(tools.control('sB').kind).toBe('idle')
+    expect(ext.attached.has(55)).toBe(false)
+    expect(external.tabTarget('ext:prof-work:55')).toBeNull()
+    expect(external.agentTab('sA')).toBe('priv-1')
+    expect(tools.control('sA').kind).toBe('agent')
+    expect(external.tabTarget('priv-1')).not.toBeNull()
+
+    const extTeardown = ext.events.slice(extEventsBeforeReclaim)
+    const extIdleIdx = extTeardown.findIndex(
+      (e) => e.method === 'overlay.update' && e.tabId === 55 && e.kind === 'idle',
+    )
+    const extDetachIdx = extTeardown.findIndex((e) => e.method === 'cdp.detach' && e.tabId === 55)
+    expect(extIdleIdx).toBeGreaterThanOrEqual(0)
+    expect(extDetachIdx).toBeGreaterThan(extIdleIdx)
+
+    // Stale extension navigation / takeOver events cannot resurrect extension overlay or alter sA.
+    const extEventsAfterTeardown = ext.events.length
+    ext.send({
+      type: 'cdpEvent',
+      tabId: 55,
+      method: 'Page.frameNavigated',
+      params: { frame: { id: 'main', url: 'https://mail.google.com/stale' } },
+    })
+    ext.send({ type: 'userAction', action: 'takeOver', tabId: 55 })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(
+      ext.events
+        .slice(extEventsAfterTeardown)
+        .some((e) => e.method === 'overlay.update' && e.tabId === 55 && e.kind !== 'idle'),
+    ).toBe(false)
+    expect(tools.control('sA').kind).toBe('agent')
+
+    // 4. Late targetId discovery during cdp.attach still evicts the active direct peer before extension overlay sync.
+    ext.tabs.set(56, {
+      tabId: 56,
+      windowId: 1,
+      title: 'Gmail Inbox',
+      url: 'https://mail.google.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    ext.attachTargetIds.set(56, 'priv-1')
+    const directCmdsBeforeLateAttach = server.commands.length
+    await external.shareTab('sB', 'ext:prof-work:56', { makeActive: true })
+    expect(external.resolvedCdpTargetId('ext:prof-work:56')).toBe('priv-1')
+    expect(external.tabTarget('priv-1')).toBeNull()
+    expect(tools.control('sA').kind).toBe('idle')
+    expect(ext.attached.has(56)).toBe(true)
+    expect(
+      server.commands
+        .slice(directCmdsBeforeLateAttach)
+        .some((c) => c.method === 'Target.detachFromTarget'),
+    ).toBe(true)
+  })
+
+  it('ignores spoofed overlay host conflicts while revoking only non-authoritative peers on real conflicts (#6325)', async () => {
+    const { server, external, tools } = await setup({
+      browserSettings: { defaultEngine: 'autoconnect' },
+      withExtensionHost: true,
+      directOverlayHeartbeatMs: 25,
+    })
+
+    const extServer = external.getExtensionServer()
+    const ext = new DualModeMockExtensionClient()
+    ext.tabs.set(99, {
+      tabId: 99,
+      windowId: 1,
+      title: 'Corporate Banking',
+      url: 'https://bank.example.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+      targetId: 'priv-2',
+    })
+    await ext.connectTcp(extServer.port!, extServer.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+    await vi.waitFor(() => {
+      expect(external.resolvedCdpTargetId('ext:prof-work:99')).toBe('priv-2')
+    })
+
+    // 1. Two independent physical tabs: sDirect locks priv-1, sExt locks priv-2 (tab 99).
+    external.setSessionEngine('sDirect', 'autoconnect')
+    await external.shareTab('sDirect', 'priv-1', { makeActive: true })
+    expect('result' in (await tools.call(1, 'sDirect', 'browser_snapshot', {}))).toBe(true)
+    const priv1CdpSession = [...server.sessions.entries()].find(([, tid]) => tid === 'priv-1')![0]
+
+    external.setSessionEngine('sExt', 'extension')
+    await external.shareTab('sExt', 'ext:prof-work:99', { makeActive: true })
+    expect('result' in (await tools.call(2, 'sExt', 'browser_snapshot', {}))).toBe(true)
+
+    // 2. Spoofed #__kettu-ext-overlay-root injected by webpage on priv-1 must NOT revoke sDirect or sExt.
+    const cmdsBeforeDirectSpoof = server.commands.length
+    const extEventsBeforeDirectSpoof = ext.events.length
+    server.emitBinding(
+      priv1CdpSession,
+      '__kettuExternalControl',
+      JSON.stringify({ type: 'overlay-conflict', conflictingHostId: '__kettu-ext-overlay-root' }),
+    )
+    await new Promise((r) => setTimeout(r, 40))
+    expect(tools.control('sDirect').kind).toBe('agent')
+    expect(tools.control('sExt').kind).toBe('agent')
+    expect(external.tabTarget('priv-1')).not.toBeNull()
+    expect(ext.attached.has(99)).toBe(true)
+    expect(
+      server.commands
+        .slice(cmdsBeforeDirectSpoof)
+        .some((c) => c.method === 'Target.detachFromTarget'),
+    ).toBe(false)
+    expect(
+      ext.events.slice(extEventsBeforeDirectSpoof).some((e) => e.method === 'cdp.detach'),
+    ).toBe(false)
+
+    // 3. Spoofed #__kettu_ext_overlay_host__ injected by webpage on priv-2 must NOT revoke sExt or sDirect.
+    const cmdsBeforeExtSpoof = server.commands.length
+    const extEventsBeforeExtSpoof = ext.events.length
+    ext.send({
+      type: 'overlayConflict',
+      tabId: 99,
+      targetId: 'priv-2',
+      conflictingHostId: '__kettu_ext_overlay_host__',
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(tools.control('sExt').kind).toBe('agent')
+    expect(tools.control('sDirect').kind).toBe('agent')
+    expect(ext.attached.has(99)).toBe(true)
+    expect(external.tabTarget('priv-1')).not.toBeNull()
+    expect(
+      server.commands.slice(cmdsBeforeExtSpoof).some((c) => c.method === 'Target.detachFromTarget'),
+    ).toBe(false)
+    expect(ext.events.slice(extEventsBeforeExtSpoof).some((e) => e.method === 'cdp.detach')).toBe(
+      false,
+    )
+
+    // 4. Real dual-channel conflict (Direct authoritative on priv-1, idle Extension residual attached
+    //    before targetId was known): reporting overlayConflict revokes ONLY the non-authoritative extension peer.
+    ext.tabs.set(77, {
+      tabId: 77,
+      windowId: 1,
+      title: 'Gmail Inbox',
+      url: 'https://mail.google.com',
+      active: false,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    external.setSessionEngine('sResidualExt', 'extension')
+    await external.shareTab('sResidualExt', 'ext:prof-work:77', { makeActive: true })
+    expect(ext.attached.has(77)).toBe(true)
+    expect(tools.control('sDirect').kind).toBe('agent')
+
+    const extEventsBeforeArb = ext.events.length
+    ext.send({
+      type: 'overlayConflict',
+      tabId: 77,
+      targetId: 'priv-1',
+      conflictingHostId: '__kettu_ext_overlay_host__',
+    })
+    await vi.waitFor(() => {
+      expect(ext.attached.has(77)).toBe(false)
+    })
+    const arbExtEvents = ext.events.slice(extEventsBeforeArb)
+    const arbIdleIdx = arbExtEvents.findIndex(
+      (e) => e.method === 'overlay.update' && e.tabId === 77 && e.kind === 'idle',
+    )
+    const arbDetachIdx = arbExtEvents.findIndex((e) => e.method === 'cdp.detach' && e.tabId === 77)
+    expect(arbIdleIdx).toBeGreaterThanOrEqual(0)
+    expect(arbDetachIdx).toBeGreaterThan(arbIdleIdx)
+    // Authoritative direct session stays untouched.
+    expect(tools.control('sDirect').kind).toBe('agent')
+    expect(external.tabTarget('priv-1')).not.toBeNull()
+
+    // 5. Real dual-channel conflict in reverse (Extension authoritative on priv-2, idle Direct residual attached
+    //    before targetId was known): reporting conflict revokes ONLY the non-authoritative direct peer.
+    server.targets.set('priv-3', {
+      targetId: 'priv-3',
+      type: 'page',
+      title: 'Docs Portal',
+      url: 'https://docs.example.com',
+    })
+    ext.tabs.set(88, {
+      tabId: 88,
+      windowId: 1,
+      title: 'Docs Portal',
+      url: 'https://docs.example.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    external.setSessionEngine('sResidualDirect', 'autoconnect')
+    await external.shareTab('sResidualDirect', 'priv-3', { makeActive: true })
+    const priv3CdpSession = [...server.sessions.entries()].find(([, tid]) => tid === 'priv-3')![0]
+
+    external.setSessionEngine('sAuthExt', 'extension')
+    await external.shareTab('sAuthExt', 'ext:prof-work:88', { makeActive: true })
+    expect('result' in (await tools.call(3, 'sAuthExt', 'browser_snapshot', {}))).toBe(true)
+    expect(tools.control('sAuthExt').kind).toBe('agent')
+    expect(external.tabTarget('priv-3')).not.toBeNull()
+
+    const cmdsBeforeDirectArb = server.commands.length
+    ext.send({
+      type: 'overlayConflict',
+      tabId: 88,
+      targetId: 'priv-3',
+      conflictingHostId: '__kettu_ext_overlay_host__',
+    })
+    await vi.waitFor(() => {
+      expect(external.tabTarget('priv-3')).toBeNull()
+    })
+    expect(
+      server.commands
+        .slice(cmdsBeforeDirectArb)
+        .some(
+          (c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === priv3CdpSession,
+        ),
+    ).toBe(true)
+    expect(tools.control('sAuthExt').kind).toBe('agent')
+    expect(ext.attached.has(88)).toBe(true)
   })
 })

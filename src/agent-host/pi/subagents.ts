@@ -5,7 +5,7 @@
 import { readdir } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
-import { cutToolOutput, type ThreadEntry, type ToolEntry } from '@shared/thread'
+import { cutToolOutput, type SessionUsage, type ThreadEntry, type ToolEntry } from '@shared/thread'
 import {
   addEntry,
   toLf,
@@ -15,11 +15,11 @@ import {
   type SubagentState,
 } from '../session-updates'
 import { readPiSessionEntries } from './branches'
-import { activeBranch, blockText } from './mapper'
+import { activeBranch, blockText, isMachineSubagentTitle, PiStoredUsageAccumulator } from './mapper'
 import { SUBAGENT_NOTIFY_CUSTOM_TYPE, type PiEntry, type PiUiRequest } from './protocol'
 import { validateSubagentSessionFile } from './session-files'
 
-export { SUBAGENT_NOTIFY_CUSTOM_TYPE }
+export { isMachineSubagentTitle, SUBAGENT_NOTIFY_CUSTOM_TYPE }
 export const SUBAGENT_ASYNC_WIDGET_KEY = 'subagent-async'
 export const SUBAGENT_INSPECT_WIDGET_KEY = 'subagent-inspect'
 export const SUBAGENT_ASYNC_PREFIX = 'PI_SUBAGENT_ASYNC_JSON:'
@@ -56,6 +56,11 @@ const CANCELLED_STATES: ReadonlySet<string> = new Set([
   'aborted',
 ])
 const ERROR_STATES: ReadonlySet<string> = new Set(['failed', 'error', 'rejected', 'partial'])
+// Only `args.action` values that start or resume an actual subagent run are tracked; all other
+// management/query/control actions (status, list, doctor, guide, models, validate, stop, steer,
+// interrupt, append, dismiss, debug.run, etc.) must not create or mutate subagent nodes.
+const LAUNCH_SUBAGENT_ACTIONS: ReadonlySet<string> = new Set(['resume'])
+const REDACTED_TASK_PLACEHOLDERS: ReadonlySet<string> = new Set(['[prompt redacted]', '[redacted]'])
 
 export type AsyncStatusSnapshotNodeKind = 'subagent' | 'workflow' | 'step' | 'host-step'
 export type AsyncStatusSnapshotState =
@@ -87,10 +92,19 @@ export interface AsyncStatusSnapshotNode {
   children: AsyncStatusSnapshotNode[]
 }
 
+export interface AsyncStatusSnapshotOmitted {
+  runs: number
+  children: number
+  byteLimitExceeded: boolean
+}
+
 export interface AsyncStatusSnapshot {
   kind: 'pi-subagents.async-status-snapshot'
   version: 1
   generatedAt?: number
+  omitted?: AsyncStatusSnapshotOmitted
+  /** True when the local node/depth parser budget dropped entries from this snapshot. */
+  parserTruncated?: boolean
   runs: AsyncStatusSnapshotNode[]
 }
 
@@ -100,6 +114,12 @@ export interface InspectMessage {
   text: string
   name?: string
   isError?: boolean
+}
+
+export interface InspectTruncatedDetails {
+  task?: boolean
+  messages?: number
+  finalOutput?: boolean
 }
 
 export interface InspectReply {
@@ -115,6 +135,7 @@ export interface InspectReply {
   finalOutput?: string
   resolvedModel?: { provider?: string; model?: string }
   truncated?: boolean
+  truncatedDetails?: InspectTruncatedDetails
   error?: { code: string; message: string }
 }
 
@@ -131,6 +152,7 @@ export interface ParsedNotifyChildRun {
   agent?: string
   status?: string
   sessionValue?: string
+  error?: string
 }
 
 export interface ParsedNotifyRun {
@@ -192,6 +214,7 @@ export interface SubagentRecord {
   stateKey: string
   isRunning: boolean
   isAsync: boolean
+  seenInSnapshot: boolean
   agent?: string
   label?: string
   task?: string
@@ -381,9 +404,12 @@ function parseActivity(raw: unknown): AsyncStatusActivity | undefined {
 function parseSnapshotNode(
   raw: unknown,
   depth: number,
-  budget: { remaining: number },
+  budget: { remaining: number; dropped: boolean },
 ): AsyncStatusSnapshotNode | null {
-  if (depth > MAX_SNAPSHOT_DEPTH || budget.remaining <= 0) return null
+  if (depth > MAX_SNAPSHOT_DEPTH || budget.remaining <= 0) {
+    budget.dropped = true
+    return null
+  }
   const obj = asRecord(raw)
   if (!obj) return null
   const id = asNonEmptyString(obj.id)
@@ -391,11 +417,18 @@ function parseSnapshotNode(
   budget.remaining--
 
   const children: AsyncStatusSnapshotNode[] = []
-  if (Array.isArray(obj.children) && depth < MAX_SNAPSHOT_DEPTH) {
-    for (const childRaw of obj.children) {
-      if (budget.remaining <= 0) break
-      const child = parseSnapshotNode(childRaw, depth + 1, budget)
-      if (child) children.push(child)
+  if (Array.isArray(obj.children)) {
+    if (depth >= MAX_SNAPSHOT_DEPTH) {
+      if (obj.children.length > 0) budget.dropped = true
+    } else {
+      for (const childRaw of obj.children) {
+        if (budget.remaining <= 0) {
+          budget.dropped = true
+          break
+        }
+        const child = parseSnapshotNode(childRaw, depth + 1, budget)
+        if (child) children.push(child)
+      }
     }
   }
 
@@ -445,18 +478,28 @@ export function parseAsyncStatusSnapshot(widgetLines: unknown): AsyncStatusSnaps
   ) {
     return null
   }
-  const budget = { remaining: MAX_SNAPSHOT_NODES }
+  const budget = { remaining: MAX_SNAPSHOT_NODES, dropped: false }
   const runs: AsyncStatusSnapshotNode[] = []
   for (const raw of obj.runs) {
     const node = parseSnapshotNode(raw, 0, budget)
     if (node) runs.push(node)
   }
+  const omittedObj = asRecord(obj.omitted)
+  const omitted: AsyncStatusSnapshotOmitted | undefined = omittedObj
+    ? {
+        runs: Math.max(0, Math.floor(asFiniteNumber(omittedObj.runs) ?? 0)),
+        children: Math.max(0, Math.floor(asFiniteNumber(omittedObj.children) ?? 0)),
+        byteLimitExceeded: omittedObj.byteLimitExceeded === true,
+      }
+    : undefined
   return {
     kind: 'pi-subagents.async-status-snapshot',
     version: 1,
     ...(asFiniteNumber(obj.generatedAt) !== undefined
       ? { generatedAt: asFiniteNumber(obj.generatedAt) }
       : {}),
+    ...(omitted ? { omitted } : {}),
+    ...(budget.dropped ? { parserTruncated: true } : {}),
     runs,
   }
 }
@@ -516,6 +559,22 @@ export function parseInspectReply(widgetLines: unknown): InspectReply | null {
         }
       : undefined
 
+  const truncObj = asRecord(obj.truncated)
+  const truncTask = truncObj?.task === true
+  const truncFinalOutput = truncObj?.finalOutput === true
+  const truncMessagesRaw = asFiniteNumber(truncObj?.messages)
+  const truncMessages =
+    truncMessagesRaw !== undefined && truncMessagesRaw > 0 ? Math.floor(truncMessagesRaw) : 0
+  const truncated = obj.truncated === true || truncTask || truncFinalOutput || truncMessages > 0
+  const truncatedDetails: InspectTruncatedDetails | undefined =
+    truncTask || truncFinalOutput || truncMessages > 0
+      ? {
+          ...(truncTask ? { task: true } : {}),
+          ...(truncMessages > 0 ? { messages: truncMessages } : {}),
+          ...(truncFinalOutput ? { finalOutput: true } : {}),
+        }
+      : undefined
+
   return {
     kind: 'pi-subagents.inspect-reply',
     version: 1,
@@ -530,7 +589,8 @@ export function parseInspectReply(widgetLines: unknown): InspectReply | null {
       ? { finalOutput: obj.finalOutput }
       : {}),
     ...(resolvedModel && (resolvedModel.provider || resolvedModel.model) ? { resolvedModel } : {}),
-    ...(obj.truncated === true ? { truncated: true } : {}),
+    ...(truncated ? { truncated: true } : {}),
+    ...(truncatedDetails ? { truncatedDetails } : {}),
     ...(error ? { error } : {}),
   }
 }
@@ -596,10 +656,12 @@ function pickTitle(
   agent: string | undefined,
   fallbackId: string,
 ): string {
-  if (label && !isGenericLabel(label)) return oneLine(label, MAX_TITLE_CHARS)
-  if (agent && !isGenericLabel(agent)) return oneLine(agent, MAX_TITLE_CHARS)
-  if (label) return oneLine(label, MAX_TITLE_CHARS)
-  if (agent) return oneLine(agent, MAX_TITLE_CHARS)
+  const cleanLabel = label && !isMachineSubagentTitle(label) ? label : undefined
+  const cleanAgent = agent && !isMachineSubagentTitle(agent) ? agent : undefined
+  if (cleanLabel && !isGenericLabel(cleanLabel)) return oneLine(cleanLabel, MAX_TITLE_CHARS)
+  if (cleanAgent && !isGenericLabel(cleanAgent)) return oneLine(cleanAgent, MAX_TITLE_CHARS)
+  if (cleanLabel) return oneLine(cleanLabel, MAX_TITLE_CHARS)
+  if (cleanAgent) return oneLine(cleanAgent, MAX_TITLE_CHARS)
   return fallbackId.slice(0, 24)
 }
 
@@ -630,7 +692,12 @@ function describeNode(
       pieces.push(node.agent ? `${node.agent} · paused` : 'Paused')
     } else if (fallbackTask) {
       pieces.push(oneLine(fallbackTask, MAX_DESCRIPTION_CHARS))
-    } else if (node.agent && node.label && node.label.toLowerCase() !== node.agent.toLowerCase()) {
+    } else if (
+      node.agent &&
+      node.label &&
+      !isMachineSubagentTitle(node.label) &&
+      node.label.toLowerCase() !== node.agent.toLowerCase()
+    ) {
       pieces.push(node.agent)
     }
   }
@@ -651,11 +718,13 @@ function collapseSingleSubagent(node: AsyncStatusSnapshotNode): AsyncStatusSnaps
     (node.children[0]!.id === node.id || node.kind === 'subagent')
   ) {
     const step = node.children[0]!
-    const label = !isGenericLabel(step.label)
-      ? step.label
-      : !isGenericLabel(node.label)
-        ? node.label
-        : (step.label ?? node.label)
+    const stepLabel = step.label && !isMachineSubagentTitle(step.label) ? step.label : undefined
+    const nodeLabel = node.label && !isMachineSubagentTitle(node.label) ? node.label : undefined
+    const label = !isGenericLabel(stepLabel)
+      ? stepLabel
+      : !isGenericLabel(nodeLabel)
+        ? nodeLabel
+        : (stepLabel ?? nodeLabel)
     const updatedAt = Math.max(node.updatedAt ?? 0, step.updatedAt ?? 0) || undefined
     return {
       ...node,
@@ -822,6 +891,126 @@ export function parseSubagentNotifyRuns(details: unknown, content = ''): ParsedN
   return out
 }
 
+function asSubagentTaskText(value: unknown): string | undefined {
+  const text = asNonEmptyString(value)
+  if (!text) return undefined
+  if (REDACTED_TASK_PLACEHOLDERS.has(text.toLowerCase())) return undefined
+  return text
+}
+
+function hasExplicitAsyncHint(obj: Record<string, unknown>): boolean {
+  return (
+    obj.async === true ||
+    obj.background === true ||
+    obj.detached === true ||
+    asNonEmptyString(obj.asyncId) !== undefined
+  )
+}
+
+function deriveSingleResultStatus(
+  obj: Record<string, unknown>,
+  fallback: { isError: boolean; terminal: boolean; isAsync: boolean },
+): { status: string; hasTerminalEvidence: boolean; detached: boolean } {
+  const explicitStatus = asNonEmptyString(obj.status) ?? asNonEmptyString(obj.state)
+  const detached = obj.detached === true
+  if (explicitStatus) {
+    return {
+      status: explicitStatus,
+      hasTerminalEvidence: !ACTIVE_STATES.has(explicitStatus.toLowerCase()) && !detached,
+      detached,
+    }
+  }
+  if (detached) {
+    return { status: 'running', hasTerminalEvidence: false, detached: true }
+  }
+  if (obj.stopped === true) {
+    return { status: 'stopped', hasTerminalEvidence: true, detached: false }
+  }
+  if (obj.interrupted === true) {
+    return { status: 'paused', hasTerminalEvidence: true, detached: false }
+  }
+  const exitCode = asFiniteNumber(obj.exitCode)
+  if (exitCode !== undefined) {
+    if (exitCode === 0) return { status: 'complete', hasTerminalEvidence: true, detached: false }
+    if (exitCode > 0) return { status: 'failed', hasTerminalEvidence: true, detached: false }
+    return { status: 'running', hasTerminalEvidence: false, detached: false }
+  }
+  const status = fallback.isError
+    ? 'failed'
+    : fallback.terminal
+      ? fallback.isAsync
+        ? 'running'
+        : 'complete'
+      : 'running'
+  return { status, hasTerminalEvidence: false, detached: false }
+}
+
+function parseWorkflowChildEntry(
+  obj: Record<string, unknown>,
+  fallback: {
+    workflowKey?: string
+    runId?: string
+    isError: boolean
+    terminal: boolean
+    isAsync: boolean
+    deriveFallbackStatus: boolean
+  },
+): ParsedNotifyChildRun | null {
+  const explicitRunId =
+    asNonEmptyString(obj.runId) ?? asNonEmptyString(obj.asyncId) ?? asNonEmptyString(obj.id)
+  const runId = explicitRunId ?? fallback.runId
+  const workflowKey =
+    asNonEmptyString(obj.workflowKey) ??
+    asNonEmptyString(obj.key) ??
+    asNonEmptyString(obj.stepKey) ??
+    (typeof obj.step === 'string' ? asNonEmptyString(obj.step) : undefined) ??
+    fallback.workflowKey
+  if (!runId && !workflowKey) return null
+
+  const hasStatusSignal =
+    asNonEmptyString(obj.status) !== undefined ||
+    asNonEmptyString(obj.state) !== undefined ||
+    obj.detached === true ||
+    obj.stopped === true ||
+    obj.interrupted === true ||
+    asFiniteNumber(obj.exitCode) !== undefined
+
+  const status = hasStatusSignal
+    ? deriveSingleResultStatus(obj, fallback).status
+    : fallback.deriveFallbackStatus
+      ? fallback.isError
+        ? 'failed'
+        : fallback.terminal
+          ? fallback.isAsync
+            ? 'running'
+            : 'complete'
+          : 'running'
+      : undefined
+
+  const sessionValue =
+    asNonEmptyString(obj.sessionValue) ??
+    asNonEmptyString(obj.sessionFile) ??
+    asNonEmptyString(obj.sessionPath)
+  const error = asNonEmptyString(obj.error) ?? asNonEmptyString(obj.errorMessage)
+
+  return {
+    runId: runId ?? workflowKey!,
+    ...(workflowKey ? { workflowKey } : {}),
+    ...(asNonEmptyString(obj.agent) ? { agent: asNonEmptyString(obj.agent) } : {}),
+    ...(status ? { status } : {}),
+    ...(sessionValue ? { sessionValue } : {}),
+    ...(error ? { error } : {}),
+  }
+}
+
+function summarizeWorkflowStatusFromChildren(childRuns: readonly ParsedNotifyChildRun[]): string {
+  if (childRuns.some((c) => ACTIVE_STATES.has((c.status ?? '').toLowerCase()))) return 'running'
+  if (childRuns.some((c) => ERROR_STATES.has((c.status ?? '').toLowerCase()))) return 'failed'
+  if (childRuns.some((c) => CANCELLED_STATES.has((c.status ?? '').toLowerCase()))) return 'stopped'
+  if (childRuns.some((c) => (c.status ?? '').toLowerCase() === 'paused')) return 'paused'
+  return 'complete'
+}
+
 /** Extracts subagent run records from a `subagent` tool call's arguments and result/partial details. */
 export function parseSubagentToolDetails(
   args: unknown,
@@ -832,60 +1021,312 @@ export function parseSubagentToolDetails(
 ): ParsedToolSubagentRun[] {
   const input = asRecord(args) ?? {}
   const det = asRecord(details) ?? {}
-  const defaultAsync = input.async !== false && det.async !== false
+  const mode = asNonEmptyString(det.mode)?.toLowerCase()
+  if (mode === 'management') return []
+
+  const action = asNonEmptyString(input.action)?.toLowerCase()
+  if (action && !LAUNCH_SUBAGENT_ACTIONS.has(action)) return []
+
   const listRaw = Array.isArray(det.runs)
     ? det.runs
     : Array.isArray(det.results)
       ? det.results
       : null
 
+  // Defense-in-depth for `action: "status"` replies when call arguments are unavailable during replay.
+  if (
+    det.lifecycleStatus !== undefined &&
+    asNonEmptyString(det.asyncId) === undefined &&
+    (!listRaw || listRaw.length === 0)
+  ) {
+    return []
+  }
+
+  const explicitSync = det.async === false || input.async === false
+  const detAsyncHint = hasExplicitAsyncHint(det)
+
+  // Workflows always stay rooted at their parent `runId` with nested `childRuns`, even when
+  // synchronous completion returns a populated `results[]` array alongside `workflowChildren`.
+  if (mode === 'workflow') {
+    const wfChildrenObj = asRecord(det.workflowChildren)
+    const anyChildDetached = (listRaw ?? []).some((item) => asRecord(item)?.detached === true)
+    const wfAsyncHint = detAsyncHint || anyChildDetached
+    const parentRunId =
+      asNonEmptyString(det.runId) ??
+      asNonEmptyString(det.workflowRunId) ??
+      asNonEmptyString(det.asyncId) ??
+      asNonEmptyString(det.id) ??
+      (explicitSync || (terminal && listRaw && listRaw.length > 0) ? toolCallId : undefined)
+    if (!parentRunId) return []
+
+    const childRuns: ParsedNotifyChildRun[] = []
+    const rawWfChildren = wfChildrenObj
+      ? wfChildrenObj.children
+      : Array.isArray(det.workflowChildren)
+        ? det.workflowChildren
+        : null
+    if (Array.isArray(rawWfChildren)) {
+      for (const raw of rawWfChildren) {
+        const obj = asRecord(raw)
+        if (!obj) continue
+        const parsed = parseWorkflowChildEntry(obj, {
+          isError,
+          terminal,
+          isAsync: wfAsyncHint,
+          deriveFallbackStatus: false,
+        })
+        if (parsed) childRuns.push(parsed)
+      }
+    } else {
+      const wfChildrenMap = asRecord(rawWfChildren)
+      if (wfChildrenMap) {
+        for (const [key, raw] of Object.entries(wfChildrenMap)) {
+          const obj = asRecord(raw)
+          if (!obj) continue
+          const parsed = parseWorkflowChildEntry(obj, {
+            workflowKey: asNonEmptyString(key),
+            isError,
+            terminal,
+            isAsync: wfAsyncHint,
+            deriveFallbackStatus: false,
+          })
+          if (parsed) childRuns.push(parsed)
+        }
+      }
+    }
+
+    for (const extra of parseChildRuns(det.childRuns)) {
+      const match = childRuns.find(
+        (existing) =>
+          (extra.workflowKey && existing.workflowKey === extra.workflowKey) ||
+          existing.runId === extra.runId,
+      )
+      if (match) {
+        match.sessionValue ??= extra.sessionValue
+        match.agent ??= extra.agent
+        match.status ??= extra.status
+        match.error ??= extra.error
+      } else {
+        childRuns.push(extra)
+      }
+    }
+
+    if (listRaw && listRaw.length > 0) {
+      const matchedIndices = new Set<number>()
+      listRaw.forEach((item, index) => {
+        const obj = asRecord(item)
+        if (!obj) return
+        const explicitRunId =
+          asNonEmptyString(obj.runId) ?? asNonEmptyString(obj.asyncId) ?? asNonEmptyString(obj.id)
+        const explicitKey =
+          asNonEmptyString(obj.workflowKey) ??
+          asNonEmptyString(obj.key) ??
+          asNonEmptyString(obj.stepKey) ??
+          (typeof obj.step === 'string' ? asNonEmptyString(obj.step) : undefined)
+        const parsed = parseWorkflowChildEntry(obj, {
+          runId: !explicitRunId && !explicitKey ? `${parentRunId}-${index}` : undefined,
+          isError,
+          terminal,
+          isAsync: wfAsyncHint,
+          deriveFallbackStatus: true,
+        })
+        if (!parsed) return
+
+        let matchIdx = -1
+        if (explicitKey) {
+          matchIdx = childRuns.findIndex((existing) => existing.workflowKey === explicitKey)
+        }
+        if (matchIdx === -1 && explicitRunId) {
+          matchIdx = childRuns.findIndex((existing) => existing.runId === explicitRunId)
+        }
+        if (matchIdx === -1 && !explicitKey && !explicitRunId) {
+          const posIdx = asFiniteNumber(obj.index) ?? index
+          const atPos = childRuns[posIdx]
+          if (
+            atPos &&
+            !matchedIndices.has(posIdx) &&
+            (!parsed.agent || !atPos.agent || atPos.agent === parsed.agent)
+          ) {
+            matchIdx = posIdx
+          } else if (parsed.agent) {
+            matchIdx = childRuns.findIndex(
+              (existing, idx) => !matchedIndices.has(idx) && existing.agent === parsed.agent,
+            )
+          }
+        }
+
+        if (matchIdx >= 0) {
+          matchedIndices.add(matchIdx)
+          const existing = childRuns[matchIdx]!
+          existing.sessionValue ??= parsed.sessionValue
+          existing.agent ??= parsed.agent
+          existing.error ??= parsed.error
+          if (explicitKey && !existing.workflowKey) existing.workflowKey = explicitKey
+          if (explicitRunId && existing.runId === existing.workflowKey) {
+            existing.runId = explicitRunId
+          }
+          const hasResultStatus =
+            obj.detached === true ||
+            obj.stopped === true ||
+            obj.interrupted === true ||
+            asFiniteNumber(obj.exitCode) !== undefined ||
+            asNonEmptyString(obj.status) !== undefined ||
+            asNonEmptyString(obj.state) !== undefined
+          if (
+            parsed.status &&
+            (!existing.status ||
+              hasResultStatus ||
+              (terminal &&
+                ACTIVE_STATES.has(existing.status.toLowerCase()) &&
+                !ACTIVE_STATES.has(parsed.status.toLowerCase())))
+          ) {
+            existing.status = parsed.status
+          }
+        } else {
+          childRuns.push(parsed)
+        }
+      })
+    }
+
+    const wfStateRaw =
+      asNonEmptyString(wfChildrenObj?.workflowState) ??
+      asNonEmptyString(det.status) ??
+      asNonEmptyString(det.state)
+    const hasWorkflowTerminalEvidence =
+      terminal &&
+      !anyChildDetached &&
+      ((wfStateRaw !== undefined && !ACTIVE_STATES.has(wfStateRaw.toLowerCase())) ||
+        (listRaw !== null && listRaw.length > 0 && !detAsyncHint))
+    const isAsync =
+      anyChildDetached ||
+      (!hasWorkflowTerminalEvidence &&
+        (detAsyncHint ||
+          (input.async === true &&
+            !explicitSync &&
+            (!wfStateRaw || ACTIVE_STATES.has(wfStateRaw.toLowerCase())))))
+    const status =
+      wfStateRaw ??
+      (anyChildDetached
+        ? 'running'
+        : isError
+          ? 'failed'
+          : !terminal || isAsync
+            ? 'running'
+            : childRuns.length > 0
+              ? summarizeWorkflowStatusFromChildren(childRuns)
+              : 'complete')
+    const label =
+      asNonEmptyString(det.label) ??
+      asNonEmptyString(input.label) ??
+      asNonEmptyString(det.workflow) ??
+      asNonEmptyString(input.workflow)
+    const task = asSubagentTaskText(det.task) ?? asSubagentTaskText(input.task)
+    const sessionValue =
+      asNonEmptyString(det.sessionValue) ??
+      asNonEmptyString(det.sessionFile) ??
+      asNonEmptyString(det.sessionPath)
+    const error = asNonEmptyString(det.error) ?? asNonEmptyString(det.errorMessage)
+    return [
+      {
+        runId: parentRunId,
+        ...((asNonEmptyString(det.agent) ?? asNonEmptyString(input.agent))
+          ? { agent: asNonEmptyString(det.agent) ?? asNonEmptyString(input.agent) }
+          : {}),
+        ...(label ? { label } : {}),
+        ...(task ? { task } : {}),
+        status,
+        ...((asNonEmptyString(det.model) ?? asNonEmptyString(input.model))
+          ? { model: asNonEmptyString(det.model) ?? asNonEmptyString(input.model) }
+          : {}),
+        ...(asNonEmptyString(det.thinking) ? { thinking: asNonEmptyString(det.thinking) } : {}),
+        ...(asNonEmptyString(det.progressText)
+          ? { progressText: asNonEmptyString(det.progressText) }
+          : {}),
+        ...(sessionValue ? { sessionValue } : {}),
+        ...(error ? { error } : {}),
+        async: isAsync,
+        childRuns,
+      },
+    ]
+  }
+
   if (listRaw && listRaw.length > 0) {
     const out: ParsedToolSubagentRun[] = []
+    const inputItems = Array.isArray(input.tasks)
+      ? input.tasks
+      : Array.isArray(input.chain)
+        ? input.chain
+        : null
     listRaw.forEach((item, index) => {
       const obj = asRecord(item)
       if (!obj) return
+      const itemIndex = asFiniteNumber(obj.index) ?? index
+      const inputItem = inputItems ? asRecord(inputItems[itemIndex] ?? inputItems[index]) : null
       const runId =
         asNonEmptyString(obj.runId) ??
         asNonEmptyString(obj.asyncId) ??
         asNonEmptyString(obj.workflowRunId) ??
         asNonEmptyString(obj.id) ??
-        (listRaw.length === 1 ? toolCallId : `${toolCallId}-${index}`)
-      const status =
-        asNonEmptyString(obj.status) ??
-        asNonEmptyString(obj.state) ??
-        (isError ? 'failed' : terminal ? (defaultAsync ? 'running' : 'complete') : 'running')
+        (listRaw.length === 1
+          ? (asNonEmptyString(det.runId) ??
+            asNonEmptyString(det.asyncId) ??
+            asNonEmptyString(det.workflowRunId) ??
+            asNonEmptyString(det.id) ??
+            toolCallId)
+          : `${toolCallId}-${index}`)
+      const itemAsyncHint = hasExplicitAsyncHint(obj)
+      const fallbackAsync = itemAsyncHint || detAsyncHint || (input.async === true && !explicitSync)
+      const derived = deriveSingleResultStatus(obj, {
+        isError,
+        terminal,
+        isAsync: fallbackAsync,
+      })
+      const isAsync =
+        derived.detached ||
+        (!derived.hasTerminalEvidence &&
+          (itemAsyncHint ||
+            detAsyncHint ||
+            (input.async === true &&
+              !explicitSync &&
+              ACTIVE_STATES.has(derived.status.toLowerCase()))))
       const sessionValue =
         asNonEmptyString(obj.sessionValue) ??
         asNonEmptyString(obj.sessionFile) ??
         asNonEmptyString(obj.sessionPath)
+      const agent =
+        asNonEmptyString(obj.agent) ??
+        asNonEmptyString(inputItem?.agent) ??
+        asNonEmptyString(input.agent)
+      const label =
+        asNonEmptyString(obj.label) ??
+        asNonEmptyString(inputItem?.label) ??
+        (listRaw.length === 1 ? asNonEmptyString(input.label) : undefined)
+      const task =
+        asSubagentTaskText(obj.task) ??
+        asSubagentTaskText(inputItem?.task) ??
+        (listRaw.length === 1 ? asSubagentTaskText(input.task) : undefined)
+      const model =
+        asNonEmptyString(obj.model) ??
+        asNonEmptyString(inputItem?.model) ??
+        asNonEmptyString(input.model)
+      const error = asNonEmptyString(obj.error) ?? asNonEmptyString(obj.errorMessage)
       out.push({
         runId,
         ...(asNonEmptyString(obj.workflowKey)
           ? { workflowKey: asNonEmptyString(obj.workflowKey) }
           : {}),
-        ...((asNonEmptyString(obj.agent) ?? asNonEmptyString(input.agent))
-          ? { agent: asNonEmptyString(obj.agent) ?? asNonEmptyString(input.agent) }
-          : {}),
-        ...((asNonEmptyString(obj.label) ?? asNonEmptyString(input.label))
-          ? { label: asNonEmptyString(obj.label) ?? asNonEmptyString(input.label) }
-          : {}),
-        ...((asNonEmptyString(obj.task) ?? asNonEmptyString(input.task))
-          ? { task: asNonEmptyString(obj.task) ?? asNonEmptyString(input.task) }
-          : {}),
-        status,
-        ...((asNonEmptyString(obj.model) ?? asNonEmptyString(input.model))
-          ? { model: asNonEmptyString(obj.model) ?? asNonEmptyString(input.model) }
-          : {}),
+        ...(agent ? { agent } : {}),
+        ...(label ? { label } : {}),
+        ...(task ? { task } : {}),
+        status: derived.status,
+        ...(model ? { model } : {}),
         ...(asNonEmptyString(obj.thinking) ? { thinking: asNonEmptyString(obj.thinking) } : {}),
         ...(asNonEmptyString(obj.progressText)
           ? { progressText: asNonEmptyString(obj.progressText) }
           : {}),
         ...(sessionValue ? { sessionValue } : {}),
-        ...(asNonEmptyString(obj.error) ? { error: asNonEmptyString(obj.error) } : {}),
-        async:
-          obj.async === true ||
-          det.async === true ||
-          (defaultAsync && ACTIVE_STATES.has(status.toLowerCase())),
+        ...(error ? { error } : {}),
+        async: isAsync,
         childRuns: parseChildRuns(obj.childRuns),
       })
     })
@@ -897,19 +1338,26 @@ export function parseSubagentToolDetails(
     asNonEmptyString(det.asyncId) ??
     asNonEmptyString(det.workflowRunId) ??
     asNonEmptyString(det.id) ??
-    (!defaultAsync ? toolCallId : undefined)
+    (explicitSync ? toolCallId : undefined)
   if (!runId) return []
 
-  const rawStatus = asNonEmptyString(det.status) ?? asNonEmptyString(det.state)
+  const fallbackAsync = detAsyncHint || (input.async === true && !explicitSync)
+  const derived = deriveSingleResultStatus(det, {
+    isError,
+    terminal,
+    isAsync: fallbackAsync,
+  })
   const isAsync =
-    det.async === true ||
-    (defaultAsync && (!rawStatus || ACTIVE_STATES.has(rawStatus.toLowerCase())))
-  const status =
-    rawStatus ?? (isError ? 'failed' : terminal ? (isAsync ? 'running' : 'complete') : 'running')
+    derived.detached ||
+    (!derived.hasTerminalEvidence &&
+      (detAsyncHint ||
+        (input.async === true && !explicitSync && ACTIVE_STATES.has(derived.status.toLowerCase()))))
   const sessionValue =
     asNonEmptyString(det.sessionValue) ??
     asNonEmptyString(det.sessionFile) ??
     asNonEmptyString(det.sessionPath)
+  const task = asSubagentTaskText(det.task) ?? asSubagentTaskText(input.task)
+  const error = asNonEmptyString(det.error) ?? asNonEmptyString(det.errorMessage)
   return [
     {
       runId,
@@ -919,10 +1367,8 @@ export function parseSubagentToolDetails(
       ...((asNonEmptyString(det.label) ?? asNonEmptyString(input.label))
         ? { label: asNonEmptyString(det.label) ?? asNonEmptyString(input.label) }
         : {}),
-      ...((asNonEmptyString(det.task) ?? asNonEmptyString(input.task))
-        ? { task: asNonEmptyString(det.task) ?? asNonEmptyString(input.task) }
-        : {}),
-      status,
+      ...(task ? { task } : {}),
+      status: derived.status,
       ...((asNonEmptyString(det.model) ?? asNonEmptyString(input.model))
         ? { model: asNonEmptyString(det.model) ?? asNonEmptyString(input.model) }
         : {}),
@@ -931,7 +1377,7 @@ export function parseSubagentToolDetails(
         ? { progressText: asNonEmptyString(det.progressText) }
         : {}),
       ...(sessionValue ? { sessionValue } : {}),
-      ...(asNonEmptyString(det.error) ? { error: asNonEmptyString(det.error) } : {}),
+      ...(error ? { error } : {}),
       async: isAsync,
       childRuns: parseChildRuns(det.childRuns),
     },
@@ -975,8 +1421,11 @@ export class PiSubagentRegistry {
       if (rec.task) taskBySessionId.set(id, rec.task)
     }
     const projected = projectAsyncSnapshot(this.parentSessionId, snapshot, taskBySessionId)
+    const presentAsyncIds = new Set<string>()
+    for (const run of snapshot.runs) presentAsyncIds.add(run.id)
     const diffs: SubagentDiffItem[] = []
     for (const node of projected) {
+      presentAsyncIds.add(node.asyncId)
       const diff = this.upsert({
         sessionId: node.sessionId,
         parentSessionId: node.parentSessionId,
@@ -987,11 +1436,44 @@ export class PiSubagentRegistry {
         model: node.model,
         state: node.state,
         isAsync: true,
+        seenInSnapshot: true,
         agent: node.agent,
         label: node.label,
       })
       if (diff) diffs.push(diff)
     }
+
+    // When the snapshot is untruncated at the top-level run list, settle previously
+    // snapshot-tracked async nodes that vanished (for example via `action: "dismiss"`).
+    const runsComplete =
+      !snapshot.parserTruncated &&
+      (!snapshot.omitted || (snapshot.omitted.runs === 0 && !snapshot.omitted.byteLimitExceeded))
+    if (runsComplete) {
+      for (const rec of this.nodes.values()) {
+        if (!rec.isRunning || !rec.isAsync || !rec.seenInSnapshot) continue
+        if (presentAsyncIds.has(rec.asyncId)) continue
+        const state: SubagentState = {
+          kind: 'idle',
+          stopReason: 'end_turn',
+          error: null,
+          tokens: null,
+        }
+        rec.isRunning = false
+        rec.stateKey = stateSignature(state)
+        diffs.push({
+          parentSessionId: rec.parentSessionId,
+          sessionId: rec.sessionId,
+          effect: {
+            kind: 'subagent',
+            sessionId: rec.sessionId,
+            canCancel: false,
+            state,
+          },
+          transitionedToTerminal: true,
+        })
+      }
+    }
+
     return { diffs, hasActive: snapshotHasActiveNodes(snapshot) }
   }
 
@@ -1005,7 +1487,10 @@ export class PiSubagentRegistry {
       const topId = piSubagentSessionId(this.parentSessionId, [run.runId])
       const existingTop = this.nodes.get(topId)
       const topState = mapSubagentState(run.status, run.error)
-      const topTitle = existingTop?.title ?? pickTitle(run.label, run.agent, run.runId)
+      const topTitle =
+        existingTop?.title && !isMachineSubagentTitle(existingTop.title)
+          ? existingTop.title
+          : pickTitle(run.label, run.agent, run.runId)
       const topDescription =
         existingTop?.description ??
         (run.taskInfo ? oneLine(run.taskInfo, MAX_DESCRIPTION_CHARS) : null)
@@ -1028,16 +1513,19 @@ export class PiSubagentRegistry {
 
       for (const child of run.childRuns) {
         const key = child.workflowKey ?? child.runId
-        const childSessionId = piSubagentSessionId(this.parentSessionId, [run.runId, key])
+        const rawChildId = piSubagentSessionId(this.parentSessionId, [run.runId, key])
+        const childSessionId = this.aliases.get(rawChildId) ?? rawChildId
         const existingChild = this.nodes.get(childSessionId)
-        const childState = mapSubagentState(child.status)
+        const childState = mapSubagentState(child.status, child.error)
         const childTitle =
-          existingChild?.title ?? pickTitle(child.workflowKey, child.agent, child.runId)
+          existingChild?.title && !isMachineSubagentTitle(existingChild.title)
+            ? existingChild.title
+            : pickTitle(child.workflowKey, child.agent, child.runId)
         const childDiff = this.upsert({
           sessionId: childSessionId,
           parentSessionId: topId,
           asyncId: run.runId,
-          childId: key,
+          childId: existingChild?.childId ?? key,
           childRunId: child.runId,
           title: childTitle,
           description: existingChild?.description ?? null,
@@ -1076,7 +1564,9 @@ export class PiSubagentRegistry {
         continue
       }
       const title =
-        existing?.title && !isGenericLabel(existing.title)
+        existing?.title &&
+        !isGenericLabel(existing.title) &&
+        !isMachineSubagentTitle(existing.title)
           ? existing.title
           : pickTitle(run.label, run.agent, run.runId)
       const description = run.progressText
@@ -1102,20 +1592,24 @@ export class PiSubagentRegistry {
 
       for (const child of run.childRuns) {
         const key = child.workflowKey ?? child.runId
-        const childSessionId = piSubagentSessionId(this.parentSessionId, [run.runId, key])
+        const rawChildId = piSubagentSessionId(this.parentSessionId, [run.runId, key])
+        const childSessionId = this.aliases.get(rawChildId) ?? rawChildId
         const existingChild = this.nodes.get(childSessionId)
         const childStatus =
           replaying && ACTIVE_STATES.has((child.status ?? '').toLowerCase())
             ? 'complete'
             : child.status
-        const childState = mapSubagentState(childStatus)
+        const childState = mapSubagentState(childStatus, child.error)
         const childDiff = this.upsert({
           sessionId: childSessionId,
           parentSessionId: topId,
           asyncId: run.runId,
-          childId: key,
+          childId: existingChild?.childId ?? key,
           childRunId: child.runId,
-          title: existingChild?.title ?? pickTitle(child.workflowKey, child.agent, child.runId),
+          title:
+            existingChild?.title && !isMachineSubagentTitle(existingChild.title)
+              ? existingChild.title
+              : pickTitle(child.workflowKey, child.agent, child.runId),
           description: existingChild?.description ?? null,
           model: existingChild?.model ?? null,
           state: childState,
@@ -1124,16 +1618,30 @@ export class PiSubagentRegistry {
           sessionFile: child.sessionValue ?? existingChild?.sessionFile,
         })
         if (childDiff) diffs.push(childDiff)
+        if (child.runId !== key) {
+          this.aliases.set(
+            piSubagentSessionId(this.parentSessionId, [run.runId, child.runId]),
+            childSessionId,
+          )
+        }
       }
     }
     return diffs
   }
 
-  /** Marks all currently running subagents as cancelled (e.g. when the parent Pi process exits). */
-  settleAllRunning(stopReason: 'cancelled' | 'end_turn' = 'cancelled'): SubagentDiffItem[] {
+  /**
+   * Marks currently running subagents as settled (e.g. cancelled on Pi exit, or `end_turn` for
+   * async-only nodes when the `subagent-async` widget clears).
+   */
+  settleAllRunning(
+    stopReason: 'cancelled' | 'end_turn' = 'cancelled',
+    options?: { asyncOnly?: boolean },
+  ): SubagentDiffItem[] {
+    const asyncOnly = options?.asyncOnly === true
     const diffs: SubagentDiffItem[] = []
     for (const rec of this.nodes.values()) {
       if (!rec.isRunning) continue
+      if (asyncOnly && !rec.isAsync) continue
       const state: SubagentState = { kind: 'idle', stopReason, error: null, tokens: null }
       rec.isRunning = false
       rec.stateKey = stateSignature(state)
@@ -1163,6 +1671,7 @@ export class PiSubagentRegistry {
     model: string | null
     state: SubagentState
     isAsync: boolean
+    seenInSnapshot?: boolean
     agent?: string
     label?: string
     task?: string
@@ -1186,6 +1695,7 @@ export class PiSubagentRegistry {
         stateKey: nextStateKey,
         isRunning: nextIsRunning,
         isAsync: input.isAsync,
+        seenInSnapshot: input.seenInSnapshot === true,
         agent: input.agent,
         label: input.label,
         task: input.task,
@@ -1213,6 +1723,7 @@ export class PiSubagentRegistry {
     if (input.task) prev.task = input.task
     if (input.sessionFile) prev.sessionFile = input.sessionFile
     if (input.isAsync) prev.isAsync = true
+    if (input.seenInSnapshot) prev.seenInSnapshot = true
 
     const titleChanged = prev.title !== input.title
     const descChanged = prev.description !== input.description
@@ -1275,6 +1786,15 @@ export async function scanParentFileForSubagentMeta(
   const snapshot = await readPiSessionEntries(parentFile).catch(() => null)
   if (!snapshot) return { parentEntryIds }
 
+  const cleanTitle = (
+    primary: string | undefined,
+    secondary: string | undefined,
+  ): string | undefined => {
+    if (primary && !isMachineSubagentTitle(primary)) return primary
+    if (secondary && !isMachineSubagentTitle(secondary)) return secondary
+    return undefined
+  }
+
   const callsById = new Map<string, { name: string; args: unknown }>()
   for (const entry of snapshot.entries) {
     parentEntryIds.add(entry.id)
@@ -1300,14 +1820,14 @@ export async function scanParentFileForSubagentMeta(
         if (run.runId !== asyncId) continue
         if (!childId) {
           sessionFile = run.sessionValue ?? sessionFile
-          title = run.label ?? run.agent ?? title
+          title = cleanTitle(run.label, run.agent) ?? title
           model = formatSubagentModel(run.model, run.thinking) ?? model
         } else {
           const child = run.childRuns.find((c) => c.workflowKey === childId || c.runId === childId)
           if (child) {
             childRunId = child.runId
             sessionFile = child.sessionValue ?? sessionFile
-            title = child.workflowKey ?? child.agent ?? title
+            title = cleanTitle(child.workflowKey, child.agent) ?? title
           }
         }
       }
@@ -1325,13 +1845,13 @@ export async function scanParentFileForSubagentMeta(
         if (run.runId !== asyncId && run.workflowRunId !== asyncId) continue
         if (!childId) {
           sessionFile = run.sessionValue ?? sessionFile
-          title = run.label ?? run.agent ?? title
+          title = cleanTitle(run.label, run.agent) ?? title
         } else {
           const child = run.childRuns.find((c) => c.workflowKey === childId || c.runId === childId)
           if (child) {
             childRunId = child.runId
             sessionFile = child.sessionValue ?? sessionFile
-            title = child.workflowKey ?? child.agent ?? title
+            title = cleanTitle(child.workflowKey, child.agent) ?? title
           }
         }
       }
@@ -1376,8 +1896,9 @@ export async function resolveSubagentSessionFile(options: {
   asyncId: string
   childId?: string
   childRunId?: string
+  segments?: readonly string[]
 }): Promise<{ realFile: string; isFork: boolean } | null> {
-  const { parentFile, platform, knownSessionFile, asyncId, childId, childRunId } = options
+  const { parentFile, platform, knownSessionFile, asyncId, childId, childRunId, segments } = options
   const parentBase =
     parentFile && parentFile.endsWith('.jsonl') ? parentFile.slice(0, -'.jsonl'.length) : null
   const roots = [...new Set([...options.trustedRoots, ...(parentBase ? [parentBase] : [])])]
@@ -1392,26 +1913,14 @@ export async function resolveSubagentSessionFile(options: {
     return { realFile: validated.realFile, isFork }
   }
 
-  // 1. Explicit session path recorded by `subagent-notify` or tool details.
-  if (knownSessionFile) {
-    const hit = await check(knownSessionFile)
-    if (hit) return hit
-  }
-
-  if (!parentBase) return null
-
-  const runIds = [
-    ...new Set([childRunId, childId, asyncId].filter((id): id is string => Boolean(id))),
-  ]
-
-  // 2. Fresh subagent deterministic layout: `<parentBase>/<id>/run-0/session.jsonl` (and `run-*`).
-  for (const id of runIds) {
-    const direct = path.join(parentBase, id, 'run-0', 'session.jsonl')
+  const checkRunDir = async (
+    runDir: string,
+  ): Promise<{ realFile: string; isFork: boolean } | null> => {
+    const direct = path.join(runDir, 'run-0', 'session.jsonl')
     const hit = await check(direct)
     if (hit) return hit
 
-    // Check additional `run-*` subdirs or direct `session.jsonl`.
-    const runDir = path.join(parentBase, id)
+    // Check additional `run-*` subdirs or direct `.jsonl` files.
     const dirEntries = await readdir(runDir, { withFileTypes: true }).catch(() => [])
     for (const entry of dirEntries) {
       if (entry.isDirectory() && entry.name.startsWith('run-') && entry.name !== 'run-0') {
@@ -1422,38 +1931,80 @@ export async function resolveSubagentSessionFile(options: {
         if (fileHit) return fileHit
       }
     }
+    return null
   }
 
+  const checkForksDir = async (
+    forksDir: string,
+    ids: readonly string[],
+  ): Promise<{ realFile: string; isFork: boolean } | null> => {
+    for (const id of ids) {
+      for (const file of await listJsonlInDir(path.join(forksDir, id))) {
+        const hit = await check(file)
+        if (hit) return { realFile: hit.realFile, isFork: true }
+      }
+    }
+
+    const forkEntries = await readdir(forksDir, { withFileTypes: true }).catch(() => [])
+    for (const entry of forkEntries) {
+      if (!entry.isDirectory()) continue
+      if (!ids.some((id) => entry.name === id || entry.name.includes(id))) continue
+      for (const file of await listJsonlInDir(path.join(forksDir, entry.name))) {
+        const hit = await check(file)
+        if (hit) return { realFile: hit.realFile, isFork: true }
+      }
+    }
+    return null
+  }
+
+  // 1. Explicit session path recorded by `subagent-notify` or tool details.
+  if (knownSessionFile) {
+    const hit = await check(knownSessionFile)
+    if (hit) return hit
+  }
+
+  if (!parentBase) return null
+
+  // For nested subagents (`childId` set), prioritize nested paths and the child's own run IDs and
+  // never fall back to the outer task's `asyncId` directory, which holds the outer transcript.
   if (childId) {
-    for (const rel of [
-      path.join(parentBase, asyncId, childId, 'run-0', 'session.jsonl'),
-      path.join(parentBase, asyncId, childId, 'session.jsonl'),
-    ]) {
-      const hit = await check(rel)
+    const childIds = [...new Set([childRunId, childId].filter((id): id is string => Boolean(id)))]
+    const nestedDirs = new Set<string>()
+    if (segments && segments.length > 2) {
+      nestedDirs.add(path.join(parentBase, ...segments))
+    }
+    for (const id of childIds) {
+      nestedDirs.add(path.join(parentBase, asyncId, id))
+    }
+
+    // 2a. Nested fresh layout: `<parentBase>/<asyncId>/<childId>/run-0/session.jsonl` (and `run-*`).
+    for (const dir of nestedDirs) {
+      const hit = await checkRunDir(dir)
       if (hit) return hit
     }
+
+    // 2b. Child's own run directory directly under `<parentBase>/<childRunId|childId>/...`.
+    for (const id of childIds) {
+      const hit = await checkRunDir(path.join(parentBase, id))
+      if (hit) return hit
+    }
+
+    // 3. Fork layout matching only the child's own IDs.
+    const nestedForkHit = await checkForksDir(path.join(parentBase, asyncId, 'forks'), childIds)
+    if (nestedForkHit) return nestedForkHit
+    return checkForksDir(path.join(parentBase, 'forks'), childIds)
+  }
+
+  const runIds = [...new Set([childRunId, asyncId].filter((id): id is string => Boolean(id)))]
+
+  // 2. Fresh subagent deterministic layout: `<parentBase>/<id>/run-0/session.jsonl` (and `run-*`).
+  for (const id of runIds) {
+    const hit = await checkRunDir(path.join(parentBase, id))
+    if (hit) return hit
   }
 
   // 3. Fork subagent deterministic layout: `<parentBase>/forks/<runDirName>/*.jsonl`.
-  const forksDir = path.join(parentBase, 'forks')
-  for (const id of runIds) {
-    for (const file of await listJsonlInDir(path.join(forksDir, id))) {
-      const hit = await check(file)
-      if (hit) return { realFile: hit.realFile, isFork: true }
-    }
-  }
-
-  const forkEntries = await readdir(forksDir, { withFileTypes: true }).catch(() => [])
-  for (const entry of forkEntries) {
-    if (!entry.isDirectory()) continue
-    if (!runIds.some((id) => entry.name === id || entry.name.includes(id))) continue
-    for (const file of await listJsonlInDir(path.join(forksDir, entry.name))) {
-      const hit = await check(file)
-      if (hit) return { realFile: hit.realFile, isFork: true }
-    }
-  }
-
-  return null
+  return checkForksDir(path.join(parentBase, 'forks'), runIds)
 }
 
 function isSubagentInstructionEntry(entry: PiEntry): boolean {
@@ -1467,10 +2018,14 @@ function isSubagentInstructionEntry(entry: PiEntry): boolean {
   return text.includes('<subagent_instructions>')
 }
 
+function stripSubagentSessionInfo(entries: readonly PiEntry[]): PiEntry[] {
+  return entries.filter((entry) => entry.type !== 'session_info')
+}
+
 /**
  * Deduplicates the inherited parent-session prefix copied into a `context: "fork"` subagent's
- * `.jsonl` file (which preserves the parent's `entry.id` values to reuse prompt cache), returning
- * only the entries produced for and by the subagent itself.
+ * `.jsonl` file (which preserves the parent's `entry.id` values to reuse prompt cache), strips
+ * internal `session_info` entries, and returns only the entries produced for and by the subagent.
  */
 export function filterForkedSubagentEntries(
   entries: readonly PiEntry[],
@@ -1486,7 +2041,7 @@ export function filterForkedSubagentEntries(
       split++
     }
     if (split > 0) {
-      return { entries: entries.slice(split), skippedParentCount: split }
+      return { entries: stripSubagentSessionInfo(entries.slice(split)), skippedParentCount: split }
     }
   }
 
@@ -1495,11 +2050,14 @@ export function filterForkedSubagentEntries(
   if (isForkHint || entries.some(isSubagentInstructionEntry)) {
     const markerIdx = entries.findIndex(isSubagentInstructionEntry)
     if (markerIdx > 0) {
-      return { entries: entries.slice(markerIdx), skippedParentCount: markerIdx }
+      return {
+        entries: stripSubagentSessionInfo(entries.slice(markerIdx)),
+        skippedParentCount: markerIdx,
+      }
     }
   }
 
-  return { entries: [...entries], skippedParentCount: 0 }
+  return { entries: stripSubagentSessionInfo(entries), skippedParentCount: 0 }
 }
 
 /** Extracts the active branch of a local subagent `.jsonl` and strips any forked parent prefix. */
@@ -1517,6 +2075,21 @@ export function prepareSubagentBranchEntries(
   )
   const model = extractModelFromEntries(own) ?? extractModelFromEntries(branch)
   return { entries: own, skippedParentCount, model }
+}
+
+/**
+ * Summarizes cumulative token/cost usage across a Pi subagent's active branch entries (after fork
+ * prefix deduplication) without building thread entries in memory.
+ */
+export function summarizeSubagentUsage(
+  entries: readonly PiEntry[],
+  fallbackModel?: string | null,
+): SessionUsage | null {
+  const accumulator = new PiStoredUsageAccumulator(fallbackModel)
+  for (const entry of entries) {
+    accumulator.observeEntry(entry)
+  }
+  return accumulator.usage(0)
 }
 
 /** Reads the latest provider/model (and thinking level) declared in a list of Pi entries. */
@@ -1565,6 +2138,23 @@ export function subagentModelPatch(ctx: MapperContext, model: string): MapperOut
   if (!info || info.model === model) return { patches: [], effects: [] }
   return {
     patches: [{ op: 'session.update', changes: { subagent: { ...info, model } } }],
+    effects: [],
+  }
+}
+
+/**
+ * Replaces a previously persisted machine-generated `subagent-<agent>-<uuid>` title with a clean
+ * fallback title from the registry or parent transcript.
+ */
+export function subagentTitleRepairPatch(
+  ctx: MapperContext,
+  fallbackTitle: string | null | undefined,
+): MapperOutput {
+  if (!isMachineSubagentTitle(ctx.thread.session.title)) return { patches: [], effects: [] }
+  const clean = fallbackTitle?.trim()
+  if (!clean || isMachineSubagentTitle(clean)) return { patches: [], effects: [] }
+  return {
+    patches: [{ op: 'session.update', changes: { title: clean } }],
     effects: [],
   }
 }
@@ -1626,6 +2216,107 @@ function upsertEntry(ctx: MapperContext, out: MapperOutput, entry: ThreadEntry):
       })
     }
   }
+}
+
+const WORKFLOW_SUMMARY_HEAD =
+  /^Workflow\b[^\n]*(?:\bchild runs?\b|\bchild run\(s\)|\b(?:completed|failed|stopped|canceled|cancelled|aborted|paused|partial|finished|ended|succeeded)\b)/i
+const WORKFLOW_RETURN_LABEL = /(?:[ \t]+|\n+[ \t]*)Return:\s*(?=[{[])/
+const WORKFLOW_TRAILING_SECTION = /^\s+(?:Emitted|Trace):/i
+
+function fencedJson(value: unknown): string {
+  const body = JSON.stringify(value, null, 2)
+  let fence = '```'
+  for (const [run] of body.matchAll(/`{3,}/g)) {
+    while (run.length >= fence.length) fence += '`'
+  }
+  return `${fence}json\n${body}\n${fence}`
+}
+
+/** Scans from an opening `{` or `[` to the exclusive index past its matching closing token. */
+function scanJsonValueEnd(text: string, start: number): number {
+  const open = text[start]
+  if (open !== '{' && open !== '[') return -1
+  const stack: string[] = []
+  let inString = false
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]!
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '{') {
+      stack.push('}')
+    } else if (ch === '[') {
+      stack.push(']')
+    } else if (ch === '}' || ch === ']') {
+      if (stack.length === 0 || stack.pop() !== ch) return -1
+      if (stack.length === 0) return i + 1
+    }
+  }
+  return -1
+}
+
+/**
+ * Formats raw JSON payloads in `InspectReply.finalOutput` as pretty-printed fenced `json` code
+ * blocks (both standalone JSON objects/arrays and `pi-subagents` workflow `Return: <JSON>`
+ * summaries), falling back to the original LF-normalized text when parsing fails or for ordinary
+ * Markdown.
+ */
+export function formatInspectFinalOutput(raw: string): string {
+  const text = toLf(raw)
+  const trimmed = text.trim()
+  if (trimmed === '') return text
+
+  // 1. Standalone JSON object or array.
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed === 'object' && parsed !== null) {
+        return fencedJson(parsed)
+      }
+    } catch {
+      return text
+    }
+  }
+
+  // 2. `pi-subagents` workflow summary (`Workflow ... Return: <JSON>` + optional `Emitted:` / `Trace:`).
+  if (!WORKFLOW_SUMMARY_HEAD.test(trimmed)) return text
+  const match = WORKFLOW_RETURN_LABEL.exec(trimmed)
+  if (!match || match.index === undefined) return text
+  const prefix = trimmed.slice(0, match.index).trim()
+  if (prefix === '' || prefix.includes('```')) return text
+
+  const jsonStart = match.index + match[0].length
+  const jsonEnd = scanJsonValueEnd(trimmed, jsonStart)
+  if (jsonEnd === -1) return text
+
+  const rest = trimmed.slice(jsonEnd)
+  if (rest.trim() !== '' && !WORKFLOW_TRAILING_SECTION.test(rest)) return text
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed.slice(jsonStart, jsonEnd))
+  } catch {
+    return text
+  }
+  if (typeof parsed !== 'object' || parsed === null) return text
+
+  const parts = [prefix, 'Return:', fencedJson(parsed)]
+  const tail = rest.trim()
+  if (tail !== '') parts.push(tail)
+  return parts.join('\n\n')
 }
 
 /**
@@ -1750,24 +2441,35 @@ export function mapInspectReplyToOutput(
   if (
     reply.finalOutput &&
     reply.finalOutput.trim() !== '' &&
-    reply.finalOutput.trim() !== lastAgentText
+    toLf(reply.finalOutput).trim() !== lastAgentText
   ) {
     upsertEntry(ctx, out, {
       kind: 'agent',
       id: `pi-inspect-final:${subagentId}`,
-      markdown: toLf(reply.finalOutput),
+      markdown: formatInspectFinalOutput(reply.finalOutput),
       attachments: [],
       streaming: false,
     })
   }
 
   if (reply.truncated) {
+    const parts: string[] = []
+    if (reply.truncatedDetails?.messages) {
+      const count = reply.truncatedDetails.messages
+      parts.push(`${count} earlier ${count === 1 ? 'message' : 'messages'} omitted`)
+    }
+    if (reply.truncatedDetails?.task) parts.push('task prompt truncated')
+    if (reply.truncatedDetails?.finalOutput) parts.push('final output truncated')
+    const description =
+      parts.length > 0
+        ? `Earlier subagent output was truncated to stay within the inspect limit (${parts.join(', ')}).`
+        : 'Earlier subagent messages were omitted to stay within the inspect limit.'
     upsertEntry(ctx, out, {
       kind: 'notice',
       id: `pi-inspect-trunc:${subagentId}`,
       severity: 'info',
       title: 'Output truncated',
-      description: 'Earlier subagent messages were omitted to stay within the inspect limit.',
+      description,
     })
   }
 

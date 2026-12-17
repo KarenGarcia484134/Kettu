@@ -8,8 +8,16 @@ import type { McpSpec } from './marketplace'
 import type { PluginLinkDecl, PluginMentionDecl } from './plugin-refs'
 import type { PluginChannelDecl, PluginNoticeKind } from './plugin-channels'
 import { customUrlOrigin, type PluginBotChannelDecl } from './plugin-bot-channels'
+import type { MemoryLayer } from './memory'
+import type { PluginMemoryBackendDecl } from './plugin-memory'
 import type { PluginSyncBackendDecl } from './plugin-sync'
 import type { PluginActionDecl, PluginViewDecl } from './plugin-views'
+export {
+  PLUGIN_LOG_BUFFER_LIMIT,
+  type PluginLogEntry,
+  type PluginLogLevel,
+  type PluginLogSource,
+} from './plugin-host'
 
 export const PLUGIN_NAMESPACE = 'sh.kettu'
 /** The only version of the `sh.kettu` entry this app reads. */
@@ -48,6 +56,45 @@ export const PLUGIN_SETTING_CHARS = 2_048
 export const PLUGIN_SECRET_BYTES = 8_192
 /** The one line of plain text a script may say about itself, such as who it is signed in as. */
 export const PLUGIN_STATUS_CHARS = 120
+/** Maximum raw byte length accepted by zero-permission plugin crypto and encoding primitives. */
+export const PLUGIN_CRYPTO_MAX_BYTES = 1024 * 1024
+
+export interface PluginCryptoSha256Input {
+  data: string
+  encoding?: 'utf8' | 'base64'
+}
+
+export interface PluginCryptoHmacSha256Input {
+  key: string
+  keyEncoding?: 'utf8' | 'base64' | 'hex'
+  data: string
+  dataEncoding?: 'utf8' | 'base64'
+}
+
+export interface PluginCryptoDigestResult {
+  hex: string
+  base64: string
+}
+
+export type PluginBase64EncodeInput =
+  | { data: string; bytes?: undefined; urlSafe?: boolean }
+  | { bytes: number[]; data?: undefined; urlSafe?: boolean }
+
+export interface PluginBase64EncodeResult {
+  base64: string
+  byteLength: number
+}
+
+export interface PluginBase64DecodeInput {
+  data: string
+  output?: 'utf8' | 'bytes'
+}
+
+export interface PluginBase64DecodeResult {
+  text?: string
+  bytes?: number[]
+  byteLength: number
+}
 
 const ITEM_PREFIX = 'plugin:'
 
@@ -516,6 +563,8 @@ export interface PluginContents {
   botChannels?: PluginBotChannelDecl[]
   /** Pluggable E2EE cloud sync storage backend declaration; omitted or null when undeclared. */
   syncBackend?: PluginSyncBackendDecl | null
+  /** Pluggable memory storage backend declaration; omitted or null when undeclared. */
+  memoryBackend?: PluginMemoryBackendDecl | null
   /** Portable hooks in the package, which never run in Kettu. */
   hooks: boolean
   /** What was reported and left out: unknown manifest fields, items that do not read. */
@@ -543,7 +592,15 @@ export interface PluginSkippedSkill {
   from: string
 }
 
-/** A newer version that waits for the user, since it adds a script or asks for more. */
+/** An MCP server added or modified by a held plugin update. */
+export interface PluginHeldServer extends PluginServer {
+  /** Whether this server is newly added or modifies an installed server. */
+  change: 'added' | 'changed'
+  /** Canonical SHA-256 digest of the server definition and bundled executable(s) for approval checks. */
+  digest?: string
+}
+
+/** A newer version that waits for the user, since it adds a script, permissions, MCP servers, or native access. */
 export interface PluginHeldUpdate {
   version: string | null
   /** The commit or listing version that names it. */
@@ -553,6 +610,20 @@ export interface PluginHeldUpdate {
   permissions: string[]
   /** Every permission it declares, the ones the installed version has too; absent from older hosts. */
   declared?: string[]
+  /** MCP servers added or modified compared to the installed version; absent from older hosts. */
+  servers?: PluginHeldServer[]
+  /** Whether the update adds or changes a `native` declaration or bundled native binary; absent from older hosts. */
+  native?: boolean
+  /** Canonical SHA-256 digest of the update's `native` declaration/files for approval checks. */
+  nativeDigest?: string
+  foundAt: number
+}
+
+/** A newer version with unchanged permissions, waiting for manual confirmation when auto-update is off. */
+export interface PluginAvailableUpdate {
+  version: string | null
+  /** The commit or listing version that names it. */
+  revision: string
   foundAt: number
 }
 
@@ -575,6 +646,8 @@ export interface InstalledKettuPlugin {
   /** The version before the last update, which Roll back returns to; null without one. */
   previous: { version: string | null; revision: string | null } | null
   held: PluginHeldUpdate | null
+  /** Newer version with no added script or permissions, waiting for manual update when safe auto-update is off. */
+  availableUpdate?: PluginAvailableUpdate | null
   /** Why the last check for an update failed; null when it did not. */
   updateError: string | null
   /** Its skills left out, since another skill has the name; absent from older hosts. */
@@ -595,6 +668,8 @@ export interface InstalledKettuPlugin {
   status?: string | null
   /** The agents its tools go to; absent from older hosts, which give them to every agent. */
   toolAgents?: 'all' | AgentId[]
+  /** Memory layers currently routed to this plugin's `memoryBackend` (for uninstall impact previews). */
+  activeMemoryLayers?: MemoryLayer[]
 }
 
 /**

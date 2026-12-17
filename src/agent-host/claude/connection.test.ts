@@ -150,7 +150,6 @@ async function setup(
   const spawned: HostedSpawnOptions[] = []
   const children: FakeChild[] = []
   const accounts: AgentAccount[] = []
-  const signInEnds: number[] = []
   const ignored: string[] = []
   const loaded: string[] = []
   const settingsDir = path.join(dir, 'claude-settings')
@@ -159,7 +158,6 @@ async function setup(
     hooks: {
       traffic: () => {},
       account: (account) => accounts.push(account),
-      signInEnds: (at) => signInEnds.push(at),
       ignored: (_id, what) => ignored.push(what),
       log: () => {},
     },
@@ -194,7 +192,6 @@ async function setup(
     spawned,
     children,
     accounts,
-    signInEnds,
     ignored,
     entry,
     init,
@@ -296,6 +293,49 @@ describe('the Claude Agent SDK driver', () => {
     expect(init).toMatchObject({ authMethods: [{ id: 'claude-login', args: [] }] })
   })
 
+  it('resolves Windows CLAUDE_CODE_EXECUTABLE case-insensitively and falls back to bare claude command (#6100)', async () => {
+    const winCli = 'C:\\Users\\alice\\.local\\bin\\claude.exe'
+    const { init: initWin } = await setup(
+      { PATH: 'C:\\Windows\\System32', claude_code_executable: winCli },
+      { env: {} },
+      { platform: 'win32' },
+    )
+    expect(initWin.authMethods).toMatchObject([
+      {
+        id: 'claude-ai-login',
+        type: 'terminal',
+        command: winCli,
+        args: ['auth', 'login', '--claudeai'],
+      },
+      {
+        id: 'console-login',
+        type: 'terminal',
+        command: winCli,
+        args: ['auth', 'login', '--console'],
+      },
+    ])
+
+    const { init: initFallback } = await setup(
+      { PATH: 'C:\\Windows\\System32' },
+      { env: {} },
+      { platform: 'win32' },
+    )
+    expect(initFallback.authMethods).toMatchObject([
+      {
+        id: 'claude-ai-login',
+        type: 'terminal',
+        command: 'claude',
+        args: ['auth', 'login', '--claudeai'],
+      },
+      {
+        id: 'console-login',
+        type: 'terminal',
+        command: 'claude',
+        args: ['auth', 'login', '--console'],
+      },
+    ])
+  })
+
   it('opens a session as a query with the agent environment and Claude Code spawned by the host', async () => {
     const { sdk, connection, spawned } = await setup({
       CLAUDE_CONFIG_DIR: '/home/ada/.claude-work',
@@ -339,6 +379,7 @@ describe('the Claude Agent SDK driver', () => {
       PATH: '/usr/bin',
       CLAUDE_CONFIG_DIR: '/home/ada/.claude-work',
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
     })
     expect(options.env?.CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES).toBeUndefined()
     expect(options.persistSession).toBeUndefined()
@@ -380,6 +421,41 @@ describe('the Claude Agent SDK driver', () => {
     expect(sdk.last.options.permissionMode).toBe('default')
   })
 
+  it('labels every Claude Code process kettu, with its Artifact tools off', async () => {
+    const { sdk, connection } = await setup()
+    await connection.newSession('/repo', {})
+    expect(sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'kettu',
+      CLAUDE_CODE_ARTIFACT: '0',
+    })
+    // Hidden utility sessions are metered as Kettu's too.
+    await connection.newSession('/repo', { hidden: 'titles' })
+    expect(sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBe('kettu')
+  })
+
+  it('replaces a label a parent Claude Code session passed down', async () => {
+    for (const inherited of ['sdk-ts', 'sdk-cli', 'cli', 'claude-desktop', 'claude-vscode']) {
+      const { sdk, connection } = await setup({ CLAUDE_CODE_ENTRYPOINT: inherited })
+      await connection.newSession('/repo', {})
+      expect(sdk.last.options.env?.CLAUDE_CODE_ENTRYPOINT).toBe('kettu')
+    }
+  })
+
+  it("keeps a label and an Artifact choice of the user's own", async () => {
+    const { sdk, connection } = await setup({
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+      CLAUDE_CODE_ARTIFACT: '1',
+    })
+    await connection.newSession('/repo', {})
+    expect(sdk.last.options.env).toMatchObject({
+      CLAUDE_CODE_ENTRYPOINT: 'my-gateway',
+      CLAUDE_CODE_ARTIFACT: '1',
+    })
+    const off = await setup({ CLAUDE_CODE_DISABLE_ARTIFACT: '1' })
+    await off.connection.newSession('/repo', {})
+    expect(off.sdk.last.options.env).not.toHaveProperty('CLAUDE_CODE_ARTIFACT')
+  })
+
   it('starts Claude Code from the CLI the host finds again once the first one is gone', async () => {
     const asked: string[] = []
     const { sdk, connection, spawned } = await setup(
@@ -395,10 +471,12 @@ describe('the Claude Agent SDK driver', () => {
     await connection.newSession('/repo', {})
     expect(asked).toEqual(['/opt/claude/bin/claude'])
     expect(sdk.last.options.pathToClaudeCodeExecutable).toBe('/opt/homebrew/bin/claude')
+    expect(sdk.last.options.env?.CLAUDE_CODE_EXECUTABLE).toBe('/opt/homebrew/bin/claude')
     expect(spawned.at(-1)?.command).toBe('/opt/homebrew/bin/claude')
     // The next start asks about the CLI it now runs.
     await connection.newSession('/repo', {})
     expect(asked).toEqual(['/opt/claude/bin/claude', '/opt/homebrew/bin/claude'])
+    expect(sdk.last.options.env?.CLAUDE_CODE_EXECUTABLE).toBe('/opt/homebrew/bin/claude')
   })
 
   it('fails a start with why when no CLI is found again, before the SDK runs', async () => {
@@ -1433,7 +1511,7 @@ describe('a turn', () => {
     await running
   })
 
-  it("times the main thread's requests, streamed from their first output, whole from sending", async () => {
+  it("times the main thread's requests from when they went out to their message_stop", async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
       target.thread = applyPatches(target.thread, [
@@ -1467,6 +1545,8 @@ describe('a turn', () => {
         parent_tool_use_id: null,
         session_id: query.sessionId,
       } as SdkMessage
+      const system = (fields: Record<string, unknown>) =>
+        ({ type: 'system', session_id: query.sessionId, ...fields }) as SdkMessage
 
       await at(10_000, start('msg_1'))
       await at(
@@ -1478,12 +1558,13 @@ describe('a turn', () => {
         }),
       )
       await at(12_000, ...end(200))
-      // Streamed: from message_start to message_stop, its first token from the turn's start.
+      // From the turn's start to message_stop, the wait for its first token included.
       expect(target.thread.session.speed).toEqual({
-        last: { tokens: 200, ms: 2_000, approx: false, firstTokenMs: 1_000 },
-        recent: [{ rate: 100, approx: false }],
-        turn: { since: 9_000, tokens: 200, ms: 2_000, requests: 1, approx: 0 },
-        session: { tokens: 200, ms: 2_000, requests: 1, approx: 0 },
+        basis: 'overall',
+        last: { tokens: 200, ms: 3_000, approx: false, firstTokenMs: 1_000 },
+        recent: [{ rate: 66.7, approx: false, tokens: 200 }],
+        turn: { since: 9_000, tokens: 200, ms: 3_000, requests: 1, approx: 0 },
+        session: { tokens: 200, ms: 3_000, requests: 1, approx: 0 },
       })
       // The latest request, from when it went out to its end.
       expect(target.thread.session.lastRequest).toEqual({
@@ -1503,12 +1584,12 @@ describe('a turn', () => {
       await at(16_100, ...end(500, child))
       await at(16_500, ...end(300))
       expect(target.thread.session.speed).toMatchObject({
-        last: { tokens: 300, ms: 1_000, approx: false, firstTokenMs: 500 },
+        last: { tokens: 300, ms: 1_500, approx: false, firstTokenMs: 500 },
         recent: [
-          { rate: 100, approx: false },
-          { rate: 300, approx: false },
+          { rate: 66.7, tokens: 200 },
+          { rate: 200, tokens: 300 },
         ],
-        turn: { tokens: 500, ms: 3_000, requests: 2 },
+        turn: { tokens: 500, ms: 4_500, requests: 2 },
       })
 
       // Too few tokens say nothing about speed.
@@ -1516,14 +1597,31 @@ describe('a turn', () => {
       await at(18_000, ...end(40))
       expect(target.thread.session.speed?.session.requests).toBe(2)
 
-      // Sent whole, its message_start already counting all of it: timed from the tool result.
+      // Sent whole through a buffering proxy: still timed from the tool result, like the others.
       await at(20_000, toolResult)
       await at(24_000, start('msg_4', 600))
       await at(24_010, ...end(600))
       expect(target.thread.session.speed).toMatchObject({
-        last: { tokens: 600, ms: 4_010, approx: true, firstTokenMs: null },
-        turn: { tokens: 1_100, ms: 7_010, requests: 3, approx: 1 },
+        last: { tokens: 600, ms: 4_010, approx: false, firstTokenMs: 4_000 },
+        turn: { tokens: 1_100, ms: 8_510, requests: 3, approx: 0 },
       })
+
+      // A process that just started, or a compaction that just ended, starts the next request.
+      await at(30_000, toolResult)
+      await at(36_000, system({ subtype: 'init' }))
+      await at(37_000, start('msg_5'))
+      await at(38_000, ...end(400))
+      expect(target.thread.session.speed?.last).toEqual({
+        tokens: 400,
+        ms: 2_000,
+        approx: false,
+        firstTokenMs: 1_000,
+      })
+      await at(40_000, toolResult)
+      await at(52_000, system({ subtype: 'compact_boundary' }))
+      await at(53_000, start('msg_6'))
+      await at(54_000, ...end(400))
+      expect(target.thread.session.speed?.last).toMatchObject({ ms: 2_000, firstTokenMs: 1_000 })
       query.finish()
       await running
     } finally {
@@ -2108,24 +2206,6 @@ describe('a turn', () => {
       kind: 'agent_error',
       message: 'Credit balance is too low',
     })
-  })
-
-  it("passes on when a turn's result says the sign-in ends", async () => {
-    s.sdk.script = (query) => {
-      query.running()
-      query.finish({ credential_expires_at: '2026-12-02T13:46:01.033Z' })
-    }
-    await s.connection.prompt(sessionId, [{ type: 'text', text: 'Hi' }])
-    expect(s.signInEnds).toEqual([Date.parse('2026-12-02T13:46:01.033Z')])
-    // A result without one, or with one that is not an instant, says nothing of it.
-    for (const result of [{}, { credential_expires_at: 'never' }]) {
-      s.sdk.script = (query) => {
-        query.running()
-        query.finish(result)
-      }
-      await s.connection.prompt(sessionId, [{ type: 'text', text: 'Again' }])
-    }
-    expect(s.signInEnds).toHaveLength(1)
   })
 
   it('steers a running turn, and leaves a message with no turn to Kettu', async () => {
@@ -3247,6 +3327,47 @@ describe('effort at its default', () => {
     })
   })
 
+  it('normalizes model alias fable to listed full model id claude-fable-5-2 on first setConfigOption', async () => {
+    const s = await setup()
+    s.sdk.init = {
+      commands: [],
+      models: [
+        {
+          value: 'default',
+          resolvedModel: 'claude-haiku-5-5',
+          displayName: 'Default (recommended)',
+          description: 'Haiku 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'haiku',
+          resolvedModel: 'claude-haiku-5-5',
+          displayName: 'Haiku 5.5',
+          description: 'Fastest',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'claude-fable-5-2',
+          displayName: 'Fable 5.2',
+          description: 'Strongest',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+      ],
+    }
+    const opened = await s.connection.newSession('/repo')
+    const config = await s.connection.setConfigOption(opened.sessionId, 'model', 'fable')
+    const modelOpt = config.find((o) => o.id === 'model')
+    expect(modelOpt?.value).toBe('claude-fable-5-2')
+    expect(modelOpt?.choices?.find((c) => c.value === 'claude-fable-5-2')?.name).toBe('Fable 5.2')
+    expect(modelOpt?.choices?.some((c) => c.value === 'fable')).toBe(false)
+    expect(s.sdk.last.calls.find((call) => call.method === 'setModel')?.args).toEqual([
+      'claude-fable-5-2',
+    ])
+  })
+
   it('honors explicit SDK supportedEffortLevels and supportsEffort: false over fallback', async () => {
     const s = await setup()
     s.sdk.init = {
@@ -4043,6 +4164,142 @@ describe('sessions', () => {
         { messageId: 'acp-8', text: 'Other', occurrence: 1 },
       ),
     ).rejects.toBeInstanceOf(AgentRequestError)
+  })
+
+  it('locates pre-compaction assistant messages from the on-disk transcript after multiple auto-compactions', async () => {
+    const config = await mkdtemp(path.join(os.tmpdir(), 'kettu-claude-fork-compact-'))
+    dirs.push(config)
+    const s = await setup({ CLAUDE_CONFIG_DIR: config })
+    const folder = path.join(config, 'projects', '-repo')
+    await mkdir(folder, { recursive: true })
+    const lines = (records: unknown[]) => records.map((r) => JSON.stringify(r)).join('\n')
+
+    await writeFile(
+      path.join(folder, 'compacted.jsonl'),
+      lines([
+        {
+          type: 'user',
+          uuid: 'u1',
+          parentUuid: null,
+          message: { role: 'user', content: [{ type: 'text', text: 'Turn 1' }] },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1-think',
+          parentUuid: 'u1',
+          message: { id: 'msg_pre_1', content: [{ type: 'thinking', thinking: 'step' }] },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1-text',
+          parentUuid: 'a1-think',
+          message: { id: 'msg_pre_1', content: [{ type: 'text', text: 'Done.' }] },
+        },
+        {
+          type: 'system',
+          subtype: 'compact_boundary',
+          uuid: 'cb1',
+          parentUuid: null,
+          logicalParentUuid: 'a1-text',
+        },
+        {
+          type: 'user',
+          uuid: 'cs1',
+          parentUuid: 'cb1',
+          isCompactSummary: true,
+          message: {
+            role: 'user',
+            content: 'This session is being continued from a previous conversation.',
+          },
+        },
+        {
+          type: 'user',
+          uuid: 'u2',
+          parentUuid: 'cs1',
+          message: { role: 'user', content: [{ type: 'text', text: 'Turn 2' }] },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a2',
+          parentUuid: 'u2',
+          message: { id: 'msg_pre_2', content: [{ type: 'text', text: 'Middle' }] },
+        },
+        // Second auto-compaction without logicalParentUuid breaks the immediate parent chain.
+        {
+          type: 'system',
+          subtype: 'compact_boundary',
+          uuid: 'cb2',
+          parentUuid: null,
+        },
+        {
+          type: 'user',
+          uuid: 'cs2',
+          parentUuid: 'cb2',
+          isCompactSummary: true,
+          message: {
+            role: 'user',
+            content: 'This session is being continued from a previous conversation.',
+          },
+        },
+        {
+          type: 'user',
+          uuid: 'u3',
+          parentUuid: 'cs2',
+          message: { role: 'user', content: [{ type: 'text', text: 'Turn 3' }] },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a3',
+          parentUuid: 'u3',
+          message: { id: 'msg_post_3', content: [{ type: 'text', text: 'Done.' }] },
+        },
+      ]),
+    )
+
+    // SDK getSessionMessages only returns post-compaction messages after the latest boundary.
+    s.sdk.history.set('compacted', [
+      {
+        type: 'assistant',
+        uuid: 'a3',
+        session_id: 'compacted',
+        parent_tool_use_id: null,
+        message: { id: 'msg_post_3', content: [{ type: 'text', text: 'Done.' }] },
+      },
+    ])
+
+    await s.connection.forkSession(
+      'compacted',
+      '/repo',
+      {},
+      { messageId: 'msg_pre_1', text: 'Done.', occurrence: 1 },
+    )
+    expect(s.sdk.calls.filter((call) => call.method === 'forkSession').at(-1)?.args).toEqual([
+      'compacted',
+      { dir: '/repo', upToMessageId: 'a1-text' },
+    ])
+
+    await s.connection.forkSession(
+      'compacted',
+      '/repo',
+      {},
+      { messageId: 'msg_pre_2', text: 'Middle', occurrence: 1 },
+    )
+    expect(s.sdk.calls.filter((call) => call.method === 'forkSession').at(-1)?.args).toEqual([
+      'compacted',
+      { dir: '/repo', upToMessageId: 'a2' },
+    ])
+
+    // Text + occurrence fallback resolves the pre-compaction first occurrence rather than a3.
+    await s.connection.forkSession(
+      'compacted',
+      '/repo',
+      {},
+      { messageId: 'acp-legacy', text: 'Done.', occurrence: 1 },
+    )
+    expect(s.sdk.calls.filter((call) => call.method === 'forkSession').at(-1)?.args).toEqual([
+      'compacted',
+      { dir: '/repo', upToMessageId: 'a1-text' },
+    ])
   })
 
   it('opens a hidden titles session in bare mode without tools, MCP, plugins, or hooks, and removes it', async () => {
@@ -5074,6 +5331,97 @@ describe('subagents', () => {
     await turn
   })
 
+  it('routes a subagent AskUserQuestion result back to the subagent so its row completes', async () => {
+    const s = await setup()
+    const parent = new Target()
+    const child = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, parent)
+    s.sdk.script = (q) => {
+      q.running()
+      q.emit({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'task-1',
+        tool_use_id: 'toolu_a',
+        description: 'Investigate',
+        subagent_type: 'Explore',
+        task_type: 'local_agent',
+        session_id: q.sessionId,
+      } as SdkMessage)
+    }
+    const turn = s.connection.prompt(sessionId, [{ type: 'text', text: 'go' }])
+    await settle()
+    s.connection.register('task-1', child)
+    const questionInput = {
+      questions: [
+        {
+          question: 'Output format?',
+          header: 'Format',
+          multiSelect: false,
+          options: [
+            { label: 'JSON', description: 'Machine readable' },
+            { label: 'Text', description: 'Human readable' },
+          ],
+        },
+      ],
+    }
+    const asking = s.sdk.last.options.canUseTool!('AskUserQuestion', questionInput, {
+      signal: new AbortController().signal,
+      toolUseID: 'toolu_q',
+      agentID: 'task-1',
+    })
+    await settle()
+    expect(parent.asked).toEqual([])
+    expect(parent.entry('t:toolu_q')).toBeUndefined()
+    expect(child.asked).toHaveLength(1)
+    child.asked[0]!.answer({ answers: [{ question: 0, choices: [0] }] })
+    await expect(asking).resolves.toEqual({
+      behavior: 'allow',
+      updatedInput: { ...questionInput, answers: { 'Output format?': 'JSON' } },
+      toolUseID: 'toolu_q',
+    })
+    expect(child.entry('t:toolu_q')).toMatchObject({ status: 'in_progress' })
+
+    // Deliver the tool result and end the subagent; completion must land on the child row.
+    s.sdk.last.emit(
+      {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_q', content: 'JSON' }],
+        },
+        parent_tool_use_id: 'toolu_a',
+        agent_id: 'task-1',
+        session_id: s.sdk.last.sessionId,
+      } as SdkMessage,
+      {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'task-1',
+        tool_use_id: 'toolu_a',
+        status: 'completed',
+        summary: 'Done',
+        output_file: '',
+        session_id: s.sdk.last.sessionId,
+      } as SdkMessage,
+    )
+    await settle()
+    expect(parent.entry('t:toolu_q')).toBeUndefined()
+    expect(parent.effects.filter((effect) => effect.kind === 'tool')).toEqual([])
+    expect(child.entry('t:toolu_q')).toMatchObject({ status: 'completed' })
+    expect(child.effects).toContainEqual(
+      expect.objectContaining({
+        kind: 'tool',
+        phase: 'ended',
+        toolCallId: 'toolu_q',
+        entryId: 't:toolu_q',
+      }),
+    )
+    s.sdk.last.finish()
+    await turn
+  })
+
   it('ends the subagents a stopped query leaves running', async () => {
     const s = await setup()
     const parent = new Target()
@@ -5542,6 +5890,95 @@ describe('background tasks', () => {
     await turn
   })
 
+  it('corrects a list-inferred completed status when a late failure or stop report arrives', async () => {
+    const { target, query, turn } = await open()
+    query.emit(
+      system(query, {
+        subtype: 'background_tasks_changed',
+        tasks: [
+          { task_id: 'b-fail', task_type: 'local_bash', description: 'Run build' },
+          { task_id: 'b-stop', task_type: 'local_bash', description: 'Watch logs' },
+          { task_id: 'b-kill', task_type: 'local_bash', description: 'Dev server' },
+        ],
+      }),
+    )
+    await settle()
+    const started = lists(target).at(-1)![2]!.startedAt
+    const runsBeforeEnd = runs(target).length
+
+    // All three disappear from the live list before their explicit terminal reports arrive.
+    query.emit(system(query, { subtype: 'background_tasks_changed', tasks: [] }))
+    await settle()
+    expect(lists(target).at(-1)).toMatchObject([
+      { id: 'b-fail', status: 'completed', summary: null },
+      { id: 'b-stop', status: 'completed', summary: null },
+      { id: 'b-kill', status: 'completed', summary: null },
+    ])
+    expect(runs(target).slice(runsBeforeEnd)).toEqual([{ running: false, listed: true }])
+
+    // Late explicit reports correct inferred statuses and timing without duplicating task-end work.
+    query.emit(
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-fail',
+        status: 'failed',
+        summary: 'Build failed (exit code 1)',
+        output_file: '',
+      }),
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-stop',
+        status: 'stopped',
+        summary: 'Stopped by user',
+        output_file: '',
+      }),
+      system(query, {
+        subtype: 'task_updated',
+        task_id: 'b-kill',
+        patch: { status: 'killed', end_time: started + 4_000 },
+      }),
+    )
+    await settle()
+    expect(lists(target).at(-1)).toMatchObject([
+      { id: 'b-fail', status: 'failed', summary: 'Build failed (exit code 1)' },
+      { id: 'b-stop', status: 'stopped', summary: 'Stopped by user' },
+      { id: 'b-kill', status: 'stopped', endedAt: started + 4_000, summary: null },
+    ])
+    expect(runs(target).slice(runsBeforeEnd)).toEqual([{ running: false, listed: true }])
+
+    // A follow-up notification adds summary to b-kill, while conflicting reports cannot clobber
+    // an already explicit terminal status.
+    query.emit(
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-kill',
+        status: 'completed',
+        summary: 'Process terminated',
+        output_file: '',
+      }),
+      system(query, {
+        subtype: 'task_notification',
+        task_id: 'b-fail',
+        status: 'completed',
+        summary: 'Ignored late status',
+        output_file: '',
+      }),
+    )
+    await settle()
+    expect(lists(target).at(-1)).toMatchObject([
+      { id: 'b-fail', status: 'failed', summary: 'Build failed (exit code 1)' },
+      { id: 'b-stop', status: 'stopped', summary: 'Stopped by user' },
+      {
+        id: 'b-kill',
+        status: 'stopped',
+        endedAt: started + 4_000,
+        summary: 'Process terminated',
+      },
+    ])
+    query.finish()
+    await turn
+  })
+
   it('keeps every running task and the latest twenty that ended', async () => {
     const { target, query, turn } = await open()
     const tasks = Array.from({ length: 25 }, (_, i) => ({
@@ -5964,6 +6401,111 @@ describe('background tasks', () => {
     query.finish()
     await turn
     expect(worked(target)).toBe(true)
+  })
+
+  it('registers fallback background work when a streamed preview completes with run_in_background', async () => {
+    const { target, query, turn } = await open()
+    query.emit(
+      stream(query, { type: 'message_start', message: { id: 'msg_stream_bg' } }),
+      stream(query, {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_stream_bg', name: 'Bash', input: {} },
+      }),
+    )
+    await settle()
+    expect(worked(target)).toBe(false)
+    expect(target.entries()).toMatchObject([
+      { kind: 'tool', id: 't:toolu_stream_bg', title: 'Terminal', status: 'pending' },
+    ])
+
+    query.emit(
+      assistant(query, 'msg_stream_bg', [
+        {
+          type: 'tool_use',
+          id: 'toolu_stream_bg',
+          name: 'Bash',
+          input: { command: 'sleep 60', run_in_background: true },
+        },
+      ]),
+      toolResult(query, 'toolu_stream_bg', 'Command running in background with ID: bg-1.'),
+    )
+    await settle()
+    expect(target.entries()).toMatchObject([
+      { kind: 'tool', id: 't:toolu_stream_bg', title: 'sleep 60', status: 'completed' },
+    ])
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toHaveLength(1)
+    query.finish()
+    await turn
+    expect(worked(target)).toBe(true)
+  })
+
+  it('rolls back a refused streamed background command and keeps registration idempotent across permission checks', async () => {
+    const { s, target, query, turn } = await open()
+    query.emit(
+      stream(query, { type: 'message_start', message: { id: 'msg_stream_deny' } }),
+      stream(query, {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_stream_deny', name: 'Bash', input: {} },
+      }),
+      assistant(query, 'msg_stream_deny', [
+        {
+          type: 'tool_use',
+          id: 'toolu_stream_deny',
+          name: 'Bash',
+          input: { command: 'sleep 60', run_in_background: true },
+        },
+      ]),
+    )
+    await settle()
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toHaveLength(1)
+
+    const asking = s.sdk.last.options.canUseTool!(
+      'Bash',
+      { command: 'sleep 60', run_in_background: true },
+      { signal: new AbortController().signal, toolUseID: 'toolu_stream_deny' },
+    )
+    await settle()
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toHaveLength(1)
+    target.asked[0]!.answer({ optionId: 'reject-once' })
+    await expect(asking).resolves.toMatchObject({ behavior: 'deny' })
+
+    query.emit(
+      toolResult(query, 'toolu_stream_deny', 'Permission to use Bash has been denied.', true),
+    )
+    await settle()
+    expect(worked(target)).toBe(false)
+    query.finish()
+    await turn
+    expect(worked(target)).toBe(false)
+  })
+
+  it('skips fallback background registration for streamed previews once native task lists are active', async () => {
+    const { target, query, turn } = await open()
+    query.emit(
+      system(query, { subtype: 'background_tasks_changed', tasks: [] }),
+      stream(query, { type: 'message_start', message: { id: 'msg_stream_listed' } }),
+      stream(query, {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_stream_listed', name: 'Bash', input: {} },
+      }),
+      assistant(query, 'msg_stream_listed', [
+        {
+          type: 'tool_use',
+          id: 'toolu_stream_listed',
+          name: 'Bash',
+          input: { command: 'sleep 60', run_in_background: true },
+        },
+      ]),
+    )
+    await settle()
+    expect(target.effects.filter((effect) => effect.kind === 'background')).toEqual([])
+    expect(worked(target)).toBe(false)
+    query.finish()
+    await turn
+    expect(worked(target)).toBe(false)
   })
 
   it('reads the scheduled jobs that will wake the session from its Stop hook', async () => {
@@ -6417,5 +6959,88 @@ describe('the connection', () => {
       label: 'Custom model gateway',
       email: null,
     })
+  })
+
+  it('serializes process.env.CLAUDE_CONFIG_DIR across concurrent ClaudeConnection instances (#6475)', async () => {
+    const original = process.env.CLAUDE_CONFIG_DIR
+    const dirA = '/tmp/claude-account-a'
+    const dirB = '/tmp/claude-account-b'
+    const sA = await setup({ CLAUDE_CONFIG_DIR: dirA })
+    const sB = await setup({ CLAUDE_CONFIG_DIR: dirB })
+    const sDefault = await setup({})
+
+    let releaseA!: () => void
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve
+    })
+    let releaseB!: () => void
+    const gateB = new Promise<void>((resolve) => {
+      releaseB = resolve
+    })
+
+    const timeline: string[] = []
+    const observed: Record<string, (string | undefined)[]> = { A: [], B: [], default: [] }
+
+    sA.sdk.listSessions = async () => {
+      timeline.push('A:start')
+      observed.A!.push(process.env.CLAUDE_CONFIG_DIR)
+      await gateA
+      observed.A!.push(process.env.CLAUDE_CONFIG_DIR)
+      timeline.push('A:end')
+      return []
+    }
+    sB.sdk.listSessions = async () => {
+      timeline.push('B:start')
+      observed.B!.push(process.env.CLAUDE_CONFIG_DIR)
+      await gateB
+      observed.B!.push(process.env.CLAUDE_CONFIG_DIR)
+      timeline.push('B:end')
+      throw new Error('simulated sdk failure')
+    }
+    sDefault.sdk.listSessions = async () => {
+      timeline.push('default:start')
+      observed.default!.push(process.env.CLAUDE_CONFIG_DIR)
+      timeline.push('default:end')
+      return []
+    }
+
+    delete process.env.CLAUDE_CONFIG_DIR
+    try {
+      const pA = sA.connection.listSessions('/repo', null)
+      const pB = sB.connection.listSessions('/repo', null)
+      const pDefault = sDefault.connection.listSessions('/repo', null)
+
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(timeline).toEqual(['A:start'])
+      expect(process.env.CLAUDE_CONFIG_DIR).toBe(dirA)
+
+      releaseA()
+      await pA
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(timeline).toEqual(['A:start', 'A:end', 'B:start'])
+      expect(process.env.CLAUDE_CONFIG_DIR).toBe(dirB)
+
+      releaseB()
+      await expect(pB).rejects.toThrow('simulated sdk failure')
+      await pDefault
+
+      expect(timeline).toEqual([
+        'A:start',
+        'A:end',
+        'B:start',
+        'B:end',
+        'default:start',
+        'default:end',
+      ])
+      expect(observed.A).toEqual([dirA, dirA])
+      expect(observed.B).toEqual([dirB, dirB])
+      expect(observed.default).toEqual([undefined])
+      expect(process.env.CLAUDE_CONFIG_DIR).toBeUndefined()
+    } finally {
+      if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = original
+    }
   })
 })

@@ -1,17 +1,32 @@
 // Security and protocol boundary tests for Antigravity usage error classification and Google
 // account verification link extraction from `agy` output and CLI logs.
 
-import { mkdir, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, utimes, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { antigravityUsageProbeHome, writeAgyTokenFile } from './antigravity-token'
+import {
+  AGY_FILE_TOKEN_ENV,
+  antigravityTokenFile,
+  antigravityUsageProbeHome,
+  writeAgyTokenFile,
+} from './antigravity-token'
 import type { ProgramRun } from './adapter-install'
 import {
   AntigravityLimitsError,
   antigravityLimitsErrorAction,
   parseAgyAccountVerification,
   readAntigravityUsage,
+  withForcedFileTokenEnv,
 } from './antigravity-usage'
+import {
+  antigravityLimitsExpectMultipleModels,
+  antigravityQuotaGroupKey,
+  antigravityQuotaGroupsChanged,
+  antigravityQuotaGroupsShrank,
+  antigravityQuotaSignature,
+  parseAntigravityAcpResetTime,
+  parseAntigravityAcpUsage,
+} from './vendor-usage/antigravity'
 import { AgentRequestError } from './connection'
 import { TextRing } from './ring'
 import { tempFolder } from './testing/temp'
@@ -285,5 +300,473 @@ describe('readAntigravityUsage account verification classification', () => {
 
     expect(caught).toBeInstanceOf(Error)
     expect(antigravityLimitsErrorAction(caught)).toBeNull()
+  })
+})
+
+describe('readAntigravityUsage isolated probe home environment and token write-back', () => {
+  const VALID_USAGE_JSON = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              {
+                id: 'gemini-5h',
+                window: '5h',
+                remaining_fraction: 0.75,
+                reset_time: '2099-01-01T05:00:00Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  })
+
+  it('forces AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 in probeEnv, cleans probe token, and writes back refreshed token', async () => {
+    const home = await tempFolder('kettu-agy-probe-env-')
+    const initialToken = makeStoredToken()
+    const refreshedToken = JSON.stringify({
+      token: {
+        access_token: 'ya29.refreshed-access',
+        refresh_token: '1//refreshed-refresh',
+        expiry: '2099-06-01T00:00:00Z',
+      },
+      auth_method: 'oauth-personal',
+      id_token_email: 'user@example.com',
+    })
+    await writeAgyTokenFile(home, initialToken, 'darwin')
+    const probeHome = antigravityUsageProbeHome(home, 'darwin')
+    const probeTokenPath = antigravityTokenFile(probeHome, 'darwin')
+    // Pre-create a stale conversations/ directory inside probeHome to verify it gets cleaned.
+    const staleConvDir = path.join(probeHome, '.gemini', 'antigravity-cli', 'conversations')
+    await mkdir(staleConvDir, { recursive: true })
+    await writeFile(path.join(staleConvDir, 'stale.db'), 'stale', 'utf8')
+
+    let seenEnv: Record<string, string | undefined> | undefined
+    const usage = await readAntigravityUsage(
+      {
+        name: 'Google Antigravity',
+        program: '/usr/local/bin/agy',
+        args: [],
+        // Default account launch env strips AGY_CLI_FORCE_FILE_TOKEN_STORAGE.
+        env: { HOME: home },
+        cwd: home,
+        platform: 'darwin',
+        timeoutMs: 5_000,
+        version: '1.5.28',
+        isolatedTokenHome: home,
+        run: async (options) => {
+          seenEnv = options.env
+          // Confirm probeHome received the copied token and removed stale conversations/.
+          expect(await readFile(probeTokenPath, 'utf8')).toBe(initialToken)
+          await expect(readFile(path.join(staleConvDir, 'stale.db'), 'utf8')).rejects.toThrow()
+          // Simulate `agy` refreshing the OAuth token inside probeHome.
+          await writeFile(probeTokenPath, refreshedToken, 'utf8')
+          return makeProgramRun(VALID_USAGE_JSON, VALID_USAGE_JSON, 0)
+        },
+      },
+      Date.now(),
+    )
+
+    expect(usage.limits).toHaveLength(1)
+    expect(seenEnv?.HOME).toBe(probeHome)
+    expect(seenEnv?.[AGY_FILE_TOKEN_ENV]).toBe('1')
+    // Probe copy is always removed; source token gets the atomic refresh write-back.
+    await expect(readFile(probeTokenPath, 'utf8')).rejects.toThrow()
+    expect(await readFile(antigravityTokenFile(home, 'darwin'), 'utf8')).toBe(refreshedToken)
+  })
+
+  it('deduplicates Windows case-insensitive AGY_CLI_FORCE_FILE_TOKEN_STORAGE in probeEnv', () => {
+    const winEnv = withForcedFileTokenEnv(
+      {
+        USERPROFILE: 'C:\\Users\\demo',
+        agy_cli_force_file_token_storage: '0',
+        Agy_Cli_Force_File_Token_Storage: 'false',
+      },
+      'win32',
+    )
+    expect(winEnv[AGY_FILE_TOKEN_ENV]).toBe('1')
+    expect(winEnv.agy_cli_force_file_token_storage).toBeUndefined()
+    expect(winEnv.Agy_Cli_Force_File_Token_Storage).toBeUndefined()
+    expect(winEnv.USERPROFILE).toBe('C:\\Users\\demo')
+  })
+
+  it('skips clobbering externally replaced source tokens during isolated probe write-back', async () => {
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const home = await tempFolder('kettu-agy-probe-race-')
+    const initialToken = makeStoredToken()
+    const externalToken = JSON.stringify({
+      token: {
+        access_token: 'ya29.external-switch',
+        refresh_token: '1//external-switch',
+        expiry: '2099-07-01T00:00:00Z',
+      },
+      auth_method: 'oauth-personal',
+      id_token_email: 'other@example.com',
+    })
+    const probeRefreshed = JSON.stringify({
+      token: {
+        access_token: 'ya29.stale-probe-refresh',
+        refresh_token: '1//stale-probe-refresh',
+        expiry: '2099-06-01T00:00:00Z',
+      },
+      auth_method: 'oauth-personal',
+      id_token_email: 'user@example.com',
+    })
+    await writeAgyTokenFile(home, initialToken, platform)
+    const probeHome = antigravityUsageProbeHome(home, platform)
+    const probeTokenPath = antigravityTokenFile(probeHome, platform)
+    const homeEnvKey = platform === 'win32' ? 'USERPROFILE' : 'HOME'
+
+    let seenEnv: Record<string, string | undefined> | undefined
+    await readAntigravityUsage(
+      {
+        name: 'Google Antigravity',
+        program: '/usr/local/bin/agy',
+        args: [],
+        env: { [homeEnvKey]: home },
+        cwd: home,
+        platform,
+        timeoutMs: 5_000,
+        version: '1.5.28',
+        isolatedTokenHome: home,
+        run: async (options) => {
+          seenEnv = options.env
+          await writeFile(probeTokenPath, probeRefreshed, 'utf8')
+          // External sign-in replaces source token while `agy usage --json` is in flight.
+          await writeAgyTokenFile(home, externalToken, platform)
+          return makeProgramRun(VALID_USAGE_JSON, VALID_USAGE_JSON, 0)
+        },
+      },
+      Date.now(),
+    )
+
+    expect(seenEnv?.[homeEnvKey]).toBe(probeHome)
+    expect(seenEnv?.[AGY_FILE_TOKEN_ENV]).toBe('1')
+    expect(await readFile(antigravityTokenFile(home, platform), 'utf8')).toBe(externalToken)
+  })
+})
+
+describe('parseAntigravityAcpUsage', () => {
+  it('parses agy 1.5.31 ACP /usage markdown with session context, tokens, and quota groups', () => {
+    const now = Date.UTC(2026, 11, 15, 16, 40, 0)
+    const markdown = [
+      '### Session',
+      '- Context: 9,676 / 1,048,576 tokens (1%)',
+      '- Total tokens: 9,676 (input: 9,646, output: 30, incl. 28 thinking)',
+      '',
+      '### Quota',
+      '- **Gemini Models**',
+      '  - Weekly Limit Remaining: 99% (resets 2026-12-22 08:22 PST)',
+      '  - Five Hour Limit Remaining: 96% (resets 2026-12-15 13:22 PST)',
+      '- **Claude and GPT models**',
+      '  - Weekly Limit Remaining: 100%',
+      '  - Five Hour Limit Remaining: Quota exhausted (resets 2026-12-15 21:00 UTC)',
+    ].join('\n')
+
+    const existing = [
+      {
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 1,
+        resetsAt: Date.UTC(2026, 11, 22, 16, 22, 4),
+        state: 'ok' as const,
+        observedAt: now - 60_000,
+        models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+      },
+    ]
+
+    const parsed = parseAntigravityAcpUsage(markdown, now, existing)
+    expect(parsed).not.toBeNull()
+    expect(parsed?.context).toEqual({ used: 9676, size: 1048576 })
+    expect(parsed?.totalTokens).toBe(9676)
+    expect(parsed?.usage.limits).toEqual([
+      {
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 1,
+        // Preserves cached second precision when minute matches.
+        resetsAt: Date.UTC(2026, 11, 22, 16, 22, 4),
+        state: 'ok',
+        observedAt: now,
+        models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+      },
+      {
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 4,
+        resetsAt: Date.UTC(2026, 11, 15, 21, 22, 0),
+        state: 'ok',
+        observedAt: now,
+      },
+      {
+        window: 'seven_day_claude_and_gpt_models',
+        label: 'Weekly · Claude and GPT models',
+        usedPercent: 0,
+        resetsAt: null,
+        state: 'ok',
+        observedAt: now,
+      },
+      {
+        window: 'five_hour_claude_and_gpt_models',
+        label: '5-hour · Claude and GPT models',
+        usedPercent: 100,
+        resetsAt: Date.UTC(2026, 11, 15, 21, 0, 0),
+        state: 'reached',
+        observedAt: now,
+      },
+    ])
+  })
+
+  it('skips unavailable quota rows and ignores non-usage markdown replies', () => {
+    const now = Date.UTC(2026, 11, 15, 16, 40, 0)
+    const unavailable = [
+      '### Quota',
+      '- **Gemini Models**',
+      '  - Weekly Limit Remaining: Quota info unavailable',
+      '  - Five Hour Limit Remaining: 80% (resets 2026-12-15 22:00 GMT+8)',
+    ].join('\n')
+
+    const parsed = parseAntigravityAcpUsage(unavailable, now)
+    expect(parsed?.usage.limits).toHaveLength(1)
+    expect(parsed?.usage.limits[0]).toMatchObject({
+      window: 'five_hour_gemini_models',
+      usedPercent: 20,
+      resetsAt: Date.UTC(2026, 11, 15, 14, 0, 0),
+    })
+
+    expect(parseAntigravityAcpUsage('Here is a normal answer.', now)).toBeNull()
+    expect(parseAntigravityAcpResetTime('2026-12-22T16:22:04Z')).toBe(
+      Date.UTC(2026, 11, 22, 16, 22, 4),
+    )
+  })
+
+  it('disambiguates CST and other ambiguous abbreviations against the host IANA time zone (#6420)', () => {
+    // Asia/Shanghai, Asia/Taipei, Asia/Macau, and PRC return ICU en-US short name "GMT+8", yet
+    // Go/POSIX `agy` prints "CST" for UTC+8.
+    for (const tz of [
+      'Asia/Shanghai',
+      'Asia/Taipei',
+      'Asia/Macau',
+      'Asia/Chongqing',
+      'Asia/Harbin',
+      'PRC',
+      'ROC',
+    ]) {
+      expect(parseAntigravityAcpResetTime('2026-12-16 18:51 CST', { timeZone: tz })).toBe(
+        Date.UTC(2026, 11, 16, 10, 51, 0),
+      )
+    }
+
+    // North American Central Time resolves CST as UTC-6, and EST hosts do not misclaim CST as Cuba.
+    expect(
+      parseAntigravityAcpResetTime('2026-12-16 18:51 CST', { timeZone: 'America/Chicago' }),
+    ).toBe(Date.UTC(2026, 11, 17, 0, 51, 0))
+    expect(
+      parseAntigravityAcpResetTime('2026-12-16 18:51 CST', { timeZone: 'America/New_York' }),
+    ).toBe(Date.UTC(2026, 11, 17, 0, 51, 0))
+    expect(parseAntigravityAcpResetTime('2026-12-16 18:51 CST', { timeZone: 'UTC' })).toBe(
+      Date.UTC(2026, 11, 17, 0, 51, 0),
+    )
+    // Cuba uses UTC-5 for CST and UTC-4 for CDT.
+    expect(
+      parseAntigravityAcpResetTime('2026-12-16 18:51 CST', { timeZone: 'America/Havana' }),
+    ).toBe(Date.UTC(2026, 11, 16, 23, 51, 0))
+    expect(
+      parseAntigravityAcpResetTime('2026-07-16 18:51 CDT', { timeZone: 'America/Havana' }),
+    ).toBe(Date.UTC(2026, 6, 16, 22, 51, 0))
+
+    // Other ambiguous abbreviations whose ICU short name is GMT+/-X.
+    expect(parseAntigravityAcpResetTime('2026-12-16 18:51 IST', { timeZone: 'Asia/Kolkata' })).toBe(
+      Date.UTC(2026, 11, 16, 13, 21, 0),
+    )
+    expect(
+      parseAntigravityAcpResetTime('2026-12-16 18:51 IST', { timeZone: 'Asia/Jerusalem' }),
+    ).toBe(Date.UTC(2026, 11, 16, 16, 51, 0))
+    expect(
+      parseAntigravityAcpResetTime('2026-07-16 18:51 IST', { timeZone: 'Europe/Dublin' }),
+    ).toBe(Date.UTC(2026, 6, 16, 17, 51, 0))
+    expect(parseAntigravityAcpResetTime('2026-12-16 18:51 BST', { timeZone: 'Asia/Dhaka' })).toBe(
+      Date.UTC(2026, 11, 16, 12, 51, 0),
+    )
+    expect(
+      parseAntigravityAcpResetTime('2026-07-16 18:51 BST', { timeZone: 'Europe/London' }),
+    ).toBe(Date.UTC(2026, 6, 16, 17, 51, 0))
+    expect(parseAntigravityAcpResetTime('2026-12-16 18:51 AST', { timeZone: 'Asia/Riyadh' })).toBe(
+      Date.UTC(2026, 11, 16, 15, 51, 0),
+    )
+    // Manila uses PST for UTC+8, whereas Shanghai must keep North American PST as UTC-8.
+    expect(parseAntigravityAcpResetTime('2026-12-16 18:51 PST', { timeZone: 'Asia/Manila' })).toBe(
+      Date.UTC(2026, 11, 16, 10, 51, 0),
+    )
+    expect(
+      parseAntigravityAcpResetTime('2026-12-16 08:22 PST', { timeZone: 'Asia/Shanghai' }),
+    ).toBe(Date.UTC(2026, 11, 16, 16, 22, 0))
+    // Generic UTC+8 zones (e.g. Etc/GMT-8) also match CST's valid offset list.
+    expect(parseAntigravityAcpResetTime('2026-12-16 18:51 CST', { timeZone: 'Etc/GMT-8' })).toBe(
+      Date.UTC(2026, 11, 16, 10, 51, 0),
+    )
+  })
+
+  it('preserves accurate agy usage --json reset timestamps against Asia/Shanghai CST and ambiguous ACP /usage parses (#6420)', () => {
+    const now = Date.UTC(2026, 11, 16, 7, 49, 0)
+    const markdown = [
+      '### Quota',
+      '- **Gemini Models**',
+      '  - Weekly Limit Remaining: 70% (resets 2026-12-20 12:32 CST)',
+      '  - Five Hour Limit Remaining: 60% (resets 2026-12-16 18:51 CST)',
+    ].join('\n')
+
+    const existing = [
+      {
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 25,
+        resetsAt: Date.UTC(2026, 11, 20, 4, 32, 30), // 2026-12-20 12:32:30 +08:00
+        state: 'ok' as const,
+        observedAt: now - 30_000,
+        models: ['Gemini 4 Neon'],
+      },
+      {
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 30,
+        resetsAt: Date.UTC(2026, 11, 16, 10, 51, 48), // 2026-12-16 18:51:48 +08:00
+        state: 'ok' as const,
+        observedAt: now - 30_000,
+        models: ['Gemini 4 Neon'],
+      },
+    ]
+
+    // On Asia/Shanghai, CST resolves directly to UTC+8 and keeps --json second precision.
+    const shanghaiParsed = parseAntigravityAcpUsage(markdown, now, existing, {
+      timeZone: 'Asia/Shanghai',
+    })
+    expect(shanghaiParsed?.usage.limits).toEqual([
+      expect.objectContaining({
+        window: 'seven_day_gemini_models',
+        usedPercent: 30,
+        resetsAt: Date.UTC(2026, 11, 20, 4, 32, 30),
+        models: ['Gemini 4 Neon'],
+      }),
+      expect.objectContaining({
+        window: 'five_hour_gemini_models',
+        usedPercent: 40,
+        resetsAt: Date.UTC(2026, 11, 16, 10, 51, 48),
+        models: ['Gemini 4 Neon'],
+      }),
+    ])
+
+    // Even when an ambiguous CST fallback cannot be confirmed by the host TZ (e.g. UTC),
+    // it must not overwrite an active accurate --json reset timestamp with a +14h error.
+    const utcFallbackParsed = parseAntigravityAcpUsage(markdown, now, existing, {
+      timeZone: 'UTC',
+    })
+    expect(utcFallbackParsed?.usage.limits).toEqual([
+      expect.objectContaining({
+        window: 'seven_day_gemini_models',
+        resetsAt: Date.UTC(2026, 11, 20, 4, 32, 30),
+      }),
+      expect.objectContaining({
+        window: 'five_hour_gemini_models',
+        resetsAt: Date.UTC(2026, 11, 16, 10, 51, 48),
+      }),
+    ])
+
+    // Once the previous window has expired, a new reset timestamp does replace it.
+    const afterExpiry = Date.UTC(2026, 11, 16, 11, 0, 0)
+    const refreshedMarkdown = [
+      '### Quota',
+      '- **Gemini Models**',
+      '  - Five Hour Limit Remaining: 95% (resets 2026-12-16 23:55 CST)',
+    ].join('\n')
+    const afterExpiryParsed = parseAntigravityAcpUsage(refreshedMarkdown, afterExpiry, existing, {
+      timeZone: 'Asia/Shanghai',
+    })
+    expect(afterExpiryParsed?.usage.limits[0]?.resetsAt).toBe(Date.UTC(2026, 11, 16, 15, 55, 0))
+  })
+})
+
+describe('Antigravity quota group catalog change detection (#6339)', () => {
+  const freeGemini = [
+    {
+      window: 'five_hour_gemini_models',
+      label: '5-hour · Gemini Models',
+      usedPercent: 10,
+      resetsAt: null,
+      state: 'ok' as const,
+      observedAt: 1000,
+      models: ['Gemini 4 Hydrogen'],
+    },
+  ]
+  const upgradedMultiGroup = [
+    {
+      window: 'five_hour_gemini_models',
+      label: '5-hour · Gemini Models',
+      usedPercent: 5,
+      resetsAt: null,
+      state: 'ok' as const,
+      observedAt: 2000,
+      models: ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen'],
+    },
+    {
+      window: 'five_hour_claude_and_gpt_models',
+      label: '5-hour · Claude and GPT models',
+      usedPercent: 0,
+      resetsAt: null,
+      state: 'ok' as const,
+      observedAt: 2000,
+      models: ['Claude Opus 5.5', 'Claude Sonnet 5.5'],
+    },
+  ]
+  const acpMultiGroupWithoutModels = [
+    {
+      window: 'five_hour_gemini_models',
+      label: '5-hour · Gemini Models',
+      usedPercent: 12,
+      resetsAt: null,
+      state: 'ok' as const,
+      observedAt: 3000,
+    },
+    {
+      window: 'seven_day_claude_and_gpt_models',
+      label: 'Weekly · Claude and GPT models',
+      usedPercent: 0,
+      resetsAt: null,
+      state: 'ok' as const,
+      observedAt: 3000,
+    },
+  ]
+
+  it('extracts normalized group keys and detects quota group upgrades, downgrades, and multi-model expectations', () => {
+    expect(antigravityQuotaGroupKey('five_hour_gemini_models')).toBe('gemini_models')
+    expect(antigravityQuotaGroupKey('seven_day_claude_and_gpt_models')).toBe(
+      'claude_and_gpt_models',
+    )
+
+    expect(antigravityQuotaGroupsChanged([], upgradedMultiGroup)).toBe(false)
+    expect(antigravityQuotaGroupsChanged(freeGemini, freeGemini)).toBe(false)
+    expect(antigravityQuotaGroupsChanged(freeGemini, upgradedMultiGroup)).toBe(true)
+    expect(antigravityQuotaGroupsChanged(upgradedMultiGroup, acpMultiGroupWithoutModels)).toBe(
+      false,
+    )
+    expect(
+      antigravityQuotaGroupsChanged(freeGemini, [
+        { ...freeGemini[0]!, models: ['Gemini 4 Neon', 'Gemini 4 Hydrogen'] },
+      ]),
+    ).toBe(true)
+
+    expect(antigravityQuotaGroupsShrank(freeGemini, upgradedMultiGroup)).toBe(false)
+    expect(antigravityQuotaGroupsShrank(upgradedMultiGroup, freeGemini)).toBe(true)
+    expect(antigravityLimitsExpectMultipleModels(freeGemini)).toBe(false)
+    expect(antigravityLimitsExpectMultipleModels(upgradedMultiGroup)).toBe(true)
+    expect(antigravityLimitsExpectMultipleModels(acpMultiGroupWithoutModels)).toBe(true)
+    expect(antigravityQuotaSignature(freeGemini)).not.toBe(
+      antigravityQuotaSignature(upgradedMultiGroup),
+    )
   })
 })

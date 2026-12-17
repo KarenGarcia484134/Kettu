@@ -25,6 +25,7 @@ import tools from './fixtures/tools.json'
 import {
   activeBranch,
   forkEntry,
+  isMachineSubagentTitle,
   mcpTool,
   piLastRequest,
   rewindEntry,
@@ -136,7 +137,7 @@ describe('a reply', () => {
     ])
     expect(thread.session.usage).toMatchObject({ used: 3216, size: 1_000_000 })
     expect(thread.session.lastRequest).toEqual({
-      at: 1_040,
+      at: 1_010,
       input: 2956,
       cacheRead: 256,
       cacheWrite: 0,
@@ -611,7 +612,7 @@ describe('the usage', () => {
   it('records lastRequest cache hit metrics for live Pi replies and skips aborted or errored ones', () => {
     const thinkingRun = run(thinking)
     expect(thinkingRun.thread.session.lastRequest).toEqual({
-      at: 1_040,
+      at: 1_010,
       input: 241,
       cacheRead: 6016,
       cacheWrite: 0,
@@ -940,6 +941,163 @@ describe('a replay of stored entries', () => {
     expect(manualThread.session.usage).toMatchObject({ used: 0, size: 200_000, pending: true })
     expect(manualThread.session.lastRequest).toBeNull()
   })
+
+  it('accumulates usage.tokens and usage.cost across replayed entries without double-counting pre-seeded usage (#6560)', () => {
+    const entries: PiEntry[] = [
+      {
+        type: 'message',
+        id: 'u1',
+        parentId: null,
+        timestamp: '2026-12-16T10:00:00Z',
+        message: { role: 'user', content: 'Inspect auth flow' },
+      },
+      {
+        type: 'message',
+        id: 'a1',
+        parentId: 'u1',
+        timestamp: '2026-12-16T10:00:02Z',
+        message: {
+          role: 'assistant',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'Step 1' }],
+          usage: {
+            input: 1_000,
+            output: 200,
+            cacheRead: 500,
+            cacheWrite: 100,
+            reasoning: 50,
+            totalTokens: 1_800,
+            cost: { total: 0.0045 },
+          },
+        },
+      },
+      {
+        type: 'message',
+        id: 'a2',
+        parentId: 'a1',
+        timestamp: '2026-12-16T10:00:05Z',
+        message: {
+          role: 'assistant',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'Step 2' }],
+          usage: {
+            input: 400,
+            output: 300,
+            cacheRead: 1_500,
+            cacheWrite: 0,
+            reasoning: 25,
+            totalTokens: 2_200,
+            cost: { total: 0.0055 },
+          },
+        },
+      },
+    ]
+
+    const replayWith = (seed: ThreadState, replaying: boolean): ThreadState => {
+      const mapper = new SessionMapper(CWD, undefined, { ignoreSessionInfo: true })
+      return entries.reduce((acc, entry, idx) => {
+        const out = mapper.entry(entry, {
+          thread: acc,
+          replaying,
+          cancelling: false,
+          scope: newTurnScope(),
+          now: 2_000 + idx,
+          nextId: () => `e:${idx}`,
+          sessionIdFor: () => null,
+        })
+        return out ? applyPatches(acc, out.patches) : acc
+      }, seed)
+    }
+
+    // Fresh offline replay accumulates tokens and reported USD cost across both assistant messages.
+    const first = replayWith(fresh(), true)
+    expect(first.session.usage?.used).toBe(2_200)
+    expect(first.session.usage?.tokens).toEqual({
+      total: 4_000,
+      input: 1_400,
+      output: 500,
+      thought: 75,
+      cacheRead: 2_000,
+      cacheWrite: 100,
+    })
+    expect(first.session.usage?.cost?.currency).toBe('USD')
+    expect(first.session.usage?.cost?.amount).toBeCloseTo(0.01, 6)
+
+    // Reopening a standalone subagent seeds `temp.thread.session.usage` from `priorPage.session.usage`
+    // before replaying with a fresh `SessionMapper`: totals and cost MUST NOT double-count!
+    const seeded: ThreadState = {
+      ...fresh(),
+      session: { ...fresh().session, usage: first.session.usage },
+    }
+    const reopened = replayWith(seeded, true)
+    expect(reopened.session.usage?.tokens).toEqual(first.session.usage?.tokens)
+    expect(reopened.session.usage?.cost?.amount).toBeCloseTo(0.01, 6)
+
+    // Live incremental `.jsonl` tailing (replaying: false, single mapper instance) accumulates cleanly.
+    const tailed = replayWith(fresh(), false)
+    expect(tailed.session.usage?.tokens).toEqual(first.session.usage?.tokens)
+    expect(tailed.session.usage?.cost?.amount).toBeCloseTo(0.01, 6)
+  })
+
+  it('falls back to built-in API pricing for unpriced Pi entries and keeps unknown models null (#6560)', () => {
+    const pricedEntries: PiEntry[] = [
+      {
+        type: 'message',
+        id: 'a1',
+        parentId: null,
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'Done' }],
+          usage: {
+            input: 1_000,
+            output: 200,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 1_200,
+            cost: { total: 0 },
+          },
+        },
+      },
+    ]
+    const priced = run(pricedEntries, { replaying: true })
+    expect(priced.thread.session.usage?.tokens).toMatchObject({
+      total: 1_200,
+      input: 1_000,
+      output: 200,
+    })
+    expect(priced.thread.session.usage?.cost).toMatchObject({
+      currency: 'USD',
+      source: 'estimated',
+    })
+    expect(priced.thread.session.usage?.cost?.amount).toBeGreaterThan(0)
+
+    const unknownEntries: PiEntry[] = [
+      {
+        type: 'message',
+        id: 'a1',
+        parentId: null,
+        message: {
+          role: 'assistant',
+          model: 'custom-unpriced-local-llm',
+          content: [{ type: 'text', text: 'Done' }],
+          usage: {
+            input: 500,
+            output: 100,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 600,
+            cost: { total: 0 },
+          },
+        },
+      },
+    ]
+    const unknown = run(unknownEntries, { replaying: true })
+    expect(unknown.thread.session.usage?.tokens).toMatchObject({ total: 600 })
+    expect(unknown.thread.session.usage?.cost).toBeNull()
+  })
 })
 
 describe('where a fork that ends at a reply starts', () => {
@@ -1182,5 +1340,96 @@ describe('pi-subagents tool semantics and subagent-notify custom messages (#5556
       },
     })
     expect(thread.order).toEqual([])
+  })
+
+  it('skips session_info title updates for subagent sessions and machine-generated subagent names (#5856)', () => {
+    const makeState = (origin: 'user' | 'subagent', title: string | null) =>
+      threadFromSnapshot({
+        session: {
+          id: 's-title',
+          agentId: 'pi',
+          projectPath: CWD,
+          acpSessionId: 'pi-s-title',
+          title,
+          status: 'ready',
+          createdAt: 0,
+          updatedAt: 0,
+          config: [],
+          commands: [],
+          usage: null,
+          error: null,
+          turnStartedAt: null,
+          turnStartUsed: null,
+          parentId: origin === 'subagent' ? 'parent-1' : null,
+          origin,
+          subagent:
+            origin === 'subagent'
+              ? { description: null, canCancel: false, stateKnown: true, stopReason: null }
+              : null,
+          routine: null,
+          queue: [],
+          queuePaused: false,
+        },
+        entries: [],
+        seq: 0,
+      })
+
+    const ctxFor = (thread: ReturnType<typeof makeState>): MapperContext => ({
+      thread,
+      replaying: true,
+      cancelling: false,
+      scope: newTurnScope(),
+      now: 1000,
+      nextId: () => 'e:1',
+      sessionIdFor: () => null,
+    })
+
+    const machineName = 'subagent-delegate-7b945e68-ccd1-4fdb-ae0e-694966600001'
+    expect(isMachineSubagentTitle(machineName)).toBe(true)
+
+    // 1. Subagent origin ignores both session_info and session_info_changed (even with non-machine names).
+    const defaultMapper = new SessionMapper(CWD)
+    const subCtx = ctxFor(makeState('subagent', 'delegate'))
+    expect(
+      defaultMapper.entry(
+        { type: 'session_info', id: 'si-1', parentId: null, name: 'Other' },
+        subCtx,
+      ),
+    ).toBeNull()
+    expect(defaultMapper.event({ type: 'session_info_changed', name: 'Other' }, subCtx)).toBeNull()
+
+    // 2. Explicit ignoreSessionInfo option also suppresses session_info regardless of origin.
+    const subagentMapper = new SessionMapper(CWD, undefined, { ignoreSessionInfo: true })
+    const userCtx = ctxFor(makeState('user', 'delegate'))
+    expect(
+      subagentMapper.entry(
+        { type: 'session_info', id: 'si-2', parentId: null, name: 'Internal' },
+        userCtx,
+      ),
+    ).toBeNull()
+
+    // 3. Machine-generated subagent-<agent>-<uuid> names are rejected even on a default mapper.
+    expect(
+      defaultMapper.entry(
+        { type: 'session_info', id: 'si-3', parentId: null, name: machineName },
+        userCtx,
+      ),
+    ).toBeNull()
+    expect(
+      defaultMapper.event({ type: 'session_info_changed', name: machineName }, userCtx),
+    ).toBeNull()
+
+    // 4. Normal user sessions still apply regular session_info titles and title clears.
+    const normalOut = defaultMapper.entry(
+      { type: 'session_info', id: 'si-4', parentId: null, name: 'Refactor cache' },
+      userCtx,
+    )
+    expect(normalOut?.effects).toEqual([{ kind: 'title', title: 'Refactor cache' }])
+
+    const clearedOut = defaultMapper.entry(
+      { type: 'session_info', id: 'si-5', parentId: null, name: '' },
+      userCtx,
+    )
+    expect(clearedOut?.effects).toEqual([{ kind: 'title', title: null }])
   })
 })

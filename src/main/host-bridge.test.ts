@@ -6,7 +6,11 @@ import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
 import { PortRequestError } from '@shared/port-rpc'
 import type { HostStatus } from '@shared/remote/hosts'
 import type { SessionSnapshot } from '@shared/thread'
-import { handleHostBridgeCall, listBridgeTargets } from './host-bridge'
+import {
+  handleHostBridgeCall,
+  listBridgeTargets,
+  REMOTE_HOST_DISCOVERY_TIMEOUT_MS,
+} from './host-bridge'
 
 function makeHost(overrides: Partial<HostStatus> & { id: string }): HostStatus {
   return {
@@ -347,6 +351,7 @@ describe('main host-bridge', () => {
       ok: false,
       code: 'conflict',
       message: 'waiting for permission',
+      remoteCode: 'conflict',
     })
 
     // 旧版主机：仅对 unread 调用 sessions.markUnread(false)，已读幂等，待审批/错误/bot_main 均被安全拦截。
@@ -505,5 +510,503 @@ describe('main host-bridge', () => {
       { hostId: 'new-host', sessionId: 'child-under-user' },
       { hostId: 'old-host', sessionId: 'old-arch' },
     ])
+  })
+
+  it('bounds discovery per host in listBridgeTargets so one hung peer degrades only itself (#5862)', async () => {
+    vi.useFakeTimers()
+    try {
+      const hosts: HostStatus[] = [
+        makeHost({ id: 'host-healthy', name: 'Office Linux', platform: 'linux' }),
+        makeHost({ id: 'host-hung', name: 'Stalled Mac', platform: 'darwin' }),
+        makeHost({ id: 'host-partial', name: 'Partial Win', platform: 'win32' }),
+      ]
+      const lateRejectors: ((err: Error) => void)[] = []
+      const callHost = vi.fn((hostId: string, method: string): Promise<unknown> => {
+        if (hostId === 'host-hung') {
+          if (method === 'projects.list') {
+            return new Promise((_resolve, reject) => {
+              lateRejectors.push(reject)
+            })
+          }
+          return new Promise(() => {})
+        }
+        if (hostId === 'host-partial') {
+          if (method === 'projects.list') {
+            return Promise.resolve([{ path: 'C:\\repo', name: 'repo', missing: false }])
+          }
+          return new Promise(() => {})
+        }
+        if (method === 'projects.list') {
+          return Promise.resolve([{ path: '/srv/api', name: 'api', missing: false }])
+        }
+        if (method === 'agents.list') {
+          return Promise.resolve([
+            {
+              id: 'claude-code',
+              name: 'Claude Code',
+              harnessId: 'claude-code',
+              harnessName: 'Claude Code',
+              signIn: 'signed_in',
+            },
+          ])
+        }
+        if (method === 'sessions.list') {
+          return Promise.resolve([{ id: 's1', status: 'running' }])
+        }
+        return Promise.resolve([])
+      })
+
+      expect(REMOTE_HOST_DISCOVERY_TIMEOUT_MS).toBeGreaterThan(0)
+      expect(REMOTE_HOST_DISCOVERY_TIMEOUT_MS).toBeLessThan(10_000)
+
+      const pending = handleHostBridgeCall({
+        call: { kind: 'list_targets' },
+        hosts,
+        openHostIds: new Set(['host-healthy', 'host-hung', 'host-partial']),
+        callHost,
+        perHostTimeoutMs: 250,
+      })
+
+      await vi.advanceTimersByTimeAsync(250)
+      const res = await pending
+
+      expect(vi.getTimerCount()).toBe(0)
+      expect(res.ok).toBe(true)
+      if (res.ok) {
+        const targets = res.data as Awaited<ReturnType<typeof listBridgeTargets>>
+        expect(targets).toHaveLength(3)
+        expect(targets[0]).toMatchObject({
+          hostId: 'host-healthy',
+          name: 'Office Linux',
+          online: true,
+          projects: [{ path: '/srv/api', name: 'api' }],
+          load: { workingSessions: 1 },
+        })
+        expect(targets[0]!.agents.map((a) => a.id)).toEqual(['claude-code'])
+        expect(targets[1]).toEqual({
+          hostId: 'host-hung',
+          name: 'Stalled Mac',
+          platform: 'darwin',
+          online: false,
+          self: false,
+          projects: [],
+          agents: [],
+          load: null,
+        })
+        expect(targets[2]).toMatchObject({
+          hostId: 'host-partial',
+          name: 'Partial Win',
+          platform: 'win32',
+          online: true,
+          projects: [{ path: 'C:\\repo', name: 'repo' }],
+          agents: [],
+          load: { cpuPct: null, memPct: null, workingSessions: 0 },
+        })
+      }
+
+      for (const reject of lateRejectors) reject(new Error('late timeout rejection'))
+      await Promise.resolve()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears discovery timers immediately on fast settlement and degrades all-failed host probes (#5862)', async () => {
+    vi.useFakeTimers()
+    try {
+      const hosts: HostStatus[] = [
+        makeHost({ id: 'host-ok', name: 'Fast Linux', platform: 'linux' }),
+        makeHost({ id: 'host-broken', name: 'Broken Mac', platform: 'darwin' }),
+      ]
+      const targets = await listBridgeTargets({
+        hosts,
+        openHostIds: new Set(['host-ok', 'host-broken']),
+        callHost: async (hostId, method) => {
+          if (hostId === 'host-broken') {
+            throw new PortRequestError({ code: 'host_offline', message: 'disconnected' })
+          }
+          if (method === 'projects.list') {
+            return [{ path: '/srv/app', name: 'app', missing: false }]
+          }
+          return []
+        },
+        perHostTimeoutMs: 5_000,
+      })
+
+      expect(vi.getTimerCount()).toBe(0)
+      expect(targets).toHaveLength(2)
+      expect(targets[0]).toMatchObject({
+        hostId: 'host-ok',
+        online: true,
+        projects: [{ path: '/srv/app', name: 'app' }],
+      })
+      expect(targets[1]).toEqual({
+        hostId: 'host-broken',
+        name: 'Broken Mac',
+        platform: 'darwin',
+        online: false,
+        self: false,
+        projects: [],
+        agents: [],
+        load: null,
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('routes computer_call and computer_control to target desktop host and reports clear fallback on older hosts (#5903)', async () => {
+    const hosts: HostStatus[] = [
+      makeHost({ id: 'mac-new', name: 'Studio Mac', platform: 'darwin' }),
+      makeHost({ id: 'mac-old', name: 'Old Mac', platform: 'darwin' }),
+    ]
+    const openHostIds = new Set(['mac-new', 'mac-old'])
+    const calls: { hostId: string; method: string; payload: unknown }[] = []
+    const callHost = vi.fn(async (hostId: string, method: string, payload: unknown) => {
+      calls.push({ hostId, method, payload })
+      if (hostId === 'mac-old') {
+        throw new PortRequestError({ code: 'unknown_method', message: `Unknown method ${method}` })
+      }
+      if (method === 'computer.remoteCall') {
+        return { content: [{ type: 'text', text: 'ok' }], hold: null }
+      }
+      if (method === 'computer.remoteControl') {
+        return { hold: null }
+      }
+      return undefined
+    })
+
+    const caller = {
+      sourceHostName: 'Office Mac',
+      sourceSessionId: 's1',
+      agentId: 'claude-code',
+      agentName: 'Claude Code',
+      sessionTitle: 'Cross-host',
+    }
+    const callRes = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'computer_call',
+        hostId: 'mac-new',
+        caller,
+        tool: 'computer_list_apps',
+        input: {},
+      },
+    })
+    expect(callRes).toEqual({
+      ok: true,
+      data: { content: [{ type: 'text', text: 'ok' }], hold: null },
+    })
+
+    const ctlRes = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'computer_control',
+        hostId: 'mac-new',
+        sourceSessionId: 's1',
+        action: 'stop',
+      },
+    })
+    expect(ctlRes).toEqual({ ok: true, data: { hold: null } })
+    expect(calls.map((c) => c.method)).toEqual(['computer.remoteCall', 'computer.remoteControl'])
+
+    const oldCallRes = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'computer_call',
+        hostId: 'mac-old',
+        caller,
+        tool: 'computer_list_apps',
+        input: {},
+      },
+    })
+    expect(oldCallRes.ok).toBe(false)
+    if (!oldCallRes.ok) expect(oldCallRes.message).toMatch(/newer version of Kettu/i)
+  })
+
+  it('routes remote_desktop_agent_call and remote_desktop_agent_control hooks locally and fails cleanly when unavailable (#5904)', async () => {
+    const caller = {
+      sourceHostName: 'Office Mac',
+      sourceSessionId: 's-vision',
+      agentId: 'claude-code',
+      agentName: 'Claude Code',
+      sessionTitle: 'Vision',
+    }
+    const callHook = vi.fn(async () => ({
+      content: [{ type: 'text' as const, text: 'snapshot ok' }],
+      hold: null,
+    }))
+    const controlHook = vi.fn(() => ({ hold: null }))
+
+    const okCall = await handleHostBridgeCall({
+      hosts: [],
+      openHostIds: new Set(),
+      callHost: vi.fn(),
+      remoteDesktopAgentCall: callHook,
+      remoteDesktopAgentControl: controlHook,
+      call: {
+        kind: 'remote_desktop_agent_call',
+        deviceId: 'dev-1',
+        caller,
+        tool: 'computer_screen_snapshot',
+        input: {},
+      },
+    })
+    expect(okCall).toEqual({
+      ok: true,
+      data: { content: [{ type: 'text', text: 'snapshot ok' }], hold: null },
+    })
+    expect(callHook).toHaveBeenCalledWith({
+      kind: 'remote_desktop_agent_call',
+      deviceId: 'dev-1',
+      caller,
+      tool: 'computer_screen_snapshot',
+      input: {},
+    })
+
+    const okControl = await handleHostBridgeCall({
+      hosts: [],
+      openHostIds: new Set(),
+      callHost: vi.fn(),
+      remoteDesktopAgentCall: callHook,
+      remoteDesktopAgentControl: controlHook,
+      call: {
+        kind: 'remote_desktop_agent_control',
+        deviceId: 'dev-1',
+        sourceSessionId: 's-vision',
+        action: 'hand-back',
+      },
+    })
+    expect(okControl).toEqual({ ok: true, data: { hold: null } })
+    expect(controlHook).toHaveBeenCalledWith({
+      kind: 'remote_desktop_agent_control',
+      deviceId: 'dev-1',
+      sourceSessionId: 's-vision',
+      action: 'hand-back',
+    })
+
+    // Headless daemon without Remote Desktop desktop hooks fails cleanly.
+    const noHook = await handleHostBridgeCall({
+      hosts: [],
+      openHostIds: new Set(),
+      callHost: vi.fn(),
+      call: {
+        kind: 'remote_desktop_agent_call',
+        deviceId: 'local',
+        caller,
+        tool: 'computer_screen_snapshot',
+        input: {},
+      },
+    })
+    expect(noHook.ok).toBe(false)
+    if (!noHook.ok) expect(noHook.code).toBe('failed')
+  })
+
+  it('preserves plain PortError details without [object Object] and forwards scratch projectPath: null (#6529)', async () => {
+    const hosts: HostStatus[] = [
+      makeHost({ id: 'win-box', name: 'Office Windows', platform: 'win32' }),
+    ]
+    const openHostIds = new Set(['win-box'])
+    const receivedParams: unknown[] = []
+
+    // 1. Scratch session creation (projectPath: null) forwards cleanly.
+    const okCall = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost: async (_hostId, method, payload) => {
+        if (method === 'sessions.create') {
+          receivedParams.push(payload)
+          return {
+            id: 'win-scratch-1',
+            agentId: 'codex',
+            projectPath: 'C:\\Users\\dev\\AppData\\Roaming\\Kettu\\scratch\\s1',
+            scratch: true,
+            status: 'starting',
+          }
+        }
+        return null
+      },
+      call: {
+        kind: 'create_session',
+        hostId: 'win-box',
+        params: {
+          agentId: 'codex',
+          projectPath: null,
+          prompt: [{ type: 'text', text: 'Check Windows environment' }],
+          options: { mode: 'read-only' },
+          permissionMode: 'ask',
+          from: { sessionId: 's0', title: 'Origin', hostId: 'mac-1', hostName: 'Mac' },
+          remoteStartedBy: { hostId: 'mac-1', hostName: 'Mac', sessionId: 's0' },
+        },
+      },
+    })
+    expect(okCall.ok).toBe(true)
+    expect(receivedParams).toEqual([
+      expect.objectContaining({
+        agentId: 'codex',
+        projectPath: null,
+        options: { mode: 'read-only' },
+        permissionMode: 'ask',
+      }),
+    ])
+
+    // 2. Plain PortError objects (as rejected by HostSessions.call / DaemonHostPool.call)
+    // preserve their real message, code, and data instead of serializing as "[object Object]".
+    const cases: Array<{
+      thrown: unknown
+      expected: Record<string, unknown>
+    }> = [
+      {
+        thrown: {
+          code: 'agent_error',
+          message: 'Codex app-server exited with code 1',
+          data: { detail: 'spawn ENOENT' },
+        },
+        expected: {
+          ok: false,
+          code: 'failed',
+          message: 'Codex app-server exited with code 1',
+          remoteCode: 'agent_error',
+          data: { detail: 'spawn ENOENT' },
+        },
+      },
+      {
+        thrown: {
+          code: 'invalid_params',
+          message: 'projectPath must be null or an absolute path',
+        },
+        expected: {
+          ok: false,
+          code: 'invalid',
+          message: 'projectPath must be null or an absolute path',
+          remoteCode: 'invalid_params',
+        },
+      },
+      {
+        thrown: {
+          code: 'host_restarted',
+          message: 'The connection to the host ended',
+        },
+        expected: {
+          ok: false,
+          code: 'offline',
+          message: 'The connection to the host ended',
+          remoteCode: 'host_restarted',
+        },
+      },
+      {
+        thrown: {
+          code: 'restricted',
+          message: 'Mode exceeds remote policy ceiling',
+        },
+        expected: {
+          ok: false,
+          code: 'failed',
+          message: 'Mode exceeds remote policy ceiling',
+          remoteCode: 'restricted',
+        },
+      },
+      {
+        thrown: { error: { reason: 'Nested transport error' } },
+        expected: {
+          ok: false,
+          code: 'failed',
+          message: 'Nested transport error',
+        },
+      },
+    ]
+
+    for (const item of cases) {
+      const answer = await handleHostBridgeCall({
+        hosts,
+        openHostIds,
+        callHost: async () => {
+          throw item.thrown
+        },
+        call: {
+          kind: 'create_session',
+          hostId: 'win-box',
+          params: {
+            agentId: 'codex',
+            projectPath: null,
+            prompt: [{ type: 'text', text: 'Check' }],
+          },
+        },
+      })
+      expect(answer).toEqual(item.expected)
+      if (!answer.ok) expect(answer.message).not.toContain('[object Object]')
+    }
+  })
+
+  it('routes ownBotWork send_session through sessions.toolSend while keeping sessions.botSend for user sessions', async () => {
+    const hosts: HostStatus[] = [
+      {
+        id: 'devbox',
+        name: 'DevBox',
+        platform: 'linux',
+        connection: { state: 'online', features: [] },
+      } as unknown as HostStatus,
+    ]
+    const openHostIds = new Set(['devbox'])
+    const calls: Array<{ method: string; payload: unknown }> = []
+    const callHost = vi.fn(async (_hostId: string, method: string, payload: unknown) => {
+      calls.push({ method, payload })
+      return { delivered: 'sent' }
+    })
+    const from = {
+      sessionId: 'bot-main',
+      title: 'Issue #6594',
+      hostId: 'home-host',
+      hostName: 'Home Mac',
+      bot: {
+        id: 'bot-1',
+        name: 'Dev Bot',
+        avatar: { kind: 'preset' as const, preset: 'fox' as const, palette: 'fox' as const },
+        level: 'commands' as const,
+      },
+    }
+
+    const ownRes = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'send_session',
+        hostId: 'devbox',
+        sessionId: 'remote-work-1',
+        text: 'Follow up',
+        from,
+        ownBotWork: true,
+      },
+    })
+    expect(ownRes).toEqual({ ok: true, data: { delivered: 'sent' } })
+    expect(calls[0]).toEqual({
+      method: 'sessions.toolSend',
+      payload: { sessionId: 'remote-work-1', text: 'Follow up', from },
+    })
+
+    const userRes = await handleHostBridgeCall({
+      hosts,
+      openHostIds,
+      callHost,
+      call: {
+        kind: 'send_session',
+        hostId: 'devbox',
+        sessionId: 'remote-user-1',
+        text: 'Check status',
+        from,
+      },
+    })
+    expect(userRes).toEqual({ ok: true, data: { delivered: 'sent' } })
+    expect(calls[1]).toEqual({
+      method: 'sessions.botSend',
+      payload: { sessionId: 'remote-user-1', text: 'Check status', from },
+    })
   })
 })

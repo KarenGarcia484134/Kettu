@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
-import type { TerminalInfo } from '@shared/terminal-host'
+import { TERMINAL_FLOW, type TerminalInfo } from '@shared/terminal-host'
 import { ProjectRegistry } from './projects'
 import type { TtyModes } from './password'
 import { type PtyProcess, TerminalManager } from './terminals'
@@ -11,6 +11,7 @@ class FakePty implements PtyProcess {
   process = 'zsh'
   readonly ptsName = '/dev/ttys042'
   readonly written: string[] = []
+  readonly resizes: Array<{ cols: number; rows: number }> = []
   pauseCalls = 0
   resumeCalls = 0
   killCalls = 0
@@ -36,7 +37,9 @@ class FakePty implements PtyProcess {
   emitExit(exitCode = 0, signal?: number): void {
     this.exit?.({ exitCode, ...(signal !== undefined ? { signal } : {}) })
   }
-  resize(): void {}
+  resize(cols: number, rows: number): void {
+    this.resizes.push({ cols, rows })
+  }
   kill(): void {
     this.killCalls += 1
   }
@@ -544,10 +547,127 @@ describe('code blocks the user runs from a reply', () => {
 
   it('refuses a block of several lines where the shell takes no bracketed paste', async () => {
     const { manager, ptys } = host()
-    const answer = await replyRun(manager, ptys, { command: 'sudo true\npnpm dev' })
+    const pending = manager.agentCall({ ...REPLY, command: 'sudo true\npnpm dev' })
+    await vi.advanceTimersByTimeAsync(0)
+    ptys[0]!.emit('% ')
+    await vi.advanceTimersByTimeAsync(500)
+    // Still waiting for DECSET 2004h before READY_LIMIT_MS expires; nothing written prematurely.
+    expect(ptys[0]!.written).toEqual([])
+    await vi.advanceTimersByTimeAsync(2600)
+    const answer = await pending
     expect(answer).toMatchObject({ error: { code: 'failed' } })
     expect(ptys[0]!.written).toEqual([])
     expect(await manager.list()).toEqual([])
+  })
+
+  it('waits past early startup quiet gaps until DECSET 2004h arrives before pasting multi-line commands (#6415)', async () => {
+    const warnings: string[] = []
+    const ptys: FakePty[] = []
+    const projects = new ProjectRegistry('win32', async (p) => p)
+    projects.set(['C:\\work\\app'])
+    const manager = new TerminalManager({
+      platform: 'win32',
+      appVersion: '0.0.0',
+      env: {},
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+      warn: (msg) => warnings.push(msg),
+    })
+
+    // 1) "Put in terminal" (run: false) survives early pwsh startup pauses before ESC[?2004h.
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: "Write-Output 'first'\nWrite-Output 'second'", run: false },
+    })
+    ptys[0]!.emit('PowerShell 7.7.1\r\n')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(ptys[0]!.written).toEqual([])
+    expect(warnings).toEqual([])
+
+    // PSReadLine later enables bracketed paste and draws the prompt.
+    ptys[0]!.emit('\x1b[?2004hPS C:\\work\\app> ')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(ptys[0]!.written).toEqual([
+      "\x1b[200~Write-Output 'first'\rWrite-Output 'second'\x1b[201~",
+    ])
+    expect(warnings).toEqual([])
+
+    // Subsequent output must never re-inject the command.
+    ptys[0]!.emit(' ')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ptys[0]!.written).toHaveLength(1)
+
+    // 2) If DECSET 2004h never arrives before READY_LIMIT_MS, refuse safely at deadline.
+    await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: 'echo one\necho two', run: false },
+    })
+    ptys[1]!.emit('Microsoft Windows [Version 10.0]\r\nC:\\work\\app>')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(ptys[1]!.written).toEqual([])
+    expect(warnings).toEqual([])
+    await vi.advanceTimersByTimeAsync(2700)
+    expect(ptys[1]!.written).toEqual([])
+    expect(warnings).toEqual(['Not typing a multi-line command: the shell has no bracketed paste'])
+
+    // 3) Closing or restarting a terminal while waiting for DECSET 2004h cancels cleanly.
+    const toKill = await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: 'line one\nline two', run: false },
+    })
+    ptys[2]!.emit('PowerShell 7.7.1\r\n')
+    await vi.advanceTimersByTimeAsync(300)
+    manager.kill(toKill.id)
+    ptys[2]!.emit('\x1b[?2004hPS> ')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ptys[2]!.written).toEqual([])
+
+    const toRestart = await manager.create('window', {
+      projectPath: 'C:\\work\\app',
+      cols: 80,
+      rows: 24,
+      command: { text: 'line a\nline b', run: false },
+    })
+    ptys[3]!.emit('PowerShell 7.7.1\r\n')
+    await vi.advanceTimersByTimeAsync(300)
+    await manager.restart(toRestart.id)
+    ptys[3]!.emit('\x1b[?2004hPS> ')
+    ptys[4]!.emit('\x1b[?2004hPS> ')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ptys[3]!.written).toEqual([])
+    expect(ptys[4]!.written).toEqual([])
+  })
+
+  it('keeps multi-line replyRun pending past early quiet gaps until DECSET 2004h enables (#6415)', async () => {
+    const { manager, ptys } = host()
+    const pending = manager.agentCall({ ...REPLY, command: 'sudo true\npnpm dev\n' })
+    await vi.advanceTimersByTimeAsync(0)
+    ptys[0]!.emit('Loading profile...\r\n')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(ptys[0]!.written).toEqual([])
+
+    ptys[0]!.emit('\x1b[?2004h% ')
+    await vi.advanceTimersByTimeAsync(200)
+    const answer = await pending
+    expect(answer).toMatchObject({ result: { kind: 'terminal' } })
+    expect(ptys[0]!.written).toEqual(['\x1b[200~sudo true\rpnpm dev\x1b[201~\r'])
   })
 
   it('refuses a block holding control or invisible characters', async () => {
@@ -611,10 +731,15 @@ describe('用户一键运行的项目自定义脚本终端', () => {
     )
     expect(ptys[0]!.written).toEqual(['\x1b[200~pnpm typecheck\rpnpm test\x1b[201~\r'])
 
-    const rejected = await scriptRun(manager, ptys, {
+    const rejectedPending = manager.agentCall({
+      ...SCRIPT,
       name: 'Check',
       command: 'pnpm typecheck\npnpm test',
     })
+    await vi.advanceTimersByTimeAsync(0)
+    ptys[1]!.emit('% ')
+    await vi.advanceTimersByTimeAsync(3100)
+    const rejected = await rejectedPending
     expect(rejected).toMatchObject({ error: { code: 'failed' } })
     expect(ptys[1]!.written).toEqual([])
     expect(await manager.list()).toHaveLength(1)
@@ -768,6 +893,184 @@ describe('a terminal waiting for a password', () => {
         output: '% [sudo] password for me:',
       },
     })
+  })
+
+  it('keeps Windows password waiting state intact across ConPTY resize redraw bursts and trailing blanks (#5786)', async () => {
+    const ptys: FakePty[] = []
+    const infos: TerminalInfo[] = []
+    const projects = new ProjectRegistry('win32', async (path) => path)
+    projects.set(['C:\\work\\app'])
+    const manager = new TerminalManager({
+      platform: 'win32',
+      appVersion: '0.1.72',
+      env: { SystemRoot: 'C:\\Windows' },
+      projects,
+      findOnPath: async (program) =>
+        program === 'pwsh.exe' ? 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' : null,
+      loadPty: async () => () => {
+        const pty = new FakePty(5001)
+        pty.process = 'pwsh.exe'
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: (info) => infos.push(info),
+        removed: () => undefined,
+      },
+    })
+
+    const created = await manager.create('win', {
+      projectPath: 'C:\\work\\app',
+      cols: 88,
+      rows: 31,
+    })
+    const pty = ptys[0]!
+    pty.emit("PS C:\\work\\app> ssh root@probe-host\r\nroot@probe-host's password: ")
+    await vi.advanceTimersByTimeAsync(350)
+    expect((await manager.list())[0]?.waiting).toBe('password')
+
+    // Redundant resize with identical dimensions is a no-op.
+    manager.resize(created.id, 88, 31)
+    expect(pty.resizes).toEqual([])
+
+    // Simulate ConPTY resize repaint with full-screen redraw and >1 KiB of trailing blank lines.
+    infos.length = 0
+    manager.resize(created.id, 88, 30)
+    expect(pty.resizes).toEqual([{ cols: 88, rows: 30 }])
+    const blankLines = `${' '.repeat(88)}\r\n`.repeat(20)
+    pty.emit(
+      `\x1b[?25l\x1b[2J\x1b[HPS C:\\work\\app> ssh root@probe-host\r\nroot@probe-host's password: \r\n${blankLines}\x1b[2;29H\x1b[?25h`,
+    )
+    await vi.advanceTimersByTimeAsync(160)
+    // Must not flicker or clear waiting while ConPTY repaints.
+    expect((await manager.list())[0]?.waiting).toBe('password')
+    expect(infos.some((info) => info.waiting === null)).toBe(false)
+
+    // Second burst with pure ANSI / blank padding still keeps waiting active once settled.
+    pty.emit(`\x1b[?25l${blankLines}\x1b[?25h`)
+    await vi.advanceTimersByTimeAsync(500)
+    expect((await manager.list())[0]?.waiting).toBe('password')
+    expect(infos.some((info) => info.waiting === null)).toBe(false)
+
+    // Typing secret password characters keeps the prompt strip visible; pressing Enter dismisses it at once.
+    manager.input(created.id, 's')
+    manager.input(created.id, 'ecret')
+    expect((await manager.list())[0]?.waiting).toBe('password')
+    manager.input(created.id, '\r')
+    expect((await manager.list())[0]?.waiting).toBeNull()
+    expect(infos.at(-1)?.waiting).toBeNull()
+  })
+
+  it('clears Windows password waiting immediately on Ctrl+C, or after resize settles onto non-prompt output (#5786)', async () => {
+    const ptys: FakePty[] = []
+    const projects = new ProjectRegistry('win32', async (path) => path)
+    projects.set(['C:\\work\\app'])
+    const manager = new TerminalManager({
+      platform: 'win32',
+      appVersion: '0.1.72',
+      env: { SystemRoot: 'C:\\Windows' },
+      projects,
+      findOnPath: async () => 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+      loadPty: async () => () => {
+        const pty = new FakePty(5002)
+        pty.process = 'pwsh.exe'
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+
+    const created = await manager.create('win', {
+      projectPath: 'C:\\work\\app',
+      cols: 88,
+      rows: 31,
+    })
+    const pty = ptys[0]!
+
+    // Case 1: Resize immediately after prompt output (before PASSWORD_CHECK_MS) still detects password.
+    pty.emit("root@probe-host's password: ")
+    await vi.advanceTimersByTimeAsync(50)
+    manager.resize(created.id, 88, 30)
+    pty.emit('\r\n\r\n   \r\n')
+    await vi.advanceTimersByTimeAsync(350)
+    expect((await manager.list())[0]?.waiting).toBe('password')
+
+    // Case 2: Ctrl+C aborts and dismisses the password strip immediately even inside the resize window.
+    manager.input(created.id, '\x03')
+    expect((await manager.list())[0]?.waiting).toBeNull()
+
+    // Case 3: Genuine non-prompt output during a resize window clears waiting once output settles.
+    pty.emit('Enter passphrase for key: ')
+    await vi.advanceTimersByTimeAsync(350)
+    expect((await manager.list())[0]?.waiting).toBe('password')
+    manager.resize(created.id, 88, 29)
+    pty.emit('\r\nConnection closed by remote host\r\nPS C:\\work\\app> ')
+    await vi.advanceTimersByTimeAsync(350)
+    expect((await manager.list())[0]?.waiting).toBeNull()
+  })
+
+  it('spawns Windows Git Bash via bin\\bash.exe with login args, cwd/PATH env, and exposes shell in agent list (#5867)', async () => {
+    const spawned: Array<{ file: string; args: string[]; env: Record<string, string> }> = []
+    const projects = new ProjectRegistry('win32', async (path) => path)
+    projects.set(['C:\\work\\app'])
+    const existing = new Set(['c:\\program files\\git\\bin\\bash.exe'])
+    const manager = new TerminalManager({
+      platform: 'win32',
+      appVersion: '0.1.72',
+      env: { SystemRoot: 'C:\\Windows', PATH: 'C:\\Windows\\System32' },
+      projects,
+      resolveShellOptions: {
+        isFile: async (filePath) => existing.has(filePath.toLowerCase()),
+      },
+      loadPty: async () => (file, args, options) => {
+        spawned.push({ file, args, env: options.env })
+        const pty = new FakePty(6001)
+        pty.process = 'bash.exe'
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+
+    manager.setShellPath('C:\\Program Files\\Git\\git-bash.exe')
+    const created = await manager.create('win', {
+      projectPath: 'C:\\work\\app',
+      sessionId: 's-win-gitbash',
+      cols: 100,
+      rows: 24,
+    })
+
+    expect(created.shell).toBe('bash')
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0]!.file).toBe('C:\\Program Files\\Git\\bin\\bash.exe')
+    expect(spawned[0]!.args).toEqual(['--login', '-i'])
+    expect(spawned[0]!.env.CHERE_INVOKING).toBe('1')
+    expect(spawned[0]!.env.MSYS2_PATH_TYPE).toBe('inherit')
+
+    const listed = await manager.agentCall({ kind: 'list', sessionId: 's-win-gitbash' })
+    expect(listed).toMatchObject({
+      result: {
+        kind: 'list',
+        terminals: [{ id: created.id, shell: 'bash' }],
+      },
+    })
+
+    // Invalid configured Git Bash path reports a clear diagnostic error instead of silent fallback.
+    manager.setShellPath('D:\\Removed\\Git\\bin\\bash.exe')
+    await expect(
+      manager.create('win', { projectPath: 'C:\\work\\app', cols: 100, rows: 24 }),
+    ).rejects.toThrow(/D:\\Removed\\Git\\bin\\bash\.exe/)
   })
 })
 
@@ -1385,6 +1688,182 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
     })
     expect(ptys).toHaveLength(1)
     expect(ptys[0]!.written).toEqual(['pnpm dev\r', 'pnpm test\r'])
+
+    // Explicit terminalId reuse without passing name preserves the existing tab name.
+    await finishCommand(ptys[0]!)
+    const reusedWithoutName = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'pnpm lint',
+      terminalId: id,
+    })
+    expect(reusedWithoutName).toMatchObject({
+      result: {
+        kind: 'terminal',
+        reused: true,
+        terminal: { id, name: 'Tests', namedBy: 'agent', title: 'pnpm lint' },
+      },
+    })
+    expect(ptys).toHaveLength(1)
+  })
+
+  it('auto-reuses idle agent terminals across differing or omitted names, prefers exact matches, clears stale agent names, and skips user-named or busy terminals (#5907)', async () => {
+    const { manager, ptys, projectPath } = limitedHost({ maxSessionAgentTerminals: 4 })
+
+    // 1. Auto-reuse when name differs updates name and title on the same terminal.
+    const firstId = terminalOf(
+      await manager.agentCall({
+        kind: 'run',
+        sessionId: 's1',
+        agentId: 'pi',
+        folder: projectPath,
+        command: 'pnpm build',
+        name: 'Build',
+      }),
+    )
+    await promptShown(ptys[0]!)
+    await finishCommand(ptys[0]!)
+
+    const renamedReuse = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'pnpm test',
+      name: 'Test',
+    })
+    expect(renamedReuse).toMatchObject({
+      result: {
+        kind: 'terminal',
+        reused: true,
+        terminal: { id: firstId, name: 'Test', namedBy: 'agent', title: 'pnpm test' },
+      },
+    })
+    expect(ptys).toHaveLength(1)
+
+    // 2. Implicit auto-reuse without name clears a stale agent-assigned name so the tab shows the command.
+    await finishCommand(ptys[0]!)
+    const unnamedReuse = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'pnpm check',
+    })
+    expect(unnamedReuse).toMatchObject({
+      result: {
+        kind: 'terminal',
+        reused: true,
+        terminal: { id: firstId, name: null, namedBy: null, title: 'pnpm check' },
+      },
+    })
+    expect(ptys).toHaveLength(1)
+
+    // 3. With multiple idle agent terminals, exact name match beats most-recently-used fallback.
+    // Keep firstId busy briefly so a second named agent terminal is opened alongside it.
+    ptys[0]!.process = 'node'
+    ptys[0]!.emit('checking\r\n')
+    await vi.advanceTimersByTimeAsync(150)
+
+    const secondId = terminalOf(
+      await manager.agentCall({
+        kind: 'run',
+        sessionId: 's1',
+        agentId: 'pi',
+        folder: projectPath,
+        command: 'pnpm dev',
+        name: 'Build',
+      }),
+    )
+    await promptShown(ptys[1]!)
+    await finishCommand(ptys[1]!)
+    // Finish firstId later so firstId (unnamed) is more recently used than secondId ('Build').
+    await vi.advanceTimersByTimeAsync(50)
+    await finishCommand(ptys[0]!)
+    expect(ptys).toHaveLength(2)
+
+    const exactNamed = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'pnpm build:only',
+      name: 'Build',
+    })
+    expect(exactNamed).toMatchObject({
+      result: {
+        kind: 'terminal',
+        reused: true,
+        terminal: { id: secondId, name: 'Build', namedBy: 'agent', title: 'pnpm build:only' },
+      },
+    })
+
+    // Finish secondId later so secondId ('Build') is now more recently used than firstId (unnamed).
+    await vi.advanceTimersByTimeAsync(50)
+    await finishCommand(ptys[1]!)
+
+    // Unnamed request prefers exact unnamed match (firstId) over newer named terminal (secondId).
+    const exactUnnamed = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'pnpm format:check',
+    })
+    expect(exactUnnamed).toMatchObject({
+      result: {
+        kind: 'terminal',
+        reused: true,
+        terminal: { id: firstId, name: null, namedBy: null, title: 'pnpm format:check' },
+      },
+    })
+
+    // Finish firstId so firstId is most recently used; an unrelated new name falls back to firstId.
+    await vi.advanceTimersByTimeAsync(50)
+    await finishCommand(ptys[0]!)
+    const mruFallback = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'pnpm typecheck',
+      name: 'Types',
+    })
+    expect(mruFallback).toMatchObject({
+      result: {
+        kind: 'terminal',
+        reused: true,
+        terminal: { id: firstId, name: 'Types', namedBy: 'agent', title: 'pnpm typecheck' },
+      },
+    })
+
+    // 4. Never auto-reuses user-named, busy, or user-held terminals.
+    await finishCommand(ptys[0]!)
+    manager.rename(firstId, 'Pinned by user')
+    ptys[1]!.process = 'node'
+    ptys[1]!.emit('still running\r\n')
+    await vi.advanceTimersByTimeAsync(150)
+
+    const fresh = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'pnpm lint',
+      name: 'Lint',
+    })
+    const thirdId = terminalOf(fresh)
+    expect(thirdId).not.toBe(firstId)
+    expect(thirdId).not.toBe(secondId)
+    expect(fresh).toMatchObject({ result: { kind: 'terminal' } })
+    expect('result' in fresh && 'reused' in fresh.result).toBe(false)
+    expect((await manager.list()).find((t) => t.id === firstId)).toMatchObject({
+      name: 'Pinned by user',
+      namedBy: 'user',
+    })
+    expect(ptys).toHaveLength(3)
   })
 
   it('evicts the oldest idle agent terminal when hitting the per-session cap, refuses when all are busy, and never evicts user terminals', async () => {
@@ -1408,7 +1887,9 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
       }),
     )
     await promptShown(ptys[1]!)
-    await finishCommand(ptys[1]!)
+    ptys[1]!.process = 'node'
+    ptys[1]!.emit('serving-1\r\n')
+    await vi.advanceTimersByTimeAsync(150)
 
     const t2 = terminalOf(
       await manager.agentCall({
@@ -1422,10 +1903,12 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
     )
     await promptShown(ptys[2]!)
     ptys[2]!.process = 'node'
-    ptys[2]!.emit('serving\r\n')
+    ptys[2]!.emit('serving-2\r\n')
     await vi.advanceTimersByTimeAsync(150)
 
-    // 达到单会话上限 2：不同名称需要新开终端，自动 LRU 回收已完成空闲的 t1，保留活跃的 t2 和用户终端。
+    // Once t1's shell exits it can no longer be reused; hitting the per-session cap of 2 evicts
+    // exited t1 while preserving active t2 and the user-opened terminal.
+    ptys[1]!.emitExit(0)
     const t3 = terminalOf(
       await manager.agentCall({
         kind: 'run',
@@ -1557,15 +2040,33 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
     // 多次创建终端只应探测一次 pwsh.exe 路径。
     expect(findOnPath).toHaveBeenCalledTimes(1)
 
-    // 开第 3 个终端时：识别出 t2 空闲并回收 t2，绝不误杀运行中的 t1。
+    // With relaxed auto-reuse, an idle Windows agent terminal is reused even when name differs,
+    // without killing the running t1 or re-probing pwsh.exe.
+    const reused = await manager.agentCall({
+      kind: 'run',
+      sessionId: 's1',
+      agentId: 'pi',
+      folder: projectPath,
+      command: 'npm run lint',
+      name: 'Lint',
+    })
+    expect(reused).toMatchObject({
+      result: { kind: 'terminal', reused: true, terminal: { id: t2, name: 'Lint' } },
+    })
+    expect(removed).toEqual([])
+    expect((await manager.list()).map((t) => t.id)).toEqual([t1, t2])
+    expect(findOnPath).toHaveBeenCalledTimes(1)
+
+    // Once t2 exits, opening another terminal evicts exited t2 while keeping running t1 intact.
+    ptys[1]!.emitExit(0)
     const t3 = terminalOf(
       await manager.agentCall({
         kind: 'run',
         sessionId: 's1',
         agentId: 'pi',
         folder: projectPath,
-        command: 'npm run lint',
-        name: 'Lint',
+        command: 'npm run build',
+        name: 'Build',
       }),
     )
     expect(removed).toEqual([t2])
@@ -1644,5 +2145,544 @@ describe('agent terminal reuse, caps, idle control release, shell caching and de
     ptys[0]!.emit('\x1b[6n')
     await vi.advanceTimersByTimeAsync(20)
     expect(ptys[0]!.written).toEqual(['\x1b[3;5R'])
+  })
+
+  it('does not attach a port closed during async create or stall flow control (#5998)', async () => {
+    let delayProjectMatch = false
+    let enteredProjectMatch!: () => void
+    let resumeProjectMatch!: () => void
+    const enteredProjectMatchPromise = new Promise<void>((resolve) => {
+      enteredProjectMatch = resolve
+    })
+    const resumeProjectMatchPromise = new Promise<void>((resolve) => {
+      resumeProjectMatch = resolve
+    })
+
+    const projectPath = '/work/app'
+    const projects = new ProjectRegistry('linux', async (target) => {
+      if (delayProjectMatch) {
+        enteredProjectMatch()
+        await resumeProjectMatchPromise
+      }
+      return target
+    })
+    projects.set([projectPath])
+    await projects.match(projectPath)
+
+    const ptys: FakePty[] = []
+    const dataEvents: Array<{ id: string; ports: string[] }> = []
+    const openPorts = new Set<string>(['closed-window', 'closed-during-pty', 'reconnected-window'])
+    let enteredLoadPty!: () => void
+    let resumeLoadPty!: () => void
+    const enteredLoadPtyPromise = new Promise<void>((resolve) => {
+      enteredLoadPty = resolve
+    })
+    const resumeLoadPtyPromise = new Promise<void>((resolve) => {
+      resumeLoadPty = resolve
+    })
+
+    const manager = new TerminalManager({
+      platform: 'linux',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/sh' },
+      projects,
+      findOnPath: async () => null,
+      now: () => 10_000,
+      isPortOpen: (port) => openPorts.has(port),
+      loadPty: async () => {
+        return () => {
+          const pty = new FakePty(4242 + ptys.length)
+          ptys.push(pty)
+          return pty
+        }
+      },
+      sink: {
+        data: (id, _data, ports) => dataEvents.push({ id, ports: [...ports] }),
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+
+    // 1. Port closes while create() is awaiting project matching.
+    delayProjectMatch = true
+    const creating = manager.create('closed-window', { projectPath, cols: 80, rows: 24 })
+    await enteredProjectMatchPromise
+    openPorts.delete('closed-window')
+    manager.detach('closed-window')
+    delayProjectMatch = false
+    resumeProjectMatch()
+    const terminal = await creating
+
+    manager.attach('reconnected-window', terminal.id)
+    const chars = TERMINAL_FLOW.highWatermark + 1
+    ptys[0]!.emit('x'.repeat(chars))
+    expect(ptys[0]!.pauseCalls).toBe(1)
+    expect(ptys[0]!.resumeCalls).toBe(0)
+    expect(dataEvents.every((event) => !event.ports.includes('closed-window'))).toBe(true)
+
+    manager.ack('reconnected-window', terminal.id, chars)
+    expect(ptys[0]!.resumeCalls).toBe(1)
+
+    // 2. Port closes while create() is awaiting loadPty() inside spawn().
+    const manager2 = new TerminalManager({
+      platform: 'linux',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/sh' },
+      projects,
+      findOnPath: async () => null,
+      now: () => 10_000,
+      loadPty: async () => {
+        enteredLoadPty()
+        await resumeLoadPtyPromise
+        return () => {
+          const pty = new FakePty(5000)
+          ptys.push(pty)
+          return pty
+        }
+      },
+      sink: {
+        data: (id, _data, ports) => dataEvents.push({ id, ports: [...ports] }),
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+    const creatingDuringPty = manager2.create('closed-during-pty', {
+      projectPath,
+      cols: 80,
+      rows: 24,
+    })
+    await enteredLoadPtyPromise
+    manager2.detach('closed-during-pty')
+    resumeLoadPty()
+    const terminal2 = await creatingDuringPty
+
+    manager2.attach('reconnected-window', terminal2.id)
+    ptys[1]!.emit('y'.repeat(chars))
+    expect(ptys[1]!.pauseCalls).toBe(1)
+    expect(ptys[1]!.resumeCalls).toBe(0)
+    manager2.ack('reconnected-window', terminal2.id, chars)
+    expect(ptys[1]!.resumeCalls).toBe(1)
+
+    // 3. Attaching an already-closed port when isPortOpen reports false never subscribes it.
+    manager.attach('closed-window', terminal.id)
+    ptys[0]!.emit('z'.repeat(chars))
+    await vi.advanceTimersByTimeAsync(20)
+    expect(ptys[0]!.pauseCalls).toBe(2)
+    manager.ack('reconnected-window', terminal.id, chars)
+    expect(ptys[0]!.resumeCalls).toBe(2)
+
+    manager.dispose()
+    manager2.dispose()
+  })
+})
+
+describe('SSH password takeover leak protection (#6235)', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  const SSH_RUN = {
+    kind: 'run',
+    sessionId: 's1',
+    agentId: 'claude-code',
+    folder: '/work/app',
+    command: 'ssh root@prod.example.com',
+  } as const
+
+  it('never leaks an echoed SSH password typed char-by-char during terminals.takeOver into terminal_wait or terminal_read while preserving post-auth output', async () => {
+    const { manager, ptys } = host({ echo: true, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    // SSH starts and prints its password prompt.
+    pty.process = 'ssh'
+    pty.emit("ssh root@prod.example.com\r\nroot@prod.example.com's password: ")
+    await vi.advanceTimersByTimeAsync(50)
+
+    // User clicks Take Over before/during password entry.
+    expect(manager.takeOver(id)).toBe(true)
+
+    // While user holds takeover, terminal_read returns `held` and never peeks at mid-takeover output.
+    expect(
+      await manager.agentCall({ kind: 'read', sessionId: 's1', terminalId: id, lines: 50 }),
+    ).toEqual({ result: { kind: 'held' } })
+
+    // Agent calls terminal_wait while the user is actively typing their password.
+    const waitCall = manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 50 })
+
+    // User types password character-by-character, and PTY echoes it (e.g., echo-on transition race).
+    const secret = 'S3cr3t!SshPass#42'
+    for (const ch of secret) {
+      manager.input(id, ch)
+      pty.emit(ch)
+      await vi.advanceTimersByTimeAsync(20)
+    }
+    manager.input(id, '\r')
+    pty.emit('\r\nWelcome to Ubuntu 24.04.2 LTS\r\nroot@prod:~# ')
+    await vi.advanceTimersByTimeAsync(50)
+
+    // User hands the terminal back.
+    expect(manager.handBack(id)).toBe(true)
+
+    // Advance past quiet threshold so terminal_wait settles and returns post-handover state.
+    await vi.advanceTimersByTimeAsync(4_000)
+    const waited = await waitCall
+    expect(waited).toMatchObject({ result: { kind: 'output', reason: 'quiet' } })
+    const waitOutput =
+      'result' in waited && waited.result.kind === 'output' ? waited.result.output : ''
+    expect(waitOutput).not.toContain(secret)
+    expect(waitOutput).toContain("root@prod.example.com's password:")
+    expect(waitOutput).toContain('Welcome to Ubuntu 24.04.2 LTS')
+    expect(waitOutput).toContain('root@prod:~#')
+
+    // Subsequent terminal_read also never exposes the password.
+    const read = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 50,
+    })
+    const readOutput = 'result' in read && read.result.kind === 'output' ? read.result.output : ''
+    expect(readOutput).not.toContain(secret)
+    expect(readOutput).toContain('Welcome to Ubuntu 24.04.2 LTS')
+    expect(readOutput).toContain('root@prod:~#')
+
+    // Agent-visible buffer stored inside TerminalManager must not retain the plaintext password.
+    const internalTerminal = (
+      manager as unknown as {
+        terminals: Map<string, { agentReplay: { snapshot(): string } }>
+      }
+    ).terminals.get(id)!
+    expect(internalTerminal.agentReplay.snapshot()).not.toContain(secret)
+  })
+
+  it('prevents leaks when password is typed before ssh prompts, after ssh exits to shell, or echoed after handBack', async () => {
+    const { manager, ptys } = host({ echo: true, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    pty.process = 'ssh'
+    pty.emit('ssh root@prod.example.com\r\n')
+    await vi.advanceTimersByTimeAsync(50)
+
+    expect(manager.takeOver(id)).toBe(true)
+
+    // 1. User types password early (before prompt) and ssh drops back to local zsh, which echoes it
+    //    and reports `zsh: command not found: <password>`.
+    const earlySecret = 'EarlyP@ssw0rd!'
+    manager.input(id, `${earlySecret}\r`)
+    pty.emit(`${earlySecret}\r\nConnection closed by remote host\r\n% `)
+    await vi.advanceTimersByTimeAsync(50)
+
+    // 2. User accidentally types a second password into the local zsh prompt, then hands back
+    //    immediately before PTY finishes echoing the error line.
+    const lateSecret = 'LateS3cr3t99!'
+    manager.input(id, `${lateSecret}\r`)
+    expect(manager.handBack(id)).toBe(true)
+
+    // Delayed PTY echo arrives AFTER handBack.
+    pty.process = 'zsh'
+    pty.emit(`${lateSecret}\r\nzsh: command not found: ${lateSecret}\r\n% `)
+    await vi.advanceTimersByTimeAsync(100)
+
+    const waitRes = await (async () => {
+      const p = manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 50 })
+      await vi.advanceTimersByTimeAsync(2_000)
+      return p
+    })()
+    const waitOut =
+      'result' in waitRes && waitRes.result.kind === 'output' ? waitRes.result.output : ''
+    expect(waitOut).not.toContain(earlySecret)
+    expect(waitOut).not.toContain(lateSecret)
+    expect(waitOut).toContain('Connection closed by remote host')
+    expect(waitOut).toContain('zsh: command not found: [redacted]')
+
+    const readRes = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 50,
+    })
+    const readOut =
+      'result' in readRes && readRes.result.kind === 'output' ? readRes.result.output : ''
+    expect(readOut).not.toContain(earlySecret)
+    expect(readOut).not.toContain(lateSecret)
+  })
+
+  it('scrubs multi-attempt wrong/right passwords, unsubmitted input on handBack/Ctrl+C, and direct password-prompt typing without takeOver', async () => {
+    const { manager, ptys } = host({ echo: false, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    // Case A: Direct password typing when waiting === 'password' without takeOver, with unexpected PTY echo.
+    await prompts(pty, 'ssh', "root@prod's password: ")
+    expect((await manager.list())[0]?.waiting).toBe('password')
+    const directSecret = 'DirectPass#1'
+    manager.input(id, `${directSecret}\r`)
+    pty.emit(`${directSecret}\r\nPermission denied, please try again.\r\nroot@prod's password: `)
+    await vi.advanceTimersByTimeAsync(400)
+
+    // Case B: User clicks takeOver, types a wrong password, retries with the right password, and also
+    // types a partial unsubmitted secret before Ctrl+C and handBack.
+    expect(manager.takeOver(id)).toBe(true)
+    const wrongSecret = 'WrongTry#2'
+    manager.input(id, `${wrongSecret}\r`)
+    pty.emit(`${wrongSecret}\r\nPermission denied, please try again.\r\nroot@prod's password: `)
+    await vi.advanceTimersByTimeAsync(50)
+
+    const rightSecret = 'RightPass#3'
+    manager.input(id, `${rightSecret}\r`)
+    pty.emit(`${rightSecret}\r\nLast login: Tue Dec 16\r\nroot@prod:~# `)
+    await vi.advanceTimersByTimeAsync(50)
+
+    const partialSecret = 'AbortedSecret#4'
+    manager.input(id, partialSecret)
+    pty.emit(partialSecret)
+    manager.input(id, '\x03')
+    pty.emit('^C\r\nroot@prod:~# ')
+    await vi.advanceTimersByTimeAsync(50)
+
+    expect(manager.handBack(id)).toBe(true)
+
+    const readRes = await manager.agentCall({
+      kind: 'read',
+      sessionId: 's1',
+      terminalId: id,
+      lines: 50,
+    })
+    const out = 'result' in readRes && readRes.result.kind === 'output' ? readRes.result.output : ''
+    expect(out).not.toContain(directSecret)
+    expect(out).not.toContain(wrongSecret)
+    expect(out).not.toContain(rightSecret)
+    expect(out).not.toContain(partialSecret)
+    expect(out).toContain('Permission denied, please try again.')
+    expect(out).toContain('Last login: Tue Dec 16')
+    expect(out).toContain('root@prod:~#')
+  })
+
+  it('returns held from terminal_wait when the user keeps takeover past TERMINAL_WAIT_MS without leaking output', async () => {
+    const { manager, ptys } = host({ echo: true, icanon: true })
+    const id = terminalOf(await manager.agentCall(SSH_RUN))
+    const pty = ptys[0]!
+    await promptShown(pty)
+
+    pty.process = 'ssh'
+    pty.emit("root@prod's password: ")
+    await vi.advanceTimersByTimeAsync(50)
+    expect(manager.takeOver(id)).toBe(true)
+
+    const waitCall = manager.agentCall({ kind: 'wait', sessionId: 's1', terminalId: id, lines: 20 })
+    manager.input(id, 'StillTypingSecret')
+    pty.emit('StillTypingSecret')
+    await vi.advanceTimersByTimeAsync(25_000)
+
+    expect(await waitCall).toEqual({ result: { kind: 'held' } })
+  })
+})
+
+describe('restart lifecycle races and spawn failure rollback (#6156, #6157)', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  const params = { projectPath: '/work/app', sessionId: 's1', cols: 80, rows: 24 }
+
+  function setupRestartHost() {
+    const ptys: FakePty[] = []
+    const events: Array<{ kind: 'info' | 'removed'; id: string; exitCode?: number | null }> = []
+    let failNextSpawn = false
+    const projects = new ProjectRegistry('linux', async (p) => p)
+    projects.set(['/work/app'])
+    const manager = new TerminalManager({
+      platform: 'linux',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/bash' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        if (failNextSpawn) {
+          failNextSpawn = false
+          throw new Error('injected spawn failure')
+        }
+        const pty = new FakePty(4200 + ptys.length)
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: () => undefined,
+        replay: () => undefined,
+        info: (info) => events.push({ kind: 'info', id: info.id, exitCode: info.exitCode }),
+        removed: (id) => events.push({ kind: 'removed', id }),
+      },
+    })
+    return {
+      manager,
+      ptys,
+      events,
+      failNextSpawn: () => {
+        failNextSpawn = true
+      },
+    }
+  }
+
+  it('cancels a pending restart when the terminal is killed or manager is disposed (#6156)', async () => {
+    const { manager, ptys, events } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+
+    const pending = manager.restart(id)
+    manager.kill(id)
+
+    await expect(pending).rejects.toMatchObject({ code: 'not_found' })
+    expect(await manager.list()).toEqual([])
+    expect(events.at(-1)).toEqual({ kind: 'removed', id })
+
+    manager.dispose()
+    expect(ptys.filter((pty) => pty.killCalls === 0)).toEqual([])
+  })
+
+  it('stops every superseded PTY across overlapping concurrent restarts (#6156)', async () => {
+    const { manager, ptys } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+
+    const [first, second] = await Promise.all([manager.restart(id), manager.restart(id)])
+    expect(first.id).toBe(id)
+    expect(second.id).toBe(id)
+    expect(ptys).toHaveLength(3)
+
+    // Input reaches only the latest replacement PTY.
+    manager.input(id, 'echo ok\r')
+    expect(ptys[2]!.written).toEqual(['echo ok\r'])
+    expect(ptys[1]!.written).toEqual([])
+    expect(ptys[1]!.killCalls).toBe(1)
+
+    manager.kill(id)
+    manager.dispose()
+    expect(ptys.map((pty) => pty.killCalls)).toEqual([1, 1, 1])
+  })
+
+  it('preserves exited status on failed restart of an exited terminal and recovers on retry (#6157)', async () => {
+    const { manager, ptys, failNextSpawn } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+    ptys[0]!.emitExit(0)
+    expect((await manager.list())[0]!.exitCode).toBe(0)
+
+    failNextSpawn()
+    await expect(manager.restart(id)).rejects.toThrow('injected spawn failure')
+
+    const listed = (await manager.list())[0]!
+    expect(listed.exitCode).toBe(0)
+    expect(ptys).toHaveLength(1)
+
+    const recovered = await manager.restart(id)
+    expect(recovered.exitCode).toBeNull()
+    manager.input(id, 'echo recovered\r')
+    expect(ptys[1]!.written).toEqual(['echo recovered\r'])
+    manager.dispose()
+  })
+
+  it('marks a previously running terminal as exited when replacement spawn fails (#6157)', async () => {
+    const { manager, ptys, events, failNextSpawn } = setupRestartHost()
+    const { id } = await manager.create('window', params)
+    expect((await manager.list())[0]!.exitCode).toBeNull()
+
+    failNextSpawn()
+    await expect(manager.restart(id)).rejects.toThrow('injected spawn failure')
+
+    const listed = (await manager.list())[0]!
+    expect(listed.exitCode).toBe(1)
+    expect(listed.busy).toBe(false)
+    expect(ptys[0]!.killCalls).toBe(1)
+    expect(events.at(-1)).toMatchObject({ kind: 'info', id, exitCode: 1 })
+
+    const recovered = await manager.restart(id)
+    expect(recovered.exitCode).toBeNull()
+    manager.input(id, 'echo back\r')
+    expect(ptys[1]!.written).toEqual(['echo back\r'])
+    manager.dispose()
+  })
+})
+
+describe('terminal attach dimensions and pending flush', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it('returns the current PTY cols and rows alongside replay across resizes (#6359)', async () => {
+    const { manager, ptys } = host()
+    const { id } = await manager.create('win:1', {
+      projectPath: '/work/app',
+      cols: 62,
+      rows: 28,
+    })
+    ptys[0]!.emit('\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m' + ' '.repeat(61) + '\r \rprompt % ')
+
+    const initial = manager.attach('win:1', id)
+    expect(initial.cols).toBe(62)
+    expect(initial.rows).toBe(28)
+    expect(initial.replay).toContain('prompt % ')
+
+    manager.resize(id, 90, 34)
+    const resized = manager.attach('win:2', id)
+    expect(resized.cols).toBe(90)
+    expect(resized.rows).toBe(34)
+    expect(resized.replay).toBe(initial.replay)
+    manager.dispose()
+  })
+
+  it('flushes pending bytes into replay without duplicating terminal.data to the attaching port (#6359)', async () => {
+    const ptys: FakePty[] = []
+    const delivered: Array<{ id: string; data: string; ports: string[] }> = []
+    const projects = new ProjectRegistry('darwin', async (p) => p)
+    projects.set(['/work/app'])
+    const manager = new TerminalManager({
+      platform: 'darwin',
+      appVersion: '0.0.0',
+      env: { SHELL: '/bin/zsh' },
+      projects,
+      findOnPath: async () => null,
+      loadPty: async () => () => {
+        const pty = new FakePty()
+        ptys.push(pty)
+        return pty
+      },
+      sink: {
+        data: (id, data, ports) => delivered.push({ id, data, ports: [...ports] }),
+        replay: () => undefined,
+        info: () => undefined,
+        removed: () => undefined,
+      },
+    })
+
+    const { id } = await manager.create('win:1', {
+      projectPath: '/work/app',
+      cols: 80,
+      rows: 24,
+    })
+    // Subscribe a second observer port so we can verify it still receives the flushed burst.
+    manager.attach('win:2', id)
+
+    // First chunk flushes immediately; second chunk within batchMs stays in `pending`.
+    ptys[0]!.emit('first-')
+    delivered.length = 0
+    ptys[0]!.emit('second-\x1b[6n')
+
+    const snapshot = manager.attach('win:1', id)
+    expect(snapshot).toEqual({ replay: 'first-second-\x1b[6n', cols: 80, rows: 24 })
+    // `win:1` must not also receive `second-` via `terminal.data`, while `win:2` still does.
+    expect(delivered).toEqual([{ id, data: 'second-\x1b[6n', ports: ['win:2'] }])
+    // Frontends are subscribed, so terminal-host must not synthesize a headless DSR reply.
+    expect(ptys[0]!.written).toEqual([])
+
+    // Subsequent output resumes normal delivery to `win:1`.
+    delivered.length = 0
+    await vi.advanceTimersByTimeAsync(TERMINAL_FLOW.batchMs + 1)
+    ptys[0]!.emit('third')
+    expect(delivered).toEqual([{ id, data: 'third', ports: ['win:1', 'win:2'] }])
+    manager.dispose()
   })
 })

@@ -1,13 +1,22 @@
 import { describe, expect, it } from 'vitest'
 import {
   collectVisibleExternalSymlinks,
+  createHostFileBrowserState,
+  createHostFilePreviewState,
   filePreviewHeaderNoteState,
   folderEntryCount,
   formatExternalSymlinkPreview,
+  getHostFileSaveTarget,
+  hostFileBrowserReducer,
+  hostFilePreviewReducer,
   initialFilesNarrowDrawerOpen,
+  isHostFilePreviewDirty,
   isMarkdownPath,
   isMarkdownRendered,
   nextFilesDrawerOpenOnWidthChange,
+  shouldReloadHostBrowserDir,
+  type FileContent,
+  type HostFsEntry,
 } from './files'
 
 describe('folderEntryCount', () => {
@@ -300,6 +309,370 @@ describe('initialFilesNarrowDrawerOpen & nextFilesDrawerOpenOnWidthChange', () =
         railOpen: false,
         hasOpenFiles: false,
       }),
+    ).toBe(false)
+  })
+})
+
+describe('hostFilePreviewReducer & save target coherence (#6161)', () => {
+  const entryA: HostFsEntry = {
+    name: 'preview-a.txt',
+    path: '/tmp/preview-a.txt',
+    kind: 'file',
+    size: 9,
+    mtimeMs: 1,
+    hidden: false,
+    readable: true,
+    writable: true,
+  }
+  const entryB: HostFsEntry = {
+    name: 'preview-b.txt',
+    path: '/tmp/preview-b.txt',
+    kind: 'file',
+    size: 9,
+    mtimeMs: 2,
+    hidden: false,
+    readable: true,
+    writable: true,
+  }
+  const contentA: FileContent = {
+    kind: 'text',
+    path: entryA.path,
+    size: 9,
+    text: 'content A',
+    version: 'ver-a',
+    editable: true,
+  }
+  const contentB: FileContent = {
+    kind: 'text',
+    path: entryB.path,
+    size: 9,
+    text: 'content B',
+    version: 'ver-b',
+    editable: true,
+  }
+
+  it('discards a slow read for file A after switching to file B and preserves B as save target', () => {
+    let state = createHostFilePreviewState('host-1')
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 1,
+      hostId: 'host-1',
+      entry: entryA,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 2,
+      hostId: 'host-1',
+      entry: entryB,
+    })
+
+    // File B resolves first.
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 2,
+      hostId: 'host-1',
+      path: entryB.path,
+      content: contentB,
+    })
+    expect(state.selected?.path).toBe(entryB.path)
+    expect(state.preview).toEqual(contentB)
+    expect(state.draftText).toBe('content B')
+    expect(state.loading).toBe(false)
+
+    // Slow read for file A resolves last: must not overwrite B's preview, draft, or version.
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 1,
+      hostId: 'host-1',
+      path: entryA.path,
+      content: contentA,
+    })
+    expect(state.selected?.path).toBe(entryB.path)
+    expect(state.preview).toEqual(contentB)
+    expect(state.draftText).toBe('content B')
+
+    // Editing and resolving the save target must combine B's path, B's draft, and B's version.
+    state = hostFilePreviewReducer(state, { type: 'editDraft', text: 'content B edited' })
+    expect(isHostFilePreviewDirty(state)).toBe(true)
+    expect(getHostFileSaveTarget(state, 'host-1')).toEqual({
+      seq: 2,
+      hostId: 'host-1',
+      path: entryB.path,
+      text: 'content B edited',
+      version: 'ver-b',
+    })
+    // Host mismatch must never produce a save target for another host.
+    expect(getHostFileSaveTarget(state, 'host-2')).toBeNull()
+  })
+
+  it('ignores stale read failures and stale responses after preview is cleared or closed', () => {
+    let state = createHostFilePreviewState('host-1')
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 1,
+      hostId: 'host-1',
+      entry: entryA,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 2,
+      hostId: 'host-1',
+      entry: entryB,
+    })
+
+    // File A fails while B is still loading: must not clear loading or show A's error.
+    state = hostFilePreviewReducer(state, {
+      type: 'failRead',
+      seq: 1,
+      hostId: 'host-1',
+      path: entryA.path,
+      error: 'ENOENT',
+    })
+    expect(state.loading).toBe(true)
+    expect(state.error).toBeNull()
+
+    // Dialog closes or host switches -> clear with newer sequence.
+    state = hostFilePreviewReducer(state, { type: 'clear', seq: 3, hostId: 'host-2' })
+    expect(state.selected).toBeNull()
+    expect(state.loading).toBe(false)
+
+    // File B finishes after close/host-switch -> must be discarded.
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 2,
+      hostId: 'host-1',
+      path: entryB.path,
+      content: contentB,
+    })
+    expect(state.selected).toBeNull()
+    expect(state.preview).toBeNull()
+    expect(state.draftText).toBeNull()
+  })
+
+  it('guards in-flight save completion against switching files and preserves newer edits', () => {
+    let state = createHostFilePreviewState(null)
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 1,
+      hostId: null,
+      entry: entryA,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 1,
+      hostId: null,
+      path: entryA.path,
+      content: contentA,
+    })
+    state = hostFilePreviewReducer(state, { type: 'editDraft', text: 'content A v2' })
+    state = hostFilePreviewReducer(state, {
+      type: 'startSave',
+      seq: 1,
+      hostId: null,
+      path: entryA.path,
+    })
+    expect(state.saving).toBe(true)
+
+    // User continues typing while save is in flight: save updates baseline version/text without
+    // losing the newer draft edits.
+    state = hostFilePreviewReducer(state, { type: 'editDraft', text: 'content A v3' })
+    state = hostFilePreviewReducer(state, {
+      type: 'finishSave',
+      seq: 1,
+      hostId: null,
+      path: entryA.path,
+      savedText: 'content A v2',
+      version: 'ver-a-2',
+    })
+    expect(state.saving).toBe(false)
+    expect(state.preview?.kind === 'text' ? state.preview.version : null).toBe('ver-a-2')
+    expect(state.draftText).toBe('content A v3')
+    expect(isHostFilePreviewDirty(state)).toBe(true)
+
+    // Start another save, then switch to file B before save resolves: old finishSave is ignored.
+    state = hostFilePreviewReducer(state, {
+      type: 'startSave',
+      seq: 1,
+      hostId: null,
+      path: entryA.path,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 2,
+      hostId: null,
+      entry: entryB,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 2,
+      hostId: null,
+      path: entryB.path,
+      content: contentB,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'finishSave',
+      seq: 1,
+      hostId: null,
+      path: entryA.path,
+      savedText: 'content A v3',
+      version: 'ver-a-3',
+    })
+    expect(state.selected?.path).toBe(entryB.path)
+    expect(state.preview).toEqual(contentB)
+    expect(state.draftText).toBe('content B')
+  })
+
+  it('rejects mismatched response paths and only clears matching paths on delete/rename', () => {
+    let state = createHostFilePreviewState('host-1')
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 1,
+      hostId: 'host-1',
+      entry: entryB,
+    })
+    // Response claims content for A even under B's seq: rejected.
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 1,
+      hostId: 'host-1',
+      path: entryB.path,
+      content: contentA,
+    })
+    expect(state.preview).toBeNull()
+    expect(state.loading).toBe(true)
+
+    // Deleting unrelated file A leaves B intact.
+    state = hostFilePreviewReducer(state, {
+      type: 'clearIfPath',
+      seq: 2,
+      hostId: 'host-1',
+      path: entryA.path,
+    })
+    expect(state.selected?.path).toBe(entryB.path)
+    expect(state.seq).toBe(1)
+
+    // Deleting selected file B clears state and bumps seq so late read for B is discarded.
+    state = hostFilePreviewReducer(state, {
+      type: 'clearIfPath',
+      seq: 2,
+      hostId: 'host-1',
+      path: entryB.path,
+    })
+    expect(state.selected).toBeNull()
+    expect(state.seq).toBe(2)
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 1,
+      hostId: 'host-1',
+      path: entryB.path,
+      content: contentB,
+    })
+    expect(state.preview).toBeNull()
+  })
+})
+
+describe('hostFileBrowserReducer & mutation reload guard (#6488)', () => {
+  const sampleEntry: HostFsEntry = {
+    name: 'readme.md',
+    path: '/home/a/readme.md',
+    kind: 'file',
+    size: 42,
+    mtimeMs: 1,
+    hidden: false,
+    readable: true,
+    writable: true,
+  }
+
+  it('clears roots, entries, currentPath, pathDraft, and parentPath on host switch and ignores stale host updates', () => {
+    let state = createHostFileBrowserState('host-a', true)
+    state = hostFileBrowserReducer(state, {
+      type: 'rootsLoaded',
+      hostId: 'host-a',
+      sep: '/',
+      roots: [{ label: 'Home', path: '/home/a', kind: 'home' }],
+    })
+    state = hostFileBrowserReducer(state, {
+      type: 'dirLoaded',
+      hostId: 'host-a',
+      path: '/home/a/docs',
+      parent: '/home/a',
+      entries: [sampleEntry],
+      truncated: true,
+    })
+    expect(state.roots).toHaveLength(1)
+    expect(state.entries).toHaveLength(1)
+    expect(state.currentPath).toBe('/home/a/docs')
+    expect(state.pathDraft).toBe('/home/a/docs')
+    expect(state.parentPath).toBe('/home/a')
+
+    // Switch to host-b: all host-a listing state clears immediately before fs.roots resolves.
+    state = hostFileBrowserReducer(state, { type: 'reset', hostId: 'host-b', loading: true })
+    expect(state).toEqual({
+      hostId: 'host-b',
+      sep: '/',
+      roots: [],
+      currentPath: '',
+      pathDraft: '',
+      parentPath: null,
+      entries: [],
+      truncated: false,
+      loading: true,
+      error: null,
+    })
+
+    // Late host-a response must be ignored.
+    const afterStale = hostFileBrowserReducer(state, {
+      type: 'dirLoaded',
+      hostId: 'host-a',
+      path: '/home/a/other',
+      parent: '/home/a',
+      entries: [sampleEntry],
+      truncated: false,
+    })
+    expect(afterStale).toBe(state)
+
+    // If host-b fails to load roots, error is shown with empty roots/entries (never host-a's).
+    state = hostFileBrowserReducer(state, {
+      type: 'fail',
+      hostId: 'host-b',
+      error: 'Host offline',
+    })
+    expect(state.loading).toBe(false)
+    expect(state.error).toBe('Host offline')
+    expect(state.roots).toEqual([])
+    expect(state.entries).toEqual([])
+    expect(state.currentPath).toBe('')
+    expect(state.pathDraft).toBe('')
+  })
+
+  it('only reloads after an async mutation when still open on the same host and directory', () => {
+    expect(
+      shouldReloadHostBrowserDir(
+        { open: true, hostId: 'host-a', currentPath: '/home/a/docs' },
+        { hostId: 'host-a', dir: '/home/a/docs' },
+      ),
+    ).toBe(true)
+
+    // User navigated to another folder before mutation completed: do not snap back.
+    expect(
+      shouldReloadHostBrowserDir(
+        { open: true, hostId: 'host-a', currentPath: '/home/a/other' },
+        { hostId: 'host-a', dir: '/home/a/docs' },
+      ),
+    ).toBe(false)
+
+    // User switched hosts or closed dialog before mutation completed.
+    expect(
+      shouldReloadHostBrowserDir(
+        { open: true, hostId: 'host-b', currentPath: '/home/a/docs' },
+        { hostId: 'host-a', dir: '/home/a/docs' },
+      ),
+    ).toBe(false)
+    expect(
+      shouldReloadHostBrowserDir(
+        { open: false, hostId: 'host-a', currentPath: '/home/a/docs' },
+        { hostId: 'host-a', dir: '/home/a/docs' },
+      ),
     ).toBe(false)
   })
 })

@@ -40,6 +40,8 @@ asarUnpack:
   # serve-sim's runtime dependency, which it cannot import from inside app.asar.
   - node_modules/ws/**
   - node_modules/agent-device/**
+  # The remote host's WebRTC loads its prebuilt addon from the real file system.
+  - node_modules/@node-datachannel/**
   - out/main/chunks/router-*.js
 # The postinstall step (tools/install/app-deps.mjs) already readied node-pty for Electron: its
 # prebuilt binaries on Windows, a build from source on macOS and Linux.
@@ -69,6 +71,8 @@ mac:
     NSDownloadsFolderUsageDescription: A command that an agent or the terminal runs wants to access files in your Downloads folder.
     NSRemovableVolumesUsageDescription: A command that an agent or the terminal runs wants to access files on a removable volume.
     NSNetworkVolumesUsageDescription: A command that an agent or the terminal runs wants to access files on a network volume.
+    # Persists the selected custom Dock icon after Kettu quits without modifying the signed bundle.
+    NSDockTilePlugIn: KettuDockTile.docktileplugin
   # Without a Developer ID the update links to the release, so the dmg is all a release needs.
   # electron-builder.mac-signed.yml adds the zip that Squirrel.Mac installs from.
   target:
@@ -82,6 +86,15 @@ mac:
   identity: '-'
   hardenedRuntime: false
   notarize: false
+  # Un-ignores Contents/PlugIns/KettuDockTile.docktileplugin so both ad-hoc and Developer ID
+  # builds sign it before sealing the outer app bundle.
+  sign: ./tools/workflow/mac-sign-app.mjs
+  # Placed in Contents/PlugIns before signing so com.apple.dock.extra can load it when Kettu quits.
+  extraFiles:
+    - from: out/dock-tile
+      to: PlugIns
+      filter:
+        - 'KettuDockTile.docktileplugin/**/*'
   # Chromium's licenses, which the Windows and Linux builds ship beside the app from Electron's own
   # files but the macOS app bundle leaves out.
   extraResources:
@@ -99,11 +112,15 @@ mac:
     - '!node_modules/node-pty/build/{Makefile,*.mk,config.gypi,gyp-mac-tool,node_gyp_bins}{,/**/*}'
     - '!node_modules/node-pty/build/Release/{obj.target,.deps,node-addon-api@*}{,/**/*}'
     - '!node_modules/node-pty/**/*.{pdb,test.js,map}'
+    # node-datachannel ships its C++ sources and build files; only its loader runs.
+    - '!node_modules/node-datachannel/{src,CMakeLists.txt,*.md,*.config.*,tsconfig.json}{,/**/*}'
+    - '!node_modules/node-datachannel/**/*.map'
     - '!out/third-party-notices.txt'
     # The daemon's build, which ships as a package of its own.
     - '!out/daemon{,/**/*}'
     # Helpers are shipped outside app.asar via extraResources.
     - '!out/helpers{,/**/*}'
+    - '!out/dock-tile{,/**/*}'
     - '!node_modules/node-pty/prebuilds/win32-*{,/**/*}'
 dmg:
   artifactName: ${productName}-${version}-${arch}.${ext}
@@ -131,11 +148,15 @@ win:
     - '!node_modules/node-pty/build/{Makefile,*.mk,config.gypi,gyp-mac-tool,node_gyp_bins}{,/**/*}'
     - '!node_modules/node-pty/build/Release/{obj.target,.deps,node-addon-api@*}{,/**/*}'
     - '!node_modules/node-pty/**/*.{pdb,test.js,map}'
+    # node-datachannel ships its C++ sources and build files; only its loader runs.
+    - '!node_modules/node-datachannel/{src,CMakeLists.txt,*.md,*.config.*,tsconfig.json}{,/**/*}'
+    - '!node_modules/node-datachannel/**/*.map'
     - '!out/third-party-notices.txt'
     # The daemon's build, which ships as a package of its own.
     - '!out/daemon{,/**/*}'
     # Helpers are shipped outside app.asar via extraResources.
     - '!out/helpers{,/**/*}'
+    - '!out/dock-tile{,/**/*}'
     - '!node_modules/node-pty/prebuilds/darwin-*{,/**/*}'
 nsis:
   artifactName: ${productName}-${version}-${arch}-setup.${ext}
@@ -164,11 +185,15 @@ linux:
     - '!node_modules/node-pty/build/{Makefile,*.mk,config.gypi,gyp-mac-tool,node_gyp_bins}{,/**/*}'
     - '!node_modules/node-pty/build/Release/{obj.target,.deps,node-addon-api@*}{,/**/*}'
     - '!node_modules/node-pty/**/*.{pdb,test.js,map}'
+    # node-datachannel ships its C++ sources and build files; only its loader runs.
+    - '!node_modules/node-datachannel/{src,CMakeLists.txt,*.md,*.config.*,tsconfig.json}{,/**/*}'
+    - '!node_modules/node-datachannel/**/*.map'
     - '!out/third-party-notices.txt'
     # The daemon's build, which ships as a package of its own.
     - '!out/daemon{,/**/*}'
     # Helpers are shipped outside app.asar via extraResources.
     - '!out/helpers{,/**/*}'
+    - '!out/dock-tile{,/**/*}'
     - '!node_modules/node-pty/prebuilds{,/**/*}'
 appImage:
   # No version in the name: an update replaces the file a launcher already points at.

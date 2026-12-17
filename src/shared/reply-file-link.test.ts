@@ -5,10 +5,13 @@ import {
   isBareFileWithLine,
   parseReplyFileRef,
   safeDecodePercent,
+  shouldPreserveFileLinkLabel,
   type ReplyProjectIndex,
 } from './reply-file-link'
 
 const MAC_ROOT = '/Users/dev/project'
+const REMOTE_HOST_ID = '0123456789abcdef0123456789abcdef'
+const REMOTE_MAC_ROOT = `kettu-host:${REMOTE_HOST_ID}:/Users/dev/project`
 const WIN_ROOT = 'C:\\Users\\dev\\project'
 
 function makeIndex(partial: Partial<ReplyProjectIndex> = {}): ReplyProjectIndex {
@@ -249,6 +252,61 @@ describe('parseReplyFileRef', () => {
       explicitRelative: false,
       trailingSlash: false,
     })
+
+    // Remote macOS host-qualified roots must also fold /private aliases, case, NFC, and ~/.
+    expect(
+      parseReplyFileRef(
+        '/private/var/folders/ab/work/batch2_skc_review.html',
+        `kettu-host:${REMOTE_HOST_ID}:/var/folders/ab/work`,
+        true,
+        'darwin',
+      ),
+    ).toEqual({
+      path: 'batch2_skc_review.html',
+      line: null,
+      absolute: true,
+      explicitRelative: false,
+      trailingSlash: false,
+    })
+
+    expect(
+      parseReplyFileRef(
+        '/Users/Dev/Project/batch2_skc_review.html',
+        REMOTE_MAC_ROOT,
+        true,
+        'darwin',
+      ),
+    ).toEqual({
+      path: 'batch2_skc_review.html',
+      line: null,
+      absolute: true,
+      explicitRelative: false,
+      trailingSlash: false,
+    })
+
+    expect(
+      parseReplyFileRef(
+        `file:///Users/Dev/Project/batch2_skc_review.html`,
+        REMOTE_MAC_ROOT,
+        true,
+        'darwin',
+      ),
+    ).toEqual({
+      path: 'batch2_skc_review.html',
+      line: null,
+      absolute: true,
+      explicitRelative: false,
+      trailingSlash: false,
+    })
+
+    expect(
+      parseReplyFileRef(
+        `/Users/dev/${'Caf\u00e9'}/batch2_skc_review.html`,
+        `kettu-host:${REMOTE_HOST_ID}:/Users/dev/${'Cafe\u0301'}`,
+        true,
+        'darwin',
+      )?.path,
+    ).toBe('batch2_skc_review.html')
   })
 
   it('expands ~/ paths only when they resolve strictly inside projectPath', () => {
@@ -413,5 +471,192 @@ describe('classifyReplyProjectRef', () => {
 
     const lineOnFolder = parseReplyFileRef('reports:1', MAC_ROOT, true, 'darwin')
     expect(lineOnFolder).toBeNull()
+  })
+
+  it('falls back to case-insensitive index matching on macOS/Windows while preserving disk casing and keeping Linux case-sensitive (#5602)', () => {
+    const index = makeIndex({
+      known: new Set(['Reports/Batch2_SKC_Review.html', 'docs/ReadMe.md', 'docs/readme.md']),
+      knownFolders: new Set(['Reports', 'Output']),
+      ignored: ['Dist/Export.html'],
+      ignoredFolders: ['Output'],
+    })
+    const folderReads = {
+      Output: { status: 'read' as const, files: ['Output/QA-1.jpg'], folders: ['Output/SubDir'] },
+    }
+
+    const htmlRef = parseReplyFileRef('reports/batch2_skc_review.html', MAC_ROOT, true, 'darwin')!
+    expect(classifyReplyProjectRef(htmlRef, index, folderReads, true, true, 'darwin')).toEqual({
+      kind: 'file',
+      path: 'Reports/Batch2_SKC_Review.html',
+    })
+    expect(classifyReplyProjectRef(htmlRef, index, folderReads, true, true, 'win32')).toEqual({
+      kind: 'file',
+      path: 'Reports/Batch2_SKC_Review.html',
+    })
+    expect(classifyReplyProjectRef(htmlRef, index, folderReads, true, true, 'linux')).toBeNull()
+
+    // Exact casing always wins when both variants exist.
+    const exactRef = parseReplyFileRef('docs/readme.md', MAC_ROOT, true, 'darwin')!
+    expect(classifyReplyProjectRef(exactRef, index, folderReads, true, true, 'darwin')).toEqual({
+      kind: 'file',
+      path: 'docs/readme.md',
+    })
+
+    // Ignored files, ignored folders, and read folder entries also fold case on darwin/win32.
+    const ignoredRef = parseReplyFileRef('dist/export.html', MAC_ROOT, false, 'darwin')!
+    expect(classifyReplyProjectRef(ignoredRef, index, folderReads, false, true, 'darwin')).toEqual({
+      kind: 'file',
+      path: 'Dist/Export.html',
+    })
+
+    const readEntryRef = parseReplyFileRef('output/qa-1.jpg', MAC_ROOT, true, 'darwin')!
+    expect(classifyReplyProjectRef(readEntryRef, index, folderReads, true, true, 'darwin')).toEqual(
+      {
+        kind: 'file',
+        path: 'Output/QA-1.jpg',
+      },
+    )
+
+    const insideIgnoredRef = parseReplyFileRef('output/new_report.html', MAC_ROOT, true, 'darwin')!
+    expect(
+      classifyReplyProjectRef(insideIgnoredRef, index, folderReads, true, true, 'darwin'),
+    ).toEqual({
+      kind: 'file',
+      path: 'output/new_report.html',
+    })
+    expect(
+      classifyReplyProjectRef(insideIgnoredRef, index, folderReads, true, true, 'linux'),
+    ).toBeNull()
+  })
+})
+
+describe('shouldPreserveFileLinkLabel', () => {
+  it('preserves author-written short aliases and custom descriptions on local file links', () => {
+    expect(
+      shouldPreserveFileLinkLabel('#01', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'file:///Users/dev/project/docs/long-example-filename.md#L10',
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPreserveFileLinkLabel('#67', {
+        path: 'docs/consensus.md',
+        rawHref: 'C:/ExampleProject/docs/consensus.md:67',
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPreserveFileLinkLabel('见第 10 行', {
+        path: 'docs/long-example-filename.md',
+        rawHref: './docs/long-example-filename.md#L10-L20',
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPreserveFileLinkLabel('#L10', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'docs/long-example-filename.md#L10',
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPreserveFileLinkLabel('session/index.ts', {
+        path: 'src/features/session/index.ts',
+        rawHref: 'src/features/session/index.ts',
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPreserveFileLinkLabel('notes.md (L10)', {
+        path: 'docs/notes.md',
+        rawHref: 'file:///Users/dev/project/docs/notes.md#L10',
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPreserveFileLinkLabel('Plan', {
+        path: '/Users/dev/.claude/plans/my-plan.md',
+        rawHref: 'file:///Users/dev/.claude/plans/my-plan.md#L5',
+      }),
+    ).toBe(true)
+  })
+
+  it('uses the default filename and line chip when the label only echoes the path, filename, or href', () => {
+    expect(
+      shouldPreserveFileLinkLabel('', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'docs/long-example-filename.md:10',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('   ', {
+        path: 'docs/long-example-filename.md',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('long-example-filename.md', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'docs/long-example-filename.md:10',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('long-example-filename.md:10', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'docs/long-example-filename.md#L10',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('long-example-filename.md#L10-L20', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'docs/long-example-filename.md#L10-L20',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('./docs/long-example-filename.md', {
+        path: 'docs/long-example-filename.md',
+        rawHref: './docs/long-example-filename.md',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('file:///Users/dev/project/docs/long-example-filename.md#L10', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'file:///Users/dev/project/docs/long-example-filename.md#L10',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('c:\\exampleproject\\docs\\long-example-filename.md:10', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'C:/ExampleProject/docs/long-example-filename.md:10',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('file:///C:/ExampleProject/docs/long-example-filename.md:10', {
+        path: 'docs/long-example-filename.md',
+        rawHref: 'C:/ExampleProject/docs/long-example-filename.md:10',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('%E6%9C%88%E6%8A%A5.xlsx', {
+        path: 'reports/月报.xlsx',
+        rawHref: './reports/%E6%9C%88%E6%8A%A5.xlsx',
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPreserveFileLinkLabel('docs/', {
+        path: 'docs',
+        rawHref: './docs/',
+      }),
+    ).toBe(false)
   })
 })

@@ -17,9 +17,16 @@ import { useRefresh } from '@renderer/components/refresh'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { errorMessage } from '@renderer/lib/host'
+import { useHostsStore } from '@renderer/stores/hosts'
+import { useSettingsStore } from '@renderer/stores/settings'
 import { ControlError, Pill, SetButton } from './controls'
 import { relayLatencyTier } from './relay-latency'
-import { officialRegionLabel, summarizeOfficialRelay } from './relay-ui-model'
+import {
+  groupClientCloudRelays,
+  officialRegionLabel,
+  summarizeOfficialRelay,
+} from './relay-ui-model'
+import { regionGroupOf } from '@shared/remote/relay-regions'
 import { DeviceTile } from './remote-parts'
 import { ItemLine, Thing } from './rows'
 import {
@@ -28,6 +35,23 @@ import {
   SettingsDialogFooter,
   SettingsDialogHeader,
 } from './settings-dialog'
+
+/** Subscribes to official relay nodes only while the relay summary row is mounted. */
+export function ClientRelayNodesSummaryFromStore() {
+  const nodes = useHostsStore((s) => s.status?.relayNodes ?? null)
+  const preference = useSettingsStore((s) => s.settings.remote.relayPreference)
+  if (!nodes || nodes.official.length === 0) return null
+  return (
+    <ClientRelayNodesSummary
+      nodes={nodes}
+      preference={preference}
+      onSelect={async (next) => {
+        await window.kettu.settings.update({ remote: { relayPreference: next } })
+      }}
+      onMeasure={() => window.kettu.hosts.measureRelays()}
+    />
+  )
+}
 
 /** Probe button using Kettu's native 3x3 TurnDots while measuring official relay latency. */
 export function ClientRelayNodesMeasureButton({
@@ -234,6 +258,39 @@ export function ClientRelayNodesCard({
   }
 
   const autoSelected = summary.activePreference === 'auto'
+  const grouped = groupClientCloudRelays(summary.orderedNodes)
+  const showGroupHeaders = grouped.official.length > 0 && grouped.community.length > 0
+
+  const renderNodeItem = (node: ClientRelayNodes['official'][number]) => {
+    const value = `official:${node.id}`
+    const selected = summary.activePreference === value
+    const tierGroup = regionGroupOf(node)
+    return (
+      <li key={node.url} className="k-relay-node-item">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={selected}
+          className="k-list__row k-relay-node"
+          data-selected={selected || undefined}
+          onClick={() => choose(value)}
+        >
+          <span className="k-relay-node__check k-relay-node__check--radio" aria-hidden>
+            {selected && <Icon icon={Tick02Icon} size={11} />}
+          </span>
+          <span className="k-list__name k-relay-node__title">
+            <span>{officialRegionLabel(t, i18n.language, node)}</span>
+            {tierGroup === 'official' ? (
+              <Pill className="ks-badge-pro">{t('remote.relay.combo.officialShort')}</Pill>
+            ) : (
+              <Pill>{t('remote.relay.combo.communityBadge')}</Pill>
+            )}
+          </span>
+          <ClientNodePill inUse={node.inUse} rtt={node.rtt} />
+        </button>
+      </li>
+    )
+  }
 
   return (
     <div className="k-block">
@@ -265,28 +322,22 @@ export function ClientRelayNodesCard({
             <Pill tone="primary">{t('hosts.relayNodes.recommended')}</Pill>
           </button>
         </li>
-        {summary.orderedNodes.map((node) => {
-          const value = `official:${node.id}`
-          const selected = summary.activePreference === value
-          return (
-            <li key={node.url} className="k-relay-node-item">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                className="k-list__row k-relay-node"
-                data-selected={selected || undefined}
-                onClick={() => choose(value)}
-              >
-                <span className="k-relay-node__check k-relay-node__check--radio" aria-hidden>
-                  {selected && <Icon icon={Tick02Icon} size={11} />}
-                </span>
-                <span className="k-list__name">{officialRegionLabel(t, i18n.language, node)}</span>
-                <ClientNodePill inUse={node.inUse} rtt={node.rtt} />
-              </button>
+        {showGroupHeaders ? (
+          <>
+            <li className="k-relay-node-group" role="presentation">
+              <span>{t('hosts.relayNodes.officialGroupLabel')}</span>
+              <Pill className="ks-badge-pro">{t('remote.relay.combo.proBadge')}</Pill>
             </li>
-          )
-        })}
+            {grouped.official.map(renderNodeItem)}
+            <li className="k-relay-node-group" role="presentation">
+              <span>{t('hosts.relayNodes.communityGroupLabel')}</span>
+              <Pill>{t('remote.relay.combo.freeBadge')}</Pill>
+            </li>
+            {grouped.community.map(renderNodeItem)}
+          </>
+        ) : (
+          summary.orderedNodes.map(renderNodeItem)
+        )}
       </ul>
     </div>
   )

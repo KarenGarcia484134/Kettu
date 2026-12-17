@@ -1,47 +1,179 @@
-// What a Bot's page says while it takes no new work: paused, or its home computer offline as seen
-// from another computer. The banner sits under the top bar; the composer stays, dimmed.
+// What a Bot's page says while it takes no new work: paused, relocated to another computer,
+// or its home computer offline as seen from another computer (with explicit local takeover).
 
-import { PauseIcon, PlayIcon, WifiDisconnected01Icon } from '@hugeicons/core-free-icons'
+import { useState } from 'react'
+import {
+  ArrowRight01Icon,
+  PauseIcon,
+  PlayIcon,
+  WifiDisconnected01Icon,
+} from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { harnessOf } from '@shared/agents'
+import { rawBotIdFromKey, scopedBotIdForHost } from '@shared/bot-sidebar-dedupe'
 import type { BotView } from '@shared/bots'
-import { Icon } from '@renderer/components/affect/app-shell'
-import { Button } from '@renderer/components/affect/button'
+import type { ConfigSyncBotTakeoverFallback } from '@shared/config-sync'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@renderer/components/ui/alert-dialog'
+import { Button } from '@renderer/components/ui/button'
 import { InputGroup, InputGroupTextarea } from '@renderer/components/ui/input-group'
 import { toast } from '@renderer/components/ui/toast'
+import { useHostInfo } from '@renderer/features/session/composer/host-info'
+import { HostIcon } from '@renderer/features/settings/remote-parts'
+import { Glyph } from '@renderer/features/shell/glyph'
 import { HostAwayAction } from '@renderer/features/shell/host-away-action'
 import { errorMessage } from '@renderer/lib/host'
 import { useBotsStore } from '@renderer/stores/bots'
-import { isAway, type OtherHost } from '@renderer/stores/hosts'
+import { useConfigSyncStore } from '@renderer/stores/config-sync'
+import { isAway, useOtherHost, type OtherHost } from '@renderer/stores/hosts'
+import { openBot } from '@renderer/stores/view'
+
+function buildTakeoverFallback(bot: BotView): ConfigSyncBotTakeoverFallback {
+  const safeAvatar =
+    bot.avatar.kind === 'image'
+      ? ({ kind: 'preset', preset: 'fox', palette: 'fox' } as const)
+      : bot.avatar
+  return {
+    name: bot.name,
+    handle: bot.handle,
+    description: bot.description,
+    avatar: safeAvatar,
+    agentId: harnessOf(bot.agentId),
+    model: bot.model,
+    effort: bot.effort,
+    roleMarkdown: bot.roleMarkdown,
+    limits: bot.limits,
+  }
+}
 
 export function BotStateBanner({
   bot,
   home,
   hostName,
+  offline,
 }: {
   bot: BotView
   /** The Bot's home computer when it is another one; null for this computer. */
   home: OtherHost | null
   hostName: string
+  offline?: boolean
 }) {
   const { t } = useTranslation('bots')
   const setPaused = useBotsStore((s) => s.setPaused)
-  if (home && isAway(home.connection)) {
+  const takeoverBot = useConfigSyncStore((s) => s.takeoverBot)
+  const [takeoverOpen, setTakeoverOpen] = useState(false)
+  const [takingOver, setTakingOver] = useState(false)
+  const rawId = rawBotIdFromKey(bot.id)
+  const relocatedTargetId = bot.relocatedTo?.hostId
+    ? scopedBotIdForHost(bot.relocatedTo.hostId, rawId)
+    : null
+  const relocatedTargetExists = useBotsStore((s) =>
+    relocatedTargetId ? Boolean(s.byId[relocatedTargetId]) : false,
+  )
+  const here = useHostInfo(null)
+  const relocatedHost = useOtherHost(bot.relocatedTo?.hostId ?? null)
+  const hasActiveLocalCopy = useBotsStore((s) => {
+    const local = s.byId[rawId]
+    return Boolean(local && (s.homes[rawId] ?? null) === null && !local.relocatedTo)
+  })
+  const relocatedPlatform =
+    relocatedHost?.platform ?? (home !== null && hasActiveLocalCopy ? here.platform : '')
+  const isHostOffline = offline ?? Boolean(home && isAway(home.connection))
+
+  const handleTakeover = async () => {
+    if (takingOver) return
+    setTakingOver(true)
+    try {
+      const takenId = await takeoverBot(rawId, buildTakeoverFallback(bot))
+      setTakeoverOpen(false)
+      openBot(takenId)
+      toast(t('state.takeoverDone', { name: bot.name }), undefined, { tone: 'success' })
+    } catch (error) {
+      toast(errorMessage(error), undefined, { tone: 'warning' })
+    } finally {
+      setTakingOver(false)
+    }
+  }
+
+  if (isHostOffline) {
+    return (
+      <>
+        <div role="status" className="kbb-banner" data-tone="warn">
+          <Glyph icon={WifiDisconnected01Icon} size={16} />
+          <span className="kbb-banner__text">
+            <b>{t('state.offlineTitle', { host: hostName })}</b>
+            {' · '}
+            {t('state.offlineBody', { host: hostName, name: bot.name })}
+          </span>
+          <Button type="button" size="sm" variant="outline" onClick={() => setTakeoverOpen(true)}>
+            <HostIcon platform={here.platform} className="size-3.5" />
+            {t('state.takeoverHere')}
+          </Button>
+          {home && <HostAwayAction connection={home.connection} />}
+        </div>
+        <AlertDialog open={takeoverOpen} onOpenChange={setTakeoverOpen}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t('state.takeoverTitle', { name: bot.name })}</AlertDialogTitle>
+              <AlertDialogDescription>
+                {t('state.takeoverBody', { name: bot.name, host: hostName })}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={takingOver}>{t('create.cancel')}</AlertDialogCancel>
+              <AlertDialogAction
+                disabled={takingOver}
+                onClick={(event) => {
+                  event.preventDefault()
+                  void handleTakeover()
+                }}
+              >
+                {t('state.takeoverConfirm')}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </>
+    )
+  }
+
+  if (bot.relocatedTo) {
+    const newHostName = bot.relocatedTo.hostName ?? t('state.relocatedOtherComputer')
     return (
       <div role="status" className="kbb-banner" data-tone="warn">
-        <Icon icon={WifiDisconnected01Icon} size={16} />
+        <HostIcon platform={relocatedPlatform} className="size-4" />
         <span className="kbb-banner__text">
-          <b>{t('state.offlineTitle', { host: hostName })}</b>
+          <b>{t('state.relocatedTitle', { host: newHostName })}</b>
           {' · '}
-          {t('state.offlineBody', { host: hostName, name: bot.name })}
+          {t('state.relocatedBody', { name: bot.name, host: newHostName })}
         </span>
-        <HostAwayAction connection={home.connection} />
+        {relocatedTargetId && relocatedTargetExists && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => openBot(relocatedTargetId)}
+          >
+            <Glyph icon={ArrowRight01Icon} size={14} data-icon="inline-start" />
+            {t('state.relocatedOpenNew', { host: newHostName })}
+          </Button>
+        )}
       </div>
     )
   }
+
   if (!bot.paused) return null
   return (
     <div role="status" className="kbb-banner">
-      <Icon icon={PauseIcon} size={16} />
+      <Glyph icon={PauseIcon} size={16} />
       <span className="kbb-banner__text">
         <b>{t('state.pausedTitle', { name: bot.name })}</b>
         {' · '}
@@ -52,13 +184,13 @@ export function BotStateBanner({
       <Button
         type="button"
         size="sm"
-        icon={<Icon icon={PlayIcon} size={14} />}
         onClick={() =>
           void setPaused(bot.id, false).catch((error: unknown) =>
             toast(errorMessage(error), undefined, { tone: 'warning' }),
           )
         }
       >
+        <Glyph icon={PlayIcon} size={14} data-icon="inline-start" />
         {t('resume')}
       </Button>
     </div>
@@ -75,7 +207,7 @@ export function BotLockedComposer({ placeholder }: { placeholder: string }) {
           disabled
           aria-label={placeholder}
           placeholder={placeholder}
-          className="min-h-(--composer-min) py-[15px] pl-4 text-prose leading-[1.55] md:text-prose"
+          className="min-h-(--composer-min) py-[15px] pl-4 text-(length:--thread-prose-size) leading-(--line-height-prose-user) md:text-(length:--thread-prose-size)"
         />
       </InputGroup>
     </div>

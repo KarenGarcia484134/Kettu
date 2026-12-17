@@ -56,8 +56,18 @@ import { FrameFanout } from './stream'
 /** A device nobody watches keeps capturing this long, for a pane that comes straight back. */
 const IDLE_CAPTURE_MS = 30_000
 const LIST_EVERY_MS = 5_000
+const PROVIDER_BACKOFF_INITIAL_MS = 10_000
+const PROVIDER_BACKOFF_MAX_MS = 5 * 60_000
 const RUNNER_PROBE_RETRY_MS = 8_000
 const RUNNER_PROBE_UNKNOWN_RETRY_MS = 15_000
+
+type DiscoveryProvider = 'simulators' | 'physicalIos' | 'android'
+
+interface ProviderBackoffState {
+  failures: number
+  nextAttemptAt: number
+  lastError: string | null
+}
 
 /** Why a command failed, without the `Error: ` an error object's string starts with. */
 function reasonOf(error: unknown): string {
@@ -107,6 +117,7 @@ export interface DeviceManagerDeps {
   endAgentSessions?: (sessionIds: string[]) => Promise<void>
   /** Closes remaining agent-device sessions and stops the background daemon on dispose. */
   disposeAgent?: () => Promise<void>
+  now?: () => number
   log(message: string): void
 }
 
@@ -118,8 +129,13 @@ interface DeviceTurn {
 
 export class DeviceManager {
   private tools: Tools | null = null
+  private toolsLoading: Promise<Tools> | null = null
   private found = new Map<DeviceId, FoundDevice>()
   private readonly leases = new Map<DeviceId, string>()
+  /** Monotonic per-device lease/lifecycle generation to invalidate stale close/shutdown paths. */
+  private readonly leaseGenerations = new Map<DeviceId, number>()
+  /** In-flight OS shutdown commands so a concurrent open waits for power-off before rebooting. */
+  private readonly shuttingDown = new Map<DeviceId, Promise<void>>()
   /**
    * Simulators and emulators this host booted, which shut down once no session holds them, each
    * with the id it is listed under while shut down: a simulator's own, an emulator's AVD.
@@ -145,6 +161,12 @@ export class DeviceManager {
   private poll: ReturnType<typeof setInterval> | null = null
   private lastList = ''
   private saving: Promise<void> = Promise.resolve()
+  /** Per-provider failure backoff and error-log deduplication state for discovery polling. */
+  private readonly providerStates: Record<DiscoveryProvider, ProviderBackoffState> = {
+    simulators: { failures: 0, nextAttemptAt: 0, lastError: null },
+    physicalIos: { failures: 0, nextAttemptAt: 0, lastError: null },
+    android: { failures: 0, nextAttemptAt: 0, lastError: null },
+  }
   /** Apple development team ID found for signing physical iOS runners; null when missing. */
   private iosSigningTeam: string | null = null
   /** Per-device physical iOS runner verification state. */
@@ -232,24 +254,32 @@ export class DeviceManager {
 
   /** Lists again, at most once at a time, and tells every client when anything changed. */
   list(): Promise<DeviceInfo[]> {
-    if (!this.listing) {
-      this.listing = this.restored
-        .then(() => this.refresh())
-        .finally(() => {
-          this.listing = null
-        })
-    }
-    return this.listing
+    return this.runList(false)
   }
 
   /** Keeps listing while some client is connected, so plugged-in phones show up. */
   setPolling(on: boolean): void {
     if (on && !this.poll) {
-      this.poll = setInterval(() => void this.list().catch(() => undefined), LIST_EVERY_MS)
+      this.poll = setInterval(() => void this.runList(true).catch(() => undefined), LIST_EVERY_MS)
     } else if (!on && this.poll) {
       clearInterval(this.poll)
       this.poll = null
     }
+  }
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  private runList(fromPoll: boolean): Promise<DeviceInfo[]> {
+    if (!this.listing) {
+      this.listing = this.restored
+        .then(() => this.refresh(fromPoll))
+        .finally(() => {
+          this.listing = null
+        })
+    }
+    return this.listing
   }
 
   info(id: DeviceId): DeviceInfo | null {
@@ -262,7 +292,21 @@ export class DeviceManager {
     return this.found.get(id) ?? null
   }
 
+  private generation(id: DeviceId): number {
+    return this.leaseGenerations?.get(id) ?? 0
+  }
+
+  private bumpGeneration(id: DeviceId): number {
+    const next = this.generation(id) + 1
+    this.leaseGenerations?.set(id, next)
+    return next
+  }
+
   async open(id: DeviceId, sessionId: string): Promise<DeviceInfo> {
+    while (this.shuttingDown?.has(id)) {
+      await this.shuttingDown.get(id)?.catch(() => undefined)
+      await this.list()
+    }
     let found = this.found.get(id)
     if (!found) {
       await this.list()
@@ -275,6 +319,7 @@ export class DeviceManager {
     }
     this.checkRoom(id, sessionId)
     this.leases.set(id, sessionId)
+    this.bumpGeneration(id)
     this.saveLeases()
     const tools = await this.loadTools()
     const env = await this.deps.env()
@@ -416,6 +461,7 @@ export class DeviceManager {
       this.controls.forget(id)
       this.dropWatchers(id)
       this.leases.set(id, sessionId)
+      this.bumpGeneration(id)
       this.saveLeases()
       this.broadcastList()
       void this.deps.closeAgentDevice?.(holder, id).catch(() => undefined)
@@ -442,7 +488,8 @@ export class DeviceManager {
     await this.restored
     if (this.leases.get(id) !== sessionId) return
     this.leases.delete(id)
-    const booted = this.booted.delete(id)
+    const closeGen = this.bumpGeneration(id)
+    const wasBooted = this.booted.has(id)
     this.saveLeases()
     this.abortRunnerProbe(id)
     this.controls.forget(id)
@@ -451,7 +498,12 @@ export class DeviceManager {
       this.stopLive(id),
       this.deps.closeAgentDevice?.(sessionId, id).catch(() => undefined),
     ])
-    if (shutdown || booted) await this.shutDown(id)
+    // Another session may have reopened the device while teardown was awaiting; never shut it down
+    // or drop host-booted tracking out from under the new holder.
+    if (this.leases.has(id) || this.generation(id) !== closeGen) return
+    if (shutdown || wasBooted || this.booted.has(id)) {
+      await this.shutDown(id, closeGen)
+    }
     await this.list()
   }
 
@@ -474,8 +526,11 @@ export class DeviceManager {
       this.leases.delete(id)
       if (down) this.leases.set(down, sessionId)
     }
+    const shutdownGen = this.bumpGeneration(id)
     this.saveLeases()
     await this.stopLive(id)
+    if (this.generation(id) !== shutdownGen) return
+    if (down === id ? this.leases.get(id) !== sessionId : this.leases.has(id)) return
     await this.shutDown(id)
     await this.list()
   }
@@ -487,41 +542,62 @@ export class DeviceManager {
   async endSessions(sessionIds: string[]): Promise<void> {
     await this.restored
     const ended = new Set(sessionIds)
-    const booted: DeviceId[] = []
+    const booted: Array<{ id: DeviceId; gen: number }> = []
     for (const [id, sessionId] of [...this.leases]) {
       if (!ended.has(sessionId)) continue
       this.leases.delete(id)
+      const gen = this.bumpGeneration(id)
       this.abortRunnerProbe(id)
       this.controls.forget(id)
       this.dropWatchers(id)
-      if (this.booted.delete(id)) booted.push(id)
+      if (this.booted.has(id)) booted.push({ id, gen })
     }
     this.saveLeases()
     this.broadcastList()
     await this.deps.endAgentSessions?.(sessionIds).catch(() => undefined)
     if (booted.length === 0) return
     await Promise.all(
-      booted.map(async (id) => {
+      booted.map(async ({ id, gen }) => {
+        if (this.leases.has(id) || this.generation(id) !== gen) return
         await this.stopLive(id)
-        await this.shutDown(id)
+        if (this.leases.has(id) || this.generation(id) !== gen) return
+        await this.shutDown(id, gen)
       }),
     )
     await this.list()
   }
 
-  private async shutDown(id: DeviceId): Promise<void> {
+  private async shutDown(id: DeviceId, expectedGen?: number): Promise<void> {
+    const stale = (): boolean =>
+      expectedGen !== undefined && (this.leases.has(id) || this.generation(id) !== expectedGen)
+    if (stale()) return
     // A host that just started has not listed yet.
     if (!this.found.has(id)) await this.list()
+    if (stale()) return
     const found = this.found.get(id)
     if (!found) return
     const tools = await this.loadTools()
     const env = await this.deps.env()
-    if (found.kind === 'simulator' && tools.xcrun) {
-      await shutdownSimulator(tools.xcrun, found.target, env)
+    if (stale()) return
+    if (this.booted.delete(id)) this.saveLeases()
+
+    const runShutdown = async (): Promise<void> => {
+      if (found.kind === 'simulator' && tools.xcrun) {
+        await shutdownSimulator(tools.xcrun, found.target, env)
+      }
+      if (found.kind === 'emulator' && tools.adb) {
+        await run(tools.adb, ['-s', found.target, 'emu', 'kill'], env).catch(() => undefined)
+      }
     }
-    if (found.kind === 'emulator' && tools.adb) {
-      await run(tools.adb, ['-s', found.target, 'emu', 'kill'], env).catch(() => undefined)
-    }
+
+    const previous = this.shuttingDown?.get(id)
+    const pending = (previous ? previous.catch(() => undefined) : Promise.resolve())
+      .then(() => runShutdown())
+      .finally(() => {
+        if (this.shuttingDown?.get(id) === pending) this.shuttingDown.delete(id)
+      })
+    this.shuttingDown?.set(id, pending)
+    await pending
   }
 
   holder(id: DeviceId): string | null {
@@ -824,22 +900,73 @@ export class DeviceManager {
     return this.loadTools()
   }
 
-  private async loadTools(): Promise<Tools> {
-    if (!this.tools) this.tools = await findTools(await this.deps.env(), this.deps.platform)
-    return this.tools
+  private loadTools(): Promise<Tools> {
+    if (this.tools) return Promise.resolve(this.tools)
+    if (!this.toolsLoading) {
+      this.toolsLoading = (async () => {
+        const tools = await findTools(await this.deps.env(), this.deps.platform)
+        this.tools = tools
+        return tools
+      })().finally(() => {
+        this.toolsLoading = null
+      })
+    }
+    return this.toolsLoading
   }
 
-  private async refresh(): Promise<DeviceInfo[]> {
+  private async pollProvider(
+    provider: DiscoveryProvider,
+    what: string,
+    fromPoll: boolean,
+    discover: () => Promise<FoundDevice[]>,
+  ): Promise<FoundDevice[]> {
+    const state = this.providerStates[provider]
+    if (fromPoll && state.failures > 0 && this.now() < state.nextAttemptAt) {
+      return []
+    }
+    try {
+      const devices = await discover()
+      if (state.failures > 0) {
+        const count = state.failures
+        state.failures = 0
+        state.nextAttemptAt = 0
+        state.lastError = null
+        this.deps.log(`Listed ${what} again after ${count} ${count === 1 ? 'failure' : 'failures'}`)
+      }
+      return devices
+    } catch (error) {
+      state.failures += 1
+      const delay = Math.min(
+        PROVIDER_BACKOFF_MAX_MS,
+        PROVIDER_BACKOFF_INITIAL_MS * 2 ** (state.failures - 1),
+      )
+      state.nextAttemptAt = this.now() + delay
+      const detail = String(error)
+      if (state.lastError !== detail) {
+        state.lastError = detail
+        this.deps.log(`Cannot list ${what}: ${detail}`)
+      }
+      return []
+    }
+  }
+
+  private async refresh(fromPoll: boolean): Promise<DeviceInfo[]> {
     const tools = await this.loadTools()
     const env = await this.deps.env()
-    const warn = (what: string) => (error: unknown) => {
-      this.deps.log(`Cannot list ${what}: ${String(error)}`)
-      return [] as FoundDevice[]
-    }
     const lists = await Promise.all([
-      tools.xcrun ? listSimulators(tools.xcrun, env).catch(warn('simulators')) : [],
-      tools.xcrun ? listPhysicalIos(tools.xcrun, env).catch(warn('iOS devices')) : [],
-      tools.adb || tools.emulator ? listAndroid(tools, env).catch(warn('Android devices')) : [],
+      tools.xcrun
+        ? this.pollProvider('simulators', 'simulators', fromPoll, () =>
+            listSimulators(tools.xcrun!, env),
+          )
+        : [],
+      tools.xcrun
+        ? this.pollProvider('physicalIos', 'iOS devices', fromPoll, () =>
+            listPhysicalIos(tools.xcrun!, env),
+          )
+        : [],
+      tools.adb || tools.emulator
+        ? this.pollProvider('android', 'Android devices', fromPoll, () => listAndroid(tools, env))
+        : [],
     ])
     const physicalIos = lists[1]
     if (physicalIos.length > 0) {
@@ -1179,6 +1306,7 @@ export class DeviceManager {
     await live.driver
       .stop()
       .catch((error: unknown) => this.deps.log(`Cannot stop a stream: ${String(error)}`))
+    if (this.live.has(id)) return
     for (const port of this.portsOf(id)) {
       this.deps.emit(port, { type: 'device.stream', deviceId: id, state: 'stopped' })
     }

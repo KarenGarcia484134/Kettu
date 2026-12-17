@@ -18,10 +18,10 @@ export type RunTrigger = 'schedule' | 'catch-up' | 'manual'
 
 /** When a routine runs. Only `schedule` exists until chaining's triggers do. */
 export type Schedule =
-  | { kind: 'once'; at: string } // local date and time, 'YYYY-MM-DDTHH:mm'
+  | { kind: 'once'; at: string; timeZone?: string } // date and time 'YYYY-MM-DDTHH:mm' in timeZone (host local when omitted)
   | { kind: 'every'; minutes: number; from: number } // elapsed time, counted from an instant
-  | { kind: 'weekly'; days: number[]; time: string } // 0 is Sunday; 'HH:mm' local
-  | { kind: 'cron'; expression: string } // five fields, local time
+  | { kind: 'weekly'; days: number[]; time: string; timeZone?: string } // 0 is Sunday; 'HH:mm' in timeZone (host local when omitted)
+  | { kind: 'cron'; expression: string; timeZone?: string } // five fields in timeZone (host local when omitted)
 
 /** What a run may do without asking, once the host answers inside it. */
 export interface PermissionScope {
@@ -77,6 +77,11 @@ export interface Routine {
   readRoots?: string[]
   /** Optional Bot ID that owns scheduled runs of this routine (uses Bot role, memory and alerts). */
   botId?: string | null
+  /**
+   * When bound to a Bot (`botId`), dynamically inherits the Bot's current agent, model, and effort
+   * at runtime instead of pinning routine-level overrides.
+   */
+  inheritBotAgent?: boolean
   options: RoutineOption[] // model, model_config and thought_level values
   trigger: { kind: 'schedule'; schedule: Schedule }
   scope: PermissionScope
@@ -162,7 +167,7 @@ export interface RoutineRun {
   scheduledFor: number | null
   count: number // scheduled times it stands for: more than 1 for a catch-up or merged skips
   status: RunStatus
-  reason: 'overlap' | 'plan_limit' | null // why it was skipped
+  reason: 'overlap' | 'plan_limit' | 'bot_limit' | 'bot_unavailable' | null // why it was skipped
   sessionId: string | null // null for a skip, and once the session is deleted or removed
   startedAt: number | null
   endedAt: number | null
@@ -226,19 +231,54 @@ export const DEFAULT_TIME_LIMIT: TimeLimitMinutes = 60
 /** Also what a routine saved before the setting existed keeps. */
 export const DEFAULT_KEPT_RUN_SESSIONS: KeptRunSessions = 100
 
+const TIME_ZONE_CHARS = 100
+const validTimeZones = new Map<string, boolean>()
+
+/** Whether `value` is a valid IANA time zone accepted by `Intl.DateTimeFormat`. */
+export function isTimeZone(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > TIME_ZONE_CHARS) {
+    return false
+  }
+  if (value.trim() !== value) return false
+  const cached = validTimeZones.get(value)
+  if (cached !== undefined) return cached
+  let ok: boolean
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value })
+    ok = true
+  } catch {
+    ok = false
+  }
+  if (validTimeZones.size < 256) validTimeZones.set(value, ok)
+  return ok
+}
+
+function hasValidOptionalTimeZone(value: unknown): boolean {
+  return value === undefined || isTimeZone(value)
+}
+
 /** Whether a schedule has the fields its kind needs, within the ranges the form allows. */
 export function isSchedule(value: unknown): value is Schedule {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const schedule = value as Record<string, unknown>
   switch (schedule.kind) {
     case 'once':
-      return typeof schedule.at === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(schedule.at)
+      return (
+        typeof schedule.at === 'string' &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(schedule.at) &&
+        hasValidOptionalTimeZone(schedule.timeZone)
+      )
     case 'every': {
       const minutes = schedule.minutes
       if (typeof minutes !== 'number' || !Number.isInteger(minutes)) return false
       if (minutes < 5 || minutes > 720) return false
       const from = schedule.from
-      return typeof from === 'number' && Number.isFinite(from) && from >= 0
+      return (
+        typeof from === 'number' &&
+        Number.isFinite(from) &&
+        from >= 0 &&
+        schedule.timeZone === undefined
+      )
     }
     case 'weekly':
       return (
@@ -250,13 +290,15 @@ export function isSchedule(value: unknown): value is Schedule {
         ) &&
         new Set(schedule.days).size === schedule.days.length &&
         typeof schedule.time === 'string' &&
-        /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time)
+        /^([01]\d|2[0-3]):[0-5]\d$/.test(schedule.time) &&
+        hasValidOptionalTimeZone(schedule.timeZone)
       )
     case 'cron':
       return (
         typeof schedule.expression === 'string' &&
         schedule.expression.trim() !== '' &&
-        schedule.expression.length <= 200
+        schedule.expression.length <= 200 &&
+        hasValidOptionalTimeZone(schedule.timeZone)
       )
     default:
       return false
@@ -312,7 +354,11 @@ export function isRoutineRun(value: unknown): value is RoutineRun {
     time(run.scheduledFor) &&
     typeof run.count === 'number' &&
     isRunStatus(run.status) &&
-    (run.reason === null || run.reason === 'overlap' || run.reason === 'plan_limit') &&
+    (run.reason === null ||
+      run.reason === 'overlap' ||
+      run.reason === 'plan_limit' ||
+      run.reason === 'bot_limit' ||
+      run.reason === 'bot_unavailable') &&
     (run.sessionId === null || typeof run.sessionId === 'string') &&
     time(run.startedAt) &&
     time(run.endedAt) &&
@@ -329,4 +375,28 @@ export function isRoutineRun(value: unknown): value is RoutineRun {
     run.changedFiles.every((path) => typeof path === 'string') &&
     typeof run.seen === 'boolean'
   )
+}
+
+/** Ownership filter on the global Routines overview page. */
+export type RoutineOwnershipFilter = 'all' | 'standalone' | 'bot'
+
+/** Filters a list of routines by whether they belong to a Bot or run standalone. */
+export function filterRoutinesByOwnership<T extends Pick<Routine, 'botId'>>(
+  routines: readonly T[],
+  filter: RoutineOwnershipFilter,
+): T[] {
+  if (filter === 'all') return [...routines]
+  if (filter === 'bot') return routines.filter((r) => typeof r.botId === 'string' && r.botId !== '')
+  return routines.filter((r) => !r.botId)
+}
+
+/** Counts total, standalone, and Bot-owned routines for filter tabs. */
+export function countRoutinesByOwnership(
+  routines: readonly Pick<Routine, 'botId'>[],
+): Record<RoutineOwnershipFilter, number> {
+  let bot = 0
+  for (const routine of routines) {
+    if (typeof routine.botId === 'string' && routine.botId !== '') bot++
+  }
+  return { all: routines.length, standalone: routines.length - bot, bot }
 }

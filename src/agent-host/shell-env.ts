@@ -25,7 +25,13 @@ import {
 } from './find-command'
 import { t, translate, type HostMessage } from './i18n'
 import { runTool } from './process-tree'
+import {
+  withPosixToolchainPaths,
+  type NpmGlobalPrefixReader,
+  type PosixToolchainFs,
+} from './posix-toolchain-path'
 import { quotePosix } from './quote'
+import { withWindowsGitBashEnv, type WindowsGitBashFs } from './windows-git-bash'
 import { withWindowsToolchainPaths, type WindowsToolchainFs } from './windows-toolchain-path'
 
 export const SHELL_ENV_TIMEOUT_MS = 10_000
@@ -131,8 +137,10 @@ export function stripProxyEnv(env: Env): Env {
 }
 
 export interface ApplyProxyOptions {
-  /** Active self-hosted relay URL whose hostname/IP should automatically bypass the proxy. */
+  /** Legacy primary self-hosted relay URL whose hostname/IP should automatically bypass the proxy. */
   ownRelayUrl?: string | null
+  /** All active self-hosted relay URLs whose hostnames/IPs should automatically bypass the proxy. */
+  ownRelayUrls?: readonly string[]
   /** Additional hostnames or IPs to merge into NO_PROXY when a proxy is active. */
   extraNoProxy?: readonly string[]
 }
@@ -158,6 +166,12 @@ function extraNoProxyHosts(options?: ApplyProxyOptions): string[] {
   const hosts: string[] = []
   const relayHost = extractNoProxyHost(options?.ownRelayUrl)
   if (relayHost) hosts.push(relayHost)
+  if (options?.ownRelayUrls) {
+    for (const url of options.ownRelayUrls) {
+      const host = extractNoProxyHost(url)
+      if (host && !hosts.includes(host)) hosts.push(host)
+    }
+  }
   if (options?.extraNoProxy) {
     for (const entry of options.extraNoProxy) {
       if (typeof entry === 'string' && entry.trim() !== '') hosts.push(entry)
@@ -362,8 +376,18 @@ export interface ResolveOptions {
   readRegistryOnStart?: boolean
   /** The registry's environment values; read through PowerShell when not given. */
   readRegistry?(env: Env, timeoutMs: number): Promise<RegistryEnvironment>
-  /** Windows 工具链目录探测所用的文件系统实现，默认读取本机磁盘，供测试注入。 */
+  /** Windows toolchain directory probe filesystem implementation (injectable for tests). */
   toolchainFs?: WindowsToolchainFs
+  /** POSIX toolchain directory probe filesystem implementation (injectable for tests). */
+  posixToolchainFs?: PosixToolchainFs
+  /** Override for querying `npm prefix -g` on POSIX; pass `null` to skip spawning `npm`. */
+  readNpmGlobalPrefix?: NpmGlobalPrefixReader | null
+  /** Configured Kettu terminal shell path (`terminal.shellPath`), used on Windows for Git Bash. */
+  terminalShellPath?: string | null
+  /** Windows Git Bash probe filesystem implementation (injectable for tests). */
+  gitBashFs?: WindowsGitBashFs
+  /** Called when a configured Windows Git Bash path is invalid or missing. */
+  onGitBashWarning?: (warning: string) => void
 }
 
 /** A value of the user's or the system's environment as the registry keeps it, unexpanded. */
@@ -551,10 +575,18 @@ export async function resolveShellEnvironment(options: ResolveOptions): Promise<
       durationMs: Date.now() - started,
       warning,
     })
-    // 日常冷启动直接沿用继承环境；刷新或全新安装首次启动时读取注册表最新 PATH，再低优先级补齐工具链目录。
+    const finishWindows = async (env: Env, warning: HostMessage): Promise<ShellEnvironment> => {
+      const { env: withBash, resolution } = await withWindowsGitBashEnv(env, {
+        terminalShellPath: options.terminalShellPath,
+        fs: options.gitBashFs,
+      })
+      if (resolution.warning) options.onGitBashWarning?.(resolution.warning)
+      return result(withBash, warning)
+    }
+    // Reuse inherited env on routine cold starts; refresh registry PATH on reload or fresh install.
     if (!options.again && !options.readRegistryOnStart) {
       const env = await withWindowsToolchainPaths(inherited, options.toolchainFs)
-      return result(env, { key: 'environment.inherited' })
+      return await finishWindows(env, { key: 'environment.inherited' })
     }
     try {
       const read = options.readRegistry ?? readRegistryEnvironment
@@ -566,18 +598,24 @@ export async function resolveShellEnvironment(options: ResolveOptions): Promise<
         options.toolchainFs,
         lookupEnv,
       )
-      return result(env, { key: 'environment.inherited' })
+      return await finishWindows(env, { key: 'environment.inherited' })
     } catch (error) {
       const params = { error: (error as Error).message }
       const env = await withWindowsToolchainPaths(inherited, options.toolchainFs)
-      return result(env, { key: 'environment.registryFailed', params })
+      return await finishWindows(env, { key: 'environment.registryFailed', params })
     }
   }
   const shell = defaultShell(platform, baseEnv)
+  const posixToolchain = {
+    ...(options.posixToolchainFs ? { fs: options.posixToolchainFs } : {}),
+    ...(options.readNpmGlobalPrefix !== undefined
+      ? { readNpmGlobalPrefix: options.readNpmGlobalPrefix }
+      : {}),
+  }
   try {
     const env = await runProbe(shell, options, options.timeoutMs ?? SHELL_ENV_TIMEOUT_MS)
     return {
-      env: withoutElectronVars(env, platform),
+      env: await withPosixToolchainPaths(withoutElectronVars(env, platform), posixToolchain),
       source: 'login-shell',
       shell,
       durationMs: Date.now() - started,
@@ -585,7 +623,7 @@ export async function resolveShellEnvironment(options: ResolveOptions): Promise<
     }
   } catch (error) {
     return {
-      env: withoutElectronVars(baseEnv, platform),
+      env: await withPosixToolchainPaths(withoutElectronVars(baseEnv, platform), posixToolchain),
       source: 'fallback',
       shell,
       durationMs: Date.now() - started,
@@ -649,6 +687,16 @@ export interface EnvironmentServiceDeps {
   baseEnv: Env
   /** Windows 首次全新安装启动时读取注册表最新 PATH，确保不遗漏刚写入系统/用户环境的 CLI。 */
   readRegistryOnStart?: boolean
+  /** Configured Kettu terminal shell path (`terminal.shellPath`), forwarded on Windows. */
+  terminalShellPath?: string | null
+  /** Windows Git Bash probe filesystem implementation (injectable for tests). */
+  gitBashFs?: WindowsGitBashFs
+  /** POSIX toolchain directory probe filesystem implementation (injectable for tests). */
+  posixToolchainFs?: PosixToolchainFs
+  /** Override for querying `npm prefix -g` on POSIX; pass `null` to skip spawning `npm`. */
+  readNpmGlobalPrefix?: NpmGlobalPrefixReader | null
+  /** Called when a configured Windows Git Bash path is invalid or missing. */
+  onGitBashWarning?: (warning: string) => void
   resolve?: (options: ResolveOptions) => Promise<ShellEnvironment>
   probe?: (env: Env, platform: Platform) => Promise<NodeProbe>
 }
@@ -663,7 +711,8 @@ export class EnvironmentService {
   private node: NodeProbe = { nodeVersion: null, npmPath: null, nodePath: null }
   private current: Promise<void> | null = null
   private proxy: ProxySettings = { mode: 'environment' }
-  private ownRelayUrl: string | null = null
+  private ownRelayUrls: string[] = []
+  private terminalShellPath: string | null = null
   private agentProxies: Partial<Record<AgentId, AgentProxySettings>> = {}
   private configFolders: Partial<Record<AgentId, ConfigFolder>> = {}
   private resolvedAt: number | null = null
@@ -672,7 +721,9 @@ export class EnvironmentService {
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private retries = 0
 
-  constructor(private readonly deps: EnvironmentServiceDeps) {}
+  constructor(private readonly deps: EnvironmentServiceDeps) {
+    this.terminalShellPath = deps.terminalShellPath ?? null
+  }
 
   /** Starts resolving if nothing has yet; returns when the environment is known. */
   ready(): Promise<void> {
@@ -694,6 +745,13 @@ export class EnvironmentService {
       baseEnv: this.deps.baseEnv,
       ...(again ? { again } : {}),
       ...(!again && this.deps.readRegistryOnStart ? { readRegistryOnStart: true } : {}),
+      ...(this.terminalShellPath !== null ? { terminalShellPath: this.terminalShellPath } : {}),
+      ...(this.deps.gitBashFs ? { gitBashFs: this.deps.gitBashFs } : {}),
+      ...(this.deps.posixToolchainFs ? { posixToolchainFs: this.deps.posixToolchainFs } : {}),
+      ...(this.deps.readNpmGlobalPrefix !== undefined
+        ? { readNpmGlobalPrefix: this.deps.readNpmGlobalPrefix }
+        : {}),
+      ...(this.deps.onGitBashWarning ? { onGitBashWarning: this.deps.onGitBashWarning } : {}),
     })
     this.node = await (this.deps.probe ?? probeNode)(this.resolved.env, this.deps.platform)
     this.resolvedAt = Date.now()
@@ -726,7 +784,22 @@ export class EnvironmentService {
   }
 
   setOwnRelayUrl(url: string | null): void {
-    this.ownRelayUrl = url
+    this.ownRelayUrls = url ? [url] : []
+  }
+
+  setOwnRelayUrls(urls: readonly string[]): void {
+    this.ownRelayUrls = urls.filter((url) => typeof url === 'string' && url.trim().length > 0)
+  }
+
+  /** Updates the configured terminal shell path and re-normalizes Windows Git Bash env live. */
+  setTerminalShellPath(shellPath: string | null): Promise<void> {
+    if (this.terminalShellPath === shellPath) return Promise.resolve()
+    this.terminalShellPath = shellPath
+    if (this.deps.platform === 'win32' && this.current !== null) {
+      this.current = this.run(false)
+      return this.current
+    }
+    return Promise.resolve()
   }
 
   setAgentProxies(proxies: Partial<Record<AgentId, AgentProxySettings>>): void {
@@ -745,7 +818,10 @@ export class EnvironmentService {
   agentEnv(agentId?: AgentId): Env {
     const { platform } = this.deps
     const base = this.resolved?.env ?? withoutElectronVars(this.deps.baseEnv, platform)
-    const proxyOptions = this.ownRelayUrl ? { ownRelayUrl: this.ownRelayUrl } : undefined
+    const proxyOptions =
+      this.ownRelayUrls.length > 0
+        ? { ownRelayUrl: this.ownRelayUrls[0], ownRelayUrls: this.ownRelayUrls }
+        : undefined
     const applied = agentId
       ? applyAgentProxy(base, this.proxy, this.agentProxies[agentId], platform, proxyOptions)
       : applyProxy(base, this.proxy, platform, proxyOptions)

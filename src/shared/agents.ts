@@ -16,6 +16,7 @@ export type HarnessId =
   | 'qoder'
   | 'qoder-cn'
   | 'sigit'
+  // Retired from the runtime catalog; kept in HarnessId so persisted history and settings parse cleanly.
   | 'agoragentic'
   | 'autohand'
   | 'gemini'
@@ -158,6 +159,16 @@ export const KEY_ONLY_ADDED_HARNESSES: readonly HarnessId[] = ['codebuddy']
 export const AUTO_AGENT_HARNESSES: readonly HarnessId[] = ['fake-agent']
 
 /**
+ * Harnesses retired from the active catalog whose ids remain recognized so historical sessions,
+ * threads and saved settings load without quarantine or crashes.
+ */
+export const RETIRED_HARNESS_IDS: readonly HarnessId[] = ['agoragentic']
+
+export function isRetiredHarness(id: AgentId): boolean {
+  return RETIRED_HARNESS_IDS.includes(harnessOf(id))
+}
+
+/**
  * An agent: the default one is its harness's own id, so sessions and settings from before agents
  * keep theirs; an added one is `<harness>~<slug>`.
  */
@@ -183,6 +194,22 @@ export function harnessOf(id: AgentId): HarnessId {
 
 export function isDefaultAgent(id: AgentId): id is HarnessId {
   return !id.includes('~')
+}
+
+/**
+ * Whether an `agents.list` or `agent.status` payload carries a usable non-empty agent ID.
+ * Unknown harness IDs from newer remote hosts stay allowed so clients degrade gracefully.
+ */
+export function hasValidAgentId<T extends { id: AgentId }>(value: unknown): value is T {
+  if (typeof value !== 'object' || value === null) return false
+  const { id } = value as { id?: unknown }
+  return typeof id === 'string' && id.trim().length > 0
+}
+
+/** Filters malformed or empty-ID entries out of an `agents.list` response. */
+export function filterValidAgentStatuses<T extends { id: AgentId }>(value: unknown): T[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is T => hasValidAgentId<T>(item))
 }
 
 /** The id an added agent gets from its name, unique among `taken`. */

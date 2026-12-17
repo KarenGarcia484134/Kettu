@@ -22,6 +22,48 @@ export interface UtilityHostEvent {
 
 export type UtilityHostExitReason = 'shutdown' | 'idle' | 'crash'
 
+/** Explicit outcome of querying a host's busy state, separating confirmed idle from timeout/unknown. */
+export type BusyQueryResult<T> =
+  { ok: true; items: T[] } | { ok: false; reason: 'timeout' | 'unavailable' }
+
+/**
+ * Queries a utility host's busy items with explicit tri-state semantics:
+ * - `idle` / `stopped` / `failed` hosts have no live child process and are confirmed empty (`ok: true`).
+ * - `starting` / `waiting` / `stopping` hosts are transitioning (`ok: false, reason: 'unavailable'`).
+ * - `ready` hosts must answer before `timeoutMs` to return `ok: true`; otherwise `timeout` or `unavailable`.
+ */
+export function queryUtilityHostBusy<T>(params: {
+  state: UtilityHostState
+  timeoutMs: number
+  nextRequestId: () => number
+  pending: Map<number, (result: BusyQueryResult<T>) => void>
+  post: (requestId: number) => boolean
+  onTimeout?: (timeoutMs: number) => void
+}): Promise<BusyQueryResult<T>> {
+  if (params.state === 'idle' || params.state === 'stopped' || params.state === 'failed') {
+    return Promise.resolve({ ok: true, items: [] })
+  }
+  if (params.state !== 'ready') {
+    return Promise.resolve({ ok: false, reason: 'unavailable' })
+  }
+  const requestId = params.nextRequestId()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      params.pending.delete(requestId)
+      params.onTimeout?.(params.timeoutMs)
+      resolve({ ok: false, reason: 'timeout' })
+    }, params.timeoutMs)
+    params.pending.set(requestId, (result) => {
+      clearTimeout(timer)
+      resolve(result)
+    })
+    if (!params.post(requestId)) {
+      params.pending.get(requestId)?.({ ok: false, reason: 'unavailable' })
+      params.pending.delete(requestId)
+    }
+  })
+}
+
 export interface UtilityHostRuntime {
   fork(
     modulePath: string,
@@ -50,6 +92,8 @@ export interface UtilityHostConfig<ToChild, FromChild extends { type: string }> 
   serviceName: string
   /** Optional Node/V8 arguments passed to `utilityProcess.fork` (e.g. heap ceiling). */
   execArgv?: string[]
+  /** Optional extra environment variables merged into the forked process environment. */
+  env?: Record<string, string | undefined>
   /**
    * Optional idle auto-shutdown timeout in ms. When set, the process cleanly exits once this
    * duration elapses with zero connected page clients and `isIdle()` returning true, then
@@ -372,7 +416,12 @@ export class UtilityHostCore<ToChild, FromChild extends { type: string }> {
       child = this.runtime.fork(this.config.modulePath, [], {
         serviceName: this.config.serviceName,
         stdio: 'pipe',
-        env: { ...process.env, ...logEnvironment(), ...this.runtime.inspectEnv() },
+        env: {
+          ...process.env,
+          ...this.config.env,
+          ...logEnvironment(),
+          ...this.runtime.inspectEnv(),
+        },
         ...(this.config.execArgv?.length ? { execArgv: this.config.execArgv } : {}),
       })
     } catch (error) {

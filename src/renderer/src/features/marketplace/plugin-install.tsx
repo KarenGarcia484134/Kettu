@@ -7,11 +7,13 @@ import {
   Alert02Icon,
   ArrowDown01Icon,
   AtIcon,
+  CloudUploadIcon,
   GlobeIcon,
   InformationCircleIcon,
   LayoutLeftIcon,
   Link01Icon,
   LockIcon,
+  Message01Icon,
   Notification01Icon,
   PlugSocketIcon,
   Search01Icon,
@@ -22,16 +24,19 @@ import {
 import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { parseLinkPattern } from '@shared/plugin-refs'
-import type {
-  InstalledKettuPlugin,
-  PluginContents,
-  PluginPlan,
-  PluginSource,
+import {
+  settingTitle,
+  type InstalledKettuPlugin,
+  type PluginContents,
+  type PluginPlan,
+  type PluginSource,
 } from '@shared/plugins'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
 import { languageText } from '@renderer/features/plugin-views/plugin-text'
+import { MEMORY_GLYPH } from '@renderer/features/session/entries/tool-call-model'
 import { SetButton } from '@renderer/features/settings/controls'
+import { formatMemoryLayerNames } from '@renderer/features/settings/memory-providers'
 import {
   DIALOG_MONO_FIELD,
   SettingsDialogBody,
@@ -42,7 +47,9 @@ import {
 } from '@renderer/features/settings/settings-dialog'
 import { errorMessage } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
-import { useHostScope } from '@renderer/stores/host-scope'
+import { useHostScope, type HostScope } from '@renderer/stores/host-scope'
+import { resolveHostLabel } from '@renderer/stores/hosts'
+import { toast } from '@renderer/components/ui/toast'
 import { setMarketplaceTab } from '@renderer/stores/view'
 import { applyHeldUpdate, declineHeldUpdate, discardPlan, installPlan } from './plugin-actions'
 import { landOnPlugin } from './plugin-landing'
@@ -70,7 +77,11 @@ export interface PluginMeta {
 export interface PluginInstall {
   start: (
     source: PluginSource,
-    options?: { meta?: PluginMeta; onInstalled?: (plugin: InstalledKettuPlugin) => void },
+    options?: {
+      scope?: HostScope
+      meta?: PluginMeta
+      onInstalled?: (plugin: InstalledKettuPlugin) => void
+    },
   ) => Promise<boolean>
   dialogs: ReactNode
 }
@@ -186,6 +197,7 @@ function AddsLines({ contents }: { contents: PluginContents }) {
     )
   }
   if (contents.settings.length > 0) {
+    const locale = currentLocale()
     lines.push(
       <Line
         key="settings"
@@ -193,7 +205,7 @@ function AddsLines({ contents }: { contents: PluginContents }) {
         title={t('plugin.holds.settings')}
         note={contents.settings
           .slice(0, 4)
-          .map((setting) => setting.title)
+          .map((setting) => settingTitle(setting, locale))
           .join(', ')}
       />,
     )
@@ -207,6 +219,18 @@ function AddsLines({ contents }: { contents: PluginContents }) {
         icon={Notification01Icon}
         title={t('plugin.holds.channels', { count: channels.length })}
         note={`${names(channels.map((channel) => ({ name: languageText(channel.title, locale) })))} · ${t('plugin.holds.channelsNote')}`}
+      />,
+    )
+  }
+  const botChannels = contents.botChannels ?? []
+  if (botChannels.length > 0) {
+    const locale = currentLocale()
+    lines.push(
+      <Line
+        key="botChannels"
+        icon={Message01Icon}
+        title={t('plugin.holds.botChannels', { count: botChannels.length })}
+        note={`${names(botChannels.map((channel) => ({ name: languageText(channel.title, locale) })))} · ${t('plugin.holds.botChannelsNote')}`}
       />,
     )
   }
@@ -271,6 +295,37 @@ function AddsLines({ contents }: { contents: PluginContents }) {
       />,
     )
   }
+  if (contents.syncBackend) {
+    const locale = currentLocale()
+    const sb = contents.syncBackend
+    const title = languageText(sb.title, locale) || sb.id
+    lines.push(
+      <Line
+        key="syncBackend"
+        icon={CloudUploadIcon}
+        title={t('plugin.holds.syncBackend', { title })}
+        note={t('plugin.holds.syncBackendNote')}
+      />,
+    )
+  }
+  if (contents.memoryBackend) {
+    const locale = currentLocale()
+    const mb = contents.memoryBackend
+    const title = languageText(mb.title, locale) || mb.id
+    const layers = formatMemoryLayerNames(
+      mb.layers,
+      (layer) => t(`plugin.memoryLayer.${layer}`),
+      locale,
+    )
+    lines.push(
+      <Line
+        key="memoryBackend"
+        icon={MEMORY_GLYPH}
+        title={t('plugin.holds.memoryBackend', { title })}
+        note={t('plugin.holds.memoryBackendNote', { layers })}
+      />,
+    )
+  }
   return lines.length > 0 ? <Group heading={t('plugin.holds.heading')}>{lines}</Group> : null
 }
 
@@ -300,7 +355,7 @@ function ConnectsLines({ contents }: { contents: PluginContents }) {
 }
 
 /** The words the card's header gives under the plugin's name. */
-function useByline(plan: PluginPlan, meta: PluginMeta): string {
+function useByline(plan: PluginPlan, meta: PluginMeta, remoteHost: string | null): string {
   const { t } = useTranslation('marketplace')
   const { source, contents } = plan
   const from =
@@ -309,7 +364,12 @@ function useByline(plan: PluginPlan, meta: PluginMeta): string {
       : source.kind === 'github'
         ? githubShort(source.url)
         : t('plugin.install.fromFolder')
-  return [from, contents.version, source.kind === 'local' ? t('plugin.install.dev') : null]
+  return [
+    from,
+    contents.version,
+    source.kind === 'local' ? t('plugin.install.dev') : null,
+    remoteHost,
+  ]
     .filter(Boolean)
     .join(' · ')
 }
@@ -366,7 +426,8 @@ export function PluginConsent({
   const [error, setError] = useState<string | null>(null)
   const done = useRef(false)
   const rows = permissionRows(contents.permissions)
-  const byline = useByline(plan, meta)
+  const remoteHost = scope.hostId !== null ? resolveHostLabel(scope.hostId) : null
+  const byline = useByline(plan, meta, remoteHost)
 
   const close = () => {
     // A card closed without installing gives the held package back.
@@ -381,6 +442,11 @@ export function PluginConsent({
       done.current = true
       onInstalled?.(plugin)
       onClose()
+      if (remoteHost) {
+        toast(t('multiHost.toast.pluginInstalledOn', { name, host: remoteHost }), undefined, {
+          tone: 'success',
+        })
+      }
       landOnPlugin(plugin, scope.hostId)
     } catch (e) {
       setError(errorMessage(e))
@@ -505,6 +571,10 @@ export function PluginUpdateDialog({
   const addedRows = permissionRows(added)
   const unchangedRows = permissionRows(unchanged)
   const nowScript = held.script && plugin.contents.script === null
+  const addedServers = held.servers ?? []
+  const addedNative = held.native === true
+  const hasAddedDetails =
+    addedRows.length > 0 || nowScript || addedServers.length > 0 || addedNative
   const run = async (which: 'apply' | 'stay') => {
     setBusy(which)
     setError(null)
@@ -555,10 +625,45 @@ export function PluginUpdateDialog({
                 note={t('plugin.script.heading')}
               />
             )}
+            {addedServers.map((server) => {
+              const url = server.type === 'stdio' ? null : URL.parse(server.runs)
+              return (
+                <Line
+                  key={`server:${server.name}`}
+                  icon={PlugSocketIcon}
+                  risk={server.type === 'stdio' ? 'high' : undefined}
+                  tag={
+                    server.type === 'stdio' ? (
+                      <span className="k-plug-high">{t('plugin.risk.high')}</span>
+                    ) : undefined
+                  }
+                  title={t(
+                    server.change === 'changed'
+                      ? 'plugin.update.changedServer'
+                      : 'plugin.update.addedServer',
+                    { name: server.name },
+                  )}
+                  note={
+                    url
+                      ? t('plugin.holds.connectsTo', { host: url.host })
+                      : t('plugin.holds.runs', { command: server.runs })
+                  }
+                />
+              )
+            })}
+            {addedNative && (
+              <Line
+                icon={Shield01Icon}
+                risk="high"
+                tag={<span className="k-plug-high">{t('plugin.risk.high')}</span>}
+                title={t('plugin.update.native')}
+                note={t('plugin.update.nativeNote')}
+              />
+            )}
             {addedRows.map((row) => (
               <PermissionLine key={row.permission} row={row} />
             ))}
-            {addedRows.length === 0 && !nowScript && (
+            {!hasAddedDetails && (
               <Line icon={InformationCircleIcon} title={t('plugin.script.noPermissions')} />
             )}
           </Group>

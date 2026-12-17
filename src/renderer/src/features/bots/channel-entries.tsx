@@ -3,9 +3,10 @@
 // accounts that count as the owner, then what happens to a message: its chat, the agent a new chat
 // starts on, the groups taken and how replies go back.
 
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
+  ArrowLeft01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
   Copy01Icon,
@@ -39,6 +40,7 @@ import {
 } from '@shared/plugins'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
+import { attachGlideFill, supportsFineHover } from '@renderer/lib/glide-fill'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -53,16 +55,26 @@ import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { RadioGroup, RadioGroupItem } from '@renderer/components/ui/radio-group'
 import { toast } from '@renderer/components/ui/toast'
-import { openPlugin } from '@renderer/features/marketplace/plugin-hooks'
+import { openPluginPage as openMarketplacePluginPage } from '@renderer/features/marketplace/plugin-landing'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import {
+  CONFIRM,
   DangerButton,
   IconAction,
+  Pill,
   SetButton,
   SettingSelect,
   SettingSwitch,
 } from '@renderer/features/settings/controls'
-import { EmptyRow, GroupLabel, GroupNote, RowGroup } from '@renderer/features/settings/rows'
+import {
+  EmptyRow,
+  GroupLabel,
+  GroupNote,
+  ItemLine,
+  ItemPageHeader,
+  ItemRow,
+  RowGroup,
+} from '@renderer/features/settings/rows'
 import {
   DIALOG_FIELD,
   DIALOG_MONO_FIELD,
@@ -73,7 +85,7 @@ import {
   SettingsField,
 } from '@renderer/features/settings/settings-dialog'
 import { countdown, mediumAgo, monthDay } from '@renderer/lib/format'
-import { errorMessage } from '@renderer/lib/host'
+import { botHost, errorMessage } from '@renderer/lib/host'
 import { useNow } from '@renderer/lib/use-now'
 import { agentName } from '@renderer/stores/agents'
 import { useBackLayersStore } from '@renderer/stores/back-layers'
@@ -100,9 +112,9 @@ function warn(error: unknown): void {
   toast(errorMessage(error), undefined, { tone: 'warning' })
 }
 
-function openPluginPage(pluginId: string): void {
+function openPluginPage(pluginId: string, hostId: string | null): void {
   closeBotManage()
-  openPlugin(pluginId, 'plugins')
+  openMarketplacePluginPage(pluginId, { tab: 'plugins', hostId })
 }
 
 function useWords() {
@@ -229,20 +241,11 @@ export function ChannelEntryRows({
   onOpen: (channelKey: string) => void
 }) {
   const { t, title, shown } = useWords()
+  const home = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
   const channels = useBotChannels(bot.id)
   const bindChannel = useBotsStore((s) => s.bindChannel)
   const bind = (channel: BotChannelView, binding: BotChannelBindingPatch) =>
     void bindChannel(bot.id, channel.channelKey, binding).catch(warn)
-  const chev = (channel: BotChannelView, name: string) => (
-    <button
-      type="button"
-      className="kbc-chev"
-      aria-label={t('channel.open', { name })}
-      onClick={() => onOpen(channel.channelKey)}
-    >
-      <Icon icon={ArrowRight01Icon} size={14} />
-    </button>
-  )
 
   const connectRow = (channel: BotChannelView, name: string) => (
     <LeadRow
@@ -276,6 +279,22 @@ export function ChannelEntryRows({
           if (channelModeOf(channel) === 'connections' && !conn && channel.capabilities.direct) {
             return connectRow(channel, name)
           }
+          if (conn) {
+            return (
+              <div key={channel.channelKey} className="k-row">
+                <ItemRow
+                  item={`channel:${channel.channelKey}`}
+                  label={t('channel.open', { name })}
+                  tile={<ChannelIcon channel={channel} size={16} />}
+                  name={name}
+                  right={<Fact>{t('collab.entryOff')}</Fact>}
+                  onOpen={() => onOpen(channel.channelKey)}
+                >
+                  <ItemLine>{t('collab.privateEntry')}</ItemLine>
+                </ItemRow>
+              </div>
+            )
+          }
           return (
             <LeadRow
               key={channel.channelKey}
@@ -284,10 +303,7 @@ export function ChannelEntryRows({
               line={t('collab.privateEntry')}
               dim
             >
-              <span className="kbm-pair">
-                <Fact>{t('collab.entryOff')}</Fact>
-                {conn && chev(channel, name)}
-              </span>
+              <Fact>{t('collab.entryOff')}</Fact>
             </LeadRow>
           )
         })}
@@ -307,21 +323,24 @@ export function ChannelEntryRows({
         trouble(conn, t) ?? t('channel.chatsPrivate'),
       ]
       return (
-        <LeadRow
-          key={channel.channelKey}
-          lead={<ChannelIcon channel={channel} size={16} />}
-          name={t('manage.privateChat', { name })}
-          line={parts.join(' · ')}
-        >
-          <span className="kbm-pair">
-            <SettingSwitch
-              label={t('manage.channelEnabled', { name })}
-              checked={bot.channels?.[channel.channelKey]?.enabled === true}
-              onChange={(enabled) => bind(channel, { enabled })}
-            />
-            {chev(channel, name)}
-          </span>
-        </LeadRow>
+        <div key={channel.channelKey} className="k-row">
+          <ItemRow
+            item={`channel:${channel.channelKey}`}
+            label={t('channel.open', { name })}
+            tile={<ChannelIcon channel={channel} size={16} />}
+            name={t('manage.privateChat', { name })}
+            right={
+              <SettingSwitch
+                label={t('manage.channelEnabled', { name })}
+                checked={bot.channels?.[channel.channelKey]?.enabled === true}
+                onChange={(enabled) => bind(channel, { enabled })}
+              />
+            }
+            onOpen={() => onOpen(channel.channelKey)}
+          >
+            <ItemLine>{parts.join(' · ')}</ItemLine>
+          </ItemRow>
+        </div>
       )
     })
   }
@@ -342,7 +361,7 @@ export function ChannelEntryRows({
               name={name}
               line={t('channel.needsUpdate')}
             >
-              <SetButton onClick={() => openPluginPage(channel.pluginId)}>
+              <SetButton onClick={() => openPluginPage(channel.pluginId, home)}>
                 {t('channel.update')}
               </SetButton>
             </LeadRow>
@@ -356,7 +375,7 @@ export function ChannelEntryRows({
               name={name}
               line={t('manage.channelState.setup')}
             >
-              <SetButton onClick={() => openPluginPage(channel.pluginId)}>
+              <SetButton onClick={() => openPluginPage(channel.pluginId, home)}>
                 {t('manage.channelSetup')}
               </SetButton>
             </LeadRow>
@@ -374,26 +393,44 @@ export function ChannelEntryRows({
             ]
           : [formatChannelHowToAsk(channel.howToAsk, bot.handle), t('channel.perThing')]
         const level: Level = binding?.maxLevel ?? 'read'
+        const controls = (
+          <span className="kbm-pair">
+            <SettingSelect
+              label={t('manage.channelLevel', { name })}
+              value={level}
+              className="kbm-select"
+              options={LEVELS.map((value) => ({
+                value,
+                label: t(`manage.channelMax.${value}`),
+              }))}
+              onChange={(maxLevel) => bind(channel, { maxLevel })}
+            />
+            <SettingSwitch
+              label={t('manage.channelEnabled', { name })}
+              checked={binding?.enabled === true}
+              onChange={(enabled) => bind(channel, { enabled })}
+            />
+          </span>
+        )
+        if (conn) {
+          return (
+            <div key={channel.channelKey} className="k-row">
+              <ItemRow
+                item={`channel:${channel.channelKey}`}
+                label={t('channel.open', { name })}
+                tile={lead}
+                name={name}
+                right={controls}
+                onOpen={() => onOpen(channel.channelKey)}
+              >
+                <ItemLine>{parts.join(' · ')}</ItemLine>
+              </ItemRow>
+            </div>
+          )
+        }
         return (
           <LeadRow key={channel.channelKey} lead={lead} name={name} line={parts.join(' · ')}>
-            <span className="kbm-pair">
-              <SettingSelect
-                label={t('manage.channelLevel', { name })}
-                value={level}
-                className="kbm-select"
-                options={LEVELS.map((value) => ({
-                  value,
-                  label: t(`manage.channelMax.${value}`),
-                }))}
-                onChange={(maxLevel) => bind(channel, { maxLevel })}
-              />
-              <SettingSwitch
-                label={t('manage.channelEnabled', { name })}
-                checked={binding?.enabled === true}
-                onChange={(enabled) => bind(channel, { enabled })}
-              />
-              {conn && chev(channel, name)}
-            </span>
+            {controls}
           </LeadRow>
         )
       })}
@@ -415,18 +452,33 @@ function ChannelPicker({
   onOpen: (channelKey: string) => void
 }) {
   const { t, title, noun, shown } = useWords()
+  const home = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
   const bindChannel = useBotsStore((s) => s.bindChannel)
   const [open, setOpen] = useState(false)
 
   const pick = (channel: BotChannelView) => {
     setOpen(false)
     const mode = channelModeOf(channel)
-    if (mode === 'legacy') return openPluginPage(channel.pluginId)
+    if (mode === 'legacy') return openPluginPage(channel.pluginId, home)
     if (mode === 'connections') return onOpen(channel.channelKey)
     if (!bot.channels?.[channel.channelKey]?.enabled) {
       void bindChannel(bot.id, channel.channelKey, { enabled: true }).catch(warn)
     }
   }
+  const menuRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const list = menuRef.current
+    if (!open || !list || !supportsFineHover()) return
+    return attachGlideFill(list, {
+      resolve: (target) => {
+        const row = target.closest('.kbc-mi')
+        if (row && list.contains(row)) return row.matches(':disabled') ? null : row
+        if (target.closest('.kbc-pop__h, .kbc-pop__note')) return null
+        return undefined
+      },
+      followFocus: true,
+    })
+  }, [open])
 
   const item = (
     key: string,
@@ -465,7 +517,12 @@ function ChannelPicker({
           {t('channel.add')}
         </button>
         <Popover open={open} onClose={() => setOpen(false)} className="ui-as-menu kbc-pop">
-          <div role="menu" aria-label={t('channel.pickTitle')}>
+          <div
+            ref={menuRef}
+            role="menu"
+            className="kbc-pop__menu"
+            aria-label={t('channel.pickTitle')}
+          >
             <div className="kbc-pop__h">
               {t('channel.pickTitle')}
               <span>{t('channel.pickHint')}</span>
@@ -517,7 +574,7 @@ function ChannelPicker({
               () => {
                 setOpen(false)
                 closeBotManage()
-                openMarketplace({ tab: 'plugins' })
+                openMarketplace({ tab: 'plugins', hostId: home })
               },
             )}
             <p className="kbc-pop__note">
@@ -547,6 +604,7 @@ export function ChannelEntryPage({
   onBack: () => void
 }) {
   const { t, title, noun, help, shown, field: fieldTitle } = useWords()
+  const home = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
   const channel = useBotChannels(bot.id).find((item) => item.channelKey === channelKey)
   const bindChannel = useBotsStore((s) => s.bindChannel)
   const testChannel = useBotsStore((s) => s.testChannel)
@@ -580,7 +638,10 @@ export function ChannelEntryPage({
   if (!channel) {
     return (
       <>
-        <Crumb label={entries} onBack={onBack} />
+        <button type="button" onClick={onBack} className="k-back">
+          <Icon icon={ArrowLeft01Icon} size={14} />
+          {entries}
+        </button>
         <RowGroup>
           <div className="k-row">
             <EmptyRow title={t('channel.gone')} />
@@ -624,57 +685,55 @@ export function ChannelEntryPage({
       {problem}
     </span>
   ) : (
-    <span className="kbc-online">
-      <span className="kbc-online__dot" aria-hidden />
-      {t('channel.connectedAs', { label: shown(conn) })}
-    </span>
+    <Pill tone="success">{t('channel.connectedAs', { label: shown(conn) })}</Pill>
   )
 
   return (
     <>
-      <Crumb label={entries} here={name} onBack={onBack} />
-      <div className="kbc-hero">
-        <span className="kbc-hero__icon" aria-hidden>
-          <ChannelIcon channel={channel} size={24} />
-        </span>
-        <div className="kbc-hero__main">
-          <div className="kbc-hero__title">{name}</div>
-          <div className="kbc-hero__line">
-            {status}
-            {conn && pairs && conn.owners.length === 0 ? (
-              <>
-                <span aria-hidden>·</span>
-                <span>{t('channel.notPaired')}</span>
-              </>
-            ) : takenToday > 0 ? (
-              <>
-                <span aria-hidden>·</span>
-                <span>{t('channel.takenToday', { count: takenToday })}</span>
-              </>
-            ) : (
-              conn &&
-              pairs && (
-                <>
-                  <span aria-hidden>·</span>
-                  <span>{t('channel.paired')}</span>
-                </>
-              )
-            )}
-          </div>
-        </div>
-        {conn && (
-          <div className="kbc-hero__end">
-            <SetButton loading={testing} onClick={() => void test()}>
-              {t('channel.test')}
-            </SetButton>
-            <SettingSwitch
-              label={t('manage.channelEnabled', { name })}
-              checked={binding?.enabled === true}
-              onChange={(enabled) => void bindChannel(bot.id, channelKey, { enabled }).catch(warn)}
-            />
-          </div>
+      <ItemPageHeader
+        back={entries}
+        onBack={onBack}
+        item={`channel:${channelKey}`}
+        icon={<ChannelIcon channel={channel} size={28} />}
+        title={name}
+        actions={
+          conn && (
+            <>
+              <SetButton loading={testing} onClick={() => void test()}>
+                {t('channel.test')}
+              </SetButton>
+              <SettingSwitch
+                label={t('manage.channelEnabled', { name })}
+                checked={binding?.enabled === true}
+                onChange={(enabled) =>
+                  void bindChannel(bot.id, channelKey, { enabled }).catch(warn)
+                }
+              />
+            </>
+          )
+        }
+      >
+        {status}
+        {conn && pairs && conn.owners.length === 0 ? (
+          <>
+            <span aria-hidden>·</span>
+            <span>{t('channel.notPaired')}</span>
+          </>
+        ) : takenToday > 0 ? (
+          <>
+            <span aria-hidden>·</span>
+            <span>{t('channel.takenToday', { count: takenToday })}</span>
+          </>
+        ) : (
+          conn &&
+          pairs && (
+            <>
+              <span aria-hidden>·</span>
+              <span>{t('channel.paired')}</span>
+            </>
+          )
         )}
-      </div>
+      </ItemPageHeader>
 
       <div className="k-groups">
         {mode === 'connections' ? (
@@ -718,7 +777,7 @@ export function ChannelEntryPage({
                 }
                 action={
                   mode === 'legacy' ? (
-                    <SetButton onClick={() => openPluginPage(channel.pluginId)}>
+                    <SetButton onClick={() => openPluginPage(channel.pluginId, home)}>
                       {t('channel.update')}
                     </SetButton>
                   ) : undefined
@@ -769,7 +828,7 @@ export function ChannelEntryPage({
       </Dialog>
 
       <AlertDialog open={leaving} onOpenChange={setLeaving}>
-        <AlertDialogContent>
+        <AlertDialogContent className={CONFIRM}>
           <AlertDialogHeader>
             <AlertDialogTitle>
               {t('channel.leave', { name: bot.name, channel: name })}
@@ -793,30 +852,6 @@ export function ChannelEntryPage({
   )
 }
 
-export function Crumb({
-  label,
-  here,
-  onBack,
-}: {
-  label: string
-  here?: string
-  onBack: () => void
-}) {
-  return (
-    <nav className="kbc-crumb" aria-label={label}>
-      <button type="button" onClick={onBack}>
-        {label}
-      </button>
-      {here && (
-        <>
-          <Icon icon={ArrowRight01Icon} size={13} />
-          <b>{here}</b>
-        </>
-      )}
-    </nav>
-  )
-}
-
 /** The credentials that are not secrets, then where the secret ones are kept. */
 function ConnectionFacts({
   channel,
@@ -836,7 +871,7 @@ function ConnectionFacts({
       {shownFields.map((field) => (
         <span key={field.key}>
           {settingTitle(field, i18n.language)}{' '}
-          <span className="kbc-mono">{conn.fields[field.key]}</span>
+          <code className="k-code">{conn.fields[field.key]}</code>
           {' · '}
         </span>
       ))}
@@ -1007,7 +1042,7 @@ function PairingCard({
             {openLine} <b>{botLabel}</b>
           </li>
           <li>
-            {t('channel.step2')} <code>{command}</code>
+            {t('channel.step2')} <code className="k-code">{command}</code>
           </li>
           <li>{t('channel.step3')}</li>
         </ol>
@@ -1120,6 +1155,7 @@ function CredentialsDialog({
                 <SettingSelect
                   label={fieldTitle(field)}
                   value={values[field.key] ?? ''}
+                  fullWidth
                   options={(field.options ?? []).map((option) => ({
                     value: option.value,
                     label: fieldTitle(option),
@@ -1146,9 +1182,9 @@ function CredentialsDialog({
             </SettingsField>
           )
         })}
-        <p className="kbc-dialog-note">{t('channel.dialogNote', { home: homeName })}</p>
+        <p className="kettu-sd__hint">{t('channel.dialogNote', { home: homeName })}</p>
         {error && (
-          <p role="alert" className="kbc-dialog-error">
+          <p role="alert" className="kettu-sd__error">
             {error}
           </p>
         )}
@@ -1199,7 +1235,7 @@ export function PlainRow({
 }
 
 export function Fact({ children }: { children: ReactNode }) {
-  return <span className="text-control text-secondary">{children}</span>
+  return <span className="k-fact">{children}</span>
 }
 
 const REPLY_SENDS = ['review_first', 'auto', 'kettu_only'] as const
@@ -1349,9 +1385,7 @@ function ChannelChatSections({ bot, channel }: { bot: BotView; channel: BotChann
                         <b>
                           {t(REPLY_HINTS[mode][0])}
                           {mode === 'review_first' && (
-                            <span className="ml-1.5 rounded-sm bg-(--bg-subtle) px-1 text-caption font-normal text-tertiary">
-                              {t('channel.recommended')}
-                            </span>
+                            <Pill tone="primary">{t('channel.recommended')}</Pill>
                           )}
                         </b>
                         <small>{t(REPLY_HINTS[mode][1])}</small>
@@ -1424,6 +1458,7 @@ function GroupsSection({ bot, channel }: { bot: BotView; channel: BotChannelView
           <IconAction
             label={t('channel.remove', { group: group.title })}
             icon={Cancel01Icon}
+            danger
             onClick={() => act(() => remove(bot.id, channel.channelKey, group.chatId))}
           />
         )

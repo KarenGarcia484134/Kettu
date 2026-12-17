@@ -76,6 +76,7 @@ import {
   ONBOARDING_STEPS,
   RUNNING_SENDS,
   SIDEBAR_PAGES,
+  SIDEBAR_PINS_MODES,
   THIS_COMPUTER_NAMES,
   THOUGHT_EXPAND_MODES,
   TOKEN_UNITS,
@@ -87,14 +88,23 @@ import {
   type ListEdit,
   type ProxySettings,
   type DirectSettings,
+  type OwnRelayConfig,
   type OwnRelaySettings,
+  MAX_ENABLED_OWN_RELAYS,
+  MAX_OWN_RELAY_NAME_CHARS,
+  MAX_SAVED_OWN_RELAYS,
+  normalizeRelayOrder,
+  orderedEnabledOwnRelays,
   RELAY_CHOICES,
   type RelayChoice,
+  type RelayRoutingMode,
   REMOTE_PREVENT_SLEEP_MODES,
   type RemotePreventSleep,
+  syncLegacyRelayFields,
   type SettingsFile,
   type SettingsPatch,
   type TerminalSettings,
+  UPDATE_CHANNELS,
   USER_FONT_KEYS,
   ZOOM_LEVELS,
 } from '@shared/settings'
@@ -139,7 +149,7 @@ import {
   BOT_GLOBAL_CONCURRENT_MIN,
   DEFAULT_BOT_GLOBAL_SETTINGS,
 } from '@shared/bots'
-import { MAX_REGIONS } from '@shared/remote/relay'
+import { isOwnRelayId, isRelayRoutingMode, MAX_REGIONS, relayOrigin } from '@shared/remote/relay'
 import { isTrayWidgetList, readTrayWidgets } from '@shared/tray-widgets'
 import {
   isRegionId,
@@ -711,6 +721,7 @@ const SECTION_FIELDS = {
     sidebarHover: isBoolean,
     sidebarAutoFollow: isBoolean,
     closeSidePanelWithLastTab: isBoolean,
+    sidebarPins: oneOf(...SIDEBAR_PINS_MODES),
     thisComputerName: oneOf(...THIS_COMPUTER_NAMES),
     sidebarOrder: isSidebarOrder,
     sidebarHidden: isSidebarPages,
@@ -725,6 +736,7 @@ const SECTION_FIELDS = {
     turnEnded: isBoolean,
     error: isBoolean,
     routines: isBoolean,
+    botWork: isBoolean,
     updates: isBoolean,
     planLimits: isBoolean,
     sound: isBoolean,
@@ -743,6 +755,8 @@ const SECTION_FIELDS = {
   updates: {
     automatic: oneOf('download', 'restart', 'notify', 'off'),
     source: oneOf('auto', 'github'),
+    channel: oneOf(...UPDATE_CHANNELS),
+    autoUpdateSafeExtensions: isBoolean,
   },
   privacy: { hideAccount: isBoolean },
   diagnostics: { verboseUntil: isVerboseUntil },
@@ -784,6 +798,7 @@ const SECTION_FIELDS = {
   },
   computerUse: {
     enabled: isBoolean,
+    allowRemoteAgentAutomation: isBoolean,
     allowedApps: isComputerApps,
     pauseOnUse: isBoolean,
     stopShortcut: isStopShortcutValue,
@@ -1798,13 +1813,253 @@ const isOwnRelaySettings: Check = (value, path) => {
     : `"${path}" has unknown fields`
 }
 
-/** The own relay a check passed; saved and enabled without changing the official relay toggle. */
+// eslint-disable-next-line no-control-regex
+const OWN_RELAY_NAME_CONTROL = /[\u0000-\u001f\u007f-\u009f]/
+
+export function normalizeOwnRelayName(value: unknown): string | null | 'invalid' {
+  if (value === null || value === undefined) return null
+  if (typeof value !== 'string') return 'invalid'
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return null
+  if ([...trimmed].length > MAX_OWN_RELAY_NAME_CHARS || OWN_RELAY_NAME_CONTROL.test(trimmed)) {
+    return 'invalid'
+  }
+  return trimmed
+}
+
+/** Generates a unique valid `OwnRelayConfig.id` matching `/^[a-z0-9][a-z0-9_-]{0,31}$/`. */
+export function generateOwnRelayId(
+  url: string,
+  existing: readonly Pick<OwnRelayConfig, 'id'>[],
+  preferredId?: string,
+): string {
+  const used = new Set(existing.map((item) => item.id))
+  if (preferredId && isOwnRelayId(preferredId) && !used.has(preferredId)) {
+    return preferredId
+  }
+  const hostname =
+    URL.parse(url)
+      ?.hostname.toLowerCase()
+      .replace(/^\[|\]$/g, '') ?? ''
+  let base = hostname
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+$/, '')
+    .slice(0, 26)
+  if (!base || !isOwnRelayId(base)) base = 'relay'
+  if (!used.has(base)) return base
+  for (let n = 2; n < 1000; n++) {
+    const suffix = `-${n}`
+    const candidate = `${base.slice(0, 32 - suffix.length)}${suffix}`
+    if (isOwnRelayId(candidate) && !used.has(candidate)) return candidate
+  }
+  return `relay-${Date.now().toString(36).slice(-8)}`
+}
+
+/** Inserts a newly added `own:<id>` slot cleanly into `relayOrder` (ahead of trailing `'community'`). */
+function insertOwnRelaySlot(order: readonly string[], id: string): string[] {
+  const slot = `own:${id}`
+  const filtered = order.filter((item) => item !== slot)
+  const communityIdx = filtered.indexOf('community')
+  if (communityIdx >= 0) {
+    filtered.splice(communityIdx, 0, slot)
+    return filtered
+  }
+  return [...filtered, slot]
+}
+
+/** The own relay a check passed; saved and enabled without changing the cloud relay toggle. */
 export function withOwnRelay(current: SettingsFile, own: OwnRelaySettings): SettingsFile {
   if (isOwnRelaySettings(own, 'ownRelay')) throw new SettingsError(t('settings.ownRelayUnset'))
   const next = structuredClone(current)
-  next.remote.ownRelay = { url: own.url, pin: own.pin }
-  next.remote.ownRelayEnabled = true
+  const byUrl = next.remote.ownRelays.find((entry) => entry.url === own.url)
+  if (byUrl) {
+    byUrl.pin = own.pin
+    if (!byUrl.enabled) {
+      const enabledCount = next.remote.ownRelays.filter((e) => e.enabled).length
+      if (enabledCount >= MAX_ENABLED_OWN_RELAYS) {
+        throw new SettingsError(
+          `At most ${MAX_ENABLED_OWN_RELAYS} self-hosted relays may be enabled at once`,
+        )
+      }
+      byUrl.enabled = true
+    }
+  } else {
+    const defaultEntry =
+      next.remote.ownRelays.find((entry) => entry.id === 'default') ??
+      (next.remote.ownRelays.length === 1 ? next.remote.ownRelays[0] : undefined)
+    if (defaultEntry) {
+      defaultEntry.url = own.url
+      defaultEntry.pin = own.pin
+      if (!defaultEntry.enabled) {
+        const enabledCount = next.remote.ownRelays.filter((e) => e.enabled).length
+        if (enabledCount >= MAX_ENABLED_OWN_RELAYS) {
+          throw new SettingsError(
+            `At most ${MAX_ENABLED_OWN_RELAYS} self-hosted relays may be enabled at once`,
+          )
+        }
+        defaultEntry.enabled = true
+      }
+    } else {
+      if (next.remote.ownRelays.length >= MAX_SAVED_OWN_RELAYS) {
+        throw new SettingsError(`At most ${MAX_SAVED_OWN_RELAYS} self-hosted relays may be saved`)
+      }
+      const enabledCount = next.remote.ownRelays.filter((e) => e.enabled).length
+      if (enabledCount >= MAX_ENABLED_OWN_RELAYS) {
+        throw new SettingsError(
+          `At most ${MAX_ENABLED_OWN_RELAYS} self-hosted relays may be enabled at once`,
+        )
+      }
+      const id = generateOwnRelayId(own.url, next.remote.ownRelays, 'default')
+      next.remote.ownRelays.push({ id, name: null, url: own.url, pin: own.pin, enabled: true })
+      next.remote.relayOrder = insertOwnRelaySlot(next.remote.relayOrder, id)
+    }
+  }
+  syncLegacyRelayFields(next.remote)
   holdForRemote(next)
+  return next
+}
+
+/** Appends a new verified self-hosted relay entry and inserts its slot into `relayOrder`. */
+export function withAddedOwnRelay(
+  current: SettingsFile,
+  entry: { id?: string; name?: string | null; url: string; pin: string | null; enabled?: boolean },
+): { settings: SettingsFile; added: OwnRelayConfig } {
+  const origin = relayOrigin(entry.url)
+  if (!origin || ownRelayProblem(origin) !== null) {
+    throw new SettingsError('Invalid self-hosted relay URL')
+  }
+  if (entry.pin !== null && (!isRelayPin(entry.pin) || !origin.startsWith('https:'))) {
+    throw new SettingsError('Invalid self-hosted relay certificate pin')
+  }
+  const normalizedName = normalizeOwnRelayName(entry.name)
+  if (normalizedName === 'invalid') {
+    throw new SettingsError(
+      `Self-hosted relay name must be at most ${MAX_OWN_RELAY_NAME_CHARS} characters`,
+    )
+  }
+  if (current.remote.ownRelays.some((existing) => existing.url === origin)) {
+    throw new SettingsError('A self-hosted relay with this URL is already configured')
+  }
+  if (current.remote.ownRelays.length >= MAX_SAVED_OWN_RELAYS) {
+    throw new SettingsError(`At most ${MAX_SAVED_OWN_RELAYS} self-hosted relays may be saved`)
+  }
+  const enabled = entry.enabled !== false
+  if (
+    enabled &&
+    current.remote.ownRelays.filter((existing) => existing.enabled).length >= MAX_ENABLED_OWN_RELAYS
+  ) {
+    throw new SettingsError(
+      `At most ${MAX_ENABLED_OWN_RELAYS} self-hosted relays may be enabled at once`,
+    )
+  }
+  const next = structuredClone(current)
+  const id = generateOwnRelayId(origin, next.remote.ownRelays, entry.id)
+  const added: OwnRelayConfig = {
+    id,
+    name: normalizedName,
+    url: origin,
+    pin: entry.pin,
+    enabled,
+  }
+  next.remote.ownRelays.push(added)
+  next.remote.relayOrder = insertOwnRelaySlot(next.remote.relayOrder, id)
+  syncLegacyRelayFields(next.remote)
+  holdForRemote(next)
+  return { settings: next, added }
+}
+
+/** Updates an existing self-hosted relay entry by `id`, enforcing URL uniqueness and enabled caps. */
+export function withUpdatedOwnRelay(
+  current: SettingsFile,
+  patch: {
+    id: string
+    name?: string | null
+    url?: string
+    pin?: string | null
+    enabled?: boolean
+  },
+): { settings: SettingsFile; updated: OwnRelayConfig } {
+  const index = current.remote.ownRelays.findIndex((entry) => entry.id === patch.id)
+  if (index < 0) throw new SettingsError(`Unknown self-hosted relay "${patch.id}"`)
+  const next = structuredClone(current)
+  const target = next.remote.ownRelays[index]!
+  if (patch.name !== undefined) {
+    const normalizedName = normalizeOwnRelayName(patch.name)
+    if (normalizedName === 'invalid') {
+      throw new SettingsError(
+        `Self-hosted relay name must be at most ${MAX_OWN_RELAY_NAME_CHARS} characters`,
+      )
+    }
+    target.name = normalizedName
+  }
+  if (patch.url !== undefined) {
+    const origin = relayOrigin(patch.url)
+    if (!origin || ownRelayProblem(origin) !== null) {
+      throw new SettingsError('Invalid self-hosted relay URL')
+    }
+    if (next.remote.ownRelays.some((other) => other.id !== target.id && other.url === origin)) {
+      throw new SettingsError('A self-hosted relay with this URL is already configured')
+    }
+    target.url = origin
+  }
+  if (patch.pin !== undefined) {
+    if (patch.pin !== null && (!isRelayPin(patch.pin) || !target.url.startsWith('https:'))) {
+      throw new SettingsError('Invalid self-hosted relay certificate pin')
+    }
+    target.pin = patch.pin
+  }
+  if (patch.enabled !== undefined && patch.enabled !== target.enabled) {
+    if (patch.enabled) {
+      const enabledCount = next.remote.ownRelays.filter((e) => e.enabled).length
+      if (enabledCount >= MAX_ENABLED_OWN_RELAYS) {
+        throw new SettingsError(
+          `At most ${MAX_ENABLED_OWN_RELAYS} self-hosted relays may be enabled at once`,
+        )
+      }
+    }
+    target.enabled = patch.enabled
+  }
+  syncLegacyRelayFields(next.remote)
+  holdForRemote(next)
+  return { settings: next, updated: { ...target } }
+}
+
+/** Removes a saved self-hosted relay entry by `id` and cleans up `relayOrder` and `webhookRelayId`. */
+export function withoutOwnRelay(
+  current: SettingsFile,
+  id: string,
+): { settings: SettingsFile; removed: OwnRelayConfig | null } {
+  const index = current.remote.ownRelays.findIndex((entry) => entry.id === id)
+  if (index < 0) return { settings: current, removed: null }
+  const next = structuredClone(current)
+  const [removed] = next.remote.ownRelays.splice(index, 1)
+  next.remote.relayOrder = next.remote.relayOrder.filter((slot) => slot !== `own:${id}`)
+  if (next.remote.webhookRelayId === id) next.remote.webhookRelayId = null
+  syncLegacyRelayFields(next.remote)
+  holdForRemote(next)
+  return { settings: next, removed: removed ?? null }
+}
+
+/** Updates `remote.relayOrder`, normalizing so every present slot appears once. */
+export function withRelayOrder(current: SettingsFile, order: readonly string[]): SettingsFile {
+  if (!Array.isArray(order) || !order.every((slot) => typeof slot === 'string')) {
+    throw new SettingsError('"remote.relayOrder" must be an array of relay slot identifiers')
+  }
+  const next = structuredClone(current)
+  next.remote.relayOrder = normalizeRelayOrder(order, next.remote.ownRelays)
+  syncLegacyRelayFields(next.remote)
+  return next
+}
+
+/** Updates `remote.relayMode` (`'priority'` or `'auto'`). */
+export function withRelayMode(current: SettingsFile, mode: RelayRoutingMode): SettingsFile {
+  if (!isRelayRoutingMode(mode)) {
+    throw new SettingsError('"remote.relayMode" must be "priority" or "auto"')
+  }
+  const next = structuredClone(current)
+  next.remote.relayMode = mode
+  syncLegacyRelayFields(next.remote)
   return next
 }
 
@@ -1861,6 +2116,25 @@ function checkRemote(value: unknown, problems: string[]): void {
     if (key === 'relay') {
       if (typeof fieldValue !== 'boolean' && !RELAY_CHOICES.includes(fieldValue as RelayChoice)) {
         problems.push('"remote.relay" must be a boolean or "kettu", "own", "off"')
+      }
+    } else if (key === 'relayMode') {
+      if (!isRelayRoutingMode(fieldValue)) {
+        problems.push('"remote.relayMode" must be "priority" or "auto"')
+      }
+    } else if (key === 'officialRelay' || key === 'communityRelay') {
+      const problem = isBoolean(fieldValue, `remote.${key}`)
+      if (problem) problems.push(problem)
+    } else if (key === 'relayOrder') {
+      if (
+        !Array.isArray(fieldValue) ||
+        fieldValue.length > MAX_SAVED_OWN_RELAYS + 4 ||
+        !fieldValue.every((slot) => typeof slot === 'string')
+      ) {
+        problems.push('"remote.relayOrder" must be an array of relay slot identifiers')
+      }
+    } else if (key === 'webhookRelayId') {
+      if (fieldValue !== null && !isOwnRelayId(fieldValue)) {
+        problems.push('"remote.webhookRelayId" must be a valid self-hosted relay id or null')
       }
     } else if (key === 'relayRegions') {
       const problem = checkRelayRegions(fieldValue, 'remote.relayRegions')
@@ -2088,26 +2362,45 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
  * Without the relay they reach it only directly, so direct connections stay on then; with it they
  * keep the owner's choice, and the hosts hold them on while this computer is not signed in.
  */
-function holdForRemote(settings: SettingsFile): void {
+function holdForRemote(
+  settings: SettingsFile,
+  edit?: <K extends keyof SettingsFile>(section: K) => SettingsFile[K],
+): void {
   if (!settings.remote.enabled) return
-  settings.general.background = true
-  const hasOwn = settings.remote.ownRelayEnabled && settings.remote.ownRelay !== null
-  if (!settings.remote.relay && !hasOwn) settings.remote.direct.enabled = true
+  if (!settings.general.background) {
+    ;(edit ? edit('general') : settings.general).background = true
+  }
+  const hasCloud =
+    settings.remote.officialRelay || settings.remote.communityRelay || settings.remote.relay
+  const hasOwn =
+    settings.remote.ownRelays.some((entry) => entry.enabled) ||
+    (settings.remote.ownRelayEnabled && settings.remote.ownRelay !== null)
+  if (!hasCloud && !hasOwn && !settings.remote.direct.enabled) {
+    ;(edit ? edit('remote') : settings.remote).direct.enabled = true
+  }
 }
 
 /**
  * The direct connections as the remote host applies them: held on while no usable relay is active
- * (official relay requires sign-in; own relay requires both a saved relay and its access key).
+ * (cloud relays require sign-in; self-hosted relays require at least one enabled entry with its key).
  */
 export function effectiveDirect(
   settings: SettingsFile,
   signedIn: boolean,
-  hasOwnRelayKey = false,
+  ownRelayKeys: boolean | Readonly<Record<string, string>> = false,
 ): DirectSettings {
-  const { enabled, relay, ownRelayEnabled, ownRelay, direct } = settings.remote
-  const hasOfficial = relay && signedIn
-  const hasOwn = ownRelayEnabled && ownRelay !== null && hasOwnRelayKey
-  const held = enabled && !hasOfficial && !hasOwn
+  const { enabled, relay, ownRelays, ownRelayEnabled, ownRelay, direct } = settings.remote
+  const hasCloud = relay && signedIn
+  const hasOwn =
+    typeof ownRelayKeys === 'boolean'
+      ? (ownRelays.some((entry) => entry.enabled) || (ownRelayEnabled && ownRelay !== null)) &&
+        ownRelayKeys
+      : ownRelays.some((entry) => entry.enabled && Boolean(ownRelayKeys[entry.id])) ||
+        (ownRelays.length === 0 &&
+          ownRelayEnabled &&
+          ownRelay !== null &&
+          Boolean(ownRelayKeys.default))
+  const held = enabled && !hasCloud && !hasOwn
   return held && !direct.enabled ? { ...direct, enabled: true } : direct
 }
 
@@ -2177,42 +2470,62 @@ export function mergeSettings(
   options: { plugins?: boolean } = {},
 ): SettingsFile {
   const own = options.plugins === true
-  const next = structuredClone(current)
+  const next: SettingsFile = { ...current }
+  const cloned = new Set<keyof SettingsFile>()
+  const edit = <K extends keyof SettingsFile>(section: K): SettingsFile[K] => {
+    if (!cloned.has(section)) {
+      next[section] = structuredClone(current[section])
+      cloned.add(section)
+    }
+    return next[section]
+  }
   for (const section of FIELD_SECTIONS) {
     const changes = patch[section]
-    if (changes) Object.assign(next[section], changes)
+    if (changes) Object.assign(edit(section), structuredClone(changes))
   }
   if (patch.notifications?.sounds) {
-    next.notifications.sounds = {
+    edit('notifications').sounds = {
       ...current.notifications.sounds,
       ...patch.notifications.sounds,
     }
   }
   const normalizedAppIcon = normalizeAppIcon(next.appearance.appIcon)
-  if (normalizedAppIcon) next.appearance.appIcon = normalizedAppIcon
-  next.appearance.trayIconStyle =
+  if (normalizedAppIcon && normalizedAppIcon !== next.appearance.appIcon) {
+    edit('appearance').appIcon = normalizedAppIcon
+  }
+  const normalizedTrayStyle =
     next.appearance.trayIconStyle === null
       ? null
       : (normalizeTrayIconStyle(next.appearance.trayIconStyle) ?? null)
-  next.appearance.trayIconColor =
+  if (normalizedTrayStyle !== next.appearance.trayIconStyle) {
+    edit('appearance').trayIconStyle = normalizedTrayStyle
+  }
+  const normalizedTrayColor =
     normalizeTrayIconColor(next.appearance.trayIconColor) ?? DEFAULT_TRAY_ICON_COLOR
+  if (normalizedTrayColor !== next.appearance.trayIconColor) {
+    edit('appearance').trayIconColor = normalizedTrayColor
+  }
   if (patch.shortcuts?.overrides !== undefined) {
-    next.shortcuts.overrides = sanitizeShortcutOverrides(patch.shortcuts.overrides)
+    edit('shortcuts').overrides = sanitizeShortcutOverrides(patch.shortcuts.overrides)
   }
   if (patch.shortcuts?.toggleWindow !== undefined) {
-    next.shortcuts.toggleWindow = sanitizeToggleWindowShortcut(patch.shortcuts.toggleWindow)
+    edit('shortcuts').toggleWindow = sanitizeToggleWindowShortcut(patch.shortcuts.toggleWindow)
   }
-  if (patch.proxy) next.proxy = normalizeProxy(patch.proxy)
+  if (patch.proxy) {
+    next.proxy = normalizeProxy(patch.proxy)
+    cloned.add('proxy')
+  }
   if (patch.agentProxies) {
+    const agentProxies = edit('agentProxies')
     for (const [id, entry] of Object.entries(patch.agentProxies) as [
       AgentId,
       AgentProxySettings | null,
     ][]) {
-      if (entry === null || entry.mode === 'follow') delete next.agentProxies[id]
-      else next.agentProxies[id] = normalizeAgentProxy(entry)
+      if (entry === null || entry.mode === 'follow') delete agentProxies[id]
+      else agentProxies[id] = normalizeAgentProxy(entry)
     }
   }
-  if (patch.browser?.proxy) next.browser.proxy = normalizeBrowserProxy(patch.browser.proxy)
+  if (patch.browser?.proxy) edit('browser').proxy = normalizeBrowserProxy(patch.browser.proxy)
   if (patch.mcp?.kettu) {
     const baseExternal = resolveExternalMcpSettings(current.mcp.kettu.external)
     const kettu: SettingsFile['mcp']['kettu'] = {
@@ -2241,18 +2554,22 @@ export function mergeSettings(
       }
     }
     next.mcp = { kettu }
+    cloned.add('mcp')
   }
   if (patch.marketplace?.mcp) {
+    const marketplace = edit('marketplace')
     const whole = structuredClone(patch.marketplace.mcp)
-    next.marketplace.mcp = own ? whole : settledPluginItems(next.marketplace.mcp, whole)
+    marketplace.mcp = own ? whole : settledPluginItems(marketplace.mcp, whole)
   }
   if (patch.marketplace?.skills) {
+    const marketplace = edit('marketplace')
     const whole = structuredClone(patch.marketplace.skills)
-    next.marketplace.skills = own ? whole : settledPluginItems(next.marketplace.skills, whole)
+    marketplace.skills = own ? whole : settledPluginItems(marketplace.skills, whole)
   }
   if (patch.marketplace?.mcpEdit) {
-    next.marketplace.mcp = editedList(
-      next.marketplace.mcp,
+    const marketplace = edit('marketplace')
+    marketplace.mcp = editedList(
+      marketplace.mcp,
       structuredClone(patch.marketplace.mcpEdit),
       MAX_MARKET_SERVERS,
       'server',
@@ -2260,8 +2577,9 @@ export function mergeSettings(
     )
   }
   if (patch.marketplace?.skillsEdit) {
-    next.marketplace.skills = editedList(
-      next.marketplace.skills,
+    const marketplace = edit('marketplace')
+    marketplace.skills = editedList(
+      marketplace.skills,
       structuredClone(patch.marketplace.skillsEdit),
       MAX_MARKET_SKILLS,
       'skill',
@@ -2269,23 +2587,29 @@ export function mergeSettings(
     )
   }
   if (patch.marketplace?.disabledBuiltinSkills !== undefined) {
+    const marketplace = edit('marketplace')
     if (patch.marketplace.disabledBuiltinSkills.length > 0) {
-      next.marketplace.disabledBuiltinSkills = [...patch.marketplace.disabledBuiltinSkills]
+      marketplace.disabledBuiltinSkills = [...patch.marketplace.disabledBuiltinSkills]
     } else {
-      delete next.marketplace.disabledBuiltinSkills
+      delete marketplace.disabledBuiltinSkills
     }
   }
-  if (patch.disabledAgents) next.disabledAgents = [...patch.disabledAgents]
+  if (patch.disabledAgents) {
+    next.disabledAgents = [...patch.disabledAgents]
+    cloned.add('disabledAgents')
+  }
   if (patch.startModes) {
+    const startModes = edit('startModes')
     for (const [id, mode] of Object.entries(patch.startModes) as [AgentId, string | null][]) {
-      if (mode === null) delete next.startModes[id]
-      else next.startModes[id] = mode
+      if (mode === null) delete startModes[id]
+      else startModes[id] = mode
     }
   }
   if (patch.agents) {
+    const agents = edit('agents')
     for (const harnessId of Object.keys(patch.agents) as HarnessId[]) {
       const change = patch.agents[harnessId]
-      const entry = { ...next.agents[harnessId] }
+      const entry = { ...agents[harnessId] }
       if (change?.enabled !== undefined) entry.enabled = change.enabled
       if (change?.uninstalled === true) entry.uninstalled = true
       if (change?.uninstalled === false) delete entry.uninstalled
@@ -2297,28 +2621,35 @@ export function mergeSettings(
       if (change?.autoUpdate === true) delete entry.autoUpdate
       if (change?.permissionModes === true) entry.permissionModes = true
       if (change?.permissionModes === false) delete entry.permissionModes
-      if (Object.keys(entry).length > 0) next.agents[harnessId] = entry
-      else delete next.agents[harnessId]
+      if (Object.keys(entry).length > 0) agents[harnessId] = entry
+      else delete agents[harnessId]
     }
   }
   if (patch.terminal) {
-    if (patch.terminal.fontSize !== undefined) next.terminal.fontSize = patch.terminal.fontSize
-    if (patch.terminal.fontFamily === null) delete next.terminal.fontFamily
+    const terminal = edit('terminal')
+    if (patch.terminal.fontSize !== undefined) terminal.fontSize = patch.terminal.fontSize
+    if (patch.terminal.fontFamily === null) delete terminal.fontFamily
     else if (patch.terminal.fontFamily !== undefined) {
-      next.terminal.fontFamily = patch.terminal.fontFamily
+      terminal.fontFamily = patch.terminal.fontFamily
     }
-    if (patch.terminal.shellPath === null) delete next.terminal.shellPath
+    if (patch.terminal.shellPath === null) delete terminal.shellPath
     if (patch.terminal.ctrlCopyPaste !== undefined) {
-      next.terminal.ctrlCopyPaste = patch.terminal.ctrlCopyPaste
+      terminal.ctrlCopyPaste = patch.terminal.ctrlCopyPaste
     }
   }
   if (patch.remote) {
+    const remote = edit('remote')
     const {
       enabled,
       name,
       direct,
       terminal,
       relay,
+      relayMode,
+      officialRelay,
+      communityRelay,
+      relayOrder,
+      webhookRelayId,
       relayRegions,
       relayPreference,
       autoUpdateSshDaemons,
@@ -2330,57 +2661,92 @@ export function mergeSettings(
       allowLanForwards,
       inbox,
     } = patch.remote
-    if (enabled !== undefined) next.remote.enabled = enabled
-    if (name !== undefined) next.remote.name = name
-    if (terminal !== undefined) next.remote.terminal = terminal
+    if (enabled !== undefined) remote.enabled = enabled
+    if (name !== undefined) remote.name = name
+    if (terminal !== undefined) remote.terminal = terminal
     if (autoUpdateSshDaemons !== undefined) {
-      next.remote.autoUpdateSshDaemons = autoUpdateSshDaemons
+      remote.autoUpdateSshDaemons = autoUpdateSshDaemons
     }
+    if (relayMode !== undefined) remote.relayMode = relayMode
+    if (officialRelay !== undefined) remote.officialRelay = officialRelay
+    if (communityRelay !== undefined) remote.communityRelay = communityRelay
     if (relay !== undefined) {
       if (typeof relay === 'boolean') {
-        next.remote.relay = relay
+        if (officialRelay === undefined && communityRelay === undefined) {
+          if (!relay) {
+            remote.officialRelay = false
+            remote.communityRelay = false
+          } else if (!remote.officialRelay && !remote.communityRelay) {
+            remote.communityRelay = true
+          }
+        }
       } else {
         // Legacy choice patches from older clients switch between the three modes.
-        if (relay === 'own' && !next.remote.ownRelay) {
+        if (relay === 'own' && remote.ownRelays.length === 0) {
           throw new SettingsError(t('settings.ownRelayUnset'))
         }
-        next.remote.relay = relay === 'kettu'
-        next.remote.ownRelayEnabled = relay === 'own'
+        if (relay === 'kettu') {
+          if (!remote.officialRelay) remote.communityRelay = true
+          for (const entry of remote.ownRelays) entry.enabled = false
+        } else if (relay === 'own') {
+          remote.officialRelay = false
+          remote.communityRelay = false
+          if (!remote.ownRelays.some((entry) => entry.enabled) && remote.ownRelays[0]) {
+            remote.ownRelays[0].enabled = true
+          }
+        } else {
+          remote.officialRelay = false
+          remote.communityRelay = false
+          for (const entry of remote.ownRelays) entry.enabled = false
+        }
       }
     }
     if (relayRegions !== undefined) {
-      next.remote.relayRegions = relayRegions === null ? null : normalizeRelayRegions(relayRegions)
+      remote.relayRegions = relayRegions === null ? null : normalizeRelayRegions(relayRegions)
     }
     if (relayPreference !== undefined) {
-      next.remote.relayPreference = serializeRelayPreference(parseRelayPreference(relayPreference))
+      remote.relayPreference = serializeRelayPreference(parseRelayPreference(relayPreference))
     }
     if (ownRelayEnabled !== undefined) {
-      // Only an own relay that passed its check has an address to turn on.
-      if (ownRelayEnabled && !next.remote.ownRelay) {
+      // Only a saved self-hosted relay that passed its check has an address to turn on.
+      if (ownRelayEnabled && remote.ownRelays.length === 0) {
         throw new SettingsError(t('settings.ownRelayUnset'))
       }
-      next.remote.ownRelayEnabled = ownRelayEnabled
-    }
-    if (discoverable !== undefined) next.remote.discoverable = discoverable
-    if (webRemoteAdmin !== undefined) next.remote.webRemoteAdmin = webRemoteAdmin
-    if (preventSleep !== undefined) next.remote.preventSleep = preventSleep
-    if (allowUserForwards !== undefined) next.remote.allowUserForwards = allowUserForwards
-    if (allowLanForwards !== undefined) next.remote.allowLanForwards = allowLanForwards
-    if (inbox !== undefined) {
-      if (inbox.dir !== undefined) next.remote.inbox.dir = inbox.dir
-      if (inbox.requireConfirm !== undefined) {
-        next.remote.inbox.requireConfirm = inbox.requireConfirm
+      if (ownRelayEnabled) {
+        if (!remote.ownRelays.some((entry) => entry.enabled) && remote.ownRelays[0]) {
+          remote.ownRelays[0].enabled = true
+        }
+      } else {
+        for (const entry of remote.ownRelays) entry.enabled = false
       }
-      if (inbox.minFreeBytes !== undefined) next.remote.inbox.minFreeBytes = inbox.minFreeBytes
     }
-    if (direct?.enabled !== undefined) next.remote.direct.enabled = direct.enabled
-    if (direct?.web !== undefined) next.remote.direct.web = direct.web
-    if (direct?.port !== undefined) next.remote.direct.port = direct.port
+    if (relayOrder !== undefined) {
+      remote.relayOrder = normalizeRelayOrder(relayOrder, remote.ownRelays)
+    }
+    if (webhookRelayId !== undefined) {
+      remote.webhookRelayId = webhookRelayId
+    }
+    if (discoverable !== undefined) remote.discoverable = discoverable
+    if (webRemoteAdmin !== undefined) remote.webRemoteAdmin = webRemoteAdmin
+    if (preventSleep !== undefined) remote.preventSleep = preventSleep
+    if (allowUserForwards !== undefined) remote.allowUserForwards = allowUserForwards
+    if (allowLanForwards !== undefined) remote.allowLanForwards = allowLanForwards
+    if (inbox !== undefined) {
+      if (inbox.dir !== undefined) remote.inbox.dir = inbox.dir
+      if (inbox.requireConfirm !== undefined) {
+        remote.inbox.requireConfirm = inbox.requireConfirm
+      }
+      if (inbox.minFreeBytes !== undefined) remote.inbox.minFreeBytes = inbox.minFreeBytes
+    }
+    if (direct?.enabled !== undefined) remote.direct.enabled = direct.enabled
+    if (direct?.web !== undefined) remote.direct.web = direct.web
+    if (direct?.port !== undefined) remote.direct.port = direct.port
     if (direct?.addresses) {
-      next.remote.direct.addresses = direct.addresses.map(({ host, port }) => ({ host, port }))
+      remote.direct.addresses = direct.addresses.map(({ host, port }) => ({ host, port }))
     }
+    syncLegacyRelayFields(remote)
   }
-  holdForRemote(next)
+  holdForRemote(next, edit)
   return next
 }
 
@@ -2403,7 +2769,12 @@ export function withAgentBinary(
   binaryPath: string,
 ): SettingsFile {
   const next = structuredClone(current)
-  next.agents[harnessId] = { ...next.agents[harnessId], binaryPath }
+  const entry = { ...next.agents[harnessId], binaryPath }
+  if (entry.uninstalled) {
+    delete entry.uninstalled
+    entry.enabled = true
+  }
+  next.agents[harnessId] = entry
   return next
 }
 
@@ -2911,6 +3282,19 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
       legacyChoice = raw.relay as RelayChoice
       remote.relay = legacyChoice === 'kettu'
     })
+  const hasExplicitPoolToggles = raw.officialRelay !== undefined || raw.communityRelay !== undefined
+  if (hasExplicitPoolToggles) {
+    read(raw.officialRelay, 'remote.officialRelay', isBoolean, () => {
+      remote.officialRelay = raw.officialRelay as boolean
+    })
+    read(raw.communityRelay, 'remote.communityRelay', isBoolean, () => {
+      remote.communityRelay = raw.communityRelay as boolean
+    })
+  } else {
+    // Migrate legacy `relay` boolean/choice into `communityRelay` (`officialRelay` defaults off).
+    remote.officialRelay = false
+    remote.communityRelay = remote.relay
+  }
   read(raw.relayRegions, 'remote.relayRegions', checkRelayRegions, () => {
     remote.relayRegions =
       raw.relayRegions === null ? null : normalizeRelayRegions(raw.relayRegions as string[])
@@ -2933,6 +3317,117 @@ function readRemote(raw: Record<string, unknown>, problems: string[]): SettingsF
   }
   // Without an address the own relay cannot be used.
   if (remote.ownRelayEnabled && !remote.ownRelay) remote.ownRelayEnabled = false
+  if (raw.ownRelays !== undefined) {
+    if (!Array.isArray(raw.ownRelays)) {
+      problems.push('"remote.ownRelays" must be an array')
+    } else {
+      const parsedOwnRelays: OwnRelayConfig[] = []
+      const seenIds = new Set<string>()
+      const seenUrls = new Set<string>()
+      let enabledCount = 0
+      for (const [index, entry] of raw.ownRelays.entries()) {
+        const entryPath = `remote.ownRelays[${index}]`
+        if (!isRecord(entry)) {
+          problems.push(`"${entryPath}" must be an object`)
+          continue
+        }
+        const { id, name, url, pin, enabled } = entry
+        if (!isOwnRelayId(id)) {
+          problems.push(`"${entryPath}.id" must be a valid relay identifier`)
+          continue
+        }
+        if (typeof url !== 'string' || ownRelayProblem(url) !== null) {
+          problems.push(`"${entryPath}.url" must be a valid self-hosted relay origin`)
+          continue
+        }
+        const normalizedName = normalizeOwnRelayName(name)
+        if (normalizedName === 'invalid') {
+          problems.push(`"${entryPath}.name" is invalid`)
+          continue
+        }
+        if (pin !== null && pin !== undefined && (!isRelayPin(pin) || !url.startsWith('https:'))) {
+          problems.push(`"${entryPath}.pin" must be a certificate pin or null`)
+          continue
+        }
+        if (typeof enabled !== 'boolean') {
+          problems.push(`"${entryPath}.enabled" must be a boolean`)
+          continue
+        }
+        if (seenIds.has(id) || seenUrls.has(url)) {
+          problems.push(`"${entryPath}" duplicates an existing self-hosted relay`)
+          continue
+        }
+        if (parsedOwnRelays.length >= MAX_SAVED_OWN_RELAYS) {
+          problems.push(
+            `"${entryPath}" exceeds the maximum of ${MAX_SAVED_OWN_RELAYS} saved relays`,
+          )
+          continue
+        }
+        let effectiveEnabled = enabled
+        if (effectiveEnabled) {
+          if (enabledCount >= MAX_ENABLED_OWN_RELAYS) {
+            problems.push(
+              `"${entryPath}" exceeds the maximum of ${MAX_ENABLED_OWN_RELAYS} enabled relays`,
+            )
+            effectiveEnabled = false
+          } else {
+            enabledCount++
+          }
+        }
+        seenIds.add(id)
+        seenUrls.add(url)
+        parsedOwnRelays.push({
+          id,
+          name: normalizedName,
+          url,
+          pin: (pin as string | null | undefined) ?? null,
+          enabled: effectiveEnabled,
+        })
+      }
+      remote.ownRelays = parsedOwnRelays
+    }
+  } else if (remote.ownRelay) {
+    // Migrate legacy single `ownRelay` under id `'default'`.
+    remote.ownRelays = [
+      {
+        id: 'default',
+        name: null,
+        url: remote.ownRelay.url,
+        pin: remote.ownRelay.pin,
+        enabled: remote.ownRelayEnabled,
+      },
+    ]
+  }
+  if (raw.relayMode !== undefined) {
+    if (isRelayRoutingMode(raw.relayMode)) {
+      remote.relayMode = raw.relayMode
+    } else {
+      problems.push('"remote.relayMode" must be "priority" or "auto"')
+    }
+  } else {
+    // Legacy migrated dual-relay configs (both cloud + own active) default to `'auto'` to preserve behavior.
+    const cloudActive = remote.officialRelay || remote.communityRelay
+    const ownActive = remote.ownRelays.some((entry) => entry.enabled)
+    remote.relayMode = cloudActive && ownActive ? 'auto' : 'priority'
+  }
+  if (raw.relayOrder !== undefined) {
+    if (!Array.isArray(raw.relayOrder)) {
+      problems.push('"remote.relayOrder" must be an array')
+    } else {
+      remote.relayOrder = normalizeRelayOrder(
+        raw.relayOrder.filter((slot): slot is string => typeof slot === 'string'),
+        remote.ownRelays,
+      )
+    }
+  }
+  if (raw.webhookRelayId !== undefined) {
+    if (raw.webhookRelayId === null || isOwnRelayId(raw.webhookRelayId)) {
+      remote.webhookRelayId = raw.webhookRelayId
+    } else {
+      problems.push('"remote.webhookRelayId" must be a valid self-hosted relay id or null')
+    }
+  }
+  syncLegacyRelayFields(remote)
   read(
     raw.discoverable,
     'remote.discoverable',
@@ -3145,6 +3640,7 @@ function readStartModes(raw: unknown, problems: string[]): SettingsFile['startMo
 }
 
 export function hostSettings(settings: SettingsFile, systemLocale: Locale): HostSettings {
+  const enabledOwnUrls = orderedEnabledOwnRelays(settings.remote).map((entry) => entry.url)
   return {
     locale: resolveLocale(settings.general.language, systemLocale),
     hostName: settings.remote.name?.trim() || null,
@@ -3153,10 +3649,8 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     addedAgents: structuredClone(settings.addedAgents),
     disabledAgents: [...settings.disabledAgents],
     proxy: structuredClone(settings.proxy),
-    ownRelayUrl:
-      settings.remote.ownRelayEnabled && settings.remote.ownRelay
-        ? settings.remote.ownRelay.url
-        : null,
+    ownRelayUrl: enabledOwnUrls[0] ?? null,
+    ownRelayUrls: enabledOwnUrls,
     agentProxies: structuredClone(settings.agentProxies),
     git: { ...settings.git },
     mcp: structuredClone(settings.mcp),
@@ -3177,6 +3671,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     autoSwitchAccountOnLimit: settings.general.autoSwitchAccountOnLimit,
     autoArchiveFinishedSessions: settings.general.autoArchiveFinishedSessions,
     autoArchiveFinishedBotWork: settings.general.autoArchiveFinishedBotWork,
+    botWorkNotifications: settings.notifications.botWork,
     agentPasswords: settings.general.agentPasswords,
     strictPermissions: settings.general.strictPermissions,
     documentProjectFiles: settings.general.documentProjectFiles,
@@ -3185,9 +3680,11 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     sessionTitleConstraints: settings.general.sessionTitleConstraints,
     thinkingTranslationModel: structuredClone(settings.general.thinkingTranslationModel),
     scratchRoot: settings.general.scratchRoot,
+    terminalShellPath: settings.terminal.shellPath ?? null,
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
     downloadService: settings.cloud.enabled && settings.updates.source === 'auto',
+    autoUpdateSafeExtensions: settings.updates.autoUpdateSafeExtensions !== false,
   }
 }
 
@@ -3219,8 +3716,10 @@ const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'workflow',
   'startedSessions',
   'bots',
+  'notifications',
   'usage',
   'computerUse',
+  'terminal',
   'cloud',
   'updates',
   'remote',
@@ -3258,11 +3757,11 @@ export type SettingsSection = Exclude<
 >
 
 /** The sections whose values differ, so each consumer is told only about what it uses. */
-/** The sections whose values differ, so each consumer is told only about what it uses. */
 export function changedSections(before: SettingsFile, after: SettingsFile): Set<SettingsSection> {
   const changed = new Set<SettingsSection>()
   for (const key of Object.keys(after) as (keyof SettingsFile)[]) {
     if (!isSection(key)) continue
+    if (before[key] === after[key]) continue
     if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) changed.add(key)
   }
   return changed

@@ -10,6 +10,7 @@ import {
 } from '@shared/thread'
 import { targetLanguageLabel } from './language-label'
 import { writeTitles, type ModelPick } from './outline-titles'
+import type { SessionProviderLaunchSpec } from './providers/adapters'
 import type { HiddenRuntime } from './reports'
 import { isPreambleSummaryTitle, repeatsFirstMessage, titleWithoutAhead } from './session-updates'
 
@@ -87,6 +88,7 @@ export interface SessionTitleRequest {
   constraints?: string
   log(message: string): void
   timeoutMs?: number
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 export interface LocalizeSessionTitleRequest {
@@ -101,6 +103,7 @@ export interface LocalizeSessionTitleRequest {
   constraints?: string
   log(message: string): void
   timeoutMs?: number
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 export interface RegenerateSessionTitleRequest {
@@ -115,6 +118,24 @@ export interface RegenerateSessionTitleRequest {
   constraints?: string
   log(message: string): void
   timeoutMs?: number
+  providerLaunch?: SessionProviderLaunchSpec
+}
+
+export interface StepTitleRequest {
+  /** The empty folder hidden sessions run in. */
+  dir: string
+  model: ModelPick
+  /** Immutable step prefix / name so the model does not repeat it in the dynamic suffix. */
+  stepName: string
+  /** Substantive output or report summary of the step round. */
+  summary: string
+  /** Target UI language as a validated BCP 47 tag. */
+  language?: string
+  /** Optional user-configured naming constraints appended to the prompt. */
+  constraints?: string
+  log(message: string): void
+  timeoutMs?: number
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 export type BranchSlugRequest = Omit<SessionTitleRequest, 'language' | 'constraints'>
@@ -437,6 +458,44 @@ export function regenerateSessionTitle(
 }
 
 /**
+ * Builds an instruction for writing a concise dynamic step title (6-14 chars in CJK or 2-5 words
+ * in English) that summarizes what the workflow step actually worked on without repeating the
+ * immutable system step prefix/number.
+ */
+export function stepTitleInstruction(
+  stepName: string,
+  language?: string,
+  constraints?: string,
+): string {
+  const target = language ? targetLanguageLabel(language) : null
+  const extra = constraints ? normalizeSessionTitleConstraints(constraints) : ''
+  const langClause = target
+    ? `Write the title in ${target}. `
+    : 'Write the title in the same language as the summary. '
+  return (
+    `Write a very short dynamic title for what this workflow step ("${stepName}") worked on or ` +
+    `produced. ${langClause}` +
+    'Keep it ultra-concise (6 to 14 characters in Chinese/Japanese/Korean, or 2 to 5 words in ' +
+    'English). NEVER repeat the step number, brackets, or step name prefix — only describe the ' +
+    'concrete focus or outcome. ' +
+    (extra ? `Follow these additional naming rules: ${extra}. ` : '') +
+    'Answer with only a JSON object that maps each id to its title.'
+  )
+}
+
+/**
+ * Asks a lightweight model in a hidden session for a concise dynamic title suffix for a workflow
+ * step round, then removes the hidden session.
+ */
+export function writeStepTitle(runtime: HiddenRuntime, request: StepTitleRequest): Promise<string> {
+  return writeOneText(runtime, request, request.summary.trim(), {
+    name: 'the workflow step title',
+    what: 'step title',
+    instruction: stepTitleInstruction(request.stepName, request.language, request.constraints),
+  })
+}
+
+/**
  * Asks the agent, as for a title, for a few English words that name a branch for the work the
  * message asks for. The reply is untrusted: only a slug's characters of it may name anything.
  */
@@ -453,7 +512,7 @@ export function writeBranchSlug(
 
 async function writeOneText(
   runtime: HiddenRuntime,
-  request: Pick<SessionTitleRequest, 'dir' | 'model' | 'log' | 'timeoutMs'>,
+  request: Pick<SessionTitleRequest, 'dir' | 'model' | 'log' | 'timeoutMs' | 'providerLaunch'>,
   text: string,
   {
     name,
@@ -471,6 +530,7 @@ async function writeOneText(
     ...(instruction === undefined ? {} : { instruction }),
     log: request.log,
     ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+    ...(request.providerLaunch ? { providerLaunch: request.providerLaunch } : {}),
   })
   const title = titles.find((entry) => entry.pos === 0)?.title
   if (!title) throw new Error(`its reply held no ${what}`)

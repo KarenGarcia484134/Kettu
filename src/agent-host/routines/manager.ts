@@ -4,13 +4,14 @@ import { randomBytes } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import type { PlanLimit, RoutineList, SessionSummary } from '@shared/agent-host'
+import { decodeProviderModelChoice } from '@shared/agent-providers'
 import { isAgentId } from '@shared/agents'
 import type { BotSessionRef } from '@shared/bots'
 import type { HostSyncRoutineItem } from '@shared/config-sync-bridge'
 import { markdownFirstLine } from '@shared/markdown-line'
 import { isWorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
-import { nextRuns } from '@shared/schedule'
+import { nextRuns, systemTimeZone, validateSchedule, type ScheduleProblem } from '@shared/schedule'
 import {
   isKeptRunSessions,
   isPermissionScope,
@@ -33,6 +34,7 @@ import {
   type RunPage,
   type RunStatus,
   type RunView,
+  type Schedule,
 } from '@shared/routines'
 import {
   limitsForModel,
@@ -95,10 +97,14 @@ export interface RoutineAgents {
   /** Reads the agent's plan limits again from its own report; nothing for an agent without one. */
   readLimits(agentId: AgentId): Promise<void>
   name(agentId: AgentId): string
+  /** Whether the agent's official/native source is disabled (bypassing official plan limits). */
+  isOfficialDisabled?(agentId: AgentId): boolean
 }
 
 export interface RoutineBotBridge {
-  /** Prepares a routine run assigned to a Bot: checks paused state, clamps scope and prepends role context. */
+  /** Synchronously resolves effective agent and model for a Bot-bound routine (for scheduler/limits). */
+  resolveAgent?(botId: string, routine: Routine): { agentId: AgentId; model: string | null } | null
+  /** Prepares a routine run assigned to a Bot: checks pause, guardrails, inheritance & grants. */
   prepareRun(
     botId: string,
     routine: Routine,
@@ -109,10 +115,18 @@ export interface RoutineBotBridge {
         scope: PermissionScope
         prompt: string
         agentId?: AgentId
+        options?: Record<string, string | boolean>
+        model?: string | null
+        effort?: string | null
         worktree?: boolean
+        workspace?: boolean
+        workspaceDir?: string
+        registerProject?: boolean
+        timeLimitMinutes?: number
+        botTimeLimitMinutes?: number | null
         bot: BotSessionRef
       }
-    | { ok: false; reason: string }
+    | { ok: false; reason: string; skipReason?: RoutineRun['reason'] }
   >
   /** Records the started routine session inside the Bot's ledger so it appears under the Bot subtree. */
   recordRun(params: {
@@ -123,6 +137,9 @@ export interface RoutineBotBridge {
     projectPath: string
     scope: PermissionScope
     agentId: AgentId
+    model?: string | null
+    effort?: string | null
+    workspace?: boolean
     worktree?: boolean
     branch?: string | null
     bot: BotSessionRef
@@ -147,6 +164,8 @@ export interface RoutinesDeps {
   now?: () => number
   /** The scheduler's clock and timer; the system's by default, or a test's. */
   clock?: RoutineClock
+  /** Host fallback IANA time zone for schedules without an explicit `timeZone`. */
+  timeZone?: () => string
   timings?: Partial<RoutineTimings>
   /** Plan limit percentage display mode; defaults to `'used'` when omitted. */
   limitView?: () => LimitView
@@ -155,12 +174,36 @@ export interface RoutinesDeps {
 /** A run in flight: its record, the clock of its time limit, and how it is being stopped. */
 interface LiveRun {
   run: RoutineRun
+  /** Snapshot of the schedule that spawned this run, for one-off completion matching. */
+  schedule?: Schedule
+  /** Routine schedule generation when this run launched. */
+  scheduleGeneration?: number
+  /** Aborted when the run is cancelled, timed out, or discarded before its first prompt runs. */
+  abort?: AbortController
+  /** Optional stricter Bot guardrail time limit (minutes) applied alongside the routine's limit. */
+  botTimeLimitMinutes?: number | null
+  /** Pending Bot ledger metadata captured before createRun so sessionCreated can record immediately. */
+  botRecordPending?: {
+    botId: string
+    routine: Routine
+    projectPath: string
+    scope: PermissionScope
+    agentId: AgentId
+    model: string | null
+    effort: string | null
+    workspace: boolean
+    worktree: boolean
+    bot: BotSessionRef
+  }
+  /** Promise for an in-flight or completed early recordRun call. */
+  botRecordPromise?: Promise<void>
   workingSince: number | null
   timer: ReturnType<typeof setTimeout> | null
   intent: 'timed_out' | 'cancelled' | null
 }
 
 type RunEnd = {
+  reason?: RoutineRun['reason']
   stopReason?: RoutineRun['stopReason']
   error?: RoutineRun['error']
   output?: string | null
@@ -182,6 +225,10 @@ export class RoutinesManager {
   private readonly reading = new Map<AgentId, Promise<void>>()
   private readonly writes = new Set<Promise<unknown>>()
   private readonly deleting = new Set<string>()
+  /** Monotonic schedule generation per routine, incremented whenever its trigger changes. */
+  private readonly scheduleGenerations = new Map<string, number>()
+  /** Serializes prepareRun -> createRun -> recordRun per Bot so maxConcurrent cannot race. */
+  private readonly botStartLocks = new Map<string, Promise<void>>()
   private readonly clock: RoutineClock
   private readonly scheduler: RoutineScheduler
   private readonly now: () => number
@@ -199,11 +246,14 @@ export class RoutinesManager {
     this.timings = { ...ROUTINE_TIMINGS, ...deps.timings }
     this.scheduler = new RoutineScheduler({
       clock: this.clock,
+      timeZone: () => this.timeZone(),
       // A routine being deleted has no times due; if the delete fails, they come due after it.
       routines: () =>
         [...this.routines.values()]
           .filter((routine) => !this.deleting.has(routine.id))
-          .map((routine) => schedulerRoutine(routine, this.modelOf(routine))),
+          .map((routine) =>
+            schedulerRoutine(routine, this.agentOf(routine), this.modelOf(routine)),
+          ),
       due: (routineId, at, trigger, count) => this.scheduled(routineId, at, trigger, count),
       accounted: (routineId, at) => this.account(routineId, at),
       limits: (agentId, model) => this.limitsFor(agentId, model),
@@ -241,9 +291,13 @@ export class RoutinesManager {
   /** A one-time routine whose time is accounted for is off, even if the host stopped mid-run. */
   private settleOnce(): void {
     let changed = false
+    const timeZone = this.timeZone()
     for (const [routineId, routine] of this.routines) {
       if (!routine.enabled || routine.trigger.schedule.kind !== 'once') continue
-      if (nextRuns(routine.trigger.schedule, routine.checkedThrough, { count: 1 }).length > 0) {
+      if (
+        nextRuns(routine.trigger.schedule, routine.checkedThrough, { count: 1, timeZone }).length >
+        0
+      ) {
         continue
       }
       this.routines.set(routineId, { ...routine, enabled: false })
@@ -283,7 +337,7 @@ export class RoutinesManager {
     if (this.limitsStale(agentId)) return
     const models = new Set<string | null>()
     for (const routine of this.routines.values()) {
-      if (routine.enabled && routine.agentId === agentId) models.add(this.modelOf(routine))
+      if (routine.enabled && this.agentOf(routine) === agentId) models.add(this.modelOf(routine))
     }
     for (const model of models) this.scheduler.check(agentId, model)
   }
@@ -292,7 +346,7 @@ export class RoutinesManager {
     if (!this.loaded) await this.load()
     const routines = [...this.routines.values()].sort((a, b) => a.createdAt - b.createdAt)
     const views = await Promise.all(routines.map((routine) => this.viewOf(routine)))
-    return { routines: views, problem: this.problem }
+    return { routines: views, problem: this.problem, timeZone: this.timeZone() }
   }
 
   /** 导出当前全部定时任务的原始副本，供配置 E2EE 云同步按白名单脱敏。 */
@@ -385,6 +439,7 @@ export class RoutinesManager {
         else delete next.allowSubsessions
       }
       this.routines.set(item.id, next)
+      if (triggerChanged) this.bumpScheduleGeneration(item.id)
       this.save()
       if (next.keptRunSessions < existing.keptRunSessions && this.deps.threads) {
         await this.trim(next)
@@ -436,6 +491,7 @@ export class RoutinesManager {
     }
     for (const [runId, live] of [...this.runs]) {
       if (live.run.routineId !== routineId) continue
+      live.abort?.abort()
       if (live.timer) clearTimeout(live.timer)
       this.runs.delete(runId)
     }
@@ -445,6 +501,7 @@ export class RoutinesManager {
       ...this.queued.filter((runId) => this.runs.has(runId)),
     )
     this.routines.delete(routineId)
+    this.scheduleGenerations.delete(routineId)
     this.lastViews.delete(routineId)
     this.lastSkips.delete(routineId)
     this.save()
@@ -457,16 +514,27 @@ export class RoutinesManager {
 
   async create(draft: RoutineDraft): Promise<RoutineView> {
     if (!this.loaded) await this.load()
-    const now = this.now()
-    const { botId, permissionMode, allowSubsessions, readRoots: draftReadRoots, ...rest } = draft
+    this.assertValidSchedule(draft.trigger.schedule, this.now())
+    const {
+      botId,
+      inheritBotAgent,
+      permissionMode,
+      allowSubsessions,
+      readRoots: draftReadRoots,
+      ...rest
+    } = draft
     const projectPath =
       draft.projectPath === null ? null : await this.deps.resolveProject(draft.projectPath)
     const readRoots =
       draftReadRoots && draftReadRoots.length > 0 ? await this.resolveReadRoots(draftReadRoots) : []
+    const now = this.now()
+    this.assertValidSchedule(draft.trigger.schedule, now)
+    const cleanBotId = typeof botId === 'string' && botId.length > 0 ? botId : null
     const routine: Routine = {
       ...rest,
       ...(readRoots.length > 0 ? { readRoots } : {}),
-      ...(typeof botId === 'string' && botId.length > 0 ? { botId } : {}),
+      ...(cleanBotId ? { botId: cleanBotId } : {}),
+      ...(cleanBotId && inheritBotAgent === true ? { inheritBotAgent: true } : {}),
       ...(permissionMode ? { permissionMode } : {}),
       ...(allowSubsessions === true ? { allowSubsessions: true } : {}),
       id: `r-${randomBytes(6).toString('hex')}`,
@@ -489,6 +557,9 @@ export class RoutinesManager {
   async update(routineId: string, changes: RoutineChanges): Promise<RoutineView> {
     if (!this.loaded) await this.load()
     this.presentOf(routineId)
+    if (changes.trigger !== undefined) {
+      this.assertValidSchedule(changes.trigger.schedule, this.now())
+    }
     const projectPath =
       changes.projectPath === undefined || changes.projectPath === null
         ? changes.projectPath
@@ -501,6 +572,7 @@ export class RoutinesManager {
           : []
     // Read again after the wait, so a routine deleted meanwhile is not saved back.
     const routine = this.presentOf(routineId)
+    const now = this.now()
     const next: Routine = { ...routine }
     if (changes.name !== undefined) {
       next.name = routineName(changes.name, changes.prompt ?? routine.prompt)
@@ -513,11 +585,25 @@ export class RoutinesManager {
       else delete next.readRoots
     }
     if (changes.botId !== undefined) {
-      if (changes.botId === null || changes.botId === '') delete next.botId
-      else next.botId = changes.botId
+      if (changes.botId === null || changes.botId === '') {
+        delete next.botId
+        delete next.inheritBotAgent
+      } else {
+        next.botId = changes.botId
+      }
+    }
+    if (changes.inheritBotAgent !== undefined) {
+      if (changes.inheritBotAgent === true && next.botId) next.inheritBotAgent = true
+      else delete next.inheritBotAgent
     }
     if (changes.options !== undefined) next.options = changes.options
-    if (changes.trigger !== undefined) next.trigger = changes.trigger
+    const triggerChanged =
+      changes.trigger !== undefined &&
+      JSON.stringify(changes.trigger) !== JSON.stringify(routine.trigger)
+    if (changes.trigger !== undefined) {
+      this.assertValidSchedule(changes.trigger.schedule, now)
+      next.trigger = changes.trigger
+    }
     if (changes.scope !== undefined) next.scope = changes.scope
     if (changes.permissionMode !== undefined) {
       if (changes.permissionMode === null) delete next.permissionMode
@@ -531,9 +617,13 @@ export class RoutinesManager {
     if (changes.keptRunSessions !== undefined) next.keptRunSessions = changes.keptRunSessions
     const turnedOn = changes.enabled === true && !routine.enabled
     if (changes.enabled !== undefined) next.enabled = changes.enabled
+    if (turnedOn && next.trigger.schedule.kind === 'once') {
+      this.assertValidSchedule(next.trigger.schedule, now)
+    }
     // Turning on or changing the schedule never catches up the time it was off or different.
-    if (turnedOn || changes.trigger !== undefined) next.checkedThrough = this.now()
-    next.updatedAt = this.now()
+    if (turnedOn || changes.trigger !== undefined) next.checkedThrough = now
+    if (triggerChanged) this.bumpScheduleGeneration(routineId)
+    next.updatedAt = now
     this.routines.set(routineId, next)
     this.save()
     if (changes.timeLimitMinutes !== undefined) {
@@ -584,6 +674,7 @@ export class RoutinesManager {
       }
       for (const [runId, live] of [...this.runs]) {
         if (live.run.routineId !== routineId) continue
+        live.abort?.abort()
         if (live.timer) clearTimeout(live.timer)
         this.runs.delete(runId)
       }
@@ -594,6 +685,7 @@ export class RoutinesManager {
       )
       await this.call('remove', { routineId })
       this.routines.delete(routineId)
+      this.scheduleGenerations.delete(routineId)
       this.lastViews.delete(routineId)
       this.lastSkips.delete(routineId)
       this.save()
@@ -625,9 +717,10 @@ export class RoutinesManager {
       return
     }
     live.intent = 'cancelled'
+    live.abort?.abort()
     this.stopClock(live)
     const sessionId = live.run.sessionId
-    if (!sessionId) return // The start stops its session once it exists.
+    if (!sessionId) return // The start aborts and settles cleanly once its pending step finishes.
     await this.deps.sessions.cancel(sessionId).catch((error: unknown) => {
       this.deps.log('warn', `Could not stop the run's turn: ${messageOf(error)}`)
       this.finish(live, 'cancelled', {})
@@ -679,23 +772,52 @@ export class RoutinesManager {
    * holds its model back and so pause them.
    */
   private held(routine: Routine): boolean {
+    const agentId = this.agentOf(routine)
     const model = this.modelOf(routine)
-    if (this.scheduler.pauseOf(routine.agentId, model)) return true
-    return (
-      !this.limitsStale(routine.agentId) && this.scheduler.check(routine.agentId, model) !== null
-    )
+    if (this.bypassesOfficialLimits(agentId, model)) return false
+    if (this.scheduler.pauseOf(agentId, model)) return true
+    return !this.limitsStale(agentId) && this.scheduler.check(agentId, model) !== null
   }
 
-  /** The model a routine runs on: its own model option, else the agent's; null when unknown. */
+  /** Whether this routine bypasses official plan-limit checks (third-party Model API or officialDisabled). */
+  private bypassesOfficialLimits(agentId: AgentId, model: string | null): boolean {
+    if (this.deps.agents.isOfficialDisabled?.(agentId) === true) return true
+    return model !== null && decodeProviderModelChoice(model) !== null
+  }
+
+  /** Effective agent a routine runs on (resolving dynamic Bot inheritance when bound). */
+  private agentOf(routine: Routine): AgentId {
+    if (routine.botId && this.deps.bots?.resolveAgent) {
+      const resolved = this.deps.bots.resolveAgent(routine.botId, routine)
+      if (resolved) return resolved.agentId
+    }
+    return routine.agentId
+  }
+
+  /** The model a routine runs on: its own model option (or inherited Bot model), else the agent's; null when unknown. */
   private modelOf(routine: Routine): string | null {
-    const option = this.deps.agents.modelOption(routine.agentId)
-    if (!option) return null
-    const own = routine.options.find((o) => o.id === option.id)?.value ?? option.value
+    const agentId = this.agentOf(routine)
+    const option = this.deps.agents.modelOption(agentId)
+    if (routine.botId && this.deps.bots?.resolveAgent) {
+      const resolved = this.deps.bots.resolveAgent(routine.botId, routine)
+      if (resolved?.model) return resolved.model
+      if (resolved && routine.inheritBotAgent) {
+        return typeof option?.value === 'string' ? option.value : null
+      }
+    }
+    const own =
+      (option ? routine.options.find((o) => o.id === option.id)?.value : undefined) ??
+      routine.options.find((o) => o.id === 'model')?.value ??
+      routine.options.find(
+        (o) => typeof o.value === 'string' && decodeProviderModelChoice(o.value) !== null,
+      )?.value ??
+      option?.value
     return typeof own === 'string' ? own : null
   }
 
   /** The agent's plan limits that hold back `model`. */
   private limitsFor(agentId: AgentId, model: string | null): readonly PlanLimit[] {
+    if (this.bypassesOfficialLimits(agentId, model)) return []
     const limits = this.deps.agents.limits(agentId)
     const option = modelOptionForValue(this.deps.agents.modelOption(agentId), model)
     return option ? limitsForModel(limits, option) : limits
@@ -733,7 +855,7 @@ export class RoutinesManager {
     change: PauseChange,
   ): void {
     const holds = (routine: Routine | undefined): boolean =>
-      routine?.agentId === agentId && this.modelOf(routine) === model
+      routine !== undefined && this.agentOf(routine) === agentId && this.modelOf(routine) === model
     if (change === 'began' && pause) {
       // Queued scheduled runs on the model would start near the limit too.
       for (const runId of [...this.queued]) {
@@ -796,12 +918,40 @@ export class RoutinesManager {
   /** A one-time routine ran, so it turns off; its page shows it as done. */
   private finishOnce(routineId: string): void {
     const routine = this.routines.get(routineId)
-    if (!routine || !routine.enabled) return
+    if (!routine || !routine.enabled || routine.trigger.schedule.kind !== 'once') return
     const next: Routine = { ...routine, enabled: false, updatedAt: this.now() }
     this.routines.set(routineId, next)
     this.save()
     void this.publish(routineId)
     this.scheduler.refresh()
+  }
+
+  /** Whether completing or skipping `live` should auto-disable `routine`'s current one-off schedule. */
+  private shouldFinishOnce(routine: Routine, live: LiveRun): boolean {
+    if (!routine.enabled || routine.trigger.schedule.kind !== 'once') return false
+    if (live.run.trigger === 'manual') return false
+    if (live.schedule !== undefined) {
+      if (live.schedule.kind !== 'once') return false
+      if (
+        live.schedule.at !== routine.trigger.schedule.at ||
+        live.schedule.timeZone !== routine.trigger.schedule.timeZone
+      ) {
+        return false
+      }
+    }
+    if (
+      live.scheduleGeneration !== undefined &&
+      live.scheduleGeneration !== this.scheduleGenerationOf(routine.id)
+    ) {
+      return false
+    }
+    // Never disable a one-off whose scheduled occurrence is still ahead of `checkedThrough`.
+    return (
+      nextRuns(routine.trigger.schedule, routine.checkedThrough, {
+        count: 1,
+        timeZone: this.timeZone(),
+      }).length === 0
+    )
   }
 
   /** Consecutive due times skipped for one reason share one record, counted. */
@@ -876,7 +1026,15 @@ export class RoutinesManager {
       changedFiles: [],
       seen: false,
     }
-    const live: LiveRun = { run, workingSince: null, timer: null, intent: null }
+    const live: LiveRun = {
+      run,
+      schedule: structuredClone(routine.trigger.schedule),
+      scheduleGeneration: this.scheduleGenerationOf(routine.id),
+      abort: new AbortController(),
+      workingSince: null,
+      timer: null,
+      intent: null,
+    }
     this.runs.set(run.id, live)
     // A real run breaks the run of skipped times.
     this.lastSkips.delete(routine.id)
@@ -900,11 +1058,35 @@ export class RoutinesManager {
     const live = this.runs.get(routine.runId)
     if (!live) return
     this.bySession.set(sessionId, routine.runId)
-    if (live.run.sessionId === sessionId) return
-    live.run.sessionId = sessionId
-    this.persist(live.run)
-    this.emit(live.run)
-    void this.publish(live.run.routineId)
+    if (live.run.sessionId !== sessionId) {
+      live.run.sessionId = sessionId
+      this.persist(live.run)
+      this.emit(live.run)
+      void this.publish(live.run.routineId)
+    }
+    // Record Bot workspace routine runs as soon as the session exists so tool calls in the very
+    // first turn (such as `start_session` from Bot workspace) find their BotRequest immediately.
+    // Project worktree runs wait for `createRun` to return so the recorded ledger has the branch.
+    if (live.botRecordPending?.workspace === true && !live.botRecordPromise && this.deps.bots) {
+      const pending = live.botRecordPending
+      live.botRecordPromise = this.deps.bots
+        .recordRun({
+          botId: pending.botId,
+          routine: pending.routine,
+          run: live.run,
+          sessionId,
+          projectPath: pending.projectPath,
+          scope: pending.scope,
+          agentId: pending.agentId,
+          model: pending.model,
+          effort: pending.effort,
+          workspace: true,
+          worktree: false,
+          branch: null,
+          bot: pending.bot,
+        })
+        .catch(() => {})
+    }
   }
 
   private turnStarted(sessionId: string): void {
@@ -991,7 +1173,7 @@ export class RoutinesManager {
       } else {
         // Its session went while the run was active: nothing is left to watch.
         live.run.sessionId = null
-        this.finish(live, 'interrupted', {})
+        this.finish(live, live.intent ?? 'interrupted', {})
       }
     }
     // Runs that already ended keep their records, without the session that went.
@@ -1012,6 +1194,7 @@ export class RoutinesManager {
     this.stopped = true
     this.scheduler.stop()
     for (const live of this.runs.values()) {
+      live.abort?.abort()
       this.stopClock(live)
       const next: RoutineRun = {
         ...live.run,
@@ -1030,6 +1213,23 @@ export class RoutinesManager {
     await Promise.allSettled([...this.writes, this.deps.file.flush()])
   }
 
+  private async withBotStartLock<T>(botId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.botStartLocks.get(botId) ?? Promise.resolve()
+    let release!: () => void
+    const next = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.then(() => next)
+    this.botStartLocks.set(botId, tail)
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.botStartLocks.get(botId) === tail) this.botStartLocks.delete(botId)
+    }
+  }
+
   private async begin(live: LiveRun): Promise<void> {
     const routine = this.routines.get(live.run.routineId)
     if (!routine || this.stopped) return
@@ -1046,116 +1246,209 @@ export class RoutinesManager {
     this.emit(live.run)
     void this.publish(routine.id)
     this.setWorking()
-    if (scheduled && this.limitsStale(routine.agentId)) {
-      await this.readLimits(routine.agentId)
-      if (this.runs.get(live.run.id) !== live || this.stopped) return
-      if (live.intent) {
-        this.finish(live, 'cancelled', {})
-        return
-      }
-      if (this.scheduler.check(routine.agentId, this.modelOf(routine))) {
+    const routineAgent = this.agentOf(routine)
+    const routineModel = this.modelOf(routine)
+    if (
+      scheduled &&
+      !this.bypassesOfficialLimits(routineAgent, routineModel) &&
+      this.limitsStale(routineAgent)
+    ) {
+      await this.readLimits(routineAgent)
+      if (this.settleIfStoppedBeforeStart(live, routine.id)) return
+      if (this.scheduler.check(routineAgent, routineModel)) {
         this.skipHeld(live)
         return
       }
     }
-    let summary: SessionSummary
-    let effectiveScope = routine.scope
-    let effectivePrompt = routine.prompt
-    let effectiveAgent = routine.agentId
-    let botRef: BotSessionRef | null = null
-    let botWorktree = false
-    let folder: string
-    try {
-      if (routine.botId && this.deps.bots) {
-        const prepared = await this.deps.bots.prepareRun(routine.botId, routine, live.run)
-        if (!prepared.ok) {
-          this.deps.log('info', `Routine ${routine.name} skipped by Bot: ${prepared.reason}`)
-          this.finish(live, 'skipped', { error: { message: prepared.reason } })
-          return
+    const startRun = async (): Promise<void> => {
+      if (this.settleIfStoppedBeforeStart(live, routine.id)) return
+      let summary: SessionSummary
+      let effectiveScope = routine.scope
+      let effectivePrompt = routine.prompt
+      let effectiveAgent = routineAgent
+      let effectiveOptions: Record<string, string | boolean> = Object.fromEntries(
+        routine.options.map((option) => [option.id, option.value]),
+      )
+      let effectiveModel: string | null = routineModel
+      let effectiveEffort: string | null = null
+      let botRef: BotSessionRef | null = null
+      let botWorktree = false
+      let botWorkspace = false
+      let registerProject: boolean | undefined
+      let folder: string
+      try {
+        if (routine.botId && this.deps.bots) {
+          const prepared = await this.deps.bots.prepareRun(routine.botId, routine, live.run)
+          if (this.settleIfStoppedBeforeStart(live, routine.id)) return
+          if (!prepared.ok) {
+            this.deps.log('info', `Routine ${routine.name} skipped by Bot: ${prepared.reason}`)
+            this.finish(live, 'skipped', {
+              reason: prepared.skipReason ?? null,
+              error: { message: prepared.reason },
+            })
+            return
+          }
+          effectiveScope = prepared.scope
+          effectivePrompt = prepared.prompt
+          botRef = prepared.bot
+          botWorkspace = prepared.workspace ?? routine.projectPath === null
+          botWorktree =
+            prepared.worktree ??
+            (!botWorkspace && routine.projectPath !== null && effectiveScope.level !== 'read')
+          if (prepared.agentId) effectiveAgent = prepared.agentId
+          if (prepared.options) effectiveOptions = prepared.options
+          if (prepared.model !== undefined) effectiveModel = prepared.model
+          if (prepared.effort !== undefined) effectiveEffort = prepared.effort
+          if (prepared.registerProject === false) registerProject = false
+          if (prepared.botTimeLimitMinutes !== undefined) {
+            live.botTimeLimitMinutes = prepared.botTimeLimitMinutes
+          } else if (prepared.timeLimitMinutes !== undefined) {
+            live.botTimeLimitMinutes = prepared.timeLimitMinutes
+          }
+          folder =
+            prepared.workspaceDir ?? routine.projectPath ?? (await this.routineFolder(routine.id))
+        } else {
+          folder = routine.projectPath ?? (await this.routineFolder(routine.id))
         }
-        effectiveScope = prepared.scope
-        effectivePrompt = prepared.prompt
-        botRef = prepared.bot
-        botWorktree =
-          prepared.worktree ?? (routine.projectPath !== null && effectiveScope.level !== 'read')
-        if (prepared.agentId) effectiveAgent = prepared.agentId
-      }
-      folder = routine.projectPath ?? (await this.routineFolder(routine.id))
-      if (!this.isPresent(routine.id)) {
-        this.discard(live)
-        return
-      }
-      // Bot-assigned routines stay capped by the Bot's scope sandbox and never bypass it via
-      // routine-level permission presets or extra read roots.
-      const effectivePermissionMode = routine.botId ? null : (routine.permissionMode ?? null)
-      const effectiveReadRoots = routine.botId ? [] : (routine.readRoots ?? [])
-      summary = await this.deps.sessions.createRun({
-        agentId: effectiveAgent,
-        projectPath: folder,
-        options: Object.fromEntries(routine.options.map((option) => [option.id, option.value])),
-        prompt: effectivePrompt,
-        routine: {
-          routineId: routine.id,
-          runId: live.run.id,
-          trigger: live.run.trigger,
-          scheduledFor: live.run.scheduledFor,
-        },
-        scope: effectiveScope,
-        ...(effectiveReadRoots.length > 0 ? { readRoots: effectiveReadRoots } : {}),
-        mode: askingModeForScope(effectiveAgent, effectiveScope.level),
-        ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
-        ...(routine.allowSubsessions === true ? { allowSubsessions: true } : {}),
-        ...(botRef
-          ? {
-              bot: botRef,
-              worktree: botWorktree,
-              worktreeText: routine.name,
-            }
-          : {}),
-      })
-      if (routine.botId && this.deps.bots && botRef) {
-        void this.deps.bots
-          .recordRun({
+        if (this.settleIfStoppedBeforeStart(live, routine.id)) return
+        if (routine.botId && this.deps.bots && botRef) {
+          live.botRecordPending = {
             botId: routine.botId,
             routine,
-            run: live.run,
-            sessionId: summary.id,
             projectPath: folder,
             scope: effectiveScope,
             agentId: effectiveAgent,
-            worktree: summary.worktree !== undefined,
-            branch: summary.branch,
+            model: effectiveModel,
+            effort: effectiveEffort,
+            workspace: botWorkspace,
+            worktree: botWorktree,
             bot: botRef,
-          })
-          .catch(() => {})
+          }
+        }
+        // Bot-assigned routines stay capped by the Bot's scope sandbox and never bypass it via
+        // routine-level permission presets or extra read roots.
+        const effectivePermissionMode = routine.botId ? null : (routine.permissionMode ?? null)
+        const effectiveReadRoots = routine.botId ? [] : (routine.readRoots ?? [])
+        summary = await this.deps.sessions.createRun({
+          agentId: effectiveAgent,
+          projectPath: folder,
+          options: effectiveOptions,
+          prompt: effectivePrompt,
+          routine: {
+            routineId: routine.id,
+            runId: live.run.id,
+            trigger: live.run.trigger,
+            scheduledFor: live.run.scheduledFor,
+          },
+          scope: effectiveScope,
+          ...(effectiveReadRoots.length > 0 ? { readRoots: effectiveReadRoots } : {}),
+          mode: askingModeForScope(effectiveAgent, effectiveScope.level),
+          ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
+          ...(routine.allowSubsessions === true ? { allowSubsessions: true } : {}),
+          ...(registerProject === false ? { registerProject: false } : {}),
+          ...(botRef
+            ? {
+                bot: botRef,
+                worktree: botWorktree,
+                worktreeText: routine.name,
+              }
+            : {}),
+          ...(live.abort ? { signal: live.abort.signal } : {}),
+        })
+      } catch (error) {
+        if (!this.isPresent(routine.id)) {
+          this.discard(live)
+          return
+        }
+        if (this.runs.get(live.run.id) !== live || this.stopped) return
+        if (live.intent !== null) {
+          if (live.run.sessionId && !this.deps.sessions.has(live.run.sessionId)) {
+            live.run.sessionId = null
+          }
+          this.finish(live, live.intent, {})
+          return
+        }
+        this.deps.log('warn', `The run of ${routine.name} could not start: ${messageOf(error)}`)
+        this.finish(live, 'failed', { error: { message: messageOf(error) } })
+        return
       }
-    } catch (error) {
-      this.deps.log('warn', `The run of ${routine.name} could not start: ${messageOf(error)}`)
-      this.finish(live, 'failed', { error: { message: messageOf(error) } })
-      return
+      // The routine went or is being deleted while its session started: the session goes with it.
+      if (!this.isPresent(routine.id)) {
+        live.run.sessionId = summary.id
+        this.discard(live)
+        return
+      }
+      const current = this.runs.get(live.run.id)
+      // A run that ended by itself keeps its session, which stays in the session index.
+      if (!current) return
+      if (current.intent !== null) {
+        const sessionId = current.run.sessionId ?? summary.id
+        if (sessionId) {
+          current.run.sessionId = sessionId
+          await this.deps.sessions.cancel(sessionId).catch(() => {})
+          this.finishIfSessionIdle(current, sessionId, current.intent)
+        } else {
+          this.finish(current, current.intent, {})
+        }
+        return
+      }
+      if (routine.botId && this.deps.bots && botRef) {
+        const shouldUpdateBranch =
+          live.botRecordPromise !== undefined &&
+          (summary.worktree !== undefined || summary.branch != null)
+        if (!live.botRecordPromise || shouldUpdateBranch) {
+          if (live.botRecordPromise) await live.botRecordPromise
+          live.botRecordPromise = this.deps.bots
+            .recordRun({
+              botId: routine.botId,
+              routine,
+              run: live.run,
+              sessionId: summary.id,
+              projectPath: folder,
+              scope: effectiveScope,
+              agentId: effectiveAgent,
+              model: effectiveModel,
+              effort: effectiveEffort,
+              workspace: botWorkspace,
+              worktree: summary.worktree !== undefined,
+              branch: summary.branch,
+              bot: botRef,
+            })
+            .catch(() => {})
+        }
+        await live.botRecordPromise
+      }
+      if (current.run.status === 'starting') {
+        current.run.status = 'running'
+        this.resumeClock(current)
+      }
+      this.persist(current.run)
+      this.emit(current.run)
+      void this.publish(routine.id)
+      this.setWorking()
+      this.deps.log('info', `Run ${current.run.id} of ${routine.name}: ${current.run.status}`)
+      void this.trim(routine)
     }
-    // The routine went or is being deleted while its session started: the session goes with it.
-    if (!this.isPresent(routine.id)) {
-      live.run.sessionId = summary.id
+
+    if (routine.botId && this.deps.bots) {
+      await this.withBotStartLock(routine.botId, startRun)
+    } else {
+      await startRun()
+    }
+  }
+
+  /** Stops startup cleanly if the routine was deleted, host stopped, or the run was cancelled. */
+  private settleIfStoppedBeforeStart(live: LiveRun, routineId: string): boolean {
+    if (!this.isPresent(routineId)) {
       this.discard(live)
-      return
+      return true
     }
-    const current = this.runs.get(live.run.id)
-    // A run that ended by itself keeps its session, which stays in the session index.
-    if (!current) return
-    if (current.run.status === 'starting' && current.intent === null) {
-      current.run.status = 'running'
-      this.resumeClock(current)
+    if (this.runs.get(live.run.id) !== live || this.stopped) return true
+    if (live.intent !== null) {
+      this.finish(live, live.intent, {})
+      return true
     }
-    this.persist(current.run)
-    this.emit(current.run)
-    void this.publish(routine.id)
-    this.setWorking()
-    this.deps.log('info', `Run ${current.run.id} of ${routine.name}: ${current.run.status}`)
-    void this.trim(routine)
-    if (current.intent && current.run.sessionId) {
-      await this.deps.sessions.cancel(current.run.sessionId).catch(() => {})
-    }
+    return false
   }
 
   /** Keeps the sessions of the routine's latest runs, as many as it chose; the rest are removed. */
@@ -1195,6 +1488,7 @@ export class RoutinesManager {
     const run: RoutineRun = {
       ...live.run,
       status,
+      reason: result.reason !== undefined ? result.reason : live.run.reason,
       endedAt: this.now(),
       stopReason: result.stopReason ?? null,
       error: result.error ?? null,
@@ -1219,8 +1513,8 @@ export class RoutinesManager {
         .notifyRunEnded(finishedRoutine.botId, finishedRoutine, run)
         .catch(() => {})
     }
-    if (run.trigger !== 'manual') {
-      if (finishedRoutine?.trigger.schedule.kind === 'once') this.finishOnce(run.routineId)
+    if (finishedRoutine && this.shouldFinishOnce(finishedRoutine, live)) {
+      this.finishOnce(run.routineId)
     }
     this.startNext()
   }
@@ -1230,6 +1524,7 @@ export class RoutinesManager {
    * no notification, and its session goes with the routine.
    */
   private discard(live: LiveRun): void {
+    live.abort?.abort()
     this.stopClock(live)
     this.dequeue(live.run.id)
     if (this.runs.get(live.run.id) === live) this.runs.delete(live.run.id)
@@ -1269,7 +1564,8 @@ export class RoutinesManager {
     void this.publish(run.routineId)
     this.setWorking()
     this.deps.log('info', `Run ${run.id} of ${this.nameOf(run.routineId)}: skipped (plan_limit)`)
-    if (this.routines.get(run.routineId)?.trigger.schedule.kind === 'once') {
+    const routine = this.routines.get(run.routineId)
+    if (routine && this.shouldFinishOnce(routine, live)) {
       this.finishOnce(run.routineId)
     }
     this.startNext()
@@ -1369,7 +1665,11 @@ export class RoutinesManager {
     // 超时上限按本次运行的总墙钟耗时计算（含等待审批耗时），防止 waiting 永久挂起。
     const startedAt = live.run.startedAt ?? this.now()
     const elapsed = Math.max(0, this.now() - startedAt)
-    const left = routine.timeLimitMinutes * this.timings.minuteMs - elapsed
+    const limitMinutes =
+      typeof live.botTimeLimitMinutes === 'number' && Number.isFinite(live.botTimeLimitMinutes)
+        ? Math.min(routine.timeLimitMinutes, live.botTimeLimitMinutes)
+        : routine.timeLimitMinutes
+    const left = limitMinutes * this.timings.minuteMs - elapsed
     if (left <= 0) {
       void this.reachLimit(live)
       return
@@ -1381,6 +1681,7 @@ export class RoutinesManager {
   private async reachLimit(live: LiveRun): Promise<void> {
     if ((live.run.status !== 'running' && live.run.status !== 'waiting') || live.intent) return
     live.intent = 'timed_out'
+    live.abort?.abort()
     this.stopClock(live)
     const sessionId = live.run.sessionId
     if (!sessionId) {
@@ -1430,10 +1731,11 @@ export class RoutinesManager {
 
   private async viewOf(routine: Routine): Promise<RoutineView> {
     const stats = await this.stats(routine.id)
+    const agentId = this.agentOf(routine)
     const model = this.modelOf(routine)
-    const pause = routine.enabled ? this.scheduler.pauseOf(routine.agentId, model) : null
+    const pause = routine.enabled ? this.scheduler.pauseOf(agentId, model) : null
     const state: RoutineView['state'] = !routine.enabled
-      ? isDone(routine, stats.last)
+      ? isDone(routine, stats.last, this.timeZone())
         ? 'done'
         : 'off'
       : pause
@@ -1442,7 +1744,7 @@ export class RoutinesManager {
     return {
       ...routine,
       state,
-      nextRunAt: this.scheduler.nextRunAt(schedulerRoutine(routine, model)),
+      nextRunAt: this.scheduler.nextRunAt(schedulerRoutine(routine, agentId, model)),
       pause: pause ? pauseView(pause) : null,
       activeRun: stats.active,
       lastRun: stats.last,
@@ -1531,6 +1833,23 @@ export class RoutinesManager {
     this.deps.events.run({ ...run })
   }
 
+  private timeZone(): string {
+    return this.deps?.timeZone?.() ?? systemTimeZone()
+  }
+
+  private scheduleGenerationOf(routineId: string): number {
+    return this.scheduleGenerations?.get(routineId) ?? 0
+  }
+
+  private bumpScheduleGeneration(routineId: string): void {
+    this.scheduleGenerations?.set(routineId, this.scheduleGenerationOf(routineId) + 1)
+  }
+
+  private assertValidSchedule(schedule: Schedule, now: number): void {
+    const problem = validateSchedule(schedule, now, this.timeZone())
+    if (problem) throw new HostError('invalid_params', scheduleProblemMessage(problem))
+  }
+
   private call<K extends RoutineCallName>(
     name: K,
     params: RoutineCalls[K]['params'],
@@ -1541,10 +1860,14 @@ export class RoutinesManager {
 }
 
 /** What the scheduler needs to know of a routine. */
-function schedulerRoutine(routine: Routine, model: string | null): SchedulerRoutine {
+function schedulerRoutine(
+  routine: Routine,
+  agentId: AgentId,
+  model: string | null,
+): SchedulerRoutine {
   return {
     id: routine.id,
-    agentId: routine.agentId,
+    agentId,
     model,
     schedule: routine.trigger.schedule,
     enabled: routine.enabled,
@@ -1592,8 +1915,31 @@ function isWorking(run: RoutineRun): boolean {
   return run.status === 'starting' || run.status === 'running' || run.status === 'waiting'
 }
 
-function isDone(routine: Routine, last: RoutineRun | null): boolean {
-  return routine.trigger.schedule.kind === 'once' && last?.endedAt != null
+function isDone(routine: Routine, last: RoutineRun | null, timeZone: string): boolean {
+  return (
+    routine.trigger.schedule.kind === 'once' &&
+    last?.endedAt != null &&
+    nextRuns(routine.trigger.schedule, routine.checkedThrough, { count: 1, timeZone }).length === 0
+  )
+}
+
+function scheduleProblemMessage(problem: ScheduleProblem): string {
+  switch (problem.reason) {
+    case 'past':
+      return t('routines.schedulePast')
+    case 'never':
+      return t('routines.scheduleNever')
+    case 'frequent':
+      return t('routines.scheduleFrequent')
+    case 'format':
+      return t('routines.scheduleInvalid', { detail: `${problem.field}: ${problem.detail}` })
+    case 'range':
+      return t('routines.scheduleInvalid', {
+        detail: `${problem.field}: ${problem.detail} (${problem.min}-${problem.max})`,
+      })
+    case 'empty':
+      return t('routines.scheduleInvalid', { detail: problem.field })
+  }
 }
 
 /** The user's name, or the prompt's first line cut to 60 characters. */

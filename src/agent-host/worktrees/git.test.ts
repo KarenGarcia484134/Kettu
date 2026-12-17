@@ -7,7 +7,7 @@ import type { Platform } from '@shared/platform'
 import { createExec } from '../git/exec'
 import type { WorktreeRecord } from '../storage'
 import type { WorktreeGit } from './api'
-import { createWorktreeGit } from './git'
+import { createWorktreeGit, parseDotGitPointer, resolveGitPath, verifyWorktreeDotGit } from './git'
 import { WorktreeManager } from './manager'
 
 const PLATFORM = process.platform as Platform
@@ -195,6 +195,39 @@ describe('createWorktreeGit', () => {
     await commit(record.path, 'extra.txt', 'not-picked\n')
     const unmergedState = await worktrees.inspect(project, record)
     expect(unmergedState.merged).toBe(false)
+  })
+
+  it('does not mark a branch merged when cherry-picked commits sit beside a merge commit with unique changes (#5738)', async () => {
+    const record = await create('merge-with-unique-fix')
+    await commit(record.path, 'topic.txt', 'topic\n')
+    const topicCommit = git(record.path, 'rev-parse', 'HEAD').trim()
+
+    await commit(project, 'upstream.txt', 'upstream\n')
+    git(record.path, 'merge', '--no-ff', '--no-commit', 'main')
+    await writeFile(path.join(record.path, 'fix.txt'), 'unique merge fix\n')
+    git(record.path, 'add', 'fix.txt')
+    git(record.path, 'commit', '-q', '-m', 'merge main with unique fix')
+
+    // Cherry-pick only the non-merge commit onto main; fix.txt exists only on the branch merge commit.
+    git(project, 'cherry-pick', topicCommit)
+    expect(await isThere(path.join(project, 'fix.txt'))).toBe(false)
+
+    const unmerged = await worktrees.inspect(project, record)
+    expect(unmerged.merged).toBe(false)
+    expect(unmerged.uncommitted).toBe(0)
+
+    // Cleanup with branch: 'delete' must preserve the branch ref while unique merge changes remain unmerged.
+    expect(
+      await worktrees.remove(project, record, { branch: 'delete', expected: unmerged }),
+    ).toEqual({ branchDeleted: false })
+    expect(git(project, 'branch', '--list', record.branch).trim()).not.toBe('')
+    expect(await isThere(path.join(project, 'fix.txt'))).toBe(false)
+
+    // Once main actually incorporates the branch's merge changes, inspect reports merged: true.
+    git(project, 'merge', '--squash', '-q', record.branch)
+    git(project, 'commit', '-q', '-m', 'squash merge including fix')
+    expect(await isThere(path.join(project, 'fix.txt'))).toBe(true)
+    expect((await worktrees.inspect(project, record)).merged).toBe(true)
   })
 
   it('handles a folder deleted outside Kettu and a branch that is gone', async () => {
@@ -697,6 +730,26 @@ describe('createWorktreeGit', () => {
       const broken = await worktrees.resolveLinkedWorktree(brokenDir)
       expect(broken.kind).toBe('invalid')
 
+      // Broken linked worktree of a submodule (`.../.git/modules/vendor/worktrees/...`) must be invalid.
+      const brokenSubWt = path.join(dir, 'app-worktrees', 'broken-sub-wt')
+      await mkdir(brokenSubWt, { recursive: true })
+      await writeFile(
+        path.join(brokenSubWt, '.git'),
+        `gitdir: ${path.join(project, '.git', 'modules', 'vendor', 'worktrees', 'does-not-exist')}\n`,
+      )
+      expect((await worktrees.resolveLinkedWorktree(brokenSubWt)).kind).toBe('invalid')
+
+      // Broken submodule inside a linked worktree (`.../.git/worktrees/wt/modules/vendor`) is not a linked worktree.
+      const brokenSubInWt = path.join(dir, 'app-worktrees', 'broken-sub-in-wt')
+      await mkdir(brokenSubInWt, { recursive: true })
+      await writeFile(
+        path.join(brokenSubInWt, '.git'),
+        `gitdir: ${path.join(project, '.git', 'worktrees', 'wt-1', 'modules', 'does-not-exist')}\n`,
+      )
+      expect(await worktrees.resolveLinkedWorktree(brokenSubInWt)).toEqual({
+        kind: 'not_linked_worktree',
+      })
+
       // 被手动移动脱离主仓 `git worktree list` 登记的目录。
       const origWt = path.join(dir, 'orig-wt')
       const movedWt = path.join(dir, 'moved-wt')
@@ -800,6 +853,96 @@ describe('createWorktreeGit', () => {
         baseOid: baseSha,
         bareMain: false,
       })
+    })
+  })
+
+  describe('worktree .git integrity and Windows path handling (#6237)', () => {
+    it('parses gitdir pointers with BOM/CRLF and normalizes Windows, relative, and MSYS paths', () => {
+      expect(
+        parseDotGitPointer('\uFEFFgitdir: C:\\Users\\dev\\repo\\.git\\worktrees\\step-3\r\n'),
+      ).toBe('C:\\Users\\dev\\repo\\.git\\worktrees\\step-3')
+      expect(parseDotGitPointer('not a gitdir file\n')).toBeNull()
+
+      expect(
+        resolveGitPath(
+          'C:\\Users\\dev\\repo-worktrees\\step-3',
+          'C:/Users/dev/repo/.git/worktrees/step-3',
+          'win32',
+        ),
+      ).toBe('C:\\Users\\dev\\repo\\.git\\worktrees\\step-3')
+      expect(
+        resolveGitPath(
+          'C:\\Users\\dev\\repo-worktrees\\step-3',
+          '/c/Users/dev/repo/.git/worktrees/step-3',
+          'win32',
+        ),
+      ).toBe('C:\\Users\\dev\\repo\\.git\\worktrees\\step-3')
+      expect(
+        resolveGitPath(
+          'C:\\Users\\dev\\repo-worktrees\\step-3',
+          '../../repo/.git/worktrees/step-3',
+          'win32',
+        ),
+      ).toBe('C:\\Users\\dev\\repo\\.git\\worktrees\\step-3')
+    })
+
+    it('places subdirectory single-repo worktrees beside the repo root with valid .git and mapped cwd', async () => {
+      const subDir = path.join(project, 'packages', 'web')
+      await mkdir(subDir, { recursive: true })
+      await commit(project, path.join('packages', 'web', 'index.ts'), 'export const ok = true\n')
+
+      const record = await worktrees.create({
+        projectPath: subDir,
+        text: 'Subdir workflow step',
+        ...base,
+      })
+      expect(path.dirname(record.path)).toBe(path.join(dir, 'project-worktrees'))
+      expect(record.cwd).toBe(path.join(record.path, 'packages', 'web'))
+      expect(await worktrees.isIntact!(record)).toBe(true)
+      expect((await verifyWorktreeDotGit(record.path, PLATFORM)).ok).toBe(true)
+      expect(git(record.cwd!, 'rev-parse', '--is-inside-work-tree').trim()).toBe('true')
+    })
+
+    it('detects missing .git metadata via isIntact and cleans broken leftover dirs on recreate', async () => {
+      const record = await create('Missing dotgit recovery')
+      expect(await worktrees.isIntact!(record)).toBe(true)
+
+      // Simulate a corrupted Windows worktree where the directory remains on disk without .git.
+      await rm(path.join(record.path, '.git'), { force: true })
+      expect(await isThere(record.path)).toBe(true)
+      expect(await worktrees.isIntact!(record)).toBe(false)
+
+      await worktrees.recreate(project, record)
+      expect(await worktrees.isIntact!(record)).toBe(true)
+      expect(git(record.path, 'branch', '--show-current').trim()).toBe(record.branch)
+    })
+
+    it('rejects and rolls back when git worktree add leaves a folder missing .git metadata', async () => {
+      const brokenGit = createWorktreeGit({
+        exec: async (cmd, args, opts) => {
+          if (cmd === 'git' && args.includes('worktree') && args.includes('add')) {
+            const sep = args.indexOf('--')
+            const folder = sep >= 0 ? args[sep + 1] : undefined
+            if (folder) await mkdir(folder, { recursive: true })
+            return { stdout: '', stderr: '', code: 0, signal: null, failure: null, message: '' }
+          }
+          return exec(cmd, args, opts)
+        },
+        platform: PLATFORM,
+        homeDir: path.join(dir, 'home'),
+        removeRetryDelaysMs: [1],
+      })
+
+      await expect(
+        brokenGit.create({
+          projectPath: project,
+          text: 'Broken dotgit checkout',
+          ...base,
+        }),
+      ).rejects.toMatchObject({ code: 'git_error' })
+
+      const entries = git(project, 'worktree', 'list', '--porcelain')
+      expect(entries).not.toContain('broken-dotgit-checkout')
     })
   })
 })

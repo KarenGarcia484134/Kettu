@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, join, posix, win32 } from 'node:path'
 import {
   app,
   BrowserWindow,
@@ -13,6 +13,8 @@ import {
   type WebContents,
 } from 'electron'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
+import type { Platform } from '@shared/platform'
+import { normalizeWindowsUrlPathname } from '@shared/windows-path'
 import { addressKey, parseDirectAddress } from '@shared/remote/address'
 import { DEVICE_ID } from '@shared/remote/device'
 import {
@@ -40,8 +42,14 @@ import {
   revokeShortPairingCode,
   type ShortPairingFetch,
 } from '@shared/remote/short-pairing'
-import { isRelayHostId } from '@shared/remote/relay'
-import { parseOwnRelayInput } from './own-relay'
+import { isOwnRelayId, isRelayHostId } from '@shared/remote/relay'
+import {
+  parseAddOwnRelayInput,
+  parseOwnRelayInput,
+  parseRelayModeInput,
+  parseRelayOrderInput,
+  parseUpdateOwnRelayInput,
+} from './own-relay'
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { RemoteStatus } from '@shared/remote/status'
 import type { HostInboxStatus } from '@shared/remote/inbox'
@@ -61,11 +69,18 @@ import {
   type PanePageSizeMode,
   type SessionBrowserEngine,
 } from '@shared/browser'
+import {
+  isBrowserExtensionDownloadTarget,
+  normalizeExtensionVersion,
+  type BrowserExtensionDownloadTarget,
+} from '@shared/browser-extension-updates'
 import { isAgentId } from '@shared/agents'
 import { isControlOutcome, type ControlAgent } from '@shared/control'
 import {
   isNotificationSoundPreset,
+  isNotificationSoundScenario,
   type NotificationSoundPreset,
+  type NotificationSoundScenario,
 } from '@shared/notification-sounds'
 import { isAgentColor } from '@shared/settings'
 import { isComputerPermissionKind } from '@shared/computer-use'
@@ -143,6 +158,7 @@ import type { TrayPanel } from './tray-panel'
 import type { SettingsStore } from './settings'
 import type { Sharing } from './sharing'
 import { listSshConfigHosts } from './ssh-config'
+import { inspectLocalSshKeyFile, resolveSshKeyDialogDefaultPath } from './ssh-key-file'
 import type { SshAuditLog } from './ssh-audit'
 import type { SshVault } from './ssh-vault'
 import type {
@@ -180,6 +196,8 @@ import { exportConversationFile } from './conversation-export'
 import { exportUsageFile } from './usage-export'
 import { exportBotFile, saveBotWorkspaceFile } from './bot-export'
 import type { ThemeStore } from './themes'
+import type { BetaVerificationService } from './beta-verification'
+import type { BrowserExtensionUpdater } from './browser/extension-updates'
 import type { Updater } from './updater'
 import {
   isComputerOverlay,
@@ -213,6 +231,7 @@ export interface IpcDeps {
   genUiFrames: GenUiFrames
   browserViews: BrowserViews
   externalBrowser: ExternalBrowserManager
+  browserExtensionUpdater: BrowserExtensionUpdater
   siteIcons: SiteIcons
   mediaGrants: MediaGrants
   sharing: Sharing
@@ -241,6 +260,7 @@ export interface IpcDeps {
   /** The computer's model, read once per run. */
   computerModel(): Promise<string>
   updater: Updater
+  betaVerification: BetaVerificationService
   quit: QuitFlow
   reports: Reports
   storage: AdminStorage
@@ -701,13 +721,22 @@ function originDecision(value: unknown): BrowserOriginDecision {
 }
 
 /** A path to reveal in the file manager: untrusted input from the renderer. */
-function absolutePath(value: unknown): string {
+export function absolutePath(
+  value: unknown,
+  platform: Platform = process.platform as Platform,
+): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > SHOW_ITEM_MAX_CHARS) {
     throw new Error(`A path must be a string of 1 to ${SHOW_ITEM_MAX_CHARS} characters`)
   }
   if (value.includes('\0')) throw new Error('A path must not contain a NUL character')
-  if (!isAbsolute(value)) throw new Error('A path must be absolute')
-  return value
+  const normalized = platform === 'win32' ? normalizeWindowsUrlPathname(value) : value
+  if (normalized.length === 0 || normalized.length > SHOW_ITEM_MAX_CHARS) {
+    throw new Error(`A path must be a string of 1 to ${SHOW_ITEM_MAX_CHARS} characters`)
+  }
+  if (normalized.includes('\0')) throw new Error('A path must not contain a NUL character')
+  const checkAbsolute = platform === 'win32' ? win32.isAbsolute : posix.isAbsolute
+  if (!checkAbsolute(normalized)) throw new Error('A path must be absolute')
+  return normalized
 }
 
 /** A project's path as the window names it: this computer's, absolute, or another host's. */
@@ -733,7 +762,7 @@ function attachmentPaths(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > ATTACHMENT_LIMIT) {
     throw new Error(`Attachments take a list of at most ${ATTACHMENT_LIMIT} paths`)
   }
-  return value.map(absolutePath)
+  return value.map((item) => absolutePath(item))
 }
 
 // A few open files per project, so more than this many is not what the renderer sends.
@@ -796,6 +825,17 @@ export function notificationSoundPresetArg(value: unknown): NotificationSoundPre
   return value
 }
 
+/** Optional notification scenario sent with sound previews so theme overrides can be resolved. */
+export function optionalNotificationSoundScenarioArg(
+  value: unknown,
+): NotificationSoundScenario | undefined {
+  if (value === null || value === undefined) return undefined
+  if (!isNotificationSoundScenario(value)) {
+    throw new Error(`Unknown notification sound scenario "${String(value)}"`)
+  }
+  return value
+}
+
 /**
  * Routes a session link open across built-in views, external desktop browsers (Desktop extension
  * or Chrome direct), and the system browser fallback when the external browser is unavailable.
@@ -822,6 +862,34 @@ export async function openSessionBrowserLink(
   return 'builtin'
 }
 
+/**
+ * Opens a managed server's verified SSH config file via `openLocalFile()`.
+ * Falls back to revealing the already-verified file only if the OS has no default app
+ * bound to extensionless config files; security rejections never trigger `showItemInFolder`.
+ */
+export async function openSshConfigFile(
+  sshVault: Pick<SshVault, 'configFileFor'>,
+  serverId?: string,
+  deps?: {
+    openFile?: typeof openLocalFile
+    openPath?: (file: string) => Promise<string>
+    showItemInFolder?: (file: string) => void
+  },
+): Promise<void> {
+  const target = await sshVault.configFileFor(serverId)
+  const openFile = deps?.openFile ?? openLocalFile
+  const openPath = deps?.openPath ?? ((file: string) => shell.openPath(file))
+  const showItemInFolder =
+    deps?.showItemInFolder ?? ((file: string) => shell.showItemInFolder(file))
+  await openFile(target, {
+    openPath: async (resolved) => {
+      const failure = await openPath(resolved)
+      if (failure) showItemInFolder(resolved)
+      return ''
+    },
+  })
+}
+
 export function registerIpcHandlers({
   settings,
   account,
@@ -842,6 +910,7 @@ export function registerIpcHandlers({
   genUiFrames,
   browserViews,
   externalBrowser,
+  browserExtensionUpdater,
   siteIcons,
   mediaGrants,
   sharing,
@@ -862,6 +931,7 @@ export function registerIpcHandlers({
   hostsStatus,
   computerModel,
   updater,
+  betaVerification,
   quit,
   reports,
   storage,
@@ -1086,6 +1156,35 @@ export function registerIpcHandlers({
     return result.canceled ? null : (result.filePaths[0] ?? null)
   })
 
+  handle('dialog:choose-extension-file', 0, async ({ window }) => {
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.chooseExtensionFile'),
+      filters: [
+        {
+          name: 'Extensions (.zip, .json, .yaml, .mcpb)',
+          extensions: ['zip', 'json', 'yaml', 'yml', 'mcpb'],
+        },
+      ],
+      properties: ['openFile', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+
+  handle('dialog:choose-publish-zip', 0, async ({ window }) => {
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.choosePublishZip'),
+      filters: [{ name: 'Archive (.zip)', extensions: ['zip'] }],
+      properties: ['openFile', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+
   handle('dialog:choose-shell', 0, async ({ window }) => {
     const path = await chooseProgram(window, t('dialogs.chooseShell'))
     if (path) settings.setShellPath(path)
@@ -1211,6 +1310,7 @@ export function registerIpcHandlers({
   const editors = new Editors({ file: join(app.getPath('userData'), 'editors.json') })
   handle('editors:list', 0, () => editors.list())
   handle('editors:open', 2, (_, editorId, target) => editors.open(editorId, target))
+  handle('editors:open-default', 1, ({ window }, target) => editors.openDefault(window, target))
   handle('editors:choose', 1, ({ window }, target) => editors.choose(window, target))
 
   handle('media:copy-image', 1, (_, source) => copyImage(source, mediaGrants, hostMedia))
@@ -1226,8 +1326,11 @@ export function registerIpcHandlers({
   })
 
   handle('notifications:test', 0, () => notifyTest(settings.get()))
-  handle('notifications:preview-sound', 1, (_, sound) =>
-    previewNotificationSound(notificationSoundPresetArg(sound)),
+  handle('notifications:preview-sound', 2, (_, sound, scenario) =>
+    previewNotificationSound(
+      notificationSoundPresetArg(sound),
+      optionalNotificationSoundScenarioArg(scenario),
+    ),
   )
   handle('island:status', 0, () => island.state())
   handle('island:retry', 0, () => island.retry())
@@ -1256,6 +1359,14 @@ export function registerIpcHandlers({
   handle('update:release-notes-highlight', 2, (_, version, options) =>
     updater.releaseNotesHighlight(version, releaseHighlightOptions(options)),
   )
+  handle('update:beta-status', 1, (_, revalidate) => {
+    if (revalidate !== undefined && typeof revalidate !== 'boolean') {
+      throw new Error('revalidate must be a boolean')
+    }
+    return betaVerification.getStatus(revalidate === true)
+  })
+  handle('update:beta-vote', 1, (_, input) => betaVerification.vote(input))
+  handle('update:dismiss-beta-prompt', 0, () => betaVerification.dismissPrompt())
 
   handle('agent-host:restart', 0, () => {
     agentHost.restart()
@@ -1341,7 +1452,8 @@ export function registerIpcHandlers({
     if (typeof input !== 'object' || input === null || Array.isArray(input)) {
       throw new TypeError('input must be an object')
     }
-    return sshVault.upsertServer(input as SshServerUpsertInput)
+    const raw = input as SshServerUpsertInput
+    return sshVault.upsertServer(raw.configFile === null ? raw : { ...raw, configFile: undefined })
   })
   handle('ssh-vault:bulk-update-servers', 2, (_, ids, patch) => {
     if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) {
@@ -1388,9 +1500,28 @@ export function registerIpcHandlers({
     if (serverId !== undefined && typeof serverId !== 'string') {
       throw new TypeError('serverId must be a string')
     }
-    const target = sshVault.configFileFor(serverId)
-    const err = await shell.openPath(target)
-    if (err) shell.showItemInFolder(target)
+    await openSshConfigFile(sshVault, serverId)
+  })
+  handle('ssh-vault:choose-key-file', 1, async ({ window }, currentPath) => {
+    if (currentPath !== undefined && typeof currentPath !== 'string') {
+      throw new TypeError('defaultPath must be a string')
+    }
+    const defaultPath = await resolveSshKeyDialogDefaultPath(currentPath)
+    const options: Electron.OpenDialogOptions = {
+      title: t('dialogs.chooseSshKey'),
+      defaultPath,
+      properties: ['openFile', 'showHiddenFiles', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+  handle('ssh-vault:inspect-key-file', 1, (_, filePath) => {
+    if (typeof filePath !== 'string') {
+      throw new TypeError('filePath must be a string')
+    }
+    return inspectLocalSshKeyFile(filePath)
   })
 
   handle('remote:status', 0, () => remoteStatus())
@@ -1492,6 +1623,31 @@ export function registerIpcHandlers({
     const parsed = parseOwnRelayInput(input)
     if (!parsed) throw new Error('"remote:use-own-relay" takes an address, a key and a pin')
     return remoteHost.useOwnRelay(parsed)
+  })
+  handle('remote:add-own-relay', 1, (_, input) => {
+    const parsed = parseAddOwnRelayInput(input)
+    if (!parsed)
+      throw new Error('"remote:add-own-relay" takes an address, a key, a pin and optional name')
+    return remoteHost.addOwnRelay(parsed)
+  })
+  handle('remote:update-own-relay', 1, (_, input) => {
+    const parsed = parseUpdateOwnRelayInput(input)
+    if (!parsed) throw new Error('"remote:update-own-relay" takes an own relay id and valid fields')
+    return remoteHost.updateOwnRelay(parsed)
+  })
+  handle('remote:remove-own-relay', 1, async (_, id) => {
+    if (!isOwnRelayId(id)) throw new Error('"remote:remove-own-relay" takes a valid own relay id')
+    await remoteHost.removeOwnRelay(id)
+  })
+  handle('remote:reorder-relays', 1, async (_, order) => {
+    const parsed = parseRelayOrderInput(order)
+    if (!parsed) throw new Error('"remote:reorder-relays" takes an array of relay slot identifiers')
+    await remoteHost.reorderRelays(parsed)
+  })
+  handle('remote:set-relay-mode', 1, async (_, mode) => {
+    const parsed = parseRelayModeInput(mode)
+    if (!parsed) throw new Error('"remote:set-relay-mode" takes "priority" or "auto"')
+    await remoteHost.setRelayMode(parsed)
   })
   handle('remote:user-forwards-status', 0, () => userForwardsStatus())
   handle('remote:user-forwards-disconnect-all', 0, () => disconnectAllUserForwards())
@@ -1861,6 +2017,8 @@ export function registerIpcHandlers({
   )
   handle('browser:freeze', 1, (_, id) => browserViews.freeze(sessionId(id)))
   handle('browser:thaw', 1, (_, id) => browserViews.thaw(sessionId(id)))
+  handle('browser:freeze-devtools', 1, (_, id) => browserViews.freezeDevTools(sessionId(id)))
+  handle('browser:thaw-devtools', 1, (_, id) => browserViews.thawDevTools(sessionId(id)))
   handle('browser:capture', 1, (_, id) => browserViews.capture(sessionId(id)))
   handle('browser:take-over', 1, (_, id) =>
     browserViews.controlRequest(sessionId(id), { type: 'take-over' }),
@@ -1932,7 +2090,18 @@ export function registerIpcHandlers({
     if (!(SESSION_BROWSER_ENGINES as readonly unknown[]).includes(engine)) {
       throw new Error('A session browser engine must be builtin, extension or autoconnect')
     }
-    return externalBrowser.setSessionEngine(page, engine as SessionBrowserEngine)
+    const state = externalBrowser.setSessionEngine(page, engine as SessionBrowserEngine)
+    if (state.engine === 'builtin') {
+      browserViews.reattachVisibleWindow(page)
+    }
+    return state
+  })
+  handle('browser:set-session-extension-instance', 2, (_, id, instanceId) => {
+    const page = sessionId(id)
+    if (browserViews.isReadOnly(page)) {
+      throw new Error('Isolated Bot sessions must use Kettu built-in browser')
+    }
+    return externalBrowser.setSessionExtensionInstance(page, externalInstanceId(instanceId))
   })
   handle('browser:external-chrome-tabs', 1, (_, id) =>
     externalBrowser.listUserChromeTabs(sessionId(id)),
@@ -1962,11 +2131,51 @@ export function registerIpcHandlers({
   handle('browser:external-ping-instance', 1, (_, instanceId) =>
     externalBrowser.pingExtensionInstance(externalInstanceId(instanceId)),
   )
+  handle('browser:extension-update-status', 0, () => browserExtensionUpdater.getStatus())
+  handle('browser:check-extension-updates', 0, () =>
+    browserExtensionUpdater.check({ manual: true }),
+  )
+  handle('browser:download-extension-update', 1, (_, target) => {
+    let parsedTarget: BrowserExtensionDownloadTarget | undefined
+    if (target !== null && target !== undefined) {
+      if (!isBrowserExtensionDownloadTarget(target)) {
+        throw new Error('"browser:download-extension-update" takes "chrome", "edge" or null')
+      }
+      parsedTarget = target
+    }
+    return browserExtensionUpdater.downloadUpdate(parsedTarget)
+  })
+  handle('browser:reveal-extension-download', 0, () => browserExtensionUpdater.revealDownload())
+  handle('browser:dismiss-extension-update', 1, (_, version) => {
+    if (version !== null && typeof version !== 'string') {
+      throw new Error('"browser:dismiss-extension-update" takes a version string or null')
+    }
+    if (version !== null && normalizeExtensionVersion(version) === null) {
+      throw new Error('"browser:dismiss-extension-update" takes a valid semver version or null')
+    }
+    return browserExtensionUpdater.dismiss(version)
+  })
 
   on('agent-host:connect', (event) => agentHost.connect(event.sender))
   on('terminal-host:connect', (event) => terminalHost.connect(event.sender))
   on('device-host:connect', (event) => deviceHost.connect(event.sender))
   on('remote-desktop:connect', (event) => connectRemoteDesktop(event.sender))
+  on('remote-desktop:open-viewer', (event, sessionId, hostId, params) => {
+    if (
+      !Number.isSafeInteger(sessionId) ||
+      typeof hostId !== 'string' ||
+      hostId.trim().length === 0 ||
+      hostId.length > 128
+    ) {
+      return
+    }
+    remoteHost.openRemoteDesktopViewer(
+      event.sender,
+      sessionId as number,
+      hostId,
+      params && typeof params === 'object' ? (params as Record<string, unknown>) : undefined,
+    )
+  })
   on('host-sessions:connect', (event) => {
     hostSessions.connect(event.sender)
     remoteHost.connectWindowEvents(event.sender)

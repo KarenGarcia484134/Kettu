@@ -120,9 +120,13 @@ export function samePageSize(a: PageSize | null, b: PageSize | null): boolean {
   return a.name === b.name && a.width === b.width && a.height === b.height && a.mobile === b.mobile
 }
 
-/** Whether a viewport keeps a fixed aspect frame with a caption underneath rather than filling the pane. */
+/**
+ * Whether a viewport keeps a fixed aspect frame with a caption underneath rather than adapting its
+ * height to fill the pane. Only mobile device presets (`tablet`, `phone`) keep fixed aspect frames;
+ * desktop and non-mobile custom viewports fill the pane height with no bottom letterbox strip.
+ */
 export function isFixedFrameViewport(viewport: PageSize | null): viewport is PageSize {
-  return viewport !== null && viewport.name !== 'desktop'
+  return viewport !== null && viewport.mobile
 }
 
 /**
@@ -148,30 +152,84 @@ export function isUsableBrowserFrame(frame: Pick<BrowserBounds, 'width' | 'heigh
 }
 
 /**
- * The logical desktop viewport that fills `frame` with zero empty space: native `frame` dimensions
- * when the pane is at least desktop-wide, otherwise 1280px wide scaled to fit `frame.width` with
- * its height expanded to cover `frame.height`. Degenerate frames fall back to the default desktop
- * viewport and extreme aspect ratios are clamped so the page never collapses into a narrow strip.
+ * Maximum logical viewport height allowed for an adaptive-height viewport of `logicalWidth` so
+ * extreme narrow aspect ratios never collapse the scaled page into a sliver.
  */
-export function desktopViewportFor(frame: BrowserBounds): PageSize {
+export function maxAdaptiveViewportHeight(logicalWidth: number): number {
+  return Math.max(MAX_DESKTOP_VIEWPORT_HEIGHT, Math.round(logicalWidth) * 4)
+}
+
+/**
+ * The logical desktop viewport that fills `frame` with zero empty space: native `frame` dimensions
+ * when the pane is at least `minWidth` (default 1280px) wide, otherwise `minWidth` scaled to fit
+ * `frame.width` with its height expanded to cover `frame.height`. Degenerate frames fall back to
+ * the default desktop viewport and extreme aspect ratios are clamped so the page never collapses
+ * into a narrow strip.
+ */
+export function desktopViewportFor(
+  frame: BrowserBounds,
+  minWidth = PAGE_SIZES.desktop.width,
+): PageSize {
+  const floorWidth = Math.max(
+    PAGE_SIZES.desktop.width,
+    Number.isFinite(minWidth) ? Math.round(minWidth) : PAGE_SIZES.desktop.width,
+  )
   if (!isUsableBrowserFrame(frame)) {
-    return { ...PAGE_SIZES.desktop }
+    return { ...PAGE_SIZES.desktop, width: floorWidth }
   }
   const width = Math.round(frame.width)
   const height = Math.round(frame.height)
-  if (width >= PAGE_SIZES.desktop.width) {
+  if (width >= floorWidth) {
     return {
       name: 'desktop',
       width,
-      height: Math.min(height, Math.max(MAX_DESKTOP_VIEWPORT_HEIGHT, width * 4)),
+      height: Math.min(height, maxAdaptiveViewportHeight(width)),
       mobile: false,
     }
   }
-  const scale = width / PAGE_SIZES.desktop.width
+  const scale = width / floorWidth
   return {
     name: 'desktop',
-    width: PAGE_SIZES.desktop.width,
-    height: Math.min(MAX_DESKTOP_VIEWPORT_HEIGHT, Math.max(1, Math.round(height / scale))),
+    width: floorWidth,
+    height: Math.min(
+      maxAdaptiveViewportHeight(floorWidth),
+      Math.max(1, Math.round(height / scale)),
+    ),
+    mobile: false,
+  }
+}
+
+/**
+ * Resolves a non-mobile custom `browser_resize` request to fill `frame`'s full height without
+ * bottom empty space while preserving the requested logical width for desktop breakpoint layout.
+ */
+export function customViewportFor(
+  frame: BrowserBounds,
+  requested: Pick<BrowserViewport, 'width' | 'height'>,
+): PageSize {
+  const logicalWidth = Math.max(MIN_PAGE_SIDE, Math.min(MAX_PAGE_SIDE, Math.round(requested.width)))
+  const fallbackHeight = Math.max(
+    MIN_PAGE_SIDE,
+    Math.min(MAX_PAGE_SIDE, Math.round(requested.height)),
+  )
+  if (!isUsableBrowserFrame(frame)) {
+    return {
+      name: 'custom',
+      width: logicalWidth,
+      height: fallbackHeight,
+      mobile: false,
+    }
+  }
+  const frameWidth = Math.round(frame.width)
+  const frameHeight = Math.round(frame.height)
+  const scale = Math.min(1, frameWidth / logicalWidth)
+  return {
+    name: 'custom',
+    width: logicalWidth,
+    height: Math.min(
+      maxAdaptiveViewportHeight(logicalWidth),
+      Math.max(1, Math.round(frameHeight / scale)),
+    ),
     mobile: false,
   }
 }
@@ -493,6 +551,11 @@ export type BrowserDevToolsMode = (typeof BROWSER_DEVTOOLS_MODES)[number]
 
 export function isBrowserDevToolsMode(value: unknown): value is BrowserDevToolsMode {
   return value === 'closed' || value === 'docked' || value === 'detached'
+}
+
+/** Snapshot returned when main freezes a docked DevTools view behind a renderer overlay. */
+export interface BrowserDevToolsFreezeResult {
+  still: string | null
 }
 
 /** Options passed to Electron's in-page find on a browser tab. */
@@ -818,14 +881,23 @@ export interface BrowserToolError {
   upload?: BrowserUploadApprovalRequest
 }
 
+/** Supported MIME types for `browser_take_screenshot` image payloads. */
+export type BrowserScreenshotMimeType = 'image/jpeg' | 'image/png'
+
+export function isBrowserScreenshotMimeType(value: unknown): value is BrowserScreenshotMimeType {
+  return value === 'image/jpeg' || value === 'image/png'
+}
+
 /** What main answers for a browser call: the tool's result, or its error. */
 export interface BrowserCallResult {
   /** One line of text saying what happened. */
   text: string
   /** The tool's structured value, as its output schema says. */
   value: Record<string, unknown>
-  /** A PNG in base64, for browser_take_screenshot. */
+  /** Base64-encoded screenshot image (JPEG by default, PNG for older hosts), for browser_take_screenshot. */
   image?: string
+  /** MIME type of `image` when known; omitted by older hosts. */
+  imageMimeType?: BrowserScreenshotMimeType
 }
 
 export type BrowserCallAnswer = { result: BrowserCallResult } | { error: BrowserToolError }
@@ -918,6 +990,71 @@ export type BrowserEngineMode = (typeof BROWSER_ENGINE_MODES)[number]
 export const SESSION_BROWSER_ENGINES = ['builtin', 'extension', 'autoconnect'] as const
 export type SessionBrowserEngine = (typeof SESSION_BROWSER_ENGINES)[number]
 
+/** Synthetic side-panel tab id representing an externally controlled desktop browser. */
+export const EXTERNAL_BROWSER_TAB_ID = '__external__'
+
+/** Effective browser engine shown by a session's browser panel (read-only sessions stay built-in). */
+export function effectiveBrowserPanelEngine(
+  external: Pick<ExternalBrowserSessionState, 'engine'> | undefined,
+  readOnly = false,
+): SessionBrowserEngine {
+  if (readOnly || !external) return 'builtin'
+  return external.engine
+}
+
+export type BrowserSurfaceStripMode = 'builtin' | 'external-tab' | 'none'
+
+/**
+ * Decides what the side-panel tab strip displays for the browser surface:
+ * - `'builtin'`: built-in browser tabs.
+ * - `'external-tab'`: the synthetic external browser tab, kept visible and selectable while open
+ *   even when the external engine is disconnected or another side-panel tab is active.
+ * - `'none'`: external engine is active, another side-panel tab is shown, and the user closed the
+ *   external browser tab.
+ */
+export function resolveBrowserSurfaceStripMode(input: {
+  engine: SessionBrowserEngine
+  shown: string | undefined
+  externalTabOpen: boolean
+}): BrowserSurfaceStripMode {
+  if (input.engine === 'builtin') return 'builtin'
+  return input.shown === 'browser' || input.externalTabOpen ? 'external-tab' : 'none'
+}
+
+export interface BrowserSurfaceFoldSnapshot {
+  panel: string
+  engine: SessionBrowserEngine
+  builtinPages: number
+}
+
+/**
+ * Whether the side panel should fold away from `'browser'` after a tab-count update.
+ * Folds only when the same panel stays on the `'builtin'` engine and loses its last built-in tab;
+ * switching to or from an external engine (connected or disconnected) or changing panels never folds.
+ */
+export function shouldFoldBrowserSurface(
+  prev: BrowserSurfaceFoldSnapshot,
+  next: BrowserSurfaceFoldSnapshot & { shown: string | undefined },
+): boolean {
+  if (next.shown !== 'browser') return false
+  if (prev.panel !== next.panel) return false
+  if (prev.engine !== 'builtin' || next.engine !== 'builtin') return false
+  return prev.builtinPages > 0 && next.builtinPages === 0
+}
+
+/** Whether the session currently holds an open browser tab in its side-panel strip. */
+export function hasOpenBrowserSurfaceTab(input: {
+  builtinTabCount: number
+  external: Pick<ExternalBrowserSessionState, 'engine'> | undefined
+  externalTabOpen: boolean
+  readOnly?: boolean
+}): boolean {
+  if (effectiveBrowserPanelEngine(input.external, input.readOnly) !== 'builtin') {
+    return input.externalTabOpen
+  }
+  return input.builtinTabCount > 0
+}
+
 /** When external browser CDP debugging detaches after a turn goes idle. */
 export const BROWSER_IDLE_DETACH_MODES = ['immediate', '60s', '5m', 'manual'] as const
 export type BrowserIdleDetachMode = (typeof BROWSER_IDLE_DETACH_MODES)[number]
@@ -931,7 +1068,15 @@ export function idleDetachMs(mode: BrowserIdleDetachMode): number | null {
 }
 
 export type ExternalDesktopBrowserId =
-  'chrome' | 'chrome-beta' | 'chrome-canary' | 'edge' | 'brave' | 'arc' | 'vivaldi' | 'chromium'
+  | 'chrome'
+  | 'chrome-beta'
+  | 'chrome-canary'
+  | 'edge'
+  | 'brave'
+  | 'arc'
+  | 'dia'
+  | 'vivaldi'
+  | 'chromium'
 
 /** 宿主进程或浏览器扩展可上报的已知规范化外部浏览器标识集合。 */
 export const KNOWN_EXTERNAL_EXTENSION_BROWSER_IDS = [
@@ -942,6 +1087,7 @@ export const KNOWN_EXTERNAL_EXTENSION_BROWSER_IDS = [
   'edge',
   'brave',
   'arc',
+  'dia',
   'vivaldi',
   'chromium',
   'opera',
@@ -963,6 +1109,7 @@ export const EXTERNAL_EXTENSION_BROWSER_NAMES: Record<KnownExternalExtensionBrow
   edge: 'Microsoft Edge',
   brave: 'Brave',
   arc: 'Arc',
+  dia: 'Dia',
   vivaldi: 'Vivaldi',
   chromium: 'Chromium',
   opera: 'Opera',
@@ -997,6 +1144,7 @@ export function inferExternalBrowserIdFromName(
   if (lower.includes('edge')) return 'edge'
   if (lower.includes('brave')) return 'brave'
   if (/\barc\b/.test(lower)) return 'arc'
+  if (/\bdia\b/.test(lower)) return 'dia'
   if (lower.includes('opera')) return 'opera'
   if (lower.includes('chromium')) return 'chromium'
   if (lower.includes('chrome')) {

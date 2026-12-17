@@ -14,6 +14,7 @@ import { pathKey } from '../paths'
 import type { WorktreeRecord } from '../storage'
 import type {
   LinkedWorktreeResolution,
+  RecreateWorktreeOptions,
   RemoveWorktreeResult,
   WorktreeBranchRemoval,
   WorktreeGit,
@@ -247,6 +248,14 @@ export class WorktreeManager {
     this.running.get(pathKey(path, this.deps.platform))?.abort.abort()
   }
 
+  /** Stops any running preparation for `path` and waits for it to settle cleanly. */
+  async stopAndWait(path: string): Promise<void> {
+    const running = this.running.get(pathKey(path, this.deps.platform))
+    if (!running) return
+    running.abort.abort()
+    await running.done.catch(() => undefined)
+  }
+
   isPreparing(path: string): boolean {
     return this.running.has(pathKey(path, this.deps.platform))
   }
@@ -278,7 +287,7 @@ export class WorktreeManager {
     record: WorktreeRecord,
     options: { branch: WorktreeBranchRemoval; expected: WorktreeInspection },
   ): Promise<RemoveWorktreeResult> {
-    this.stop(record.path)
+    await this.stopAndWait(record.path)
     return this.deps.git.remove(projectPath, record, options)
   }
 
@@ -335,12 +344,27 @@ export class WorktreeManager {
    * first start; the setup command is the user's to run again, since it may take long.
    */
   async recreate(projectPath: string, record: WorktreeRecord): Promise<void> {
-    await this.deps.git.recreate(projectPath, record)
+    let options: RecreateWorktreeOptions | undefined
+    if (record.repositories && record.repositories.length > 0 && this.deps.projectRepositories) {
+      const discovered = await this.deps.projectRepositories(projectPath)
+      if (discovered) {
+        options = {
+          projectRoot: discovered.projectRoot,
+          projectRepositories: discovered.repositories,
+        }
+      }
+    }
+    await this.deps.git.recreate(projectPath, record, options)
     await this.copyLocalFiles(projectPath, record)
   }
 
   prune(projectPath: string, record?: WorktreeRecord): Promise<void> {
     return this.deps.git.prune(projectPath, record)
+  }
+
+  /** Verifies that every repository root in `record` retains valid `.git` worktree metadata. */
+  isIntact(record: WorktreeRecord): Promise<boolean> {
+    return this.deps.git.isIntact ? this.deps.git.isIntact(record) : Promise.resolve(true)
   }
 
   private async run(
@@ -388,8 +412,10 @@ export class WorktreeManager {
     try {
       env = withLongPaths(await this.deps.env(), this.deps.platform)
     } catch (error) {
+      if (signal.aborted) return stopped()
       return fail({ stage: 'setup', exitCode: null, message: messageOf(error) })
     }
+    if (signal.aborted) return stopped()
     const repoPaths =
       record.repositories && record.repositories.length > 0
         ? record.repositories.map((entry) => entry.path)

@@ -1,6 +1,30 @@
+import { parseJsonVersion } from '../agent-updates'
 import type { AgentDefinition } from '../catalog'
 import { CONFIG_VARIABLES } from '@shared/settings'
+import { CODEX_PLATFORM_PACKAGES } from '../codex-binary'
 import { CODEX_CLI } from '../installed-cli'
+import { normalizeVersion } from '../versions'
+
+const CODEX_VERSION_URLS = [
+  'https://releases.openai.com/codex/channels/latest',
+  'https://registry.npmjs.org/@openai/codex/latest',
+] as const
+
+/** Extracts the Codex release version from OpenAI's channel metadata or npm registry JSON. */
+export function parseCodexReleaseVersion(body: string): string | null {
+  const direct = parseJsonVersion(body, ['version'])
+  if (direct) return direct
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body) as unknown
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const tag = (parsed as Record<string, unknown>).tag_name
+  if (typeof tag !== 'string') return null
+  return normalizeVersion(tag.trim().replace(/^rust-v/i, ''))
+}
 
 // Only the user's own `codex` runs, as `codex app-server`; Kettu installs nothing for it.
 export const CODEX: AgentDefinition = {
@@ -13,14 +37,24 @@ export const CODEX: AgentDefinition = {
   // The routes https://developers.openai.com/codex/cli lists, checked on 2026-10-31.
   installs: {
     script: 'https://chatgpt.com/codex/install.sh',
+    scriptWin: 'https://chatgpt.com/codex/install.ps1',
     scriptShell: 'sh',
     scriptBin: ['.local', 'bin'],
     scriptHome: ['.codex', 'packages', 'standalone'],
     scriptHomeWin: ['AppData', 'Local', 'Programs', 'OpenAI', 'Codex', 'bin'],
-    scriptExtraHomes: [['.local', 'bin']],
+    scriptExtraHomes: [
+      ['.codex', 'packages', 'standalone'],
+      ['.local', 'bin'],
+    ],
     selfUpdate: ['update'],
+    // The release channel the official install.sh reads, with npm registry JSON fallback when npm is absent.
+    versionCheck: {
+      urls: () => CODEX_VERSION_URLS,
+      parse: parseCodexReleaseVersion,
+    },
     brewCask: 'codex',
     npm: '@openai/codex',
+    npmPlatformPackages: CODEX_PLATFORM_PACKAGES,
     order: ['script', 'brew', 'npm'],
   },
   reportsAccount: true,

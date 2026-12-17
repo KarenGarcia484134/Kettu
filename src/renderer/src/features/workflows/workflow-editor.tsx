@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 import { useDefaultLayout } from 'react-resizable-panels'
 import {
   DEFAULT_SEND_BACK_LIMIT,
+  type StepMode,
   type WireWorkflowEntry,
   type WorkflowProblem,
 } from '@shared/workflow'
@@ -35,23 +36,18 @@ import {
   patchWorkflowMeta,
   patchWorkflowStep,
   removeWorkflowStep,
+  upgradeWorkflowYamlToV2,
   type WorkflowAstMetaPatch,
   type WorkflowAstStep,
   type WorkflowAstView,
 } from '@shared/workflow-ast'
-import { startNewSession } from '@renderer/app/actions'
+import {
+  resolveWorkflowAiPlanProjectPath,
+  resolveWorkflowAiRewrite,
+  resolveWorkflowRunNowTarget,
+} from '@shared/workflow-editor'
 import { canShow } from '@renderer/app/history'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@renderer/components/ui/alert-dialog'
 import { Button } from '@renderer/components/ui/button'
 import {
   DropdownMenu,
@@ -77,12 +73,31 @@ import { cn } from '@renderer/lib/utils'
 import { agentsOn, usableAgents, useAgentsStore } from '@renderer/stores/agents'
 import { useHostDefaultAgent } from '@renderer/stores/host-scope'
 import { useLocalHostLabel, useOtherHosts } from '@renderer/stores/hosts'
-import { activeProjects, useProjectsStore } from '@renderer/stores/projects'
+import { useProjectsStore } from '@renderer/stores/projects'
 import { goBack, openNewSession, openWorkflowEditor } from '@renderer/stores/view'
 import { useWorkflowsStore } from '@renderer/stores/workflows'
 import { EditorDagCanvas } from './editor-dag-canvas'
 import { StepInspector, type InspectorTab } from './step-inspector'
 import { YamlPane, type YamlPaneFocusRequest } from './yaml-pane'
+
+const INSPECT_CACHE_MAX = 8
+const inspectCache = new Map<string, ReturnType<typeof inspectWorkflowYaml>>()
+
+function inspectWorkflowYamlCached(text: string): ReturnType<typeof inspectWorkflowYaml> {
+  const cached = inspectCache.get(text)
+  if (cached) {
+    inspectCache.delete(text)
+    inspectCache.set(text, cached)
+    return cached
+  }
+  const result = inspectWorkflowYaml(text)
+  inspectCache.set(text, result)
+  if (inspectCache.size > INSPECT_CACHE_MAX) {
+    const oldest = inspectCache.keys().next().value
+    if (oldest !== undefined) inspectCache.delete(oldest)
+  }
+  return result
+}
 
 type EditorViewMode = 'visual' | 'split' | 'yaml'
 
@@ -98,7 +113,7 @@ export default function WorkflowEditorPage({
   workflowId: string | null
   hostId: string | null
 }) {
-  const { t } = useTranslation(['tasks', 'common'])
+  const { t, i18n } = useTranslation(['tasks', 'common', 'session'])
   const narrow = useNarrowWindow()
   const otherHosts = useOtherHosts()
   const localHostLabel = useLocalHostLabel(t('pin.thisComputer'))
@@ -112,7 +127,7 @@ export default function WorkflowEditorPage({
   const [narrowInspectorOpen, setNarrowInspectorOpen] = useState(false)
   const [yamlText, setYamlText] = useState<string>(() => defaultWorkflowYaml())
   const [fallbackView, setFallbackView] = useState<WorkflowAstView | null>(
-    () => inspectWorkflowYaml(defaultWorkflowYaml()).view,
+    () => inspectWorkflowYamlCached(defaultWorkflowYaml()).view,
   )
   const [serverProblems, setServerProblems] = useState<WorkflowProblem[]>([])
   const [entry, setEntry] = useState<WireWorkflowEntry | null>(null)
@@ -139,10 +154,25 @@ export default function WorkflowEditorPage({
   const [titleDraft, setTitleDraft] = useState('')
   const titleInputRef = useRef<HTMLInputElement>(null)
 
-  // 底部 AI 改写与未保存保护确认框状态
+  // Bottom in-place AI planner state (updates YAML directly with full Undo/Redo support)
   const [aiPrompt, setAiPrompt] = useState('')
-  const [pendingAiInstruction, setPendingAiInstruction] = useState<string | null>(null)
+  const [aiPlanning, setAiPlanning] = useState(false)
+  const aiPlanRef = useRef<{
+    planId: string
+    hostId: string | null
+    loadKey: string | null
+  } | null>(null)
   const [yamlFocusReq, setYamlFocusReq] = useState<YamlPaneFocusRequest | null>(null)
+
+  useEffect(() => {
+    return () => {
+      const active = aiPlanRef.current
+      if (!active) return
+      aiPlanRef.current = null
+      void hostAt(active.hostId, 'workflows.cancelPlan', { planId: active.planId }).catch(() => {})
+      setAiPlanning(false)
+    }
+  }, [loadKey])
 
   const { defaultLayout, onLayoutChanged } = useDefaultLayout({
     id: 'kettu-workflow-editor',
@@ -156,7 +186,7 @@ export default function WorkflowEditorPage({
 
   // 表单与顶栏始终读取即时 AST 视图，彻底解决中文 IME 与快打跳光标/吞字问题；
   // 仅将昂贵的 DAG 画布渲染数据用 useDeferredValue 延迟。
-  const inspection = useMemo(() => inspectWorkflowYaml(yamlText), [yamlText])
+  const inspection = useMemo(() => inspectWorkflowYamlCached(yamlText), [yamlText])
   const activeView = inspection.view ?? fallbackView
   const steps = useMemo(() => activeView?.steps ?? [], [activeView])
   const deferredDagWorkflow = useDeferredValue(activeView?.workflow ?? null)
@@ -176,7 +206,7 @@ export default function WorkflowEditorPage({
           const emptyHistory: HistoryStack = { past: [], future: [] }
           historyRef.current = emptyHistory
           setHistory(emptyHistory)
-          const parsed = inspectWorkflowYaml(res.text)
+          const parsed = inspectWorkflowYamlCached(res.text)
           if (parsed.view) {
             setFallbackView(parsed.view)
             setSelectedStepId(parsed.view.steps[0]?.id ?? '')
@@ -221,7 +251,7 @@ export default function WorkflowEditorPage({
   const isCommunity = entry?.origin?.kind === 'community'
 
   const syncParsedSelection = useCallback((nextText: string, nextSelectedStepId?: string) => {
-    const parsed = inspectWorkflowYaml(nextText)
+    const parsed = inspectWorkflowYamlCached(nextText)
     if (parsed.view) {
       setFallbackView(parsed.view)
       if (nextSelectedStepId !== undefined) {
@@ -424,18 +454,28 @@ export default function WorkflowEditorPage({
   )
 
   const addStep = useCallback(
-    (by: 'agent' | 'you') => {
+    (mode: StepMode) => {
       const current = yamlRef.current
       const { yaml: next, stepId } = addWorkflowStep(current, {
         afterStepId: selectedStep?.id ?? null,
-        by,
-        name: by === 'you' ? t('editor.addHuman') : `${t('editor.addStep')} ${steps.length + 1}`,
-        hint: by === 'you' ? '' : t('editor.hintPresetBalanced'),
+        mode,
+        name:
+          mode === 'input' ? t('editor.addHuman') : `${t('editor.addStep')} ${steps.length + 1}`,
+        hint: mode === 'input' ? '' : t('editor.hintPresetBalanced'),
       })
       if (next !== current && stepId) applyYaml(next, stepId)
     },
     [selectedStep, steps.length, applyYaml, t],
   )
+
+  const handleUpgradeToV2 = useCallback(() => {
+    const current = yamlRef.current
+    const upgraded = upgradeWorkflowYamlToV2(current)
+    if (upgraded !== current) {
+      applyYaml(upgraded)
+      toast(t('editor.upgradedToV2Toast'), undefined, { tone: 'success' })
+    }
+  }, [applyYaml, t])
 
   const handleAddParallelSplit = useCallback(() => {
     const anchor = selectedStep?.id ?? steps[0]?.id
@@ -499,17 +539,19 @@ export default function WorkflowEditorPage({
       target = await saveAndApprove()
     }
     if (!target) return
-    const project = activeProjects(projects).find((p) => !p.missing) ?? null
-    if (project) {
-      chooseWorkflowSelection(project.path, { kind: 'library', workflowId: target.id })
+    const runTarget = resolveWorkflowRunNowTarget(projects, hostId)
+    if (runTarget.projectPath) {
+      chooseWorkflowSelection(runTarget.projectPath, { kind: 'library', workflowId: target.id })
     }
-    openNewSession(project?.path ?? null, null)
+    openNewSession(runTarget.projectPath, null, false, runTarget.hostId)
   }
 
-  const dispatchAiRewrite = (instruction: string) => {
+  // In-place AI workflow update: calls `workflows.plan` and applies the resulting YAML directly
+  // into the editor history stack so users never get bounced to a plain chat session.
+  const requestAiRewrite = async (instruction: string) => {
     const text = instruction.trim()
-    if (!text) return
-    const project = activeProjects(projects).find((p) => !p.missing) ?? null
+    if (!text || aiPlanning) return
+    const projectPath = resolveWorkflowAiPlanProjectPath(projects, hostId)
     const agentsState = agentsOn(useAgentsStore.getState(), hostId)
     const available = usableAgents(agentsState.order, agentsState.byId).filter((a) => !a.disabled)
     const pickedAgent =
@@ -518,29 +560,39 @@ export default function WorkflowEditorPage({
       toast(t('editor.noAgentForAi'), undefined, { tone: 'warning' })
       return
     }
-    const prompt = t('editor.aiRewritePrompt', { instruction: text, yaml: yamlRef.current })
-    setAiPrompt('')
-    void startNewSession(
-      pickedAgent,
-      project?.path ?? null,
-      [{ type: 'text', text: prompt }],
-      null,
-      null,
-      null,
-      null,
-      hostId,
-    )
-  }
-
-  // 若存在未保存修改，先弹出保护确认框，绝不静默跳离丢弃改动。
-  const requestAiRewrite = (instruction: string) => {
-    const text = instruction.trim()
-    if (!text) return
-    if (dirty) {
-      setPendingAiInstruction(text)
-      return
+    const planId = `wfedit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    const requestRef = { planId, hostId, loadKey }
+    aiPlanRef.current = requestRef
+    setAiPlanning(true)
+    try {
+      const res = await hostAt(hostId, 'workflows.plan', {
+        planId,
+        prompt: text,
+        currentYaml: yamlRef.current,
+        language: i18n.language,
+        ...(projectPath ? { projectPath } : {}),
+        agentId: pickedAgent,
+      })
+      if (aiPlanRef.current !== requestRef) return
+      const outcome = resolveWorkflowAiRewrite(res)
+      if (!outcome.ok) {
+        toast(outcome.message ?? t('session:newSession.workflow.unreadableHint'), undefined, {
+          tone: 'warning',
+        })
+        return
+      }
+      applyYaml(outcome.yaml)
+      setAiPrompt('')
+      toast(outcome.summary || t('editor.aiUpdatedToast'), undefined, { tone: 'success' })
+    } catch (error) {
+      if (aiPlanRef.current !== requestRef) return
+      toast(errorMessage(error), undefined, { tone: 'warning' })
+    } finally {
+      if (aiPlanRef.current === requestRef) {
+        aiPlanRef.current = null
+        setAiPlanning(false)
+      }
     }
-    dispatchAiRewrite(text)
   }
 
   const copyYaml = useCallback(() => {
@@ -813,88 +865,53 @@ export default function WorkflowEditorPage({
         </ResizablePanelGroup>
       )}
 
-      {/* 底部单行紧凑 AI 改写条（原 92px 双行压缩为单行，释放垂直空间） */}
+      {/* 底部单行紧凑 AI 原地改写条 */}
       <div className="@container/ai-bar border-t border-(--border-subtle) bg-app px-3 py-2">
         <div className="flex h-8 items-center gap-2 rounded-xl bg-subtle px-2.5 focus-within:bg-surface focus-within:ring-[1.5px] focus-within:ring-[color-mix(in_srgb,var(--agent-violet)_42%,transparent)]">
           <Glyph icon={SparklesIcon} size={14} className="shrink-0 text-(--agent-violet)" />
           <input
             type="text"
             value={aiPrompt}
-            placeholder={t('editor.aiPlaceholder')}
+            disabled={aiPlanning}
+            placeholder={aiPlanning ? t('editor.aiUpdating') : t('editor.aiPlaceholder')}
             onChange={(e) => setAiPrompt(e.target.value)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return
-              if (e.key === 'Enter' && aiPrompt.trim()) {
+              if (e.key === 'Enter' && aiPrompt.trim() && !aiPlanning) {
                 e.preventDefault()
-                requestAiRewrite(aiPrompt)
+                void requestAiRewrite(aiPrompt)
               }
             }}
-            className="min-w-0 flex-1 bg-transparent text-meta text-primary outline-none placeholder:text-tertiary"
+            className="min-w-0 flex-1 bg-transparent text-meta text-primary outline-none placeholder:text-tertiary disabled:opacity-60"
           />
           <div className="hidden shrink-0 items-center gap-1 @min-[34rem]/ai-bar:flex">
             <button
               type="button"
-              onClick={() => requestAiRewrite(t('editor.aiPresetReview'))}
-              className="h-5.5 rounded-full bg-surface px-2 text-[11px] font-medium text-secondary shadow-(--thread-card-shadow) transition-colors hover:bg-[color-mix(in_srgb,var(--agent-violet)_12%,transparent)] hover:text-(--agent-violet)"
+              disabled={aiPlanning}
+              onClick={() => void requestAiRewrite(t('editor.aiPresetReview'))}
+              className="h-5.5 rounded-full bg-surface px-2 text-[11px] font-medium text-secondary shadow-(--thread-card-shadow) transition-colors hover:bg-[color-mix(in_srgb,var(--agent-violet)_12%,transparent)] hover:text-(--agent-violet) disabled:opacity-50"
             >
               {t('editor.aiPresetReviewShort')}
             </button>
             <button
               type="button"
-              onClick={() => requestAiRewrite(t('editor.aiPresetCross'))}
-              className="h-5.5 rounded-full bg-surface px-2 text-[11px] font-medium text-secondary shadow-(--thread-card-shadow) transition-colors hover:bg-[color-mix(in_srgb,var(--agent-violet)_12%,transparent)] hover:text-(--agent-violet)"
+              disabled={aiPlanning}
+              onClick={() => void requestAiRewrite(t('editor.aiPresetCross'))}
+              className="h-5.5 rounded-full bg-surface px-2 text-[11px] font-medium text-secondary shadow-(--thread-card-shadow) transition-colors hover:bg-[color-mix(in_srgb,var(--agent-violet)_12%,transparent)] hover:text-(--agent-violet) disabled:opacity-50"
             >
               {t('editor.aiPresetCrossShort')}
             </button>
           </div>
-          <Button size="xs" disabled={!aiPrompt.trim()} onClick={() => requestAiRewrite(aiPrompt)}>
+          <Button
+            size="xs"
+            disabled={!aiPrompt.trim() || aiPlanning}
+            onClick={() => void requestAiRewrite(aiPrompt)}
+          >
             <Glyph icon={ArrowUp02Icon} size={11} />
-            <span>{t('editor.aiSendShort')}</span>
+            <span>{aiPlanning ? t('editor.aiUpdating') : t('editor.aiSendShort')}</span>
           </Button>
         </div>
       </div>
-
-      {/* AI 改写前未保存改动保护弹窗 */}
-      <AlertDialog
-        open={pendingAiInstruction !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingAiInstruction(null)
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('editor.aiUnsavedTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>{t('editor.aiUnsavedDesc')}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common:actions.cancel', 'Cancel')}</AlertDialogCancel>
-            <Button
-              size="dialog"
-              variant="outline"
-              onClick={() => {
-                const instruction = pendingAiInstruction
-                setPendingAiInstruction(null)
-                if (instruction) dispatchAiRewrite(instruction)
-              }}
-            >
-              {t('editor.aiProceedWithoutSave')}
-            </Button>
-            <AlertDialogAction
-              disabled={saving || !!inspection.syntaxError}
-              onClick={() => {
-                const instruction = pendingAiInstruction
-                setPendingAiInstruction(null)
-                if (!instruction) return
-                void saveAndApprove(false).then((saved) => {
-                  if (saved) dispatchAiRewrite(instruction)
-                })
-              }}
-            >
-              {t('editor.aiSaveAndProceed')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   )
 
@@ -905,7 +922,9 @@ export default function WorkflowEditorPage({
       step={selectedStep}
       allSteps={steps}
       workflow={activeView?.workflow ?? null}
+      workflowFormat={activeView?.format ?? null}
       workflowName={activeView?.name ?? ''}
+      workflowShortName={activeView?.shortName ?? ''}
       workflowDescription={activeView?.description ?? ''}
       workflowWhen={activeView?.when ?? ''}
       globalSendBackLimit={sendBackLimit}
@@ -922,6 +941,7 @@ export default function WorkflowEditorPage({
       disabled={!!inspection.syntaxError}
       onPatchStep={updateSelectedStep}
       onPatchMeta={updateMeta}
+      onUpgradeToV2={handleUpgradeToV2}
       onSaveAsCopy={() => void saveAndApprove(true)}
       onCopyYaml={copyYaml}
       onClose={() => {

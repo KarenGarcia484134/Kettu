@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { utils as sshUtils } from 'ssh2'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccountStatus } from '@shared/account'
 import type { AgentStatus, HostEvent, Project, SessionSummary } from '@shared/agent-host'
@@ -27,6 +28,7 @@ import type { HostConfigSyncBridge } from '@shared/config-sync-bridge'
 import type { CommunityListing } from '@shared/market-community'
 import type { MarketListing } from '@shared/market-publish'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
+import type { HostRelayRoute } from '@shared/remote/hosts'
 import { applyListEdit, DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { BUILTIN_THEME_ID, parseThemeFile, THEME_FORMAT, type Theme } from '@shared/themes'
 import { BotManager, type BotSessionBridge } from '../../agent-host/bots/manager'
@@ -58,6 +60,7 @@ import { readPluginThemes, readThemeFolder, readThemeSources, ThemeStore } from 
 import { SyncBackendError } from './cloud-backend'
 import { InMemorySyncKeyStore } from './crypto'
 import { DesktopLocalSyncAdapter } from './local-adapter'
+import { ConfigSyncManager } from './manager'
 import { ConfigSyncService } from './service'
 
 const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
@@ -426,6 +429,7 @@ const PRO_ACCOUNT: AccountStatus = {
 async function createDesktopDevice(params: {
   deviceId: string
   deviceName: string
+  hostId?: string
   vault: FakeSyncVaultServer
   marketPackages: Record<string, MarketPackageSpec>
   projects?: Project[]
@@ -722,6 +726,7 @@ async function createDesktopDevice(params: {
     userDataPath,
     getDeviceId: () => params.deviceId,
     getDeviceName: () => params.deviceName,
+    ...(params.hostId ? { getHostId: () => params.hostId! } : {}),
     getAccountStatus: () => PRO_ACCOUNT,
     isCloudEnabled: () => true,
     getAccessToken: async () => 'fake-access-token',
@@ -927,13 +932,14 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
         },
       })
 
-      // 3) A 机创建带渠道绑定与主机归属的 Bot
+      // 3) Device A creates a replica Bot with channel bindings and host grants for template sync verification
       const botA = await devA.bots.create({
         name: '架构师 Bot',
         handle: 'architect',
         agentId: 'claude-code',
         description: '负责方案评审',
         roleMarkdown: '# 架构师\n严审边界与性能。',
+        syncMode: 'replica',
       })
       await devA.bots.update(botA.id, {
         channels: {
@@ -1314,6 +1320,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
         handle: 'rb-bot',
         agentId: 'claude-code',
         roleMarkdown: '# V1',
+        syncMode: 'replica',
       })
       const routineA = await devA.routines.create({
         name: 'Routine V1',
@@ -1370,6 +1377,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
         handle: 'added-bot',
         agentId: 'claude-code',
         roleMarkdown: '# Added',
+        syncMode: 'replica',
       })
       const addedRoutineA = await devA.routines.create({
         name: 'Added Routine',
@@ -1558,6 +1566,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 全部 11 域端到端测�
         handle: 'wait-bot',
         agentId: 'claude-code',
         roleMarkdown: '# Wait',
+        syncMode: 'replica',
       })
 
       const { recovery } = await devA.service.enableFresh()
@@ -2421,7 +2430,7 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     // 3. 验证 host_alias 在 hosts-network 域的读取、应用与删除
     const hostAliasesState = new Map<
       string,
-      { displayName?: string | null; relayRoute?: 'auto' | 'official' | 'own' }
+      { displayName?: string | null; relayRoute?: HostRelayRoute }
     >([['host-gpu-1', { displayName: 'GPU Box', relayRoute: 'own' }]])
 
     const adapter = new DesktopLocalSyncAdapter({
@@ -2741,6 +2750,899 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     } finally {
       serviceA.stop()
       serviceB.stop()
+    }
+  })
+
+  it('defers unmapped project memories and metadata on first sync instead of tombstoning cloud data, and applies them once registered (#5964)', async () => {
+    const vault = new FakeSyncVaultServer()
+    const keyStore = new InMemorySyncKeyStore()
+    const accountId = 'acct-5964'
+    await keyStore.saveKey(accountId, new Uint8Array(32).fill(19))
+
+    interface TestProject {
+      path: string
+      name: string
+      scripts?: Array<{ id: string; name: string; command: string }>
+      pinnedAt?: number | null
+      groupId?: string
+      archivedAt?: number
+    }
+    interface StoredMemory {
+      id: string
+      title: string
+      description: string
+      body: string
+      source: { agentId: null; sessionId: null }
+      updatedAt: number
+    }
+
+    const makeHostDevice = async (
+      name: string,
+      projects: TestProject[],
+      memories = new Map<string, Map<string, StoredMemory>>(),
+    ) => {
+      const bridge = new AgentHostSyncBridge({
+        plugins: {
+          listForSync: async () => [],
+          syncUpsert: async () => ({ status: 'updated' }),
+          syncRemove: async () => ({ removed: false }),
+        },
+        marketSkills: {
+          exportCustomSkillsForSync: async () => [],
+          syncUpsertCustomSkill: async () => {
+            throw new Error('unused')
+          },
+          syncDeleteCustomSkill: async () => false,
+          sync: async () => {},
+        },
+        bots: {
+          exportPersonasForSync: async () => [],
+          syncUpsertPersona: async () => ({ status: 'updated' }),
+          syncDeletePersona: async () => false,
+        },
+        routines: {
+          listRawForSync: async () => [],
+          syncUpsertTemplate: async () => ({ status: 'updated' }),
+          syncDeleteTemplate: async () => false,
+        },
+        providers: {
+          list: () => [],
+          syncUpsertStructure: async () => ({ status: 'updated' }),
+          syncRemoveStructure: async () => false,
+        },
+        listProjects: () => projects,
+        listProjectGroups: () => [{ id: 'g-tools', name: 'Tools', order: 0 }],
+        memory: {
+          list: async (scope) => {
+            const key = scope.layer === 'project' ? scope.project : scope.layer
+            return [...(memories.get(key) ?? new Map()).values()]
+          },
+          syncUpsert: async (scope, entry) => {
+            const key = scope.layer === 'project' ? scope.project : scope.layer
+            let bucket = memories.get(key)
+            if (!bucket) {
+              bucket = new Map()
+              memories.set(key, bucket)
+            }
+            bucket.set(entry.id, structuredClone(entry) as StoredMemory)
+          },
+          syncDelete: async (scope, id) => {
+            const key = scope.layer === 'project' ? scope.project : scope.layer
+            memories.get(key)?.delete(id)
+          },
+        },
+        applyProjectMeta: async (projectPath, patch) => {
+          const target = projects.find((p) => p.path === projectPath)
+          if (!target) return
+          if (patch.name) target.name = patch.name
+          if (patch.scripts !== undefined) target.scripts = structuredClone(patch.scripts)
+          if (patch.pinnedAt !== undefined) target.pinnedAt = patch.pinnedAt
+          if (patch.groupName !== undefined) {
+            target.groupId = patch.groupName === null ? undefined : 'g-tools'
+          }
+        },
+      })
+
+      const deviceDir = path.join(root, name)
+      await mkdir(deviceDir, { recursive: true })
+      const settings = await SettingsStore.load(deviceDir)
+      const adapter = new DesktopLocalSyncAdapter({
+        userDataPath: deviceDir,
+        settings,
+        agentHost: bridge,
+      })
+      const manager = new ConfigSyncManager({
+        accountId,
+        deviceId: name,
+        dataDir: path.join(deviceDir, 'sync'),
+        keyStore,
+        backend: vault,
+        adapter,
+        enabledDomains: ['memory', 'tasks-board'],
+        requireExecutableGate: false,
+      })
+      return { manager, projects, memories }
+    }
+
+    const projectA: TestProject = {
+      path: '/fixture/alpha',
+      name: 'Alpha',
+      scripts: [{ id: 'test', name: 'Test', command: 'pnpm test' }],
+      pinnedAt: 1234,
+      groupId: 'g-tools',
+    }
+    const memoriesA = new Map<string, Map<string, StoredMemory>>([
+      [
+        projectA.path,
+        new Map([
+          [
+            'm-one',
+            {
+              id: 'm-one',
+              title: 'Project note',
+              description: 'Fixture',
+              body: 'Saved project detail',
+              source: { agentId: null, sessionId: null },
+              updatedAt: 1000,
+            },
+          ],
+        ]),
+      ],
+    ])
+
+    const devA = await makeHostDevice('device-a', [projectA], memoriesA)
+    const devB = await makeHostDevice('device-b', [])
+
+    // 1. Device A publishes Alpha's project memory and project metadata.
+    const pushA = await devA.manager.sync()
+    expect(pushA.status).toBe('ok')
+    expect(pushA.pushed).toBe(2)
+    expect(pushA.deleted).toBe(0)
+
+    const cloudItems = () =>
+      [...vault.store.values()].filter(
+        (item) => item.domain === 'memory' || item.domain === 'tasks-board',
+      )
+    expect(cloudItems()).toHaveLength(2)
+    expect(cloudItems().every((item) => !item.deleted)).toBe(true)
+
+    // 2. Device B has no local projects yet; first sync must defer unmapped items and upload zero tombstones.
+    const firstSyncB = await devB.manager.sync()
+    expect(firstSyncB.status).toBe('ok')
+    expect(firstSyncB.pulled).toBe(2)
+    expect(firstSyncB.pushed).toBe(0)
+    expect(firstSyncB.deleted).toBe(0)
+    expect(cloudItems().every((item) => !item.deleted)).toBe(true)
+
+    // 3. Subsequent sync on Device B while Alpha is still absent must neither tombstone nor spam backups.
+    const secondSyncB = await devB.manager.sync()
+    expect(secondSyncB.status).toBe('ok')
+    expect(secondSyncB.deleted).toBe(0)
+    expect(secondSyncB.pushed).toBe(0)
+    expect(secondSyncB.backupCreated).toBeNull()
+    expect(cloudItems().every((item) => !item.deleted)).toBe(true)
+
+    // 4. Device A syncs again: both cloud entries and Device A's local project memory stay intact.
+    const resyncA = await devA.manager.sync()
+    expect(resyncA.status).toBe('ok')
+    expect(resyncA.deleted).toBe(0)
+    expect(memoriesA.get(projectA.path)?.get('m-one')?.body).toBe('Saved project detail')
+    expect(cloudItems().every((item) => !item.deleted)).toBe(true)
+
+    // 5. Device B registers project Alpha later; next sync applies deferred memory and metadata cleanly.
+    const projectB: TestProject = {
+      path: '/other-host/alpha',
+      name: 'Alpha',
+      scripts: [],
+      pinnedAt: null,
+    }
+    devB.projects.push(projectB)
+
+    const bindSyncB = await devB.manager.sync()
+    expect(bindSyncB.status).toBe('ok')
+    expect(bindSyncB.deleted).toBe(0)
+    expect(bindSyncB.pushed).toBe(0)
+    expect(devB.memories.get(projectB.path)?.get('m-one')?.body).toBe('Saved project detail')
+    expect(projectB.scripts).toEqual([{ id: 'test', name: 'Test', command: 'pnpm test' }])
+    expect(projectB.pinnedAt).toBe(1234)
+    expect(projectB.groupId).toBe('g-tools')
+
+    // 6. Device A re-syncs and still retains its memory and rich project metadata.
+    const finalSyncA = await devA.manager.sync()
+    expect(finalSyncA.status).toBe('ok')
+    expect(finalSyncA.deleted).toBe(0)
+    expect(memoriesA.get(projectA.path)?.get('m-one')?.body).toBe('Saved project detail')
+    expect(projectA.scripts).toEqual([{ id: 'test', name: 'Test', command: 'pnpm test' }])
+  })
+})
+
+describe('Single-host cross-device Bot sync (#6194)', () => {
+  it('backs up single-host Bots and memory without cloning duplicates onto paired devices, supports offline takeover, and prevents split-brain on reconnect', async () => {
+    const vault = new FakeSyncVaultServer()
+    const packages = makeStandardPackages()
+    const devA = await createDesktopDevice({
+      deviceId: 'sh-dev-a',
+      deviceName: 'Mac Studio',
+      hostId: 'host-mac-studio',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+    const devB = await createDesktopDevice({
+      deviceId: 'sh-dev-b',
+      deviceName: 'MacBook Pro',
+      hostId: 'host-macbook-pro',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+
+    try {
+      await devA.service.setDomainEnabled('botPersonas', true)
+      await devB.service.setDomainEnabled('botPersonas', true)
+
+      // 1. Device A creates a default single-host Bot managing both computers and saves a Bot memory.
+      const botA = await devA.bots.create({
+        name: 'Ops Coordinator',
+        handle: 'ops',
+        agentId: 'claude-code',
+        description: 'Manages both Macs',
+        roleMarkdown: '# Ops Coordinator\nCoordinate tasks across both Macs.',
+      })
+      await devA.bots.update(botA.id, {
+        grants: [
+          { kind: 'computer', hostId: null, hostName: 'Mac Studio', level: 'commands' },
+          {
+            kind: 'computer',
+            hostId: 'host-macbook-pro',
+            hostName: 'MacBook Pro',
+            level: 'commands',
+          },
+        ],
+      })
+      await devA.memory!.syncUpsert(
+        { layer: 'bot', botId: botA.id },
+        {
+          id: 'deploy-rule',
+          title: 'Deploy rule',
+          description: 'Always run tests before deploy',
+          body: 'Run remote CI checks before deploying.',
+          source: { agentId: null, sessionId: null },
+          updatedAt: Date.now(),
+        },
+      )
+
+      const { recovery } = await devA.service.enableFresh()
+
+      // 2. Device B restores from the same vault: must NOT clone a duplicate local Bot or write orphan Bot memory.
+      const stateB1 = await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
+      expect(await getBotOrNull(devB.bots, botA.id)).toBeNull()
+      expect(await devB.memory!.list({ layer: 'bot', botId: botA.id })).toHaveLength(0)
+      expect(stateB1.remoteBotBackups?.map((b) => b.id)).toEqual([botA.id])
+      expect(stateB1.remoteBotBackups?.[0]?.homeHostId).toBe('host-mac-studio')
+      expect(stateB1.remoteBotBackups?.[0]?.homeHostName).toBe('Mac Studio')
+
+      // 3. Subsequent sync on Device B must NOT emit delete tombstones for Device A's Bot or memory.
+      await devB.service.syncNow()
+      expect(await getBotOrNull(devB.bots, botA.id)).toBeNull()
+      const botWireKey = `optional\0${encodeSyncItemId(`bot-persona:${botA.id}`)}`
+      expect(vault.store.get(botWireKey)?.deleted).toBe(false)
+      const botMemKeys = [...vault.store.keys()].filter(
+        (k) => k.startsWith('memory\0') && k.includes('bot'),
+      )
+      expect(botMemKeys.length).toBeGreaterThan(0)
+      expect(botMemKeys.every((k) => vault.store.get(k)?.deleted === false)).toBe(true)
+
+      // 4. Device A goes offline; Device B explicitly takes over the Bot locally.
+      const takeoverRes = await devB.service.takeoverBot(botA.id)
+      expect(takeoverRes.botId).toBe(botA.id)
+      const takenBotB = await getBotOrNull(devB.bots, botA.id)
+      expect(takenBotB?.name).toBe('Ops Coordinator')
+      expect(takenBotB?.roleMarkdown).toBe('# Ops Coordinator\nCoordinate tasks across both Macs.')
+      expect(takenBotB?.paused).toBe(false)
+      expect(takenBotB?.relocatedTo).toBeUndefined()
+      expect(takenBotB?.homeClaimedAt).toBeGreaterThan(0)
+      // All deferred Bot memory entries are restored immediately upon takeover.
+      const restoredMemB = await devB.memory!.list({ layer: 'bot', botId: botA.id })
+      expect(restoredMemB).toHaveLength(1)
+      expect(restoredMemB[0]?.title).toBe('Deploy rule')
+      expect(takeoverRes.state.remoteBotBackups?.some((b) => b.id === botA.id)).toBe(false)
+
+      // 5. Device A reconnects and syncs: its former copy is automatically paused & marked relocated,
+      //    and further syncs from Device A never overwrite or tombstone Device B's taken-over Bot.
+      await devA.service.syncNow()
+      const formerBotA = await getBotOrNull(devA.bots, botA.id)
+      expect(formerBotA?.paused).toBe(true)
+      expect(formerBotA?.relocatedTo?.hostId).toBe('host-macbook-pro')
+      expect(formerBotA?.relocatedTo?.hostName).toBe('MacBook Pro')
+
+      await devA.service.syncNow()
+      expect(vault.store.get(botWireKey)?.deleted).toBe(false)
+      await devB.service.syncNow()
+      const activeBotB = await getBotOrNull(devB.bots, botA.id)
+      expect(activeBotB?.paused).toBe(false)
+      expect(activeBotB?.relocatedTo).toBeUndefined()
+    } finally {
+      await devA.dispose()
+      await devB.dispose()
+    }
+  })
+
+  it('respects botPersonasBackupOnly for replica Bots until turned off', async () => {
+    const vault = new FakeSyncVaultServer()
+    const packages = makeStandardPackages()
+    const devA = await createDesktopDevice({
+      deviceId: 'bo-dev-a',
+      deviceName: 'Mac A',
+      hostId: 'host-bo-a',
+      vault,
+      marketPackages: packages,
+    })
+    const devB = await createDesktopDevice({
+      deviceId: 'bo-dev-b',
+      deviceName: 'Mac B',
+      hostId: 'host-bo-b',
+      vault,
+      marketPackages: packages,
+    })
+
+    try {
+      await devA.service.setDomainEnabled('botPersonas', true)
+      await devB.service.setDomainEnabled('botPersonas', true)
+      await devB.service.setBotPersonasBackupOnly(true)
+
+      const replicaBot = await devA.bots.create({
+        name: 'Template Bot',
+        handle: 'tpl-bot',
+        agentId: 'claude-code',
+        roleMarkdown: '# Template',
+        syncMode: 'replica',
+      })
+      const { recovery } = await devA.service.enableFresh()
+
+      // Backup-only mode defers even replica Bots without cloning locally.
+      const stateB = await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
+      expect(await getBotOrNull(devB.bots, replicaBot.id)).toBeNull()
+      expect(stateB.botPersonasBackupOnly).toBe(true)
+      expect(stateB.remoteBotBackups?.map((b) => b.id)).toEqual([replicaBot.id])
+
+      // Turning backup-only off instantiates the replica Bot on the next sync.
+      const afterOff = await devB.service.setBotPersonasBackupOnly(false)
+      expect(afterOff.botPersonasBackupOnly).toBe(false)
+      expect((await getBotOrNull(devB.bots, replicaBot.id))?.name).toBe('Template Bot')
+      expect(afterOff.remoteBotBackups?.some((b) => b.id === replicaBot.id)).toBe(false)
+    } finally {
+      await devA.dispose()
+      await devB.dispose()
+    }
+  })
+
+  it('syncs memory.providers under settings while syncing memory entries only for builtin-routed layers', async () => {
+    const vault = new FakeSyncVaultServer()
+    const packages = makeStandardPackages()
+    const devA = await createDesktopDevice({
+      deviceId: 'mp-dev-a',
+      deviceName: 'Mac A',
+      hostId: 'host-mp-a',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+    const devB = await createDesktopDevice({
+      deviceId: 'mp-dev-b',
+      deviceName: 'Mac B',
+      hostId: 'host-mp-b',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+
+    try {
+      const extBackend = 'plugin:p0123456789ab:mem0' as const
+      await devA.memory!.save(
+        { layer: 'global' },
+        null,
+        {
+          title: 'Local Global',
+          description: 'hidden when external',
+          body: 'Should not sync when global is external.',
+        },
+        { agentId: null, sessionId: null },
+      )
+      await devA.memory!.syncApplyProviders({
+        defaultBackend: 'builtin',
+        layerOverrides: { global: extBackend },
+      })
+
+      const { recovery } = await devA.service.enableFresh()
+      await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
+
+      // Device B receives the synced memory.providers routing config under `settings`.
+      expect(devB.memory!.providersConfig()).toEqual({
+        defaultBackend: 'builtin',
+        layerOverrides: { global: extBackend },
+      })
+      // Global memories were NOT pushed into the `memory` E2EE vault while global was externally routed.
+      const globalVaultKeys = [...vault.store.keys()].filter(
+        (k) => k.startsWith('memory\0') && k.includes('global'),
+      )
+      expect(globalVaultKeys).toEqual([])
+    } finally {
+      await devA.dispose()
+      await devB.dispose()
+    }
+  })
+
+  it('syncs SSH managed credentials, secrets, and bookmark credentialId/signIn bindings across devices while excluding local key_file/ssh_agent', async () => {
+    const generateValidEd25519Pem = (): string => {
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const pair = sshUtils.generateKeyPairSync('ed25519')
+        const parsed = sshUtils.parseKey(pair.private)
+        if (!(parsed instanceof Error) && !Array.isArray(parsed)) return pair.private
+      }
+      throw new Error('Failed to generate test Ed25519 key')
+    }
+
+    const vault = new FakeSyncVaultServer()
+    const packages = makeStandardPackages()
+    const devA = await createDesktopDevice({
+      deviceId: 'ssh-dev-a',
+      deviceName: 'Mac A',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+    const devB = await createDesktopDevice({
+      deviceId: 'ssh-dev-b',
+      deviceName: 'Mac B',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+
+    try {
+      const keyPem = generateValidEd25519Pem()
+      const localKeyPath = path.join(devA.userDataPath, 'local_id_ed25519')
+      await writeFile(localKeyPath, keyPem, { mode: 0o600 })
+
+      const managedKey = await devA.sshVault.upsertCredential({
+        name: 'Prod Deploy Key',
+        authType: 'managed_key',
+        privateKey: keyPem,
+      })
+      const managedPass = await devA.sshVault.upsertCredential({
+        name: 'Staging Password',
+        authType: 'managed_password',
+        password: 'super-secret-staging-pw',
+      })
+      const localKeyFile = await devA.sshVault.upsertCredential({
+        name: 'Local Key File',
+        authType: 'key_file',
+        keyFilePath: localKeyPath,
+      })
+      const localAgent = await devA.sshVault.upsertCredential({
+        name: 'Local Agent',
+        authType: 'ssh_agent',
+        agentProvider: 'custom',
+        agentSocketPath: '/tmp/alice-local-ssh-agent.sock',
+      })
+
+      const srvManagedKey = await devA.sshVault.upsertServer({
+        alias: 'prod-key',
+        host: '10.10.0.1',
+        port: 22,
+        username: 'deploy',
+        groups: ['prod'],
+        tier: 'production',
+        note: 'uses managed key',
+        signIn: 'credential',
+        credentialId: managedKey.id,
+      })
+      const srvManagedPass = await devA.sshVault.upsertServer({
+        alias: 'staging-pass',
+        host: '10.10.0.2',
+        port: 2222,
+        username: 'ops',
+        groups: ['staging'],
+        tier: 'standard',
+        note: 'uses managed password',
+        signIn: 'credential',
+        credentialId: managedPass.id,
+      })
+      const srvLocalKeyFile = await devA.sshVault.upsertServer({
+        alias: 'local-file-box',
+        host: '10.10.0.3',
+        port: 22,
+        username: 'alice',
+        groups: [],
+        tier: 'standard',
+        note: 'uses local key file',
+        signIn: 'credential',
+        credentialId: localKeyFile.id,
+      })
+      const srvSshConfig = await devA.sshVault.upsertServer({
+        alias: 'cfg-box',
+        host: '10.10.0.4',
+        port: 22,
+        username: 'ubuntu',
+        groups: [],
+        tier: 'standard',
+        note: 'system ssh config',
+        signIn: 'ssh_config',
+        source: 'ssh_config',
+        configFile: '/Users/alice/.ssh/config',
+      })
+
+      const { recovery } = await devA.service.enableFresh()
+
+      // Non-portable local paths and credentials must never be exported to the vault.
+      expect(
+        vault.store.has(`hosts-network\0${encodeSyncItemId(`ssh-credential:${managedKey.id}`)}`),
+      ).toBe(true)
+      expect(
+        vault.store.has(`hosts-network\0${encodeSyncItemId(`ssh-credential:${managedPass.id}`)}`),
+      ).toBe(true)
+      expect(
+        vault.store.has(`hosts-network\0${encodeSyncItemId(`ssh-credential:${localKeyFile.id}`)}`),
+      ).toBe(false)
+      expect(
+        vault.store.has(`hosts-network\0${encodeSyncItemId(`ssh-credential:${localAgent.id}`)}`),
+      ).toBe(false)
+      const vaultDump = vault.allCiphertextUtf8()
+      expect(vaultDump).not.toContain('alice-local-ssh-agent.sock')
+      expect(vaultDump).not.toContain(localKeyPath)
+
+      // Device B restores and receives both managed credentials, secrets, and server bindings.
+      await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
+
+      const snapB = devB.sshVault.snapshot()
+      expect(snapB.credentials.map((c) => c.id).sort()).toEqual(
+        [managedKey.id, managedPass.id].sort(),
+      )
+      const syncedKeyB = snapB.credentials.find((c) => c.id === managedKey.id)
+      expect(syncedKeyB).toMatchObject({
+        id: managedKey.id,
+        name: 'Prod Deploy Key',
+        authType: 'managed_key',
+        keyAlgorithm: managedKey.keyAlgorithm,
+        keyFingerprint: managedKey.keyFingerprint,
+      })
+      expect(devB.sshSecrets.get(managedKey.id)?.privateKey).toBe(keyPem.trim())
+      expect(devB.sshSecrets.get(managedPass.id)?.password).toBe('super-secret-staging-pw')
+
+      const srvKeyB = snapB.servers.find((s) => s.id === srvManagedKey.id)
+      expect(srvKeyB?.signIn).toBe('credential')
+      expect(srvKeyB?.credentialId).toBe(managedKey.id)
+
+      const srvPassB = snapB.servers.find((s) => s.id === srvManagedPass.id)
+      expect(srvPassB?.signIn).toBe('credential')
+      expect(srvPassB?.credentialId).toBe(managedPass.id)
+
+      const srvLocalFileB = snapB.servers.find((s) => s.id === srvLocalKeyFile.id)
+      expect(srvLocalFileB?.signIn).toBe('credential')
+      expect(srvLocalFileB?.credentialId).toBeUndefined()
+
+      const srvConfigB = snapB.servers.find((s) => s.id === srvSshConfig.id)
+      expect(srvConfigB?.signIn).toBe('ssh_config')
+      expect(srvConfigB?.credentialId).toBeUndefined()
+      expect(srvConfigB?.configFile).toBeUndefined()
+
+      // Device B binds local-file-box to its own local ssh_agent credential; Device A edits the
+      // bookmark note, unbinds managedPass from staging-pass, and deletes managedKey.
+      const bobAgent = await devB.sshVault.upsertCredential({
+        name: 'Bob System Agent',
+        authType: 'ssh_agent',
+        agentProvider: 'system',
+      })
+      await devB.sshVault.upsertServer({
+        id: srvLocalKeyFile.id,
+        alias: srvLocalKeyFile.alias,
+        host: srvLocalKeyFile.host,
+        port: srvLocalKeyFile.port,
+        username: srvLocalKeyFile.username,
+        groups: srvLocalKeyFile.groups,
+        tier: srvLocalKeyFile.tier,
+        note: srvLocalKeyFile.note,
+        signIn: 'credential',
+        credentialId: bobAgent.id,
+      })
+
+      await devA.sshVault.upsertServer({
+        id: srvLocalKeyFile.id,
+        alias: srvLocalKeyFile.alias,
+        host: srvLocalKeyFile.host,
+        port: srvLocalKeyFile.port,
+        username: srvLocalKeyFile.username,
+        groups: srvLocalKeyFile.groups,
+        tier: srvLocalKeyFile.tier,
+        note: 'updated note from A',
+        signIn: 'credential',
+        credentialId: localKeyFile.id,
+      })
+      await devA.sshVault.upsertServer({
+        id: srvManagedPass.id,
+        alias: srvManagedPass.alias,
+        host: srvManagedPass.host,
+        port: srvManagedPass.port,
+        username: srvManagedPass.username,
+        groups: srvManagedPass.groups,
+        tier: srvManagedPass.tier,
+        note: srvManagedPass.note,
+        signIn: 'credential',
+        credentialId: null,
+      })
+      await devA.sshVault.deleteCredential(managedKey.id)
+
+      await devA.service.syncNow()
+      await devB.service.syncNow()
+
+      const snapBAfter = devB.sshVault.snapshot()
+      // Local-only ssh_agent binding on Device B survived remote bookmark note update.
+      const localFileAfter = snapBAfter.servers.find((s) => s.id === srvLocalKeyFile.id)
+      expect(localFileAfter?.note).toBe('updated note from A')
+      expect(localFileAfter?.credentialId).toBe(bobAgent.id)
+      // Unbinding managedPass on Device A propagated to Device B.
+      expect(
+        snapBAfter.servers.find((s) => s.id === srvManagedPass.id)?.credentialId,
+      ).toBeUndefined()
+      // Deleting managedKey on Device A removed its metadata, secret, and binding on Device B
+      // without touching Bob's local ssh_agent credential.
+      expect(snapBAfter.credentials.map((c) => c.id).sort()).toEqual(
+        [bobAgent.id, managedPass.id].sort(),
+      )
+      expect(devB.sshSecrets.get(managedKey.id)).toBeUndefined()
+      expect(
+        snapBAfter.servers.find((s) => s.id === srvManagedKey.id)?.credentialId,
+      ).toBeUndefined()
+
+      // Out-of-order arrival: bookmark referencing an unseen credential is saved unbound and
+      // marked deferred, then binds cleanly once the credential arrives.
+      const outOfOrderResult = await devB.adapter.applyRemoteChanges({
+        settings: {},
+        upserts: [
+          {
+            domain: 'hosts-network',
+            itemId: 'ssh-bookmark:srv-delayed',
+            value: {
+              kind: 'ssh_bookmark',
+              id: 'srv-delayed',
+              alias: 'delayed-box',
+              host: '10.10.0.99',
+              port: 22,
+              username: 'ops',
+              groups: [],
+              tier: 'standard',
+              note: 'arrived early',
+              signIn: 'credential',
+              credentialId: 'cred-delayed',
+            },
+          },
+        ],
+        deletes: [],
+      })
+      expect(outOfOrderResult.upserts).toContainEqual({
+        domain: 'hosts-network',
+        itemId: 'ssh-bookmark:srv-delayed',
+        status: 'deferred',
+        reason: 'missing_ssh_credential',
+      })
+      expect(
+        devB.sshVault.snapshot().servers.find((s) => s.id === 'srv-delayed')?.credentialId,
+      ).toBeUndefined()
+
+      const bindResult = await devB.adapter.applyRemoteChanges({
+        settings: {},
+        upserts: [
+          {
+            domain: 'hosts-network',
+            itemId: 'ssh-credential:cred-delayed',
+            value: {
+              kind: 'ssh_credential',
+              id: 'cred-delayed',
+              name: 'Delayed Password',
+              authType: 'managed_password',
+            },
+          },
+          {
+            domain: 'hosts-network',
+            itemId: 'ssh-bookmark:srv-delayed',
+            value: {
+              kind: 'ssh_bookmark',
+              id: 'srv-delayed',
+              alias: 'delayed-box',
+              host: '10.10.0.99',
+              port: 22,
+              username: 'ops',
+              groups: [],
+              tier: 'standard',
+              note: 'arrived early',
+              signIn: 'credential',
+              credentialId: 'cred-delayed',
+            },
+          },
+        ],
+        deletes: [],
+      })
+      expect(bindResult.upserts).toContainEqual({
+        domain: 'hosts-network',
+        itemId: 'ssh-bookmark:srv-delayed',
+        status: 'applied',
+      })
+      expect(
+        devB.sshVault.snapshot().servers.find((s) => s.id === 'srv-delayed')?.credentialId,
+      ).toBe('cred-delayed')
+    } finally {
+      await devA.dispose()
+      await devB.dispose()
+    }
+  })
+
+  it('clears relocatedTo and relocation pause when a taken-over single-host Bot switches to replica mode and resumes outbound sync (#6401)', async () => {
+    const vault = new FakeSyncVaultServer()
+    const packages = makeStandardPackages()
+    const devA = await createDesktopDevice({
+      deviceId: 'rep-dev-a',
+      deviceName: 'Mac A',
+      hostId: 'host-rep-a',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+    const devB = await createDesktopDevice({
+      deviceId: 'rep-dev-b',
+      deviceName: 'Mac B',
+      hostId: 'host-rep-b',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+
+    try {
+      await devA.service.setDomainEnabled('botPersonas', true)
+      await devB.service.setDomainEnabled('botPersonas', true)
+
+      // 1. Device A creates a default single_host Bot and syncs to vault.
+      const botA = await devA.bots.create({
+        name: 'Shared Bot',
+        handle: 'shared-bot',
+        agentId: 'claude-code',
+        description: 'Initially single host',
+        roleMarkdown: '# V1',
+      })
+      const { recovery } = await devA.service.enableFresh()
+
+      // 2. Device B restores and explicitly takes over the Bot, then Device A syncs and gets relocated.
+      await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
+      await devB.service.takeoverBot(botA.id)
+      await devA.service.syncNow()
+
+      const relocatedOnA = await getBotOrNull(devA.bots, botA.id)
+      expect(relocatedOnA?.paused).toBe(true)
+      expect(relocatedOnA?.relocatedTo?.hostId).toBe('host-rep-b')
+      expect(await devA.bots.exportPersonasForSync()).toEqual([])
+
+      // 3. Device B switches the Bot to replica mode and adds a Bot memory, then syncs.
+      await devB.bots.update(botA.id, { syncMode: 'replica', description: 'Now replica' })
+      await devB.memory!.syncUpsert(
+        { layer: 'bot', botId: botA.id },
+        {
+          id: 'replica-mem',
+          title: 'Replica memory',
+          description: 'Synced after switching to replica',
+          body: 'Should apply once Device A reactivates.',
+          source: { agentId: null, sessionId: null },
+          updatedAt: Date.now(),
+        },
+      )
+      await devB.service.syncNow()
+
+      // 4. Device A syncs: relocatedTo and relocation-induced pause are cleared immediately.
+      await devA.service.syncNow()
+      const reactivatedOnA = await getBotOrNull(devA.bots, botA.id)
+      expect(reactivatedOnA?.syncMode).toBe('replica')
+      expect(reactivatedOnA?.relocatedTo).toBeUndefined()
+      expect(reactivatedOnA?.paused).toBe(false)
+      expect(reactivatedOnA?.description).toBe('Now replica')
+      expect((await devA.bots.exportPersonasForSync()).map((p) => p.bot.id)).toEqual([botA.id])
+      expect((await devA.memory!.list({ layer: 'bot', botId: botA.id })).map((m) => m.id)).toEqual([
+        'replica-mem',
+      ])
+
+      // 5. Device A edits the Bot persona and ROLE.md -> exports and syncs cleanly back to Device B.
+      await devA.bots.update(botA.id, {
+        name: 'Shared Bot Edited on A',
+        roleMarkdown: '# Edited on Device A',
+      })
+      await devA.service.syncNow()
+      await devB.service.syncNow()
+
+      const updatedOnB = await getBotOrNull(devB.bots, botA.id)
+      expect(updatedOnB?.name).toBe('Shared Bot Edited on A')
+      expect(updatedOnB?.roleMarkdown).toBe('# Edited on Device A')
+    } finally {
+      await devA.dispose()
+      await devB.dispose()
+    }
+  })
+
+  it('blocks remote sync tombstones from wiping an active single-host Bot on its Home Host across adapter and BotManager (#6391)', async () => {
+    const vault = new FakeSyncVaultServer()
+    const packages = makeStandardPackages()
+    const devA = await createDesktopDevice({
+      deviceId: 'own-dev-a',
+      deviceName: 'Mac A',
+      hostId: 'host-own-a',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+    const devB = await createDesktopDevice({
+      deviceId: 'own-dev-b',
+      deviceName: 'Mac B',
+      hostId: 'host-own-b',
+      vault,
+      marketPackages: packages,
+      enableNewDomains: true,
+    })
+
+    try {
+      await devA.service.setDomainEnabled('botPersonas', true)
+      await devB.service.setDomainEnabled('botPersonas', true)
+
+      const botA = await devA.bots.create({
+        name: 'Home Single Bot',
+        handle: 'home-single',
+        agentId: 'claude-code',
+        roleMarkdown: '# Home only',
+      })
+      const { recovery } = await devA.service.enableFresh()
+      await devB.service.restoreWithRecoveryCode(recovery.recoveryCode)
+
+      // 1. Direct adapter applyRemoteChanges delete for an active local single_host Bot is deferred.
+      const directApply = await devA.adapter.applyRemoteChanges({
+        settings: {},
+        upserts: [],
+        deletes: [{ domain: 'optional', itemId: `bot-persona:${botA.id}` }],
+      })
+      expect(directApply.deletes).toContainEqual({
+        domain: 'optional',
+        itemId: `bot-persona:${botA.id}`,
+        status: 'deferred',
+        reason: 'single_host_local_owner',
+      })
+      expect(await getBotOrNull(devA.bots, botA.id)).not.toBeNull()
+
+      // 2. Direct BotManager.syncDeletePersona also refuses deleting an active single_host Bot.
+      expect(await devA.bots.syncDeletePersona(botA.id)).toBe(false)
+      expect(await getBotOrNull(devA.bots, botA.id)).not.toBeNull()
+
+      // 3. Even if a stale non-home tombstone exists in the cloud vault, Home Host sync keeps the
+      //    Bot intact and re-publishes it to heal the vault.
+      const wireId = encodeSyncItemId(`bot-persona:${botA.id}`)
+      await vault.delete({
+        domain: 'optional',
+        itemId: wireId,
+        vaultGeneration: vault.vaultGeneration,
+      })
+      expect(vault.store.get(`optional\0${wireId}`)?.deleted).toBe(true)
+
+      await devA.service.syncNow()
+      expect(await getBotOrNull(devA.bots, botA.id)).not.toBeNull()
+      expect(vault.store.get(`optional\0${wireId}`)?.deleted).toBe(false)
+
+      // 4. Once Device B takes over ownership, Device A's copy becomes relocated and deleting it on
+      //    the new Home Host (Device B) cleanly cleans up the relocated stub on Device A.
+      await devB.service.takeoverBot(botA.id)
+      await devA.service.syncNow()
+      expect((await getBotOrNull(devA.bots, botA.id))?.relocatedTo?.hostId).toBe('host-own-b')
+
+      await devB.bots.delete(botA.id, true)
+      await devB.service.syncNow()
+      await devA.service.syncNow()
+      expect(await getBotOrNull(devA.bots, botA.id)).toBeNull()
+    } finally {
+      await devA.dispose()
+      await devB.dispose()
     }
   })
 })

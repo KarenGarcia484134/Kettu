@@ -1,4 +1,5 @@
 import { memo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   Alert02Icon,
   AlertCircleIcon,
@@ -13,7 +14,8 @@ import {
   Layers01Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import type { RoutineRef } from '@shared/routines'
 import { parseGenUiActionNotice } from '@shared/genui'
 import { parseReplyRunNotice } from '@shared/terminal-agent'
@@ -22,6 +24,7 @@ import {
   isKettuDividerEvent,
   parseAgyInlineWarning,
   sessionReportFrom,
+  turnFailedNoticeState,
 } from '@shared/thread'
 import { Alert, AlertDescription, AlertTitle } from '@renderer/components/ui/alert'
 import {
@@ -36,6 +39,7 @@ import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { dayTime } from '@renderer/features/routines/model'
 import { PANEL } from './helpers'
 import { cn } from '@renderer/lib/utils'
+import { useBotWorkReadOnly } from '@renderer/stores/bots'
 import { useFindRevealNonce } from '@renderer/stores/find'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import { hostOfSession, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
@@ -56,6 +60,7 @@ import {
   FailedTurnActions,
   LimitContinueLine,
   ProtocolConversionFailedActions,
+  RecoveredTurnFailedNotice,
 } from './failed-turn'
 import { OutOfCreditEnd } from './out-of-credit'
 import { UpdateResumeBlockedNotice } from './update-resume-notice'
@@ -93,8 +98,27 @@ export const UserEntry = memo(function UserEntry({
   const entry = useEntry(sessionId, entryId, 'user')
   const end = useEntry(sessionId, endId ?? '', 'turn_end')
   const animation = useEntryAnimation(sessionId, entryId)
-  const routine = useSessionsStore((s) => s.byId[sessionId]?.routine ?? null)
-  const summary = useSessionsStore((s) => s.byId[sessionId])
+  const routine = useSessionsStore(
+    useShallow((s) => {
+      const ref = s.byId[sessionId]?.routine
+      return ref
+        ? {
+            routineId: ref.routineId,
+            runId: ref.runId,
+            trigger: ref.trigger,
+            scheduledFor: ref.scheduledFor,
+          }
+        : null
+    }),
+  )
+  const botWorkSummary = useSessionsStore(
+    useShallow((s) => {
+      const summary = s.byId[sessionId]
+      if (summary?.origin !== 'bot_work' || !summary.bot) return null
+      return { origin: summary.origin, bot: summary.bot }
+    }),
+  )
+  const botWorkReadOnly = useBotWorkReadOnly(botWorkSummary)
   // The prompt of a routine's run is the thread's very first entry, once its first page is here.
   const first = useThreadsStore((s) => {
     const replica = s.replicas[sessionId]
@@ -135,12 +159,15 @@ export const UserEntry = memo(function UserEntry({
       </div>
     )
   }
-  // Persisted Bot work prompts created before `from` was stamped still belong to the Bot, not the user.
+  // Persisted Bot work prompts created before `from` was stamped still belong to the Bot, not the
+  // user. In collaborative (`visibility: 'project'`) work sessions, only the opening prompt falls
+  // back to the Bot so user-authored follow-up messages keep regular user bubbles.
   const fallbackBot =
-    !entry.from && !entry.kettu && summary?.origin === 'bot_work' && summary.bot
+    !entry.from && !entry.kettu && botWorkSummary && (first || botWorkReadOnly)
       ? {
-          id: summary.bot.botId,
-          name: summary.bot.botName ?? summary.bot.botHandle ?? summary.bot.botId,
+          id: botWorkSummary.bot.botId,
+          name:
+            botWorkSummary.bot.botName ?? botWorkSummary.bot.botHandle ?? botWorkSummary.bot.botId,
           level: 'commands' as const,
         }
       : null
@@ -159,11 +186,11 @@ export const UserEntry = memo(function UserEntry({
       {rest.length > 0 &&
         (entry.from ? (
           // A prompt sent by another session's agent or Bot: right-aligned quoted card with sender header.
-          <FromSessionCard from={entry.from}>
+          <FromSessionCard from={entry.from} sessionId={sessionId}>
             <UserContentView content={rest} sessionId={sessionId} entryId={entryId} markdown />
           </FromSessionCard>
         ) : fallbackBot ? (
-          <FromBotCard bot={fallbackBot}>
+          <FromBotCard bot={fallbackBot} sessionId={sessionId}>
             <UserContentView content={rest} sessionId={sessionId} entryId={entryId} markdown />
           </FromBotCard>
         ) : entry.kettu ? (
@@ -353,7 +380,18 @@ export const SessionMessageEntry = memo(function SessionMessageEntry({
 }: EntryProps) {
   const { t } = useTranslation('session')
   const entry = useEntry(sessionId, entryId, 'session_message')
-  const sender = useSessionsStore((s) => (entry?.senderId ? s.byId[entry.senderId] : undefined))
+  const sender = useSessionsStore(
+    useShallow((s) => {
+      const summary = entry?.senderId ? s.byId[entry.senderId] : undefined
+      return summary
+        ? {
+            agentId: summary.agentId,
+            projectPath: summary.projectPath,
+            title: summary.title,
+          }
+        : null
+    }),
+  )
   const animation = useEntryAnimation(sessionId, entryId)
   if (!entry) return null
   return (
@@ -396,7 +434,23 @@ export const NoticeEntry = memo(function NoticeEntry({
 }: EntryProps & { projectPath?: string }) {
   const entry = useEntry(sessionId, entryId, 'notice')
   const animation = useEntryAnimation(sessionId, entryId)
-  if (!entry) return null
+  const turnFailedState = useThreadsStore((s) =>
+    entry?.cause === 'turn_failed'
+      ? turnFailedNoticeState(s.replicas[sessionId]?.state, entryId)
+      : null,
+  )
+  if (!entry || entry.dismissed) return null
+  if (entry.cause === 'turn_failed' && turnFailedState === 'recovered') {
+    return (
+      <RecoveredTurnFailedNotice
+        sessionId={sessionId}
+        entryId={entryId}
+        title={entry.title}
+        description={entry.description}
+        className={animation}
+      />
+    )
+  }
   if (entry.cause === 'agent_stopped') {
     return (
       <CutTurnEnd

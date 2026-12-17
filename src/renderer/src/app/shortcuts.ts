@@ -1,16 +1,18 @@
 import { useEffect } from 'react'
-import {
-  canTriggerPromptStashPanelShortcut,
-  isPromptStashPanelShortcutEvent,
-} from '@shared/prompt-stash'
+import { canTriggerMarkdownPreviewFind } from '@shared/markdown-find'
+import { canTriggerPromptStashShortcut, isPromptStashShortcutEvent } from '@shared/prompt-stash'
 import { stepZoom, type ZoomStep } from '@shared/settings'
 import {
+  CUSTOMIZABLE_SHORTCUT_IDS,
   isCustomizedShortcut,
   matchesShortcutEvent,
   pageHandlesCustomizableShortcut,
+  parseShortcut,
   resolveShortcut,
   shouldAllowShortcutInFocus,
   type CustomizableShortcutId,
+  type CustomShortcutOverrides,
+  type ParsedShortcut,
   type ShortcutFocusContext,
   type ShortcutKeyEventLike,
 } from '@shared/shortcuts'
@@ -20,7 +22,6 @@ import { errorMessage } from '@renderer/lib/host'
 import { isMac, isMod, platform } from '@renderer/lib/platform'
 import { queryProtectedOverlayLayers } from '@renderer/lib/protected-surface'
 import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
-import { isPromptStashDrawerOpen, togglePromptStashDrawer } from '@renderer/stores/prompt-stash'
 import { closeBotSwarm, openBotSwarm, useBotPanelStore } from '@renderer/stores/bot-panel'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { shownProjectBotIdsKey, parseShownProjectBotIds, useBotsStore } from '@renderer/stores/bots'
@@ -164,33 +165,72 @@ export function isPromptStashKey(
     'key' | 'code' | 'altKey' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'isComposing' | 'repeat'
   > & { keyCode?: number },
 ): boolean {
-  if (event.isComposing || event.keyCode === 229 || event.repeat) return false
-  return (
-    event.altKey &&
-    event.shiftKey &&
-    !event.ctrlKey &&
-    !event.metaKey &&
-    (event.code === 'KeyS' || event.key.toLowerCase() === 's')
-  )
+  return isPromptStashShortcutEvent(event, platform)
 }
 
-/** 判断当前上下文是否允许触发提示词暂存快捷键，严格隔离内置终端、代码编辑器与表单输入焦点。 */
-export function canTriggerPromptStashShortcut(context: {
-  inTerminal: boolean
-  inCodeEditor: boolean
-  inTextInput?: boolean
-  settingsOpen: boolean
-  layerOpen: boolean
-  composerVisible: boolean
-}): boolean {
-  return (
-    !context.inTerminal &&
-    !context.inCodeEditor &&
-    !context.inTextInput &&
-    !context.settingsOpen &&
-    !context.layerOpen &&
-    context.composerVisible
-  )
+export { canTriggerPromptStashShortcut }
+
+interface CompiledShortcut {
+  binding: string
+  parsed: ParsedShortcut
+  wantMeta: boolean
+  wantCtrl: boolean
+  pageHandles: boolean
+  customized: boolean
+}
+
+type CompiledShortcutTable = Record<CustomizableShortcutId, CompiledShortcut | null>
+
+const compiledByClient = new Map<
+  string,
+  {
+    defaults: CompiledShortcutTable | null
+    overrides: WeakMap<CustomShortcutOverrides, CompiledShortcutTable>
+  }
+>()
+
+function buildCompiledShortcuts(
+  overrides: CustomShortcutOverrides | null | undefined,
+  client: 'desktop' | 'web',
+): CompiledShortcutTable {
+  const mac = platform === 'darwin'
+  const table = {} as CompiledShortcutTable
+  for (const id of CUSTOMIZABLE_SHORTCUT_IDS) {
+    const binding = resolveShortcut(id, overrides)
+    const parsed = parseShortcut(binding)
+    table[id] = parsed
+      ? {
+          binding,
+          parsed,
+          wantMeta: mac ? parsed.mod : false,
+          wantCtrl: mac ? parsed.ctrl : parsed.mod || parsed.ctrl,
+          pageHandles: pageHandlesCustomizableShortcut(id, overrides, platform, client),
+          customized: isCustomizedShortcut(id, overrides, platform),
+        }
+      : null
+  }
+  return table
+}
+
+function compiledShortcutsFor(
+  overrides: CustomShortcutOverrides | null | undefined,
+  client: 'desktop' | 'web',
+): CompiledShortcutTable {
+  let bucket = compiledByClient.get(client)
+  if (!bucket) {
+    bucket = { defaults: null, overrides: new WeakMap() }
+    compiledByClient.set(client, bucket)
+  }
+  if (!overrides) {
+    if (!bucket.defaults) bucket.defaults = buildCompiledShortcuts(undefined, client)
+    return bucket.defaults
+  }
+  let cached = bucket.overrides.get(overrides)
+  if (!cached) {
+    cached = buildCompiledShortcuts(overrides, client)
+    bucket.overrides.set(overrides, cached)
+  }
+  return cached
 }
 
 /**
@@ -231,14 +271,22 @@ export function useKeyboardShortcuts(): void {
 
       const view = useViewStore.getState()
       const overrides = useSettingsStore.getState().settings.shortcuts?.overrides
+      const compiled = compiledShortcutsFor(overrides, client)
       const inTerminal = focus.inTerminal
 
       const matchCustom = (id: CustomizableShortcutId): boolean => {
-        const binding = resolveShortcut(id, overrides)
-        if (!matchesShortcutEvent(event, binding, platform)) return false
-        if (!pageHandlesCustomizableShortcut(id, overrides, platform, client)) return false
-        const customized = isCustomizedShortcut(id, overrides, platform)
-        return shouldAllowShortcutInFocus(id, binding, focus, platform, customized)
+        const entry = compiled[id]
+        if (!entry || !entry.pageHandles) return false
+        if (
+          event.metaKey !== entry.wantMeta ||
+          event.ctrlKey !== entry.wantCtrl ||
+          event.altKey !== entry.parsed.alt ||
+          event.shiftKey !== entry.parsed.shift
+        ) {
+          return false
+        }
+        if (!matchesShortcutEvent(event, entry.binding, platform)) return false
+        return shouldAllowShortcutInFocus(id, entry.binding, focus, platform, entry.customized)
       }
 
       const resolveTerminalPanel = (): string | null => {
@@ -449,27 +497,7 @@ export function useKeyboardShortcuts(): void {
         return run(event, () => emitAppEvent({ kind: 'toggle-outline' }))
       }
 
-      // 13.5 固定内置：开关右侧 Prompt Stash 抽屉（Cmd+Shift+S / Ctrl+Shift+S）与快速暂存（Alt+Shift+S）。
-      const stashDrawerOpen = isPromptStashDrawerOpen()
-      const inStashDrawer =
-        closestMatch(event.target, '[data-prompt-stash-drawer]') ||
-        closestMatch(document.activeElement, '[data-prompt-stash-drawer]')
-      if (
-        isPromptStashPanelShortcutEvent(event, platform) &&
-        canTriggerPromptStashPanelShortcut({
-          drawerOpen: stashDrawerOpen,
-          inTerminal: focus.inTerminal,
-          inCodeEditor: focus.inCodeEditor,
-          inTextInput: focus.inTextInput,
-          inStashDrawer,
-          settingsOpen: view.settings.open,
-          layerOpen: layerOpen(),
-          composerVisible: sessionsShown(view.main) || view.main.kind === 'bot',
-        })
-      ) {
-        return run(event, togglePromptStashDrawer)
-      }
-
+      // 13.5 固定内置：暂存草稿 / 展开收起当前输入框暂存托盘（Alt+Shift+S）。
       if (
         isPromptStashKey(event) &&
         canTriggerPromptStashShortcut({
@@ -589,6 +617,35 @@ export function useKeyboardShortcuts(): void {
         (inBrowser || usedPane()?.kind === 'browser')
       ) {
         return run(event, () => emitAppEvent({ kind: 'find-in-browser' }))
+      }
+      // Finding in the Files pane's Markdown preview when Files holds focus or was used last.
+      // Edit mode (`editing`) stays untouched so CodeMirror handles its own search panel.
+      if (key === 'f') {
+        const lastPane = usedPane()
+        const focusedFilesPanel =
+          closestElement(event.target, '[data-files-panel]') ??
+          closestElement(document.activeElement, '[data-files-panel]')
+        const filesPanel =
+          focusedFilesPanel ??
+          (lastPane?.kind === 'files' ? visibleFilesPanel(lastPane.projectPath) : null)
+        const markdownReader = filesPanel ? visibleMarkdownReader(filesPanel) : null
+        const target = markdownReader?.dataset.markdownReader ?? ''
+        if (
+          target !== '' &&
+          canTriggerMarkdownPreviewFind({
+            shiftKey: event.shiftKey,
+            inCodeEditor: editing,
+            inTerminal,
+            inBrowser,
+            settingsOpen: view.settings.open,
+            layerOpen: layerOpen(),
+            inFilesPanel: focusedFilesPanel !== null,
+            usedFilesPane: lastPane?.kind === 'files',
+            hasVisibleMarkdownReader: markdownReader !== null,
+          })
+        ) {
+          return run(event, () => emitAppEvent({ kind: 'find-in-file', target }))
+        }
       }
       // Finding in the session on screen; the Files pane's editor, a terminal and the browser keep
       // the key when they were used last, and Settings has its own search.
@@ -787,6 +844,21 @@ function inCodeEditor(target: EventTarget | null): boolean {
   return closestMatch(target, '[data-code-editor]')
 }
 
+function visibleFilesPanel(projectPath: string): HTMLElement | null {
+  for (const el of document.querySelectorAll<HTMLElement>('[data-files-panel]')) {
+    if (el.dataset.filesPanel !== projectPath) continue
+    if (!el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true })) return el
+  }
+  return null
+}
+
+function visibleMarkdownReader(filesPanel: Element): HTMLElement | null {
+  for (const el of filesPanel.querySelectorAll<HTMLElement>('[data-markdown-reader]')) {
+    if (!el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true })) return el
+  }
+  return null
+}
+
 /**
  * The panel key of the Files workspace currently shown in the active side panel, or null when
  * another page or side pane is shown.
@@ -870,6 +942,7 @@ function stepSession(delta: -1 | 1): void {
       ...view,
       hosts: sidebarHosts(),
       away: awayHosts(),
+      globalPins: useSettingsStore.getState().settings.appearance.sidebarPins === 'global',
       shownBotIds: parseShownProjectBotIds(shownProjectBotIdsKey(useBotsStore.getState().byId)),
     },
     byId,

@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  assertRemoteSettingsPatchAllowed,
   hostSettingsPart,
   readOnlyHostKeys,
   splitSettingsPatch,
@@ -47,6 +48,7 @@ import {
   terminalSettings,
   validateSettingsPatch,
   withAddedAgent,
+  withAgentBinary,
   withAgentColor,
   withoutAgent,
   withOwnRelay,
@@ -1542,7 +1544,7 @@ describe('the fonts the user picks', () => {
 })
 
 describe('the pages the sidebar lists', () => {
-  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'accounts']
+  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'accounts']
 
   it('shows every page in its default order until the user changes them', async () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
@@ -1551,7 +1553,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('keeps a stored order and hidden pages on load', async () => {
-    const order = ['usage', 'marketplace', 'accounts', 'overview', 'routines', 'artifacts']
+    const order = ['usage', 'marketplace', 'accounts', 'overview', 'routines', 'artifacts', 'remoteDesktop']
     await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: ['usage'] } })
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual(order)
@@ -1569,6 +1571,7 @@ describe('the pages the sidebar lists', () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual([
       'usage',
+      'remoteDesktop',
       'accounts',
       'overview',
       'artifacts',
@@ -1593,7 +1596,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('takes an order of every page once and hidden pages in a change', () => {
-    const order = ['routines', 'overview', 'usage', 'accounts', 'artifacts', 'marketplace']
+    const order = ['routines', 'overview', 'usage', 'accounts', 'artifacts', 'marketplace', 'remoteDesktop']
     expect(
       validateSettingsPatch({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } }),
     ).toEqual({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } })
@@ -1607,10 +1610,10 @@ describe('the pages the sidebar lists', () => {
 
   it('refuses an order that leaves out, repeats or adds a page', () => {
     for (const bad of [
-      ['overview', 'artifacts', 'routines', 'marketplace'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'usage'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'newSession'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'accounts', 'later-page'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'usage'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'newSession'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'accounts', 'later-page'],
       'overview',
       null,
     ]) {
@@ -2276,6 +2279,38 @@ describe('what this computer is called', () => {
   })
 })
 
+describe('multi-computer sidebar pin placement', () => {
+  it('defaults to byHost and keeps a stored choice on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('byHost')
+    await save({ version: 1, appearance: { sidebarPins: 'global' } })
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('global')
+    for (const bad of ['top', true, null, {}]) {
+      await save({ version: 1, appearance: { sidebarPins: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('byHost')
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { sidebarPins: 'global' } })
+    expect(patch).toEqual({ appearance: { sidebarPins: 'global' } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.sidebarPins).toBe('global')
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.sidebarPins).toBe(
+      'global',
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarPins).toBe('global')
+
+    for (const bad of ['top', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { sidebarPins: bad } })).toThrow()
+    }
+  })
+})
+
 describe('window always on top', () => {
   it('defaults to false and keeps a stored boolean on load', async () => {
     expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
@@ -2661,15 +2696,17 @@ describe('host git.newSessionWorkspace setting exposure and catalog', () => {
 })
 
 describe('host computerUse setting exposure to paired devices', () => {
-  it('includes computerUse in hostSettingsPart as writable and defaults missing older parts safely', () => {
+  it('includes computerUse in hostSettingsPart as writable except local-only allowRemoteAgentAutomation and defaults missing older parts safely', () => {
     const enabled = structuredClone(DEFAULT_SETTINGS)
     enabled.computerUse = {
       enabled: true,
       allowedApps: [{ id: 'com.apple.Safari', name: 'Safari' }],
       pauseOnUse: false,
       stopShortcut: 'Control+Alt+Command+K',
+      allowRemoteAgentAutomation: true,
     }
     const disabled = structuredClone(DEFAULT_SETTINGS)
+    expect(disabled.computerUse.allowRemoteAgentAutomation).toBe(false)
 
     const onPart = hostSettingsPart(enabled)
     const offPart = hostSettingsPart(disabled)
@@ -2695,15 +2732,17 @@ describe('host computerUse setting exposure to paired devices', () => {
       ],
       pauseOnUse: 'yes' as unknown as boolean,
       stopShortcut: 'not-a-shortcut',
+      allowRemoteAgentAutomation: 'true' as unknown as boolean,
     }
     expect(withHostSettings(disabled, partialPart).computerUse).toEqual({
       enabled: true,
       allowedApps: [{ id: 'com.apple.Finder', name: 'Finder' }],
       pauseOnUse: DEFAULT_SETTINGS.computerUse.pauseOnUse,
       stopShortcut: DEFAULT_SETTINGS.computerUse.stopShortcut,
+      allowRemoteAgentAutomation: false,
     })
 
-    // 已配对主机允许远程读写 computerUse 设置
+    // 已配对主机允许远程读写常规 computerUse 设置，但 allowRemoteAgentAutomation 必须保持本机专属只读
     expect(splitSettingsPatch({ computerUse: { enabled: true } })).toEqual({
       host: { computerUse: { enabled: true } },
       client: null,
@@ -2711,6 +2750,29 @@ describe('host computerUse setting exposure to paired devices', () => {
     expect(readOnlyHostKeys({ computerUse: { enabled: true } })).toEqual([])
     expect(readOnlyHostKeys({ computerUse: { allowedApps: [] } })).toEqual([])
     expect(readOnlyHostKeys({ computerUse: {} })).toEqual([])
+    expect(readOnlyHostKeys({ computerUse: { allowRemoteAgentAutomation: true } })).toEqual([
+      'computerUse.allowRemoteAgentAutomation',
+    ])
+    expect(
+      readOnlyHostKeys(
+        { computerUse: { allowRemoteAgentAutomation: false } },
+        { webRemoteAdmin: true },
+      ),
+    ).toEqual(['computerUse.allowRemoteAgentAutomation'])
+    expect(() =>
+      assertRemoteSettingsPatchAllowed(disabled, {
+        computerUse: { allowRemoteAgentAutomation: true },
+      }),
+    ).toThrow(/only be changed locally/i)
+    expect(() =>
+      assertRemoteSettingsPatchAllowed(enabled, {
+        computerUse: { allowRemoteAgentAutomation: false },
+      }),
+    ).toThrow(/only be changed locally/i)
+    // Agent settings catalog exposes allowRemoteAgentAutomation only as read-only info (never writable).
+    const remoteAgentEntry = CATALOG['computer-use.allow-remote-agent-automation']
+    expect(remoteAgentEntry.kind).toBe('info')
+    expect(remoteAgentEntry.patch).toBeUndefined()
   })
 
   it('migrates legacy remote.terminal=false to true on load and always allows devices in terminalSettings', async () => {
@@ -2791,6 +2853,7 @@ describe('host remote read-only vs writable setting split', () => {
   it('projects both writable and read-only remote keys in hostSettingsPart without dropping either', () => {
     const file = structuredClone(DEFAULT_SETTINGS)
     file.remote = {
+      ...file.remote,
       enabled: true,
       name: 'Lab Mac',
       direct: {
@@ -2806,6 +2869,16 @@ describe('host remote read-only vs writable setting split', () => {
       autoUpdateSshDaemons: true,
       ownRelayEnabled: true,
       ownRelay: { url: 'https://relay.example.com', pin: null },
+      ownRelays: [
+        {
+          id: 'default',
+          name: null,
+          url: 'https://relay.example.com',
+          pin: null,
+          enabled: true,
+        },
+      ],
+      relayOrder: ['official', 'community', 'own:default'],
       discoverable: false,
       webRemoteAdmin: false,
       preventSleep: 'ac',
@@ -2833,6 +2906,16 @@ describe('host remote read-only vs writable setting split', () => {
       relayRegions: ['gz-1', 'sh-1'],
       ownRelayEnabled: true,
       ownRelay: { url: 'https://relay.example.com', pin: null },
+      ownRelays: [
+        {
+          id: 'default',
+          name: null,
+          url: 'https://relay.example.com',
+          pin: null,
+          enabled: true,
+        },
+      ],
+      relayOrder: ['official', 'community', 'own:default'],
       discoverable: false,
       webRemoteAdmin: false,
       preventSleep: 'ac',
@@ -5156,7 +5239,308 @@ describe('Settings › Remote Access Remote Desktop shortcut catalog & locale pa
     )
     expect(enHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
     expect(zhHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
+    expect(enHostsLocale.remoteDesktop.officialRelayRestricted.length).toBeGreaterThan(0)
+    expect(zhHostsLocale.remoteDesktop.officialRelayRestricted.length).toBeGreaterThan(0)
     expect(enHostsLocale.devices.mainRelayRestricted.length).toBeGreaterThan(0)
     expect(zhHostsLocale.devices.mainRelayRestricted.length).toBeGreaterThan(0)
+  })
+
+  it('uses Quality Relay Pool and Sponsor Relay Pool copy consistently in en and zh-CN (#6501)', () => {
+    expect(enSettingsLocale.remote.relay.combo.officialName).toBe('Quality Relay Pool')
+    expect(enSettingsLocale.remote.relay.combo.officialShort).toBe('Quality Pool')
+    expect(enSettingsLocale.remote.relay.combo.communityName).toBe('Sponsor Relay Pool')
+    expect(enSettingsLocale.remote.relay.combo.communityShort).toBe('Sponsor Pool')
+    expect(enSettingsLocale.hosts.via.officialRelay).toBe('Quality Relay Pool')
+    expect(enSettingsLocale.hosts.via.communityRelay).toBe('Sponsor Relay Pool')
+    expect(enSettingsLocale.hosts.page.channelOfficialPro).toBe('Quality Relay Pool')
+    expect(enSettingsLocale.hosts.page.channelCommunity).toBe('Sponsor Relay Pool')
+    expect(enSettingsLocale.remote.relay.combo.officialProNote).not.toMatch(/\bPro\b/)
+    expect(enSettingsLocale.remote.relay.combo.lockedPro).not.toMatch(/\bPro\b/)
+    expect(enSettingsLocale.remote.relay.combo.upgradePro).not.toMatch(/\bPro\b/)
+
+    expect(zhSettingsLocale.remote.relay.combo.officialName).toBe('优质中继池')
+    expect(zhSettingsLocale.remote.relay.combo.officialShort).toBe('优质池')
+    expect(zhSettingsLocale.remote.relay.combo.communityName).toBe('赞助中继池')
+    expect(zhSettingsLocale.remote.relay.combo.communityShort).toBe('赞助池')
+    expect(zhSettingsLocale.hosts.via.officialRelay).toBe('优质中继池')
+    expect(zhSettingsLocale.hosts.via.communityRelay).toBe('赞助中继池')
+    expect(zhSettingsLocale.hosts.page.channelOfficialPro).toBe('优质中继池')
+    expect(zhSettingsLocale.hosts.page.channelCommunity).toBe('赞助中继池')
+    expect(zhSettingsLocale.remote.relay.combo.officialProNote).not.toContain('Pro')
+    expect(zhSettingsLocale.remote.relay.combo.lockedPro).not.toContain('Pro')
+    expect(zhSettingsLocale.remote.relay.combo.upgradePro).not.toContain('Pro')
+
+    expect(enHostsLocale.remoteDesktop.officialRelayRestricted).toContain('Sponsor Relay Pool')
+    expect(enHostsLocale.remoteDesktop.officialRelayRestricted).toContain('Quality Relay Pool')
+    expect(zhHostsLocale.remoteDesktop.officialRelayRestricted).toContain('赞助中继池')
+    expect(zhHostsLocale.remoteDesktop.officialRelayRestricted).toContain('优质中继池')
+  })
+
+  it('forwards terminal.shellPath to hostSettings and notifies agent-host on terminal changes (#5867)', async () => {
+    const store = await SettingsStore.load(dir)
+    expect(hostSettings(store.get(), 'en').terminalShellPath).toBeNull()
+    expect(reachesHost(new Set(['terminal']))).toBe(true)
+
+    store.setShellPath('C:\\Program Files\\Git\\bin\\bash.exe')
+    expect(hostSettings(store.get(), 'en').terminalShellPath).toBe(
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+    )
+
+    store.update({ terminal: { shellPath: null } })
+    expect(hostSettings(store.get(), 'en').terminalShellPath).toBeNull()
+  })
+})
+
+describe('notifications.botWork setting (#5503)', () => {
+  it('defaults to false, validates booleans, persists across reloads, and falls back for legacy files', async () => {
+    expect(DEFAULT_SETTINGS.notifications.botWork).toBe(false)
+
+    const store = await SettingsStore.load(dir)
+    expect(store.get().notifications.botWork).toBe(false)
+    expect(hostSettings(store.get(), 'en').botWorkNotifications).toBe(false)
+
+    expect(validateSettingsPatch({ notifications: { botWork: true } })).toEqual({
+      notifications: { botWork: true },
+    })
+    expect(() => validateSettingsPatch({ notifications: { botWork: 'yes' } })).toThrow()
+    expect(() => validateSettingsPatch({ notifications: { botWork: 1 } })).toThrow()
+
+    store.update({ notifications: { botWork: true } })
+    await store.flush()
+    expect(store.get().notifications.botWork).toBe(true)
+    expect((await SettingsStore.load(dir)).get().notifications.botWork).toBe(true)
+
+    // Older settings files without notifications.botWork load safely as false.
+    const parsed = parseSettingsFile({ version: 1, notifications: { turnEnded: true } })
+    expect(parsed.problems).toEqual([])
+    expect(parsed.settings.notifications.botWork).toBe(false)
+  })
+
+  it('syncs to AgentHost, splits cleanly between host and client, includes cloud sync, and registers catalog/locales', () => {
+    const enabled = mergeSettings(DEFAULT_SETTINGS, { notifications: { botWork: true } })
+
+    expect(reachesHost(new Set(['notifications']))).toBe(true)
+    expect(hostSettings(enabled, 'en').botWorkNotifications).toBe(true)
+
+    expect(splitSettingsPatch({ notifications: { botWork: true, turnEnded: false } })).toEqual({
+      host: { notifications: { botWork: true } },
+      client: { notifications: { turnEnded: false } },
+    })
+
+    const part = hostSettingsPart(enabled)
+    expect(part.notifications).toEqual({ botWork: true })
+    expect(withHostSettings(DEFAULT_SETTINGS, part).notifications.botWork).toBe(true)
+    expect(withHostSettings(DEFAULT_SETTINGS, part).notifications.turnEnded).toBe(true)
+
+    // Older hosts omitting part.notifications fall back to false while preserving local notification keys.
+    const olderPart = hostSettingsPart(enabled)
+    delete olderPart.notifications
+    const localCustom = mergeSettings(DEFAULT_SETTINGS, {
+      notifications: { botWork: true, turnEnded: false, error: false },
+    })
+    const mergedOlder = withHostSettings(localCustom, olderPart)
+    expect(mergedOlder.notifications.botWork).toBe(false)
+    expect(mergedOlder.notifications.turnEnded).toBe(false)
+    expect(mergedOlder.notifications.error).toBe(false)
+
+    expect(extractPortableSettings(enabled)['notifications.botWork']).toBe(true)
+
+    const entry = CATALOG['notifications.bot-work']
+    expect(entry.part).toBe('host')
+    expect(entry.get?.(DEFAULT_SETTINGS, null)).toBe(false)
+    expect(entry.get?.(enabled, null)).toBe(true)
+    expect(entry.patch?.(true, DEFAULT_SETTINGS, null)).toEqual({
+      notifications: { botWork: true },
+    })
+
+    expect(enSettingsLocale.notifications.botWork.name.length).toBeGreaterThan(0)
+    expect(zhSettingsLocale.notifications.botWork.name.length).toBeGreaterThan(0)
+    expect(enSettingsLocale.notifications.botWork.description.length).toBeGreaterThan(0)
+    expect(zhSettingsLocale.notifications.botWork.description.length).toBeGreaterThan(0)
+  })
+
+  it('loads persisted settings referencing retired agoragentic without quarantine and clears defaultAgent (#6055)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-retired-'))
+    try {
+      await writeFile(
+        join(dir, 'settings.json'),
+        JSON.stringify({
+          version: 1,
+          agentRegistrationVersion: 1,
+          remoteDirectVersion: 1,
+          startedSessionsLimitsVersion: 1,
+          initialSetup: { done: true },
+          onboarding: { done: true, step: 'welcome' },
+          general: { defaultAgent: 'agoragentic' },
+          agents: { agoragentic: { enabled: true } },
+        }),
+        'utf8',
+      )
+      const store = await SettingsStore.load(dir)
+      expect(store.get().general.defaultAgent).toBeNull()
+      expect(store.get().agents.agoragentic).toEqual({ enabled: true })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('scopes bots settings and autoArchiveFinishedBotWork to the remote host (#6429)', () => {
+    const patch = {
+      bots: { maxConcurrent: 4, allowAgentHandoff: false },
+      general: { autoArchiveFinishedBotWork: true },
+    }
+    expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
+
+    const remote = mergeSettings(DEFAULT_SETTINGS, patch)
+    const part = hostSettingsPart(remote)
+    expect(part.bots).toEqual({ maxConcurrent: 4, allowAgentHandoff: false })
+    expect(part.general.autoArchiveFinishedBotWork).toBe(true)
+
+    const merged = withHostSettings(DEFAULT_SETTINGS, part)
+    expect(merged.bots).toEqual({ maxConcurrent: 4, allowAgentHandoff: false })
+    expect(merged.general.autoArchiveFinishedBotWork).toBe(true)
+
+    // Older hosts omitting part.bots or autoArchiveFinishedBotWork fall back to defaults instead of leaking local settings.
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.bots
+    delete olderPart.general.autoArchiveFinishedBotWork
+    const fromOlder = withHostSettings(remote, olderPart)
+    expect(fromOlder.bots).toEqual(DEFAULT_SETTINGS.bots)
+    expect(fromOlder.general.autoArchiveFinishedBotWork).toBe(
+      DEFAULT_SETTINGS.general.autoArchiveFinishedBotWork,
+    )
+  })
+})
+
+describe('mergeSettings structural sharing and changedSections detection', () => {
+  it('shares references for untouched sections while cloning modified sections', () => {
+    const base = mergeSettings(DEFAULT_SETTINGS, {
+      appearance: { theme: 'dark' },
+      notifications: { turnEnded: false },
+    })
+    const patched = mergeSettings(base, {
+      notifications: { botWork: true },
+    })
+
+    // Modified section gets a new reference without mutating base.
+    expect(patched.notifications).not.toBe(base.notifications)
+    expect(patched.notifications.botWork).toBe(true)
+    expect(base.notifications.botWork).toBe(false)
+
+    // Untouched sections keep exact structural reference equality.
+    expect(patched.general).toBe(base.general)
+    expect(patched.appearance).toBe(base.appearance)
+    expect(patched.proxy).toBe(base.proxy)
+    expect(patched.remote).toBe(base.remote)
+    expect(patched.cloud).toBe(base.cloud)
+    expect(patched.mcp).toBe(base.mcp)
+    expect(patched.agents).toBe(base.agents)
+    expect(patched.shortcuts).toBe(base.shortcuts)
+    expect(patched.terminal).toBe(base.terminal)
+
+    expect(changedSections(base, patched)).toEqual(new Set(['notifications']))
+  })
+
+  it('detects no changes on identical references or value-identical patches', () => {
+    expect(changedSections(DEFAULT_SETTINGS, DEFAULT_SETTINGS)).toEqual(new Set())
+
+    const noOp = mergeSettings(DEFAULT_SETTINGS, {
+      notifications: { turnEnded: DEFAULT_SETTINGS.notifications.turnEnded },
+    })
+    expect(changedSections(DEFAULT_SETTINGS, noOp)).toEqual(new Set())
+
+    const multi = mergeSettings(DEFAULT_SETTINGS, {
+      notifications: { botWork: !DEFAULT_SETTINGS.notifications.botWork },
+      terminal: { fontSize: DEFAULT_SETTINGS.terminal.fontSize === 14 ? 12 : 14 },
+    })
+    expect(changedSections(DEFAULT_SETTINGS, multi)).toEqual(new Set(['notifications', 'terminal']))
+    expect(multi.appearance).toBe(DEFAULT_SETTINGS.appearance)
+    expect(multi.general).toBe(DEFAULT_SETTINGS.general)
+  })
+})
+
+describe('updates.channel setting', () => {
+  it('defaults to stable, validates patches, and loads legacy settings without channel cleanly', async () => {
+    expect(DEFAULT_SETTINGS.updates.channel).toBe('stable')
+
+    const toBeta = mergeSettings(
+      DEFAULT_SETTINGS,
+      validateSettingsPatch({ updates: { channel: 'beta' } }),
+    )
+    expect(toBeta.updates.channel).toBe('beta')
+    expect(changedSections(DEFAULT_SETTINGS, toBeta)).toEqual(new Set(['updates']))
+
+    for (const bad of ['canary', 'nightly', '', null, 123]) {
+      expect(() => validateSettingsPatch({ updates: { channel: bad as never } })).toThrow(
+        /"updates\.channel"/,
+      )
+    }
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'kettu-settings-channel-'))
+    try {
+      await writeFile(
+        join(tempDir, 'settings.json'),
+        JSON.stringify({
+          version: 1,
+          updates: { automatic: 'notify', source: 'auto' },
+        }),
+        'utf8',
+      )
+      const store = await SettingsStore.load(tempDir)
+      expect(store.get().updates.channel).toBe('stable')
+
+      store.update({ updates: { channel: 'beta' } })
+      await store.flush()
+
+      const reloaded = await SettingsStore.load(tempDir)
+      expect(reloaded.get().updates.channel).toBe('beta')
+    } finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('withAgentBinary restoring uninstalled harnesses (#6538)', () => {
+  it('clears uninstalled and restores enabled when picking a custom binary after uninstall', async () => {
+    const store = await SettingsStore.load(dir)
+    store.update({
+      agents: {
+        cline: { enabled: false, uninstalled: true, autoUpdate: false },
+      },
+    })
+
+    const restored = store.setAgentBinary('cline', '/usr/local/bin/cline')
+    expect(restored.agents.cline).toEqual({
+      binaryPath: '/usr/local/bin/cline',
+      enabled: true,
+      autoUpdate: false,
+    })
+    expect(restored.agents.cline?.uninstalled).toBeUndefined()
+    await store.flush()
+
+    const reloaded = await SettingsStore.load(dir)
+    expect(reloaded.get().agents.cline).toEqual({
+      binaryPath: '/usr/local/bin/cline',
+      enabled: true,
+      autoUpdate: false,
+    })
+  })
+
+  it('does not force-enable a harness that was explicitly disabled without being uninstalled', () => {
+    const disabled = mergeSettings(DEFAULT_SETTINGS, {
+      agents: { cline: { enabled: false } },
+    })
+
+    const next = withAgentBinary(disabled, 'cline', '/usr/local/bin/cline')
+    expect(next.agents.cline).toEqual({
+      enabled: false,
+      binaryPath: '/usr/local/bin/cline',
+    })
+
+    // Fresh harness entry without uninstalled flag also preserves undefined enabled.
+    const fresh = withAgentBinary(DEFAULT_SETTINGS, 'cline', '/usr/local/bin/cline')
+    expect(fresh.agents.cline).toEqual({
+      binaryPath: '/usr/local/bin/cline',
+    })
   })
 })

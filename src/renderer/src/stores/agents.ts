@@ -8,7 +8,13 @@ import type {
   AgentTask,
   EnvironmentInfo,
 } from '@shared/agent-host'
-import { awaitsPackage, hasProgram, isInstalled } from '@shared/harness-install-state'
+import { filterValidAgentStatuses, hasValidAgentId } from '@shared/agents'
+import {
+  awaitsPackage,
+  hasProgram,
+  isInstalled,
+  isRunnableHarness,
+} from '@shared/harness-install-state'
 import {
   harnessOf,
   isDefaultAgent,
@@ -85,6 +91,7 @@ export function createAgentsStore(
   request: HostRequest,
   options?: { onStatuses?: (statuses: AgentStatus[]) => void },
 ): AgentsStoreHook {
+  const cancellingTasks = new Map<HarnessId, Promise<void>>()
   const store: AgentsStoreHook = create<AgentsStore>()((set, get) => ({
     byId: {},
     order: [],
@@ -99,8 +106,9 @@ export function createAgentsStore(
     updated: {},
     taskErrors: {},
     setAll(statuses) {
-      set({ ...listOf(statuses), loaded: true })
-      options?.onStatuses?.(statuses)
+      const valid = filterValidAgentStatuses<AgentStatus>(statuses)
+      set({ ...listOf(valid), loaded: true })
+      options?.onStatuses?.(valid)
     },
     remove(agentId) {
       set((state) => ({
@@ -109,6 +117,7 @@ export function createAgentsStore(
       }))
     },
     setOne(status) {
+      if (!hasValidAgentId<AgentStatus>(status)) return
       set((state) => ({
         byId: { ...state.byId, [status.id]: status },
         // An agent added since takes its place beside its harness's other agents.
@@ -171,7 +180,9 @@ export function createAgentsStore(
       const done = await taskRequest(store, agentId, 'update', () =>
         request('agents.updateCli', { agentId }),
       )
-      if (done && !get().byId[agentId]?.task) {
+      // The request also resolves when cancelled; then the CLI update is still on offer.
+      const status = get().byId[agentId]
+      if (done && status && !status.task && !status.cli?.update) {
         set((state) => ({ updated: { ...state.updated, [agentId]: true } }))
       }
     },
@@ -182,9 +193,28 @@ export function createAgentsStore(
     },
     async cancelTask(agentId) {
       set((state) => ({ taskErrors: without(state.taskErrors, agentId) }))
-      await request('agents.cancelTask', { agentId }).catch((e: unknown) =>
-        console.warn(`Could not cancel the task: ${errorMessage(e)}`),
-      )
+      const harness = harnessOf(agentId)
+      const existing = cancellingTasks.get(harness)
+      if (existing) {
+        await existing
+        return
+      }
+      let call: Promise<void>
+      try {
+        call = request('agents.cancelTask', { agentId })
+      } catch (e: unknown) {
+        console.warn(`Could not cancel the task: ${errorMessage(e)}`)
+        return
+      }
+      const pending = call
+        .catch((e: unknown) => {
+          console.warn(`Could not cancel the task: ${errorMessage(e)}`)
+        })
+        .finally(() => {
+          if (cancellingTasks.get(harness) === pending) cancellingTasks.delete(harness)
+        })
+      cancellingTasks.set(harness, pending)
+      await pending
     },
   }))
   return store
@@ -193,9 +223,10 @@ export function createAgentsStore(
 export const useAgentsStore = createAgentsStore(host)
 
 function listOf(statuses: AgentStatus[]): HostAgents {
+  const valid = filterValidAgentStatuses<AgentStatus>(statuses)
   return {
-    byId: Object.fromEntries(statuses.map((s) => [s.id, s])),
-    order: sortAgentIds(statuses.map((s) => s.id)),
+    byId: Object.fromEntries(valid.map((s) => [s.id, s])),
+    order: sortAgentIds(valid.map((s) => s.id)),
   }
 }
 
@@ -320,6 +351,7 @@ export function markHostAgentUpdated(hostId: string, agentId: AgentId): void {
 }
 
 export function hostAgentChanged(hostId: string, status: AgentStatus): void {
+  if (!hasValidAgentId<AgentStatus>(status)) return
   useAgentsStore.setState((state) => {
     const prevAgents = state.hosts[hostId] ?? NO_AGENTS
     const nextAgents: HostAgents = {
@@ -510,11 +542,16 @@ async function taskRequest(
 
 /** The agent's name on the host named; a removed agent's sessions name its harness. */
 export function agentName(agentId: AgentId, hostId: string | null = null): string {
+  const byId = agentsOn(useAgentsStore.getState(), hostId).byId
+  const listed = Object.hasOwn(byId, agentId) ? byId[agentId]?.name : undefined
+  const harness = harnessOf(agentId)
+  const known = Object.hasOwn(AGENT_NAMES, harness) ? AGENT_NAMES[harness] : undefined
   return (
-    agentsOn(useAgentsStore.getState(), hostId).byId[agentId]?.name ??
+    listed ??
     // 本机智能体的自定义名称保存在 settings 中，状态尚未加载完成前可先行回退。
     (hostId === null ? configuredAgentName(agentId) : undefined) ??
-    AGENT_NAMES[harnessOf(agentId)]
+    known ??
+    agentId
   )
 }
 
@@ -599,7 +636,7 @@ export function addableHarnesses(order: AgentId[], byId: AgentsStore['byId']): A
 
 /** The agents the agent menu lists: those on installed harnesses, but no hidden or turned-off agent. */
 export function menuAgents(order: AgentId[], byId: AgentsStore['byId']): AgentStatus[] {
-  return usableAgents(order, byId).filter((s) => isInstalled(s) && !s.hidden && !s.disabled)
+  return usableAgents(order, byId).filter((s) => isRunnableHarness(s) && !s.hidden && !s.disabled)
 }
 
-export { awaitsPackage, hasProgram, isInstalled }
+export { awaitsPackage, hasProgram, isInstalled, isRunnableHarness }

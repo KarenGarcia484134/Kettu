@@ -58,6 +58,7 @@ import {
   isBotHandle,
   isBotHostProjectMode,
   isBotSessionRef,
+  isBotSyncMode,
   isBotTargetMode,
   isBotTargetRef,
   isBotUnassignedTargetPolicy,
@@ -102,26 +103,36 @@ import {
   isCockpitAccountId,
   type CockpitPlatform,
 } from '@shared/cockpit-accounts'
-import { isComputerAppDecision } from '@shared/computer-use'
+import {
+  isComputerAppDecision,
+  isComputerToolName,
+  type RemoteComputerCaller,
+  type RemoteComputerControlAction,
+} from '@shared/computer-use'
 import { FILE_READ_LIMIT, fileReadLimit } from '@shared/files'
 import {
   FOLDER_NAME_MAX_CHARS,
   folderNameErrorMessage,
   validateFolderName,
 } from '@shared/folder-name'
-import { GENUI_KEY_PATTERN, GENUI_LIMITS, validateGenUiState } from '@shared/genui'
+import { GENUI_KEY_PATTERN, GENUI_LIMITS, validateGenUiState, type GenUiState } from '@shared/genui'
 import { DECISION_LIMITS } from '@shared/decision'
 import { AGENT_INBOX_LIMITS, validateAgentInboxAnswer } from '@shared/agent-inbox'
 import type { TurnUndoFileDigest } from '@shared/turn-undo'
 import {
+  isMemoryEntryId,
   isMemoryScope,
   MEMORY_BODY_CHARS,
   MEMORY_DESCRIPTION_CHARS,
-  MEMORY_ID,
   MEMORY_TITLE_CHARS,
+  type MemoryBackendId,
   type MemoryDraft,
+  type MemoryLayer,
+  type MemoryLayerOverrides,
+  type MemoryProvidersConfig,
   type MemoryScope,
 } from '@shared/memory'
+import { isValidMemoryBackendId, MEMORY_LAYERS, PLUGIN_MEMORY_LIMITS } from '@shared/plugin-memory'
 import {
   catalogSkillId,
   SKILL_NAME,
@@ -155,6 +166,7 @@ import {
   githubReferenceOf,
   isProjectNewSessionWorkspace,
   isRepositoryName,
+  isValidStashOid,
   isValidStashRef,
   isValidTagName,
   MAX_PUSH_TAGS,
@@ -178,21 +190,26 @@ import { REPORT_ERROR_MAX, REPORT_ORIGINS, type ReportOrigin } from '@shared/rep
 import {
   AUTO_MODEL_ID_CHARS,
   MAX_AUTO_MODEL_POOL,
+  MAX_STEP_INPUT_ATTACHMENTS,
   MAX_WORKFLOW_DURATION_MINUTES,
   MAX_WORKFLOW_ROUNDS,
   MAX_WORKFLOW_STEPS,
   PICK_REASON_CHARS,
+  STEP_INPUT_CHOICE_CHARS,
   WORKFLOW_FILE_BYTES,
   WORKFLOW_ID_CHARS,
   TASK_NOTE_CHARS,
   TASK_TEXT_CHARS,
   TASK_TITLE_CHARS,
   isPace,
+  isStepInputAttachment,
   isStepPick,
   normalizeAutoModelPool,
   type AutoModelCandidate,
+  type StepInputAttachment,
   type StepPick,
   type TaskStepModelPolicy,
+  type TaskWorktreeChoice,
 } from '@shared/workflow'
 import type { ClockRequest, ClockZone } from '@shared/usage'
 import {
@@ -240,18 +257,26 @@ import {
 import { FORM_FIELDS, FORM_KEY_CHARS } from './elicitation'
 import { invalidParams } from './errors'
 import { t } from './i18n'
+import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import { bundleToken } from './marketplace/bundles'
 import { TASK_ID } from './workflow/model'
 import { isCompletablePath } from './path-completion'
 import { isAbsolutePath } from './paths'
 import {
   PLUGIN_ID,
+  PLUGIN_ITEM_NAME,
   PLUGIN_SECRET_BYTES,
   PLUGIN_SETTING_CHARS,
   PLUGIN_SETTING_KEY,
   PLUGIN_TOKEN,
   type PluginSource,
 } from '@shared/plugins'
+import {
+  ROLE_DESCRIPTION_CHARS,
+  ROLE_FILE_BYTES,
+  ROLE_SUGGESTION_CHARS,
+  ROLE_TITLE_CHARS,
+} from './roles/format'
 import {
   PLUGIN_CHANNEL_ID,
   PLUGIN_NOTICE_KINDS,
@@ -299,6 +324,7 @@ import {
   validateAgentProviderDisconnect,
   validateAgentProviderImport,
   validateAgentProviderSetDefault,
+  validateAgentProviderSetOfficialDisabled,
   validateAgentProvidersSetSelected,
   validateAgentProviderUpdateBinding,
   validateOptionalSessionProvider,
@@ -804,6 +830,15 @@ function stashRef(o: Fields, key: string): string {
   return value
 }
 
+function optionalStashOid(o: Fields, key: string): string | undefined {
+  if (o[key] === undefined) return undefined
+  const value = string(o, key, 64)
+  if (!isValidStashOid(value)) {
+    throw invalidParams(`${key} must be a full commit id`)
+  }
+  return value.toLowerCase()
+}
+
 function optionalTagNames(o: Fields, key: string): string[] | undefined {
   if (o[key] === undefined) return undefined
   if (!Array.isArray(o[key])) throw invalidParams(`${key} must be an array`)
@@ -870,6 +905,21 @@ function worktreeRequest(
     o.repositories === undefined ? undefined : repositoryPaths(o, 'repositories', platform, false)
   return {
     base: baseRef(o, 'base'),
+    ...(branch === undefined ? {} : { branch }),
+    ...(repositories === undefined ? {} : { repositories }),
+  }
+}
+
+/** Task workspace choice: `false` runs in the project folder; an object creates a new worktree. */
+function taskWorktreeRequest(value: unknown, platform: Platform): TaskWorktreeChoice {
+  if (value === false) return false
+  const o = fields(value)
+  const base = o.base === undefined ? undefined : baseRef(o, 'base')
+  const branch = o.branch === undefined ? undefined : checkWorktreeBranch(string(o, 'branch', 100))
+  const repositories =
+    o.repositories === undefined ? undefined : repositoryPaths(o, 'repositories', platform, false)
+  return {
+    ...(base === undefined ? {} : { base }),
     ...(branch === undefined ? {} : { branch }),
     ...(repositories === undefined ? {} : { repositories }),
   }
@@ -962,6 +1012,22 @@ function optionalTaskStepModelPolicy(o: Fields): TaskStepModelPolicy | undefined
   const value = o.stepModel
   if (value === undefined) return undefined
   const policy = fields(value)
+  if (policy.mode === 'follow') {
+    if (policy.pick === undefined || policy.pick === null) return { mode: 'follow' }
+    const pick = stepPickOf(policy.pick)
+    if (!pick) throw invalidParams('stepModel.pick must name an agent, model and effort')
+    if (pick.model !== null && pick.model.trim() === '') {
+      throw invalidParams('stepModel.pick.model must not be empty')
+    }
+    return {
+      mode: 'follow',
+      pick: {
+        ...pick,
+        model: pick.model !== null ? pick.model.trim() : null,
+        effort: pick.effort !== null ? pick.effort.trim() || null : null,
+      },
+    }
+  }
   if (policy.mode === 'auto') {
     const pool =
       policy.pool === undefined ? undefined : autoModelPoolOf(policy.pool, 'stepModel.pool')
@@ -982,7 +1048,30 @@ function optionalTaskStepModelPolicy(o: Fields): TaskStepModelPolicy | undefined
       },
     }
   }
-  throw invalidParams('stepModel must be { mode: "auto", pool? } or { mode: "locked", pick }')
+  throw invalidParams(
+    'stepModel must be { mode: "follow", pick? }, { mode: "auto", pool? } or { mode: "locked", pick }',
+  )
+}
+
+function optionalStepInputAttachments(o: Fields): StepInputAttachment[] | undefined {
+  const value = o.attachments
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw invalidParams('attachments must be a list')
+  if (value.length > MAX_STEP_INPUT_ATTACHMENTS) {
+    throw invalidParams(`at most ${MAX_STEP_INPUT_ATTACHMENTS} attachments`)
+  }
+  return value.map((item) => {
+    if (!isStepInputAttachment(item)) {
+      throw invalidParams('each attachment must have kind ("image" or "file") and non-empty name')
+    }
+    return {
+      kind: item.kind,
+      name: item.name.trim(),
+      ...(item.path !== undefined ? { path: item.path } : {}),
+      ...(item.mimeType !== undefined ? { mimeType: item.mimeType } : {}),
+      ...(item.dataUrl !== undefined ? { dataUrl: item.dataUrl } : {}),
+    }
+  })
 }
 
 function optionalCircuitCap(o: Fields, key: string, max: number): number | null | undefined {
@@ -1006,8 +1095,10 @@ function optionalPositiveCap(o: Fields, key: string, max: number): number | unde
 
 function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'> {
   const o = fields(value)
-  const pace = o.pace === undefined ? 'balanced' : o.pace
-  if (!isPace(pace)) throw invalidParams('pace must be quick, balanced or thorough')
+  if (o.pace !== undefined && !isPace(o.pace)) {
+    throw invalidParams('pace must be quick, balanced or thorough')
+  }
+  const pace = o.pace
   const title = optionalString(o, 'title', TASK_TITLE_CHARS)
   const paceReason = optionalNote(o, 'paceReason', PICK_REASON_CHARS)
   const from = o.from === undefined ? undefined : { sessionId: sessionId(fields(o.from)) }
@@ -1027,7 +1118,7 @@ function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'
     workflowId: workflowId(o),
     text: string(o, 'text', TASK_TEXT_CHARS),
     ...(title === undefined ? {} : { title }),
-    pace,
+    ...(pace === undefined ? {} : { pace }),
     ...(paceReason === undefined ? {} : { paceReason }),
     agentId: agentId(o),
     ...(autoAgent === undefined ? {} : { autoAgent }),
@@ -1038,7 +1129,8 @@ function taskStart(value: unknown, platform: Platform): HostParams<'tasks.start'
     ...(maxRounds === undefined ? {} : { maxRounds }),
     ...(maxDurationMinutes === undefined ? {} : { maxDurationMinutes }),
     ...(o.pins === undefined ? {} : { pins: stepPicks(o.pins) }),
-    ...(o.worktree === undefined ? {} : { worktree: worktreeRequest(o.worktree, platform) }),
+    ...(o.stepOverrides === undefined ? {} : { stepOverrides: stepPicks(o.stepOverrides) }),
+    ...(o.worktree === undefined ? {} : { worktree: taskWorktreeRequest(o.worktree, platform) }),
     ...(from ? { from } : {}),
     ...(language === undefined ? {} : { language }),
   }
@@ -1061,7 +1153,10 @@ function suggestionId(o: Fields): string {
   return id
 }
 
-function answerSuggestion(value: unknown): HostParams<'workflows.answerSuggestion'> {
+function answerSuggestion(
+  value: unknown,
+  platform: Platform,
+): HostParams<'workflows.answerSuggestion'> {
   const o = fields(value)
   if (!SUGGESTION_ANSWERS.has(o.answer)) {
     throw invalidParams(
@@ -1088,6 +1183,7 @@ function answerSuggestion(value: unknown): HostParams<'workflows.answerSuggestio
     ...(stepModel === undefined ? {} : { stepModel }),
     ...(maxRounds === undefined ? {} : { maxRounds }),
     ...(maxDurationMinutes === undefined ? {} : { maxDurationMinutes }),
+    ...(o.worktree === undefined ? {} : { worktree: taskWorktreeRequest(o.worktree, platform) }),
     ...(language === undefined ? {} : { language }),
   }
 }
@@ -1112,6 +1208,51 @@ function workflowSave(value: unknown): HostParams<'workflows.save'> {
     ...(o.workflowId === undefined ? {} : { workflowId: workflowId(o) }),
     text: string(o, 'text', WORKFLOW_FILE_BYTES),
     ...(approve === undefined ? {} : { approve }),
+  }
+}
+
+function workflowPlan(value: unknown, platform: Platform): HostParams<'workflows.plan'> {
+  const o = fields(value)
+  const rawPlanId = optionalString(o, 'planId', 128)
+  const planId = rawPlanId?.trim()
+  if (rawPlanId !== undefined && !planId) throw invalidParams('planId must not be empty')
+  const prompt = string(o, 'prompt', TASK_TEXT_CHARS).trim()
+  if (!prompt) throw invalidParams('prompt must not be empty')
+  const currentYaml = optionalString(o, 'currentYaml', WORKFLOW_FILE_BYTES)
+  const language = optionalLanguageTag(o)
+  let history: HostParams<'workflows.plan'>['history']
+  if (o.history !== undefined) {
+    if (!Array.isArray(o.history)) throw invalidParams('history must be a list')
+    if (o.history.length > 16) throw invalidParams('history has too many items')
+    history = o.history.map((item) => {
+      const h = fields(item)
+      if (h.role !== 'user' && h.role !== 'assistant') {
+        throw invalidParams('history role must be user or assistant')
+      }
+      return { role: h.role, text: string(h, 'text', TASK_NOTE_CHARS) }
+    })
+  }
+  let prefs: HostParams<'workflows.plan'>['prefs']
+  if (o.prefs !== undefined) {
+    const p = fields(o.prefs)
+    const addReview = optionalFlag(p, 'addReview')
+    const allowParallel = optionalFlag(p, 'allowParallel')
+    prefs = {
+      ...(addReview === undefined ? {} : { addReview }),
+      ...(allowParallel === undefined ? {} : { allowParallel }),
+    }
+  }
+  return {
+    ...(planId === undefined ? {} : { planId }),
+    prompt,
+    ...(currentYaml === undefined ? {} : { currentYaml }),
+    ...(history === undefined ? {} : { history }),
+    ...(prefs === undefined ? {} : { prefs }),
+    ...(language === undefined ? {} : { language }),
+    ...(o.projectPath === undefined
+      ? {}
+      : { projectPath: absolutePath(o, 'projectPath', platform) }),
+    ...(o.agentId === undefined ? {} : { agentId: agentId(o) }),
   }
 }
 
@@ -1363,7 +1504,32 @@ function routineTrigger(value: unknown): {
   if (!isRecord(value) || value.kind !== 'schedule' || !isSchedule(value.schedule)) {
     throw invalidParams('trigger must be a schedule')
   }
-  return { kind: 'schedule', schedule: value.schedule }
+  const s = value.schedule
+  let schedule: import('@shared/routines').Schedule
+  switch (s.kind) {
+    case 'once':
+      schedule = { kind: 'once', at: s.at, ...(s.timeZone ? { timeZone: s.timeZone } : {}) }
+      break
+    case 'every':
+      schedule = { kind: 'every', minutes: s.minutes, from: s.from }
+      break
+    case 'weekly':
+      schedule = {
+        kind: 'weekly',
+        days: [...s.days],
+        time: s.time,
+        ...(s.timeZone ? { timeZone: s.timeZone } : {}),
+      }
+      break
+    case 'cron':
+      schedule = {
+        kind: 'cron',
+        expression: s.expression,
+        ...(s.timeZone ? { timeZone: s.timeZone } : {}),
+      }
+      break
+  }
+  return { kind: 'schedule', schedule }
 }
 
 function routineScope(value: unknown): import('@shared/routines').PermissionScope {
@@ -1423,6 +1589,7 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
     }
   }
   const allowSubsessions = optionalFlag(o, 'allowSubsessions')
+  const inheritBotAgent = optionalFlag(o, 'inheritBotAgent')
   const readRoots = o.readRoots === undefined ? undefined : routineReadRoots(o.readRoots, platform)
   return {
     name,
@@ -1435,6 +1602,7 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
       : {
           botId: o.botId === null || o.botId === '' ? null : string(o, 'botId', ID_CHARS),
         }),
+    ...(inheritBotAgent === undefined ? {} : { inheritBotAgent }),
     options: routineOptions(o.options),
     trigger: routineTrigger(o.trigger),
     scope: routineScope(o.scope),
@@ -1459,6 +1627,7 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
     'projectPath',
     'readRoots',
     'botId',
+    'inheritBotAgent',
     'options',
     'trigger',
     'scope',
@@ -1489,6 +1658,9 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
   if (o.readRoots !== undefined) changes.readRoots = routineReadRoots(o.readRoots, platform)
   if (o.botId !== undefined) {
     changes.botId = o.botId === null || o.botId === '' ? null : string(o, 'botId', ID_CHARS)
+  }
+  if (o.inheritBotAgent !== undefined) {
+    changes.inheritBotAgent = flag(o, 'inheritBotAgent')
   }
   if (o.options !== undefined) changes.options = routineOptions(o.options)
   if (o.trigger !== undefined) changes.trigger = routineTrigger(o.trigger)
@@ -1529,9 +1701,9 @@ function webhookId(o: Fields): string {
 }
 
 /** Highest grant level an external entry (webhook or channel) may reach. */
-function externalMaxLevel(value: unknown): Exclude<BotGrantLevel, 'full'> {
-  if (value !== 'read' && value !== 'write' && value !== 'commands') {
-    throw invalidParams('maxLevel must be read, write or commands')
+function externalMaxLevel(value: unknown): BotGrantLevel {
+  if (!isBotGrantLevel(value)) {
+    throw invalidParams('maxLevel must be read, write, commands or full')
   }
   return value
 }
@@ -1678,6 +1850,13 @@ function botDraft(value: unknown): BotDraft {
     ...(o.showWorkInProjects === undefined
       ? {}
       : { showWorkInProjects: flag(o, 'showWorkInProjects') }),
+    ...(o.syncMode === undefined
+      ? {}
+      : isBotSyncMode(o.syncMode)
+        ? { syncMode: o.syncMode }
+        : (() => {
+            throw invalidParams('syncMode must be single_host or replica')
+          })()),
     ...(o.grants === undefined ? {} : { grants: botGrants(o.grants) }),
     ...(o.authorizedHosts === undefined ? {} : { authorizedHosts: o.authorizedHosts }),
     ...(o.unassignedTargetPolicy === undefined
@@ -1719,6 +1898,7 @@ function botChanges(value: unknown): BotChanges {
     'notify',
     'collab',
     'showWorkInProjects',
+    'syncMode',
   ])
   for (const key of Object.keys(o)) {
     if (!known.has(key)) throw invalidParams(`Unknown Bot change "${key}"`)
@@ -1852,6 +2032,12 @@ function botChanges(value: unknown): BotChanges {
   }
   if (o.showWorkInProjects !== undefined) {
     changes.showWorkInProjects = flag(o, 'showWorkInProjects')
+  }
+  if (o.syncMode !== undefined) {
+    if (!isBotSyncMode(o.syncMode)) {
+      throw invalidParams('syncMode must be single_host or replica')
+    }
+    changes.syncMode = o.syncMode
   }
   return changes
 }
@@ -2605,10 +2791,77 @@ function memoryScope(value: unknown, platform: Platform): MemoryScope {
 
 function memoryId(o: Fields, key = 'id'): string {
   const value = o[key]
-  if (typeof value !== 'string' || !MEMORY_ID.test(value)) {
+  if (!isMemoryEntryId(value)) {
     throw invalidParams(`${key} is not a memory id`)
   }
   return value
+}
+
+function memoryBackendId(o: Fields, key = 'backendId'): MemoryBackendId {
+  const value = o[key]
+  if (!isValidMemoryBackendId(value)) {
+    throw invalidParams(`${key} must be "builtin" or a valid plugin memory backend id`)
+  }
+  return value
+}
+
+function memoryListParams(
+  params: unknown,
+  platform: Platform,
+): { scope: MemoryScope; query?: string; offset?: number; limit?: number } {
+  const o = fields(params)
+  const out: { scope: MemoryScope; query?: string; offset?: number; limit?: number } = {
+    scope: memoryScope(o.scope, platform),
+  }
+  if (o.query !== undefined) {
+    if (typeof o.query !== 'string' || longer(o.query, PLUGIN_MEMORY_LIMITS.maxQueryChars)) {
+      throw invalidParams(`query must be at most ${PLUGIN_MEMORY_LIMITS.maxQueryChars} characters`)
+    }
+    out.query = o.query
+  }
+  if (o.offset !== undefined) {
+    if (typeof o.offset !== 'number' || !Number.isSafeInteger(o.offset) || o.offset < 0) {
+      throw invalidParams('offset must be a non-negative integer')
+    }
+    out.offset = o.offset
+  }
+  if (o.limit !== undefined) {
+    if (
+      typeof o.limit !== 'number' ||
+      !Number.isSafeInteger(o.limit) ||
+      o.limit < 1 ||
+      o.limit > PLUGIN_MEMORY_LIMITS.maxListLimit
+    ) {
+      throw invalidParams(
+        `limit must be an integer between 1 and ${PLUGIN_MEMORY_LIMITS.maxListLimit}`,
+      )
+    }
+    out.limit = o.limit
+  }
+  return out
+}
+
+function memoryProviders(params: unknown): MemoryProvidersConfig {
+  const o = fields(params)
+  const defaultBackend = memoryBackendId(o, 'defaultBackend')
+  if (o.layerOverrides === undefined) return { defaultBackend }
+  const rawOverrides = fields(o.layerOverrides)
+  const layerOverrides: MemoryLayerOverrides = {}
+  for (const [key, value] of Object.entries(rawOverrides)) {
+    if (!(MEMORY_LAYERS as readonly string[]).includes(key)) {
+      throw invalidParams(`Unknown memory layer ${key}`)
+    }
+    const layer = key as MemoryLayer
+    if (value === null || value === undefined) {
+      layerOverrides[layer] = null
+      continue
+    }
+    if (!isValidMemoryBackendId(value)) {
+      throw invalidParams(`layerOverrides.${layer} must be a valid backend id or null`)
+    }
+    layerOverrides[layer] = value
+  }
+  return { defaultBackend, layerOverrides }
 }
 
 function memoryText(o: Fields, key: string, max: number, blank: boolean): string {
@@ -2625,6 +2878,95 @@ function memoryDraft(value: unknown): MemoryDraft {
     title: memoryText(o, 'title', MEMORY_TITLE_CHARS, false),
     description: memoryText(o, 'description', MEMORY_DESCRIPTION_CHARS, true),
     body: memoryText(o, 'body', MEMORY_BODY_CHARS, true),
+  }
+}
+
+function optionalSwitchRole(o: Record<string, unknown>): string | null | undefined {
+  if (o.role === undefined) return undefined
+  if (o.role === null) return null
+  return string(o, 'role', ID_CHARS)
+}
+
+function roleSlug(o: Record<string, unknown>, key: string): string {
+  const value = string(o, key, 64)
+  if (!PLUGIN_ITEM_NAME.test(value) || value.includes('..')) {
+    throw invalidParams(t('roles.invalidSlug'))
+  }
+  return value
+}
+
+function roleNeedList(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value) || value.length > 20) {
+    throw invalidParams(`${field} must be a list of at most 20 names`)
+  }
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim() === '' || item.length > 200) {
+      throw invalidParams(`${field} must contain non-empty names of at most 200 characters`)
+    }
+    const trimmed = item.trim()
+    if (!out.includes(trimmed)) out.push(trimmed)
+  }
+  return out
+}
+
+function roleSave(params: unknown): HostParams<'roles.save'> {
+  const o = fields(params)
+  const slug = roleSlug(o, 'slug')
+  const previousSlug = o.previousSlug === undefined ? undefined : roleSlug(o, 'previousSlug')
+  if (typeof o.title !== 'string') throw invalidParams('title must be a string')
+  if (o.title.length > ROLE_TITLE_CHARS * 2) {
+    throw invalidParams(t('validate.tooLong', { key: 'title', max: ROLE_TITLE_CHARS }))
+  }
+  let description: string | undefined
+  if (o.description !== undefined) {
+    if (typeof o.description !== 'string') throw invalidParams('description must be a string')
+    if (o.description.length > ROLE_DESCRIPTION_CHARS * 2) {
+      throw invalidParams(
+        t('validate.tooLong', { key: 'description', max: ROLE_DESCRIPTION_CHARS }),
+      )
+    }
+    description = o.description
+  }
+  let suggests: HostParams<'roles.save'>['suggests']
+  if (o.suggests !== undefined) {
+    const raw = fields(o.suggests)
+    const next: NonNullable<HostParams<'roles.save'>['suggests']> = {}
+    for (const key of ['agent', 'model', 'effort'] as const) {
+      const value = raw[key]
+      if (value === undefined || value === null) continue
+      if (typeof value !== 'string') throw invalidParams(`suggests.${key} must be a string`)
+      if (value.length > ROLE_SUGGESTION_CHARS) {
+        throw invalidParams(
+          t('validate.tooLong', { key: `suggests.${key}`, max: ROLE_SUGGESTION_CHARS }),
+        )
+      }
+      if (value.trim() !== '') next[key] = value
+    }
+    suggests = next
+  }
+  let needs: HostParams<'roles.save'>['needs']
+  if (o.needs !== undefined) {
+    const raw = fields(o.needs)
+    needs = {
+      skills: roleNeedList(raw.skills, 'needs.skills'),
+      mcp: roleNeedList(raw.mcp, 'needs.mcp'),
+    }
+  }
+  if (typeof o.body !== 'string') throw invalidParams('body must be a string')
+  if (o.body.trim() === '') throw invalidParams(t('roles.noInstructions'))
+  if (Buffer.byteLength(o.body, 'utf8') > ROLE_FILE_BYTES) {
+    throw invalidParams(t('roles.tooLarge', { bytes: ROLE_FILE_BYTES }))
+  }
+  return {
+    slug,
+    ...(previousSlug !== undefined ? { previousSlug } : {}),
+    title: o.title,
+    ...(description !== undefined ? { description } : {}),
+    ...(suggests !== undefined ? { suggests } : {}),
+    ...(needs !== undefined ? { needs } : {}),
+    body: o.body,
   }
 }
 
@@ -3168,7 +3510,17 @@ export function createValidators(platform: Platform): Validators {
     },
     'genui.promote': (params) => {
       const o = fields(params)
-      return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
+      let state: GenUiState | undefined
+      if (o.state !== undefined) {
+        const checked = validateGenUiState(o.state)
+        if (!checked.ok) throw invalidParams(checked.error)
+        state = checked.value
+      }
+      return {
+        sessionId: sessionId(o),
+        entryId: string(o, 'entryId', ID_CHARS),
+        ...(state !== undefined ? { state } : {}),
+      }
     },
     'decisions.answer': (params) => {
       const o = fields(params)
@@ -3259,6 +3611,11 @@ export function createValidators(platform: Platform): Validators {
     'agentInbox.archive': (params) => {
       const o = fields(params)
       return { id: string(o, 'id', AGENT_INBOX_LIMITS.maxIdChars) }
+    },
+    'agentInbox.archiveReports': (params) => {
+      const o = params === undefined || params === null ? {} : fields(params)
+      const autoGeneratedOnly = optionalFlag(o, 'autoGeneratedOnly')
+      return autoGeneratedOnly === undefined ? {} : { autoGeneratedOnly }
     },
     'market.answerPublish': (params) => {
       const o = fields(params)
@@ -3414,6 +3771,66 @@ export function createValidators(platform: Platform): Validators {
         ...(draftId !== undefined ? { draftId } : {}),
       }
     },
+    'market.inspectGithub': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      return { url }
+    },
+    'market.inspectLocal': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
+    'market.installGithubTheme': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      if (o.use !== undefined && typeof o.use !== 'boolean') {
+        throw invalidParams('use must be a boolean')
+      }
+      return { url, ...(o.use !== undefined ? { use: o.use } : {}) }
+    },
+    'market.installLocalTheme': (params) => {
+      const o = fields(params)
+      if (o.use !== undefined && typeof o.use !== 'boolean') {
+        throw invalidParams('use must be a boolean')
+      }
+      return {
+        path: absolutePath(o, 'path', platform),
+        ...(o.use !== undefined ? { use: o.use } : {}),
+      }
+    },
+    'market.localThemes': none,
+    'market.checkGithubPublish': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      let subpath: string | undefined
+      if (o.subpath !== undefined) {
+        if (typeof o.subpath !== 'string' || o.subpath.length > 512) {
+          throw invalidParams('subpath must be a string of at most 512 characters')
+        }
+        if (
+          o.subpath.includes('\0') ||
+          o.subpath.includes('\\') ||
+          o.subpath.startsWith('/') ||
+          o.subpath.split('/').some((part) => part === '..')
+        ) {
+          throw invalidParams('subpath contains an unsafe path segment')
+        }
+        subpath = o.subpath
+      }
+      return { url, ...(subpath !== undefined ? { subpath } : {}) }
+    },
+    'market.checkZipPublish': (params) => {
+      const o = fields(params)
+      const fileName = string(o, 'fileName', 256)
+      if (fileName.includes('\0') || fileName.includes('/') || fileName.includes('\\')) {
+        throw invalidParams('fileName must be a plain file name')
+      }
+      const dataBase64 = string(o, 'dataBase64', sentBytes(THEME_PACKAGE_MAX_BYTES))
+      return { fileName, dataBase64 }
+    },
+    'market.discardPublishStaging': (params) => ({
+      path: absolutePath(fields(params), 'path', platform),
+    }),
     'market.convertFolder': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
     'market.convertListing': (params) => ({ id: listingId(fields(params)) }),
     'market.publishFolder': (params) => {
@@ -3877,6 +4294,7 @@ export function createValidators(platform: Platform): Validators {
           ...(o.bot.botName !== undefined ? { botName: o.bot.botName } : {}),
           ...(o.bot.botHandle !== undefined ? { botHandle: o.bot.botHandle } : {}),
           ...(o.bot.sourceKind !== undefined ? { sourceKind: o.bot.sourceKind } : {}),
+          ...(o.bot.visibility !== undefined ? { visibility: o.bot.visibility } : {}),
         }
       }
       let from: FromSession | undefined
@@ -4107,6 +4525,7 @@ export function createValidators(platform: Platform): Validators {
       }
       const options = sw.options === undefined ? undefined : configValues(sw.options)
       const provider = validateOptionalSessionProvider(sw.provider)
+      const role = optionalSwitchRole(sw)
       const language = optionalLanguageTag(sw)
       return {
         sessionId: sessionId(o),
@@ -4114,6 +4533,7 @@ export function createValidators(platform: Platform): Validators {
           agentId: agentId(sw),
           ...(options !== undefined ? { options } : {}),
           ...(provider !== undefined ? { provider } : {}),
+          ...(role !== undefined ? { role } : {}),
           ...(sw.summarize === true ? { summarize: true } : {}),
           ...(language !== undefined ? { language } : {}),
         },
@@ -4122,6 +4542,10 @@ export function createValidators(platform: Platform): Validators {
     'sessions.cancelContinue': session,
     'sessions.resumeInterrupted': session,
     'sessions.dismissInterrupted': session,
+    'sessions.dismissNotice': (params) => {
+      const o = fields(params)
+      return { sessionId: sessionId(o), entryId: string(o, 'entryId', ACP_ID_CHARS) }
+    },
     'sessions.rewind': (params) => {
       const o = fields(params)
       // An empty composer keeps nothing for Put back.
@@ -4301,6 +4725,7 @@ export function createValidators(platform: Platform): Validators {
       }
       const options = o.options === undefined ? undefined : configValues(o.options)
       const provider = validateOptionalSessionProvider(o.provider)
+      const role = optionalSwitchRole(o)
       const language = optionalLanguageTag(o)
       return {
         sessionId: sessionId(o),
@@ -4308,6 +4733,7 @@ export function createValidators(platform: Platform): Validators {
         content: promptContent(o.content),
         ...(options !== undefined ? { options } : {}),
         ...(provider !== undefined ? { provider } : {}),
+        ...(role !== undefined ? { role } : {}),
         ...(o.summarize === true ? { summarize: true } : {}),
         ...(language !== undefined ? { language } : {}),
       }
@@ -4620,6 +5046,27 @@ export function createValidators(platform: Platform): Validators {
       const o = fields(params)
       const subSessions = optionalFlag(o, 'subSessions')
       return { sessionId: sessionId(o), ...(subSessions === undefined ? {} : { subSessions }) }
+    },
+    'sessions.archiveCompletedSubsessions': (params) => {
+      const o = fields(params)
+      const includeFailed = optionalFlag(o, 'includeFailed')
+      let excludeIds: string[] | undefined
+      if (o.excludeIds !== undefined) {
+        if (!Array.isArray(o.excludeIds) || o.excludeIds.length > 50) {
+          throw invalidParams('excludeIds must be an array of at most 50 session ids')
+        }
+        excludeIds = o.excludeIds.map((item) => {
+          if (typeof item !== 'string' || item.trim() === '' || item.length > 200) {
+            throw invalidParams('excludeIds entries must be non-empty session ids')
+          }
+          return item.trim()
+        })
+      }
+      return {
+        sessionId: sessionId(o),
+        ...(includeFailed === undefined ? {} : { includeFailed }),
+        ...(excludeIds === undefined ? {} : { excludeIds }),
+      }
     },
     'sessions.unarchive': session,
     'sessions.markUnread': (params) => {
@@ -4954,7 +5401,12 @@ export function createValidators(platform: Platform): Validators {
       if (params === undefined || params === null) return undefined
       const o = fields(params)
       const botId = optionalString(o, 'botId', ID_CHARS)
-      return botId === undefined ? undefined : { botId }
+      const force = optionalFlag(o, 'force')
+      if (botId === undefined && force === undefined) return undefined
+      return {
+        ...(botId !== undefined ? { botId } : {}),
+        ...(force !== undefined ? { force } : {}),
+      }
     },
     'bots.checkFolder': (params) => {
       const o = fields(params)
@@ -5265,12 +5717,23 @@ export function createValidators(platform: Platform): Validators {
       return { kind }
     },
     'plugins.templates': none,
+    'plugins.logs': installedPlugin,
+    'plugins.clearLogs': installedPlugin,
     'commands.list': none,
     'roles.list': none,
+    'roles.listEditable': none,
+    'roles.save': roleSave,
+    'roles.delete': (params) => ({ slug: roleSlug(fields(params), 'slug') }),
     'workflows.list': none,
     'workflows.read': (params) => ({ workflowId: workflowId(fields(params)) }),
     'workflows.add': workflowAddSource,
     'workflows.save': workflowSave,
+    'workflows.plan': (params) => workflowPlan(params, platform),
+    'workflows.cancelPlan': (params) => {
+      const planId = string(fields(params), 'planId', 128).trim()
+      if (!planId) throw invalidParams('planId must not be empty')
+      return { planId }
+    },
     'workflows.update': (params) => ({ workflowId: workflowId(fields(params)) }),
     'workflows.approve': (params) => {
       const o = fields(params)
@@ -5291,7 +5754,7 @@ export function createValidators(platform: Platform): Validators {
     'workflows.setSettings': workflowSettingsChange,
     'workflows.suggestions': (params) => ({ sessionId: sessionId(fields(params)) }),
     'workflows.suggestionFile': (params) => ({ id: suggestionId(fields(params)) }),
-    'workflows.answerSuggestion': answerSuggestion,
+    'workflows.answerSuggestion': (params) => answerSuggestion(params, platform),
     'tasks.list': none,
     'tasks.get': (params) => ({ taskId: taskId(fields(params)) }),
     'tasks.sessions': (params) => ({ taskId: taskId(fields(params)) }),
@@ -5314,6 +5777,51 @@ export function createValidators(platform: Platform): Validators {
         roundId: string(o, 'roundId', 64),
         outcome: string(o, 'outcome', 60),
         ...(note === undefined ? {} : { note }),
+      }
+    },
+    'tasks.triggerInput': (params) => {
+      const o = fields(params)
+      const roundId = optionalString(o, 'roundId', 64)
+      const text = optionalNote(o, 'text', TASK_TEXT_CHARS)
+      const choice = optionalString(o, 'choice', STEP_INPUT_CHOICE_CHARS)
+      const outcome = optionalString(o, 'outcome', 60)
+      const attachments = optionalStepInputAttachments(o)
+      return {
+        taskId: taskId(o),
+        stepId: stepId(o),
+        ...(roundId === undefined ? {} : { roundId }),
+        ...(text === undefined ? {} : { text }),
+        ...(choice === undefined ? {} : { choice }),
+        ...(outcome === undefined ? {} : { outcome }),
+        ...(attachments === undefined ? {} : { attachments }),
+      }
+    },
+    'tasks.completeStep': (params) => {
+      const o = fields(params)
+      const roundId = optionalString(o, 'roundId', 64)
+      const outcome = optionalString(o, 'outcome', 60)
+      const note = optionalNote(o, 'note', TASK_NOTE_CHARS)
+      return {
+        taskId: taskId(o),
+        stepId: stepId(o),
+        ...(roundId === undefined ? {} : { roundId }),
+        ...(outcome === undefined ? {} : { outcome }),
+        ...(note === undefined ? {} : { note }),
+      }
+    },
+    'tasks.retriggerStep': (params) => {
+      const o = fields(params)
+      const text = optionalNote(o, 'text', TASK_TEXT_CHARS)
+      const choice = optionalString(o, 'choice', STEP_INPUT_CHOICE_CHARS)
+      const outcome = optionalString(o, 'outcome', 60)
+      const attachments = optionalStepInputAttachments(o)
+      return {
+        taskId: taskId(o),
+        stepId: stepId(o),
+        ...(text === undefined ? {} : { text }),
+        ...(choice === undefined ? {} : { choice }),
+        ...(outcome === undefined ? {} : { outcome }),
+        ...(attachments === undefined ? {} : { attachments }),
       }
     },
     'tasks.retry': (params) => {
@@ -5582,23 +6090,29 @@ export function createValidators(platform: Platform): Validators {
     },
     'git.stashApply': (params) => {
       const o = fields(params)
+      const oid = optionalStashOid(o, 'oid')
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         ref: stashRef(o, 'ref'),
+        ...(oid === undefined ? {} : { oid }),
       }
     },
     'git.stashPop': (params) => {
       const o = fields(params)
+      const oid = optionalStashOid(o, 'oid')
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         ref: stashRef(o, 'ref'),
+        ...(oid === undefined ? {} : { oid }),
       }
     },
     'git.stashDrop': (params) => {
       const o = fields(params)
+      const oid = optionalStashOid(o, 'oid')
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         ref: stashRef(o, 'ref'),
+        ...(oid === undefined ? {} : { oid }),
       }
     },
     'git.pullRequest': (params) => {
@@ -6330,6 +6844,11 @@ export function createValidators(platform: Platform): Validators {
       }
       return { sessionId: sessionId(o), durationMs }
     },
+    'browser.askSettled': (params) => {
+      const o = fields(params)
+      if (!isControlOutcome(o.outcome)) throw invalidParams('outcome must be done or skipped')
+      return { sessionId: sessionId(o), outcome: o.outcome }
+    },
     'browser.tabs': (params) => ({ sessionId: sessionId(fields(params)) }),
     'browser.reportTabs': (params) => {
       const o = fields(params)
@@ -6668,7 +7187,12 @@ export function createValidators(platform: Platform): Validators {
       return { serverIds: ids }
     },
     'memory.overview': none,
-    'memory.list': (params) => ({ scope: memoryScope(fields(params).scope, platform) }),
+    'memory.list': (params) => memoryListParams(params, platform),
+    'memory.query': (params) => memoryListParams(params, platform),
+    'memory.get': (params) => {
+      const o = fields(params)
+      return { scope: memoryScope(o.scope, platform), id: memoryId(o) }
+    },
     'memory.save': (params) => {
       const o = fields(params)
       if (o.id !== null && o.id !== undefined && typeof o.id !== 'string') {
@@ -6689,6 +7213,8 @@ export function createValidators(platform: Platform): Validators {
       return { project: absolutePath(o, 'project', platform), id: memoryId(o) }
     },
     'memory.setEnabled': (params) => ({ enabled: flag(fields(params), 'enabled') }),
+    'memory.setProviders': (params) => memoryProviders(params),
+    'memory.backendStatus': (params) => ({ backendId: memoryBackendId(fields(params)) }),
     'memory.importScan': none,
     'memory.import': (params) => {
       const o = fields(params)
@@ -6717,6 +7243,40 @@ export function createValidators(platform: Platform): Validators {
     'computer.declineSetup': (params) => {
       const o = fields(params)
       return { sessionId: sessionId(o), entryId: string(o, 'entryId', ID_CHARS) }
+    },
+    'computer.remoteCall': (params) => {
+      const o = fields(params)
+      const tool = o.tool
+      if (typeof tool !== 'string' || !isComputerToolName(tool)) {
+        throw invalidParams('tool must be a computer_* tool name')
+      }
+      const rawCaller = fields(o.caller)
+      const caller: RemoteComputerCaller = {
+        sourceHostName: string(rawCaller, 'sourceHostName', 200),
+        sourceSessionId: string(rawCaller, 'sourceSessionId', ID_CHARS),
+        agentId: optionalString(rawCaller, 'agentId', 120) ?? '',
+        agentName: string(rawCaller, 'agentName', 200),
+        sessionTitle: optionalString(rawCaller, 'sessionTitle', 300) ?? '',
+      }
+      const rawInput = o.input
+      if (typeof rawInput !== 'object' || rawInput === null || Array.isArray(rawInput)) {
+        throw invalidParams('input must be an object')
+      }
+      return { caller, tool, input: rawInput as Record<string, unknown> }
+    },
+    'computer.remoteControl': (params) => {
+      const o = fields(params)
+      const sourceSessionId = string(o, 'sourceSessionId', ID_CHARS)
+      const action = o.action
+      if (
+        action !== 'take-over' &&
+        action !== 'hand-back' &&
+        action !== 'stop' &&
+        action !== 'release'
+      ) {
+        throw invalidParams('action must be "take-over", "hand-back", "stop", or "release"')
+      }
+      return { sourceSessionId, action: action as RemoteComputerControlAction }
     },
     'fileAccess.decline': (params) => {
       const o = fields(params)
@@ -6805,6 +7365,7 @@ export function createValidators(platform: Platform): Validators {
     'agentProviders.updateBinding': validateAgentProviderUpdateBinding,
     'agentProviders.disconnect': validateAgentProviderDisconnect,
     'agentProviders.setDefault': validateAgentProviderSetDefault,
+    'agentProviders.setOfficialDisabled': validateAgentProviderSetOfficialDisabled,
     'agentProviders.discover': validateAgentProviderAgentParam,
     'agentProviders.import': validateAgentProviderImport,
     'protocolBridge.ensure': none,

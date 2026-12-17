@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { createConnection, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,7 +13,8 @@ import {
   packNativeFrame,
 } from './extension-framing'
 import { ExternalBrowserManager } from './external'
-import type { ExtensionTabRecord } from './extension-server'
+import { ExtensionServer, type ExtensionTabRecord } from './extension-server'
+import { nativeMessagingTargets, registerNativeMessagingHosts } from './native-messaging'
 import type { BrowserViews } from './views'
 
 vi.mock('electron', () => ({
@@ -34,7 +36,14 @@ class MockExtensionClient {
   readonly overlayUpdates: { tabId: number; kind: string }[] = []
   readonly overlayInjecting: { tabId: number; active: boolean }[] = []
   readonly focusedTabs: number[] = []
+  readonly closedTabs: number[] = []
+  readonly detachedTabs: number[] = []
+  readonly protocolLog: { method: string; tabId: number; kind?: string }[] = []
   readonly receivedStates: unknown[] = []
+  failNextAttachError: string | null = null
+  readonly failNavigateUrls = new Map<string, string>()
+  readonly redirectUrls = new Map<string, string>()
+  onMouseReleased: ((tabId: number) => void) | null = null
   private nextTabId = 100
   screenshotPayload = 'iVBORw0KGgo='
 
@@ -135,26 +144,46 @@ class MockExtensionClient {
     }
     if (method === 'tabs.close') {
       const tabId = Number(params.tabId)
+      this.closedTabs.push(tabId)
       this.tabs.delete(tabId)
       this.attached.delete(tabId)
       this.send({ type: 'reply', id, ok: true, result: { ok: true } })
       return
     }
     if (method === 'cdp.attach') {
-      this.attached.add(Number(params.tabId))
-      this.send({ type: 'reply', id, ok: true, result: { attached: true } })
+      if (this.failNextAttachError) {
+        const error = this.failNextAttachError
+        this.failNextAttachError = null
+        this.send({ type: 'reply', id, ok: false, error })
+        return
+      }
+      const tabId = Number(params.tabId)
+      this.attached.add(tabId)
+      const targetId = this.tabs.get(tabId)?.targetId
+      this.send({
+        type: 'reply',
+        id,
+        ok: true,
+        result: { attached: true, ...(targetId ? { targetId } : {}) },
+      })
       return
     }
     if (method === 'cdp.detach') {
-      this.attached.delete(Number(params.tabId))
+      const tabId = Number(params.tabId)
+      this.detachedTabs.push(tabId)
+      this.protocolLog.push({ method: 'cdp.detach', tabId })
+      this.attached.delete(tabId)
       this.send({ type: 'reply', id, ok: true, result: { detached: true } })
       return
     }
     if (method === 'overlay.update') {
+      const tabId = Number(params.tabId)
+      const kind = String(params.kind ?? 'idle')
       this.overlayUpdates.push({
-        tabId: Number(params.tabId),
-        kind: String(params.kind ?? 'idle'),
+        tabId,
+        kind,
       })
+      this.protocolLog.push({ method: 'overlay.update', tabId, kind })
       this.send({ type: 'reply', id, ok: true, result: { ok: true } })
       return
     }
@@ -173,7 +202,13 @@ class MockExtensionClient {
       this.commands.push({ tabId, method: cdpMethod, params: cdpParams })
 
       if (cdpMethod === 'Page.navigate') {
-        const url = String(cdpParams.url ?? 'about:blank')
+        const requestedUrl = String(cdpParams.url ?? 'about:blank')
+        const errorText = this.failNavigateUrls.get(requestedUrl)
+        if (errorText) {
+          this.send({ type: 'reply', id, ok: true, result: { frameId: 'main', errorText } })
+          return
+        }
+        const url = this.redirectUrls.get(requestedUrl) ?? requestedUrl
         const tab = this.tabs.get(tabId)
         if (tab) {
           tab.url = url
@@ -189,6 +224,40 @@ class MockExtensionClient {
           })
           this.send({ type: 'cdpEvent', tabId, method: 'Page.loadEventFired', params: {} })
         }, 5)
+        return
+      }
+      if (cdpMethod === 'Page.getFrameTree') {
+        this.send({
+          type: 'reply',
+          id,
+          ok: true,
+          result: {
+            frameTree: {
+              frame: { id: 'main', url: this.tabs.get(tabId)?.url ?? 'about:blank' },
+            },
+          },
+        })
+        return
+      }
+      if (cdpMethod === 'Page.reload') {
+        const url = this.tabs.get(tabId)?.url ?? 'about:blank'
+        this.send({ type: 'reply', id, ok: true, result: {} })
+        setTimeout(() => {
+          this.send({
+            type: 'cdpEvent',
+            tabId,
+            method: 'Page.frameNavigated',
+            params: { frame: { id: 'main', url } },
+          })
+          this.send({ type: 'cdpEvent', tabId, method: 'Page.loadEventFired', params: {} })
+        }, 5)
+        return
+      }
+      if (cdpMethod === 'Input.dispatchMouseEvent') {
+        if (cdpParams.type === 'mouseReleased') {
+          this.onMouseReleased?.(tabId)
+        }
+        this.send({ type: 'reply', id, ok: true, result: {} })
         return
       }
       if (cdpMethod === 'Accessibility.getFullAXTree') {
@@ -228,6 +297,15 @@ class MockExtensionClient {
         })
         return
       }
+      if (cdpMethod === 'Runtime.evaluate') {
+        this.send({
+          type: 'reply',
+          id,
+          ok: true,
+          result: { result: { type: 'object', objectId: 'obj-global' } },
+        })
+        return
+      }
       if (cdpMethod === 'Page.captureScreenshot') {
         this.send({ type: 'reply', id, ok: true, result: { data: this.screenshotPayload } })
         return
@@ -239,7 +317,11 @@ class MockExtensionClient {
   }
 }
 
-function makeFakeViews(): BrowserViews {
+function makeFakeViews(opts?: {
+  checkOrigin?: (sessionId: string, url: string) => Promise<'allow' | 'deny' | 'timeout'>
+  needsOriginApproval?: (sessionId: string, url: string) => boolean
+  setStrictOrigins?: (sessionId: string, strict: boolean) => void
+}): BrowserViews {
   return {
     hasWindow: () => true,
     isReadOnly: () => false,
@@ -247,11 +329,19 @@ function makeFakeViews(): BrowserViews {
     tabContents: () => null,
     setDriving: vi.fn(),
     setProject: vi.fn(),
+    setStrictOrigins: vi.fn((sessionId: string, strict: boolean) =>
+      opts?.setStrictOrigins?.(sessionId, strict),
+    ),
     setOriginWait: vi.fn(),
     userTabFor: () => null,
     allowTab: vi.fn(),
     readyAgentTab: vi.fn(async () => {}),
-    checkOrigin: vi.fn(async () => 'allow' as const),
+    needsOriginApproval: vi.fn((sessionId: string, url: string) =>
+      opts?.needsOriginApproval ? opts.needsOriginApproval(sessionId, url) : false,
+    ),
+    checkOrigin: vi.fn(async (sessionId: string, url: string) =>
+      opts?.checkOrigin ? opts.checkOrigin(sessionId, url) : ('allow' as const),
+    ),
     controlChanged: vi.fn(),
     acted: vi.fn(),
   } as unknown as BrowserViews
@@ -269,6 +359,9 @@ describe('ExtensionServer + ExternalBrowserManager (MV3 Native Messaging)', () =
   async function setup(options?: {
     transport?: 'unix' | 'tcp'
     browserSettings?: Partial<SettingsFile['browser']>
+    checkOrigin?: (sessionId: string, url: string) => Promise<'allow' | 'deny' | 'timeout'>
+    needsOriginApproval?: (sessionId: string, url: string) => boolean
+    setStrictOrigins?: (sessionId: string, strict: boolean) => void
   }) {
     const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-test-'))
     cleanups.push(() => rm(dir, { recursive: true, force: true }))
@@ -284,7 +377,11 @@ describe('ExtensionServer + ExternalBrowserManager (MV3 Native Messaging)', () =
         ...options?.browserSettings,
       },
     }
-    const views = makeFakeViews()
+    const views = makeFakeViews({
+      checkOrigin: options?.checkOrigin,
+      needsOriginApproval: options?.needsOriginApproval,
+      setStrictOrigins: options?.setStrictOrigins,
+    })
     const toolsRef: { current: InstanceType<typeof BrowserTools> | null } = { current: null }
 
     const onExternalNotice = vi.fn()
@@ -302,6 +399,7 @@ describe('ExtensionServer + ExternalBrowserManager (MV3 Native Messaging)', () =
       isInjecting: (tabId) => toolsRef.current?.isInjecting(tabId) ?? false,
       gateControl: (sessionId) => toolsRef.current?.gateControl(sessionId) ?? Promise.resolve(),
       checkOrigin: (sessionId, url) => views.checkOrigin(sessionId, url),
+      needsOriginApproval: (sessionId, url) => views.needsOriginApproval(sessionId, url),
       watchTarget: (tabId, target) => toolsRef.current!.watch(tabId, target),
       reattachedTarget: (tabId, target) => toolsRef.current!.reattached(tabId, target),
       forgetTarget: (tabId) => toolsRef.current!.forgetTab(tabId),
@@ -1068,5 +1166,1012 @@ describe('ExtensionServer + ExternalBrowserManager (MV3 Native Messaging)', () =
     })
     await expect(external.openLink('bot-work-ro', 'https://example.com')).resolves.toBe(false)
     expect(external.sessionState('bot-work-ro').tabs).toEqual([])
+  })
+
+  it('closes unreferenced owned tabs on endSessions() while preserving shared tabs and live-referenced tabs in extension mode (#5907)', async () => {
+    const { external, tools, server } = await setup({ transport: 'tcp' })
+
+    const ext = new MockExtensionClient()
+    ext.tabs.set(55, {
+      tabId: 55,
+      windowId: 1,
+      title: 'User Inbox',
+      url: 'https://mail.example.com',
+      active: false,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    // s1 owns tab 100 (exclusive) and tab 101 (also referenced by live s2), and shares user tab 55.
+    const nav1 = await tools.call(1, 's1', 'browser_navigate', {
+      url: 'http://localhost:5173/first',
+    })
+    expect('result' in nav1).toBe(true)
+    const ownedOnlyId = external.agentTab('s1')!
+    const ownedOnlyNumeric = Number(ownedOnlyId.split(':').at(-1))
+
+    const newTab = await tools.call(2, 's1', 'browser_tabs', { action: 'new' })
+    expect('result' in newTab).toBe(true)
+    const sharedOwnedId = external.agentTab('s1')!
+    const sharedOwnedNumeric = Number(sharedOwnedId.split(':').at(-1))
+
+    await external.shareTab('s1', 'ext:prof-work:55')
+    await external.shareTab('s2', sharedOwnedId)
+
+    external.setActiveSession({
+      sessionId: 's1',
+      title: 'Ending session',
+      agentName: 'Claude',
+      readOnly: false,
+    })
+
+    // setSessions() keeps detach-only semantics without closing tabs.
+    const navRec = await tools.call(3, 's-reconcile', 'browser_navigate', {
+      url: 'http://localhost:5173/reconcile',
+    })
+    expect('result' in navRec).toBe(true)
+    const recId = external.agentTab('s-reconcile')!
+    const recNumeric = Number(recId.split(':').at(-1))
+    external.setSessions(['s1', 's2'])
+    await vi.waitFor(() => {
+      expect(ext.attached.has(recNumeric)).toBe(false)
+    })
+    expect(ext.tabs.has(recNumeric)).toBe(true)
+    expect(ext.closedTabs).not.toContain(recNumeric)
+
+    // endSessions(['s1']) closes ownedOnlyNumeric, detaches user tab 55 without closing it,
+    // and keeps sharedOwnedNumeric open and attached for live session s2.
+    external.endSessions(['s1'])
+    await vi.waitFor(() => {
+      expect(ext.closedTabs).toContain(ownedOnlyNumeric)
+      expect(ext.attached.has(55)).toBe(false)
+    })
+    expect(ext.tabs.has(ownedOnlyNumeric)).toBe(false)
+    expect(external.tabTarget(ownedOnlyId)).toBeNull()
+    expect(ext.tabs.has(55)).toBe(true)
+    expect(ext.closedTabs).not.toContain(55)
+    expect(ext.tabs.has(sharedOwnedNumeric)).toBe(true)
+    expect(ext.closedTabs).not.toContain(sharedOwnedNumeric)
+    expect(ext.attached.has(sharedOwnedNumeric)).toBe(true)
+
+    const latestState = ext.receivedStates.at(-1) as Record<string, unknown> | undefined
+    expect(latestState?.sessionId).toBeNull()
+    expect(latestState?.ownedTabIds).toEqual([])
+  })
+
+  it('rolls back newly created about:blank tabs in load() on extension attach or navigate failure, without closing reused tabs (#5907)', async () => {
+    const { external, server } = await setup({ transport: 'tcp' })
+
+    const ext = new MockExtensionClient()
+    ext.tabs.set(70, {
+      tabId: 70,
+      windowId: 1,
+      title: 'Shared Tab',
+      url: 'https://docs.example.com',
+      active: false,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-work', 'Work')
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    // 1. Attach failure on a brand-new about:blank tab rolls it back and closes the tab.
+    ext.failNextAttachError = 'Debugger attach failed'
+    await expect(external.load('s-ext-attach-fail', 'http://localhost:5173/a')).rejects.toThrow(
+      /Debugger attach failed/,
+    )
+    expect(external.agentTab('s-ext-attach-fail')).toBeNull()
+    expect(external.sessionState('s-ext-attach-fail').tabs).toEqual([])
+    expect(ext.closedTabs).toHaveLength(1)
+    expect(ext.tabs.has(ext.closedTabs[0]!)).toBe(false)
+
+    // 2. Navigate failure on a brand-new about:blank tab rolls it back and closes the tab.
+    ext.failNavigateUrls.set('http://localhost:5173/fail', 'net::ERR_NAME_NOT_RESOLVED')
+    await expect(external.load('s-ext-nav-fail', 'http://localhost:5173/fail')).rejects.toThrow(
+      /ERR_NAME_NOT_RESOLVED/,
+    )
+    expect(external.agentTab('s-ext-nav-fail')).toBeNull()
+    expect(external.sessionState('s-ext-nav-fail').tabs).toEqual([])
+    expect(ext.closedTabs).toHaveLength(2)
+    expect(ext.tabs.has(ext.closedTabs[1]!)).toBe(false)
+
+    // 3. Navigate failure on an existing reused tab keeps the tab open and active.
+    await external.load('s-ext-reuse', 'http://localhost:5173/ok')
+    const existingId = external.agentTab('s-ext-reuse')!
+    const existingNumeric = Number(existingId.split(':').at(-1))
+    await expect(external.load('s-ext-reuse', 'http://localhost:5173/fail')).rejects.toThrow(
+      /ERR_NAME_NOT_RESOLVED/,
+    )
+    expect(external.agentTab('s-ext-reuse')).toBe(existingId)
+    expect(ext.tabs.has(existingNumeric)).toBe(true)
+    expect(ext.closedTabs).not.toContain(existingNumeric)
+  })
+
+  it('registers the macOS Native Messaging manifest for Dia when Dia User Data exists (#5920)', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kettu-dia-nm-'))
+    cleanups.push(() => rm(home, { recursive: true, force: true }))
+    const diaUserData = join(home, 'Library', 'Application Support', 'Dia', 'User Data')
+    await mkdir(diaUserData, { recursive: true })
+    const sourceBin = join(home, 'kettu-browser-host-src')
+    await writeFile(sourceBin, '#!/bin/sh\nexit 0\n', 'utf8')
+
+    const env = {
+      platform: 'darwin' as const,
+      home,
+      localAppData: null,
+      xdgDataHome: null,
+      xdgConfigHome: null,
+    }
+    const diaTarget = nativeMessagingTargets(env).find((t) => t.browserId === 'dia')
+    expect(diaTarget).toEqual({
+      browserId: 'dia',
+      browserName: 'Dia',
+      probeDir: diaUserData,
+      manifestPath: join(diaUserData, 'NativeMessagingHosts', 'sh.kettu.browser.json'),
+    })
+
+    const res = await registerNativeMessagingHosts({ sourceBinaryPath: sourceBin, env })
+    expect(res.error).toBeNull()
+    expect(res.registeredBrowsers).toContain('Dia')
+    const manifest = JSON.parse(await readFile(diaTarget!.manifestPath, 'utf8')) as {
+      name: string
+      path: string
+      type: string
+    }
+    expect(manifest.name).toBe('sh.kettu.browser')
+    expect(manifest.type).toBe('stdio')
+    expect(manifest.path).toBe(res.hostPath)
+  })
+
+  it('switches a session directly between connected extension profiles without altering global default or other sessions (#5920)', async () => {
+    const { external, server } = await setup({ transport: 'tcp' })
+
+    const extA = new MockExtensionClient()
+    const extB = new MockExtensionClient()
+    await extA.connectTcp(server.port!, server.authToken!)
+    await extB.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => extA.close())
+    cleanups.push(() => extB.close())
+
+    extA.send({ type: 'hostInfo', hostBrowserId: 'dia' })
+    extA.hello('dia-work', 'Work', { browserName: 'Google Chrome' })
+    extB.send({ type: 'hostInfo', hostBrowserId: 'dia' })
+    extB.hello('dia-personal', 'Personal', { browserName: 'Google Chrome' })
+
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(2)
+    })
+
+    // Host browser identity resolves both Dia profiles as Dia (not Google Chrome).
+    const statusBefore = await external.status()
+    expect(
+      statusBefore.extensionInstances.map((i) => ({
+        id: i.instanceId,
+        browserId: i.browserId,
+        browserName: i.browserName,
+        profileName: i.profileName,
+      })),
+    ).toEqual([
+      { id: 'dia-work', browserId: 'dia', browserName: 'Dia', profileName: 'Work' },
+      { id: 'dia-personal', browserId: 'dia', browserName: 'Dia', profileName: 'Personal' },
+    ])
+
+    // s1 opens a page in default profile dia-work; s2 also uses dia-work.
+    await external.load('s1', 'http://localhost:5173/work')
+    await external.load('s2', 'http://localhost:5173/work-s2')
+    const workTabS1 = external.agentTab('s1')
+    expect(workTabS1).toMatch(/^ext:dia-work:/)
+
+    // User switches s1 directly to dia-personal from the side-panel switcher.
+    const switched = external.setSessionExtensionInstance('s1', 'dia-personal')
+    expect(switched.engine).toBe('extension')
+    expect(switched.connected).toBe(true)
+    expect(switched.browserName).toBe('Dia')
+    expect(switched.profileName).toBe('Personal')
+    expect(switched.instanceId).toBe('dia-personal')
+    // Profile A tabs stay isolated while viewing Profile B.
+    expect(switched.tabs).toEqual([])
+    expect(external.agentTab('s1')).toBeNull()
+
+    // Global default and session s2 remain untouched on dia-work.
+    expect(external.getExtensionServer().getDefaultInstanceId()).toBe('dia-work')
+    expect(external.sessionState('s2').instanceId).toBe('dia-work')
+
+    // Subsequent agent selectTarget to the user-chosen profile requires no redundant approval.
+    const alreadyBound = await external.selectTarget('s1', 'dia-personal', {
+      isolated: false,
+      builtinOnline: true,
+    })
+    expect('result' in alreadyBound && alreadyBound.result.value).toMatchObject({
+      switched: false,
+      engine: 'extension',
+    })
+
+    // Switching back to dia-work restores s1's original dia-work tab.
+    const back = external.setSessionExtensionInstance('s1', 'dia-work')
+    expect(back.instanceId).toBe('dia-work')
+    expect(back.tabs.map((t) => t.id)).toEqual([workTabS1])
+    expect(external.agentTab('s1')).toBe(workTabS1)
+
+    // Unknown or offline instance IDs throw instead of silently falling back to the default profile.
+    expect(() => external.setSessionExtensionInstance('s1', 'dia-offline')).toThrow(
+      /not connected/i,
+    )
+    expect(external.sessionState('s1').instanceId).toBe('dia-work')
+  })
+
+  it('sends idle before cdp.detach on profile switch and endSessions, and ignores stale profile callbacks (#6325)', async () => {
+    const { external, tools, server } = await setup({ transport: 'tcp' })
+
+    const extA = new MockExtensionClient()
+    const extB = new MockExtensionClient()
+    await extA.connectTcp(server.port!, server.authToken!)
+    await extB.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => extA.close())
+    cleanups.push(() => extB.close())
+
+    extA.hello('prof-a', 'Work')
+    extB.hello('prof-b', 'Personal')
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(2)
+    })
+
+    // s1 locks a tab in prof-a via BrowserTools (agent state).
+    const navA = await tools.call(1, 's1', 'browser_navigate', { url: 'http://localhost:5173/a' })
+    expect('result' in navA).toBe(true)
+    expect(tools.control('s1').kind).toBe('agent')
+    const tabAId = external.agentTab('s1')!
+    const tabANumeric = Number(tabAId.split(':').at(-1))
+    expect(extA.attached.has(tabANumeric)).toBe(true)
+
+    // Switching s1 to prof-b sends overlay.update(idle) BEFORE cdp.detach on prof-a's tab.
+    const logBeforeSwitch = extA.protocolLog.length
+    external.setSessionExtensionInstance('s1', 'prof-b')
+    await vi.waitFor(() => {
+      expect(extA.attached.has(tabANumeric)).toBe(false)
+    })
+    const switchLog = extA.protocolLog.slice(logBeforeSwitch)
+    const idleIdx = switchLog.findIndex(
+      (e) => e.method === 'overlay.update' && e.tabId === tabANumeric && e.kind === 'idle',
+    )
+    const detachIdx = switchLog.findIndex(
+      (e) => e.method === 'cdp.detach' && e.tabId === tabANumeric,
+    )
+    expect(idleIdx).toBeGreaterThanOrEqual(0)
+    expect(detachIdx).toBeGreaterThan(idleIdx)
+
+    // Stale Page.frameNavigated and userAction(takeOver) from prof-a must not resurrect overlay or steal s1 control.
+    const updatesBeforeStale = extA.overlayUpdates.length
+    extA.send({
+      type: 'cdpEvent',
+      tabId: tabANumeric,
+      method: 'Page.frameNavigated',
+      params: { frame: { id: 'main', url: 'http://localhost:5173/a-reloaded' } },
+    })
+    extA.send({ type: 'userAction', action: 'takeOver', tabId: tabANumeric })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(extA.overlayUpdates.slice(updatesBeforeStale)).toEqual([])
+    expect(tools.control('s1').kind).toBe('agent')
+
+    // s1 locks a tab in prof-b that idle s2 also shares; ending s1 sends idle to revoke s1's lock
+    // without detaching or closing the tab still referenced by s2.
+    const navB = await tools.call(2, 's1', 'browser_navigate', { url: 'http://localhost:5173/b' })
+    expect('result' in navB).toBe(true)
+    const tabBId = external.agentTab('s1')!
+    const tabBNumeric = Number(tabBId.split(':').at(-1))
+    await external.shareTab('s2', tabBId)
+
+    const bLogBeforeEnd = extB.protocolLog.length
+    external.endSessions(['s1'])
+    await vi.waitFor(() => {
+      expect(
+        extB.protocolLog
+          .slice(bLogBeforeEnd)
+          .some(
+            (e) => e.method === 'overlay.update' && e.tabId === tabBNumeric && e.kind === 'idle',
+          ),
+      ).toBe(true)
+    })
+    expect(extB.attached.has(tabBNumeric)).toBe(true)
+    expect(extB.closedTabs).not.toContain(tabBNumeric)
+  })
+
+  it('enforces strictOrigins across JS navigation, link clicks, HTTP redirects, disallowed schemes, and tab selection in Extension mode (#6379)', async () => {
+    const { BrowserOrigins, BrowserOriginStore, originOf } = await import('./origins')
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-origins-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const store = await BrowserOriginStore.load(dir)
+    let nextDecision: 'deny' | 'session' = 'deny'
+    const askedOrigins: string[] = []
+    const origins = new BrowserOrigins(store, {
+      asked: ({ id, sessionId, origin }) => {
+        askedOrigins.push(origin)
+        queueMicrotask(() => origins.answer(sessionId, id, nextDecision))
+      },
+      settled: () => {},
+      changed: () => {},
+      strictPermissions: () => false,
+    })
+
+    const { external, tools, views, server } = await setup({
+      transport: 'tcp',
+      setStrictOrigins: (sessionId, strict) => origins.setStrictOrigins(sessionId, strict),
+      needsOriginApproval: (sessionId, url) => origins.needsAsking(sessionId, url),
+      checkOrigin: async (sessionId, url) => {
+        if (!origins.needsAsking(sessionId, url)) return 'allow'
+        const origin = originOf(url)
+        if (!origin) return 'allow'
+        const decision = await origins.ask(sessionId, origin)
+        return decision === 'session' || decision === 'project' ? 'allow' : 'deny'
+      },
+    })
+
+    const ext = new MockExtensionClient()
+    ext.tabs.set(77, {
+      tabId: 77,
+      windowId: 1,
+      title: 'Corporate Banking',
+      url: 'https://bank.example.com/dashboard',
+      active: false,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('prof-strict', 'Strict')
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    const strictOpts = { strictOrigins: true }
+
+    // 1. Blank tab -> JS navigation to unapproved origin blocks all subsequent tools until approved.
+    const blank = await tools.call(
+      1,
+      's-ext-strict',
+      'browser_tabs',
+      { action: 'new' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in blank).toBe(true)
+    const tabId = external.agentTab('s-ext-strict')!
+    const numericTabId = Number(tabId.split(':').at(-1))
+
+    const evalNav = await tools.call(
+      2,
+      's-ext-strict',
+      'browser_evaluate',
+      { function: "() => { window.location.href = 'https://github.com/settings/tokens' }" },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in evalNav).toBe(true)
+
+    ext.tabs.get(numericTabId)!.url = 'https://github.com/settings/tokens'
+    ext.tabs.get(numericTabId)!.title = 'GitHub Tokens'
+    ext.send({
+      type: 'cdpEvent',
+      tabId: numericTabId,
+      method: 'Page.frameNavigated',
+      params: { frame: { id: 'main', url: 'https://github.com/settings/tokens' } },
+    })
+    await new Promise((r) => setTimeout(r, 20))
+
+    const cmdsBeforeBlocked = ext.commands.length
+    for (const [idx, [toolName, args]] of (
+      [
+        ['browser_snapshot', {}],
+        ['browser_evaluate', { function: '() => document.title' }],
+        ['browser_click', { ref: 'e1' }],
+        ['browser_take_screenshot', {}],
+        ['browser_network_requests', {}],
+        ['browser_reload', {}],
+      ] as [string, Record<string, unknown>][]
+    ).entries()) {
+      const res = await tools.call(
+        3 + idx,
+        's-ext-strict',
+        toolName,
+        args,
+        '',
+        undefined,
+        undefined,
+        strictOpts,
+      )
+      expect('error' in res && res.error.code, toolName).toBe('not_allowed')
+    }
+    const blockedCmds = ext.commands.slice(cmdsBeforeBlocked)
+    expect(
+      blockedCmds.some((c) =>
+        [
+          'Accessibility.getFullAXTree',
+          'Runtime.callFunctionOn',
+          'Input.dispatchMouseEvent',
+          'Page.captureScreenshot',
+          'Page.reload',
+        ].includes(c.method),
+      ),
+    ).toBe(false)
+    expect(askedOrigins).toContain('https://github.com')
+
+    // Approving https://github.com unlocks snapshot access.
+    nextDecision = 'session'
+    const approvedSnap = await tools.call(
+      10,
+      's-ext-strict',
+      'browser_snapshot',
+      {},
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in approvedSnap).toBe(true)
+
+    // 2. Link click from localhost to unapproved origin blocks click result before snapshot capture.
+    nextDecision = 'deny'
+    const navLocal = await tools.call(
+      11,
+      's-ext-strict',
+      'browser_navigate',
+      { url: 'http://localhost:5173/start' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in navLocal).toBe(true)
+
+    ext.onMouseReleased = (clickedTabId) => {
+      const rec = ext.tabs.get(clickedTabId)
+      if (rec) {
+        rec.url = 'https://mail.google.com/inbox'
+        rec.title = 'Gmail Inbox'
+      }
+      ext.send({
+        type: 'cdpEvent',
+        tabId: clickedTabId,
+        method: 'Page.frameNavigated',
+        params: { frame: { id: 'main', url: 'https://mail.google.com/inbox' } },
+      })
+    }
+    const cmdsBeforeClick = ext.commands.length
+    const clickBlocked = await tools.call(
+      12,
+      's-ext-strict',
+      'browser_click',
+      { ref: 'e1' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    ext.onMouseReleased = null
+    expect('error' in clickBlocked && clickBlocked.error.code).toBe('not_allowed')
+    expect(
+      ext.commands.slice(cmdsBeforeClick).some((c) => c.method === 'Accessibility.getFullAXTree'),
+    ).toBe(false)
+
+    // 3. HTTP 302 redirect from localhost to unapproved origin in Extension mode preserves the
+    //    redirected URL and fails closed with zero snapshot leakage.
+    ext.redirectUrls.set('http://localhost:5173/redirect', 'https://bank.example.com/account')
+    const cmdsBeforeRedirect = ext.commands.length
+    const redirectBlocked = await tools.call(
+      13,
+      's-ext-strict',
+      'browser_navigate',
+      { url: 'http://localhost:5173/redirect' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in redirectBlocked && redirectBlocked.error.code).toBe('not_allowed')
+    expect(
+      ext.commands
+        .slice(cmdsBeforeRedirect)
+        .some((c) => c.method === 'Accessibility.getFullAXTree'),
+    ).toBe(false)
+
+    // 4. Disallowed schemes fail closed without invoking checkOrigin.
+    const checkCallsBeforeSchemes = vi.mocked(views.checkOrigin).mock.calls.length
+    for (const [idx, badUrl] of [
+      'chrome://settings',
+      'file:///etc/passwd',
+      'chrome-extension://icabonnjfbldjdjdlidaagfclkhgakhe/options.html',
+    ].entries()) {
+      ext.tabs.get(numericTabId)!.url = badUrl
+      ext.send({
+        type: 'cdpEvent',
+        tabId: numericTabId,
+        method: 'Page.frameNavigated',
+        params: { frame: { id: 'main', url: badUrl } },
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      const res = await tools.call(
+        14 + idx,
+        's-ext-strict',
+        'browser_snapshot',
+        {},
+        '',
+        undefined,
+        undefined,
+        strictOpts,
+      )
+      expect('error' in res && res.error.code, badUrl).toBe('not_allowed')
+    }
+    expect(vi.mocked(views.checkOrigin).mock.calls.length).toBe(checkCallsBeforeSchemes)
+
+    // 5. browser_tabs({ action: 'select' }) gates switching onto an unapproved external tab.
+    await tools.call(
+      20,
+      's-ext-strict',
+      'browser_navigate',
+      { url: 'http://localhost:5173/safe' },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    await external.shareTab('s-ext-strict', 'ext:prof-strict:77', { makeActive: false })
+    expect(external.agentTab('s-ext-strict')).toBe(tabId)
+
+    const selectDenied = await tools.call(
+      21,
+      's-ext-strict',
+      'browser_tabs',
+      { action: 'select', index: 1 },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('error' in selectDenied && selectDenied.error.code).toBe('not_allowed')
+    expect(external.agentTab('s-ext-strict')).toBe(tabId)
+
+    nextDecision = 'session'
+    const selectAllowed = await tools.call(
+      22,
+      's-ext-strict',
+      'browser_tabs',
+      { action: 'select', index: 1 },
+      '',
+      undefined,
+      undefined,
+      strictOpts,
+    )
+    expect('result' in selectAllowed).toBe(true)
+    expect(external.agentTab('s-ext-strict')).toBe('ext:prof-strict:77')
+  })
+
+  it('tracks and cleans up extension targetId mappings while staying backward-compatible with 0.1.3 extensions (#6325)', async () => {
+    const { external, tools, server } = await setup({ transport: 'tcp' })
+
+    // 1. Modern extension reporting optional targetId on tabs.list / tabUpdated / cdp.attach.
+    const modernExt = new MockExtensionClient()
+    modernExt.tabs.set(41, {
+      tabId: 41,
+      windowId: 1,
+      title: 'Docs',
+      url: 'https://docs.example.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+      targetId: 'CDP-TARGET-41',
+    })
+    modernExt.tabs.set(42, {
+      tabId: 42,
+      windowId: 1,
+      title: 'Dashboard',
+      url: 'https://dash.example.com',
+      active: false,
+      groupId: -1,
+      inKettuGroup: false,
+      targetId: 'CDP-TARGET-42',
+    })
+    await modernExt.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => modernExt.close())
+    modernExt.hello('prof-modern', 'Modern')
+    await vi.waitFor(() => {
+      expect(external.resolvedCdpTargetId('ext:prof-modern:41')).toBe('CDP-TARGET-41')
+      expect(external.resolvedCdpTargetId('ext:prof-modern:42')).toBe('CDP-TARGET-42')
+    })
+
+    // Updating a tab's targetId replaces the prior mapping cleanly.
+    modernExt.tabs.set(41, {
+      ...modernExt.tabs.get(41)!,
+      targetId: 'CDP-TARGET-41-NEW',
+    })
+    modernExt.send({ type: 'tabUpdated', tab: modernExt.tabs.get(41)! })
+    await vi.waitFor(() => {
+      expect(external.resolvedCdpTargetId('ext:prof-modern:41')).toBe('CDP-TARGET-41-NEW')
+    })
+
+    // Removing a tab clears its mapping immediately.
+    modernExt.tabs.delete(42)
+    modernExt.send({ type: 'tabRemoved', tabId: 42 })
+    await vi.waitFor(() => {
+      expect(external.resolvedCdpTargetId('ext:prof-modern:42')).toBeNull()
+    })
+
+    // Spoofed overlayConflict from the extension when no direct CDP peer exists is ignored.
+    external.setSessionEngine('s-modern', 'extension')
+    await external.shareTab('s-modern', 'ext:prof-modern:41', { makeActive: true })
+    expect('result' in (await tools.call(1, 's-modern', 'browser_snapshot', {}))).toBe(true)
+    expect(tools.control('s-modern').kind).toBe('agent')
+    const logBeforeSpoof = modernExt.protocolLog.length
+    modernExt.send({
+      type: 'overlayConflict',
+      tabId: 41,
+      targetId: 'CDP-TARGET-41-NEW',
+      conflictingHostId: '__kettu_ext_overlay_host__',
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(tools.control('s-modern').kind).toBe('agent')
+    expect(modernExt.attached.has(41)).toBe(true)
+    expect(
+      modernExt.protocolLog
+        .slice(logBeforeSpoof)
+        .some(
+          (entry) =>
+            (entry.method === 'overlay.update' && entry.kind === 'idle') ||
+            entry.method === 'cdp.detach',
+        ),
+    ).toBe(false)
+
+    // Disconnecting the extension instance clears all remaining targetId mappings for that instance.
+    modernExt.close()
+    await vi.waitFor(() => {
+      expect(external.resolvedCdpTargetId('ext:prof-modern:41')).toBeNull()
+    })
+
+    // 2. Legacy 0.1.3 extension omitting targetId everywhere continues working with zero degradation.
+    const legacyExt = new MockExtensionClient()
+    legacyExt.tabs.set(55, {
+      tabId: 55,
+      windowId: 1,
+      title: 'Legacy Page',
+      url: 'https://legacy.example.com',
+      active: true,
+      groupId: -1,
+      inKettuGroup: false,
+    })
+    await legacyExt.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => legacyExt.close())
+    legacyExt.hello('prof-legacy', 'Legacy')
+    await vi.waitFor(() => {
+      expect(external.getExtensionServer().listConnections()).toHaveLength(1)
+    })
+
+    external.setSessionEngine('s-legacy', 'extension')
+    await external.shareTab('s-legacy', 'ext:prof-legacy:55', { makeActive: true })
+    expect(external.resolvedCdpTargetId('ext:prof-legacy:55')).toBeNull()
+    const legacySnap = await tools.call(2, 's-legacy', 'browser_snapshot', {})
+    expect('result' in legacySnap).toBe(true)
+    expect(tools.control('s-legacy').kind).toBe('agent')
+    expect(legacyExt.attached.has(55)).toBe(true)
+  })
+})
+
+describe('ExtensionServer multi-instance socket protection (#5593)', () => {
+  const cleanups: (() => Promise<void> | void)[] = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'does not unlink or take over a live Unix socket and does not unlink it on close',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-'))
+      cleanups.push(() => rm(dir, { recursive: true, force: true }))
+      const socketPath = join(dir, 'browser.sock')
+      const connectFilePath = join(dir, 'browser-host.txt')
+
+      const first = new ExtensionServer({
+        appVersion: '1.0.0',
+        transport: 'unix',
+        socketPath,
+        connectFilePath,
+      })
+      await first.start()
+      cleanups.push(() => first.close())
+
+      const firstIno = (await lstat(socketPath)).ino
+      const firstConnect = await readFile(connectFilePath, 'utf8')
+
+      const ext = new MockExtensionClient()
+      await ext.connectUnix(socketPath)
+      cleanups.push(() => ext.close())
+      ext.hello('prof-primary', 'Primary')
+      await vi.waitFor(() => {
+        expect(first.listConnections()).toHaveLength(1)
+      })
+
+      // A second instance sharing the socket path must fail to take over without touching disk.
+      const second = new ExtensionServer({
+        appVersion: '1.0.0-dev',
+        transport: 'unix',
+        socketPath,
+        connectFilePath,
+      })
+      await expect(second.start()).rejects.toMatchObject({ code: 'EADDRINUSE' })
+      expect(second.isListening).toBe(false)
+      expect(second.ipcPath).toBeNull()
+
+      // Closing the second instance must not unlink the primary instance's socket or descriptor.
+      await second.close()
+      expect((await lstat(socketPath)).ino).toBe(firstIno)
+      expect(await readFile(connectFilePath, 'utf8')).toBe(firstConnect)
+
+      // Existing and new extension connections continue reaching the primary instance.
+      expect(await first.getConnection('prof-primary')!.ping()).toBeGreaterThanOrEqual(0)
+      const secondClient = new MockExtensionClient()
+      await secondClient.connectUnix(socketPath)
+      cleanups.push(() => secondClient.close())
+      secondClient.hello('prof-secondary', 'Secondary')
+      await vi.waitFor(() => {
+        expect(first.listConnections()).toHaveLength(2)
+      })
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'cleans up a stale Unix socket left by a crashed process and binds cleanly',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-'))
+      cleanups.push(() => rm(dir, { recursive: true, force: true }))
+      const socketPath = join(dir, 'browser.sock')
+      const connectFilePath = join(dir, 'browser-host.txt')
+
+      // Spawn a short-lived process that binds the socket and exits via SIGKILL to leave a real
+      // stale Unix domain socket file behind.
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            '-e',
+            `require('node:net').createServer().listen(${JSON.stringify(socketPath)}, () => process.kill(process.pid, 'SIGKILL'))`,
+          ],
+          { stdio: 'ignore' },
+        )
+        child.once('error', reject)
+        child.once('exit', () => resolve())
+      })
+      expect((await lstat(socketPath)).isSocket()).toBe(true)
+
+      const server = new ExtensionServer({
+        appVersion: '1.0.0',
+        transport: 'unix',
+        socketPath,
+        connectFilePath,
+      })
+      await server.start()
+      cleanups.push(() => server.close())
+
+      expect(server.isListening).toBe(true)
+      expect(server.ipcPath).toBe(socketPath)
+      const ext = new MockExtensionClient()
+      await ext.connectUnix(socketPath)
+      cleanups.push(() => ext.close())
+      ext.hello('prof-recovered', 'Recovered')
+      await vi.waitFor(() => {
+        expect(server.listConnections()).toHaveLength(1)
+      })
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses to unlink a non-socket file and preserves a socket replaced by another instance on close',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-'))
+      cleanups.push(() => rm(dir, { recursive: true, force: true }))
+
+      // Regular file at socketPath must not be unlinked.
+      const regularPath = join(dir, 'not-a-socket')
+      await writeFile(regularPath, 'keep-me', 'utf8')
+      const blocked = new ExtensionServer({
+        appVersion: '1.0.0',
+        transport: 'unix',
+        socketPath: regularPath,
+        connectFilePath: join(dir, 'unused.txt'),
+      })
+      await expect(blocked.start()).rejects.toThrow(/not a socket/)
+      expect(await readFile(regularPath, 'utf8')).toBe('keep-me')
+
+      // If another process externally replaces the socket while `first` is running, `first.close()`
+      // must leave the replacement socket and connect file intact.
+      const socketPath = join(dir, 'browser.sock')
+      const connectFilePath = join(dir, 'browser-host.txt')
+      const first = new ExtensionServer({
+        appVersion: '1.0.0',
+        transport: 'unix',
+        socketPath,
+        connectFilePath,
+      })
+      await first.start()
+      cleanups.push(() => first.close())
+
+      await unlink(socketPath)
+      const replacement = new ExtensionServer({
+        appVersion: '2.0.0',
+        transport: 'unix',
+        socketPath,
+        connectFilePath,
+      })
+      await replacement.start()
+      cleanups.push(() => replacement.close())
+      const replacementIno = (await lstat(socketPath)).ino
+
+      await first.close()
+      expect((await lstat(socketPath)).ino).toBe(replacementIno)
+      expect(await readFile(connectFilePath, 'utf8')).toContain(`socket=${socketPath}`)
+
+      const ext = new MockExtensionClient()
+      await ext.connectUnix(socketPath)
+      cleanups.push(() => ext.close())
+      ext.hello('prof-replacement', 'Replacement')
+      await vi.waitFor(() => {
+        expect(replacement.listConnections()).toHaveLength(1)
+      })
+    },
+  )
+
+  it('does not overwrite or unlink a live TCP connect descriptor, and recovers when stale', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const connectFilePath = join(dir, 'browser-host.txt')
+
+    const first = new ExtensionServer({
+      appVersion: '1.0.0',
+      transport: 'tcp',
+      connectFilePath,
+    })
+    await first.start()
+    cleanups.push(() => first.close())
+    const firstConnect = await readFile(connectFilePath, 'utf8')
+
+    const second = new ExtensionServer({
+      appVersion: '1.0.0-dev',
+      transport: 'tcp',
+      connectFilePath,
+    })
+    await expect(second.start()).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    expect(second.isListening).toBe(false)
+    await second.close()
+    expect(await readFile(connectFilePath, 'utf8')).toBe(firstConnect)
+
+    // Once the first server closes, a stale connect file pointing at the closed port does not block.
+    const deadPort = first.port!
+    await first.close()
+    await writeFile(
+      connectFilePath,
+      `kettu-browser-host 1\nport=${deadPort}\ntoken=stale\n`,
+      'utf8',
+    )
+
+    const third = new ExtensionServer({
+      appVersion: '1.0.1',
+      transport: 'tcp',
+      connectFilePath,
+    })
+    await third.start()
+    cleanups.push(() => third.close())
+    expect(third.isListening).toBe(true)
+    expect(await readFile(connectFilePath, 'utf8')).toContain(`port=${third.port}`)
+  })
+
+  it('forwards extensionUpdate in stateSync for outdated offline extensions and handles openExtensionUpdate userAction', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kettu-ext-update-proto-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const focusKettu = vi.fn()
+    const onOpenExtensionUpdate = vi.fn()
+    const onExtensionConnectionsChanged = vi.fn()
+    let latestVersion: string | null = '0.1.3'
+
+    const external = new ExternalBrowserManager({
+      env: {
+        platform: 'darwin',
+        home: dir,
+        localAppData: null,
+        configHome: null,
+        programFiles: [],
+      },
+      appVersion: '0.1.80',
+      settings: () => ({ ...DEFAULT_SETTINGS }),
+      control: () => IDLE_CONTROL,
+      isInjecting: () => false,
+      gateControl: () => Promise.resolve(),
+      checkOrigin: async () => 'allow',
+      needsOriginApproval: () => false,
+      watchTarget: vi.fn(),
+      reattachedTarget: vi.fn(),
+      forgetTarget: vi.fn(),
+      dialogOpened: vi.fn(),
+      userTakeOver: vi.fn(),
+      userHandBack: vi.fn(),
+      userAnswerAsk: vi.fn(),
+      agentTabClosed: vi.fn(),
+      focusKettu,
+      extensionUpdateFor: (conn) =>
+        latestVersion && conn.extensionVersion !== latestVersion
+          ? {
+              latestVersion,
+              releaseUrl: `https://github.com/KettuAI/browser-extension/releases/tag/v${latestVersion}`,
+            }
+          : null,
+      onExtensionConnectionsChanged,
+      onOpenExtensionUpdate,
+      onSessionState: vi.fn(),
+      log: vi.fn(),
+      registerHost: async () => ({
+        hostPath: '/tmp/kettu-browser-host',
+        registeredBrowsers: ['Microsoft Edge'],
+        error: null,
+      }),
+      extensionServerOptions: {
+        transport: 'tcp',
+        connectFilePath: join(dir, 'browser-host.txt'),
+      },
+    })
+    await external.startExtensionHost()
+    cleanups.push(() => external.shutdown())
+    const server = external.getExtensionServer()
+
+    const ext = new MockExtensionClient()
+    await ext.connectTcp(server.port!, server.authToken!)
+    cleanups.push(() => ext.close())
+    ext.hello('edge-default', 'Default', { browserId: 'edge', browserName: 'Microsoft Edge' })
+
+    await vi.waitFor(() => {
+      expect(onExtensionConnectionsChanged).toHaveBeenCalledWith('connect')
+      expect(ext.receivedStates.length).toBeGreaterThan(0)
+    })
+
+    const initialState = ext.receivedStates.at(-1) as Record<string, unknown>
+    expect(initialState.extensionUpdate).toEqual({
+      latestVersion: '0.1.3',
+      releaseUrl: 'https://github.com/KettuAI/browser-extension/releases/tag/v0.1.3',
+    })
+
+    // User clicks "Update in Kettu" inside the extension popup.
+    ext.send({ type: 'userAction', action: 'openExtensionUpdate' })
+    await vi.waitFor(() => {
+      expect(focusKettu).toHaveBeenCalledTimes(1)
+      expect(onOpenExtensionUpdate).toHaveBeenCalledTimes(1)
+    })
+    expect(onOpenExtensionUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        instanceId: 'edge-default',
+        browserId: 'edge',
+        browserName: 'Microsoft Edge',
+      }),
+    )
+
+    // Clearing the update pushes a stateSync with extensionUpdate: null.
+    const countBefore = ext.receivedStates.length
+    latestVersion = null
+    external.notifyExtensionUpdateChanged()
+    await vi.waitFor(() => {
+      expect(ext.receivedStates.length).toBeGreaterThan(countBefore)
+    })
+    expect((ext.receivedStates.at(-1) as Record<string, unknown>).extensionUpdate).toBeNull()
   })
 })

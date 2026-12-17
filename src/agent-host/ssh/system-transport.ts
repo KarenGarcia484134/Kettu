@@ -13,11 +13,14 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { Duplex } from 'node:stream'
 import {
+  classifySshProbeError,
   DEFAULT_SSH_EXEC_TIMEOUT_SEC,
+  isSshCredentialErrorCode,
   MAX_SSH_EXEC_OUTPUT_BYTES,
   MAX_SSH_EXEC_TIMEOUT_SEC,
   MAX_SSH_READ_BYTES,
   MAX_SSH_READ_LINES,
+  sanitizeSshRawError,
   type ManagedSshServer,
   type SshTestResult,
 } from '@shared/ssh-vault'
@@ -57,6 +60,7 @@ import {
   looksBinary,
   parseRemoteOsOutput,
   REMOTE_OS_PROBE_COMMAND,
+  SshExecAbortedError,
   SshHostKeyMismatchError,
   SshUnverifiedHostError,
   type SshExecOutput,
@@ -87,9 +91,28 @@ interface SystemControlEntry {
   activeChildren: Set<ChildProcess>
   inFlight: number
   forwardHolds: number
+  execHolds: number
   onTeardown: Set<() => void>
   idleTimer: NodeJS.Timeout | null
   tornDown: boolean
+}
+
+interface PendingControlEntry {
+  key: string
+  sessionId: string
+  serverId: string
+  alias: string
+  busyHolds: number
+  execHolds: number
+  revoked: boolean
+  promise: Promise<SystemControlEntry>
+}
+
+class ControlEntryRevokedError extends Error {
+  constructor(alias: string) {
+    super(`SSH connection to "${alias}" was closed before initialization completed.`)
+    this.name = 'ControlEntryRevokedError'
+  }
 }
 
 export interface SystemSshTransportOptions {
@@ -110,8 +133,14 @@ interface RawRunResult {
   stderr: string
   truncated: boolean
   timedOut: boolean
+  spawned: boolean
+  aborted: boolean
+  killedByTeardown: boolean
   spawnError?: NodeJS.ErrnoException
 }
+
+const POST_LAUNCH_DISCONNECT_RE =
+  /client_loop:\s*send disconnect|Broken pipe|Connection to .+ closed by remote host|Shared connection to .+ closed/i
 
 /** Extracts an OpenSSH `SHA256:...` fingerprint printed in stderr when available. */
 function extractStderrFingerprint(stderr: string): string | undefined {
@@ -154,7 +183,9 @@ export class SystemSshTransport implements SshTransport {
   private readonly controlPersistSec: number
   private readonly instanceId = randomBytes(4).toString('hex')
   private readonly entries = new Map<string, SystemControlEntry>()
+  private readonly creatingEntries = new Map<string, PendingControlEntry>()
   private readonly pendingExits = new Set<Promise<void>>()
+  private readonly teardownKilled = new WeakSet<ChildProcess>()
   private controlDirPromise: Promise<string> | null = null
 
   constructor(options: SystemSshTransportOptions = {}) {
@@ -248,35 +279,109 @@ export class SystemSshTransport implements SshTransport {
     return sockPath
   }
 
+  private isEntryActive(entry: SystemControlEntry): boolean {
+    return !entry.tornDown && this.entries.get(entry.key) === entry
+  }
+
   private async ensureControlEntry(
     sessionId: string,
     server: ManagedSshServer,
+    options?: { holdBusy?: boolean; holdExec?: boolean },
   ): Promise<SystemControlEntry> {
+    const holdBusy = options?.holdBusy === true
+    const holdExec = options?.holdExec === true
     const key = this.poolKey(sessionId, server.id)
     const existing = this.entries.get(key)
     if (existing && !existing.tornDown) {
-      if (existing.idleTimer) {
+      if (holdBusy) this.markBusy(existing, 1)
+      if (holdExec) this.markExecHold(existing, 1)
+      if (!holdBusy && !holdExec && existing.idleTimer) {
         clearTimeout(existing.idleTimer)
         existing.idleTimer = null
       }
       return existing
     }
-    const controlPath = await this.controlSocketPath(sessionId, server.id)
-    const created: SystemControlEntry = {
+
+    const inflight = this.creatingEntries.get(key)
+    if (inflight && !inflight.revoked) {
+      if (holdBusy) inflight.busyHolds++
+      if (holdExec) inflight.execHolds++
+      return inflight.promise
+    }
+
+    const pending: PendingControlEntry = {
       key,
       sessionId,
       serverId: server.id,
       alias: server.alias,
-      controlPath,
-      activeChildren: new Set(),
-      inFlight: 0,
-      forwardHolds: 0,
-      onTeardown: new Set(),
-      idleTimer: null,
-      tornDown: false,
+      busyHolds: holdBusy ? 1 : 0,
+      execHolds: holdExec ? 1 : 0,
+      revoked: false,
+      promise: Promise.resolve() as unknown as Promise<SystemControlEntry>,
     }
-    this.entries.set(key, created)
-    return created
+    this.creatingEntries.set(key, pending)
+    pending.promise = this.createControlEntry(pending)
+    return pending.promise
+  }
+
+  private async createControlEntry(pending: PendingControlEntry): Promise<SystemControlEntry> {
+    try {
+      const controlPath = await this.controlSocketPath(pending.sessionId, pending.serverId)
+      if (pending.revoked || this.creatingEntries.get(pending.key) !== pending) {
+        throw new ControlEntryRevokedError(pending.alias)
+      }
+      const existing = this.entries.get(pending.key)
+      if (existing && !existing.tornDown) {
+        existing.inFlight += pending.busyHolds
+        existing.execHolds += pending.execHolds
+        this.scheduleIdleIfUnused(existing)
+        return existing
+      }
+      const created: SystemControlEntry = {
+        key: pending.key,
+        sessionId: pending.sessionId,
+        serverId: pending.serverId,
+        alias: pending.alias,
+        controlPath,
+        activeChildren: new Set(),
+        inFlight: pending.busyHolds,
+        forwardHolds: 0,
+        execHolds: pending.execHolds,
+        onTeardown: new Set(),
+        idleTimer: null,
+        tornDown: false,
+      }
+      this.entries.set(pending.key, created)
+      this.scheduleIdleIfUnused(created)
+      return created
+    } finally {
+      if (this.creatingEntries.get(pending.key) === pending) {
+        this.creatingEntries.delete(pending.key)
+      }
+    }
+  }
+
+  private revokePendingEntries(predicate: (pending: PendingControlEntry) => boolean): void {
+    for (const [key, pending] of [...this.creatingEntries.entries()]) {
+      if (!predicate(pending)) continue
+      pending.revoked = true
+      if (this.creatingEntries.get(key) === pending) {
+        this.creatingEntries.delete(key)
+      }
+    }
+  }
+
+  private prepareKnownHosts(
+    info: { hostPattern: string; userFiles: string[]; globalFiles: string[] },
+    runtimeDir: string,
+  ): ReturnType<typeof buildEffectiveKnownHostsFiles> {
+    return buildEffectiveKnownHostsFiles({
+      hostPattern: info.hostPattern,
+      userFiles: info.userFiles,
+      globalFiles: info.globalFiles,
+      kettuFile: this.knownHostsFile,
+      runtimeDir,
+    })
   }
 
   private controlArgsFor(entry: SystemControlEntry | null): string[] {
@@ -341,6 +446,9 @@ export class SystemSshTransport implements SshTransport {
   }
 
   async exec(options: SshExecRequest): Promise<SshExecOutput> {
+    if (options.signal?.aborted) {
+      throw new SshExecAbortedError({ remoteStarted: false })
+    }
     const startedAt = Date.now()
     const timeoutMs =
       Math.min(
@@ -348,44 +456,76 @@ export class SystemSshTransport implements SshTransport {
         MAX_SSH_EXEC_TIMEOUT_SEC,
       ) * 1000
 
-    const entry = await this.ensureControlEntry(options.sessionId, options.server)
-    this.markBusy(entry, 1)
-
-    const info = await this.resolveAliasInfo(options.server)
-    if (info.missingSsh) {
-      this.markBusy(entry, -1)
-      throw new Error('OpenSSH client (ssh) is not installed on this host.')
-    }
-    const runtimeDir = await this.ensureControlDir()
-    const kh = await buildEffectiveKnownHostsFiles({
-      hostPattern: info.hostPattern,
-      userFiles: info.userFiles,
-      globalFiles: info.globalFiles,
-      kettuFile: this.knownHostsFile,
-      runtimeDir,
-    })
-
-    const fullCommand = options.cwd
-      ? `cd ${quotePosix(options.cwd)} && (${options.command})`
-      : options.command
-
-    const args = [
-      ...this.program.args,
-      ...this.configArgs(),
-      ...SSH_BASE_OPTIONS,
-      ...this.controlArgsFor(entry),
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-o',
-      'UpdateHostKeys=no',
-      '-o',
-      `UserKnownHostsFile=${formatUserKnownHostsOption(kh.userKnownHostsFiles)}`,
-      '--',
-      options.server.alias,
-      fullCommand,
-    ]
-
+    const surviveTurnEnd = options.surviveTurnEnd === true
+    let entry: SystemControlEntry
     try {
+      entry = await this.ensureControlEntry(options.sessionId, options.server, {
+        holdBusy: true,
+        holdExec: surviveTurnEnd,
+      })
+    } catch (error) {
+      if (error instanceof ControlEntryRevokedError) {
+        throw new SshExecAbortedError({
+          remoteStarted: false,
+          alias: options.server.alias,
+          durationMs: Date.now() - startedAt,
+          message: error.message,
+        })
+      }
+      throw error
+    }
+
+    let kh: Awaited<ReturnType<typeof buildEffectiveKnownHostsFiles>> | null = null
+    try {
+      const checkPreLaunch = (): void => {
+        if (options.signal?.aborted) {
+          throw new SshExecAbortedError({
+            remoteStarted: false,
+            alias: options.server.alias,
+            durationMs: Date.now() - startedAt,
+          })
+        }
+        if (!this.isEntryActive(entry)) {
+          throw new SshExecAbortedError({
+            remoteStarted: false,
+            alias: options.server.alias,
+            durationMs: Date.now() - startedAt,
+            message: `SSH connection to "${options.server.alias}" was closed before starting the command.`,
+          })
+        }
+      }
+
+      checkPreLaunch()
+      const info = await this.resolveAliasInfo(options.server)
+      if (info.missingSsh) {
+        throw new Error('OpenSSH client (ssh) is not installed on this host.')
+      }
+      checkPreLaunch()
+      const runtimeDir = await this.ensureControlDir()
+      checkPreLaunch()
+      kh = await this.prepareKnownHosts(info, runtimeDir)
+      checkPreLaunch()
+
+      const fullCommand = options.cwd
+        ? `cd ${quotePosix(options.cwd)} && (${options.command})`
+        : options.command
+
+      const args = [
+        ...this.program.args,
+        ...this.configArgs(),
+        ...SSH_BASE_OPTIONS,
+        ...this.controlArgsFor(entry),
+        '-o',
+        'StrictHostKeyChecking=yes',
+        '-o',
+        'UpdateHostKeys=no',
+        '-o',
+        `UserKnownHostsFile=${formatUserKnownHostsOption(kh.userKnownHostsFiles)}`,
+        '--',
+        options.server.alias,
+        fullCommand,
+      ]
+
       const run = await this.spawnBuffered(args, {
         entry,
         timeoutMs,
@@ -393,29 +533,91 @@ export class SystemSshTransport implements SshTransport {
         maxStderrBytes: MAX_SSH_EXEC_OUTPUT_BYTES,
         signal: options.signal,
       })
+      const stdout = run.stdout.toString('utf8')
+      const durationMs = Date.now() - startedAt
 
       if (run.spawnError?.code === 'ENOENT') {
         throw new Error('OpenSSH client (ssh) is not installed on this host.')
       }
       if (run.spawnError) throw run.spawnError
-      if (options.signal?.aborted) throw new Error('SSH execution was cancelled.')
+      if (run.aborted || options.signal?.aborted) {
+        throw new SshExecAbortedError({
+          remoteStarted: run.spawned,
+          alias: options.server.alias,
+          stdout,
+          stderr: run.stderr,
+          truncated: run.truncated,
+          durationMs,
+        })
+      }
+      if (run.killedByTeardown && !run.spawned) {
+        throw new SshExecAbortedError({
+          remoteStarted: false,
+          alias: options.server.alias,
+          durationMs,
+          message: `SSH connection to "${options.server.alias}" was closed before starting the command.`,
+        })
+      }
+      if (run.timedOut) {
+        return {
+          exitCode: null,
+          stdout,
+          stderr: run.stderr,
+          truncated: run.truncated,
+          timedOut: true,
+          remoteStarted: true,
+          durationMs,
+        }
+      }
+      if (run.killedByTeardown || run.code === null) {
+        return {
+          exitCode: null,
+          ...(run.signal ? { signal: run.signal } : {}),
+          stdout,
+          stderr: run.stderr,
+          truncated: run.truncated,
+          timedOut: false,
+          remoteStarted: true,
+          disconnectedAfterLaunch: true,
+          durationMs,
+        }
+      }
 
-      if (!run.timedOut && run.code === 255) {
+      if (run.code === 255) {
+        if (POST_LAUNCH_DISCONNECT_RE.test(run.stderr) || run.stdout.length > 0) {
+          const detail = lastLines(run.stderr, 4)
+          return {
+            exitCode: null,
+            stdout,
+            stderr: run.stderr,
+            truncated: run.truncated,
+            timedOut: false,
+            remoteStarted: true,
+            disconnectedAfterLaunch: true,
+            ...(detail ? { transportError: detail } : {}),
+            durationMs,
+          }
+        }
         await this.throwClassifiedSshError(options.server, info, run.stderr)
       }
 
       return {
-        exitCode: run.timedOut ? null : run.code,
+        exitCode: run.code,
         ...(run.signal ? { signal: run.signal } : {}),
-        stdout: run.stdout.toString('utf8'),
+        stdout,
         stderr: run.stderr,
         truncated: run.truncated,
-        timedOut: run.timedOut,
-        durationMs: Date.now() - startedAt,
+        timedOut: false,
+        remoteStarted: true,
+        durationMs,
       }
     } finally {
-      await kh.cleanup?.()
-      this.markBusy(entry, -1)
+      try {
+        await kh?.cleanup?.()
+      } finally {
+        if (surviveTurnEnd) this.markExecHold(entry, -1)
+        this.markBusy(entry, -1)
+      }
     }
   }
 
@@ -432,40 +634,47 @@ export class SystemSshTransport implements SshTransport {
     const mode = options.tailLines !== undefined ? 'tail' : 'head'
     const remoteCommand = buildRemoteReadFileCommand(options.remotePath, mode, maxBytes)
 
-    const entry = await this.ensureControlEntry(options.sessionId, options.server)
-    this.markBusy(entry, 1)
-
-    const info = await this.resolveAliasInfo(options.server)
-    if (info.missingSsh) {
-      this.markBusy(entry, -1)
-      throw new Error('OpenSSH client (ssh) is not installed on this host.')
-    }
-    const runtimeDir = await this.ensureControlDir()
-    const kh = await buildEffectiveKnownHostsFiles({
-      hostPattern: info.hostPattern,
-      userFiles: info.userFiles,
-      globalFiles: info.globalFiles,
-      kettuFile: this.knownHostsFile,
-      runtimeDir,
+    const entry = await this.ensureControlEntry(options.sessionId, options.server, {
+      holdBusy: true,
     })
 
-    const args = [
-      ...this.program.args,
-      ...this.configArgs(),
-      ...SSH_BASE_OPTIONS,
-      ...this.controlArgsFor(entry),
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-o',
-      'UpdateHostKeys=no',
-      '-o',
-      `UserKnownHostsFile=${formatUserKnownHostsOption(kh.userKnownHostsFiles)}`,
-      '--',
-      options.server.alias,
-      remoteCommand,
-    ]
-
+    let kh: Awaited<ReturnType<typeof buildEffectiveKnownHostsFiles>> | null = null
     try {
+      const checkPreLaunch = (): void => {
+        if (!this.isEntryActive(entry)) {
+          throw new Error(
+            `SSH connection to "${options.server.alias}" closed before reading "${options.remotePath}".`,
+          )
+        }
+      }
+
+      checkPreLaunch()
+      const info = await this.resolveAliasInfo(options.server)
+      if (info.missingSsh) {
+        throw new Error('OpenSSH client (ssh) is not installed on this host.')
+      }
+      checkPreLaunch()
+      const runtimeDir = await this.ensureControlDir()
+      checkPreLaunch()
+      kh = await this.prepareKnownHosts(info, runtimeDir)
+      checkPreLaunch()
+
+      const args = [
+        ...this.program.args,
+        ...this.configArgs(),
+        ...SSH_BASE_OPTIONS,
+        ...this.controlArgsFor(entry),
+        '-o',
+        'StrictHostKeyChecking=yes',
+        '-o',
+        'UpdateHostKeys=no',
+        '-o',
+        `UserKnownHostsFile=${formatUserKnownHostsOption(kh.userKnownHostsFiles)}`,
+        '--',
+        options.server.alias,
+        remoteCommand,
+      ]
+
       const run = await this.spawnBuffered(args, {
         entry,
         timeoutMs: DEFAULT_SSH_EXEC_TIMEOUT_SEC * 1000,
@@ -477,6 +686,13 @@ export class SystemSshTransport implements SshTransport {
         throw new Error('OpenSSH client (ssh) is not installed on this host.')
       }
       if (run.spawnError) throw run.spawnError
+      if (run.killedByTeardown) {
+        throw new Error(
+          run.spawned
+            ? `SSH connection to "${options.server.alias}" closed while reading "${options.remotePath}".`
+            : `SSH connection to "${options.server.alias}" closed before reading "${options.remotePath}".`,
+        )
+      }
       if (run.timedOut) {
         throw new Error(`Timed out reading "${options.remotePath}" on "${options.server.alias}".`)
       }
@@ -543,8 +759,11 @@ export class SystemSshTransport implements SshTransport {
         truncated: truncatedBySize || truncatedByLines,
       }
     } finally {
-      await kh.cleanup?.()
-      this.markBusy(entry, -1)
+      try {
+        await kh?.cleanup?.()
+      } finally {
+        this.markBusy(entry, -1)
+      }
     }
   }
 
@@ -553,184 +772,202 @@ export class SystemSshTransport implements SshTransport {
    * warms the ControlMaster on POSIX) so each local socket tunnels via `ssh -W` over it.
    */
   async acquireForForward(options: SshTransportContext): Promise<SshForwardClientLease> {
-    const entry = await this.ensureControlEntry(options.sessionId, options.server)
-    const info = await this.resolveAliasInfo(options.server)
-    if (info.missingSsh) {
-      throw new Error('OpenSSH client (ssh) is not installed on this host.')
-    }
-    const runtimeDir = await this.ensureControlDir()
-    const kh = await buildEffectiveKnownHostsFiles({
-      hostPattern: info.hostPattern,
-      userFiles: info.userFiles,
-      globalFiles: info.globalFiles,
-      kettuFile: this.knownHostsFile,
-      runtimeDir,
+    const entry = await this.ensureControlEntry(options.sessionId, options.server, {
+      holdBusy: true,
     })
 
-    // Verify connectivity, host key, and auth before binding the local listening port.
-    const warmupArgs = [
-      ...this.program.args,
-      ...this.configArgs(),
-      ...SSH_BASE_OPTIONS,
-      ...this.controlArgsFor(entry),
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-o',
-      'UpdateHostKeys=no',
-      '-o',
-      `UserKnownHostsFile=${formatUserKnownHostsOption(kh.userKnownHostsFiles)}`,
-      '--',
-      options.server.alias,
-      'true',
-    ]
-    const warmup = await this.spawnBuffered(warmupArgs, {
-      entry,
-      timeoutMs: PROBE_TIMEOUT_MS,
-      maxStdoutBytes: 4096,
-      maxStderrBytes: 16 * 1024,
-    })
-    if (warmup.spawnError?.code === 'ENOENT') {
-      await kh.cleanup?.()
-      throw new Error('OpenSSH client (ssh) is not installed on this host.')
-    }
-    if (warmup.spawnError) {
-      await kh.cleanup?.()
-      throw warmup.spawnError
-    }
-    if (warmup.timedOut) {
-      await kh.cleanup?.()
-      throw new Error(`Timed out connecting to "${options.server.alias}".`)
-    }
-    if (warmup.code === 255) {
-      await kh.cleanup?.()
-      await this.throwClassifiedSshError(options.server, info, warmup.stderr)
-    }
-
-    if (entry.tornDown) {
-      await kh.cleanup?.()
-      throw new Error(`SSH connection to "${options.server.alias}" closed before forwarding began.`)
-    }
-
-    this.markForwardHold(entry, 1)
-    const khOption = formatUserKnownHostsOption(kh.userKnownHostsFiles)
-    let released = false
-    const listeners = new Set<() => void>()
-
-    const cleanupKh = (): void => {
-      void kh.cleanup?.()
-    }
-    entry.onTeardown.add(cleanupKh)
-
-    return {
-      sessionId: entry.sessionId,
-      serverId: entry.serverId,
-      openForwardStream: (_srcIp, _srcPort, remoteHost, remotePort, callback) => {
-        if (entry.tornDown) {
-          callback(new Error(`SSH connection to "${options.server.alias}" is closed.`))
-          return
+    let kh: Awaited<ReturnType<typeof buildEffectiveKnownHostsFiles>> | null = null
+    let handedOff = false
+    try {
+      const checkPreLaunch = (): void => {
+        if (!this.isEntryActive(entry)) {
+          throw new Error(
+            `SSH connection to "${options.server.alias}" closed before forwarding began.`,
+          )
         }
-        const target = formatForwardTarget(remoteHost, remotePort)
-        const child = spawn(
-          this.program.command,
-          [
-            ...this.program.args,
-            ...this.configArgs(),
-            ...SSH_BASE_OPTIONS,
-            ...this.controlArgsFor(entry),
-            '-o',
-            'StrictHostKeyChecking=yes',
-            '-o',
-            'UpdateHostKeys=no',
-            '-o',
-            `UserKnownHostsFile=${khOption}`,
-            '-W',
-            target,
-            '--',
-            options.server.alias,
-          ],
-          {
-            env: this.program.env ?? process.env,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          },
+      }
+
+      checkPreLaunch()
+      const info = await this.resolveAliasInfo(options.server)
+      if (info.missingSsh) {
+        throw new Error('OpenSSH client (ssh) is not installed on this host.')
+      }
+      checkPreLaunch()
+      const runtimeDir = await this.ensureControlDir()
+      checkPreLaunch()
+      kh = await this.prepareKnownHosts(info, runtimeDir)
+      checkPreLaunch()
+
+      // Verify connectivity, host key, and auth before binding the local listening port.
+      const warmupArgs = [
+        ...this.program.args,
+        ...this.configArgs(),
+        ...SSH_BASE_OPTIONS,
+        ...this.controlArgsFor(entry),
+        '-o',
+        'StrictHostKeyChecking=yes',
+        '-o',
+        'UpdateHostKeys=no',
+        '-o',
+        `UserKnownHostsFile=${formatUserKnownHostsOption(kh.userKnownHostsFiles)}`,
+        '--',
+        options.server.alias,
+        'true',
+      ]
+      const warmup = await this.spawnBuffered(warmupArgs, {
+        entry,
+        timeoutMs: PROBE_TIMEOUT_MS,
+        maxStdoutBytes: 4096,
+        maxStderrBytes: 16 * 1024,
+      })
+      if (warmup.killedByTeardown) {
+        throw new Error(
+          `SSH connection to "${options.server.alias}" closed before forwarding began.`,
         )
-        entry.activeChildren.add(child)
-        let settled = false
-        let stderr = ''
-        child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-          stderr = (stderr + chunk).slice(-4096)
-        })
-        child.once('error', (err) => {
-          entry.activeChildren.delete(child)
-          if (!settled) {
-            settled = true
-            callback(err)
+      }
+      if (warmup.spawnError?.code === 'ENOENT') {
+        throw new Error('OpenSSH client (ssh) is not installed on this host.')
+      }
+      if (warmup.spawnError) {
+        throw warmup.spawnError
+      }
+      if (warmup.timedOut) {
+        throw new Error(`Timed out connecting to "${options.server.alias}".`)
+      }
+      if (warmup.code === 255) {
+        await this.throwClassifiedSshError(options.server, info, warmup.stderr)
+      }
+      checkPreLaunch()
+
+      this.markForwardHold(entry, 1)
+      handedOff = true
+      const khCleanup = kh.cleanup
+      const khOption = formatUserKnownHostsOption(kh.userKnownHostsFiles)
+      let released = false
+      const listeners = new Set<() => void>()
+
+      const cleanupKh = (): void => {
+        void khCleanup?.()
+      }
+      entry.onTeardown.add(cleanupKh)
+
+      return {
+        sessionId: entry.sessionId,
+        serverId: entry.serverId,
+        openForwardStream: (_srcIp, _srcPort, remoteHost, remotePort, callback) => {
+          if (!this.isEntryActive(entry)) {
+            callback(new Error(`SSH connection to "${options.server.alias}" is closed.`))
+            return
           }
-        })
-        child.once('close', () => {
-          entry.activeChildren.delete(child)
-        })
-        child.once('spawn', () => {
-          if (settled) return
-          settled = true
-          const stream = Duplex.from({
-            readable: child.stdout,
-            writable: child.stdin,
-          }) as SshForwardStream
-          stream.close = () => {
-            try {
-              child.stdin.end()
-            } catch {
-              // Ignore stdin close errors.
-            }
-            if (!stream.destroyed) stream.destroy()
-            setTimeout(() => {
-              if (child.exitCode === null && !child.killed) {
-                try {
-                  child.kill()
-                } catch {
-                  // Ignore kill errors.
-                }
-              }
-            }, CLOSE_GRACE_MS).unref()
-          }
-          child.stdin.on('error', () => {})
-          child.stdout.on('error', () => {})
-          child.once('close', () => {
-            if (!stream.destroyed) stream.destroy()
+          const target = formatForwardTarget(remoteHost, remotePort)
+          const child = spawn(
+            this.program.command,
+            [
+              ...this.program.args,
+              ...this.configArgs(),
+              ...SSH_BASE_OPTIONS,
+              ...this.controlArgsFor(entry),
+              '-o',
+              'StrictHostKeyChecking=yes',
+              '-o',
+              'UpdateHostKeys=no',
+              '-o',
+              `UserKnownHostsFile=${khOption}`,
+              '-W',
+              target,
+              '--',
+              options.server.alias,
+            ],
+            {
+              env: this.program.env ?? process.env,
+              stdio: ['pipe', 'pipe', 'pipe'],
+              windowsHide: true,
+            },
+          )
+          entry.activeChildren.add(child)
+          let settled = false
+          let stderr = ''
+          child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+            stderr = (stderr + chunk).slice(-4096)
           })
-          callback(undefined, stream)
-        })
-      },
-      isClosed: () => entry.tornDown,
-      onDisconnect: (listener) => {
-        if (entry.tornDown) {
-          queueMicrotask(listener)
-          return () => {}
-        }
-        const wrapped = (): void => {
-          listeners.delete(wrapped)
-          entry.onTeardown.delete(wrapped)
-          listener()
-        }
-        listeners.add(wrapped)
-        entry.onTeardown.add(wrapped)
-        return () => {
-          listeners.delete(wrapped)
-          entry.onTeardown.delete(wrapped)
-        }
-      },
-      release: () => {
-        if (released) return
-        released = true
-        for (const wrapped of listeners) {
-          entry.onTeardown.delete(wrapped)
-        }
-        listeners.clear()
-        entry.onTeardown.delete(cleanupKh)
-        cleanupKh()
-        this.markForwardHold(entry, -1)
-      },
+          child.once('error', (err) => {
+            entry.activeChildren.delete(child)
+            if (!settled) {
+              settled = true
+              callback(err)
+            }
+          })
+          child.once('close', () => {
+            entry.activeChildren.delete(child)
+          })
+          child.once('spawn', () => {
+            if (settled) return
+            settled = true
+            const stream = Duplex.from({
+              readable: child.stdout,
+              writable: child.stdin,
+            }) as SshForwardStream
+            stream.close = () => {
+              try {
+                child.stdin.end()
+              } catch {
+                // Ignore stdin close errors.
+              }
+              if (!stream.destroyed) stream.destroy()
+              setTimeout(() => {
+                if (child.exitCode === null && !child.killed) {
+                  try {
+                    child.kill()
+                  } catch {
+                    // Ignore kill errors.
+                  }
+                }
+              }, CLOSE_GRACE_MS).unref()
+            }
+            child.stdin.on('error', () => {})
+            child.stdout.on('error', () => {})
+            child.once('close', () => {
+              if (!stream.destroyed) stream.destroy()
+            })
+            callback(undefined, stream)
+          })
+        },
+        isClosed: () => !this.isEntryActive(entry),
+        onDisconnect: (listener) => {
+          if (!this.isEntryActive(entry)) {
+            queueMicrotask(listener)
+            return () => {}
+          }
+          const wrapped = (): void => {
+            listeners.delete(wrapped)
+            entry.onTeardown.delete(wrapped)
+            listener()
+          }
+          listeners.add(wrapped)
+          entry.onTeardown.add(wrapped)
+          return () => {
+            listeners.delete(wrapped)
+            entry.onTeardown.delete(wrapped)
+          }
+        },
+        release: () => {
+          if (released) return
+          released = true
+          for (const wrapped of listeners) {
+            entry.onTeardown.delete(wrapped)
+          }
+          listeners.clear()
+          entry.onTeardown.delete(cleanupKh)
+          cleanupKh()
+          this.markForwardHold(entry, -1)
+        },
+      }
+    } finally {
+      try {
+        if (!handedOff) await kh?.cleanup?.()
+      } finally {
+        this.markBusy(entry, -1)
+      }
     }
   }
 
@@ -771,6 +1008,7 @@ export class SystemSshTransport implements SshTransport {
       return {
         ...base,
         status: 'error',
+        errorCode: 'ssh_client_missing',
         error: 'OpenSSH client (ssh) is not installed on this host.',
       }
     }
@@ -779,6 +1017,7 @@ export class SystemSshTransport implements SshTransport {
         ...base,
         status: 'unreachable',
         unreachableCause: 'not in SSH config',
+        errorCode: 'ssh_config_missing',
         error: `Could not resolve "${server.alias}" from ~/.ssh/config.`,
       }
     }
@@ -831,17 +1070,26 @@ export class SystemSshTransport implements SshTransport {
         return {
           ...base,
           status: 'error',
+          errorCode: 'ssh_client_missing',
           error: 'OpenSSH client (ssh) is not installed on this host.',
         }
       }
       if (run.spawnError) {
-        return { ...base, status: 'error', error: run.spawnError.message }
+        return {
+          ...base,
+          status: 'error',
+          errorCode: classifySshProbeError(run.spawnError.message, {
+            errnoCode: run.spawnError.code,
+          }),
+          error: sanitizeSshRawError(run.spawnError.message),
+        }
       }
       if (run.timedOut) {
         return {
           ...base,
           status: 'unreachable',
           unreachableCause: 'timed out',
+          errorCode: 'timeout',
           error: 'Connection timed out.',
         }
       }
@@ -887,10 +1135,12 @@ export class SystemSshTransport implements SshTransport {
       const problem = sshProblem(run.stderr)
       if (problem === 'host_unknown') {
         const fetched = await this.fetchHostKeyViaSsh(server.alias, info, runtimeDir, false)
+        const rawErr = sanitizeSshRawError(lastLines(run.stderr, 4))
         return {
           ...base,
           status: 'new_fingerprint',
           latencyMs,
+          errorCode: 'host_key_untrusted',
           ...(fetched
             ? {
                 algorithm: fetched.algorithm,
@@ -899,7 +1149,7 @@ export class SystemSshTransport implements SshTransport {
                 hostPattern: fetched.hostPattern,
               }
             : {}),
-          ...(fetched ? {} : { error: lastLines(run.stderr, 4) }),
+          ...(fetched ? {} : rawErr ? { error: rawErr } : {}),
         }
       }
 
@@ -916,6 +1166,7 @@ export class SystemSshTransport implements SshTransport {
           ...base,
           status: 'mismatch',
           latencyMs,
+          errorCode: 'host_key_changed',
           ...(fetched
             ? {
                 algorithm: fetched.algorithm,
@@ -941,7 +1192,9 @@ export class SystemSshTransport implements SshTransport {
                     : {}),
                 }
               : {}),
-          error: lastLines(run.stderr, 4) || 'Host key changed, connection stopped.',
+          error: sanitizeSshRawError(
+            lastLines(run.stderr, 4) || 'Host key changed, connection stopped.',
+          ),
         }
       }
 
@@ -957,7 +1210,8 @@ export class SystemSshTransport implements SshTransport {
           status: 'auth_failed',
           latencyMs,
           authReason: classifyAuthFailureReason(run.stderr),
-          error: lastLines(run.stderr, 4) || 'Permission denied.',
+          errorCode: classifySshProbeError(run.stderr, { status: 'auth_failed' }),
+          error: sanitizeSshRawError(lastLines(run.stderr, 4) || 'Permission denied.'),
           ...(khDecision.status === 'trusted'
             ? {
                 algorithm: khDecision.algorithm,
@@ -970,12 +1224,25 @@ export class SystemSshTransport implements SshTransport {
         }
       }
 
+      const classified = classifySshProbeError(run.stderr, { status: 'unreachable' })
+      if (isSshCredentialErrorCode(classified)) {
+        return {
+          ...base,
+          status: 'auth_failed',
+          latencyMs,
+          authReason: classifyAuthFailureReason(run.stderr),
+          errorCode: classified,
+          error: sanitizeSshRawError(lastLines(run.stderr, 4) || 'Permission denied.'),
+        }
+      }
+
       return {
         ...base,
         status: 'unreachable',
         latencyMs,
         unreachableCause: classifyUnreachableCause(run.stderr),
-        error: lastLines(run.stderr, 4) || 'Could not reach server.',
+        errorCode: classified,
+        error: sanitizeSshRawError(lastLines(run.stderr, 4) || 'Could not reach server.'),
       }
     } finally {
       await kh.cleanup?.()
@@ -1147,10 +1414,13 @@ export class SystemSshTransport implements SshTransport {
 
   disconnectSession(sessionId: string, options?: { keepHeld?: boolean }): number {
     const keepHeld = options?.keepHeld === true
+    this.revokePendingEntries(
+      (pending) => pending.sessionId === sessionId && !(keepHeld && pending.execHolds > 0),
+    )
     let closed = 0
     for (const [key, entry] of [...this.entries.entries()]) {
       if (entry.sessionId !== sessionId) continue
-      if (keepHeld && entry.forwardHolds > 0) continue
+      if (keepHeld && (entry.forwardHolds > 0 || entry.execHolds > 0)) continue
       this.teardownEntry(key, entry)
       closed++
     }
@@ -1159,6 +1429,9 @@ export class SystemSshTransport implements SshTransport {
 
   disconnectServers(sessionId: string, serverIds: readonly string[]): number {
     const idSet = new Set(serverIds)
+    this.revokePendingEntries(
+      (pending) => pending.sessionId === sessionId && idSet.has(pending.serverId),
+    )
     let closed = 0
     for (const [key, entry] of [...this.entries.entries()]) {
       if (entry.sessionId === sessionId && idSet.has(entry.serverId)) {
@@ -1172,6 +1445,7 @@ export class SystemSshTransport implements SshTransport {
   disconnectServersAcrossSessions(serverIds: readonly string[]): number {
     if (serverIds.length === 0) return 0
     const idSet = new Set(serverIds)
+    this.revokePendingEntries((pending) => idSet.has(pending.serverId))
     let closed = 0
     for (const [key, entry] of [...this.entries.entries()]) {
       if (idSet.has(entry.serverId)) {
@@ -1183,6 +1457,7 @@ export class SystemSshTransport implements SshTransport {
   }
 
   disconnectAll(): number {
+    this.revokePendingEntries(() => true)
     let closed = 0
     for (const [key, entry] of [...this.entries.entries()]) {
       this.teardownEntry(key, entry)
@@ -1211,6 +1486,7 @@ export class SystemSshTransport implements SshTransport {
       !entry.tornDown &&
       entry.inFlight === 0 &&
       entry.forwardHolds === 0 &&
+      entry.execHolds === 0 &&
       this.entries.get(entry.key) === entry
     ) {
       entry.idleTimer = setTimeout(() => {
@@ -1218,6 +1494,7 @@ export class SystemSshTransport implements SshTransport {
           !entry.tornDown &&
           entry.inFlight === 0 &&
           entry.forwardHolds === 0 &&
+          entry.execHolds === 0 &&
           this.entries.get(entry.key) === entry
         ) {
           this.teardownEntry(entry.key, entry)
@@ -1234,6 +1511,11 @@ export class SystemSshTransport implements SshTransport {
 
   private markForwardHold(entry: SystemControlEntry, delta: 1 | -1): void {
     entry.forwardHolds = Math.max(0, entry.forwardHolds + delta)
+    this.scheduleIdleIfUnused(entry)
+  }
+
+  private markExecHold(entry: SystemControlEntry, delta: 1 | -1): void {
+    entry.execHolds = Math.max(0, entry.execHolds + delta)
     this.scheduleIdleIfUnused(entry)
   }
 
@@ -1257,6 +1539,7 @@ export class SystemSshTransport implements SshTransport {
       }
     }
     for (const child of [...entry.activeChildren]) {
+      this.teardownKilled.add(child)
       try {
         child.kill()
       } catch {
@@ -1336,6 +1619,23 @@ export class SystemSshTransport implements SshTransport {
           stderr: '',
           truncated: false,
           timedOut: false,
+          spawned: false,
+          aborted: true,
+          killedByTeardown: false,
+        })
+        return
+      }
+      if (options.entry && !this.isEntryActive(options.entry)) {
+        resolve({
+          code: null,
+          signal: null,
+          stdout: Buffer.alloc(0),
+          stderr: '',
+          truncated: false,
+          timedOut: false,
+          spawned: false,
+          aborted: false,
+          killedByTeardown: true,
         })
         return
       }
@@ -1353,6 +1653,7 @@ export class SystemSshTransport implements SshTransport {
       let stderrBytes = 0
       let truncated = false
       let timedOut = false
+      let aborted = false
       let done = false
       let exitGraceTimer: NodeJS.Timeout | null = null
 
@@ -1374,11 +1675,15 @@ export class SystemSshTransport implements SshTransport {
           stderr: Buffer.concat(stderrChunks).toString('utf8'),
           truncated,
           timedOut,
+          spawned: !spawnError,
+          aborted,
+          killedByTeardown: this.teardownKilled.has(child),
           ...(spawnError ? { spawnError } : {}),
         })
       }
 
       const onAbort = (): void => {
+        aborted = true
         try {
           child.kill()
         } catch {

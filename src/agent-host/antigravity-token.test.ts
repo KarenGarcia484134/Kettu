@@ -7,6 +7,8 @@ import {
   AGY_FILE_TOKEN_ENV,
   AGY_ISOLATION_MIN_VERSION,
   antigravityTokenFile,
+  antigravityUsageProbeHome,
+  detectAgyRecentAcpTransientNetworkError,
   isAgyExplicitAuthRejection,
   isAgyTokenRefreshFailure,
   isAgyTransientNetworkError,
@@ -348,6 +350,220 @@ describe('antigravity probe, log parsing, auth error classification and local si
     const linuxObs = await readDefaultAgyObservedIdentity(linuxDir, 'linux')
     expect(linuxObs.email).toBe('account-b@example.com')
     expect(linuxObs.usesFileStorage).toBe(true)
+    expect(linuxObs.tokenUsable).toBe(true)
     expect(linuxObs.sourceKey).toMatch(/^token:/)
+  })
+
+  it('reads newer CLI-log email from probe home for file-backed default accounts without overriding keyring detection', async () => {
+    // 1. File-backed default account whose token file lacks id_token_email picks up probe CLI log email.
+    const fileDir = await tempFolder('kettu-agy-default-probe-log-')
+    const fileLogDir = path.join(fileDir, '.gemini', 'antigravity-cli', 'log')
+    const probeLogDir = path.join(
+      antigravityUsageProbeHome(fileDir, 'linux'),
+      '.gemini',
+      'antigravity-cli',
+      'log',
+    )
+    const tokenPath = antigravityTokenFile(fileDir, 'linux')
+    await mkdir(fileLogDir, { recursive: true })
+    await mkdir(probeLogDir, { recursive: true })
+    await writeFile(
+      tokenPath,
+      JSON.stringify({
+        token: {
+          access_token: 'ya29.no-email',
+          refresh_token: '1//no-email',
+          expiry: '2099-01-01T00:00:00Z',
+        },
+        auth_method: 'oauth-personal',
+      }),
+    )
+    await writeFile(
+      path.join(fileLogDir, 'cli-20261201_080000.log'),
+      [
+        'I1201 08:00:00.100000 1 composite_token_storage.go:42] Using file-based token storage',
+        'I1201 08:00:00.200000 1 server_oauth.go:221] applyAuthResult: email=old@example.com',
+      ].join('\n'),
+    )
+    await writeFile(
+      path.join(probeLogDir, 'cli-20261201_090000.log'),
+      [
+        'I1201 09:00:00.100000 1 composite_token_storage.go:42] Using file-based token storage',
+        'I1201 09:00:00.200000 1 server_oauth.go:221] applyAuthResult: email=probe-new@example.com',
+      ].join('\n'),
+    )
+
+    const fileObs = await readDefaultAgyObservedIdentity(fileDir, 'linux')
+    expect(fileObs.email).toBe('probe-new@example.com')
+    expect(fileObs.usesFileStorage).toBe(true)
+    expect(fileObs.tokenUsable).toBe(true)
+    expect(fileObs.sourceKey).toMatch(/^probe-log:/)
+
+    // 2. Keyring account with an older probe log still reports usesFileStorage: false.
+    const keyringDir = await tempFolder('kettu-agy-keyring-probe-log-')
+    const keyringLogDir = path.join(keyringDir, '.gemini', 'antigravity-cli', 'log')
+    const keyringProbeLogDir = path.join(
+      antigravityUsageProbeHome(keyringDir, 'darwin'),
+      '.gemini',
+      'antigravity-cli',
+      'log',
+    )
+    await mkdir(keyringLogDir, { recursive: true })
+    await mkdir(keyringProbeLogDir, { recursive: true })
+    await writeFile(
+      antigravityTokenFile(keyringDir, 'darwin'),
+      JSON.stringify({
+        token: {
+          access_token: 'ya29.stale',
+          refresh_token: '1//stale',
+          expiry: '2099-01-01T00:00:00Z',
+        },
+        auth_method: 'oauth-personal',
+      }),
+    )
+    await writeFile(
+      path.join(keyringLogDir, 'cli-20261201_100000.log'),
+      [
+        'I1201 10:00:00.100000 1 auth.go:157] ChainedAuth: authenticated via keyring (effective: keyring)',
+        'I1201 10:00:00.200000 1 server_oauth.go:221] applyAuthResult: email=keyring@example.com',
+      ].join('\n'),
+    )
+    await writeFile(
+      path.join(keyringProbeLogDir, 'cli-20261201_110000.log'),
+      [
+        'I1201 11:00:00.100000 1 composite_token_storage.go:42] Using file-based token storage',
+        'I1201 11:00:00.200000 1 server_oauth.go:221] applyAuthResult: email=probe-stale@example.com',
+      ].join('\n'),
+    )
+
+    const keyringObs = await readDefaultAgyObservedIdentity(keyringDir, 'darwin')
+    expect(keyringObs.email).toBe('keyring@example.com')
+    expect(keyringObs.usesFileStorage).toBe(false)
+    expect(keyringObs.tokenUsable).toBe(true)
+  })
+
+  it('detects recent acp-server OAuth transient network errors scoped to home and window without masking explicit auth rejections (#6327)', async () => {
+    const now = Date.now()
+    const formatGlogTs = (ms: number, source = 'oauth.go:88'): string => {
+      const d = new Date(ms)
+      const pad = (n: number, len = 2) => String(n).padStart(len, '0')
+      return `W${pad(d.getMonth() + 1)}${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}000 42 ${source}]`
+    }
+
+    // 1. Isolated ownHome with usable token and recent OAuth refresh EOF returns transient detail.
+    const accountA = await tempFolder('kettu-agy-acp-eof-a-')
+    const accountB = await tempFolder('kettu-agy-acp-eof-b-')
+    await writeAgyTokenFile(accountA, makeStoredTokenJson())
+    await writeAgyTokenFile(accountB, makeStoredTokenJson())
+    const logDirA = path.join(accountA, '.gemini', 'antigravity-cli', 'log')
+    await mkdir(logDirA, { recursive: true })
+    await writeFile(
+      path.join(logDirA, 'acp-server-20261215_185340-42.log'),
+      `${formatGlogTs(now - 50)} token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF\n`,
+    )
+
+    const detected = await detectAgyRecentAcpTransientNetworkError({
+      home: accountA,
+      sinceMs: now - 500,
+      fileTokenRequired: true,
+      now,
+    })
+    expect(detected).toBe(
+      'token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF',
+    )
+
+    // 2. Account B's isolated home must never observe Account A's log error.
+    expect(
+      await detectAgyRecentAcpTransientNetworkError({
+        home: accountB,
+        sinceMs: now - 500,
+        fileTokenRequired: true,
+        now,
+      }),
+    ).toBeNull()
+
+    // 3. Stale EOF lines older than the request window are ignored even if the file mtime is fresh.
+    const staleDir = await tempFolder('kettu-agy-acp-stale-')
+    await writeAgyTokenFile(staleDir, makeStoredTokenJson())
+    const staleLogDir = path.join(staleDir, '.gemini', 'antigravity-cli', 'log')
+    await mkdir(staleLogDir, { recursive: true })
+    await writeFile(
+      path.join(staleLogDir, 'acp-server-20261215_180000-42.log'),
+      [
+        `${formatGlogTs(now - 60_000)} token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF`,
+        `${formatGlogTs(now - 10)} normal unrelated activity`,
+      ].join('\n'),
+    )
+    expect(
+      await detectAgyRecentAcpTransientNetworkError({
+        home: staleDir,
+        sinceMs: now - 500,
+        fileTokenRequired: true,
+        now,
+      }),
+    ).toBeNull()
+
+    // 4. Explicit invalid_grant or HTTP 401 in the same window always wins over a sibling EOF line.
+    const revokedDir = await tempFolder('kettu-agy-acp-revoked-')
+    await writeAgyTokenFile(revokedDir, makeStoredTokenJson())
+    const revokedLogDir = path.join(revokedDir, '.gemini', 'antigravity-cli', 'log')
+    await mkdir(revokedLogDir, { recursive: true })
+    await writeFile(
+      path.join(revokedLogDir, 'acp-server-20261215_185400-42.log'),
+      [
+        `${formatGlogTs(now - 80)} token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF`,
+        `${formatGlogTs(now - 20)} HTTP 401 Unauthorized: oauth2: "invalid_grant" Token has been expired or revoked`,
+      ].join('\n'),
+    )
+    expect(
+      await detectAgyRecentAcpTransientNetworkError({
+        home: revokedDir,
+        sinceMs: now - 500,
+        fileTokenRequired: true,
+        now,
+      }),
+    ).toBeNull()
+
+    // 5. Missing token file on a file-token-required account must never downgrade auth_required.
+    const missingTokenDir = await tempFolder('kettu-agy-acp-no-token-')
+    const missingTokenLogDir = path.join(missingTokenDir, '.gemini', 'antigravity-cli', 'log')
+    await mkdir(missingTokenLogDir, { recursive: true })
+    await writeFile(
+      path.join(missingTokenLogDir, 'acp-server-20261215_185400-42.log'),
+      `${formatGlogTs(now - 20)} token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF\n`,
+    )
+    expect(
+      await detectAgyRecentAcpTransientNetworkError({
+        home: missingTokenDir,
+        sinceMs: now - 500,
+        fileTokenRequired: true,
+        now,
+      }),
+    ).toBeNull()
+
+    // 6. Default keyring account without a file token accepts auth-context EOF, but rejects non-auth EOF noise.
+    const keyringNoiseDir = await tempFolder('kettu-agy-acp-keyring-noise-')
+    const keyringNoiseLogDir = path.join(keyringNoiseDir, '.gemini', 'antigravity-cli', 'log')
+    await mkdir(keyringNoiseLogDir, { recursive: true })
+    await writeFile(
+      path.join(keyringNoiseLogDir, 'acp-server-20261215_185400-42.log'),
+      `${formatGlogTs(now - 20, 'mcp_client.go:88')} mcp tool output: unexpected EOF\n`,
+    )
+    expect(
+      await detectAgyRecentAcpTransientNetworkError({
+        home: keyringNoiseDir,
+        sinceMs: now - 500,
+        fileTokenRequired: false,
+        now,
+      }),
+    ).toBeNull()
+    expect(
+      await detectAgyRecentAcpTransientNetworkError({
+        home: missingTokenDir,
+        sinceMs: now - 500,
+        fileTokenRequired: false,
+        now,
+      }),
+    ).toContain('token refresh failed due to network error')
   })
 })

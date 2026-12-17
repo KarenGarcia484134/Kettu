@@ -22,7 +22,7 @@ import { onAppEvent } from '@renderer/app/events'
 import { SurfaceLight } from '@renderer/components/control/surface-light'
 import { useToastFloor } from '@renderer/components/ui/toast'
 import { ProjectPathContext, WorkspaceFoldersContext } from '@renderer/features/files/file-refs'
-import { resolveWorkspaceRoots } from '@renderer/features/files/multi-root'
+import { sessionWorkspaceRoots } from '@renderer/features/files/multi-root'
 import { harnessAtFault } from '@renderer/features/agents/problem-fix'
 import { openHostSettings } from '@renderer/features/settings/host-sections'
 import {
@@ -40,14 +40,16 @@ import {
   readCssTranslateX,
   type FloatingBoardInterruptedValues,
 } from '@renderer/features/board/floating-board-glide'
+import { ClosePaneButton } from '@renderer/features/shell/header-tools'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { SHEET_INSIDE_RADIUS } from '@renderer/features/shell/sheet'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
+import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
 import { usePane } from '@renderer/features/split/pane-context'
 import { StepSentBack } from '@renderer/features/tasks/step-crumb'
 import { ProjectConfigSkippedBanner } from './project-config-banner'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
-import { errorMessage } from '@renderer/lib/host'
+import { errorMessage, sessionHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac, isWeb } from '@renderer/lib/platform'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
@@ -61,7 +63,7 @@ import {
   isProjectArchived,
   useProjectsStore,
 } from '@renderer/stores/projects'
-import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
+import { hydrateSessionSummaryResult } from '@renderer/stores/archived-sessions'
 import { hostOfSession, sessionArchived, useSessionsStore } from '@renderer/stores/sessions'
 import { useHostSshState } from '@renderer/stores/ssh-vault'
 import { prefersReducedMotion } from '@renderer/stores/settings'
@@ -84,7 +86,7 @@ import { markSwarmAutoRevealed, useSwarmUiStore } from '@renderer/features/swarm
 import { SwarmWorkerKilledBar } from '@renderer/features/swarm/swarm-worker-bar'
 import { DropOverlay } from './attachments/drop-overlay'
 import { useFileDrop } from './attachments/use-file-drop'
-import { cancelTurnWithRestore } from './composer/cancel-restore'
+import { cancelTurnWithRestore, syncSessionStopping } from './composer/cancel-restore'
 import { Composer } from './composer/composer'
 import { readDraft } from './composer/drafts'
 import { ExtensionStatusBar, ExtensionWidgets } from './extension-ui'
@@ -133,6 +135,7 @@ export function SessionView({
   archivedBar,
   awayBar,
   lockedBar,
+  embedded = false,
 }: {
   sessionId: string
   /** A top bar of the page that holds the session, such as a Bot's, in place of its own. */
@@ -143,27 +146,87 @@ export function SessionView({
   awayBar?: ReactNode
   /** The composer's place while the page holding the session takes no messages, such as a paused Bot's. */
   lockedBar?: ReactNode
+  /** Compact mode when embedded inside a secondary workbench pane (e.g. TaskInspector). */
+  embedded?: boolean
 }) {
+  const { t } = useTranslation('session')
   const pane = usePane()
   const summary = useSessionsStore((s) => s.byId[sessionId])
   const paneHostId =
     pane?.view.kind === 'session' && pane.view.sessionId === sessionId
       ? hostOfPath(pane.view.projectPath)
       : undefined
-  const [hydratedKey, setHydratedKey] = useState<string | null>(null)
-  const hydrationKey = `${paneHostId ?? ''}\0${sessionId}`
+  const targetHostId = paneHostId !== undefined ? paneHostId : sessionHost(sessionId)
+  const baseHydrationKey = `${paneHostId ?? ''}\0${sessionId}`
+  const [retry, setRetry] = useState<{ key: string; count: number }>({
+    key: baseHydrationKey,
+    count: 0,
+  })
+  const retryCount = retry.key === baseHydrationKey ? retry.count : 0
+  const hydrationKey = `${baseHydrationKey}\0${retryCount}`
+  const [hydration, setHydration] = useState<
+    { key: string; status: 'not_found' } | { key: string; status: 'error'; error: string } | null
+  >(null)
   useEffect(() => {
     if (summary) return
     let active = true
-    void hydrateSessionSummary(sessionId, paneHostId, { includeFamily: true }).finally(() => {
-      if (active) setHydratedKey(hydrationKey)
+    void hydrateSessionSummaryResult(sessionId, paneHostId, {
+      includeFamily: true,
+      force: retryCount > 0,
+    }).then((result) => {
+      if (!active) return
+      if (result.status === 'error') {
+        setHydration({ key: hydrationKey, status: 'error', error: result.error })
+      } else if (result.status === 'not_found' || !useSessionsStore.getState().byId[sessionId]) {
+        setHydration({ key: hydrationKey, status: 'not_found' })
+      } else {
+        setHydration(null)
+      }
     })
     return () => {
       active = false
     }
-  }, [summary, sessionId, paneHostId, hydrationKey])
+  }, [summary, sessionId, paneHostId, retryCount, hydrationKey])
   if (!summary) {
-    return hydratedKey === hydrationKey ? null : <ThreadSkeleton />
+    const settled = hydration?.key === hydrationKey ? hydration : null
+    if (settled?.status === 'not_found') return null
+    return (
+      <div className="ks-session flex h-full min-h-0 flex-col">
+        {header !== undefined ? (
+          header
+        ) : embedded ? null : (
+          <TopBar cornered={pane?.cornered}>
+            <span className="flex-1" />
+            <NoDrag className="kp-bar-tools">
+              <ClosePaneButton />
+            </NoDrag>
+          </TopBar>
+        )}
+        <ColumnScroller>
+          {settled?.status === 'error' ? (
+            <div
+              className={
+                embedded ? 'mx-auto w-full px-3 pt-4' : 'ks-thread__column mx-auto w-full px-8 pt-8'
+              }
+            >
+              <FailedState
+                title={t('view.couldntOpen')}
+                message={settled.error.trim() || t('view.hostSilent')}
+                onRetry={() =>
+                  setRetry((prev) => ({
+                    key: baseHydrationKey,
+                    count: prev.key === baseHydrationKey ? prev.count + 1 : 1,
+                  }))
+                }
+                report={{ hostId: targetHostId, sessionId }}
+              />
+            </div>
+          ) : (
+            <ThreadSkeleton />
+          )}
+        </ColumnScroller>
+      </div>
+    )
   }
   return (
     <SessionBody
@@ -172,6 +235,7 @@ export function SessionView({
       archivedBar={archivedBar}
       awayBar={awayBar}
       lockedBar={lockedBar}
+      embedded={embedded}
     />
   )
 }
@@ -182,12 +246,14 @@ function SessionBody({
   archivedBar,
   awayBar,
   lockedBar,
+  embedded,
 }: {
   summary: SessionSummary
   header?: ReactNode
   archivedBar?: ReactNode
   awayBar?: ReactNode
   lockedBar?: ReactNode
+  embedded: boolean
 }) {
   const { t } = useTranslation(['session', 'common', 'control'])
   const sessionId = summary.id
@@ -224,7 +290,8 @@ function SessionBody({
   const paneShown = useViewStore(
     (s) => shownPanel(s) === sessionId && s.sidePane[sessionId] === 'computer',
   )
-  const lit = computer && session?.computer?.control !== 'you' && !paneShown
+  const lit =
+    computer && session?.computer?.control !== 'you' && !session?.computer?.ask && !paneShown
   // The Computer tab joins the side panel's row by itself once the session uses this computer.
   const isBotMain = summary.origin === 'bot_main'
   const computerTab = computer && !isWeb && hostId === null && !isBotMain
@@ -239,10 +306,7 @@ function SessionBody({
 
   const folder = sessionFolder(summary)
   const workspaceFolders = useProjectsStore(
-    useShallow((s) => {
-      const roots = resolveWorkspaceRoots(folder, s.projects).map((root) => root.path)
-      return roots[0] === folder ? roots : [folder, ...roots.filter((root) => root !== folder)]
-    }),
+    useShallow((s) => sessionWorkspaceRoots(folder, summary, s.projects)),
   )
   const workspaceRootsKey = workspaceFolders.join('\0')
 
@@ -317,7 +381,7 @@ function SessionBody({
   }
 
   const pane = usePane()
-  const focused = pane?.focused ?? true
+  const focused = embedded ? false : (pane?.focused ?? true)
   const sessionRootRef = useRef<HTMLDivElement>(null)
   const composerGutterRef = useRef<HTMLDivElement>(null)
   useToastFloor('composer', composerGutterRef, focused)
@@ -368,6 +432,11 @@ function SessionBody({
 
   const canCancelTurn =
     !isSubagent || Boolean(session?.subagent?.canCancel || session?.turnStartedAt !== null)
+  const turnStartedAt = session?.turnStartedAt ?? null
+
+  useEffect(() => {
+    syncSessionStopping(sessionId, running, turnStartedAt)
+  }, [sessionId, running, turnStartedAt])
 
   useEscapeToCancel({
     sessionId,
@@ -512,14 +581,14 @@ function SessionBody({
           }
           locked={Boolean(lockedBar)}
         />
-        <ThreadWidthGrips gutter={gutter} />
+        {!embedded && <ThreadWidthGrips gutter={gutter} />}
       </>
     )
   }
 
   const stageRef = useRef<HTMLDivElement>(null)
   // 子智能体没有独立看板；Bot 主对话禁用悬浮看板，偶发看板内容改为停靠到右侧边面板标签。
-  const boardHost = summary.origin !== 'subagent' && summary.origin !== 'bot_main'
+  const boardHost = !embedded && summary.origin !== 'subagent' && summary.origin !== 'bot_main'
 
   const boardAvailable = useViewStore((s) => boardHost && isBoardFloatingNow(s, sessionId, phone))
   const floatingBoardOpen = useViewStore((s) => isFloatingBoardOpen(s, sessionId, phone))
@@ -951,7 +1020,11 @@ function SessionBody({
         className="ks-session relative flex h-full min-h-0 flex-col"
         {...drop.handlers}
       >
-        {header ?? <SessionHeader summary={summary} session={session} />}
+        {header !== undefined ? (
+          header
+        ) : embedded ? null : (
+          <SessionHeader summary={summary} session={session} />
+        )}
         <div
           ref={stageRef}
           className="ks-session-stage relative flex min-h-0 flex-1"
@@ -990,8 +1063,17 @@ function SessionBody({
               className="ks-composer-gutter flex max-h-full min-h-0 shrink flex-col"
               style={{ '--kb-gutter': `${gutter}px` } as CSSProperties}
             >
-              <div className="ks-composer-gutter__inner flex min-h-0 flex-col px-8 pb-6">
-                <div className="ks-composer-column mx-auto flex min-h-0 w-full max-w-(--thread-column) flex-col gap-2">
+              <div
+                className={
+                  embedded
+                    ? 'ks-composer-gutter__inner flex min-h-0 flex-col px-3 pb-3'
+                    : 'ks-composer-gutter__inner flex min-h-0 flex-col px-8 pb-6'
+                }
+              >
+                <div
+                  data-thread-column=""
+                  className="ks-composer-column mx-auto flex min-h-0 w-full max-w-(--thread-column) flex-col gap-2"
+                >
                   {!takesMessages &&
                     (stateRow || hasSessionSshForwards || hasPendingInterSession) && (
                       <ComposerTray
@@ -1042,22 +1124,15 @@ function SessionBody({
                         {/* An agent removed or turned off: the session goes on with another one. */}
                         <Composer
                           key={sessionId}
-                          session={session}
+                          sessionId={sessionId}
                           agentName={name}
                           mustSwitch={agentRemoved || agentOff}
                           swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
-                          top={
-                            <ComposerTray
-                              key={sessionId}
-                              state={stateRow}
-                              session={session}
-                              agentId={summary.agentId}
-                              hostId={hostId}
-                              computerView={computer ? (session.computer ?? null) : null}
-                              showBackground={!showFloatingBoard && !swarmDirect}
-                              swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
-                            />
-                          }
+                          trayState={stateRow}
+                          trayAgentId={summary.agentId}
+                          trayHostId={hostId}
+                          trayShowComputer={computer}
+                          trayShowBackground={!showFloatingBoard && !swarmDirect}
                         />
                       </div>
                     ) : (

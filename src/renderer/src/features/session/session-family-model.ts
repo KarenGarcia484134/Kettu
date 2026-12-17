@@ -1,16 +1,26 @@
 import type { TFunction } from 'i18next'
 import {
+  hasActiveBackgroundWork,
   isActivelyRunning,
-  isWaitingBackground,
   type SessionSummary,
   type SessionUsageItem,
 } from '@shared/agent-host'
 import type { SessionUsage, SessionUsageCost } from '@shared/thread'
-import { rollupSessionCosts, type CurrencyAmount, type SessionCostRollup } from '@shared/turn-usage'
+import {
+  hasKnownSessionTokens,
+  hasValidSessionCost,
+  isUsageExemptWorkflowContainer,
+  mergeMemberUsageSource,
+  rollupSessionCosts,
+  type CurrencyAmount,
+  type MemberUsageState,
+  type SessionCostRollup,
+  type UsageLoadState,
+} from '@shared/turn-usage'
 import { hostAt } from '@renderer/lib/host'
 import { childSummaries, hostOfSession } from '@renderer/stores/sessions'
 
-export type { CurrencyAmount }
+export type { CurrencyAmount, MemberUsageState, UsageLoadState }
 
 export type FamilyMemberStatus =
   'waiting' | 'error' | 'auth' | 'running' | 'background' | 'starting' | 'unread' | 'idle'
@@ -43,13 +53,6 @@ export interface SessionFamily {
   /** Number of descendants under the family root (`members.length - 1`). */
   childCount: number
   activity: FamilyActivity
-}
-
-export type UsageLoadState = 'ready' | 'loading' | 'error'
-
-export interface MemberUsageState {
-  loadState: UsageLoadState
-  usage: SessionUsage | null
 }
 
 export interface FamilyUsageRollup {
@@ -97,7 +100,7 @@ export function familyMemberStatus(
   if (summary.status === 'failed' || summary.attention === 'error') return 'error'
   if (summary.status === 'auth_required') return 'auth'
   if (isActivelyRunning(summary)) return 'running'
-  if (isWaitingBackground(summary) || Boolean(summary.stillRunning)) return 'background'
+  if (hasActiveBackgroundWork(summary)) return 'background'
   if (summary.status === 'starting') return 'starting'
   if (!isCurrent && summary.attention === 'unread' && summary.origin !== 'subagent') return 'unread'
   return 'idle'
@@ -274,26 +277,12 @@ export function resolveSessionFamily(
 
 /** Whether `usage` carries valid numeric token totals (explicit `0` counts as known). */
 export function hasKnownTokens(usage: SessionUsage | null | undefined): boolean {
-  const tok = usage?.tokens
-  return (
-    tok !== null &&
-    tok !== undefined &&
-    Number.isFinite(tok.total) &&
-    Number.isFinite(tok.input) &&
-    Number.isFinite(tok.output)
-  )
+  return hasKnownSessionTokens(usage)
 }
 
 /** Whether `usage` carries a valid cost figure (explicit `0` counts as known). */
 export function hasKnownCost(usage: SessionUsage | null | undefined): boolean {
-  const cost = usage?.cost
-  return (
-    cost !== null &&
-    cost !== undefined &&
-    Number.isFinite(cost.amount) &&
-    typeof cost.currency === 'string' &&
-    cost.currency.trim().length > 0
-  )
+  return hasValidSessionCost(usage?.cost)
 }
 
 /** 判断会话费用是否来自内置价目表估算兜底（未携带 `source` 的旧数据兼容视为实报）。 */
@@ -467,6 +456,17 @@ export function rollupFamilyUsage(
   const settledCosts: (SessionUsageCost | null | undefined)[] = []
   let missingBoth = 0
 
+  const subagentChildrenByParent = new Map<string, Pick<SessionFamilyMember, 'summary'>[]>()
+  for (const member of members) {
+    if (member.summary.origin !== 'subagent' || !member.summary.parentId) continue
+    let list = subagentChildrenByParent.get(member.summary.parentId)
+    if (!list) {
+      list = []
+      subagentChildrenByParent.set(member.summary.parentId, list)
+    }
+    list.push(member)
+  }
+
   for (const member of members) {
     const entry = usageById[member.summary.id] ?? { loadState: 'ready', usage: null }
     if (entry.loadState === 'loading') {
@@ -482,6 +482,9 @@ export function rollupFamilyUsage(
     }
 
     const usage = entry.usage
+    if (isUsageExemptWorkflowContainer(member.summary, usage, subagentChildrenByParent)) {
+      continue
+    }
     const tokOk = hasKnownTokens(usage)
     const costOk = hasKnownCost(usage)
 
@@ -924,10 +927,9 @@ export function summarizeFamilyTrigger(family: SessionFamily): FamilyTriggerSumm
 
 /**
  * 合并渲染端已加载的实时会话用量与后端 `sessions.usages` 拉取结果：
- * - 实时会话已有协议层实报费用时优先采用实时数据，保证流式刷新实时性；
- * - 实时会话缺少费用（如 Antigravity / Codex 未上报 `session.usage.cost`）时，
- *   保留实时 tokens 与上下文统计，并用后端估算兜底费用补全 `cost`；
- * - 实时数据本身为空且后端请求尚未返回时保持 `loading`，避免首帧误闪「无数据」。
+ * - 单会话的 Token 与费用严格来自同一完整快照，绝不把实时 Token 与不同统计范围的后端估算费用混拼；
+ * - 区分智能体显式实报的零费用与 OpenCode 协议层零占位（允许回退到后端估算或在无定价时展示缺失）；
+ * - 实时副本缺少可信费用且后端估算仍在加载时保持 `loading`，避免首帧误闪「无费用/无数据」。
  */
 export function mergeFamilyUsageSources(
   members: readonly Pick<SessionFamilyMember, 'summary'>[],
@@ -938,38 +940,16 @@ export function mergeFamilyUsageSources(
   const merged: Record<string, MemberUsageState> = {}
   for (const member of members) {
     const id = member.summary.id
-    if (Object.hasOwn(liveById, id)) {
-      const liveUsage = liveById[id] ?? null
-      const hasFetched = Object.hasOwn(fetchedById, id)
-      const fetched = hasFetched ? fetchedById[id] : undefined
-      const fetchedUsage = fetched?.loadState === 'ready' ? fetched.usage : null
-      if (hasKnownCost(liveUsage)) {
-        merged[id] = { loadState: 'ready', usage: liveUsage }
-      } else if (fetchedUsage && hasKnownCost(fetchedUsage)) {
-        merged[id] = {
-          loadState: 'ready',
-          usage: liveUsage
-            ? {
-                ...liveUsage,
-                cost: fetchedUsage.cost,
-                tokens: hasKnownTokens(liveUsage) ? liveUsage.tokens : fetchedUsage.tokens,
-              }
-            : fetchedUsage,
-        }
-      } else if (!liveUsage && !hasFetched && loading) {
-        merged[id] = { loadState: 'loading', usage: null }
-      } else if (!liveUsage && fetchedUsage) {
-        merged[id] = { loadState: 'ready', usage: fetchedUsage }
-      } else {
-        merged[id] = { loadState: 'ready', usage: liveUsage }
-      }
-    } else if (Object.hasOwn(fetchedById, id)) {
-      merged[id] = fetchedById[id]!
-    } else if (loading) {
-      merged[id] = { loadState: 'loading', usage: null }
-    } else {
-      merged[id] = { loadState: 'ready', usage: null }
-    }
+    const hasLive = Object.hasOwn(liveById, id)
+    const hasFetched = Object.hasOwn(fetchedById, id)
+    merged[id] = mergeMemberUsageSource({
+      agentId: member.summary.agentId,
+      hasLive,
+      liveUsage: hasLive ? liveById[id] : undefined,
+      hasFetched,
+      fetched: hasFetched ? fetchedById[id] : undefined,
+      loading,
+    })
   }
   return merged
 }

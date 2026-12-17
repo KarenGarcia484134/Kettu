@@ -25,7 +25,7 @@ import {
   type Me,
   type TokenSet,
 } from '@shared/account-api'
-import { encodeRelayBytes } from '@shared/remote/relay'
+import { encodeRelayBytes, parseAccountRelayGroups, type RelayGroup } from '@shared/remote/relay'
 import { HOSTED_STORE, run } from '../storage'
 
 const RECORD = 'account'
@@ -45,6 +45,8 @@ interface Stored {
   usage: AccountUsage | null
   /** Missing in a record kept before the service reported points. */
   points?: number | null
+  /** Missing in a record kept before the service reported relay groups, or while unknown. */
+  relayGroups?: RelayGroup[]
 }
 
 /** A sign-in under way: what the callback checks and where the page goes after it. */
@@ -144,6 +146,15 @@ function samePage(back: string): string {
   return back.startsWith('/') && !back.startsWith('//') ? back : '/'
 }
 
+function sameRelayGroups(
+  a: readonly RelayGroup[] | undefined,
+  b: readonly RelayGroup[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  return a.every((group, index) => group === b[index])
+}
+
 export class HostedAccount {
   private readonly env: AccountEnv
   private readonly api: AccountEnv['api']
@@ -195,6 +206,7 @@ export class HostedAccount {
       name: stored.profile.name,
       avatar: stored.profile.avatarUrl,
     }
+    const relayGroups = parseAccountRelayGroups(stored.relayGroups)
     return {
       state: 'signed-in',
       account: profile,
@@ -205,6 +217,7 @@ export class HostedAccount {
       manageUrl: this.page('/account/'),
       pointsUrl: this.page('/account/points/'),
       plainText: false,
+      ...(relayGroups ? { relayGroups: [...relayGroups] } : {}),
     }
   }
 
@@ -244,7 +257,7 @@ export class HostedAccount {
       if (!token || !this.stored) return this.status()
       try {
         const me = await this.api.me(token)
-        if (this.stored) await this.keep(this.stored.refreshToken, me)
+        if (this.stored) await this.updateProfile(me)
         return this.status()
       } catch (error) {
         // An access token the service no longer takes, as once the client was signed out from the
@@ -269,12 +282,43 @@ export class HostedAccount {
     return this.ensureAccessToken(null)
   }
 
+  /** Persists cloud relay pool entitlements learned from a relay token when they change. */
+  async updateRelayGroups(groups: readonly RelayGroup[]): Promise<void> {
+    const normalized = parseAccountRelayGroups(groups)
+    if (!normalized || !this.stored) return
+    const accountId = this.stored.profile.id
+    if (sameRelayGroups(this.stored.relayGroups, normalized)) return
+    await this.env.lock(async () => {
+      const kept = await this.read()
+      if (
+        !kept ||
+        !this.stored ||
+        kept.profile.id !== accountId ||
+        this.stored.profile.id !== accountId
+      ) {
+        return
+      }
+      if (
+        sameRelayGroups(kept.relayGroups, normalized) &&
+        sameRelayGroups(this.stored.relayGroups, normalized)
+      ) {
+        return
+      }
+      const next: Stored = { ...kept, relayGroups: normalized }
+      if (!sameRelayGroups(kept.relayGroups, normalized)) {
+        await this.env.record.put(next)
+      }
+      this.stored = next
+      this.emit()
+    })
+  }
+
   private async ensureAccessToken(refused: string | null): Promise<string | null> {
     if (!this.stored) return null
-    if (this.access && this.access.token !== refused && this.access.expiresAt > this.now()) {
-      return this.access.token
-    }
     if (!this.refreshing) {
+      if (this.access && this.access.token !== refused && this.access.expiresAt > this.now()) {
+        return this.access.token
+      }
       const run = (async () => {
         try {
           return await this.refresh(refused)
@@ -357,30 +401,62 @@ export class HostedAccount {
       }
       const abort = new AbortController()
       this.refreshBackoffAbort = abort
-      let tokens: TokenSet
+      let latest = kept
+      let tokens: TokenSet | null
       try {
-        tokens = await retryRefresh(() => this.api.refresh(WEB_CLIENT, kept.refreshToken), {
-          delaysMs: this.options.refreshRetryDelaysMs,
-          windowMs: this.options.refreshRetryWindowMs,
-          now: this.now,
-          signal: abort.signal,
-        })
+        tokens = await retryRefresh(
+          async () => {
+            const current = await this.read()
+            if (!current) return null
+            latest = current
+            return this.api.refresh(WEB_CLIENT, current.refreshToken)
+          },
+          {
+            delaysMs: this.options.refreshRetryDelaysMs,
+            windowMs: this.options.refreshRetryWindowMs,
+            now: this.now,
+            signal: abort.signal,
+          },
+        )
       } finally {
         if (this.refreshBackoffAbort === abort) this.refreshBackoffAbort = null
       }
+      if (!tokens) {
+        this.stored = null
+        this.access = null
+        this.emit()
+        return null
+      }
       // Persist the rotated refresh token to storage before updating in-memory access state or
       // releasing the lock, so concurrent callers and reloads never reuse the old refresh token.
-      const next: Stored = { ...kept, refreshToken: tokens.refreshToken }
+      const prevRelayGroups = this.stored?.relayGroups
+      const next: Stored = { ...latest, refreshToken: tokens.refreshToken }
       await this.env.record.put(next)
       this.stored = next
       this.access = { token: tokens.accessToken, expiresAt: tokens.accessExpiresAt }
+      if (!sameRelayGroups(prevRelayGroups, next.relayGroups)) this.emit()
       return tokens.accessToken
     })
   }
 
-  private async keep(refreshToken: string, me: Me): Promise<void> {
+  /** Persists fresh `/api/v1/me` profile fields while preserving any refresh token rotated by another tab. */
+  private async updateProfile(me: Me): Promise<void> {
+    await this.env.lock(async () => {
+      const kept = await this.read()
+      if (!kept || !this.stored || kept.profile.id !== me.account.id) return
+      await this.keep(kept.refreshToken, me, kept.relayGroups)
+    })
+  }
+
+  private async keep(
+    refreshToken: string,
+    me: Me,
+    fallbackRelayGroups?: readonly RelayGroup[],
+  ): Promise<void> {
     const avatar = me.account.avatarUrl
     const avatarUrl = avatar ? new URL(avatar, this.options.accountUrl).href : null
+    const relayGroups =
+      parseAccountRelayGroups(me.relayGroups) ?? parseAccountRelayGroups(fallbackRelayGroups)
     const next: Stored = {
       refreshToken,
       profile: { ...me.account, avatarUrl },
@@ -388,6 +464,7 @@ export class HostedAccount {
       plan: me.plan,
       usage: me.usage,
       points: me.points,
+      ...(relayGroups ? { relayGroups } : {}),
     }
     await this.env.record.put(next)
     this.stored = next
@@ -415,7 +492,15 @@ export class HostedAccount {
 
   private async read(): Promise<Stored | null> {
     const value = await this.env.record.get()
-    return isStored(value) ? value : null
+    if (!isStored(value)) return null
+    const relayGroups = parseAccountRelayGroups(value.relayGroups)
+    if (relayGroups) return { ...value, relayGroups }
+    if ('relayGroups' in value) {
+      const next = { ...value }
+      delete next.relayGroups
+      return next
+    }
+    return value
   }
 
   private page(path: string): string {

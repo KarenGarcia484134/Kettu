@@ -2,7 +2,7 @@
 // fallback to ACP v1, then hands the negotiated stream to either `AcpConnection` (v1) or
 // `AcpV2Connection` (v2) without restarting the agent process or re-sending `initialize`.
 
-import { harnessOf } from '@shared/agents'
+import { harnessOf, type AgentId } from '@shared/agents'
 import type { ContextBreakdown, ContextEstimates } from '@shared/context'
 import type { AnyMessage, Stream } from '@agentclientprotocol/sdk/unstable'
 import type { ConfigOption } from '@shared/thread'
@@ -11,12 +11,15 @@ import {
   type AgentConnection,
   type AgentInit,
   type CollectedTurn,
+  type CollectOptions,
   type ForkPoint,
   type ListedSession,
   type OpenedSession,
   type PromptBlock,
   type PromptOptions,
   type PromptResult,
+  type RewindPoint,
+  type RewoundSession,
   type SessionOptions,
   type SessionSetup,
   type SessionTarget,
@@ -180,6 +183,27 @@ function createHandedStream(
 }
 
 /**
+ * Builds the dual-stack `initialize` params sent on the initial ACP probe. Both `capabilities`
+ * (v2) and `clientCapabilities` (v1) carry matching harness-specific `elicitation` capabilities
+ * (such as `elicitation.form` for `antigravity` and `omp`) so v1 peers that reply directly to the
+ * probe without a second `initialize` see consistent capabilities regardless of which field they
+ * read.
+ */
+export function dualInitializeParams(
+  appVersion: string,
+  agentId?: AgentId,
+): Record<string, unknown> {
+  const info = { name: 'Kettu', title: 'Kettu', version: appVersion }
+  return {
+    protocolVersion: 2,
+    info,
+    capabilities: v2ClientCapabilities(agentId),
+    clientInfo: info,
+    clientCapabilities: v1ClientCapabilities(agentId),
+  }
+}
+
+/**
  * Dual-stack ACP client connection. Automatically negotiates ACP v2 when the peer supports it and
  * falls back to ACP v1 for v1-only agents, exposing a single `AgentConnection`.
  */
@@ -193,6 +217,9 @@ export class DualAcpConnection implements AgentConnection {
   readonly closed: Promise<void>
   private abortProbe: AbortController | null = null
 
+  readLiveLimits?: (
+    existingLimits?: readonly import('@shared/agent-host').PlanLimit[],
+  ) => Promise<import('@shared/agent-host').PlanLimit[] | null>
   readContext?: (
     sessionId: string,
     cwd: string,
@@ -215,6 +242,13 @@ export class DualAcpConnection implements AgentConnection {
     taskId: string,
     options?: { maxBytes?: number; beforeOffset?: number },
   ) => Promise<import('@shared/agent-host').TaskLogResult>
+  canForkRewind?: (sessionId: string, cwd: string) => Promise<boolean>
+  rewindSession?: (
+    sessionId: string,
+    cwd: string,
+    point: RewindPoint,
+    title: string | null,
+  ) => Promise<RewoundSession>
 
   private constructor(
     transport: AcpTransport,
@@ -232,6 +266,8 @@ export class DualAcpConnection implements AgentConnection {
       this.attachDelegate(AcpV2Connection.connect(this.raw, this.hooks), 2)
     } else if (hooks.agentId !== undefined && harnessOf(hooks.agentId) === 'antigravity') {
       // Preserve eager capability checks for Antigravity before `initialize` settles.
+      this.readLiveLimits = (existingLimits) =>
+        this.requireDelegate().readLiveLimits?.(existingLimits) ?? Promise.resolve(null)
       this.readContext = (sessionId, cwd, options) =>
         this.requireDelegate().readContext?.(sessionId, cwd, options) ?? Promise.resolve(null)
       this.readContextEstimates = (sessionId, cwd) => {
@@ -272,6 +308,18 @@ export class DualAcpConnection implements AgentConnection {
         }
         return d.taskLog(sessionId, taskId, options)
       }
+      this.canForkRewind = (sessionId, cwd) =>
+        this.requireDelegate().canForkRewind?.(sessionId, cwd) ?? Promise.resolve(true)
+      this.rewindSession = (sessionId, cwd, point, title) => {
+        const d = this.requireDelegate()
+        if (!d.rewindSession) {
+          throw new AgentRequestError(
+            'agent_error',
+            'rewindSession is not available on this connection',
+          )
+        }
+        return d.rewindSession(sessionId, cwd, point, title)
+      }
     }
   }
 
@@ -295,6 +343,9 @@ export class DualAcpConnection implements AgentConnection {
   }
 
   private syncOptionalMethods(delegate: AgentConnection): void {
+    this.readLiveLimits = delegate.readLiveLimits
+      ? (existingLimits) => delegate.readLiveLimits!(existingLimits)
+      : undefined
     this.readContext = delegate.readContext
       ? (sessionId, cwd, options) => delegate.readContext!(sessionId, cwd, options)
       : undefined
@@ -315,6 +366,12 @@ export class DualAcpConnection implements AgentConnection {
       : undefined
     this.taskLog = delegate.taskLog
       ? (sessionId, taskId, options) => delegate.taskLog!(sessionId, taskId, options)
+      : undefined
+    this.canForkRewind = delegate.canForkRewind
+      ? (sessionId, cwd) => delegate.canForkRewind!(sessionId, cwd)
+      : undefined
+    this.rewindSession = delegate.rewindSession
+      ? (sessionId, cwd, point, title) => delegate.rewindSession!(sessionId, cwd, point, title)
       : undefined
   }
 
@@ -466,13 +523,7 @@ export class DualAcpConnection implements AgentConnection {
     const v1Caps = v1ClientCapabilities(this.hooks.agentId)
     const v2Caps = v2ClientCapabilities(this.hooks.agentId)
 
-    const dualParams: Record<string, unknown> = {
-      protocolVersion: 2,
-      info: v1Info,
-      capabilities: v2Caps,
-      clientInfo: v1Info,
-      clientCapabilities: v1Caps,
-    }
+    const dualParams = dualInitializeParams(appVersion, this.hooks.agentId)
     const pureV1Params: Record<string, unknown> = {
       protocolVersion: 1,
       clientInfo: v1Info,
@@ -648,18 +699,23 @@ export class DualAcpConnection implements AgentConnection {
     return this.requireDelegate().prompt(sessionId, prompt, sent, options)
   }
 
-  collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
-    return this.requireDelegate().collect(sessionId, prompt)
+  collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
+    return this.requireDelegate().collect(sessionId, prompt, options)
   }
 
   collectWithUsage(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn> {
     const delegate = this.requireDelegate()
-    if (delegate.collectWithUsage) return delegate.collectWithUsage(sessionId, prompt)
+    if (delegate.collectWithUsage) return delegate.collectWithUsage(sessionId, prompt, options)
     const startedAt = performance.now()
-    return delegate.collect(sessionId, prompt).then((texts) => ({
+    return delegate.collect(sessionId, prompt, options).then((texts) => ({
       texts,
       tokens: null,
       model: null,

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  agentProvidersFile,
   agentsFile,
   agentUpdatesFile,
   corruptName,
@@ -309,6 +310,113 @@ describe('JsonFile', () => {
       unsubRoot()
       unsubOther()
     }
+  })
+
+  it('discards a failed older write when a newer snapshot succeeds so stale retry never rolls back disk (#5950)', async () => {
+    const file = path.join(dir, 'first-failed-second-ok.json')
+    let unblockFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      unblockFirst = resolve
+    })
+    let markFirstStarted!: () => void
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve
+    })
+
+    let attempts = 0
+    const attemptedValues: number[] = []
+    const store = new JsonFile<Doc>({
+      file,
+      version: 1,
+      migrations: {},
+      parse: (data) => ({ version: 1, value: Number(data.value) }),
+      empty: () => ({ version: 1, value: 0 }),
+      log,
+      debounceMs: 60_000,
+      retryMs: 20,
+      writeFile: async (target, contents) => {
+        attempts += 1
+        attemptedValues.push((JSON.parse(contents) as Doc).value)
+        if (attempts === 1) {
+          markFirstStarted()
+          await firstGate
+          throw Object.assign(new Error('transient EBUSY'), { code: 'EBUSY' })
+        }
+        await writeFileAtomic(target, contents)
+      },
+    })
+
+    store.save({ version: 1, value: 1 })
+    const first = store.flushWritten()
+    await firstStarted
+
+    store.save({ version: 1, value: 2 })
+    const second = store.flushWritten()
+
+    unblockFirst()
+    expect(await first).toBe(false)
+    expect(await second).toBe(true)
+    expect((JSON.parse(await readFile(file, 'utf8')) as Doc).value).toBe(2)
+
+    // Subsequent flush and retry timer window must not overwrite snapshot 2 with stale snapshot 1.
+    expect(await store.flushWritten()).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(attemptedValues).toEqual([1, 2])
+    expect((JSON.parse(await readFile(file, 'utf8')) as Doc).value).toBe(2)
+  })
+
+  it('retries only the latest snapshot when two consecutive queued writes fail (#5950)', async () => {
+    const file = path.join(dir, 'both-failed.json')
+    let unblockFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      unblockFirst = resolve
+    })
+    let markFirstStarted!: () => void
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve
+    })
+
+    let attempts = 0
+    const attemptedValues: number[] = []
+    const store = new JsonFile<Doc>({
+      file,
+      version: 1,
+      migrations: {},
+      parse: (data) => ({ version: 1, value: Number(data.value) }),
+      empty: () => ({ version: 1, value: 0 }),
+      log,
+      debounceMs: 60_000,
+      retryMs: 60_000,
+      writeFile: async (target, contents) => {
+        attempts += 1
+        attemptedValues.push((JSON.parse(contents) as Doc).value)
+        if (attempts === 1) {
+          markFirstStarted()
+          await firstGate
+          throw Object.assign(new Error('first transient failure'), { code: 'EBUSY' })
+        }
+        if (attempts === 2) {
+          throw Object.assign(new Error('second transient failure'), { code: 'EBUSY' })
+        }
+        await writeFileAtomic(target, contents)
+      },
+    })
+
+    store.save({ version: 1, value: 1 })
+    const first = store.flushWritten()
+    await firstStarted
+
+    store.save({ version: 1, value: 2 })
+    const second = store.flushWritten()
+
+    unblockFirst()
+    expect(await first).toBe(false)
+    expect(await second).toBe(false)
+
+    // Recovery flush must write the newer snapshot 2 rather than obsolete snapshot 1.
+    expect(await store.flushWritten()).toBe(true)
+    expect(attemptedValues).toEqual([1, 2, 2])
+    expect((JSON.parse(await readFile(file, 'utf8')) as Doc).value).toBe(2)
   })
 
   it('supports serializeRaw to bypass JSON.stringify while preserving trailing newline and atomic writes', async () => {
@@ -615,6 +723,26 @@ describe('the host files', () => {
     ).toEqual({
       version: 1,
       sessions: [{ ...session, origin: 'routine', pinnedAt: 10 }],
+    })
+  })
+
+  it('heals persisted workflow step sessions whose origin drifted to user (#6237)', () => {
+    const taskRef = {
+      taskId: 't-step3',
+      taskTitle: 'Ship release',
+      stepId: 'verify',
+      roundId: 'r-3',
+      round: 3,
+    }
+    expect(
+      parseSessionsFile({
+        sessions: [
+          { ...session, origin: 'user', task: taskRef, pinnedAt: 10, pinScope: 'project' },
+        ],
+      }),
+    ).toEqual({
+      version: 1,
+      sessions: [{ ...session, origin: 'task', task: taskRef, pinnedAt: 10 }],
     })
   })
 
@@ -1115,6 +1243,21 @@ describe('the host files', () => {
       routines: [routine],
     })
 
+    // Optional inheritBotAgent persists only when true; false is omitted and non-booleans fail.
+    const inheriting = { ...routine, botId: 'bot-1', inheritBotAgent: true }
+    store.save({ version: 1, routines: [inheriting] })
+    await store.flush()
+    expect(await routinesFile(dir, log).load()).toEqual({ version: 1, routines: [inheriting] })
+    expect(
+      parseRoutinesFile({ routines: [{ ...routine, botId: 'bot-1', inheritBotAgent: false }] }),
+    ).toEqual({
+      version: 1,
+      routines: [withBot],
+    })
+    expect(parseRoutinesFile({ routines: [{ ...routine, inheritBotAgent: 'yes' }] })).toBe(
+      'routine 0 is malformed',
+    )
+
     // 额外可读文件夹：非空数组持久化，空数组省略，非法值判为文件损坏。
     const withRoots = { ...routine, readRoots: ['/extra/docs', '/extra/notes'] }
     store.save({ version: 1, routines: [withRoots] })
@@ -1412,6 +1555,54 @@ describe('the host files', () => {
       version: 1,
       projects: [],
     })
+  })
+
+  it('exposes lastActivityAt from activity lookup and broadcasts only when timestamps change (#6076)', async () => {
+    const file = projectsFile(dir, log)
+    file.save({
+      version: 1,
+      projects: [
+        { path: '/active', name: 'active', addedAt: 1, lastOpenedAt: 2 },
+        { path: '/empty', name: 'empty', addedAt: 1, lastOpenedAt: 1 },
+      ],
+    })
+    await file.flush()
+
+    const projects = new Projects({
+      file: projectsFile(dir, log),
+      platform: 'linux',
+      now: () => 100,
+      isDirectory: async () => true,
+    })
+    await projects.load()
+
+    let activeAt = 5000
+    const scratchAt = 3000
+    projects.setActivityLookup(() => ({
+      byProject: new Map([['/active', activeAt]]),
+      noProject: scratchAt,
+    }))
+
+    expect(projects.list().find((p) => p.path === '/active')?.lastActivityAt).toBe(5000)
+    expect(projects.list().find((p) => p.path === '/empty')?.lastActivityAt).toBeUndefined()
+    expect(projects.noProject().lastActivityAt).toBe(3000)
+
+    const changes: Array<{ activeAt?: number; scratchAt?: number }> = []
+    projects.onChange((list, noProject) => {
+      changes.push({
+        activeAt: list.find((p) => p.path === '/active')?.lastActivityAt,
+        scratchAt: noProject.lastActivityAt,
+      })
+    })
+
+    // Unchanged timestamps (e.g. archiving an old session) emit no redundant broadcast.
+    projects.refreshActivity()
+    expect(changes).toEqual([])
+
+    // Updated timestamp (e.g. archiving a newly finished session) emits once.
+    activeAt = 9000
+    projects.refreshActivity()
+    expect(changes).toEqual([{ activeAt: 9000, scratchAt: 3000 }])
   })
 
   it('persists per-project, No project, and Pinned session sort modes and custom order across reloads', async () => {
@@ -2054,7 +2245,7 @@ describe('the host files', () => {
       version: 1,
       agents: { 'claude-code': { account: { ...account, tier: '5x' }, limits: [] } },
     })
-    // When a subscription sign-in ends is kept as a time, and dropped as anything else.
+    // Legacy signInEnds fields from older state files are dropped on read.
     const ends = Date.parse('2026-12-02T13:46:01.033Z')
     expect(
       parseAgentsFile({
@@ -2066,7 +2257,7 @@ describe('the host files', () => {
     ).toEqual({
       version: 1,
       agents: {
-        'claude-code': { account: { ...account, signInEnds: ends }, limits: [] },
+        'claude-code': { account, limits: [] },
         codex: { account, limits: [] },
       },
     })
@@ -2398,6 +2589,93 @@ describe('the host files', () => {
       expect(raw.projects[0]?.worktree).toBeUndefined()
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists officialDisabled in agent-providers.json only when true and keeps older configs compatible', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-agent-providers-storage-'))
+    const log = () => {}
+    try {
+      const store = agentProvidersFile(dir, log)
+      store.save({
+        version: 1,
+        legacyMigrated: true,
+        agents: {
+          'claude-code': {
+            bindings: [{ providerId: 'deepseek', mainModel: 'deepseek-chat' }],
+            defaultSelection: {
+              kind: 'provider',
+              providerId: 'deepseek',
+              model: 'deepseek-chat',
+            },
+            officialDisabled: true,
+          },
+          codex: {
+            bindings: [],
+            officialDisabled: false,
+          },
+        },
+      })
+      await store.flush()
+
+      const reloaded = await agentProvidersFile(dir, log).load()
+      expect(reloaded.agents['claude-code']).toEqual({
+        bindings: [{ providerId: 'deepseek', mainModel: 'deepseek-chat' }],
+        defaultSelection: {
+          kind: 'provider',
+          providerId: 'deepseek',
+          model: 'deepseek-chat',
+        },
+        officialDisabled: true,
+      })
+      expect(reloaded.agents.codex).toEqual({ bindings: [] })
+      expect('officialDisabled' in (reloaded.agents.codex ?? {})).toBe(false)
+
+      // Older files without officialDisabled parse cleanly without setting the field.
+      const legacyPath = path.join(dir, 'state', 'agent-providers.json')
+      await writeFile(
+        legacyPath,
+        JSON.stringify({
+          version: 1,
+          legacyMigrated: true,
+          agents: {
+            gemini: { bindings: [{ providerId: 'my-gemini' }] },
+          },
+        }),
+        'utf8',
+      )
+      const legacyLoaded = await agentProvidersFile(dir, log).load()
+      expect(legacyLoaded.agents.gemini).toEqual({ bindings: [{ providerId: 'my-gemini' }] })
+      expect(legacyLoaded.agents.gemini?.officialDisabled).toBeUndefined()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps parsing persisted sessions that reference retired agoragentic (#6055)', () => {
+    const parsed = parseSessionsFile({
+      version: 1,
+      sessions: [
+        {
+          id: 'sess-retired-1',
+          agentId: 'agoragentic',
+          acpSessionId: 'acp-1',
+          projectPath: '/tmp/project',
+          title: 'Legacy session',
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        },
+      ],
+    })
+    expect(typeof parsed).not.toBe('string')
+    if (typeof parsed !== 'string') {
+      expect(parsed.sessions).toHaveLength(1)
+      expect(parsed.sessions[0]?.agentId).toBe('agoragentic')
     }
   })
 })

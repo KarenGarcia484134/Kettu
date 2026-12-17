@@ -248,6 +248,14 @@ export class RemoteBrowser {
     return true
   }
 
+  /** The user answered a step on a host's session's page while no ask call waited for it. */
+  askAnswered(sessionId: string, outcome: ControlOutcome): boolean {
+    const hostId = this.hosts.get(sessionId)
+    if (!hostId) return false
+    this.deps.request(hostId, 'browser.askSettled', { sessionId, outcome })
+    return true
+  }
+
   /** A host's `browser.turnEnded` or `browser.askAnswered`, for a page of its session's. */
   browserEvent(hostId: string, value: unknown): void {
     const { type, sessionId, outcome } = (value ?? {}) as Record<string, unknown>
@@ -407,12 +415,13 @@ export class RemoteBrowser {
         error: { ...answer.error, message: unmapped(answer.error.message, mappings) as string },
       }
     }
-    const { text, value, image } = answer.result
+    const { text, value, image, imageMimeType } = answer.result
     return {
       result: {
         text: `${unmapped(text, mappings) as string}${remapNote}`,
         value: unmapped(value, mappings) as Record<string, unknown>,
         ...(image ? { image } : {}),
+        ...(imageMimeType ? { imageMimeType } : {}),
       },
     }
   }

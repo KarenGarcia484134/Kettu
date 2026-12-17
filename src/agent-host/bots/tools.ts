@@ -67,6 +67,7 @@ import { isTimeLimit, TIME_LIMITS } from '@shared/routines'
 import type { BotChangeEntry, BotTargetAccessEntry, QuestionAnswer } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import { MAX_REPLY_LIMIT, sliceReply } from '../session-tools'
+import { resolveBotAgentSwitchSelection } from './agent-switch'
 import { parseDeliveryReport, REPORT_DELIVERY, type BotDeliveryReport } from './delivery'
 
 export const LIST_BOTS = 'list_bots'
@@ -170,8 +171,9 @@ export function isBotToolName(name: string): boolean {
 export function botToolsForRole(params: {
   origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null
   isDerived: boolean
+  hasWorktree?: boolean
 }): Tool[] {
-  const { origin, isDerived } = params
+  const { origin, isDerived, hasWorktree } = params
   if (origin === null) {
     // Without a session, as on the Marketplace's tool list: the public tools.
     return BOT_TOOLS.filter(
@@ -182,7 +184,11 @@ export function botToolsForRole(params: {
     return BOT_TOOLS.filter((tool) => BOT_MAIN_BOT_TOOLS.has(tool.name))
   }
   if (origin === 'bot_work') {
-    return BOT_TOOLS.filter((tool) => BOT_WORK_BOT_TOOLS.has(tool.name))
+    return BOT_TOOLS.filter(
+      (tool) =>
+        BOT_WORK_BOT_TOOLS.has(tool.name) &&
+        (tool.name !== REPORT_DELIVERY || hasWorktree !== false),
+    )
   }
   if (isDerived || origin === 'subagent' || origin === 'routine' || origin === 'task') {
     return []
@@ -196,6 +202,7 @@ export function isBotToolAllowedForRole(
   params: {
     origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null
     isDerived: boolean
+    hasWorktree?: boolean
   },
 ): boolean {
   if (!NAMES.has(name)) return false
@@ -261,7 +268,10 @@ const BOT_FIELDS_SCHEMA: Record<string, object> = {
     type: 'string',
     description:
       'Agent id from list_agents for the Bot main conversation. Any enabled agent with MCP ' +
-      'support is allowed; defaults to the calling session agent on create.',
+      'support is allowed; defaults to the calling session agent on create. On update, switching ' +
+      'between accounts on the same harness preserves compatible model and effort unless ' +
+      'explicitly overridden (pass null to clear); switching harnesses or to an incompatible ' +
+      'model/effort resets omitted fields to default.',
   },
   model: {
     type: ['string', 'null'],
@@ -783,6 +793,7 @@ export type BotTargetAccessAsk = Pick<
   | 'requestedProjectName'
   | 'requestedFolder'
   | 'registerProjectOnly'
+  | 'existingFolderGrantLevel'
   | 'availableProjects'
   | 'existingProjects'
   | 'reason'
@@ -809,6 +820,11 @@ export interface BotToolsDeps {
   checkCreate?(draft: BotDraft): Promise<void>
   /** Throws what `update` would refuse, so no card asks for a change that cannot be made. */
   checkUpdate?(botId: string, changes: BotChanges): Promise<void>
+  /** Resolves effective model and effort when proposing an agent switch on a Bot. */
+  resolveAgentSwitch?(
+    current: Pick<BotView, 'agentId' | 'model' | 'effort'>,
+    changes: Pick<BotChanges, 'agentId' | 'model' | 'effort'>,
+  ): { model: string | null; effort: string | null }
   delete(botId: string): Promise<void>
   inspectTargetAccess?(params: {
     botId: string
@@ -1045,6 +1061,22 @@ function legacyCardFields(
         ? { level: 'read', web: true }
         : scopeOfLevel(high === 'full' ? 'commands' : high),
   }
+}
+
+function agentSwitchResetNote(
+  existing: Pick<BotView, 'model' | 'effort'>,
+  changes: Pick<BotChanges, 'agentId' | 'model' | 'effort'>,
+  updated: Pick<BotView, 'model' | 'effort'>,
+): string {
+  if (changes.agentId === undefined) return ''
+  const resets: string[] = []
+  if (changes.model === undefined && existing.model !== null && updated.model === null) {
+    resets.push('model -> default')
+  }
+  if (changes.effort === undefined && existing.effort !== null && updated.effort === null) {
+    resets.push('effort -> default')
+  }
+  return resets.length > 0 ? ` Reset incompatible settings: ${resets.join(', ')}.` : ''
 }
 
 function toCardFields(view: BotView): BotCardFields {
@@ -1761,6 +1793,20 @@ export class BotTools {
         return held !== null && grantLevelRank(held) >= grantLevelRank(params.level)
       })
       .map((proj) => proj.path)
+    let existingFolderGrantLevel: BotGrantLevel | undefined
+    if (matchedProject) {
+      const wantKey = normalizeBotProjectPath(matchedProject.path, host.platform)
+      for (const grant of bot.grants) {
+        if (grant.kind !== 'folder' || grant.hostId !== host.hostId) continue
+        if (normalizeBotProjectPath(grant.path, host.platform) !== wantKey) continue
+        if (
+          existingFolderGrantLevel === undefined ||
+          grantLevelRank(grant.level) > grantLevelRank(existingFolderGrantLevel)
+        ) {
+          existingFolderGrantLevel = grant.level
+        }
+      }
+    }
     return {
       botId: bot.id,
       botName: bot.name,
@@ -1772,6 +1818,7 @@ export class BotTools {
       alreadyAuthorizedHost: true,
       requestedProjectPath: matchedProject?.path ?? null,
       requestedProjectName: matchedProject?.name ?? null,
+      ...(existingFolderGrantLevel ? { existingFolderGrantLevel } : {}),
       availableProjects: host.projects.map((p) => ({ path: p.path, name: p.name })),
       existingProjects,
       reason: params.reason,
@@ -2627,6 +2674,15 @@ export class BotTools {
     if (this.deps.checkUpdate) await this.deps.checkUpdate(existing.id, changes)
     const changedFields = Object.keys(changes).filter((k) => k !== 'expectedRoleHash')
     const onlyRoleEdit = changedFields.length === 1 && changes.roleMarkdown !== undefined
+    const switched =
+      changes.agentId !== undefined
+        ? (this.deps.resolveAgentSwitch?.(existing, changes) ??
+          resolveBotAgentSwitchSelection({
+            current: existing,
+            changes,
+            targetOptions: null,
+          }))
+        : null
     const nextFields: BotCardFields = {
       ...before,
       ...(changes.name !== undefined ? { name: changes.name } : {}),
@@ -2634,8 +2690,12 @@ export class BotTools {
       ...(changes.description !== undefined ? { description: changes.description } : {}),
       ...(changes.avatar !== undefined ? { avatar: changes.avatar } : {}),
       ...(changes.agentId !== undefined ? { agentId: changes.agentId } : {}),
-      ...(changes.model !== undefined ? { model: changes.model } : {}),
-      ...(changes.effort !== undefined ? { effort: changes.effort } : {}),
+      ...(switched !== null
+        ? { model: switched.model, effort: switched.effort }
+        : {
+            ...(changes.model !== undefined ? { model: changes.model } : {}),
+            ...(changes.effort !== undefined ? { effort: changes.effort } : {}),
+          }),
       ...(changes.grants !== undefined ? legacyCardFields(changes.grants) : {}),
       ...(changes.limits !== undefined
         ? { limits: normalizeBotLimits({ ...existing.limits, ...changes.limits }) }
@@ -2667,7 +2727,8 @@ export class BotTools {
         botId: updated.id,
         botName: updated.name,
       })
-      return okResult(`Updated Bot "${updated.name}" (@${updated.handle}) directly.`, {
+      const resetNote = agentSwitchResetNote(existing, changes, updated)
+      return okResult(`Updated Bot "${updated.name}" (@${updated.handle}) directly.${resetNote}`, {
         bot: updated,
         appliedDirectly: true,
       })
@@ -2676,9 +2737,10 @@ export class BotTools {
       ask,
       apply: async () => {
         const updated = await this.deps.update(existing.id, changes)
+        const resetNote = agentSwitchResetNote(existing, changes, updated)
         return {
           botId: updated.id,
-          text: `Updated Bot "${updated.name}" (@${updated.handle}).`,
+          text: `Updated Bot "${updated.name}" (@${updated.handle}).${resetNote}`,
           data: { bot: updated },
         }
       },

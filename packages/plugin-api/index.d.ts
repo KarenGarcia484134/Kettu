@@ -278,11 +278,13 @@ export interface RemoteInboxStatus {
   recent: RemoteInboxRecentItem[]
 }
 
-/** 向目标已配对主机流式发送本机文件的入参（`remote.inbox.send`）。 */
+/** Input for delivering a plugin-owned file handle to a paired host's inbox (`remote.inbox.send`). */
 export interface RemoteInboxSendInput {
   hostId: string
-  filePath: string
-  fileName?: string
+  /** One-time file handle returned by `network.download` for this plugin (never a local file path). */
+  handle: string
+  /** Safe destination filename for the paired host's inbox (no path separators or traversal segments). */
+  fileName: string
 }
 
 /** 流式文件发送结果（`remote.inbox.send`）。 */
@@ -394,6 +396,142 @@ export interface SyncBackendResetResult {
   updatedAt: number
 }
 
+/** Memory layer targeted by a pluggable `memoryBackend` plugin. */
+export type MemoryBackendLayer = 'global' | 'project' | 'bot'
+
+/** Portable memory scope passed to `memoryBackend` plugins (never contains local filesystem paths). */
+export type MemoryBackendScope =
+  | { layer: 'global' }
+  | { layer: 'project'; projectKey: string; projectName: string }
+  | { layer: 'bot'; botId: string; botName: string }
+
+/** Who created or updated a memory entry. */
+export interface MemoryBackendSource {
+  agentId: string | null
+  sessionId: string | null
+}
+
+/** Memory entry draft passed to `memory.create` and `memory.update`. */
+export interface MemoryBackendDraft {
+  title: string
+  description: string
+  body: string
+}
+
+/** Full memory entry returned by `memoryBackend` hooks. */
+export interface MemoryBackendEntry {
+  /** 1..128 characters matching `/^[A-Za-z0-9._:/-]{1,128}$/`. */
+  id: string
+  /** 1..80 characters. */
+  title: string
+  /** 0..200 characters. */
+  description: string
+  /** 0..8,000 characters. */
+  body: string
+  /** Non-negative finite integer timestamp in milliseconds. */
+  createdAt: number
+  /** Non-negative finite integer timestamp in milliseconds. */
+  updatedAt: number
+  source?: MemoryBackendSource
+  readOnly?: boolean
+  /** Optional `https://` URL (at most 2,048 characters). */
+  externalUrl?: string
+}
+
+/** Structured error codes returned by `memory.create`, `memory.update`, and `memory.delete`. */
+export type MemoryBackendErrorCode =
+  | 'needs_setup'
+  | 'auth_failed'
+  | 'rate_limited'
+  | 'quota_exceeded'
+  | 'duplicate'
+  | 'not_found'
+  | 'read_only'
+  | 'timeout'
+  | 'invalid_response'
+  | 'invalid_params'
+  | 'failed'
+
+/** `memory.getStatus` response (5,000 ms deadline). */
+export interface MemoryBackendStatusResult {
+  healthy: boolean
+  summary?: string
+  counts?: { global?: number; project?: number; bot?: number }
+  quota?: { used?: number; limit?: number }
+}
+
+/** `memory.getSessionContext` request payload (1,500 ms hard fail-open deadline). */
+export interface MemoryBackendSessionContextRequest {
+  scope: MemoryBackendScope
+  maxBytes: number
+  projectName?: string
+}
+
+/** Compact entry summary returned inside `{ kind: 'entries' }` session context. */
+export interface MemoryBackendContextEntry {
+  id: string
+  title: string
+  description: string
+  updatedAt: number
+}
+
+/** `memory.getSessionContext` response. */
+export type MemoryBackendSessionContextResult =
+  | { kind: 'entries'; entries: MemoryBackendContextEntry[]; total?: number }
+  | { kind: 'text'; text: string; total?: number }
+
+/** `memory.list` request payload. */
+export interface MemoryBackendListRequest {
+  scope: MemoryBackendScope
+  query?: string
+  offset: number
+  limit: number
+}
+
+/** `memory.list` response. */
+export interface MemoryBackendListResult {
+  items: MemoryBackendEntry[]
+  hasMore: boolean
+  total?: number
+  mode?: 'keyword' | 'semantic'
+}
+
+/** `memory.get` request payload. */
+export interface MemoryBackendGetRequest {
+  scope: MemoryBackendScope
+  id: string
+}
+
+/** `memory.create` request payload. */
+export interface MemoryBackendCreateRequest {
+  scope: MemoryBackendScope
+  draft: MemoryBackendDraft
+  source: MemoryBackendSource
+}
+
+/** `memory.update` request payload. */
+export interface MemoryBackendUpdateRequest {
+  scope: MemoryBackendScope
+  id: string
+  draft: MemoryBackendDraft
+  source: MemoryBackendSource
+}
+
+/** `memory.create` / `memory.update` response. */
+export type MemoryBackendWriteResult =
+  | { ok: true; entry: MemoryBackendEntry }
+  | { ok: false; code: MemoryBackendErrorCode; message: string }
+
+/** `memory.delete` request payload. */
+export interface MemoryBackendDeleteRequest {
+  scope: MemoryBackendScope
+  id: string
+}
+
+/** `memory.delete` response. */
+export type MemoryBackendDeleteResult =
+  { ok: true; deleted: boolean } | { ok: false; code: MemoryBackendErrorCode; message: string }
+
 /** Optional filter for `usage.limits.list`. */
 export interface UsageLimitsListOptions {
   /** Filter snapshots to a single configured agent slot id (e.g. `'codex'`, `'codex~work'`). */
@@ -459,6 +597,74 @@ export interface UsageLimitsListResult {
   accounts: UsageAccountLimits[]
 }
 
+/** Input for zero-permission SHA-256 hashing (`crypto.sha256`). */
+export interface CryptoSha256Input {
+  /** Data to hash (at most 1 MiB once decoded). */
+  data: string
+  /** Input encoding for `data`; defaults to `'utf8'`. */
+  encoding?: 'utf8' | 'base64'
+}
+
+/** Input for zero-permission HMAC-SHA256 signing (`crypto.hmacSha256`). */
+export interface CryptoHmacSha256Input {
+  /** Secret key material (at most 1 MiB once decoded). */
+  key: string
+  /** Input encoding for `key`; defaults to `'utf8'`. */
+  keyEncoding?: 'utf8' | 'base64' | 'hex'
+  /** Message payload to authenticate (at most 1 MiB once decoded). */
+  data: string
+  /** Input encoding for `data`; defaults to `'utf8'`. */
+  dataEncoding?: 'utf8' | 'base64'
+}
+
+/** Digest returned by `crypto.sha256` and `crypto.hmacSha256`. */
+export interface CryptoDigestResult {
+  /** Lowercase hexadecimal digest (64 characters). */
+  hex: string
+  /** Standard Base64-encoded digest (44 characters). */
+  base64: string
+}
+
+/** Input for zero-permission Base64 encoding (`encoding.base64Encode`). */
+export type Base64EncodeInput =
+  | {
+      /** UTF-8 string to encode (at most 1 MiB). Mutually exclusive with `bytes`. */
+      data: string
+      bytes?: undefined
+      /** When true, emit URL-safe Base64 (`-`, `_`) without `=` padding. */
+      urlSafe?: boolean
+    }
+  | {
+      /** Byte array of integers 0..255 (at most 1 MiB). Mutually exclusive with `data`. */
+      bytes: number[]
+      data?: undefined
+      /** When true, emit URL-safe Base64 (`-`, `_`) without `=` padding. */
+      urlSafe?: boolean
+    }
+
+/** Result returned by `encoding.base64Encode`. */
+export interface Base64EncodeResult {
+  base64: string
+  byteLength: number
+}
+
+/** Input for zero-permission Base64 decoding (`encoding.base64Decode`). */
+export interface Base64DecodeInput {
+  /** Standard or URL-safe Base64 string (at most 1 MiB decoded). */
+  data: string
+  /** Output representation; defaults to `'utf8'`. */
+  output?: 'utf8' | 'bytes'
+}
+
+/** Result returned by `encoding.base64Decode`. */
+export interface Base64DecodeResult {
+  /** Present when `output` is `'utf8'` (the default). */
+  text?: string
+  /** Present when `output` is `'bytes'`. */
+  bytes?: number[]
+  byteLength: number
+}
+
 /** Every call by name, with its arguments and what it resolves to. */
 export interface KettuCalls {
   /** The newest plugin API version this Kettu speaks. */
@@ -480,6 +686,26 @@ export interface KettuCalls {
    * for. `length` is a whole number of 1 to 256.
    */
   'random.bytes': { args: [length: number]; result: string }
+  /**
+   * Computes a SHA-256 digest of a UTF-8 or Base64 string (at most 1 MiB decoded).
+   * Needs no permission.
+   */
+  'crypto.sha256': { args: [input: CryptoSha256Input]; result: CryptoDigestResult }
+  /**
+   * Computes an HMAC-SHA256 digest using a UTF-8, Base64, or hex key and UTF-8 or Base64 data
+   * (each at most 1 MiB decoded). Needs no permission.
+   */
+  'crypto.hmacSha256': { args: [input: CryptoHmacSha256Input]; result: CryptoDigestResult }
+  /**
+   * Encodes a UTF-8 string or byte array (0..255, at most 1 MiB) to standard or URL-safe Base64.
+   * Needs no permission.
+   */
+  'encoding.base64Encode': { args: [input: Base64EncodeInput]; result: Base64EncodeResult }
+  /**
+   * Decodes a standard or URL-safe Base64 string (at most 1 MiB decoded) to UTF-8 text or a byte
+   * array. Needs no permission.
+   */
+  'encoding.base64Decode': { args: [input: Base64DecodeInput]; result: Base64DecodeResult }
   /**
    * Keeps one line about the plugin that the user sees under its name, such as who it is signed in
    * as or that a key was refused, until the next call sets another; null or an empty text clears
@@ -645,7 +871,11 @@ export interface KettuCalls {
     args: []
     result: RemoteInboxStatus
   }
-  /** 需要 `remote.stream` 权限：经流式数据面将本机可读普通文件发往目标已配对主机收件箱。 */
+  /**
+   * Needs `remote.stream`: consumes a plugin-owned one-time file handle (from `network.download`,
+   * up to 10 MB) and streams it over the Data Lane to the target paired host's inbox. Raw local
+   * filesystem paths are rejected.
+   */
   'remote.inbox.send': {
     args: [params: RemoteInboxSendInput]
     result: RemoteInboxSendResult
@@ -1229,6 +1459,20 @@ export interface KettuEvents {
   'sync.deleteItem': SyncBackendDeleteRequest
   /** 声明了 `syncBackend` 的插件事件：重置远端加密库并递增代次。 */
   'sync.resetVault': Record<string, never>
+  /** `memoryBackend` hook: probe backend health, counts, and quota (5,000 ms deadline). */
+  'memory.getStatus': Record<string, never>
+  /** `memoryBackend` hook: fetch bounded session-start context (1,500 ms fail-open deadline). */
+  'memory.getSessionContext': MemoryBackendSessionContextRequest
+  /** `memoryBackend` hook: list or semantically search memory entries for a scope. */
+  'memory.list': MemoryBackendListRequest
+  /** `memoryBackend` hook: read a single memory entry by ID. */
+  'memory.get': MemoryBackendGetRequest
+  /** `memoryBackend` hook: create a new memory entry. */
+  'memory.create': MemoryBackendCreateRequest
+  /** `memoryBackend` hook: update an existing memory entry by ID. */
+  'memory.update': MemoryBackendUpdateRequest
+  /** `memoryBackend` hook: delete an existing memory entry by ID. */
+  'memory.delete': MemoryBackendDeleteRequest
 }
 
 export interface Attachment {
@@ -1258,6 +1502,13 @@ export interface KettuHookResults {
   'sync.putItem': SyncBackendPutResult
   'sync.deleteItem': SyncBackendDeleteResult
   'sync.resetVault': SyncBackendResetResult
+  'memory.getStatus': MemoryBackendStatusResult
+  'memory.getSessionContext': MemoryBackendSessionContextResult
+  'memory.list': MemoryBackendListResult
+  'memory.get': MemoryBackendEntry | null
+  'memory.create': MemoryBackendWriteResult
+  'memory.update': MemoryBackendWriteResult
+  'memory.delete': MemoryBackendDeleteResult
 }
 
 /**
@@ -1292,6 +1543,21 @@ export type PluginLocaleTexts = string | Record<string, string>
 export type PluginCategory =
   'bots' | 'notifications' | 'devtools' | 'productivity' | 'integration' | 'desktop' | (string & {})
 
+/** Localized catalog metadata for one BCP-47 language tag (`locales` or `i18n`). */
+export type PluginManifestLocaleEntry = Record<string, string> & {
+  name?: string
+  title?: string
+  description?: string
+  summary?: string
+  about?: string
+}
+
+/** Localized catalog metadata keyed by BCP-47 language tag (such as `en` or `zh-CN`). */
+export type PluginManifestLocales = Record<string, PluginManifestLocaleEntry>
+
+/** Tier 3 native plugin declaration under `extensions["sh.kettu"].native`. */
+export type PluginManifestNative = boolean | Record<string, unknown>
+
 /** 插件可在清单 `permissions` 中声明的白名单权限。 */
 export type PluginPermission =
   | 'sessions.summary'
@@ -1308,6 +1574,7 @@ export type PluginPermission =
   | 'remote.stream'
   | 'remote.forward'
   | 'desktop.control'
+  | 'usage.read'
   | `network:${string}`
 
 /** 插件在清单中声明的一条设置项。 */
@@ -1434,6 +1701,26 @@ export interface PluginManifestSyncBackend {
   description?: PluginLocaleTexts
 }
 
+/** Capability flags declared by a pluggable memory backend. */
+export interface PluginManifestMemoryBackendCapabilities {
+  semanticSearch: boolean
+  write: boolean
+  update: boolean
+  delete: boolean
+  sessionContext: boolean
+}
+
+/** Pluggable memory storage backend declared under `extensions["sh.kettu"].memoryBackend` (requires `script`). */
+export interface PluginManifestMemoryBackend {
+  /** Short backend ID matching `/^[a-z][a-z0-9-]{0,39}$/`; normalized as `plugin:<pluginId>:<id>`. */
+  id: string
+  title: PluginLocaleTexts
+  description?: PluginLocaleTexts
+  /** Non-empty unique subset of `['global', 'project', 'bot']`. */
+  layers: MemoryBackendLayer[]
+  capabilities: PluginManifestMemoryBackendCapabilities
+}
+
 /** `plugin.json` 中 `extensions["sh.kettu"]` 命名空间的完整扩展配置。 */
 export interface KettuPluginExtension {
   /** 扩展格式版本，目前固定为 1。 */
@@ -1442,6 +1729,12 @@ export interface KettuPluginExtension {
   kettu?: string
   /** 可选插件分类。 */
   category?: PluginCategory
+  /** Optional keyword tags for catalog discovery (at most 12 tags, 32 characters each). */
+  tags?: string[]
+  /** Optional localized metadata overrides keyed by BCP-47 language tag. */
+  locales?: PluginManifestLocales
+  /** Optional Tier 3 native plugin declaration (official signed channel). */
+  native?: PluginManifestNative
   /** 按语言覆盖插件标题。 */
   title?: PluginLocaleTexts
   /** 按语言覆盖插件简介。 */
@@ -1472,6 +1765,8 @@ export interface KettuPluginExtension {
   botChannels?: PluginManifestBotChannel[]
   /** 可插拔 E2EE 云同步存储后端声明（需同时提供 `script`）。 */
   syncBackend?: PluginManifestSyncBackend
+  /** Pluggable memory backend declaration (requires `script`). */
+  memoryBackend?: PluginManifestMemoryBackend
 }
 
 /** Agent Plugins 顶层 `plugin.json` 清单类型定义。 */
@@ -1495,6 +1790,10 @@ export interface PluginManifest {
   keywords?: string[]
   /** 可选插件目录分类。 */
   category?: PluginCategory
+  /** Optional localized metadata keyed by BCP-47 language tag. */
+  locales?: PluginManifestLocales
+  /** Optional localized metadata alias keyed by BCP-47 language tag. */
+  i18n?: PluginManifestLocales
   extensions?: {
     'sh.kettu'?: KettuPluginExtension
     [namespace: string]: unknown

@@ -26,7 +26,8 @@ import {
   ViewIcon,
   ViewOffSlashIcon,
 } from '@hugeicons/core-free-icons'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
 import { isActiveBotRequest } from '@shared/bots'
@@ -91,7 +92,7 @@ import { cn } from '@renderer/lib/utils'
 import {
   agentName,
   agentsOn,
-  isInstalled,
+  isRunnableHarness,
   usableAgents,
   useAgentsStore,
 } from '@renderer/stores/agents'
@@ -106,6 +107,7 @@ import {
   sessionTitle,
   useSessionsStore,
 } from '@renderer/stores/sessions'
+import { extractEditableStepSuffix } from '@shared/workflow-step-title'
 import {
   allPanes,
   canSplit,
@@ -295,7 +297,9 @@ export function SessionMenuItems({
   const agents = useAgentsStore(
     useShallow((s) => {
       const { order, byId } = agentsOn(s, hostId)
-      return usableAgents(order, byId).filter((a) => isInstalled(a) && !a.hidden && !a.disabled)
+      return usableAgents(order, byId).filter(
+        (a) => isRunnableHarness(a) && !a.hidden && !a.disabled,
+      )
     }),
   )
   const canFork = useAgentsStore(
@@ -1194,8 +1198,8 @@ export function SessionTitleField({
   className?: string
   style?: CSSProperties
 }) {
-  const { t } = useTranslation('sidebar')
-  const current = sessionTitle(summary)
+  const { t } = useTranslation(['sidebar', 'tasks'])
+  const current = summary.task ? extractEditableStepSuffix(summary) : sessionTitle(summary)
   const [error, setError] = useState<string | null>(null)
   const field = useRef<HTMLInputElement>(null)
   // Enter, Esc and the blur that follows can all land on one edit; only the first counts.
@@ -1222,7 +1226,8 @@ export function SessionTitleField({
       autoFocus
       aria-label={t('row.renameTitle')}
       aria-invalid={error !== null}
-      title={error ?? undefined}
+      title={error ?? (summary.task ? t('tasks:stepTitle.renameSuffixHint') : undefined)}
+      placeholder={summary.task ? t('tasks:stepTitle.renameSuffixHint') : undefined}
       defaultValue={current}
       maxLength={200}
       autoComplete="off"

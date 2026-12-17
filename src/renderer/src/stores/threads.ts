@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { create } from 'zustand'
 import {
   applyPatches,
@@ -33,7 +34,12 @@ import { forgetOutline, invalidateOutlines } from '@renderer/features/session/ou
 import { forgetReadingPosition } from '@renderer/features/session/reading-position'
 import { shareSignatureSlot } from '@renderer/features/session/thread-items'
 import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
-import { flushFrame, registerThreadFrameFlush, scheduleFrameFlush } from './frame-batch'
+import {
+  flushFrame,
+  registerThreadFrameFlush,
+  scheduleFrameFlush,
+  type ThreadFlushMode,
+} from './frame-batch'
 
 // The renderer's replicas of the sessions it shows. Each starts from a snapshot of the latest
 // page of the thread, takes older pages as the thread scrolls back, and applies patch batches in
@@ -86,8 +92,11 @@ export const useThreadsStore = create<ThreadsStore>()(() => ({ replicas: {} }))
 const KEEP_WATCHED_DESKTOP = 8
 const MAX_KEEP_WATCHED_DESKTOP = 12
 const KEEP_WATCHED_WEB = 1
-/** 非置顶且非运行中的后台缓存会话若已向上加载过多历史页，超出该条目数时主动释放以控制渲染端内存。 */
-const MAX_BACKGROUND_REPLICA_ENTRIES = 280
+/**
+ * 非置顶且非运行中的后台缓存会话保留的尾部条目上限（高于单页 PAGE_LIMIT=500，避免单页或
+ * 单次补屏会话在切走时被立刻淘汰）；超限时优先按分页边界裁剪回尾部窗口并更新 `older` 游标。
+ */
+export const MAX_BACKGROUND_REPLICA_ENTRIES = 1_000
 const isWebClient = (): boolean =>
   typeof window !== 'undefined' &&
   (window as { kettu?: { client?: string } }).kettu?.client === 'web'
@@ -96,6 +105,12 @@ const keepWatchedLimit = (): number => (isWebClient() ? KEEP_WATCHED_WEB : KEEP_
 const watched: string[] = [] // most recent last
 // The sessions the split shows, folded panes included; they stay watched however many there are.
 let pinned: string[] = []
+let pinnedSet = new Set<string>()
+// Ref-counted on-screen non-layout viewers (e.g., floating preview chat, sub-agent cards, Home
+// detail) so their watched replicas stay frame-eligible without pinning them in LRU eviction.
+const liveViewers = new Map<string, number>()
+// Sessions whose queued patches must flush on the next animation frame (urgent transitions or newly focused).
+const urgentSessions = new Set<string>()
 // Until the layout reports its sessions, every replica counts as shown.
 let layoutKnown = false
 /**
@@ -107,9 +122,63 @@ export const BACKGROUND_FLUSH_MS = 300
 let backgroundTimer: ReturnType<typeof setTimeout> | null = null
 const pending = new Map<string, PatchBatch[]>() // batches that arrived before their snapshot
 const pendingOverflow = new Set<string>()
-const snapshotsInFlight = new Map<string, Promise<void>>()
+interface SnapshotInFlight {
+  gen: number
+  run: Promise<void>
+}
+const snapshotsInFlight = new Map<string, SnapshotInFlight>()
 const pagesInFlight = new Map<string, Promise<boolean>>()
 const entriesInFlight = new Map<string, Promise<void>>()
+/** Exact `(entryId, older)` page cursors observed during `loadOlder`, enabling lossless tail trimming. */
+interface PageBoundary {
+  entryId: string
+  older: number
+}
+const pageBoundaries = new Map<string, PageBoundary[]>()
+// Monotonic per-session generation invalidated on eviction/forget/rewatch so stale snapshots or
+// pages from an earlier lifecycle never resurrect an unwatched replica or overwrite a newer one.
+let nextReplicaGen = 0
+const replicaGens = new Map<string, number>()
+
+function ensureReplicaGen(sessionId: string): number {
+  const existing = replicaGens.get(sessionId)
+  if (existing !== undefined) return existing
+  const gen = ++nextReplicaGen
+  replicaGens.set(sessionId, gen)
+  return gen
+}
+
+function bumpReplicaGen(sessionId: string): number {
+  const gen = ++nextReplicaGen
+  replicaGens.set(sessionId, gen)
+  return gen
+}
+
+function isCurrentReplicaGen(sessionId: string, gen: number): boolean {
+  return replicaGens.get(sessionId) === gen
+}
+
+function currentSnapshotInFlight(sessionId: string): Promise<void> | undefined {
+  const inFlight = snapshotsInFlight.get(sessionId)
+  if (!inFlight) return undefined
+  return isCurrentReplicaGen(sessionId, inFlight.gen) ? inFlight.run : undefined
+}
+
+function clearInFlightEntries(sessionId: string): void {
+  if (entriesInFlight.size === 0) return
+  const prefix = `${sessionId}\0`
+  for (const key of entriesInFlight.keys()) {
+    if (key.startsWith(prefix)) entriesInFlight.delete(key)
+  }
+}
+
+function invalidateReplica(sessionId: string): void {
+  replicaGens.delete(sessionId)
+  snapshotsInFlight.delete(sessionId)
+  pagesInFlight.delete(sessionId)
+  pageBoundaries.delete(sessionId)
+  clearInFlightEntries(sessionId)
+}
 // Entries added live, with when they arrived; they animate in once, on their first render.
 const fresh = new Map<string, Map<string, number>>()
 const FRESH_FOR_MS = 1000
@@ -260,17 +329,28 @@ function fetchSnapshot(
   sessionId: string,
   method: 'sessions.open' | 'sessions.snapshot',
 ): Promise<void> {
+  const gen = ensureReplicaGen(sessionId)
   const existing = snapshotsInFlight.get(sessionId)
-  if (existing) return existing
+  if (existing && existing.gen === gen) return existing.run
   const current = useThreadsStore.getState().replicas[sessionId]
   // A replica that holds older pages keeps them: the snapshot reaches back as far as it does.
   const request =
     method === 'sessions.snapshot' && current?.state
       ? host(method, { sessionId, from: current.older ?? 0 })
       : host(method, { sessionId })
+  const entry: SnapshotInFlight = { gen, run: Promise.resolve() }
+  const clear = (): void => {
+    if (snapshotsInFlight.get(sessionId) === entry) snapshotsInFlight.delete(sessionId)
+  }
   const run = request
-    .then((snapshot) => receiveSnapshot(sessionId, snapshot))
+    .then((snapshot) => {
+      clear()
+      if (!isCurrentReplicaGen(sessionId, gen)) return
+      receiveSnapshot(sessionId, snapshot, gen)
+    })
     .catch((error: unknown) => {
+      clear()
+      if (!isCurrentReplicaGen(sessionId, gen)) return
       const latest = useThreadsStore.getState().replicas[sessionId]
       setReplica(sessionId, {
         ...EMPTY,
@@ -280,8 +360,9 @@ function fetchSnapshot(
         error: errorMessage(error),
       })
     })
-    .finally(() => snapshotsInFlight.delete(sessionId))
-  snapshotsInFlight.set(sessionId, run)
+    .finally(clear)
+  entry.run = run
+  snapshotsInFlight.set(sessionId, entry)
   return run
 }
 
@@ -290,7 +371,8 @@ function firstSeq(batch: PatchBatch): number {
   return batch.from ?? batch.seq
 }
 
-function receiveSnapshot(sessionId: string, snapshot: SessionSnapshot): void {
+function receiveSnapshot(sessionId: string, snapshot: SessionSnapshot, gen: number): void {
+  pageBoundaries.delete(sessionId)
   let state = threadFromSnapshot(snapshot)
   let seq = snapshot.seq
   const now = performance.now()
@@ -328,7 +410,10 @@ function receiveSnapshot(sessionId: string, snapshot: SessionSnapshot): void {
   scheduleWritingStallCheck(now)
   if (overflowed) {
     queueMicrotask(() => {
-      if (useThreadsStore.getState().replicas[sessionId]?.state) {
+      if (
+        isCurrentReplicaGen(sessionId, gen) &&
+        useThreadsStore.getState().replicas[sessionId]?.state
+      ) {
         void fetchSnapshot(sessionId, 'sessions.snapshot')
       }
     })
@@ -358,14 +443,97 @@ function clearBackgroundTimer(): void {
   }
 }
 
-function flush(): void {
-  clearBackgroundTimer()
-  if (queue.length === 0 && resync.size === 0) return
-  const batches = queue
-  queue = []
-  queuedLast.clear()
-  const resynced = [...resync]
-  resync.clear()
+function ensureBackgroundTimer(): void {
+  if (backgroundTimer !== null || isPageHidden() || typeof requestAnimationFrame !== 'function') {
+    return
+  }
+  backgroundTimer = setTimeout(() => {
+    backgroundTimer = null
+    flushFrame('all')
+  }, BACKGROUND_FLUSH_MS)
+}
+
+function isFrameEligibleSession(sessionId: string): boolean {
+  return (
+    !layoutKnown ||
+    pinnedSet.has(sessionId) ||
+    liveViewers.has(sessionId) ||
+    urgentSessions.has(sessionId)
+  )
+}
+
+/**
+ * Registers an on-screen non-layout viewer for `sessionId` so its thread patches flush on
+ * animation frames instead of the 300ms background timer. Returns an idempotent cleanup callback.
+ */
+export function registerLiveViewer(sessionId: string): () => void {
+  const prev = liveViewers.get(sessionId) ?? 0
+  liveViewers.set(sessionId, prev + 1)
+  if (prev === 0 && (queuedLast.has(sessionId) || resync.has(sessionId))) {
+    scheduleFrameFlush()
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const count = liveViewers.get(sessionId) ?? 0
+    if (count <= 1) liveViewers.delete(sessionId)
+    else liveViewers.set(sessionId, count - 1)
+  }
+}
+
+/** Keeps `sessionId` frame-eligible while a visible non-layout component renders its replica. */
+export function useLiveSessionViewer(sessionId: string | null | undefined): void {
+  useEffect(() => {
+    if (!sessionId) return
+    return registerLiveViewer(sessionId)
+  }, [sessionId])
+}
+
+function flush(mode: ThreadFlushMode = 'all'): void {
+  if (mode === 'all') clearBackgroundTimer()
+  if (queue.length === 0 && resync.size === 0) {
+    clearBackgroundTimer()
+    return
+  }
+
+  let batches: PatchBatch[]
+  let resynced: string[]
+  if (mode === 'all') {
+    batches = queue
+    queue = []
+    queuedLast.clear()
+    resynced = [...resync]
+    resync.clear()
+    urgentSessions.clear()
+  } else {
+    batches = []
+    const remainingQueue: PatchBatch[] = []
+    for (const batch of queue) {
+      if (isFrameEligibleSession(batch.sessionId)) {
+        batches.push(batch)
+        queuedLast.delete(batch.sessionId)
+        urgentSessions.delete(batch.sessionId)
+      } else {
+        remainingQueue.push(batch)
+      }
+    }
+    queue = remainingQueue
+
+    resynced = []
+    for (const sessionId of resync) {
+      if (isFrameEligibleSession(sessionId)) {
+        resynced.push(sessionId)
+        resync.delete(sessionId)
+        urgentSessions.delete(sessionId)
+      }
+    }
+
+    if (queue.length === 0 && resync.size === 0) clearBackgroundTimer()
+    else ensureBackgroundTimer()
+
+    if (batches.length === 0 && resynced.length === 0) return
+  }
   const { replicas } = useThreadsStore.getState()
   const now = performance.now()
   let next: Record<string, Replica> | null = null
@@ -374,7 +542,7 @@ function flush(): void {
   for (const batch of batches) {
     const replica = (next ?? replicas)[batch.sessionId]
     if (!replica) continue
-    if (!replica.state || snapshotsInFlight.has(batch.sessionId)) {
+    if (!replica.state || currentSnapshotInFlight(batch.sessionId)) {
       if (pendingOverflow.has(batch.sessionId)) continue
       const list = pending.get(batch.sessionId) ?? []
       if (list.length >= MAX_PENDING_BATCHES) {
@@ -403,9 +571,20 @@ function flush(): void {
         partial: replica.older !== null,
       })
       if (resets) {
+        pageBoundaries.delete(batch.sessionId)
         if (hadSending) state = settleSnapshot(batch.sessionId, state)
         if (suggestionHolds.has(batch.sessionId)) state = withClearedSuggestion(state)
       } else {
+        if (
+          pageBoundaries.has(batch.sessionId) &&
+          batch.patches.some((patch) => patch.op === 'thread.truncate')
+        ) {
+          const kept = pageBoundaries
+            .get(batch.sessionId)!
+            .filter((boundary) => boundary.entryId in state.byId)
+          if (kept.length > 0) pageBoundaries.set(batch.sessionId, kept)
+          else pageBoundaries.delete(batch.sessionId)
+        }
         const matched = matchBatchEchoes(batch)
         if (live) markFresh(batch, matched.entries)
         if (hadSending) {
@@ -445,8 +624,12 @@ function flush(): void {
   if (next) useThreadsStore.setState({ replicas: next })
   scheduleWritingStallCheck(now)
   for (const sessionId of resynced) {
-    const hasState = () => Boolean(useThreadsStore.getState().replicas[sessionId]?.state)
-    const inFlight = snapshotsInFlight.get(sessionId)
+    const gen = replicaGens.get(sessionId)
+    if (gen === undefined) continue
+    const hasState = () =>
+      isCurrentReplicaGen(sessionId, gen) &&
+      Boolean(useThreadsStore.getState().replicas[sessionId]?.state)
+    const inFlight = currentSnapshotInFlight(sessionId)
     if (inFlight) {
       // That snapshot may predate the dropped patches.
       void inFlight.then(() => {
@@ -456,7 +639,9 @@ function flush(): void {
       refetch.add(sessionId)
     }
   }
-  for (const sessionId of refetch) void fetchSnapshot(sessionId, 'sessions.snapshot')
+  for (const sessionId of refetch) {
+    if (replicaGens.has(sessionId)) void fetchSnapshot(sessionId, 'sessions.snapshot')
+  }
 }
 
 registerThreadFrameFlush(flush)
@@ -525,29 +710,24 @@ function isUrgentBackgroundBatch(batch: PatchBatch): boolean {
 }
 
 function scheduleFlushFor(sessionId: string, urgent = false): void {
-  // 隐藏窗口保持帧通道（浏览器暂停 rAF），待窗口恢复可见时由 visibility 监听统一冲刷。
+  if (urgent) urgentSessions.add(sessionId)
+  // Hidden windows stay on the frame channel (browser pauses rAF) until visibility restores.
   if (
-    !layoutKnown ||
-    pinned.includes(sessionId) ||
-    urgent ||
+    isFrameEligibleSession(sessionId) ||
     isPageHidden() ||
     typeof requestAnimationFrame !== 'function'
   ) {
-    clearBackgroundTimer()
     scheduleFrameFlush()
     return
   }
-  if (backgroundTimer !== null) return
-  backgroundTimer = setTimeout(() => {
-    backgroundTimer = null
-    flushFrame()
-  }, BACKGROUND_FLUSH_MS)
+  ensureBackgroundTimer()
 }
 
 function dropQueuedFor(sessionId: string): void {
   if (queuedLast.delete(sessionId)) {
     queue = queue.filter((queued) => queued.sessionId !== sessionId)
   }
+  if (queue.length === 0 && resync.size === 0) clearBackgroundTimer()
 }
 
 function markFresh(batch: PatchBatch, echoes: ReadonlySet<UserEntry>): void {
@@ -570,12 +750,16 @@ function markFresh(batch: PatchBatch, echoes: ReadonlySet<UserEntry>): void {
  */
 export function receiveBatch(batch: PatchBatch): void {
   const { sessionId } = batch
-  scheduleFlushFor(sessionId, isUrgentBackgroundBatch(batch))
+  const urgent = isUrgentBackgroundBatch(batch)
   // The snapshot read at the next frame holds what this batch changes.
-  if (resync.has(sessionId)) return
+  if (resync.has(sessionId)) {
+    if (urgent) scheduleFlushFor(sessionId, true)
+    return
+  }
   const last = queuedLast.get(sessionId)
   if (last) {
     if (batch.seq <= last.seq) return
+    const keepUrgent = urgent || urgentSessions.has(sessionId)
     if (firstSeq(batch) === last.seq + 1) {
       const end = last.patches.pop()
       last.patches.push(...coalescePatches(end ? [end, ...batch.patches] : batch.patches))
@@ -584,15 +768,18 @@ export function receiveBatch(batch: PatchBatch): void {
         dropQueuedFor(sessionId)
         resync.add(sessionId)
       }
+      scheduleFlushFor(sessionId, keepUrgent)
       return
     }
     // A sequence gap already requires a snapshot on flush; drop stale queued patches now.
     dropQueuedFor(sessionId)
     resync.add(sessionId)
+    scheduleFlushFor(sessionId, keepUrgent)
     return
   }
   if (batch.patches.length > MAX_QUEUED_PATCHES || queue.length >= MAX_QUEUED_BATCHES) {
     resync.add(sessionId)
+    scheduleFlushFor(sessionId, urgent)
     return
   }
   const own: PatchBatch = {
@@ -603,6 +790,7 @@ export function receiveBatch(batch: PatchBatch): void {
   }
   queue.push(own)
   queuedLast.set(sessionId, own)
+  scheduleFlushFor(sessionId, urgent)
 }
 
 /**
@@ -615,7 +803,7 @@ export function loadOlder(sessionId: string, now = false): Promise<boolean> | un
   if (pending) return pending
   const replica = useThreadsStore.getState().replicas[sessionId]
   if (!replica?.state || replica.older === null || replica.loadingOlder) return
-  if (snapshotsInFlight.has(sessionId)) return
+  if (currentSnapshotInFlight(sessionId)) return
   if (!now && replica.olderFailure && performance.now() < replica.olderFailure.retryAt) return
   return requestPage(sessionId, replica, replica.older)
 }
@@ -626,7 +814,7 @@ export function loadOlder(sessionId: string, now = false): Promise<boolean> | un
  */
 export async function loadThrough(sessionId: string, pos: number): Promise<boolean> {
   for (;;) {
-    const waiting = snapshotsInFlight.get(sessionId) ?? pagesInFlight.get(sessionId)
+    const waiting = currentSnapshotInFlight(sessionId) ?? pagesInFlight.get(sessionId)
     if (waiting) {
       await waiting
       continue
@@ -645,16 +833,19 @@ function requestPage(
   before: number,
   from?: number,
 ): Promise<boolean> {
+  const gen = ensureReplicaGen(sessionId)
   setReplica(sessionId, { ...replica, loadingOlder: true })
   const run = host(
     'sessions.page',
     from === undefined ? { sessionId, before } : { sessionId, before, from },
   )
     .then((page) => {
+      if (!isCurrentReplicaGen(sessionId, gen)) return false
       receivePage(sessionId, before, page)
       return true
     })
     .catch((error: unknown) => {
+      if (!isCurrentReplicaGen(sessionId, gen)) return false
       const message = errorMessage(error)
       console.warn(`Could not load older entries of ${sessionId}: ${message}`)
       const current = useThreadsStore.getState().replicas[sessionId]
@@ -669,7 +860,9 @@ function requestPage(
       }
       return false
     })
-    .finally(() => pagesInFlight.delete(sessionId))
+    .finally(() => {
+      if (pagesInFlight.get(sessionId) === run) pagesInFlight.delete(sessionId)
+    })
   pagesInFlight.set(sessionId, run)
   return run
 }
@@ -679,9 +872,18 @@ function receivePage(sessionId: string, before: number, page: OlderPage): void {
   const replica = useThreadsStore.getState().replicas[sessionId]
   // A snapshot replaced the replica while the page was on its way.
   if (!replica?.state || replica.older !== before) return
+  const prevFirstId = replica.state.order[0]
+  const nextState = prependEntries(replica.state, page.entries)
+  if (nextState !== replica.state && prevFirstId && !prevFirstId.startsWith('sending-')) {
+    const list = pageBoundaries.get(sessionId) ?? []
+    if (!list.some((item) => item.entryId === prevFirstId)) {
+      list.push({ entryId: prevFirstId, older: before })
+      pageBoundaries.set(sessionId, list)
+    }
+  }
   setReplica(sessionId, {
     ...replica,
-    state: prependEntries(replica.state, page.entries),
+    state: nextState,
     older: page.older,
     loadingOlder: false,
     olderFailure: null,
@@ -693,8 +895,9 @@ export function keepWatched(sessionIds: readonly string[]): void {
   layoutKnown = true
   const next = [...sessionIds]
   if (next.length === pinned.length && next.every((id, i) => id === pinned[i])) return
-  const prevPinned = new Set(pinned)
+  const prevPinned = pinnedSet
   pinned = next
+  pinnedSet = new Set(next)
   let hasQueuedShown = false
   for (const sessionId of next) {
     if (!prevPinned.has(sessionId) && (queuedLast.has(sessionId) || resync.has(sessionId))) {
@@ -703,7 +906,6 @@ export function keepWatched(sessionIds: readonly string[]): void {
     if (!watched.includes(sessionId)) void focusSession(sessionId)
   }
   if (hasQueuedShown) {
-    clearBackgroundTimer()
     scheduleFrameFlush()
   }
   dropUnwatched()
@@ -712,9 +914,11 @@ export function keepWatched(sessionIds: readonly string[]): void {
 function clearSessionBuffers(sessionId: string): void {
   pending.delete(sessionId)
   pendingOverflow.delete(sessionId)
+  pageBoundaries.delete(sessionId)
   fresh.delete(sessionId)
   sending.delete(sessionId)
   resync.delete(sessionId)
+  urgentSessions.delete(sessionId)
   dropQueuedFor(sessionId)
   if (writingActivities.delete(sessionId)) scheduleWritingStallCheck()
 }
@@ -729,8 +933,10 @@ export function loadFullEntry(sessionId: string, entryId: string): Promise<void>
   const key = `${sessionId}\0${entryId}`
   const existing = entriesInFlight.get(key)
   if (existing) return existing
+  const gen = ensureReplicaGen(sessionId)
   const run = host('sessions.entry', { sessionId, entryId })
     .then((full) => {
+      if (!isCurrentReplicaGen(sessionId, gen)) return
       const replica = useThreadsStore.getState().replicas[sessionId]
       const latest = replica?.state?.byId[entryId]
       if (!replica?.state || !latest || latest.kind !== 'tool' || full.kind !== 'tool') return
@@ -749,7 +955,9 @@ export function loadFullEntry(sessionId: string, entryId: string): Promise<void>
         },
       })
     })
-    .finally(() => entriesInFlight.delete(key))
+    .finally(() => {
+      if (entriesInFlight.get(key) === run) entriesInFlight.delete(key)
+    })
   entriesInFlight.set(key, run)
   return run
 }
@@ -759,9 +967,66 @@ function isActiveReplica(replica: Replica | undefined): boolean {
   return status === 'running' || status === 'awaiting_permission' || status === 'starting'
 }
 
+function trimBackgroundReplica(sessionId: string, replica: Replica): Replica | null {
+  const state = replica.state
+  if (!state) return null
+  const boundaries = pageBoundaries.get(sessionId)
+  if (!boundaries || boundaries.length === 0) return null
+
+  const { order, byId } = state
+  const valid: { entryId: string; older: number; cutIndex: number }[] = []
+  for (const boundary of boundaries) {
+    if (!(boundary.entryId in byId)) continue
+    const cutIndex = order.indexOf(boundary.entryId)
+    if (cutIndex > 0 && cutIndex < order.length) {
+      valid.push({ entryId: boundary.entryId, older: boundary.older, cutIndex })
+    }
+  }
+  if (valid.length === 0) {
+    pageBoundaries.delete(sessionId)
+    return null
+  }
+  valid.sort((a, b) => a.cutIndex - b.cutIndex)
+
+  const chosen =
+    valid.find((item) => order.length - item.cutIndex <= MAX_BACKGROUND_REPLICA_ENTRIES) ??
+    valid[valid.length - 1]!
+
+  const keptOrder = order.slice(chosen.cutIndex)
+  const keptById: Record<string, ThreadEntry> = {}
+  for (const id of keptOrder) {
+    const entry = byId[id]
+    if (entry) keptById[id] = entry
+  }
+
+  let trimmedPlan = replica.plan
+  for (let i = chosen.cutIndex - 1; i >= 0; i--) {
+    const entry = byId[order[i]!]
+    if (entry?.kind === 'plan') {
+      trimmedPlan = entry
+      break
+    }
+  }
+
+  const remainingBoundaries = valid
+    .filter((item) => item.cutIndex > chosen.cutIndex)
+    .map(({ entryId, older }) => ({ entryId, older }))
+  if (remainingBoundaries.length > 0) pageBoundaries.set(sessionId, remainingBoundaries)
+  else pageBoundaries.delete(sessionId)
+
+  return {
+    ...replica,
+    state: { session: state.session, order: keptOrder, byId: keptById },
+    older: chosen.older,
+    olderFailure: null,
+    plan: trimmedPlan,
+  }
+}
+
 /**
  * 淘汰超出窗口数量的最近观察会话（分屏内置顶会话始终保留）：
- * - 桌面端优先释放已切至后台、加载了大量历史分页的超长静止会话；
+ * - 桌面端对已切至后台、加载了大量历史分页的超长静止会话优先按分页边界裁剪回尾部窗口（保留
+ *   热切换与 WeakMap 缓存，并精确回滚 `older` 游标），仅在无可用内部边界时整条释放；
  * - 其次按 LRU 淘汰静止会话，尽量保留运行中会话（不超过硬上限 MAX_KEEP_WATCHED_DESKTOP）。
  */
 function dropUnwatched(): void {
@@ -770,22 +1035,28 @@ function dropUnwatched(): void {
   const limit = keepWatchedLimit()
   const recent = watched.filter((sessionId) => !pinned.includes(sessionId))
   const dropped = new Set<string>()
+  const trimmed = new Map<string, Replica>()
 
   if (web) {
     for (const id of recent.slice(0, Math.max(0, recent.length - limit))) dropped.add(id)
   } else {
     const mostRecent = recent.at(-1)
-    // 先释放已经切走（非最新一条）且加载了大量历史页的静止长会话，防止后台多长会话堆内存暴涨。
+    // 先收敛已经切走（非最新一条）且加载了大量历史页的静止长会话，防止后台多长会话堆内存暴涨。
     for (const id of recent) {
       if (id === mostRecent) continue
       const replica = replicas[id]
       if (
-        replica?.state &&
-        !isActiveReplica(replica) &&
-        replica.state.order.length > MAX_BACKGROUND_REPLICA_ENTRIES
+        !replica?.state ||
+        isActiveReplica(replica) ||
+        liveViewers.has(id) ||
+        replica.state.order.length <= MAX_BACKGROUND_REPLICA_ENTRIES
       ) {
-        dropped.add(id)
+        continue
       }
+      if (pagesInFlight.has(id) || currentSnapshotInFlight(id)) continue
+      const compact = trimBackgroundReplica(id, replica)
+      if (compact) trimmed.set(id, compact)
+      else dropped.add(id)
     }
 
     const remaining = recent.filter((id) => !dropped.has(id))
@@ -809,17 +1080,25 @@ function dropUnwatched(): void {
     }
   }
 
-  if (dropped.size === 0) return
+  for (const id of dropped) trimmed.delete(id)
+  if (dropped.size === 0 && trimmed.size === 0) return
   for (let i = watched.length - 1; i >= 0; i--) {
     const sessionId = watched[i]!
     if (!dropped.has(sessionId)) continue
     watched.splice(i, 1)
+    invalidateReplica(sessionId)
     void host('sessions.unwatch', { sessionId }).catch(() => {})
     clearSessionBuffers(sessionId)
   }
   useThreadsStore.setState((s) => {
     let changed = false
     const next = { ...s.replicas }
+    for (const [sessionId, compact] of trimmed) {
+      if (sessionId in next) {
+        next[sessionId] = compact
+        changed = true
+      }
+    }
     for (const sessionId of dropped) {
       if (sessionId in next) {
         delete next[sessionId]
@@ -833,23 +1112,30 @@ function dropUnwatched(): void {
 /** Shows a session: watches it, loads its replica if needed, and keeps a few recent ones live. */
 export function focusSession(sessionId: string): Promise<void> {
   const at = watched.indexOf(sessionId)
+  const wasWatched = at >= 0
   if (at >= 0) watched.splice(at, 1)
   watched.push(sessionId)
   dropUnwatched()
 
   const replica = useThreadsStore.getState().replicas[sessionId]
-  if (replica?.status === 'ready') {
+  if (wasWatched && replica?.status === 'ready') {
     if (queuedLast.has(sessionId) || resync.has(sessionId)) {
-      clearBackgroundTimer()
+      urgentSessions.add(sessionId)
       scheduleFrameFlush()
     }
     void host('sessions.watch', { sessionId }).catch(() => {})
     return Promise.resolve()
   }
-  if (!replica) setReplica(sessionId, { ...EMPTY, status: 'loading' })
+  ensureReplicaGen(sessionId)
+  if (!replica) {
+    setReplica(sessionId, { ...EMPTY, status: 'loading' })
+  } else if (replica.status === 'error') {
+    setReplica(sessionId, { ...replica, status: 'loading', error: null })
+  }
   // Asked together: the host takes them in order, so it watches before it reads the snapshot.
   const watching = host('sessions.watch', { sessionId }).catch(() => {})
-  return Promise.all([watching, fetchSnapshot(sessionId, 'sessions.open')]).then(() => {})
+  const method = replica?.state ? 'sessions.snapshot' : 'sessions.open'
+  return Promise.all([watching, fetchSnapshot(sessionId, method)]).then(() => {})
 }
 
 /**
@@ -858,18 +1144,25 @@ export function focusSession(sessionId: string): Promise<void> {
  */
 export function rewatchAll(only?: (sessionId: string) => boolean): void {
   invalidateOutlines(only)
-  for (const sessionId of watched) {
+  for (const sessionId of [...watched]) {
     if (only && !only(sessionId)) continue
+    const gen = bumpReplicaGen(sessionId)
+    pagesInFlight.delete(sessionId)
+    clearInFlightEntries(sessionId)
     forgetOutline(sessionId)
     void host('sessions.watch', { sessionId })
       .catch(() => {})
-      .then(() => fetchSnapshot(sessionId, 'sessions.snapshot'))
+      .then(() => {
+        if (!isCurrentReplicaGen(sessionId, gen) || !watched.includes(sessionId)) return
+        return fetchSnapshot(sessionId, 'sessions.snapshot')
+      })
   }
 }
 
 export function forgetSession(sessionId: string): void {
   const at = watched.indexOf(sessionId)
   if (at >= 0) watched.splice(at, 1)
+  invalidateReplica(sessionId)
   clearSessionBuffers(sessionId)
   suggestionHolds.delete(sessionId)
   forgetOutline(sessionId)
@@ -1251,6 +1544,11 @@ function withoutEntry(state: ThreadState, entryId: string): ThreadState {
   const byId = { ...state.byId }
   delete byId[entryId]
   return { ...state, byId, order: state.order.filter((id) => id !== entryId) }
+}
+
+/** Permanently dismisses a recovered `turn_failed` notice entry via the agent host. */
+export async function dismissTurnFailedNotice(sessionId: string, entryId: string): Promise<void> {
+  await host('sessions.dismissNotice', { sessionId, entryId })
 }
 
 /** Clears the skipped-project-config banner state for one session replica (e.g. non-live stored session). */

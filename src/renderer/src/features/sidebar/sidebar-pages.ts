@@ -1,4 +1,5 @@
 import {
+  ComputerIcon,
   KanbanIcon,
   PieChartIcon,
   StackStarIcon,
@@ -16,6 +17,7 @@ import {
   openArtifacts,
   openMarketplace,
   openOverview,
+  openRemoteDesktopHub,
   openRoutines,
   openSettingsRow,
   openUsage,
@@ -28,6 +30,7 @@ export const PAGE_ICON: Record<SidebarPage, IconSvgElement> = {
   routines: TimeScheduleIcon,
   marketplace: Store01Icon,
   usage: PieChartIcon,
+  remoteDesktop: ComputerIcon,
   accounts: UserMultiple02Icon,
 }
 
@@ -37,6 +40,7 @@ export const OPEN_PAGE: Record<SidebarPage, () => void> = {
   routines: openRoutines,
   marketplace: openMarketplace,
   usage: openUsage,
+  remoteDesktop: () => openRemoteDesktopHub(),
   accounts: openAccounts,
 }
 

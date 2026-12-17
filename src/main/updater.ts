@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto'
-import { access, constants } from 'node:fs/promises'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { access, constants, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { app, autoUpdater as squirrel, shell } from 'electron'
+import { app, autoUpdater as squirrel, BrowserWindow, dialog, shell } from 'electron'
 import type { AppUpdater, CancellationToken, ProgressInfo, UpdateFileInfo } from 'electron-updater'
 import { parse as parseYaml } from 'yaml'
 import type { Platform } from '@shared/platform'
@@ -22,6 +22,7 @@ import {
   type ReleaseNotesRangeRequestOptions,
   type ReleaseNotesRequestOptions,
   type UpdateBusySummary,
+  type UpdateChannel,
   type UpdateConfirmationAction,
   type UpdateConfirmationRequest,
   type UpdateHostConfirmation,
@@ -51,9 +52,15 @@ import {
 } from './release-notes-cache'
 import type { SettingsSection } from './settings-schema'
 import { readBody } from './read-body'
-import { cleanupStaleUpdateCache } from './update-cache'
+import { cleanupStaleUpdateCache, updaterCacheDir } from './update-cache'
+import {
+  clearUpdateHandoff,
+  isSafeWindowsExecutableName,
+  writeUpdateHandoffSync,
+} from './update-handoff'
 import { diskImageFor, downloadDiskImage, type DownloadFile } from './update-dmg'
 import { guardUpdaterHttpExecutor } from './update-http'
+import { DESKTOP_RESUME_DIR_NAME } from './update-range-resume'
 import {
   BUILT_IN_SOURCES,
   GITHUB_SOURCE,
@@ -87,6 +94,13 @@ import {
   type WindowsInstallOptions,
   type WindowsInstallResult,
 } from './windows-installer'
+import {
+  detectWindowsLockedFiles,
+  formatLockedFilesSummary,
+  formatLockingProcessLabel,
+  type DetectWindowsLockedFilesOptions,
+  type WindowsLockedFilesCheckResult,
+} from './windows-locked-files'
 
 const log = createLogger('updater')
 
@@ -97,6 +111,14 @@ function waitBusyOf(busy: UpdateBusySummary): { sessions: number; terminals?: nu
   return busy.terminals > 0
     ? { sessions: busy.waitableSessions, terminals: busy.terminals }
     : { sessions: busy.waitableSessions }
+}
+
+/** Observed busy count (`null` means the host query timed out or failed, i.e. unknown). */
+export type BusyCountObservation = number | null
+
+function normalizeBusyCount(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null
+  return Math.floor(value)
 }
 
 function errorCode(error: unknown): unknown {
@@ -216,12 +238,14 @@ interface NsisUpdaterInternals {
     file?: string | null
     packageFile?: string | null
     downloadedFileInfo?: { isAdminRightsRequired?: boolean } | null
+    clear?: () => Promise<void>
   } | null
 }
 
 /** Subset of electron-updater's AppUpdater internals cleared only if a cancelled download hangs. */
 interface AppUpdaterInternals {
   downloadPromise?: Promise<string[]> | null
+  closeServerIfExists?: () => void
 }
 
 export interface DownloadProgressSample {
@@ -316,12 +340,12 @@ export interface UpdaterDeps {
   ): boolean
   /** Clears any staged update-resume record if installing the update is skipped or fails. */
   clearUpdateResume?(): Promise<void>
-  /** How many sessions are working in a way a restart can wait for. */
-  waitableSessions(): Promise<number>
-  /** How many terminals currently have a foreground command running. */
-  busyTerminals?(): Promise<number>
-  /** Moves the app through the quit flow, which confirms and then calls `moveNow`. */
-  requestMove(options?: QuitRequestOptions): void
+  /** How many sessions are working in a way a restart can wait for, or `null` when unknown / timed out. */
+  waitableSessions(): Promise<BusyCountObservation>
+  /** How many terminals currently have a foreground command running, or `null` when unknown / timed out. */
+  busyTerminals?(): Promise<BusyCountObservation>
+  /** Moves the app through the quit flow, which confirms and then calls `moveNow`. False when another quit or move is in progress. */
+  requestMove(options?: QuitRequestOptions): boolean | undefined
   /** Resolves a pending update timing confirmation in QuitFlow. */
   respondUpdateConfirmation?(
     requestId: string,
@@ -334,18 +358,30 @@ export interface UpdaterDeps {
   flushRemoteEvents?(): Promise<void>
   /** Test seam for Windows NSIS installer execution and UAC confirmation handling. */
   runWindowsInstaller?: (options: WindowsInstallOptions) => Promise<WindowsInstallResult>
+  /** Test seam for pre-update Windows locked-file detection via Restart Manager. */
+  checkWindowsLockedFiles?: (
+    options: DetectWindowsLockedFilesOptions,
+  ) => Promise<WindowsLockedFilesCheckResult>
   /** Proxy-aware fetch used to load release notes from signed update manifests or GitHub API. */
   fetchReleaseNotes?: (url: string, init: RequestInit) => Promise<Response>
   /** Path to the persisted per-version release notes cache file; defaults to userData. */
   releaseNotesCachePath?: string
   /** Directory for cached release highlight screenshots; defaults beside the notes cache. */
   releaseNotesHighlightCacheDir?: string
+  /** Optional override for userData path (tests). */
+  userDataDir?: string
+  /** Optional override for electron-updater cache directory (tests). */
+  cacheDir?: string
+  /** Optional gate awaited before deleting stale pending update cache on startup. */
+  beforeCacheCleanup?: () => Promise<void>
   /** Test seam for wall-clock time; defaults to `Date.now`. */
   now?: () => number
   /** Test seam for host platform; defaults to `process.platform`. */
   platform?: Platform
   /** Test seam for host architecture; defaults to `process.arch`. */
   arch?: string
+  /** Test seam for macOS bundle writability check; defaults to `fs/promises.access(W_OK)`. */
+  checkBundleWritable?: (bundlePath: string) => Promise<void>
   /** The status changed, which the windows hear too. */
   changed?(status: UpdateStatus): void
 }
@@ -436,6 +472,19 @@ export class Updater {
   private readonly releaseNotesRangeCache = new Map<string, CachedReleaseNotesRangeEntry>()
   /** GitHub Releases 第 1 页列表缓存（带 ETag 条件请求）。 */
   private githubReleasesPage1Cache: CachedGitHubReleasesPage | null = null
+  /** Last observed machine-local release channel for detecting channel switches. */
+  private lastChannel: UpdateChannel
+  /** Release channel from which the current available/downloading/ready update originated. */
+  private stagedChannel: UpdateChannel | null = null
+  /** Monotonic generation incremented on every release channel switch to drop stale events. */
+  private channelGeneration = 0
+  /** Channel generation and channel captured by the active `runCheck`, when one is running. */
+  private activeCheckGeneration: number | null = null
+  private activeCheckChannel: UpdateChannel | null = null
+  /** Channel generation and id captured by the active `startDownload`, when one is running. */
+  private activeDownloadGeneration: number | null = null
+  private activeDownloadId = 0
+  private activeDownloadPromise: Promise<void> | null = null
 
   constructor(private readonly deps: UpdaterDeps) {
     const current = app.getVersion()
@@ -443,6 +492,7 @@ export class Updater {
     this.platform = deps.platform ?? process.platform
     this.arch = deps.arch ?? process.arch
     this.now = deps.now ?? (() => Date.now())
+    this.lastChannel = this.updateChannel()
     const releaseNotesCachePath =
       deps.releaseNotesCachePath ?? join(app.getPath('userData'), RELEASE_NOTES_CACHE_FILE)
     this.releaseNotesCache = new ReleaseNotesCache(releaseNotesCachePath, {
@@ -503,12 +553,16 @@ export class Updater {
     if (this.started || this.status.state.kind === 'off') return
     this.started = true
     log.info(`Updates in ${this.mode} mode`)
-    void cleanupStaleUpdateCache({
-      platform: this.platform,
-      currentVersion: this.status.current,
-      dmgFolder: join(app.getPath('userData'), 'updates'),
-      log,
-    })
+    void Promise.resolve(this.deps.beforeCacheCleanup?.())
+      .catch(() => undefined)
+      .then(() =>
+        cleanupStaleUpdateCache({
+          platform: this.platform,
+          currentVersion: this.status.current,
+          dmgFolder: join(this.userDataDir(), 'updates'),
+          log,
+        }),
+      )
     if (this.afterMove) void this.continueAfterMove()
     setTimeout(() => {
       void this.automaticCheck()
@@ -568,7 +622,21 @@ export class Updater {
     this.acceptedPhase = true
     this.publish()
     if (this.readOnly) {
-      this.deps.requestMove(initiator.kind === 'remote' ? { initiator, requestId } : undefined)
+      const started = this.deps.requestMove(
+        initiator.kind === 'remote' ? { initiator, requestId } : undefined,
+      )
+      if (!started) {
+        this.acceptedPhase = false
+        this.outcome = {
+          kind: 'failed',
+          code: 'move_failed',
+          message: 'Another quit or restart is already in progress',
+          requestId,
+          by: 'host',
+          at: Date.now(),
+        }
+        this.publish()
+      }
       return { run: null }
     }
     this.manual = true
@@ -834,10 +902,58 @@ export class Updater {
       const nsis = updater as (AppUpdater & NsisUpdaterInternals) | null
       const installerPath = nsis?.installerPath ?? nsis?.downloadedUpdateHelper?.file ?? null
       if (installerPath) {
+        const version = this.targetVersion()
+        const targetDir = nsis?.installDirectory || dirname(process.execPath)
+        const checkLockedFiles = this.deps.checkWindowsLockedFiles ?? detectWindowsLockedFiles
+        for (;;) {
+          const lockCheck = await checkLockedFiles({
+            installDir: targetDir,
+            execPath: process.execPath,
+            excludePids: this.ownProcessIds(),
+          })
+          if (this.shuttingDown) return 'proceed'
+          if (lockCheck.probeError) {
+            log.debug('Windows locked-file pre-check skipped', {
+              version,
+              reason: lockCheck.probeError,
+            })
+          }
+          if (lockCheck.locks.length === 0) break
+          const { summary, detail } = formatLockedFilesSummary(lockCheck.locks, targetDir, {
+            listSeparator: t('quit.listSeparator'),
+            single: (params) => t('updater.windowsLockedFilesSingle', params),
+            multiple: (params) => t('updater.windowsLockedFilesMultiple', params),
+            item: (params) => t('updater.windowsLockedFilesItem', params),
+            more: (params) => t('updater.windowsLockedFilesMore', params),
+            detail: (params) => t('updater.windowsLockedFilesDetail', params),
+          })
+          log.warn('Windows update blocked by external file locks', {
+            version,
+            locks: lockCheck.locks.map((lock) => ({
+              file: lock.file,
+              process: formatLockingProcessLabel(lock),
+            })),
+          })
+          if (info.initiator.kind === 'local') {
+            const action = await this.showWindowsLockedFilesDialog(summary, detail)
+            if (this.shuttingDown) return 'proceed'
+            if (action === 'retry') continue
+          }
+          this.restartingPhase = false
+          this.outcome = {
+            kind: 'failed',
+            code: 'install_failed',
+            message: summary,
+            requestId: info.requestId ?? this.activeRequestId,
+            by: 'host',
+            at: Date.now(),
+          }
+          this.publish()
+          return 'aborted'
+        }
         const isAdminRightsRequired =
           nsis?.downloadedUpdateHelper?.downloadedFileInfo?.isAdminRightsRequired === true
         const runner = this.deps.runWindowsInstaller ?? runWindowsInstaller
-        const version = this.targetVersion()
         const result = await runner({
           installerPath,
           isSilent: true,
@@ -863,6 +979,17 @@ export class Updater {
         if (result.kind === 'launched') {
           if (updater) updater.autoInstallOnAppQuit = false
           this.alreadyLaunchedInstaller = true
+          if (version) {
+            // Write synchronously alongside markCleanExit so an immediate NSIS kill cannot race it.
+            writeUpdateHandoffSync(this.userDataDir(), {
+              fromVersion: app.getVersion(),
+              toVersion: version,
+              startedAt: this.now(),
+              installerPid: result.pid ?? null,
+              installerName: this.windowsInstallerName(installerPath),
+              relaunchAfterInstall: true,
+            })
+          }
           // Clear the running marker before awaiting remote flush or host shutdown, since the
           // spawned NSIS installer can terminate this process at any moment.
           info.onInstallerLaunched?.()
@@ -897,6 +1024,41 @@ export class Updater {
     this.publish()
     await this.deps.flushRemoteEvents?.()
     return 'proceed'
+  }
+
+  private ownProcessIds(): number[] {
+    const pids = new Set<number>([process.pid])
+    if (typeof app.getAppMetrics === 'function') {
+      for (const metric of app.getAppMetrics()) {
+        if (Number.isInteger(metric.pid) && metric.pid > 0) {
+          pids.add(metric.pid)
+        }
+      }
+    }
+    return [...pids]
+  }
+
+  private async showWindowsLockedFilesDialog(
+    summary: string,
+    detail: string,
+  ): Promise<'retry' | 'cancel'> {
+    const parent =
+      BrowserWindow.getFocusedWindow() ??
+      BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.isVisible())
+    const options = {
+      type: 'warning' as const,
+      title: t('updater.windowsLockedFilesTitle'),
+      message: summary,
+      detail,
+      buttons: [t('updater.windowsLockedFilesRetry'), t('updater.windowsLockedFilesCancel')],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    }
+    const { response } = parent
+      ? await dialog.showMessageBox(parent, options)
+      : await dialog.showMessageBox(options)
+    return response === 0 ? 'retry' : 'cancel'
   }
 
   /** Restart now, from the update dialog, which already showed the work it stops. */
@@ -989,9 +1151,21 @@ export class Updater {
 
   private async lookForIdle(run: number): Promise<void> {
     this.waitTimer = null
-    const [sessions, terminals] = await Promise.all([
-      this.deps.waitableSessions(),
-      this.deps.busyTerminals ? this.deps.busyTerminals() : Promise.resolve(0),
+    const [rawSessions, rawTerminals] = await Promise.all([
+      Promise.resolve()
+        .then(() => this.deps.waitableSessions())
+        .catch((error: unknown) => {
+          log.warn(`Wait-for-idle session busy query failed: ${errorMessage(error)}`)
+          return null
+        }),
+      this.deps.busyTerminals
+        ? Promise.resolve()
+            .then(() => this.deps.busyTerminals!())
+            .catch((error: unknown) => {
+              log.warn(`Wait-for-idle terminal busy query failed: ${errorMessage(error)}`)
+              return null
+            })
+        : Promise.resolve(0),
     ])
     // Cancelled, or restarted now, while the hosts answered.
     if (run !== this.waitRun) return
@@ -1001,15 +1175,55 @@ export class Updater {
       this.stopWaiting()
       return
     }
+    const sessions = normalizeBusyCount(rawSessions)
+    const terminals = normalizeBusyCount(rawTerminals)
     const currentWait = this.status.restartWhenIdle
-    if (currentWait?.sessions !== sessions || (currentWait?.terminals ?? 0) !== terminals) {
+    // Unknown / timed-out busy queries must never be treated as confirmed idle or clear known busy counts.
+    const pollState: 'unknown' | 'busy' | 'idle' =
+      sessions === null || terminals === null
+        ? 'unknown'
+        : sessions === 0 && terminals === 0 && kind === 'ready' && !this.squirrelPreparing
+          ? 'idle'
+          : 'busy'
+
+    if (pollState === 'unknown') {
+      const displaySessions = sessions ?? currentWait?.sessions ?? 0
+      const displayTerminals = terminals ?? currentWait?.terminals ?? 0
+      if (
+        !currentWait ||
+        currentWait.sessions !== displaySessions ||
+        (currentWait.terminals ?? 0) !== displayTerminals
+      ) {
+        this.publish({
+          ...this.status,
+          restartWhenIdle:
+            displayTerminals > 0
+              ? { sessions: displaySessions, terminals: displayTerminals }
+              : { sessions: displaySessions },
+        })
+      }
+      log.warn('Busy status query timed out or failed while waiting for idle; continuing to wait')
+      this.idlePolls = 0
+      this.waitTimer = setTimeout(() => void this.lookForIdle(run), WAIT_POLL_MS)
+      this.waitTimer.unref()
+      return
+    }
+
+    const confirmedSessions = sessions!
+    const confirmedTerminals = terminals!
+    if (
+      currentWait?.sessions !== confirmedSessions ||
+      (currentWait?.terminals ?? 0) !== confirmedTerminals
+    ) {
       this.publish({
         ...this.status,
-        restartWhenIdle: terminals > 0 ? { sessions, terminals } : { sessions },
+        restartWhenIdle:
+          confirmedTerminals > 0
+            ? { sessions: confirmedSessions, terminals: confirmedTerminals }
+            : { sessions: confirmedSessions },
       })
     }
-    const idle = sessions === 0 && terminals === 0 && kind === 'ready' && !this.squirrelPreparing
-    this.idlePolls = idle ? this.idlePolls + 1 : 0
+    this.idlePolls = pollState === 'idle' ? this.idlePolls + 1 : 0
     if (this.idlePolls >= IDLE_POLLS) {
       // Wait-for-idle restarts only once running work finishes, so it never schedules post-update resume.
       const initiator = this.activeInitiator
@@ -1860,10 +2074,28 @@ export class Updater {
       await this.squirrelPreparing
     }
     await this.flush()
+    const targetVersion = this.targetVersion()
+    let wroteWindowsHandoff = false
+    if (this.platform === 'win32' && targetVersion) {
+      const nsis = updater as AppUpdater & NsisUpdaterInternals
+      const installerPath = nsis.installerPath ?? nsis.downloadedUpdateHelper?.file ?? null
+      writeUpdateHandoffSync(this.userDataDir(), {
+        fromVersion: app.getVersion(),
+        toVersion: targetVersion,
+        startedAt: this.now(),
+        installerPid: null,
+        installerName: this.windowsInstallerName(installerPath),
+        relaunchAfterInstall: true,
+      })
+      wroteWindowsHandoff = true
+    }
     try {
       // Silent, and start the new version afterwards.
       updater.quitAndInstall(true, true)
     } catch (error) {
+      if (wroteWindowsHandoff) {
+        await clearUpdateHandoff(this.userDataDir())
+      }
       this.restartingPhase = false
       this.outcome = {
         kind: 'failed',
@@ -1877,6 +2109,42 @@ export class Updater {
       await this.deps.clearUpdateResume?.()
       throw error
     }
+  }
+
+  /**
+   * Records a Windows NSIS update handoff marker right before a normal clean quit when
+   * `electron-updater` is configured to launch the downloaded installer on `app.quit()`.
+   */
+  recordPendingQuitInstall(): void {
+    if (
+      this.platform !== 'win32' ||
+      this.shuttingDown ||
+      this.alreadyLaunchedInstaller ||
+      this.status.state.kind !== 'ready' ||
+      this.loadedUpdater?.autoInstallOnAppQuit !== true
+    ) {
+      return
+    }
+    const nsis = this.loadedUpdater as AppUpdater & NsisUpdaterInternals
+    const installerPath = nsis.installerPath ?? nsis.downloadedUpdateHelper?.file ?? null
+    writeUpdateHandoffSync(this.userDataDir(), {
+      fromVersion: app.getVersion(),
+      toVersion: this.status.state.version,
+      startedAt: this.now(),
+      installerPid: null,
+      installerName: this.windowsInstallerName(installerPath),
+      relaunchAfterInstall: false,
+    })
+  }
+
+  private userDataDir(): string {
+    return this.deps.userDataDir ?? app.getPath('userData')
+  }
+
+  private windowsInstallerName(installerPath: string | null): string | null {
+    if (!installerPath) return null
+    const base = installerPath.split(/[\\/]/).pop() ?? ''
+    return isSafeWindowsExecutableName(base) ? base : null
   }
 
   /** Follows Squirrel.Mac preparing the update just downloaded, which electron-updater asked for. */
@@ -1919,11 +2187,55 @@ export class Updater {
   }
 
   settingsChanged(settings: SettingsFile, changed: Set<SettingsSection>): void {
+    let resetBetaToStable = false
+    let betaResetGen = this.channelGeneration
+    let pendingDownload: Promise<void> | null = null
+    let pendingCheck: Promise<void> | null = null
+    if (changed.has('updates')) {
+      const nextChannel: UpdateChannel = settings.updates.channel === 'beta' ? 'beta' : 'stable'
+      const prevChannel = this.lastChannel
+      if (nextChannel !== prevChannel) {
+        this.lastChannel = nextChannel
+        this.channelGeneration++
+        if (prevChannel === 'stable' && nextChannel === 'beta') {
+          this.publish()
+          // Opting into beta checks immediately; returning to stable never downgrades.
+          void this.check()
+        } else if (prevChannel === 'beta' && nextChannel === 'stable') {
+          if (this.hasDiscardableBetaState()) {
+            resetBetaToStable = true
+            betaResetGen = this.channelGeneration
+            pendingDownload = this.activeDownloadPromise
+            pendingCheck = this.checking
+            this.resetPendingBetaUpdate()
+          } else {
+            this.publish()
+          }
+        } else {
+          this.publish()
+        }
+      }
+    }
     if (!this.updater) return
-    void this.updater.then((updater) => {
+    void this.updater.then(async (updater) => {
       if (changed.has('proxy')) void this.applyProxy(updater, settings)
       if (changed.has('updates') || changed.has('cloud')) this.sourceChanged()
       if (!changed.has('updates')) return
+      if (resetBetaToStable) {
+        updater.autoInstallOnAppQuit = false
+        await Promise.allSettled([
+          pendingDownload ?? Promise.resolve(),
+          pendingCheck ?? Promise.resolve(),
+        ])
+        if (this.channelGeneration !== betaResetGen) return
+        await this.clearStagedPackage(updater)
+        if (this.channelGeneration !== betaResetGen) return
+        this.applyInstallOnQuit(updater, this.deps.settings())
+        if (this.status.state.kind !== 'off') {
+          void this.runCheck(false)
+        }
+        return
+      }
       this.applyInstallOnQuit(updater, settings)
       const { state } = this.status
       if (this.autoDownload(settings) && state.kind === 'available') {
@@ -1931,6 +2243,94 @@ export class Updater {
         void this.startDownload(state.version, 'auto')
       }
     })
+  }
+
+  /** Whether switching `beta -> stable` has an uninstalled beta update or in-flight beta check to discard. */
+  private hasDiscardableBetaState(): boolean {
+    const { kind } = this.status.state
+    if (kind === 'off' || kind === 'idle') return false
+    if (kind === 'checking') {
+      return this.activeCheckChannel === 'beta' || this.stagedChannel === 'beta'
+    }
+    if (this.stagedChannel === 'stable') return false
+    return (
+      kind === 'available' ||
+      kind === 'downloading' ||
+      kind === 'ready' ||
+      kind === 'moving' ||
+      kind === 'error'
+    )
+  }
+
+  /** Synchronously cancels and clears any pre-install beta state when switching back to stable. */
+  private resetPendingBetaUpdate(): void {
+    const token = this.cancellation
+    this.cancellation = null
+    this.downloadActive = false
+    this.activeDownloadId++
+    token?.cancel()
+    if (this.confirmation) {
+      const pending = this.confirmation
+      this.confirmation = null
+      this.deps.cancelPendingUpdateConfirmation?.(pending.requestId, 'user_cancelled')
+    }
+    this.stopWaiting(false)
+    this.acceptedPhase = false
+    this.hostConfirmation = null
+    this.restartingPhase = false
+    this.outcome = null
+    this.manual = false
+    this.startedBy = 'auto'
+    this.lastAvailable = null
+    this.lastFiles = []
+    this.run = null
+    this.stagedChannel = null
+    this.squirrelPreparing = null
+    this.alreadyLaunchedInstaller = false
+    if (this.loadedUpdater) {
+      this.loadedUpdater.autoInstallOnAppQuit = false
+    }
+    this.dispatch({ type: 'channel-reset', checkedAt: null })
+  }
+
+  /** Clears staged installer artifacts, quit-install hooks, and handoff state for a discarded update. */
+  private async clearStagedPackage(updater: AppUpdater): Promise<void> {
+    updater.autoInstallOnAppQuit = false
+    const internals = updater as unknown as NsisUpdaterInternals & AppUpdaterInternals
+    try {
+      internals.closeServerIfExists?.()
+    } catch {
+      // Ignore already-closed macOS proxy server.
+    }
+    try {
+      await internals.downloadedUpdateHelper?.clear?.()
+    } catch (error) {
+      log.debug(`Could not clear electron-updater staged cache: ${errorMessage(error)}`)
+    }
+    const cacheDir =
+      this.deps.cacheDir ?? (process.env.VITEST ? null : updaterCacheDir(this.platform))
+    if (cacheDir) {
+      await rm(join(cacheDir, 'pending'), { recursive: true, force: true }).catch(() => undefined)
+    }
+    await clearUpdateHandoff(this.userDataDir()).catch(() => undefined)
+    await this.deps.clearUpdateResume?.().catch(() => undefined)
+  }
+
+  /** Machine-local release channel (`'stable'` or `'beta'`). */
+  private updateChannel(): UpdateChannel {
+    return this.deps.settings().updates.channel === 'beta' ? 'beta' : 'stable'
+  }
+
+  /** Machine-local random seed for staged rollout bucketing, never transmitted. */
+  private rolloutSeed(): string {
+    const existing = this.deps.appState.get().rolloutSeed
+    if (existing) return existing
+    if (typeof this.deps.appState.ensureRolloutSeed === 'function') {
+      return this.deps.appState.ensureRolloutSeed()
+    }
+    const generated = randomBytes(16).toString('hex')
+    this.deps.appState.update({ rolloutSeed: generated })
+    return generated
   }
 
   /** GitHub only, as chosen or because Kettu's services are off on this computer. */
@@ -1968,15 +2368,18 @@ export class Updater {
 
   /**
    * electron-updater adds its quit handler when a download finishes, and only while
-   * autoInstallOnAppQuit is on, so it stays on until then; a ready update follows the choice.
+   * autoInstallOnAppQuit is on, so it stays on during downloads and follows the choice once ready;
+   * outside downloading/ready states it stays off so a discarded package can never install on quit.
    */
   private applyInstallOnQuit(updater: AppUpdater, settings: SettingsFile): void {
-    const ready = this.status.state.kind === 'ready'
+    const { kind } = this.status.state
     updater.autoInstallOnAppQuit =
       this.mode === 'install' &&
       !this.readOnly &&
       !this.shuttingDown &&
-      (!ready || installOnQuit({ choice: settings.updates.automatic, startedBy: this.startedBy }))
+      (kind === 'downloading' ||
+        (kind === 'ready' &&
+          installOnQuit({ choice: settings.updates.automatic, startedBy: this.startedBy })))
   }
 
   /**
@@ -1990,7 +2393,9 @@ export class Updater {
     // The bundle holds the executable in Contents/MacOS.
     const bundle = resolve(process.execPath, '..', '..', '..')
     try {
-      await access(bundle, constants.W_OK)
+      await (this.deps.checkBundleWritable
+        ? this.deps.checkBundleWritable(bundle)
+        : access(bundle, constants.W_OK))
     } catch (error) {
       if (!readOnlyVolume(error)) return
       log.info(`${bundle} is on a read-only volume, so Update moves it to /Applications first`)
@@ -2030,7 +2435,9 @@ export class Updater {
         this.Token = CancellationToken
         const settings = this.deps.settings()
         const current = app.getVersion()
-        guardUpdaterHttpExecutor(autoUpdater, log)
+        guardUpdaterHttpExecutor(autoUpdater, log, {
+          resumeDir: join(updaterCacheDir(process.platform), DESKTOP_RESUME_DIR_NAME),
+        })
         autoUpdater.logger = {
           info: (message?: unknown) => log.info(String(message)),
           warn: (message?: unknown) => log.warn(String(message)),
@@ -2043,10 +2450,18 @@ export class Updater {
             userAgent: updaterUserAgent(current, process.platform, process.arch),
             log,
             choice: () => this.sourceChoice(),
+            channel: () => this.updateChannel(),
+            rolloutSeed: () => this.rolloutSeed(),
             manual: () => this.manual,
             readyVersion: () =>
               this.status.state.kind === 'ready' ? this.status.state.version : null,
             now: this.now,
+            fetch:
+              this.deps.fetchReleaseNotes ??
+              ((url, init) =>
+                typeof autoUpdater.netSession?.fetch === 'function'
+                  ? (autoUpdater.netSession.fetch(url, init) as unknown as Promise<Response>)
+                  : fetch(url, init)),
             cachedList: () => this.deps.appState.get().updateSources,
             saveList: (list) => this.deps.appState.update({ updateSources: list }),
             checked: (run) => {
@@ -2067,15 +2482,28 @@ export class Updater {
         this.applyInstallOnQuit(autoUpdater, settings)
         // Releases carry no NSIS blockmap, so the Windows installer always downloads whole.
         autoUpdater.disableDifferentialDownload = this.platform === 'win32'
-        autoUpdater.on('checking-for-update', () =>
-          this.dispatch({ type: 'checking', manual: this.manual }),
-        )
+        autoUpdater.on('checking-for-update', () => {
+          if (
+            this.activeCheckGeneration !== null &&
+            this.activeCheckGeneration !== this.channelGeneration
+          ) {
+            return
+          }
+          this.dispatch({ type: 'checking', manual: this.manual })
+        })
         autoUpdater.on('update-available', (info) => {
+          if (
+            this.activeCheckGeneration !== null &&
+            this.activeCheckGeneration !== this.channelGeneration
+          ) {
+            return
+          }
           this.cacheUpdaterReleaseNotes(info.version, info.releaseNotes, info.releaseDate)
           if (!this.newerThanReady(info.version)) {
             log.info(`${info.version} is downloaded already and waits for a restart`)
             return
           }
+          this.stagedChannel = this.activeCheckChannel ?? this.updateChannel()
           this.lastAvailable = info.version
           this.lastFiles = info.files
           // An automatic download, which the check starts as it ends, is the updater's own.
@@ -2084,17 +2512,52 @@ export class Updater {
           this.applyInstallOnQuit(autoUpdater, this.deps.settings())
         })
         autoUpdater.on('update-not-available', (info) => {
+          if (
+            this.activeCheckGeneration !== null &&
+            this.activeCheckGeneration !== this.channelGeneration
+          ) {
+            return
+          }
           if (info?.version) {
             this.cacheUpdaterReleaseNotes(info.version, info.releaseNotes, info.releaseDate)
           }
+          const clearReady =
+            this.status.state.kind === 'ready' &&
+            this.stagedChannel !== null &&
+            this.stagedChannel !== this.updateChannel()
+          if (clearReady) {
+            this.stagedChannel = null
+            autoUpdater.autoInstallOnAppQuit = false
+            void this.clearStagedPackage(autoUpdater)
+          }
           this.lastAvailable = null
           this.lastCheckedAt = Date.now()
-          this.dispatch({ type: 'not-available', at: this.lastCheckedAt })
+          this.dispatch({ type: 'not-available', at: this.lastCheckedAt, clearReady })
         })
-        autoUpdater.on('download-progress', (progress) =>
-          this.dispatch({ type: 'progress', percent: progress.percent }),
-        )
+        autoUpdater.on('download-progress', (progress) => {
+          if (
+            this.activeDownloadGeneration !== null &&
+            this.activeDownloadGeneration !== this.channelGeneration
+          ) {
+            return
+          }
+          this.dispatch({ type: 'progress', percent: progress.percent })
+        })
         autoUpdater.on('update-downloaded', (info) => {
+          if (
+            this.activeDownloadGeneration !== null &&
+            this.activeDownloadGeneration !== this.channelGeneration
+          ) {
+            log.info(
+              `Discarded completed update ${info.version} because release channel changed mid-download`,
+            )
+            autoUpdater.autoInstallOnAppQuit = false
+            void this.clearStagedPackage(autoUpdater)
+            return
+          }
+          if (this.stagedChannel === null) {
+            this.stagedChannel = this.updateChannel()
+          }
           this.cacheUpdaterReleaseNotes(info.version, info.releaseNotes, info.releaseDate)
           // electron-updater hands the file to Squirrel.Mac right after this event while
           // autoInstallOnAppQuit is on, which the microtask below may turn off only afterwards.
@@ -2134,6 +2597,12 @@ export class Updater {
         })
         autoUpdater.on('error', (error) => {
           if (this.downloadActive) return
+          if (
+            this.activeCheckGeneration !== null &&
+            this.activeCheckGeneration !== this.channelGeneration
+          ) {
+            return
+          }
           if (this.checking === null && this.status.state.kind !== 'ready') {
             log.debug(`Ignored late updater error outside active step: ${errorMessage(error)}`)
             return
@@ -2188,21 +2657,26 @@ export class Updater {
   }
 
   private runCheck(manual: boolean): Promise<void> {
-    if (this.checking) {
+    if (this.checking && this.activeCheckGeneration === this.channelGeneration) {
       // A manual check during an automatic one takes over its error reporting.
       if (manual) this.manual = true
       return this.checking
     }
     this.manual = manual
+    const checkGen = this.channelGeneration
+    this.activeCheckGeneration = checkGen
+    this.activeCheckChannel = this.updateChannel()
     const errorsBefore = this.errorEvents
     let loaded = false
-    this.checking = this.load()
+    const checkPromise = this.load()
       .then((updater) => {
         loaded = true
+        if (checkGen !== this.channelGeneration) return null
         return updater.checkForUpdates()
       })
       .then(
         (result) => {
+          if (checkGen !== this.channelGeneration) return
           if (!result?.isUpdateAvailable || !this.autoDownload(this.deps.settings())) {
             // Recover if update-available moved into downloading before autoDownload was turned off.
             if (this.status.state.kind === 'downloading' && !this.downloadActive) {
@@ -2222,6 +2696,7 @@ export class Updater {
           void this.startDownload(result.updateInfo.version, 'auto').catch(() => undefined)
         },
         (error: unknown) => {
+          if (checkGen !== this.channelGeneration) return
           const message = errorMessage(error)
           if (!loaded) {
             this.dispatch({ type: 'load-failed', message, manual: this.manual })
@@ -2242,14 +2717,25 @@ export class Updater {
         },
       )
       .finally(() => {
-        this.checking = null
+        if (this.checking === checkPromise) {
+          this.checking = null
+          this.activeCheckGeneration = null
+          this.activeCheckChannel = null
+        }
       })
-    return this.checking
+    this.checking = checkPromise
+    return checkPromise
   }
 
   private async startDownload(version: string, startedBy: StartedBy): Promise<void> {
     if (this.downloadActive) return
     this.downloadActive = true
+    const downloadGen = this.channelGeneration
+    const downloadId = ++this.activeDownloadId
+    this.activeDownloadGeneration = downloadGen
+    if (this.stagedChannel === null) {
+      this.stagedChannel = this.updateChannel()
+    }
     const { state } = this.status
     // A newer release found while an update waited for its restart replaces it.
     const replaces =
@@ -2266,29 +2752,42 @@ export class Updater {
     if (replaces)
       log.info(`Downloading ${version} to replace ${replaces}, which waits for a restart`)
     this.dispatch({ type: 'download-started', version, manual: startedBy === 'user', replaces })
-    try {
-      const updater = await this.load()
-      if (!token && this.Token) {
-        token = new this.Token()
-        this.cancellation = token
+    let run: Promise<void> | null = null
+    run = (async (): Promise<void> => {
+      try {
+        const updater = await this.load()
+        if (downloadGen !== this.channelGeneration) return
+        if (!token && this.Token) {
+          token = new this.Token()
+          this.cancellation = token
+        }
+        this.applyInstallOnQuit(updater, this.deps.settings())
+        if (this.mode === 'link') await this.downloadDiskImage(token)
+        else await this.downloadFromSources(updater, token)
+      } catch (error) {
+        if (downloadGen !== this.channelGeneration) {
+          return
+        }
+        if (token?.cancelled) {
+          this.dispatch({ type: 'download-cancelled' })
+          return
+        }
+        const message = errorMessage(error)
+        log.warn(`${this.manual ? 'Manual' : 'Automatic'} update download failed: ${message}`)
+        this.dispatch({ type: 'error', message, manual: this.manual })
+        if (this.manual) throw new Error(message, { cause: error })
+      } finally {
+        if (this.activeDownloadId === downloadId) {
+          this.downloadActive = false
+          this.activeDownloadGeneration = null
+        }
+        if (this.activeDownloadPromise === run) this.activeDownloadPromise = null
+        if (this.cancellation === token) this.cancellation = null
+        if (token && typeof token.dispose === 'function') token.dispose()
       }
-      this.applyInstallOnQuit(updater, this.deps.settings())
-      if (this.mode === 'link') await this.downloadDiskImage(token)
-      else await this.downloadFromSources(updater, token)
-    } catch (error) {
-      if (token?.cancelled) {
-        this.dispatch({ type: 'download-cancelled' })
-        return
-      }
-      const message = errorMessage(error)
-      log.warn(`${this.manual ? 'Manual' : 'Automatic'} update download failed: ${message}`)
-      this.dispatch({ type: 'error', message, manual: this.manual })
-      if (this.manual) throw new Error(message, { cause: error })
-    } finally {
-      this.downloadActive = false
-      if (this.cancellation === token) this.cancellation = null
-      if (token && typeof token.dispose === 'function') token.dispose()
-    }
+    })()
+    this.activeDownloadPromise = run
+    return run
   }
 
   /**
@@ -2659,6 +3158,16 @@ export class Updater {
           lifecycleChanged = true
         }
         break
+      case 'channel-reset':
+        lifecycleChanged = true
+        break
+      case 'not-available':
+        if (event.clearReady) {
+          this.acceptedPhase = false
+          this.outcome = null
+          lifecycleChanged = true
+        }
+        break
       default:
         break
     }
@@ -2706,6 +3215,7 @@ export class Updater {
       confirmation: this.confirmation,
       hostConfirmation: this.hostConfirmation,
       outcome,
+      channel: this.updateChannel(),
       progress: state.kind === 'downloading' ? state.percent : null,
     }
   }

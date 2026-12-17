@@ -34,6 +34,8 @@ import type {
   RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
+import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
+import { workflowPermissionForRank, type WorkflowPermissionMode } from '@shared/permission-modes'
 import {
   autoArchiveRefusalMessage,
   checkAutoArchivePolicy,
@@ -56,9 +58,9 @@ import { HostError } from './errors'
 import { samePath } from './paths'
 import type { SessionDispatcher } from './session-dispatcher'
 import {
-  matchServiceTier,
   offered,
   pickedValues,
+  remotePickedValues,
   unrankedModesOf,
   type OfferedModel,
   type OfferedServiceTier,
@@ -69,11 +71,15 @@ import {
   FULL_ACCESS_RANK,
   inheritedMode,
   isRanked,
+  isSafeUnrankedMode,
   modeLabel,
   modeRank,
   normalizeModeAlias,
+  STARTED_MAX,
   startableModes,
   startedCeiling,
+  unrankedCeiling,
+  unrankedModeAllowed,
   type ModeRank,
   type RankedHarness,
   type StartedScope,
@@ -124,6 +130,10 @@ export interface ToolSession {
   error?: string | null
   /** 会话关联的工作树及分支已被删除，无法继续在原工作树执行。 */
   worktreeGone?: boolean
+  /** Active Git worktree working directory when this session runs inside a worktree. */
+  worktreePath?: string
+  /** Active Git worktree branch name when this session runs inside a worktree. */
+  worktreeBranch?: string
   updatedAt: number
   createdAt: number
   parentId: string | null
@@ -359,7 +369,8 @@ export interface SessionToolsDeps {
     callerSessionId: string,
     targetSessionId: string,
     text: string,
-  ): Promise<true | null>
+    now?: boolean,
+  ): Promise<ToolDelivery | null>
   /**
    * 显式重新武装处于终态或已归档的 Bot 工作任务，供 `send_message` 返工使用；
    * 返回幂等回滚句柄，供后续消息投递失败时恢复任务原状态。
@@ -393,6 +404,8 @@ export interface SessionToolsDeps {
     effort?: string | null
     mode?: string
     serviceTier?: string
+    /** Optional explicit role reference forwarded from `start_session(role: ...)`. */
+    role?: string
     worktree?: boolean
     repositories?: string[]
     /** Optional visibility override (`bot_private` or `project`). */
@@ -612,7 +625,8 @@ export function startLimit(
   return null
 }
 
-export type SessionToolErrorCode = 'not_found' | 'not_allowed' | 'busy' | 'limit' | 'invalid'
+export type SessionToolErrorCode =
+  'not_found' | 'not_allowed' | 'busy' | 'limit' | 'invalid' | 'unavailable' | 'failed'
 
 /** A refusal, returned as a tool error whose text says what to do next. */
 export class SessionToolError extends Error {
@@ -637,7 +651,7 @@ const ID: Schema = {
   description: 'Session id from list_sessions.',
 }
 const HOST: Schema = {
-  type: ['string', 'null'],
+  type: 'string',
   maxLength: HOST_CHARS,
   description: 'Host id/name from list_targets; omit for local.',
 }
@@ -744,6 +758,12 @@ const VISIBILITY: Schema = {
   enum: ['bot_private', 'project'],
   description: 'Bot work visibility',
 }
+// Kept short: start_session is a core tool under the tool-declaration budget; replacesArg checks it.
+const REPLACES: Schema = {
+  type: 'array',
+  items: { type: 'string' },
+  description: 'Idle child id(s) to auto-archive.',
+}
 const REPORT: Schema = {
   type: 'boolean',
   default: true,
@@ -774,7 +794,15 @@ function object(properties: Record<string, Schema>, required: string[] = []): Ob
   return { type: 'object', properties, required, additionalProperties: false }
 }
 
-const ERROR_CODES: SessionToolErrorCode[] = ['not_found', 'not_allowed', 'busy', 'limit', 'invalid']
+const ERROR_CODES: SessionToolErrorCode[] = [
+  'not_found',
+  'not_allowed',
+  'busy',
+  'limit',
+  'invalid',
+  'unavailable',
+  'failed',
+]
 
 // The message too, since the agents give the model the structured value rather than the text.
 const ERROR = object(
@@ -782,6 +810,9 @@ const ERROR = object(
     code: { type: 'string', enum: ERROR_CODES },
     message: { type: 'string' },
     reason: { type: 'string' },
+    host_id: { type: 'string' },
+    host_name: { type: 'string' },
+    remote_code: { type: 'string' },
     worktree_gone: { type: 'boolean' },
   },
   ['code', 'message'],
@@ -835,6 +866,8 @@ const INFO: Record<string, Schema> = {
   status: { type: 'string', enum: [...TOOL_STATUSES] },
   error: { type: 'string' },
   worktree_gone: { type: 'boolean' },
+  worktree_path: { type: 'string' },
+  branch: { type: 'string' },
   updated_at: TIME,
   parent_id: { type: ['string', 'null'] },
   started_by_you: { type: 'boolean' },
@@ -1066,11 +1099,48 @@ export const SESSION_TOOLS: Tool[] = [
     name: 'archive_session',
     title: 'Archive session',
     description:
-      'Archives your session once its running turn ends, or another idle session (local or on a ' +
-      'paired remote host) at once. Refused locally while background commands, subagents or ' +
-      'scheduled jobs of the session still run; the result names them.',
+      'Archives your session after its turn, or an idle local/remote session now. Refuses locally if background work is still running.',
     inputSchema: object({ id: ID, host: HOST }),
     outputSchema: output({ id: ID, archived: { type: 'string', enum: ['now', 'after_turn'] } }),
+    annotations: { destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'archive_completed_subsessions',
+    title: 'Archive completed sub-sessions',
+    description:
+      'Archives all idle/finished sub-sessions started by this session (local, or on a paired ' +
+      'remote host when host is set) in one call. Skips running sessions, sessions with active ' +
+      'background work, and unrelated user sessions.',
+    inputSchema: object({
+      host: HOST,
+      include_failed: {
+        type: 'boolean',
+        default: true,
+        description: 'Also archive failed idle sub-sessions; true by default.',
+      },
+      exclude: {
+        type: 'array',
+        items: { type: 'string', minLength: 1, maxLength: ID_CHARS },
+        maxItems: 50,
+        description: 'Sub-session ids to keep unarchived.',
+      },
+    }),
+    outputSchema: output(
+      {
+        archived: {
+          type: 'array',
+          items: object({ id: ID, title: { type: 'string' } }, ['id', 'title']),
+        },
+        skipped: {
+          type: 'array',
+          items: object({ id: ID, title: { type: 'string' }, reason: { type: 'string' } }, [
+            'id',
+            'reason',
+          ]),
+        },
+      },
+      ['archived', 'skipped'],
+    ),
     annotations: { destructiveHint: false, openWorldHint: false },
   },
   {
@@ -1131,6 +1201,7 @@ export const SESSION_TOOLS: Tool[] = [
         mode: MODE,
         role: ROLE,
         report: REPORT,
+        replaces: REPLACES,
         retry_of: RETRY_OF,
         after: AFTER,
         visibility: VISIBILITY,
@@ -1148,6 +1219,17 @@ export const SESSION_TOOLS: Tool[] = [
             held: { type: 'boolean' },
             role: { type: 'string' },
             request_id: { type: 'string' },
+            archived_replaced: {
+              type: 'array',
+              items: object({ id: ID, title: { type: 'string' } }, ['id', 'title']),
+            },
+            skipped_replaced: {
+              type: 'array',
+              items: object({ id: ID, title: { type: 'string' }, reason: { type: 'string' } }, [
+                'id',
+                'reason',
+              ]),
+            },
           },
           INFO_REQUIRED,
         ),
@@ -1194,7 +1276,7 @@ export const SESSION_TOOLS: Tool[] = [
     name: 'send_message',
     title: 'Send message',
     description:
-      'Sends a prompt to a local/remote session (queues if busy; now=true steers). Reports on turn end.',
+      'Sends a prompt to a local/remote session (queues if busy; now=true steers or interrupts; check delivered/reason). Reports on turn end.',
     inputSchema: object({ id: ID, host: HOST, text: TEXT, report: REPORT, now: NOW }, [
       'id',
       'text',
@@ -1300,8 +1382,9 @@ export function sessionToolsForRole(params: {
   origin: ToolSessionOrigin | null
   isDerived: boolean
   routineAllowSubsessions?: boolean
+  isBotRoutine?: boolean
 }): Tool[] {
-  const { origin, isDerived, routineAllowSubsessions } = params
+  const { origin, isDerived, routineAllowSubsessions, isBotRoutine } = params
   // Leaf derived sub-sessions only expose self-management tools to prevent nested spawning.
   if (isDerived && origin !== 'bot_work' && origin !== 'bot_main') {
     return SESSION_TOOLS.filter((tool) => CHILD_SESSION_TOOL_NAMES.has(tool.name))
@@ -1312,13 +1395,15 @@ export function sessionToolsForRole(params: {
       (tool) => tool.name !== 'start_session' && !BOT_MAIN_ONLY_TOOLS.has(tool.name),
     )
   }
+  const botRoutineDispatch =
+    origin === 'routine' && routineAllowSubsessions === true && isBotRoutine === true
   // 来源未知时（如共享目录授权或 Marketplace 页面）保留完整声明。
-  if (origin !== null && origin !== 'bot_main' && origin !== 'bot_work') {
+  if (origin !== null && origin !== 'bot_main' && origin !== 'bot_work' && !botRoutineDispatch) {
     return SESSION_TOOLS.filter((tool) => !BOT_MAIN_ONLY_TOOLS.has(tool.name)).map((tool) =>
       tool.name === 'start_session' ? START_OUTSIDE_BOTS : tool,
     )
   }
-  if (origin === 'bot_work') {
+  if (origin === 'bot_work' || botRoutineDispatch) {
     return SESSION_TOOLS.filter((tool) => !BOT_MAIN_ONLY_TOOLS.has(tool.name))
   }
   return SESSION_TOOLS
@@ -1338,9 +1423,9 @@ export function sessionRoleRestrictionNote(params: {
     return (
       'Session scope: this session was started by another session (max nesting depth is 1), so ' +
       'dispatch tools (`start_session`, `list_targets`, `list_agents`, `send_message`, ' +
-      '`stop_session`, `unarchive_session`, `mark_session_read`) are intentionally unavailable ' +
-      'here; only self-management session tools (`get_session`, `read_session_history`, ' +
-      '`list_sessions`, `rename_session`, `archive_session`) are exposed.'
+      '`stop_session`, `archive_completed_subsessions`, `unarchive_session`, `mark_session_read`) ' +
+      'are intentionally unavailable here; only self-management session tools (`get_session`, ' +
+      '`read_session_history`, `list_sessions`, `rename_session`, `archive_session`) are exposed.'
     )
   }
   if (origin === 'routine' && routineAllowSubsessions !== true) {
@@ -1650,6 +1735,62 @@ function visibilityArg(o: Args, required = false): BotWorkVisibility | undefined
   return value
 }
 
+const MAX_BATCH_IDS = 50
+
+function sessionIdListArg(
+  value: unknown,
+  name: string,
+  allowSingle: boolean,
+): string[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') {
+    if (!allowSingle) throw invalid(`${name} must be an array of session ids.`)
+    const trimmed = value.trim()
+    if (trimmed.length === 0 || longer(trimmed, ID_CHARS)) {
+      throw invalid(`${name} must be a non-empty session id of at most ${ID_CHARS} characters.`)
+    }
+    return [trimmed]
+  }
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_BATCH_IDS) {
+    throw invalid(
+      `${name} must be ${allowSingle ? 'a session id or ' : ''}a non-empty array of at most ${MAX_BATCH_IDS} session ids.`,
+    )
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      throw invalid(`${name} entries must be non-empty session ids.`)
+    }
+    const trimmed = item.trim()
+    if (trimmed.length === 0 || longer(trimmed, ID_CHARS)) {
+      throw invalid(`${name} entries must be non-empty session ids of at most ${ID_CHARS} chars.`)
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+function replacesArg(o: Args): string[] | undefined {
+  return sessionIdListArg(o.replaces, 'replaces', true)
+}
+
+function excludeArg(o: Args): string[] | undefined {
+  const value = o.exclude
+  if (Array.isArray(value) && value.length === 0) return []
+  return sessionIdListArg(value, 'exclude', false)
+}
+
+function includeFailedArg(o: Args): boolean {
+  const value = o.include_failed
+  if (value === undefined || value === null) return true
+  if (typeof value !== 'boolean') throw invalid('include_failed must be true or false.')
+  return value
+}
+
 function roleRef(o: Args): string | undefined {
   const value = o.role
   if (value === undefined || value === null) return undefined
@@ -1713,37 +1854,98 @@ function basenameOf(filePath: string): string {
 
 function mapHostError(
   error: unknown,
-  context?: { worktreeGone?: boolean; sessionError?: string | null },
+  context?: {
+    worktreeGone?: boolean
+    sessionError?: string | null
+    host?: { hostId: string | null; name: string }
+  },
 ): never {
   if (error instanceof SessionToolError) throw error
-  if (error instanceof HostError) {
+  if (error instanceof HostError || isPortError(error)) {
     const data =
-      error.data !== null && typeof error.data === 'object'
+      error.data !== null && typeof error.data === 'object' && !Array.isArray(error.data)
         ? (error.data as Record<string, unknown>)
         : null
     const worktreeGone = data?.worktreeGone === true || context?.worktreeGone === true
     const dataError =
-      typeof data?.error === 'string' && data.error.trim() !== '' ? data.error : null
+      typeof data?.error === 'string' && data.error.trim() !== '' ? data.error.trim() : null
+    const dataReason =
+      typeof data?.reason === 'string' && data.reason.trim() !== '' ? data.reason.trim() : null
     const fallbackError =
       context?.sessionError && context.sessionError.trim() !== ''
         ? context.sessionError.trim()
         : null
-    const extraError = dataError ?? fallbackError
+    const hostId =
+      (context?.host?.hostId && context.host.hostId.trim() !== '' ? context.host.hostId : null) ??
+      (typeof data?.hostId === 'string' && data.hostId.trim() !== '' ? data.hostId : null)
+    const hostName =
+      (context?.host?.name && context.host.name.trim() !== '' ? context.host.name : null) ??
+      (typeof data?.hostName === 'string' && data.hostName.trim() !== '' ? data.hostName : null)
+    const remoteCode =
+      typeof data?.remoteCode === 'string' && data.remoteCode.trim() !== ''
+        ? data.remoteCode
+        : hostId !== null
+          ? error.code
+          : null
+    const rawMessage = formatPortErrorMessage(error)
+    const baseMessage =
+      rawMessage.trim() === '' || rawMessage === '[object Object]'
+        ? (dataError ??
+          dataReason ??
+          fallbackError ??
+          (remoteCode ? `Remote request failed (${remoteCode}).` : 'Host request failed.'))
+        : rawMessage
+    const extraError = dataError ?? dataReason ?? fallbackError
+    const combinedMessage =
+      extraError && !baseMessage.includes(extraError)
+        ? `${baseMessage}: ${extraError}`
+        : baseMessage
+    const mentionsHost =
+      (hostName !== null && combinedMessage.toLowerCase().includes(hostName.toLowerCase())) ||
+      (hostId !== null && combinedMessage.toLowerCase().includes(hostId.toLowerCase()))
+    const hostLabel =
+      hostName && hostId && hostName !== hostId
+        ? `"${hostName}" (${hostId})`
+        : hostName || hostId
+          ? `"${hostName ?? hostId}"`
+          : null
     const message =
-      extraError && !error.message.includes(extraError)
-        ? `${error.message}: ${extraError}`
-        : error.message
+      hostLabel !== null && !mentionsHost
+        ? `Remote host ${hostLabel}: ${combinedMessage}`
+        : combinedMessage
+    const reason = extraError ?? (hostId !== null ? baseMessage : null)
     const details: Record<string, unknown> = {
-      ...(extraError ? { reason: extraError } : {}),
+      ...(reason ? { reason } : {}),
+      ...(hostId ? { host_id: hostId } : {}),
+      ...(hostName ? { host_name: hostName } : {}),
+      ...(remoteCode ? { remote_code: remoteCode } : {}),
       ...(worktreeGone ? { worktree_gone: true } : {}),
     }
     const extra = Object.keys(details).length > 0 ? details : undefined
     if (error.code === 'not_found') throw new SessionToolError('not_found', message, extra)
-    if (error.code === 'invalid_params') throw new SessionToolError('invalid', message, extra)
+    if (error.code === 'invalid_params' || error.code === 'git_error') {
+      throw new SessionToolError('invalid', message, extra)
+    }
     if (error.code === 'conflict' || error.code === 'busy') {
       throw new SessionToolError('busy', message, extra)
     }
-    throw new SessionToolError('not_allowed', message, extra)
+    if (
+      error.code === 'restricted' ||
+      error.code === 'forbidden' ||
+      error.code === 'terminal_not_allowed'
+    ) {
+      throw new SessionToolError('not_allowed', message, extra)
+    }
+    if (
+      error.code === 'unavailable' ||
+      error.code === 'host_offline' ||
+      error.code === 'host_restarted' ||
+      error.code === 'agent_unavailable' ||
+      error.code === 'timeout'
+    ) {
+      throw new SessionToolError('unavailable', message, extra)
+    }
+    throw new SessionToolError('failed', message, extra)
   }
   throw error
 }
@@ -1773,6 +1975,13 @@ function choicesText(choices: ToolChoices | undefined): string {
     (model ? ` on ${model.name} (${model.id})` : '') +
     (effort ? ` at ${effort.name} (${effort.id}) effort` : '')
   )
+}
+
+function worktreeText(session: Pick<ToolSession, 'worktreePath' | 'worktreeBranch'>): string {
+  if (!session.worktreePath) return ''
+  return session.worktreeBranch
+    ? ` in worktree ${session.worktreePath} (branch: ${session.worktreeBranch})`
+    : ` in worktree ${session.worktreePath}`
 }
 
 function modelsText(models: readonly OfferedModel[]): string {
@@ -1818,6 +2027,8 @@ function infoOf(
     status: toolStatus(session.status),
     ...(session.error ? { error: session.error } : {}),
     ...(session.worktreeGone ? { worktree_gone: true } : {}),
+    ...(session.worktreePath ? { worktree_path: session.worktreePath } : {}),
+    ...(session.worktreeBranch ? { branch: session.worktreeBranch } : {}),
     updated_at: iso(session.updatedAt),
     parent_id: session.parentId,
     started_by_you: session.startedBy === callerId,
@@ -1838,6 +2049,10 @@ function summaryToToolSession(
   callerId: string,
 ): ToolSession {
   const worktreeGone = summary.worktree?.state === 'gone'
+  const activeWorktree =
+    summary.worktree && summary.worktree.path !== '' && summary.worktree.state !== 'gone'
+      ? summary.worktree
+      : null
   const turnError =
     summary.lastTurn?.reason === 'failed' || summary.lastTurn?.reason === 'limit'
       ? (summary.lastTurn.error ?? null)
@@ -1856,6 +2071,8 @@ function summaryToToolSession(
     status: summary.status,
     ...(error ? { error } : {}),
     ...(worktreeGone ? { worktreeGone: true } : {}),
+    ...(activeWorktree ? { worktreePath: activeWorktree.cwd ?? activeWorktree.path } : {}),
+    ...(activeWorktree?.branch ? { worktreeBranch: activeWorktree.branch } : {}),
     updatedAt: summary.updatedAt,
     createdAt: summary.createdAt,
     parentId: summary.parentId,
@@ -1870,11 +2087,244 @@ function summaryToToolSession(
   }
 }
 
+interface ChildSlotReservation {
+  ownerId: string
+  kind: 'start' | 'unarchive'
+  replacingIds: Set<string>
+}
+
+interface StartFailureRecord {
+  failures: number[]
+  cooldownUntil: number
+  lastError: string
+}
+
+// Guards against runaway agent retry loops that repeatedly cold-start a harness after startup
+// failures and trigger upstream auth/connection bursts.
+const START_FAILURE_WINDOW_MS = 2 * 60 * 1000
+const START_FAILURE_THRESHOLD = 3
+const START_FAILURE_COOLDOWN_MS = 60 * 1000
+const MAX_START_FAILURE_ENTRIES = 256
+
+const NON_STORM_HOST_CODES: ReadonlySet<string> = new Set([
+  'invalid_params',
+  'not_found',
+  'restricted',
+  'forbidden',
+  'terminal_not_allowed',
+  'git_error',
+  'busy',
+  'conflict',
+])
+
+const NON_STORM_TOOL_CODES: ReadonlySet<SessionToolErrorCode> = new Set([
+  'invalid',
+  'not_found',
+  'not_allowed',
+  'busy',
+  'limit',
+])
+
+function isStartupStormFailure(error: unknown): boolean {
+  if (error instanceof SessionToolError) return !NON_STORM_TOOL_CODES.has(error.code)
+  if (error instanceof HostError) return !NON_STORM_HOST_CODES.has(error.code)
+  if (isPortError(error)) return !NON_STORM_HOST_CODES.has(error.code)
+  return true
+}
+
+function summarizeStartFailure(error: unknown): string {
+  const raw = formatPortErrorMessage(error).trim()
+  if (!raw || raw === '[object Object]') return ''
+  return raw.length > 240 ? `${raw.slice(0, 237)}...` : raw
+}
+
 export class SessionTools {
   private readonly now: () => number
+  private readonly childSlotReservations = new Map<string, Set<ChildSlotReservation>>()
+  private readonly startFailures = new Map<string, StartFailureRecord>()
 
   constructor(private readonly deps: SessionToolsDeps) {
     this.now = deps.now ?? Date.now
+  }
+
+  private startFailureKey(ownerId: string, hostId: string | null, agentId: AgentId): string {
+    return `${ownerId}\0${hostId ?? 'local'}\0${agentId}`
+  }
+
+  private assertStartNotCoolingDown(
+    key: string,
+    target: { agentName: string; host?: HostBridgeTarget },
+  ): void {
+    const record = this.startFailures.get(key)
+    if (!record) return
+    const now = this.now()
+    if (record.cooldownUntil > now) {
+      const remainingSeconds = Math.max(1, Math.ceil((record.cooldownUntil - now) / 1000))
+      const where = target.host ? ` on "${target.host.name}"` : ''
+      const detail = record.lastError ? ` Latest error: ${record.lastError}` : ''
+      throw new SessionToolError(
+        'limit',
+        `Paused starting ${target.agentName}${where} for ${remainingSeconds}s after ` +
+          `${START_FAILURE_THRESHOLD} recent startup failures to avoid repeated agent cold-starts ` +
+          `and upstream connection bursts.${detail} Fix the underlying issue or check with the ` +
+          'user before retrying.',
+        {
+          reason: 'start_failure_cooldown',
+          ...(target.host?.hostId ? { host_id: target.host.hostId } : {}),
+          ...(target.host?.name ? { host_name: target.host.name } : {}),
+        },
+      )
+    }
+    if (record.cooldownUntil > 0) {
+      this.startFailures.delete(key)
+      return
+    }
+    const recent = record.failures.filter((at) => now - at < START_FAILURE_WINDOW_MS)
+    if (recent.length === 0) {
+      this.startFailures.delete(key)
+    } else if (recent.length !== record.failures.length) {
+      record.failures = recent
+    }
+  }
+
+  private noteStartSuccess(key: string): void {
+    this.startFailures.delete(key)
+  }
+
+  private noteStartFailure(key: string, error: unknown): void {
+    if (!isStartupStormFailure(error)) return
+    const now = this.now()
+    const existing = this.startFailures.get(key)
+    const failures = (existing?.failures ?? []).filter((at) => now - at < START_FAILURE_WINDOW_MS)
+    failures.push(now)
+    const lastError = summarizeStartFailure(error) || existing?.lastError || ''
+    const cooldownUntil =
+      failures.length >= START_FAILURE_THRESHOLD ? now + START_FAILURE_COOLDOWN_MS : 0
+    this.startFailures.delete(key)
+    this.startFailures.set(key, { failures, cooldownUntil, lastError })
+    if (this.startFailures.size > MAX_START_FAILURE_ENTRIES) {
+      const oldestKey = this.startFailures.keys().next().value
+      if (oldestKey !== undefined) this.startFailures.delete(oldestKey)
+    }
+  }
+
+  private inFlightStartCandidates(ownerId: string): StartCandidate[] {
+    const active = this.childSlotReservations.get(ownerId)
+    if (!active || active.size === 0) return []
+    const out: StartCandidate[] = []
+    for (const reservation of active) {
+      out.push({
+        status: reservation.kind === 'start' ? 'starting' : 'ready',
+        startedBy: ownerId,
+        archived: false,
+      })
+    }
+    return out
+  }
+
+  private claimedReplaceIds(ownerId: string): Set<string> {
+    const out = new Set<string>()
+    const active = this.childSlotReservations.get(ownerId)
+    if (!active) return out
+    for (const reservation of active) {
+      for (const id of reservation.replacingIds) out.add(id)
+    }
+    return out
+  }
+
+  private addChildSlotReservation(reservation: ChildSlotReservation): void {
+    let set = this.childSlotReservations.get(reservation.ownerId)
+    if (!set) {
+      set = new Set()
+      this.childSlotReservations.set(reservation.ownerId, set)
+    }
+    set.add(reservation)
+  }
+
+  private releaseChildSlot(reservation: ChildSlotReservation): void {
+    const set = this.childSlotReservations.get(reservation.ownerId)
+    if (!set) return
+    set.delete(reservation)
+    if (set.size === 0) this.childSlotReservations.delete(reservation.ownerId)
+  }
+
+  /**
+   * Synchronously checks child limits (including in-flight reservations for the same owner) and
+   * reserves a slot before any further async preparation or session creation runs.
+   */
+  private async reserveStartSlot(
+    ownerId: string,
+    replaceableLocalIds: ReadonlySet<string>,
+  ): Promise<ChildSlotReservation> {
+    const localStarted = this.localStartedChildren(ownerId)
+    const alreadyClaimed = this.claimedReplaceIds(ownerId)
+    const claimedNow = new Set<string>()
+    for (const item of localStarted) {
+      if (
+        replaceableLocalIds.has(item.id) &&
+        !alreadyClaimed.has(item.id) &&
+        !item.archived &&
+        !WORKING.has(item.status)
+      ) {
+        claimedNow.add(item.id)
+      }
+    }
+    const candidates: StartCandidate[] = [
+      ...localStarted.map((item) =>
+        claimedNow.has(item.id) || alreadyClaimed.has(item.id) ? { ...item, archived: true } : item,
+      ),
+      ...(this.deps.dispatcher?.remoteStartedCandidates?.(ownerId) ?? []),
+      ...this.inFlightStartCandidates(ownerId),
+    ]
+    const limit = startLimit(ownerId, candidates, this.deps.limits())
+    if (limit) {
+      if (limit.kind === 'unarchived') {
+        throw await this.unarchivedLimitError(localStarted, limit)
+      }
+      throw limitError(limit)
+    }
+    const reservation: ChildSlotReservation = {
+      ownerId,
+      kind: 'start',
+      replacingIds: claimedNow,
+    }
+    this.addChildSlotReservation(reservation)
+    return reservation
+  }
+
+  private async reserveUnarchiveSlot(
+    starterId: string,
+    options: { ownerIsSelf: boolean; parentId?: string },
+  ): Promise<ChildSlotReservation | null> {
+    const unarchivedLimit = this.deps.limits().unarchived
+    if (unarchivedLimit === null) return null
+    const localStarted = this.localStartedChildren(starterId)
+    const alreadyClaimed = this.claimedReplaceIds(starterId)
+    const candidates: StartCandidate[] = [
+      ...localStarted.map((item) =>
+        alreadyClaimed.has(item.id) ? { ...item, archived: true } : item,
+      ),
+      ...(this.deps.dispatcher?.remoteStartedCandidates?.(starterId) ?? []),
+      ...this.inFlightStartCandidates(starterId),
+    ]
+    const limit = startLimit(starterId, candidates, {
+      working: null,
+      unarchived: unarchivedLimit,
+    })
+    if (limit && limit.kind === 'unarchived') {
+      throw await this.unarchivedLimitError(localStarted, limit, {
+        action: 'unarchive',
+        ownerIsSelf: options.ownerIsSelf,
+        ...(options.parentId ? { parentId: options.parentId } : {}),
+      })
+    }
+    const reservation: ChildSlotReservation = {
+      ownerId: starterId,
+      kind: 'unarchive',
+      replacingIds: new Set(),
+    }
+    this.addChildSlotReservation(reservation)
+    return reservation
   }
 
   /** Serves a call; a refusal becomes a tool error, anything else a failure of the request. */
@@ -1905,6 +2355,11 @@ export class SessionTools {
         return this.rename(caller, args(input, ['title', 'id', 'host']))
       case 'archive_session':
         return this.archive(caller, args(input, ['id', 'host']))
+      case 'archive_completed_subsessions':
+        return this.archiveCompletedSubsessions(
+          caller,
+          args(input, ['host', 'include_failed', 'exclude']),
+        )
       case 'unarchive_session':
         return this.unarchive(caller, args(input, ['id', 'host']))
       case 'mark_session_read':
@@ -1928,6 +2383,7 @@ export class SessionTools {
             'mode',
             'role',
             'report',
+            'replaces',
             'retry_of',
             'after',
             'visibility',
@@ -1948,9 +2404,11 @@ export class SessionTools {
   private async resolveRemoteHost(
     host: string | null | undefined,
     requireOnline = true,
+    caller?: Caller,
   ): Promise<HostBridgeTarget | null> {
     if (host === undefined || host === null) return null
-    const lower = host.trim().toLowerCase()
+    const clean = host.trim()
+    const lower = clean.toLowerCase()
     if (lower === '' || lower === 'local' || lower === 'self' || lower === 'this') return null
     if (!this.deps.dispatcher) {
       throw new SessionToolError(
@@ -1962,7 +2420,45 @@ export class SessionTools {
     try {
       resolved = await this.deps.dispatcher.resolveHost(host)
     } catch (error) {
-      mapHostError(error)
+      // If the host bridge timed out on a cold dispatcher cache for a Bot caller, fall back to
+      // BotManager's target list (which preserves known paired hosts on discovery timeout).
+      const botId = caller && !caller.external ? this.callerBot(caller) : null
+      if (
+        botId &&
+        this.deps.botTargets &&
+        error instanceof HostError &&
+        error.code === 'not_found'
+      ) {
+        const botTargets = await this.deps.botTargets(botId, caller!.sessionId).catch(() => null)
+        const matched =
+          botTargets?.find((item) => item.hostId === clean) ??
+          botTargets?.find((item) => item.name.trim().toLowerCase() === lower)
+        if (matched) {
+          if (matched.self) return null
+          resolved = {
+            hostId: matched.hostId,
+            name: matched.name,
+            platform: matched.platform,
+            online: matched.online,
+            self: false,
+            projects: matched.projects,
+            agents: matched.agents.map((a) => ({
+              id: a.id,
+              name: a.name,
+              harnessId: harnessOf(a.id),
+              harnessName: a.name,
+              ready: a.ready,
+              status: a.ready ? 'ready' : 'failed',
+              mcp: a.mcp,
+            })),
+            load: matched.load,
+          }
+        } else {
+          mapHostError(error)
+        }
+      } else {
+        mapHostError(error)
+      }
     }
     if (resolved.self) return null
     if (requireOnline && !resolved.online) {
@@ -2282,7 +2778,9 @@ export class SessionTools {
     const callerInfo = this.deps.info(caller.sessionId)
     // A Bot's sessions see only the computers, projects and folders it is granted.
     const botMainId =
-      (callerInfo?.origin === 'bot_main' || callerInfo?.origin === 'bot_work') &&
+      (callerInfo?.origin === 'bot_main' ||
+        callerInfo?.origin === 'bot_work' ||
+        callerInfo?.origin === 'routine') &&
       this.deps.botIdOfSession &&
       this.deps.botTargets
         ? this.deps.botIdOfSession(caller.sessionId)
@@ -2418,7 +2916,7 @@ export class SessionTools {
 
   private async listAgents(caller: Caller, o: Args): Promise<CallToolResult> {
     const only = agent(o)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     if (remoteHost && remoteHost.hostId) {
       return this.listRemoteAgents(caller, remoteHost, only)
     }
@@ -2506,7 +3004,9 @@ export class SessionTools {
               allowFullAccess: scope === 'same-scope' && entry.offersFullAccess,
             },
           ).map((id) => ({ id, ...modeLabel(harness, id) }))
-        : (entry.modes ?? [])
+        : (entry.modes ?? []).filter((mode) =>
+            unrankedModeAllowed(mode.id, unrankedCeiling(starter, scope)),
+          )
       return {
         id: entry.id,
         name: entry.name,
@@ -2669,7 +3169,9 @@ export class SessionTools {
     const harness = harnessOf(agentId)
     if (!this.isRankedTarget(harness)) {
       const unranked = unrankedModesOf(this.deps.agentOptions(agentId))
-      return unranked ? unranked.modes : []
+      if (!unranked) return []
+      const ceiling = unrankedCeiling(starter, scope)
+      return unranked.modes.filter((mode) => unrankedModeAllowed(mode.id, ceiling))
     }
     const allowFullAccess = this.allowsFullAccess(agentId)
     if (scope === 'same-scope') {
@@ -2732,6 +3234,8 @@ export class SessionTools {
   private async resolveWantedMode(
     agentId: AgentId,
     value: string,
+    starter: ModeRank | null,
+    scope: StartedScope,
   ): Promise<
     { kind: 'ranked'; mode: string } | { kind: 'unranked'; optionId: string; value: string }
   > {
@@ -2757,6 +3261,14 @@ export class SessionTools {
         throw new SessionToolError(
           'not_allowed',
           `${name} has no mode ${value} that a session you start can have. ` +
+            'list_agents gives the modes you can choose.',
+        )
+      }
+      const ceiling = unrankedCeiling(starter, scope)
+      if (!unrankedModeAllowed(matched.id, ceiling)) {
+        throw new SessionToolError(
+          'not_allowed',
+          `${name} mode ${matched.id} exceeds your session's permission ceiling. ` +
             'list_agents gives the modes you can choose.',
         )
       }
@@ -2799,7 +3311,7 @@ export class SessionTools {
         ? LIST_DEFAULT
         : wholeNumber(o, 'limit', 1, LIST_LIMIT)
     const projectFilter = projectFilterArg(o)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
 
     let source: ToolSession[]
     let showProject = false
@@ -2844,7 +3356,9 @@ export class SessionTools {
       (projectFilter === undefined && caller.external !== undefined && caller.project === '') ||
       (projectFilter === undefined &&
         !caller.external &&
-        this.deps.info(caller.sessionId)?.origin === 'bot_main')
+        (this.deps.info(caller.sessionId)?.origin === 'bot_main' ||
+          (this.deps.info(caller.sessionId)?.origin === 'routine' &&
+            this.deps.botFolderWork?.(caller.sessionId) === true)))
     ) {
       source = this.deps.listAll ? this.deps.listAll() : this.deps.list(caller.project)
       showProject = true
@@ -2917,7 +3431,7 @@ export class SessionTools {
       o.reply_limit === undefined || o.reply_limit === null
         ? undefined
         : wholeNumber(o, 'reply_limit', 1, MAX_REPLY_LIMIT)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
 
     let session: ToolSession
     let whole: string | null
@@ -2971,7 +3485,7 @@ export class SessionTools {
     const header =
       `${titleOf(session)} (id: ${session.id}, agent: ${session.agentId}${hostSuffix}), ` +
       `${toolStatus(session.status)}${session.archived ? ', archived' : ''}` +
-      `${modeText(current)}${choicesText(choices)}, updated ${iso(session.updatedAt)}.` +
+      `${modeText(current)}${choicesText(choices)}${worktreeText(session)}, updated ${iso(session.updatedAt)}.` +
       `${errorSuffix}${worktreeSuffix}`
     let text = header
     if (slice !== null) {
@@ -3017,7 +3531,7 @@ export class SessionTools {
   private async rename(caller: Caller, o: Args): Promise<CallToolResult> {
     const ownerId = this.ownerId(caller)
     const value = title(o)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     const botId = this.callerBot(caller)
     if (remoteHost && remoteHost.hostId) {
       let targetId = await this.resolveRemoteExternalTarget(
@@ -3084,7 +3598,7 @@ export class SessionTools {
     const agentName = caller.external
       ? caller.external.label
       : this.deps.agentName(caller.sessionId)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     const botId = this.callerBot(caller)
     if (remoteHost && remoteHost.hostId) {
       let targetId = await this.resolveRemoteExternalTarget(
@@ -3158,6 +3672,358 @@ export class SessionTools {
       id: session.id,
       archived: 'now',
     })
+  }
+
+  /** Evaluates whether a local session can be safely auto-archived as an owned idle child. */
+  private async checkOwnedIdleChildLocal(
+    caller: Caller,
+    ownerId: string,
+    targetId: string,
+    options: { excludeId?: string; includeFailed?: boolean } = {},
+  ): Promise<
+    { ok: true; session: ToolSession } | { ok: false; id: string; title?: string; reason: string }
+  > {
+    if (options.excludeId && targetId === options.excludeId) {
+      return { ok: false, id: targetId, reason: 'cannot archive the newly started session' }
+    }
+    if (!caller.external && targetId === caller.sessionId) {
+      return { ok: false, id: targetId, reason: 'cannot archive the calling session' }
+    }
+    const session = this.deps.info(targetId)
+    if (!session) {
+      return { ok: false, id: targetId, reason: 'not found' }
+    }
+    const title = titleOf(session)
+    if (session.origin === 'subagent') {
+      return { ok: false, id: session.id, title, reason: 'managed subagent' }
+    }
+    if (session.origin === 'bot_main') {
+      return { ok: false, id: session.id, title, reason: 'cannot archive a Bot main conversation' }
+    }
+    if (session.startedBy !== ownerId) {
+      return {
+        ok: false,
+        id: session.id,
+        title,
+        reason: 'not a sub-session started by this session',
+      }
+    }
+    if (
+      !caller.external &&
+      isAncestorOf(caller.sessionId, session.id, (sid) => this.deps.info(sid))
+    ) {
+      return { ok: false, id: session.id, title, reason: 'cannot archive an ancestor session' }
+    }
+    if (session.archived) {
+      return { ok: false, id: session.id, title, reason: 'already archived' }
+    }
+    const botId = this.callerBot(caller)
+    if (botId) {
+      try {
+        await this.guardBot(caller, botId, session, null, 'manage')
+      } catch (error) {
+        return {
+          ok: false,
+          id: session.id,
+          title,
+          reason: formatPortErrorMessage(error),
+        }
+      }
+    }
+    const policy = this.checkAutoArchiveAllowed(session)
+    if (!policy.allowed) {
+      return {
+        ok: false,
+        id: session.id,
+        title,
+        reason: autoArchiveRefusalMessage(policy.reason, title),
+      }
+    }
+    if (WORKING.has(session.status)) {
+      return {
+        ok: false,
+        id: session.id,
+        title,
+        reason: `still running (${toolStatus(session.status)})`,
+      }
+    }
+    if (options.includeFailed === false && toolStatus(session.status) === 'failed') {
+      return { ok: false, id: session.id, title, reason: 'failed (include_failed is false)' }
+    }
+    const running = workNames(this.deps.work(session.id), session.id, false)
+    if (running.length > 0) {
+      return {
+        ok: false,
+        id: session.id,
+        title,
+        reason: `has running background work (${running.join(', ')})`,
+      }
+    }
+    return { ok: true, session }
+  }
+
+  /**
+   * Auto-archives idle child sessions named in `start_session(replaces=...)` after the replacement
+   * session starts. Never archives running sessions or sessions not owned by the caller.
+   */
+  private async archiveReplacedSubsessions(
+    caller: Caller,
+    ownerId: string,
+    replaces: readonly string[] | undefined,
+    newSessionId: string | null,
+    remoteHost: HostBridgeTarget | null,
+  ): Promise<{
+    archived: Array<{ id: string; title: string }>
+    skipped: Array<{ id: string; title?: string; reason: string }>
+    textNote: string
+  }> {
+    if (!replaces || replaces.length === 0) {
+      return { archived: [], skipped: [], textNote: '' }
+    }
+    const agentName = caller.external
+      ? caller.external.label
+      : this.deps.agentName(caller.sessionId)
+    const botId = this.callerBot(caller)
+    const archived: Array<{ id: string; title: string }> = []
+    const skipped: Array<{ id: string; title?: string; reason: string }> = []
+
+    for (const targetId of replaces) {
+      const localSession = this.deps.info(targetId)
+      if (localSession || !remoteHost?.hostId || !this.deps.dispatcher) {
+        const check = await this.checkOwnedIdleChildLocal(caller, ownerId, targetId, {
+          excludeId: newSessionId ?? undefined,
+        })
+        if (!check.ok) {
+          skipped.push({
+            id: check.id,
+            ...(check.title ? { title: check.title } : {}),
+            reason: check.reason,
+          })
+          continue
+        }
+        try {
+          await this.deps.archiveNow(check.session.id, agentName)
+          archived.push({ id: check.session.id, title: titleOf(check.session) })
+        } catch (error) {
+          skipped.push({
+            id: check.session.id,
+            title: titleOf(check.session),
+            reason: formatPortErrorMessage(error),
+          })
+        }
+        continue
+      }
+
+      if (newSessionId && targetId === newSessionId) {
+        skipped.push({ id: targetId, reason: 'cannot archive the newly started session' })
+        continue
+      }
+      if (!this.deps.dispatcher.isRemoteStartedBy(ownerId, remoteHost.hostId, targetId)) {
+        skipped.push({ id: targetId, reason: 'not a sub-session started by this session' })
+        continue
+      }
+      try {
+        const remoteSession = await this.inspectRemoteSessionInfo(remoteHost, targetId, ownerId)
+        const title = titleOf(remoteSession)
+        if (remoteSession.origin === 'bot_main') {
+          skipped.push({
+            id: remoteSession.id,
+            title,
+            reason: 'cannot archive a Bot main conversation',
+          })
+          continue
+        }
+        if (remoteSession.archived) {
+          skipped.push({ id: remoteSession.id, title, reason: 'already archived' })
+          continue
+        }
+        if (WORKING.has(remoteSession.status)) {
+          skipped.push({
+            id: remoteSession.id,
+            title,
+            reason: `still running (${toolStatus(remoteSession.status)})`,
+          })
+          continue
+        }
+        if (botId) {
+          await this.guardBot(caller, botId, remoteSession, remoteHost, 'manage')
+        }
+        const policy = this.checkAutoArchiveAllowed(remoteSession)
+        if (!policy.allowed) {
+          skipped.push({
+            id: remoteSession.id,
+            title,
+            reason: autoArchiveRefusalMessage(policy.reason, title),
+          })
+          continue
+        }
+        await this.deps.dispatcher.archiveRemoteSession(
+          ownerId,
+          remoteHost.hostId,
+          remoteSession.id,
+          agentName,
+        )
+        archived.push({ id: remoteSession.id, title })
+      } catch (error) {
+        skipped.push({
+          id: targetId,
+          reason: formatPortErrorMessage(error),
+        })
+      }
+    }
+
+    const notes: string[] = []
+    if (archived.length > 0) {
+      notes.push(
+        `Auto-archived replaced sub-session(s): ${archived.map((item) => `"${item.title}" (${item.id})`).join(', ')}.`,
+      )
+    }
+    if (skipped.length > 0) {
+      notes.push(
+        `Skipped archiving replaced session(s): ${skipped.map((item) => `${item.id} (${item.reason})`).join(', ')}.`,
+      )
+    }
+    return {
+      archived,
+      skipped,
+      textNote: notes.length > 0 ? ` ${notes.join(' ')}` : '',
+    }
+  }
+
+  /** Archives all idle/finished sub-sessions started by the caller (local or on a paired host). */
+  private async archiveCompletedSubsessions(caller: Caller, o: Args): Promise<CallToolResult> {
+    const ownerId = this.ownerId(caller)
+    const callerInfo = caller.external ? null : this.deps.info(caller.sessionId)
+    if (
+      callerInfo &&
+      callerInfo.startedBy !== null &&
+      callerInfo.origin !== 'bot_work' &&
+      callerInfo.origin !== 'bot_main'
+    ) {
+      throw notAllowed('A session started by another session cannot batch-archive sub-sessions.')
+    }
+    const includeFailed = includeFailedArg(o)
+    const excluded = new Set(excludeArg(o) ?? [])
+    const agentName = caller.external
+      ? caller.external.label
+      : this.deps.agentName(caller.sessionId)
+    const botId = this.callerBot(caller)
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
+    const archived: Array<{ id: string; title: string }> = []
+    const skipped: Array<{ id: string; title?: string; reason: string }> = []
+
+    if (remoteHost && remoteHost.hostId) {
+      let summaries: SessionSummary[]
+      try {
+        summaries = await this.deps.dispatcher!.listRemoteSessions(remoteHost.hostId)
+      } catch (error) {
+        mapHostError(error)
+      }
+      const owned = summaries.filter(
+        (item) =>
+          item.origin !== 'subagent' &&
+          item.archivedAt === null &&
+          this.deps.dispatcher!.isRemoteStartedBy(ownerId, remoteHost.hostId!, item.id),
+      )
+      for (const summary of owned) {
+        const session = summaryToToolSession(summary, true, ownerId)
+        const title = titleOf(session)
+        if (excluded.has(session.id)) {
+          skipped.push({ id: session.id, title, reason: 'excluded' })
+          continue
+        }
+        if (session.origin === 'bot_main') {
+          skipped.push({ id: session.id, title, reason: 'cannot archive a Bot main conversation' })
+          continue
+        }
+        if (WORKING.has(session.status)) {
+          skipped.push({
+            id: session.id,
+            title,
+            reason: `still running (${toolStatus(session.status)})`,
+          })
+          continue
+        }
+        if (!includeFailed && toolStatus(session.status) === 'failed') {
+          skipped.push({ id: session.id, title, reason: 'failed (include_failed is false)' })
+          continue
+        }
+        try {
+          if (botId) await this.guardBot(caller, botId, session, remoteHost, 'manage')
+          const policy = this.checkAutoArchiveAllowed(session)
+          if (!policy.allowed) {
+            skipped.push({
+              id: session.id,
+              title,
+              reason: autoArchiveRefusalMessage(policy.reason, title),
+            })
+            continue
+          }
+          await this.deps.dispatcher!.archiveRemoteSession(
+            ownerId,
+            remoteHost.hostId,
+            session.id,
+            agentName,
+          )
+          archived.push({ id: session.id, title })
+        } catch (error) {
+          skipped.push({
+            id: session.id,
+            title,
+            reason: formatPortErrorMessage(error),
+          })
+        }
+      }
+    } else {
+      const children = (this.deps.started?.(ownerId) ?? []).filter(
+        (item) => item.startedBy === ownerId && item.origin !== 'subagent' && !item.archived,
+      )
+      for (const child of children) {
+        if (excluded.has(child.id)) {
+          skipped.push({ id: child.id, title: titleOf(child), reason: 'excluded' })
+          continue
+        }
+        const check = await this.checkOwnedIdleChildLocal(caller, ownerId, child.id, {
+          includeFailed,
+        })
+        if (!check.ok) {
+          skipped.push({
+            id: check.id,
+            ...(check.title ? { title: check.title } : {}),
+            reason: check.reason,
+          })
+          continue
+        }
+        try {
+          await this.deps.archiveNow(check.session.id, agentName)
+          archived.push({ id: check.session.id, title: titleOf(check.session) })
+        } catch (error) {
+          skipped.push({
+            id: check.session.id,
+            title: titleOf(check.session),
+            reason: formatPortErrorMessage(error),
+          })
+        }
+      }
+    }
+
+    const where = remoteHost ? ` on "${remoteHost.name}"` : ''
+    const parts: string[] = []
+    if (archived.length > 0) {
+      parts.push(
+        `Archived ${count(archived.length, 'completed sub-session', 'completed sub-sessions')}${where}: ` +
+          `${archived.map((item) => `"${item.title}" (${item.id})`).join(', ')}.`,
+      )
+    } else {
+      parts.push(`No completed sub-sessions to archive${where}.`)
+    }
+    if (skipped.length > 0) {
+      parts.push(
+        `Skipped ${count(skipped.length, 'sub-session', 'sub-sessions')}: ` +
+          `${skipped.map((item) => `${item.title ? `"${item.title}" (${item.id})` : item.id} — ${item.reason}`).join(', ')}.`,
+      )
+    }
+    return result(parts.join(' '), { archived, skipped })
   }
 
   /** Evaluates auto-archive policy for `archive_session`; omitted settings stay permissive in isolated unit tests. */
@@ -3234,7 +4100,7 @@ export class SessionTools {
       throw notAllowed('A session started by another session cannot unarchive sessions.')
     }
     const targetId = id(o, true)!
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     const botId = this.callerBot(caller)
     if (remoteHost && remoteHost.hostId) {
       let resolvedTargetId = await this.resolveRemoteExternalTarget(
@@ -3253,11 +4119,21 @@ export class SessionTools {
         }
         await this.guardBot(caller, botId, session, remoteHost, 'manage')
       }
+      let remoteUnarchiveSlot: ChildSlotReservation | null = null
       const unarchivedLimit = this.deps.limits().unarchived
       if (unarchivedLimit !== null) {
         const localStarted = this.localStartedChildren(ownerId)
-        const unarchivedCount = localStarted.filter((item) => !item.archived).length
-        if (unarchivedCount >= unarchivedLimit) {
+        const alreadyClaimed = this.claimedReplaceIds(ownerId)
+        const candidates: StartCandidate[] = [
+          ...localStarted.map((item) =>
+            alreadyClaimed.has(item.id) ? { ...item, archived: true } : item,
+          ),
+          ...(this.deps.dispatcher?.remoteStartedCandidates?.(ownerId) ?? []),
+          ...this.inFlightStartCandidates(ownerId),
+        ]
+        const atLimit =
+          startLimit(ownerId, candidates, { working: null, unarchived: unarchivedLimit }) !== null
+        if (atLimit) {
           if (
             !this.deps.dispatcher!.isRemoteStartedBy(ownerId, remoteHost.hostId, resolvedTargetId)
           ) {
@@ -3275,17 +4151,13 @@ export class SessionTools {
               inspectedSession ??
               (await this.inspectRemoteSessionInfo(remoteHost, resolvedTargetId, ownerId))
             if (remoteSession.archived) {
-              throw await this.unarchivedLimitError(
-                localStarted,
-                {
-                  kind: 'unarchived',
-                  limit: unarchivedLimit,
-                  count: unarchivedCount,
-                },
-                { action: 'unarchive', ownerIsSelf: true },
-              )
+              remoteUnarchiveSlot = await this.reserveUnarchiveSlot(ownerId, { ownerIsSelf: true })
             }
           }
+        } else if (
+          this.deps.dispatcher!.isRemoteStartedBy(ownerId, remoteHost.hostId, resolvedTargetId)
+        ) {
+          remoteUnarchiveSlot = await this.reserveUnarchiveSlot(ownerId, { ownerIsSelf: true })
         }
       }
       let outcome: RemoteToolUnarchiveResult
@@ -3300,6 +4172,8 @@ export class SessionTools {
         outcome = res.value
       } catch (error) {
         mapHostError(error)
+      } finally {
+        if (remoteUnarchiveSlot) this.releaseChildSlot(remoteUnarchiveSlot)
       }
       const message = outcome.unarchived
         ? `Unarchived session ${resolvedTargetId} on "${remoteHost.name}".`
@@ -3322,27 +4196,20 @@ export class SessionTools {
         unarchived: false,
       })
     }
-    const unarchivedLimit = this.deps.limits().unarchived
-    if (unarchivedLimit !== null && session.startedBy !== null && session.origin !== 'subagent') {
+    let localUnarchiveSlot: ChildSlotReservation | null = null
+    if (session.startedBy !== null && session.origin !== 'subagent') {
       const starterId = session.startedBy
-      const localStarted = this.localStartedChildren(starterId)
-      const unarchivedCount = localStarted.filter((item) => !item.archived).length
-      if (unarchivedCount >= unarchivedLimit) {
-        throw await this.unarchivedLimitError(
-          localStarted,
-          {
-            kind: 'unarchived',
-            limit: unarchivedLimit,
-            count: unarchivedCount,
-          },
-          { action: 'unarchive', ownerIsSelf: starterId === ownerId, parentId: starterId },
-        )
-      }
+      localUnarchiveSlot = await this.reserveUnarchiveSlot(starterId, {
+        ownerIsSelf: starterId === ownerId,
+        parentId: starterId,
+      })
     }
     try {
       await this.deps.unarchive(session.id)
     } catch (error) {
       mapHostError(error)
+    } finally {
+      if (localUnarchiveSlot) this.releaseChildSlot(localUnarchiveSlot)
     }
     const updated = this.deps.info(session.id) ?? session
     return result(`Unarchived "${titleOf(updated)}" (id: ${updated.id}).`, {
@@ -3363,7 +4230,7 @@ export class SessionTools {
     ) {
       throw notAllowed('A session started by another session cannot mark sessions as read.')
     }
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     const botId = this.callerBot(caller)
     if (remoteHost && remoteHost.hostId) {
       let targetId = await this.resolveRemoteExternalTarget(
@@ -3445,7 +4312,7 @@ export class SessionTools {
       )
     }
     const visibility = visibilityArg(o, true)!
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     if (remoteHost && remoteHost.hostId) {
       const rawTargetId = id(o, true)!
       const { session } = await this.inspectForBot(remoteHost, rawTargetId, caller)
@@ -3526,6 +4393,7 @@ export class SessionTools {
     const retryOf = retryOfArg(o)
     const after = afterArg(o)
     const visibility = visibilityArg(o)
+    const replaces = replacesArg(o)
 
     const callerInfo = external ? null : this.deps.info(caller.sessionId)
     if (!external && !callerInfo) throw notFound(caller.sessionId)
@@ -3542,8 +4410,10 @@ export class SessionTools {
       callerInfo?.origin === 'bot_main' && this.deps.botDispatch && this.deps.botIdOfSession
         ? this.deps.botIdOfSession(caller.sessionId)
         : null
+    const isBotRoutineFolder =
+      callerInfo?.origin === 'routine' && callerInfo.routineAllowSubsessions === true
     const botFolderId =
-      callerInfo?.origin === 'bot_work' &&
+      (callerInfo?.origin === 'bot_work' || isBotRoutineFolder) &&
       this.deps.botDispatch &&
       this.deps.botIdOfSession &&
       this.deps.botFolderWork?.(caller.sessionId) === true
@@ -3552,12 +4422,16 @@ export class SessionTools {
     const remoteHost = await this.resolveRemoteHost(
       hostArg(o),
       botMainId === null && botFolderId === null,
+      caller,
     )
-    // Work in the Bot's own folder goes to a project through the same path as the main chat.
+    // Work in the Bot's own folder goes to a project through the same path as the main chat;
+    // a Bot workspace Routine always routes through botDispatch so Bot grants and limits apply.
     const hasExplicitProject = typeof projectParam === 'string' && projectParam.trim() !== ''
     const botDispatchId =
       botMainId ??
-      (botFolderId !== null && (remoteHost !== null || hasExplicitProject) ? botFolderId : null)
+      (botFolderId !== null && (isBotRoutineFolder || remoteHost !== null || hasExplicitProject)
+        ? botFolderId
+        : null)
 
     if (repositories && explicitWorktreeFalse) {
       throw new SessionToolError('invalid', 'repositories cannot be combined with worktree: false.')
@@ -3576,12 +4450,14 @@ export class SessionTools {
         effort: pick.effort ?? null,
         mode: rawWantedMode,
         serviceTier: pick.serviceTier,
+        ...(named !== undefined ? { roleRef: named } : {}),
         worktree: useWorktree,
         explicitWorktreeFalse,
         ...(repositories ? { repositories } : {}),
         ...(visibility ? { visibility } : {}),
         ...(retryOf ? { retryOf } : {}),
         ...(after ? { after } : {}),
+        ...(replaces ? { replaces } : {}),
       })
     }
     if (retryOf) {
@@ -3596,8 +4472,12 @@ export class SessionTools {
     const effectiveWorktree = useWorktree || repositories !== undefined
 
     // A started session may not start another, which rules out loops across hosts; a Bot work
-    // session may start only a local sub-session in its own project.
-    if (callerInfo?.origin === 'bot_work') {
+    // session (or Bot-bound Routine in a project) may start only a local sub-session in that project.
+    const isProjectBotRoutine =
+      callerInfo?.origin === 'routine' &&
+      this.deps.botIdOfSession?.(caller.sessionId) !== null &&
+      this.deps.botIdOfSession?.(caller.sessionId) !== undefined
+    if (callerInfo?.origin === 'bot_work' || isProjectBotRoutine) {
       if (remoteHost !== null || projectParam !== undefined) {
         throw new SessionToolError(
           'not_allowed',
@@ -3612,149 +4492,192 @@ export class SessionTools {
     }
 
     // Check optional working concurrency and unarchived child limits.
-    const localStarted = this.localStartedChildren(ownerId)
-    const candidates: StartCandidate[] = [
-      ...localStarted,
-      ...(this.deps.dispatcher?.remoteStartedCandidates(ownerId) ?? []),
-    ]
-    const limit = startLimit(ownerId, candidates, this.deps.limits())
-    if (limit) {
-      if (limit.kind === 'unarchived') {
-        throw await this.unarchivedLimitError(localStarted, limit)
+    // Idle owned children named in `replaces` will be archived right after the replacement starts,
+    // so exclude them from the pre-flight unarchived count only when they are actually eligible.
+    const replaceableLocalIds = new Set<string>()
+    if (replaces && replaces.length > 0) {
+      for (const targetId of replaces) {
+        const check = await this.checkOwnedIdleChildLocal(caller, ownerId, targetId)
+        if (check.ok) replaceableLocalIds.add(check.session.id)
       }
-      throw limitError(limit)
     }
+    const startSlot = await this.reserveStartSlot(ownerId, replaceableLocalIds)
 
     if (remoteHost && remoteHost.hostId) {
-      return this.startRemote(caller, callerInfo, remoteHost, {
-        projectParam,
-        prompt,
-        title: value,
-        askedAgent: asked,
-        pick,
-        rawWantedMode,
-        roleRef: named,
-        worktree: effectiveWorktree,
-        ...(repositories ? { repositories } : {}),
-        report: reported,
-      })
-    }
-
-    // Local start, in this project or another local one.
-    let targetProjectPath: string | null | undefined = undefined
-    if (projectParam !== undefined) {
-      if (projectParam === null) {
-        targetProjectPath = null
-      } else if (this.deps.dispatcher) {
-        try {
-          const targets = await this.deps.dispatcher.listTargets()
-          const local = targets[0]!
-          const resolved = this.deps.dispatcher.resolveProject(local, projectParam, caller.project)
-          targetProjectPath = resolved.path
-        } catch (error) {
-          mapHostError(error)
-        }
-      } else {
-        targetProjectPath = projectParam
-      }
-    } else if (external) {
-      if (caller.project !== '') {
-        targetProjectPath = caller.project
-      } else {
-        throw invalid(
-          'project is required when calling start_session from external MCP without a project ' +
-            'directory. Pass a registered project path or name from list_targets, or null for a ' +
-            'no-project scratch session.',
-        )
-      }
-    }
-
-    const role = named === undefined ? null : await this.deps.role(named)
-    if (named !== undefined && !role) {
-      throw new SessionToolError(
-        'not_found',
-        `No role ${named}. list_agents lists the roles you can name.`,
-      )
-    }
-
-    const set: string[] = []
-    const left: string[] = []
-    let agentId = asked
-    const wantedAgent = role?.suggests.agent
-    const suggested = wantedAgent === undefined ? null : this.startableAgent(wantedAgent)
-    if (asked === undefined && wantedAgent !== undefined) {
-      if (suggested) {
-        agentId = suggested.id
-        if (suggested.id !== callerInfo?.agentId) set.push(`the agent ${suggested.name}`)
-      } else {
-        left.push(`the agent ${wantedAgent}`)
-      }
-    }
-    if (agentId !== undefined && agentId !== callerInfo?.agentId) this.checkAgent(agentId)
-    let target = agentId ?? callerInfo?.agentId
-    if (!target) {
-      const configuredDefault = this.deps.defaultAgent?.()
-      const defaultUsable = configuredDefault ? this.startableAgent(configuredDefault) : null
-      const fallback =
-        defaultUsable ??
-        this.deps.agents().find((status) => toolAgentStatus(status) === 'ready') ??
-        this.deps.agents().find((status) => {
-          const state = toolAgentStatus(status)
-          return state !== null && state !== 'not_installed'
-        })
-      if (!fallback) {
-        throw new SessionToolError(
-          'not_allowed',
-          'No installed agent is available on this computer. Call list_agents to inspect agents.',
-        )
-      }
-      target = fallback.id
-      agentId = target
-    }
-    const resolvedWanted =
-      rawWantedMode === undefined ? undefined : await this.resolveWantedMode(target, rawWantedMode)
-    const wanted = resolvedWanted?.kind === 'ranked' ? resolvedWanted.mode : undefined
-    const carried = external ? {} : this.deps.carried(caller.sessionId, target)
-    const fits = role !== null && (wantedAgent === undefined || suggested?.id === target)
-    const wished = fits ? await this.wishedPick(target, role.suggests, pick) : null
-    let options: Record<string, string | boolean>
-    if (wished && (wished.pick.model !== pick.model || wished.pick.effort !== pick.effort)) {
       try {
-        options = await this.picked(target, carried, wished.pick)
-        set.push(...wished.set)
-      } catch (error) {
-        if (!(error instanceof SessionToolError)) throw error
-        left.push(...wished.set)
-        options = await this.pickedOrCarried(target, carried, pick)
+        return await this.startRemote(caller, callerInfo, remoteHost, {
+          projectParam,
+          prompt,
+          title: value,
+          askedAgent: asked,
+          pick,
+          rawWantedMode,
+          roleRef: named,
+          worktree: effectiveWorktree,
+          ...(repositories ? { repositories } : {}),
+          ...(replaces ? { replaces } : {}),
+          report: reported,
+          onStarted: () => this.releaseChildSlot(startSlot),
+        })
+      } finally {
+        this.releaseChildSlot(startSlot)
       }
-    } else {
-      options = await this.pickedOrCarried(target, carried, pick)
     }
-    if (resolvedWanted?.kind === 'unranked') {
-      options = { ...options, [resolvedWanted.optionId]: resolvedWanted.value }
-    }
-    left.push(...(wished?.left ?? []))
 
+    let role: KettuRole | null
+    let set: string[]
+    let left: string[]
+    let target: AgentId
+    let wanted: string | undefined
     let started: string
     try {
-      started = await this.deps.start(ownerId, {
-        prompt,
-        ...(value === undefined ? {} : { title: value }),
-        ...(agentId === undefined ? {} : { agentId }),
-        ...(wanted === undefined ? {} : { mode: wanted }),
-        ...(role ? { role: role.ref } : {}),
-        ...(targetProjectPath === undefined ? {} : { projectPath: targetProjectPath }),
-        ...(effectiveWorktree ? { worktree: true } : {}),
-        ...(repositories ? { repositories } : {}),
-        ...(caller.external ? { externalTitle: caller.external.label } : {}),
-        options,
-        report: reported,
-      })
-    } catch (error) {
-      if (error instanceof HostError && error.code === 'invalid_params') {
-        throw new SessionToolError('invalid', error.message)
+      // Local start, in this project or another local one.
+      let targetProjectPath: string | null | undefined = undefined
+      if (projectParam !== undefined) {
+        if (projectParam === null) {
+          targetProjectPath = null
+        } else if (this.deps.dispatcher) {
+          try {
+            const targets = await this.deps.dispatcher.listTargets()
+            const local = targets[0]!
+            const resolved = this.deps.dispatcher.resolveProject(
+              local,
+              projectParam,
+              caller.project,
+            )
+            targetProjectPath = resolved.path
+          } catch (error) {
+            mapHostError(error)
+          }
+        } else {
+          targetProjectPath = projectParam
+        }
+      } else if (external) {
+        if (caller.project !== '') {
+          targetProjectPath = caller.project
+        } else {
+          throw invalid(
+            'project is required when calling start_session from external MCP without a project ' +
+              'directory. Pass a registered project path or name from list_targets, or null for a ' +
+              'no-project scratch session.',
+          )
+        }
       }
-      throw error
+
+      role = named === undefined ? null : await this.deps.role(named)
+      if (named !== undefined && !role) {
+        throw new SessionToolError(
+          'not_found',
+          `No role ${named}. list_agents lists the roles you can name.`,
+        )
+      }
+
+      set = []
+      left = []
+      let agentId = asked
+      const wantedAgent = role?.suggests.agent
+      const suggested = wantedAgent === undefined ? null : this.startableAgent(wantedAgent)
+      if (asked === undefined && wantedAgent !== undefined) {
+        if (suggested) {
+          agentId = suggested.id
+          if (suggested.id !== callerInfo?.agentId) set.push(`the agent ${suggested.name}`)
+        } else {
+          left.push(`the agent ${wantedAgent}`)
+        }
+      }
+      if (agentId !== undefined && agentId !== callerInfo?.agentId) this.checkAgent(agentId)
+      const resolvedTarget = agentId ?? callerInfo?.agentId
+      if (!resolvedTarget) {
+        const configuredDefault = this.deps.defaultAgent?.()
+        const defaultUsable = configuredDefault ? this.startableAgent(configuredDefault) : null
+        const fallback =
+          defaultUsable ??
+          this.deps.agents().find((status) => toolAgentStatus(status) === 'ready') ??
+          this.deps.agents().find((status) => {
+            const state = toolAgentStatus(status)
+            return state !== null && state !== 'not_installed'
+          })
+        if (!fallback) {
+          throw new SessionToolError(
+            'not_allowed',
+            'No installed agent is available on this computer. Call list_agents to inspect agents.',
+          )
+        }
+        target = fallback.id
+        agentId = target
+      } else {
+        target = resolvedTarget
+      }
+      const resolvedWanted =
+        rawWantedMode === undefined
+          ? undefined
+          : await this.resolveWantedMode(
+              target,
+              rawWantedMode,
+              this.deps.starterRank(caller.sessionId),
+              this.scopeOf(caller, {
+                projectPath: targetProjectPath === undefined ? caller.project : targetProjectPath,
+              }),
+            )
+      wanted = resolvedWanted?.kind === 'ranked' ? resolvedWanted.mode : undefined
+      const carried = external ? {} : this.deps.carried(caller.sessionId, target)
+      const wished =
+        role !== null && (wantedAgent === undefined || suggested?.id === target)
+          ? await this.wishedPick(target, role.suggests, pick)
+          : null
+      let options: Record<string, string | boolean>
+      if (wished && (wished.pick.model !== pick.model || wished.pick.effort !== pick.effort)) {
+        try {
+          options = await this.picked(target, carried, wished.pick)
+          set.push(...wished.set)
+        } catch (error) {
+          if (!(error instanceof SessionToolError)) throw error
+          left.push(...wished.set)
+          options = await this.pickedOrCarried(target, carried, pick)
+        }
+      } else {
+        options = await this.pickedOrCarried(target, carried, pick)
+      }
+      if (resolvedWanted?.kind === 'unranked') {
+        options = { ...options, [resolvedWanted.optionId]: resolvedWanted.value }
+      }
+      left.push(...(wished?.left ?? []))
+
+      const localFailureKey = this.startFailureKey(ownerId, null, target)
+      const localAgentName =
+        this.deps.agents().find((status) => status.id === target)?.name ??
+        this.deps.agentLabel?.(target) ??
+        target
+      this.assertStartNotCoolingDown(localFailureKey, {
+        agentName: localAgentName,
+      })
+      try {
+        started = await this.deps.start(ownerId, {
+          prompt,
+          ...(value === undefined ? {} : { title: value }),
+          ...(agentId === undefined ? {} : { agentId }),
+          ...(wanted === undefined ? {} : { mode: wanted }),
+          ...(role ? { role: role.ref } : {}),
+          ...(targetProjectPath === undefined ? {} : { projectPath: targetProjectPath }),
+          ...(effectiveWorktree ? { worktree: true } : {}),
+          ...(repositories ? { repositories } : {}),
+          ...(caller.external ? { externalTitle: caller.external.label } : {}),
+          options,
+          report: reported,
+        })
+        this.noteStartSuccess(localFailureKey)
+      } catch (error) {
+        this.noteStartFailure(localFailureKey, error)
+        if (
+          error instanceof HostError &&
+          (error.code === 'invalid_params' || error.code === 'git_error')
+        ) {
+          throw new SessionToolError('invalid', error.message)
+        }
+        throw error
+      }
+    } finally {
+      this.releaseChildSlot(startSlot)
     }
     const session = this.deps.info(started)
     if (!session) throw notFound(started)
@@ -3762,10 +4685,12 @@ export class SessionTools {
     const choices = await this.deps.choices(started)
     const scope = this.scopeOf(caller, { projectPath: session.projectPath })
     const lowered = wanted !== undefined && current !== null && current.id !== wanted
-    const loweredNote = lowered ? await this.loweredText(caller, target, wanted, scope) : ''
+    const loweredNote =
+      lowered && wanted !== undefined ? await this.loweredText(caller, target, wanted, scope) : ''
     const held = this.deps.held(started)
+    const replaced = await this.archiveReplacedSubsessions(caller, ownerId, replaces, started, null)
     return result(
-      `Started "${titleOf(session)}" (id: ${session.id}, agent: ${session.agentId})${modeText(current)}${choicesText(choices)}.` +
+      `Started "${titleOf(session)}" (id: ${session.id}, agent: ${session.agentId})${modeText(current)}${choicesText(choices)}${worktreeText(session)}.` +
         (role && set.length > 0 ? ` The role ${role.title} set ${listed(set)}.` : '') +
         (role && left.length > 0
           ? ` The role ${role.title} suggested ${listed(left)}, which is not available here, ` +
@@ -3777,12 +4702,15 @@ export class SessionTools {
             'the user in that session, and no report comes until they send it.'
           : external
             ? ' Use get_session or read_session_history to check progress and read the reply.'
-            : ''),
+            : '') +
+        replaced.textNote,
       {
         ...infoOf(session, ownerId, undefined, current, choices),
         ...(lowered ? { mode_lowered: true } : {}),
         ...(held ? { held: true } : {}),
         ...(role ? { role: role.title } : {}),
+        ...(replaced.archived.length > 0 ? { archived_replaced: replaced.archived } : {}),
+        ...(replaced.skipped.length > 0 ? { skipped_replaced: replaced.skipped } : {}),
       },
     )
   }
@@ -3861,6 +4789,7 @@ export class SessionTools {
       effort: string | null
       mode?: string
       serviceTier?: string
+      roleRef?: string
       worktree: boolean
       explicitWorktreeFalse: boolean
       repositories?: string[]
@@ -3868,6 +4797,7 @@ export class SessionTools {
       fromFolderWork?: true
       retryOf?: string
       after?: string
+      replaces?: string[]
     },
   ): Promise<CallToolResult> {
     let targetHost: HostBridgeTarget
@@ -3948,6 +4878,123 @@ export class SessionTools {
     } else {
       projectPath = cleanParam
     }
+    let resolvedAgentId = params.agentId
+    let resolvedModel = params.model
+    let resolvedEffort = params.effort
+    let resolvedRoleRef: string | undefined
+    let resolvedRoleTitle: string | undefined
+    const roleSet: string[] = []
+    const roleLeft: string[] = []
+    if (params.roleRef !== undefined) {
+      if (targetHost.hostId === null) {
+        const role = await this.deps.role(params.roleRef)
+        if (!role) {
+          throw new SessionToolError(
+            'not_found',
+            `No role ${params.roleRef}. list_agents lists the roles you can name.`,
+          )
+        }
+        resolvedRoleRef = role.ref
+        resolvedRoleTitle = role.title
+        const wantedAgent = role.suggests.agent
+        const suggested =
+          wantedAgent === undefined || typeof this.deps.agents !== 'function'
+            ? null
+            : this.startableAgent(wantedAgent)
+        if (resolvedAgentId === undefined && wantedAgent !== undefined) {
+          if (suggested) {
+            resolvedAgentId = suggested.id
+            roleSet.push(`the agent ${suggested.name}`)
+          } else {
+            roleLeft.push(`the agent ${wantedAgent}`)
+          }
+        }
+        const effectiveTarget = resolvedAgentId ?? this.deps.info(caller.sessionId)?.agentId
+        const fits = wantedAgent === undefined || suggested?.id === effectiveTarget
+        if (fits && effectiveTarget && typeof this.deps.agentOptions === 'function') {
+          const wished = await this.wishedPick(effectiveTarget, role.suggests, {
+            model: resolvedModel ?? undefined,
+            effort: resolvedEffort ?? undefined,
+          })
+          resolvedModel = wished.pick.model ?? null
+          resolvedEffort = wished.pick.effort ?? null
+          roleSet.push(...wished.set)
+          roleLeft.push(...wished.left)
+        }
+      } else if (
+        targetHost.online &&
+        this.deps.dispatcher &&
+        typeof this.deps.dispatcher.listRemoteAgents === 'function'
+      ) {
+        let catalog: Awaited<ReturnType<SessionDispatcher['listRemoteAgents']>>
+        try {
+          catalog = await this.deps.dispatcher.listRemoteAgents(targetHost.hostId, resolvedAgentId)
+        } catch (error) {
+          mapHostError(error)
+        }
+        const remoteRole = catalog.roles?.find((entry) => entry.id === params.roleRef)
+        if (!remoteRole) {
+          throw new SessionToolError(
+            'not_found',
+            `No role ${params.roleRef} on "${targetHost.name}". list_agents(host: "${targetHost.hostId}") lists the roles you can name.`,
+          )
+        }
+        resolvedRoleRef = remoteRole.id
+        resolvedRoleTitle = remoteRole.name
+        const usable = catalog.agents.filter((entry) => entry.status !== 'not_installed')
+        const suggested =
+          remoteRole.agent === undefined
+            ? null
+            : (usable.find((entry) => entry.id === remoteRole.agent) ??
+              usable.find((entry) => harnessOf(entry.id) === remoteRole.agent) ??
+              null)
+        if (resolvedAgentId === undefined && remoteRole.agent !== undefined) {
+          if (suggested) {
+            resolvedAgentId = suggested.id
+            roleSet.push(`the agent ${suggested.name}`)
+          } else {
+            roleLeft.push(`the agent ${remoteRole.agent}`)
+          }
+        }
+        const targetEntry = resolvedAgentId
+          ? usable.find((entry) => entry.id === resolvedAgentId)
+          : undefined
+        const fits = remoteRole.agent === undefined || suggested?.id === targetEntry?.id
+        if (fits) {
+          let chosenModel: { id: string; name: string; efforts: string[] | null } | undefined
+          if (resolvedModel === null && remoteRole.model !== undefined) {
+            const wantedModel = remoteRole.model.toLowerCase()
+            chosenModel = targetEntry?.models?.find(
+              (m) =>
+                m.id === remoteRole.model ||
+                [m.id, m.name].some((v) => v.toLowerCase() === wantedModel),
+            )
+            if (chosenModel) {
+              resolvedModel = chosenModel.id
+              roleSet.push(`the model ${chosenModel.name}`)
+            } else if (!targetEntry?.models) {
+              resolvedModel = remoteRole.model
+              roleSet.push(`the model ${remoteRole.model}`)
+            } else {
+              roleLeft.push(`the model ${remoteRole.model}`)
+            }
+          }
+          if (resolvedEffort === null && remoteRole.effort !== undefined) {
+            const knownEfforts = chosenModel?.efforts ?? targetEntry?.efforts ?? null
+            const wantedEffort = remoteRole.effort.toLowerCase()
+            const matchedEffort = knownEfforts?.find((e) => e.toLowerCase() === wantedEffort)
+            if (knownEfforts && !matchedEffort) {
+              roleLeft.push(`the effort ${remoteRole.effort}`)
+            } else {
+              resolvedEffort = matchedEffort ?? remoteRole.effort
+              roleSet.push(`the effort ${resolvedEffort}`)
+            }
+          }
+        }
+      } else {
+        resolvedRoleRef = params.roleRef
+      }
+    }
     const dispatchTitle = params.title ?? params.prompt.replace(/\s+/g, ' ').trim().slice(0, 80)
     const outcome = await this.deps.botDispatch!({
       botId,
@@ -3956,11 +5003,12 @@ export class SessionTools {
       ...(dispatchWorkspace ? { workspace: true } : {}),
       title: dispatchTitle,
       prompt: params.prompt,
-      ...(params.agentId ? { agentId: params.agentId } : {}),
-      ...(params.model ? { model: params.model } : {}),
-      ...(params.effort ? { effort: params.effort } : {}),
+      ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedEffort ? { effort: resolvedEffort } : {}),
       ...(params.mode ? { mode: params.mode } : {}),
       ...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+      ...(resolvedRoleRef ? { role: resolvedRoleRef } : {}),
       worktree: dispatchWorkspace ? false : params.worktree,
       ...(params.repositories ? { repositories: params.repositories } : {}),
       ...(params.visibility ? { visibility: params.visibility } : {}),
@@ -3996,11 +5044,26 @@ export class SessionTools {
           : outcome.status === 'queued'
             ? `Concurrency limit reached. Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${targetPlace}.`
             : `Started "${dispatchTitle}" (id: ${sessionId}, request: ${outcome.requestId}) on "${outcome.targetHostName}" / ${targetPlace}. Kettu will report back when it finishes.`
-    return result(`${baseMessage}${worktreeNote}`, {
+    const replaced = await this.archiveReplacedSubsessions(
+      caller,
+      this.ownerId(caller),
+      params.replaces,
+      outcome.sessionId,
+      params.remoteHost,
+    )
+    const roleNote =
+      (resolvedRoleTitle && roleSet.length > 0
+        ? ` The role ${resolvedRoleTitle} set ${listed(roleSet)}.`
+        : '') +
+      (resolvedRoleTitle && roleLeft.length > 0
+        ? ` The role ${resolvedRoleTitle} suggested ${listed(roleLeft)}, which is not available here, ` +
+          'so the usual values apply.'
+        : '')
+    return result(`${baseMessage}${roleNote}${worktreeNote}${replaced.textNote}`, {
       id: sessionId,
       request_id: outcome.requestId,
       title: dispatchTitle,
-      agent: params.agentId ?? 'auto',
+      agent: resolvedAgentId ?? 'auto',
       status: isPending ? 'starting' : 'running',
       updated_at: nowIso,
       parent_id: null,
@@ -4010,7 +5073,10 @@ export class SessionTools {
       host_id: targetHost.hostId,
       host_name: outcome.targetHostName,
       project: outcome.projectPath ?? projectPath,
+      ...(resolvedRoleTitle ? { role: resolvedRoleTitle } : {}),
       ...(worktreeForced ? { worktree_forced: true } : {}),
+      ...(replaced.archived.length > 0 ? { archived_replaced: replaced.archived } : {}),
+      ...(replaced.skipped.length > 0 ? { skipped_replaced: replaced.skipped } : {}),
     })
   }
 
@@ -4029,7 +5095,9 @@ export class SessionTools {
       roleRef?: string
       worktree: boolean
       repositories?: string[]
+      replaces?: string[]
       report: boolean
+      onStarted?: () => void
     },
   ): Promise<CallToolResult> {
     const ownerId = this.ownerId(caller)
@@ -4039,14 +5107,14 @@ export class SessionTools {
     try {
       resolvedProject = dispatcher.resolveProject(remoteHost, params.projectParam, null)
     } catch (error) {
-      mapHostError(error)
+      mapHostError(error, { host: remoteHost })
     }
 
     let catalog: Awaited<ReturnType<SessionDispatcher['listRemoteAgents']>>
     try {
       catalog = await dispatcher.listRemoteAgents(remoteHost.hostId!, params.askedAgent)
     } catch (error) {
-      mapHostError(error)
+      mapHostError(error, { host: remoteHost })
     }
     const usable = catalog.agents.filter((a) => a.status !== 'not_installed')
     let chosenAgent: RemoteAgentCatalogEntry | undefined
@@ -4085,40 +5153,25 @@ export class SessionTools {
     }
 
     const targetHarness = harnessOf(chosenAgent.id)
-    const options: Record<string, string | boolean> = {}
-    if (params.pick.model) options.model = params.pick.model
-    if (params.pick.effort) options.thought_level = params.pick.effort
-    if (params.pick.serviceTier) {
-      if (chosenAgent.serviceTiers && chosenAgent.serviceTiers.length > 0) {
-        const matched = matchServiceTier(chosenAgent.serviceTiers, params.pick.serviceTier)
-        if (!matched) {
-          const labels = chosenAgent.serviceTiers.map((t) =>
-            t.name !== t.id ? `${t.id} (${t.name})` : t.id,
-          )
-          throw invalid(
-            `${chosenAgent.name} on "${remoteHost.name}" has no service_tier ${params.pick.serviceTier}. Its service_tiers: ${labels.join(', ')}.`,
-          )
-        }
-        const optId = chosenAgent.serviceTierOptionId ?? 'service_tier'
-        options[optId] =
-          chosenAgent.serviceTierOptionType === 'boolean' ? matched.id !== 'standard' : matched.id
-      } else {
-        options.service_tier = params.pick.serviceTier
-      }
-    }
+    const picked = remotePickedValues(chosenAgent, params.pick, remoteHost.name)
+    if ('error' in picked) throw invalid(picked.error)
+    const options: Record<string, string | boolean> = { ...picked.options }
 
     // Permission mode: honor explicit mode within caller ceiling and target capabilities;
     // when omitted, inherit the caller's effective permission tier (including Full access).
     let resolvedMode: ToolMode | null = null
     const scope = this.scopeOf(caller, { hostId: remoteHost.hostId })
     const starter = this.deps.starterRank(caller.sessionId)
+    const rankedTarget = this.isRankedTarget(targetHarness, chosenAgent)
     const allowRemoteFull = scope === 'same-scope' && chosenAgent.offersFullAccess
     const remoteCeiling: ModeRank =
       scope === 'same-scope'
         ? (starter ?? FULL_ACCESS_RANK)
-        : (Math.min(starter ?? 3, 3) as ModeRank)
+        : (Math.min(starter ?? STARTED_MAX, STARTED_MAX) as ModeRank)
+    const unrankedCap = unrankedCeiling(starter, scope)
+    let remotePermissionMode: WorkflowPermissionMode | undefined
     if (params.rawWantedMode !== undefined) {
-      if (!this.isRankedTarget(targetHarness, chosenAgent)) {
+      if (!rankedTarget) {
         const unrankedModes = chosenAgent.modes ?? []
         if (unrankedModes.length === 0) {
           throw new SessionToolError(
@@ -4137,8 +5190,17 @@ export class SessionTools {
             `${chosenAgent.name} on "${remoteHost.name}" has no mode ${params.rawWantedMode}.`,
           )
         }
+        if (!unrankedModeAllowed(matched.id, unrankedCap)) {
+          throw new SessionToolError(
+            'not_allowed',
+            `${chosenAgent.name} on "${remoteHost.name}" mode ${matched.id} exceeds your session's permission ceiling.`,
+          )
+        }
         options.mode = matched.id
         resolvedMode = { id: matched.id, name: matched.name }
+        remotePermissionMode = isSafeUnrankedMode(matched.id)
+          ? 'ask'
+          : workflowPermissionForRank(unrankedCap)
       } else {
         const normalized = normalizeModeAlias(targetHarness, params.rawWantedMode)
         if (!startableModes(targetHarness, FULL_ACCESS_RANK).includes(normalized)) {
@@ -4159,14 +5221,26 @@ export class SessionTools {
             ).at(-1) ?? normalized)
         options.mode = effective
         resolvedMode = { id: effective, name: modeLabel(targetHarness, effective).name }
+        remotePermissionMode = workflowPermissionForRank(modeRank(targetHarness, effective) ?? 1)
       }
-    } else if (this.isRankedTarget(targetHarness, chosenAgent) && starter !== null) {
+    } else if (rankedTarget && starter !== null) {
       const inherited = inheritedMode(targetHarness, remoteCeiling, {
         allowFullAccess: allowRemoteFull,
       })
       options.mode = inherited
       resolvedMode = { id: inherited, name: modeLabel(targetHarness, inherited).name }
+      remotePermissionMode = workflowPermissionForRank(modeRank(targetHarness, inherited) ?? 1)
+    } else if (!rankedTarget) {
+      if (starter !== null || harnessOf(chosenAgent.id) === 'pi') {
+        remotePermissionMode = workflowPermissionForRank(unrankedCap)
+      }
     }
+
+    const remoteFailureKey = this.startFailureKey(ownerId, remoteHost.hostId!, chosenAgent.id)
+    this.assertStartNotCoolingDown(remoteFailureKey, {
+      agentName: chosenAgent.name,
+      host: remoteHost,
+    })
 
     let created: SessionSummary
     try {
@@ -4180,14 +5254,18 @@ export class SessionTools {
         prompt: params.prompt,
         ...(params.title ? { title: params.title } : {}),
         ...(Object.keys(options).length > 0 ? { options } : {}),
+        ...(remotePermissionMode ? { permissionMode: remotePermissionMode } : {}),
         ...(params.roleRef ? { role: params.roleRef } : {}),
         worktree: params.worktree,
         ...(params.repositories ? { repositories: params.repositories } : {}),
         report: params.report,
       })
+      this.noteStartSuccess(remoteFailureKey)
       created = started.summary
+      params.onStarted?.()
     } catch (error) {
-      mapHostError(error)
+      this.noteStartFailure(remoteFailureKey, error)
+      mapHostError(error, { host: remoteHost })
     }
 
     const session = summaryToToolSession(created, true, ownerId)
@@ -4201,17 +5279,27 @@ export class SessionTools {
             ? resolvedProject.name
             : basenameOf(created.projectPath)))
     const whereProject = effectiveProjectName ? ` / ${effectiveProjectName}` : ' (no project)'
+    const replaced = await this.archiveReplacedSubsessions(
+      caller,
+      ownerId,
+      params.replaces,
+      created.id,
+      remoteHost,
+    )
     const text =
       `Started "${titleOf(session)}" (id: ${session.id}, agent: ${session.agentId}) ` +
-      `on "${remoteHost.name}"${whereProject}${modeText(resolvedMode)}. ` +
+      `on "${remoteHost.name}"${whereProject}${modeText(resolvedMode)}${worktreeText(session)}. ` +
       (external
         ? 'Use get_session or read_session_history to check progress and read the reply.'
-        : 'Kettu will report back when its turn ends; do not poll in a loop.')
+        : 'Kettu will report back when its turn ends; do not poll in a loop.') +
+      replaced.textNote
     return result(text, {
       ...infoOf(session, ownerId, undefined, resolvedMode, undefined, {
         hostId: remoteHost.hostId,
         hostName: remoteHost.name,
       }),
+      ...(replaced.archived.length > 0 ? { archived_replaced: replaced.archived } : {}),
+      ...(replaced.skipped.length > 0 ? { skipped_replaced: replaced.skipped } : {}),
     })
   }
 
@@ -4289,7 +5377,7 @@ export class SessionTools {
       o.limit === undefined || o.limit === null
         ? HISTORY_DEFAULT
         : wholeNumber(o, 'limit', 1, HISTORY_LIMIT)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
 
     const botId = this.callerBot(caller)
     if (remoteHost && remoteHost.hostId) {
@@ -4382,7 +5470,7 @@ export class SessionTools {
     const value = text(o, 'text')
     const reported = external ? false : report(o)
     const urgent = now(o)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     const botId = this.callerBot(caller)
 
     if (remoteHost && remoteHost.hostId) {
@@ -4393,6 +5481,7 @@ export class SessionTools {
         'send messages to',
       )
       let bot: FromBot | undefined
+      let ownWorkBot: FromBot | undefined
       let remoteBotSession: ToolSession | null = null
       let remoteWantedLevel: BotGrantLevel = 'read'
       let remoteOrigin: ToolSessionOrigin | undefined
@@ -4417,7 +5506,14 @@ export class SessionTools {
           'send',
           remoteWantedLevel,
         )
-        if (level !== null) bot = this.fromBot(botId, level)
+        if (level !== null) {
+          bot = this.fromBot(botId, level)
+        } else if (session.origin === 'bot_work' && session.botId === botId) {
+          ownWorkBot = this.fromBot(
+            botId,
+            this.botLevelFor(caller, session, remoteHost) ?? 'commands',
+          )
+        }
       }
       const allowBotNow = Boolean(bot && ownerDirect && bot.level !== 'read')
       // 鉴权通过后、实际跨主机投递前，若目标可能是本机 Bot 派发的远端工作会话，显式重新武装任务状态。
@@ -4428,6 +5524,7 @@ export class SessionTools {
         const reportFlag =
           this.deps.botReportsWorkTo?.(remoteHost.hostId, sid, ownerId) === true ? false : reported
         const useNow = activeBot ? urgent && ownerDirect && activeBot.level !== 'read' : urgent
+        const attributedBot = activeBot ?? ownWorkBot
         try {
           return await this.deps.dispatcher!.sendRemoteFromTool({
             originSessionId: ownerId,
@@ -4436,7 +5533,8 @@ export class SessionTools {
             text: value,
             now: useNow,
             report: reportFlag,
-            ...(activeBot ? { bot: activeBot } : {}),
+            ...(attributedBot ? { bot: attributedBot } : {}),
+            ...(!activeBot && ownWorkBot ? { ownBotWork: true } : {}),
           })
         } catch (error) {
           await rearmed?.rollback().catch(() => {})
@@ -4513,18 +5611,31 @@ export class SessionTools {
       throw notAllowed('Use handoff_to_bot instead of sending directly to a Bot main conversation.')
     }
     if (session.origin === 'bot_work' && this.deps.handoffFollowUp) {
-      let followed: true | null
+      let delivery: ToolDelivery | null
       try {
-        followed = await this.deps.handoffFollowUp(caller.sessionId, session.id, value)
+        delivery = await this.deps.handoffFollowUp(caller.sessionId, session.id, value, urgent)
       } catch (error) {
         mapHostError(error)
       }
-      if (followed) {
-        return result(
-          `Passed on to "${titleOf(session)}" (id: ${session.id}) as a follow-up for the job you ` +
-            'handed over; its answer still comes back here as one report.',
-          { id: session.id },
-        )
+      if (delivery) {
+        const label = `"${titleOf(session)}" (id: ${session.id})`
+        const suffix =
+          'as a follow-up for the job you handed over; its answer still comes back here as one report.'
+        const message =
+          delivery.delivered === 'sent'
+            ? `Sent to ${label} ${suffix}`
+            : delivery.delivered === 'steered'
+              ? `Sent into the running turn of ${label} ${suffix}`
+              : delivery.delivered === 'interrupted'
+                ? `Stopped the running turn of ${label}; your message goes first in its next one ${suffix}`
+                : delivery.reason
+                  ? `Could not send it now (${delivery.reason}); queued for ${label} ${suffix}`
+                  : `Queued for ${label}; it goes when its turn ends, ${suffix}`
+        return result(message, {
+          id: session.id,
+          delivered: delivery.delivered,
+          ...(delivery.reason ? { reason: delivery.reason } : {}),
+        })
       }
     }
     if (botId) {
@@ -4614,6 +5725,10 @@ export class SessionTools {
       this.deps.botReportsWorkTo?.(null, session.id, ownerId) === true
         ? false
         : reported
+    const ownWorkBot =
+      botId && session.origin === 'bot_work' && session.botId === botId
+        ? this.fromBot(botId, this.botLevelFor(caller, session, null) ?? 'commands')
+        : undefined
     let delivery: ToolDelivery
     try {
       delivery = await this.deps.send(
@@ -4623,6 +5738,7 @@ export class SessionTools {
           sessionId: ownerId,
           title: caller.external ? caller.external.label : this.deps.name(caller.sessionId),
           ...(localReportFlag ? {} : { report: false }),
+          ...(ownWorkBot ? { bot: ownWorkBot } : {}),
         },
         urgent,
       )
@@ -4719,7 +5835,9 @@ export class SessionTools {
         : delivery.delivered === 'interrupted'
           ? `Stopped the running turn of ${label}; the Bot's message goes first in its next turn, ${at}.`
           : delivery.delivered === 'queued'
-            ? `Queued for the user's session ${label}; it starts a turn of its own once the session is idle, ${at}.`
+            ? reason
+              ? `Could not send it now (${reason}); queued for the user's session ${label}; it starts a turn of its own once the session is idle, ${at}.`
+              : `Queued for the user's session ${label}; it starts a turn of its own once the session is idle, ${at}.`
             : `Sent to the user's session ${label}; its turn runs ${at}.`
     return result(message, {
       id: targetId,
@@ -4732,7 +5850,7 @@ export class SessionTools {
   private async stop(caller: Caller, o: Args): Promise<CallToolResult> {
     const ownerId = this.ownerId(caller)
     const cascade = cascadeArg(o)
-    const remoteHost = await this.resolveRemoteHost(hostArg(o))
+    const remoteHost = await this.resolveRemoteHost(hostArg(o), true, caller)
     const botId = this.callerBot(caller)
     if (remoteHost && remoteHost.hostId) {
       let targetId = await this.resolveRemoteExternalTarget(

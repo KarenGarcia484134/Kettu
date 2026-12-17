@@ -21,6 +21,9 @@ const fake = vi.hoisted(() => {
     starting: null as Promise<void> | null,
     boots: [] as string[],
     shutdowns: [] as string[],
+    /** While set, a simulator shutdown waits before finishing. */
+    shuttingDown: null as Promise<void> | null,
+    onShutdownStarted: null as ((udid: string) => void) | null,
     /** The user boots the simulator between the host's listing and its own boot. */
     bootedMeanwhile: false,
     /** While set, a boot does not finish; `inBoot` counts the boots waiting on it. */
@@ -41,7 +44,15 @@ const fake = vi.hoisted(() => {
       message: string
     } | null,
     /** Number of periodic/on-demand discovery list refreshes executed. */
+    findToolsCalls: 0,
+    findToolsPending: null as Promise<void> | null,
+    findToolsError: null as Error | null,
     listCalls: 0,
+    physicalIosCalls: 0,
+    androidCalls: 0,
+    simulatorsError: null as Error | null,
+    physicalIosError: null as Error | null,
+    androidError: null as Error | null,
     env: {} as Record<string, string>,
     /** The AVD each running emulator was started from. */
     avds: new Map<string, string>(),
@@ -84,18 +95,31 @@ const fake = vi.hoisted(() => {
 })
 
 vi.mock('./discovery', () => ({
-  findTools: async () => ({
-    xcrun: '/usr/bin/xcrun',
-    adb: '/sdk/adb',
-    emulator: '/sdk/emulator/emulator',
-  }),
+  findTools: async () => {
+    fake.findToolsCalls += 1
+    if (fake.findToolsPending) await fake.findToolsPending
+    if (fake.findToolsError) throw fake.findToolsError
+    return {
+      xcrun: '/usr/bin/xcrun',
+      adb: '/sdk/adb',
+      emulator: '/sdk/emulator/emulator',
+    }
+  },
   listSimulators: async () => {
     fake.listCalls += 1
+    if (fake.simulatorsError) throw fake.simulatorsError
     return fake.devices.filter((device) => device.kind === 'simulator')
   },
-  listPhysicalIos: async () =>
-    fake.devices.filter((device) => device.platform === 'ios' && device.kind === 'physical'),
-  listAndroid: async () => fake.devices.filter((device) => device.platform === 'android'),
+  listPhysicalIos: async () => {
+    fake.physicalIosCalls += 1
+    if (fake.physicalIosError) throw fake.physicalIosError
+    return fake.devices.filter((device) => device.platform === 'ios' && device.kind === 'physical')
+  },
+  listAndroid: async () => {
+    fake.androidCalls += 1
+    if (fake.androidError) throw fake.androidError
+    return fake.devices.filter((device) => device.platform === 'android')
+  },
   run: async (_file: string, args: string[]) => {
     if (args[2] === 'emu' && args[3] === 'kill') {
       fake.shutdowns.push(args[1]!)
@@ -123,6 +147,8 @@ vi.mock('./ios-simulator', () => ({
     if (fake.bootFails) throw new Error('Command failed: simctl bootstatus')
   },
   shutdownSimulator: async (_xcrun: string, udid: string) => {
+    fake.onShutdownStarted?.(udid)
+    if (fake.shuttingDown) await fake.shuttingDown
     const device = fake.devices.find((found) => found.target === udid)
     if (device) device.state = 'shutdown'
     fake.shutdowns.push(udid)
@@ -369,13 +395,23 @@ beforeEach(async () => {
   fake.starting = null
   fake.boots = []
   fake.shutdowns = []
+  fake.shuttingDown = null
+  fake.onShutdownStarted = null
   fake.bootedMeanwhile = false
   fake.booting = null
   fake.inBoot = 0
   fake.bootFails = false
   fake.physicalProbeResult = { ok: true }
   fake.physicalActionError = null
+  fake.findToolsCalls = 0
+  fake.findToolsPending = null
+  fake.findToolsError = null
   fake.listCalls = 0
+  fake.physicalIosCalls = 0
+  fake.androidCalls = 0
+  fake.simulatorsError = null
+  fake.physicalIosError = null
+  fake.androidError = null
   fake.env = {}
 })
 
@@ -1275,6 +1311,152 @@ describe('DeviceManager agent-device cleanup hooks', () => {
     await devices.dispose()
     expect(disposed).toBe(1)
   })
+
+  it('does not shut down a simulator reopened by another session during close teardown (#6158)', async () => {
+    let releaseClose!: () => void
+    let closeEntered!: () => void
+    const closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve
+    })
+    const entered = new Promise<void>((resolve) => {
+      closeEntered = resolve
+    })
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => fake.env,
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      closeAgentDevice: async (sessionId) => {
+        if (sessionId === 'A') {
+          closeEntered()
+          await closeGate
+        }
+      },
+      log: () => {},
+    })
+    managers.push(devices)
+
+    // Case 1: explicit shutdown=true on an already-booted simulator.
+    await devices.open(USERS_SIMULATOR.id, 'A')
+    const closingA = devices.close(USERS_SIMULATOR.id, 'A', true)
+    await entered
+
+    const openedB = await devices.open(USERS_SIMULATOR.id, 'B')
+    expect(openedB.state).toBe('booted')
+    expect(devices.holder(USERS_SIMULATOR.id)).toBe('B')
+
+    releaseClose()
+    await closingA
+    expect(fake.shutdowns).toEqual([])
+    expect(devices.holder(USERS_SIMULATOR.id)).toBe('B')
+    expect(devices.info(USERS_SIMULATOR.id)?.state).toBe('booted')
+  })
+
+  it('preserves host-booted ownership when another session reopens during close or endSessions (#6158)', async () => {
+    let releaseClose!: () => void
+    let closeEntered!: () => void
+    const closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve
+    })
+    const entered = new Promise<void>((resolve) => {
+      closeEntered = resolve
+    })
+    let releaseEnd!: () => void
+    let endEntered!: () => void
+    const endGate = new Promise<void>((resolve) => {
+      releaseEnd = resolve
+    })
+    const endStarted = new Promise<void>((resolve) => {
+      endEntered = resolve
+    })
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => fake.env,
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      closeAgentDevice: async (sessionId) => {
+        if (sessionId === 'A') {
+          closeEntered()
+          await closeGate
+        }
+      },
+      endAgentSessions: async (sessionIds) => {
+        if (sessionIds.includes('B')) {
+          endEntered()
+          await endGate
+        }
+      },
+      log: () => {},
+    })
+    managers.push(devices)
+
+    // Host boots SIMULATOR for session A.
+    await devices.open(SIMULATOR.id, 'A')
+    expect(fake.boots).toEqual([SIMULATOR.target])
+
+    // Session A starts closing (shutdown=false, host-booted); session B reopens mid-teardown.
+    const closingA = devices.close(SIMULATOR.id, 'A', false)
+    await entered
+    const openedB = await devices.open(SIMULATOR.id, 'B')
+    expect(openedB.state).toBe('booted')
+    expect(openedB.bootedByHost).toBe(true)
+    releaseClose()
+    await closingA
+    expect(fake.shutdowns).toEqual([])
+    expect(devices.holder(SIMULATOR.id)).toBe('B')
+    expect(devices.info(SIMULATOR.id)?.state).toBe('booted')
+
+    // Session B ends via endSessions while session C reopens mid-teardown.
+    const endingB = devices.endSessions(['B'])
+    await endStarted
+    const openedC = await devices.open(SIMULATOR.id, 'C')
+    expect(openedC.state).toBe('booted')
+    expect(openedC.bootedByHost).toBe(true)
+    releaseEnd()
+    await endingB
+    expect(fake.shutdowns).toEqual([])
+    expect(devices.holder(SIMULATOR.id)).toBe('C')
+    expect(devices.info(SIMULATOR.id)?.state).toBe('booted')
+
+    // Sequential close by final holder C shuts the host-booted simulator down cleanly.
+    await devices.close(SIMULATOR.id, 'C', false)
+    expect(fake.shutdowns).toEqual([SIMULATOR.target])
+    expect(devices.holder(SIMULATOR.id)).toBeNull()
+    expect(devices.info(SIMULATOR.id)?.state).toBe('shutdown')
+  })
+
+  it('waits for an in-flight simulator shutdown before a new session reopens and boots it (#6158)', async () => {
+    let releaseShutdown!: () => void
+    let shutdownStarted!: () => void
+    fake.shuttingDown = new Promise<void>((resolve) => {
+      releaseShutdown = resolve
+    })
+    const started = new Promise<void>((resolve) => {
+      shutdownStarted = resolve
+    })
+    fake.onShutdownStarted = () => shutdownStarted()
+
+    const devices = manager()
+    await devices.open(SIMULATOR.id, 'A')
+    expect(fake.boots).toEqual([SIMULATOR.target])
+
+    // Start A's close and pause once shutdownSimulator is already executing.
+    const closingA = devices.close(SIMULATOR.id, 'A', true)
+    await started
+
+    // B opens while shutdownSimulator is still running: must wait for power-off then reboot.
+    const openingB = devices.open(SIMULATOR.id, 'B')
+    releaseShutdown()
+    fake.shuttingDown = null
+
+    const [openedB] = await Promise.all([openingB, closingA])
+    expect(fake.shutdowns).toEqual([SIMULATOR.target])
+    expect(fake.boots).toEqual([SIMULATOR.target, SIMULATOR.target])
+    expect(openedB.state).toBe('booted')
+    expect(devices.holder(SIMULATOR.id)).toBe('B')
+  })
 })
 
 describe('device list polling with remote capabilities', () => {
@@ -1385,5 +1567,173 @@ describe('device list polling with remote capabilities', () => {
 
     local.close()
     remote.close()
+  })
+})
+
+describe('DeviceManager per-provider failure backoff and log deduplication (#6523)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('applies exponential backoff and log deduplication to failing providers without starving healthy ones', async () => {
+    vi.useFakeTimers()
+    const logs: string[] = []
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: (message) => logs.push(message),
+    })
+    managers.push(devices)
+
+    fake.simulatorsError = new Error('CoreSimulatorService unavailable')
+    devices.setPolling(true)
+
+    // Tick 1 at t=5s: simulators fails (failure #1 -> 10s backoff, nextAttemptAt = 15s), logs once.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(1)
+    expect(fake.androidCalls).toBe(1)
+    expect(fake.physicalIosCalls).toBe(1)
+    expect(logs).toEqual(['Cannot list simulators: Error: CoreSimulatorService unavailable'])
+
+    // Tick 2 at t=10s: simulators is skipped due to backoff, while android & physicalIos keep polling.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(1)
+    expect(fake.androidCalls).toBe(2)
+    expect(fake.physicalIosCalls).toBe(2)
+    expect(logs).toHaveLength(1)
+
+    // Tick 3 at t=15s: simulators retries (failure #2 -> 20s backoff, nextAttemptAt = 35s), identical error deduplicated.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(2)
+    expect(fake.androidCalls).toBe(3)
+    expect(logs).toHaveLength(1)
+
+    // Ticks at t=20s, 25s, 30s: simulators remains backed off.
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(fake.listCalls).toBe(2)
+    expect(fake.androidCalls).toBe(6)
+
+    // Tick at t=35s: simulators retries with a DIFFERENT error -> logged once, failure #3 -> 40s backoff (nextAttemptAt = 75s).
+    fake.simulatorsError = new Error('Xcode license agreement required')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(3)
+    expect(logs).toEqual([
+      'Cannot list simulators: Error: CoreSimulatorService unavailable',
+      'Cannot list simulators: Error: Xcode license agreement required',
+    ])
+
+    // Recovery at t=75s: simulators succeeds -> logs recovery and resets backoff to normal 5s polling.
+    fake.simulatorsError = null
+    await vi.advanceTimersByTimeAsync(40_000)
+    expect(fake.listCalls).toBe(4)
+    expect(logs.at(-1)).toBe('Listed simulators again after 3 failures')
+
+    // Next 5s tick polls simulators normally again.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(5)
+
+    // A later failure after recovery logs once again (dedup state was reset).
+    fake.simulatorsError = new Error('Xcode license agreement required')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(6)
+    expect(logs.at(-1)).toBe('Cannot list simulators: Error: Xcode license agreement required')
+  })
+
+  it('bypasses active backoff on explicit list() refresh and resets backoff upon recovery', async () => {
+    vi.useFakeTimers()
+    const logs: string[] = []
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: (message) => logs.push(message),
+    })
+    managers.push(devices)
+
+    fake.simulatorsError = new Error('CoreSimulatorService unavailable')
+    devices.setPolling(true)
+
+    // First poll fails -> enters 10s backoff.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(1)
+
+    // Service recovers and user triggers explicit list() before backoff expires.
+    fake.simulatorsError = null
+    const listed = await devices.list()
+    expect(fake.listCalls).toBe(2)
+    expect(listed.some((device) => device.kind === 'simulator')).toBe(true)
+    expect(logs.at(-1)).toBe('Listed simulators again after 1 failure')
+
+    // Subsequent 5s poll runs without backoff.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.listCalls).toBe(3)
+  })
+})
+
+describe('DeviceManager concurrent tool discovery coalescing (#6566)', () => {
+  it('coalesces parallel cold-start loadTools() calls into a single findTools() probe and retries after failure', async () => {
+    const envCalls: number[] = []
+    const devices = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => {
+        envCalls.push(1)
+        return {}
+      },
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: () => {},
+    })
+    managers.push(devices)
+
+    let releaseProbe!: () => void
+    fake.findToolsPending = new Promise<void>((resolve) => {
+      releaseProbe = resolve
+    })
+
+    // Cold startup triggers environment(), list(), and toolPaths() concurrently.
+    const pending = Promise.all([devices.environment(), devices.list(), devices.toolPaths()])
+    await vi.waitFor(() => expect(fake.findToolsCalls).toBe(1))
+    releaseProbe()
+
+    const [envInfo, listed, tools] = await pending
+    expect(fake.findToolsCalls).toBe(1)
+    expect(envInfo.ios).toBe(true)
+    expect(listed.length).toBeGreaterThan(0)
+    expect(tools.xcrun).toBe('/usr/bin/xcrun')
+
+    // Subsequent calls reuse the cached tools without invoking findTools() again.
+    await devices.environment()
+    await devices.toolPaths()
+    expect(fake.findToolsCalls).toBe(1)
+
+    // Failure during cold probe must clear the in-flight promise without caching so retries succeed.
+    const retryManager = new DeviceManager({
+      platform: 'darwin',
+      dataDir,
+      env: async () => ({}),
+      resourcesPath: null,
+      emit: (port, event) => events.push({ port, event }),
+      log: () => {},
+    })
+    managers.push(retryManager)
+
+    fake.findToolsCalls = 0
+    fake.findToolsPending = null
+    fake.findToolsError = new Error('transient env failure')
+    await expect(
+      Promise.all([retryManager.environment(), retryManager.toolPaths()]),
+    ).rejects.toThrow('transient env failure')
+    expect(fake.findToolsCalls).toBe(1)
+
+    fake.findToolsError = null
+    const recovered = await retryManager.toolPaths()
+    expect(fake.findToolsCalls).toBe(2)
+    expect(recovered.xcrun).toBe('/usr/bin/xcrun')
   })
 })

@@ -23,9 +23,11 @@ import {
   botWorktreeForLevel,
   grantLevelOfScope,
   grantLevelOfWorkflowPermission,
+  scopeOfLevel,
 } from '@shared/bot-grants'
+import { isReadOnlyModeValue } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
-import { isPortError } from '@shared/port-rpc'
+import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import { SESSION_SCOPE_FEATURE } from '@shared/remote/protocol'
@@ -33,6 +35,68 @@ import type { SessionSnapshot } from '@shared/thread'
 
 export type BotDispatchRemoteCall = Extract<BotRemoteCall, { kind: 'dispatch_session' }>
 export type BotCheckFolderRemoteCall = Extract<BotRemoteCall, { kind: 'check_folder' }>
+
+/**
+ * Per-host probe timeout for remote target discovery (well under the 10s bridge timeout) so one
+ * hung or reconnecting peer degrades only itself without dropping healthy paired hosts.
+ */
+export const REMOTE_HOST_DISCOVERY_TIMEOUT_MS = 3_500
+
+function settleWithinTimeout<T extends readonly unknown[]>(
+  tasks: { [K in keyof T]: () => Promise<T[K]> },
+  timeoutMs: number,
+): Promise<{ [K in keyof T]: PromiseSettledResult<T[K]> }> {
+  const count = tasks.length
+  if (count === 0) {
+    return Promise.resolve([] as unknown as { [K in keyof T]: PromiseSettledResult<T[K]> })
+  }
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : REMOTE_HOST_DISCOVERY_TIMEOUT_MS
+  return new Promise((resolve) => {
+    const timeoutError = new Error(`Remote host discovery timed out after ${effectiveTimeoutMs} ms`)
+    const results: PromiseSettledResult<unknown>[] = Array.from({ length: count }, () => ({
+      status: 'rejected' as const,
+      reason: timeoutError,
+    }))
+    let remaining = count
+    let finished = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      resolve(results as { [K in keyof T]: PromiseSettledResult<T[K]> })
+    }
+    timer = setTimeout(finish, effectiveTimeoutMs)
+    timer.unref?.()
+
+    for (let i = 0; i < count; i++) {
+      let promise: Promise<unknown>
+      try {
+        promise = Promise.resolve(tasks[i]!())
+      } catch (error) {
+        promise = Promise.reject(error)
+      }
+      promise.then(
+        (value) => {
+          if (finished) return
+          results[i] = { status: 'fulfilled', value }
+          remaining -= 1
+          if (remaining === 0) finish()
+        },
+        (reason: unknown) => {
+          if (finished) return
+          results[i] = { status: 'rejected', reason }
+          remaining -= 1
+          if (remaining === 0) finish()
+        },
+      )
+    }
+  })
+}
 
 /**
  * Builds live `BotHostTarget` snapshots for paired remote hosts. `load.workingSessions` uses
@@ -43,8 +107,15 @@ export async function listRemoteBotTargets(params: {
   hosts: readonly HostStatus[]
   openHostIds: ReadonlySet<string>
   callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+  /** Per-host timeout (ms) for discovery probes; defaults to `REMOTE_HOST_DISCOVERY_TIMEOUT_MS`. */
+  perHostTimeoutMs?: number
 }): Promise<BotHostTarget[]> {
-  const { hosts, openHostIds, callHost } = params
+  const {
+    hosts,
+    openHostIds,
+    callHost,
+    perHostTimeoutMs = REMOTE_HOST_DISCOVERY_TIMEOUT_MS,
+  } = params
   const known = hosts.filter((h) => !h.removed)
   return Promise.all(
     known.map(async (h): Promise<BotHostTarget> => {
@@ -61,11 +132,30 @@ export async function listRemoteBotTargets(params: {
           load: null,
         }
       }
-      const [projRes, agentRes, sessRes] = await Promise.allSettled([
-        callHost(h.id, 'projects.list', undefined) as Promise<Project[]>,
-        callHost(h.id, 'agents.list', undefined) as Promise<AgentStatus[]>,
-        callHost(h.id, 'sessions.list', {}) as Promise<SessionSummary[]>,
-      ])
+      const [projRes, agentRes, sessRes] = await settleWithinTimeout(
+        [
+          () => callHost(h.id, 'projects.list', undefined) as Promise<Project[]>,
+          () => callHost(h.id, 'agents.list', undefined) as Promise<AgentStatus[]>,
+          () => callHost(h.id, 'sessions.list', {}) as Promise<SessionSummary[]>,
+        ] as const,
+        perHostTimeoutMs,
+      )
+      const anyProbeSucceeded =
+        projRes.status === 'fulfilled' ||
+        agentRes.status === 'fulfilled' ||
+        sessRes.status === 'fulfilled'
+      if (!anyProbeSucceeded) {
+        return {
+          hostId: h.id,
+          name: hostDisplayName(h),
+          platform: h.platform,
+          online: false,
+          self: false,
+          projects: [],
+          agents: [],
+          load: null,
+        }
+      }
       const projects =
         projRes.status === 'fulfilled' && Array.isArray(projRes.value)
           ? projRes.value.filter((p) => !p.missing).map((p) => ({ path: p.path, name: p.name }))
@@ -107,6 +197,25 @@ export function remoteHostSupportsSessionScope(host: HostStatus | undefined): bo
   )
 }
 
+function remoteDispatchResult(created: SessionSummary): {
+  sessionId: string
+  branch: string | null
+  worktree?: boolean
+} {
+  const wt = created.worktree
+  const worktree =
+    wt !== undefined
+      ? wt.path !== '' && wt.state !== 'gone' && wt.state !== 'removed'
+      : 'origin' in created
+        ? false
+        : undefined
+  return {
+    sessionId: created.id,
+    branch: created.branch,
+    ...(worktree !== undefined ? { worktree } : {}),
+  }
+}
+
 /**
  * Dispatches a Bot work session to an online remote host, forwarding `scope`, `bot`, and `title`.
  * Refuses the dispatch (fail-closed) if the Bot requires permission scope enforcement and the
@@ -120,8 +229,18 @@ export async function dispatchRemoteBotSession(params: {
   const { call, host, callHost } = params
   const hostLabel = host ? hostDisplayName(host) : call.hostId
 
-  const ownerTier = call.bot.sourceKind === 'main' ? (call.permissionMode ?? null) : null
-  const needsScopeGuard = ownerTier !== 'full-access' && isRestrictedBotScope(call.scope)
+  const explicitReadOnly =
+    (call.bot.sourceKind === 'main' || call.bot.sourceKind === 'handoff') &&
+    isReadOnlyModeValue(call.mode)
+  const ownerTier = explicitReadOnly
+    ? null
+    : call.bot.sourceKind === 'main'
+      ? (call.permissionMode ?? null)
+      : call.bot.sourceKind === 'handoff' && call.permissionMode === 'full-access'
+        ? 'full-access'
+        : null
+  const effectiveScope = explicitReadOnly ? scopeOfLevel('read') : call.scope
+  const needsScopeGuard = ownerTier !== 'full-access' && isRestrictedBotScope(effectiveScope)
   if (needsScopeGuard && !remoteHostSupportsSessionScope(host)) {
     return {
       ok: false,
@@ -135,10 +254,11 @@ export async function dispatchRemoteBotSession(params: {
   if (call.effort) options.thought_level = call.effort
   if (call.bot.sourceKind === 'main' && call.mode) options.mode = call.mode
   if (call.serviceTier) options.service_tier = call.serviceTier
-  const effectiveLevel =
-    ownerTier !== null
+  const effectiveLevel = explicitReadOnly
+    ? 'read'
+    : ownerTier !== null
       ? grantLevelOfWorkflowPermission(ownerTier)
-      : grantLevelOfScope(call.scope.level)
+      : grantLevelOfScope(effectiveScope.level)
   const useWorktree = botWorktreeForLevel(effectiveLevel, { extraFolder: call.extraFolder })
   const targetPlatform: Platform = host?.platform ?? 'linux'
   const resolvedRepositories =
@@ -151,35 +271,63 @@ export async function dispatchRemoteBotSession(params: {
         })()
       : undefined
 
+  const createPayload: Record<string, unknown> = {
+    agentId: call.agentId,
+    projectPath: call.projectPath,
+    prompt: [{ type: 'text', text: call.prompt }],
+    title: call.title,
+    scope: effectiveScope,
+    ...(ownerTier ? { permissionMode: ownerTier } : {}),
+    bot: call.bot,
+    // Hosts before it ignore it, and older hosts that reject `from` are retried without it below.
+    ...(call.from ? { from: call.from } : {}),
+    // Hosts before it ignore it, and their work just has no delivery card.
+    ...(useWorktree && call.context ? { botContext: call.context } : {}),
+    ...(call.extraFolder ? { registerProject: false } : {}),
+    ...(Object.keys(options).length > 0 ? { options } : {}),
+    ...(call.role ? { role: call.role } : {}),
+    ...(useWorktree
+      ? {
+          worktree: {
+            base: 'HEAD',
+            ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
+          },
+        }
+      : {}),
+  }
+
   try {
-    const created = (await callHost(call.hostId, 'sessions.create', {
-      agentId: call.agentId,
-      projectPath: call.projectPath,
-      prompt: [{ type: 'text', text: call.prompt }],
-      title: call.title,
-      scope: call.scope,
-      ...(ownerTier ? { permissionMode: ownerTier } : {}),
-      bot: call.bot,
-      // Hosts before it ignore it, and their work just has no delivery card.
-      ...(useWorktree && call.context ? { botContext: call.context } : {}),
-      ...(call.extraFolder ? { registerProject: false } : {}),
-      ...(Object.keys(options).length > 0 ? { options } : {}),
-      ...(useWorktree
-        ? {
-            worktree: {
-              base: 'HEAD',
-              ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
-            },
-          }
-        : {}),
-    })) as SessionSummary
-    return { ok: true, data: { sessionId: created.id, branch: created.branch } }
+    const created = (await callHost(
+      call.hostId,
+      'sessions.create',
+      createPayload,
+    )) as SessionSummary
+    return { ok: true, data: remoteDispatchResult(created) }
   } catch (error) {
+    if (
+      call.from &&
+      isPortError(error) &&
+      error.code === 'invalid_params' &&
+      /from|session origin/i.test(error.message)
+    ) {
+      try {
+        const retryPayload = { ...createPayload }
+        delete retryPayload.from
+        const created = (await callHost(
+          call.hostId,
+          'sessions.create',
+          retryPayload,
+        )) as SessionSummary
+        return { ok: true, data: remoteDispatchResult(created) }
+      } catch (retryError) {
+        return botRemoteErrorAnswer(retryError)
+      }
+    }
     if (
       isPortError(error) &&
       error.code === 'invalid_params' &&
       isRestrictedBotScope(call.scope) &&
-      !/worktree|repositor|工作树|仓库/i.test(error.message)
+      !/worktree|repositor|role|工作树|仓库|角色/i.test(error.message)
     ) {
       return {
         ok: false,
@@ -191,11 +339,9 @@ export async function dispatchRemoteBotSession(params: {
   }
 }
 
-/** 提取远端 RPC 异常的可读文本，兼容 Error 实例与纯对象 PortError。 */
+/** Extracts a readable message from an Error, plain PortError object, or structured error value. */
 function remoteErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (isPortError(error)) return error.message
-  return String(error)
+  return formatPortErrorMessage(error)
 }
 
 /** 判断远端异常是否代表目标主机离线、连接断开或不可达。 */
@@ -223,7 +369,7 @@ function isUnknownRemoteMethod(error: unknown): boolean {
   if (isPortError(error)) {
     return error.code === 'unknown_method' || /unknown method/i.test(error.message)
   }
-  const message = error instanceof Error ? error.message : String(error)
+  const message = formatPortErrorMessage(error)
   return /unknown method|not implemented|no handler/i.test(message)
 }
 
@@ -374,20 +520,21 @@ export async function sendRemoteBotSession(params: {
 }): Promise<BotRemoteAnswer> {
   const { call, callHost } = params
   try {
-    await callHost(call.hostId, 'sessions.toolSend', {
+    const delivery = await callHost(call.hostId, 'sessions.toolSend', {
       sessionId: call.sessionId,
       text: call.text,
       ...(call.from ? { from: call.from } : {}),
-      now: false,
+      now: call.now === true,
     })
+    return { ok: true, data: delivery ?? null }
   } catch (error) {
     if (!isUnknownRemoteMethod(error)) throw error
     await callHost(call.hostId, 'sessions.queue', {
       sessionId: call.sessionId,
       content: [{ type: 'text', text: call.text }],
     })
+    return { ok: true, data: null }
   }
-  return { ok: true, data: null }
 }
 
 /** Archives a remote Bot work session through the tool RPC, falling back on older hosts. */
@@ -518,7 +665,7 @@ export async function readRemoteBotSessionState(params: {
   const state: BotWorkSessionState = {
     status: summary.status,
     permissionCount: summary.permissionCount,
-    error: lastTurnError(summary.lastTurn),
+    error: lastTurnError(summary.lastTurn) ?? summary.error ?? null,
     lastTurnEndedAt: summary.lastTurn?.endedAt ?? null,
     lastTurnReason: summary.lastTurn?.reason ?? null,
     workPending: summary.workPending === true,
@@ -567,7 +714,7 @@ export function botRemoteSessionUpdateEvent(
     sessionId: summary.id,
     status: summary.status,
     permissionCount: summary.permissionCount,
-    error: lastTurnError(summary.lastTurn),
+    error: lastTurnError(summary.lastTurn) ?? summary.error ?? null,
     title: summary.title,
     branch: summary.branch,
     archivedAt: summary.archivedAt,
@@ -595,14 +742,16 @@ export async function handleBotRemoteCall(params: {
   openHostIds: ReadonlySet<string>
   getAccountContext(): Promise<BotAccountContextData>
   callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+  /** Optional per-host discovery timeout override (ms) forwarded to `listRemoteBotTargets`. */
+  perHostTimeoutMs?: number
 }): Promise<BotRemoteAnswer> {
-  const { call, hosts, openHostIds, getAccountContext, callHost } = params
+  const { call, hosts, openHostIds, getAccountContext, callHost, perHostTimeoutMs } = params
   try {
     if (call.kind === 'account_context') {
       return { ok: true, data: await getAccountContext() }
     }
     if (call.kind === 'list_targets') {
-      const targets = await listRemoteBotTargets({ hosts, openHostIds, callHost })
+      const targets = await listRemoteBotTargets({ hosts, openHostIds, callHost, perHostTimeoutMs })
       return { ok: true, data: targets }
     }
     if (!openHostIds.has(call.hostId)) {

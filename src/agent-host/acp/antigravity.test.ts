@@ -25,7 +25,11 @@ import {
 } from '@shared/thread'
 import {
   AgentRequestError,
+  ForkSubagentUnsupportedError,
   optionAnswer,
+  RewindPointMissingError,
+  RewindUnsupportedError,
+  SideQuestionUnsupported,
   type ConnectionHooks,
   type PermissionAnswer,
   type PermissionRequest,
@@ -36,6 +40,11 @@ import { setLocale } from '../i18n'
 import { newTurnScope, type MapperEffect } from '../session-updates'
 import { AcpConnection, inProcessTransport, type AcpHooks } from './connection'
 import { isAgyProcessLostError } from './agy-access'
+import {
+  isAgyForkInvalidPointError,
+  isAgyForkSubagentUnsupportedError,
+  isAgyForkUnsupportedError,
+} from './agy-fork'
 import { AGY_TRANSIENT_NOT_FOUND_CONTINUE_PROMPT } from './agy-not-found-retry'
 import { AgyContextEstimator } from './agy-context'
 import type { AgyStore } from './agy-subagents'
@@ -1610,6 +1619,143 @@ describe("agy's ACP mode", () => {
     await connection.removeHidden(forked.sessionId, () => {})
     connection.close()
   })
+
+  it('retries once in plain text when agy aborts a hidden fork with empty end_turn after reject_once (#5722)', async () => {
+    const promptsSent: unknown[] = []
+    const logs: { level: string; message: string }[] = []
+    const options = [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+    ]
+    let turn = 0
+    const app = agent({ name: 'agy-side-recover' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 'main-1', configOptions: [] }))
+      .onRequest(methods.agent.session.fork, () => ({ sessionId: 'fork-1', configOptions: [] }))
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        turn++
+        promptsSent.push((ctx.params as { prompt: unknown }).prompt)
+        if (turn === 1) {
+          const outcome = await ctx.client.request(methods.client.session.requestPermission, {
+            sessionId: ctx.params.sessionId,
+            toolCall: {
+              toolCallId: 'tc-cmd-1',
+              name: 'run_command',
+              kind: 'execute',
+              title: 'Fetch issue via curl',
+              rawInput: { CommandLine: 'curl https://github.com/KettuAI/Kettu/issues/5722' },
+            } as ToolCallUpdate,
+            options,
+          })
+          expect(outcome).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } })
+          // Reproduce agy acp 1.5.30: reject_once cancels the cascade and ends the turn with 0 text.
+          return {
+            stopReason: 'end_turn' as const,
+            usage: { inputTokens: 100, outputTokens: 20, thoughtTokens: 15, totalTokens: 120 },
+          }
+        }
+        await ctx.client.notify(methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: 'Side chat cannot run commands; ask in the main conversation to fetch it.',
+            },
+          },
+        })
+        return {
+          stopReason: 'end_turn' as const,
+          usage: { inputTokens: 120, outputTokens: 30, thoughtTokens: 5, totalTokens: 150 },
+        }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: (level, message) => logs.push({ level, message }),
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      home: '/Users/dev',
+      platform: 'darwin',
+      agyCleaner: async () => {},
+    })
+    await connection.initialize('1.0.0')
+    const main = await connection.newSession('/repo')
+    const forked = await connection.forkSession(main.sessionId, '/repo', { hidden: 'side' })
+
+    const collected = await connection.collectWithUsage(forked.sessionId, 'Check issue #5722')
+    expect(collected.texts).toEqual([
+      'Side chat cannot run commands; ask in the main conversation to fetch it.',
+    ])
+    expect(collected.tokens).toMatchObject({ input: 220, output: 50, thought: 20 })
+    expect(promptsSent).toHaveLength(2)
+    expect(JSON.stringify(promptsSent[1])).toContain('run_command')
+    expect(JSON.stringify(promptsSent[1])).toContain('Do not call any tools on this turn.')
+    expect(logs.some((entry) => entry.message.includes('retrying without tools'))).toBe(true)
+
+    await connection.removeHidden(forked.sessionId, () => {})
+    connection.close()
+
+    // Bound retries to 1: if the recovery turn also triggers a denied tool and empty end_turn, stop.
+    let repeatedTurns = 0
+    const stubbornApp = agent({ name: 'agy-side-stubborn' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 'main-2', configOptions: [] }))
+      .onRequest(methods.agent.session.fork, () => ({ sessionId: 'fork-2', configOptions: [] }))
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        repeatedTurns++
+        await ctx.client.request(methods.client.session.requestPermission, {
+          sessionId: ctx.params.sessionId,
+          toolCall: {
+            toolCallId: `tc-cmd-${repeatedTurns}`,
+            name: 'run_command',
+            kind: 'execute',
+            title: 'Run command',
+            rawInput: { CommandLine: 'gh issue view 5722' },
+          } as ToolCallUpdate,
+          options,
+        })
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const stubbornConn = AcpConnection.connect(inProcessTransport(stubbornApp), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      home: '/Users/dev',
+      platform: 'darwin',
+      agyCleaner: async () => {},
+    })
+    await stubbornConn.initialize('1.0.0')
+    const main2 = await stubbornConn.newSession('/repo')
+    const fork2 = await stubbornConn.forkSession(main2.sessionId, '/repo', { hidden: 'side' })
+    const stubbornResult = await stubbornConn.collectWithUsage(fork2.sessionId, 'Check issue')
+    expect(stubbornResult.texts).toEqual([])
+    expect(repeatedTurns).toBe(2)
+    await stubbornConn.removeHidden(fork2.sessionId, () => {})
+    stubbornConn.close()
+  })
 })
 
 /**
@@ -2967,6 +3113,7 @@ describe("agy's commands that outlive their turn", () => {
         entryId: 't:call-1',
         stopCapability: 'process_tree',
         outputReadable: true,
+        daemon: true,
       },
     ])
     expect(thread.last('backgroundRunning')).toMatchObject({ running: true, listed: false })
@@ -4506,6 +4653,47 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
     ])
     expect(result.markerSuggestion).toEqual({
       text: 'Try it on a real session',
+      status: 'hit',
+    })
+    agy.connection.close()
+  })
+
+  it('strips trailing markers without leaking when a reply ends with an unclosed or inverted code fence (#6141)', async () => {
+    const agy = markerAgy()
+    await agy.connection.initialize('1.0.0')
+    const { sessionId } = await agy.connection.newSession('/repo')
+    const base = threadTarget()
+    agy.connection.register(sessionId, base.target)
+
+    const turn = agy.connection.prompt(sessionId, text('show nested markdown'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(1))
+
+    const body = [
+      '```markdown',
+      '1. Example',
+      '   ```css',
+      '   a {}',
+      '   ```',
+      '```',
+      'Done',
+    ].join('\n')
+    const payload = `${body}\n<!--kettu-next: Confirm and commit-->`
+    for (let i = 0; i < payload.length; i += 3) {
+      await agy.notify({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: payload.slice(i, i + 3) },
+      })
+      for (const md of agentMarkdowns(base)) {
+        expect(md).not.toContain('<!--')
+        expect(md).not.toContain('kettu-next')
+      }
+    }
+
+    agy.end()
+    const result = await turn
+    expect(agentMarkdowns(base)).toEqual([body])
+    expect(result.markerSuggestion).toEqual({
+      text: 'Confirm and commit',
       status: 'hit',
     })
     agy.connection.close()
@@ -6545,6 +6733,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
     const legacyInit = await legacyConn.initialize('1.0.0')
     expect(legacyInit.capabilities.forkSession).toBe(false)
     expect(legacyInit.capabilities.forkAtMessage).toBe(false)
+    expect(legacyInit.capabilities.rewind).toBeUndefined()
     legacyConn.close()
 
     // 2. agy 1.5.26 声明标准 fork: {} 时开启 forkSession 但保持 forkAtMessage=false；
@@ -6573,6 +6762,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
     const standardInit = await standardConn.initialize('1.0.0')
     expect(standardInit.capabilities.forkSession).toBe(true)
     expect(standardInit.capabilities.forkAtMessage).toBe(false)
+    expect(standardInit.capabilities.rewind).toBeUndefined()
     await expect(standardConn.forkSession('s-1', '/repo')).rejects.toThrow(/1\.5\.23/)
     standardConn.close()
 
@@ -6597,10 +6787,12 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
     const v28Init = await v28Conn.initialize('1.0.0')
     expect(v28Init.capabilities.forkSession).toBe(true)
     expect(v28Init.capabilities.forkAtMessage).toBe(true)
+    expect(v28Init.capabilities.rewind).toBe(true)
     v28Conn.close()
 
-    // 3b. agy 1.5.27+ advertises promptCapabilities.audio + embeddedContext: enables embeddedMedia
-    //     and forwards inline audio blocks plus PDF/video blob resources over session/prompt.
+    // 3b. agy 1.5.27+ advertises promptCapabilities.audio + embeddedContext: keep audio/text
+    //     embedded context, do NOT advertise embeddedMedia, and downgrade binary blob resources
+    //     (such as PDF/video) to resource_links so OpenAI-wire-protocol models do not fail (#5798).
     const promptsReceived: unknown[] = []
     const mediaApp = agent({ name: 'agy-1.5.27-media' })
       .onRequest(methods.agent.initialize, () => ({
@@ -6631,15 +6823,23 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
       image: true,
       audio: true,
       embeddedContext: true,
-      embeddedMedia: true,
     })
+    expect(mediaInit.capabilities.prompt.embeddedMedia).toBeUndefined()
     await mediaConn.newSession('/repo')
     await mediaConn.prompt('media-s1', [
       { type: 'text', text: 'inspect these' },
       { type: 'audio', mimeType: 'audio/wav', data: 'UklGRg==', uri: 'file:///tmp/a.wav' },
       {
         type: 'resource',
-        resource: { uri: 'file:///tmp/doc.pdf', mimeType: 'application/pdf', blob: 'JVBERi0=' },
+        resource: { uri: 'file:///tmp/notes.md', mimeType: 'text/markdown', text: '# Hi' },
+      },
+      {
+        type: 'resource',
+        resource: {
+          uri: 'file:///tmp/my%20doc.pdf',
+          mimeType: 'application/pdf',
+          blob: 'JVBERi0=',
+        },
       },
     ])
     expect(promptsReceived[0]).toEqual([
@@ -6647,10 +6847,58 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
       { type: 'audio', mimeType: 'audio/wav', data: 'UklGRg==' },
       {
         type: 'resource',
-        resource: { uri: 'file:///tmp/doc.pdf', mimeType: 'application/pdf', blob: 'JVBERi0=' },
+        resource: { uri: 'file:///tmp/notes.md', mimeType: 'text/markdown', text: '# Hi' },
+      },
+      {
+        type: 'resource_link',
+        uri: 'file:///tmp/my%20doc.pdf',
+        name: 'my doc.pdf',
+        mimeType: 'application/pdf',
+        size: 5,
       },
     ])
     mediaConn.close()
+
+    // Non-agy ACP agents keep binary resource blobs untouched.
+    const genericPrompts: unknown[] = []
+    const genericMediaApp = agent({ name: 'generic-media' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        },
+        agentInfo: { name: 'Generic ACP', version: '1.0.0' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 'gen-s1', configOptions: [] }))
+      .onRequest(methods.agent.session.prompt, (ctx) => {
+        genericPrompts.push((ctx.params as { prompt: unknown }).prompt)
+        return { stopReason: 'end_turn' as const }
+      })
+    const genericMediaConn = AcpConnection.connect(inProcessTransport(genericMediaApp), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'gemini',
+      name: 'Gemini CLI',
+    })
+    await genericMediaConn.initialize('1.0.0')
+    await genericMediaConn.newSession('/repo')
+    await genericMediaConn.prompt('gen-s1', [
+      {
+        type: 'resource',
+        resource: { uri: 'file:///tmp/doc.pdf', mimeType: 'application/pdf', blob: 'JVBERi0=' },
+      },
+    ])
+    expect(genericPrompts[0]).toEqual([
+      {
+        type: 'resource',
+        resource: { uri: 'file:///tmp/doc.pdf', mimeType: 'application/pdf', blob: 'JVBERi0=' },
+      },
+    ])
+    genericMediaConn.close()
 
     // 4. 若未来版本在 _meta.antigravity.forkAtMessage 声明原生消息点分叉，自动开启 forkAtMessage。
     const futureApp = agent({ name: 'agy-future' }).onRequest(methods.agent.initialize, () => ({
@@ -6674,7 +6922,239 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
     const futureInit = await futureConn.initialize('1.0.0')
     expect(futureInit.capabilities.forkSession).toBe(true)
     expect(futureInit.capabilities.forkAtMessage).toBe(true)
+    expect(futureInit.capabilities.rewind).toBe(true)
     futureConn.close()
+  })
+
+  it('rewinds agy 1.5.28+ via native session/fork, resets on first prompt, and maps missing/-32602 anchors to RewindPointMissingError (#5714)', async () => {
+    const forkCalls: Array<{ sessionId: string; cwd: string; _meta?: unknown }> = []
+    const closed: Array<{ sessionId: string; _meta?: unknown }> = []
+    let rejectInvalidPoint = false
+
+    const app = agent({ name: 'agy-rewind' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.fork, (ctx) => {
+        const params = ctx.params as { sessionId: string; cwd: string; _meta?: unknown }
+        forkCalls.push(params)
+        if (rejectInvalidPoint) {
+          throw new RequestError(-32602, 'Unknown fork point messageId')
+        }
+        return { sessionId: 'agy-rewound-1', configOptions: [] }
+      })
+      .onRequest(methods.agent.session.close, (ctx) => {
+        const params = ctx.params as { sessionId: string; _meta?: unknown }
+        closed.push(params)
+        return {}
+      })
+
+    const conn = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      agyAppDataDir: async () => 'antigravity-cli',
+    })
+    const init = await conn.initialize('1.0.0')
+    expect(init.capabilities.rewind).toBe(true)
+    expect(conn.rewindSession).toBeTypeOf('function')
+
+    // Scenario A: first user prompt resets to empty session without calling session/fork.
+    const firstCut = await conn.rewindSession!(
+      'agy-orig',
+      '/repo',
+      { ref: null, text: 'hello', occurrence: 1, isFirst: true, previousForkPoint: null },
+      null,
+    )
+    expect(firstCut).toEqual({ sessionId: '' })
+    expect(forkCalls).toHaveLength(0)
+
+    // Scenario B: turn N >= 2 forks via forkPointMeta and closes the temporary fork session.
+    const midCut = await conn.rewindSession!(
+      'agy-orig',
+      '/repo',
+      {
+        ref: null,
+        text: 'second',
+        occurrence: 1,
+        isFirst: false,
+        previousForkPoint: { messageId: 'step-42', text: 'first reply', occurrence: 1 },
+      },
+      null,
+    )
+    expect(midCut).toEqual({ sessionId: 'agy-rewound-1' })
+    expect(forkCalls).toHaveLength(1)
+    expect(forkCalls[0]!.sessionId).toBe('agy-orig')
+    expect(forkCalls[0]!._meta).toMatchObject({
+      jetbrains: {
+        air: {
+          fork: {
+            version: 1,
+            messageId: 'step-42',
+            messageOccurrence: 1,
+          },
+        },
+      },
+    })
+    expect(closed).toEqual([{ sessionId: 'agy-rewound-1', _meta: { 'sh.kettu/wait-exit': true } }])
+
+    // Scenario C1: missing fork anchor on turn N >= 2 surfaces RewindPointMissingError.
+    await expect(
+      conn.rewindSession!(
+        'agy-orig',
+        '/repo',
+        { ref: null, text: 'second', occurrence: 1, isFirst: false, previousForkPoint: null },
+        null,
+      ),
+    ).rejects.toBeInstanceOf(RewindPointMissingError)
+
+    // Scenario C2: upstream -32602 maps to RewindPointMissingError.
+    rejectInvalidPoint = true
+    await expect(
+      conn.rewindSession!(
+        'agy-orig',
+        '/repo',
+        {
+          ref: null,
+          text: 'second',
+          occurrence: 1,
+          isFirst: false,
+          previousForkPoint: { messageId: 'stale-step', text: 'first reply', occurrence: 1 },
+        },
+        null,
+      ),
+    ).rejects.toBeInstanceOf(RewindPointMissingError)
+    conn.close()
+
+    // Non-agy ACP agents never expose rewindSession or capabilities.rewind.
+    const genericApp = agent({ name: 'fake-agent' }).onRequest(methods.agent.initialize, () => ({
+      protocolVersion: 1,
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { resume: {}, close: {}, fork: {} },
+      },
+      agentInfo: { name: 'fake-agent', version: '1.0.0' },
+      authMethods: [],
+    }))
+    const genericConn = AcpConnection.connect(inProcessTransport(genericApp), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'fake-agent',
+      name: 'Fake Agent',
+    })
+    const genericInit = await genericConn.initialize('1.0.0')
+    expect(genericInit.capabilities.forkAtMessage).toBe(true)
+    expect(genericInit.capabilities.rewind).toBeUndefined()
+    expect(genericConn.rewindSession).toBeUndefined()
+    genericConn.close()
+  })
+
+  it('classifies upstream subagent fork rejection cleanly across fork, hidden side-fork, rewind, and canForkRewind (#6243)', async () => {
+    const rawMsg =
+      'Failed to fork session agy-sub-1: forking is not supported for conversations that have invoked subagents'
+    expect(isAgyForkSubagentUnsupportedError(new RequestError(-32603, rawMsg))).toBe(true)
+    expect(isAgyForkSubagentUnsupportedError(new RequestError(-32602, rawMsg))).toBe(true)
+    expect(
+      isAgyForkSubagentUnsupportedError(
+        new RequestError(-32603, 'Internal error', { details: rawMsg }),
+      ),
+    ).toBe(true)
+    expect(isAgyForkUnsupportedError(new RequestError(-32603, rawMsg))).toBe(false)
+    expect(isAgyForkInvalidPointError(new RequestError(-32602, rawMsg))).toBe(false)
+
+    let forkAttempts = 0
+    const storeChildren = new Map<string, Array<{ id: string; parentId: string }>>()
+    const app = agent({ name: 'agy-subagent-fork-guard' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.fork, () => {
+        forkAttempts++
+        throw new RequestError(-32603, rawMsg)
+      })
+
+    const conn = AcpConnection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      agyAppDataDir: async () => 'antigravity-cli',
+      agyStore: async (parentIds) =>
+        parentIds.flatMap((parentId) =>
+          (storeChildren.get(parentId) ?? []).map((child) => ({
+            ...child,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            killed: false,
+            agent: 'research',
+            title: 'Child',
+          })),
+        ),
+    })
+    await conn.initialize('1.0.0')
+
+    // canForkRewind reports true before subagents and false once a child exists in agy's store.
+    expect(await conn.canForkRewind!('agy-clean', '/repo')).toBe(true)
+    storeChildren.set('agy-sub-1', [{ id: 'child-1', parentId: 'agy-sub-1' }])
+    expect(await conn.canForkRewind!('agy-sub-1', '/repo')).toBe(false)
+
+    // Normal fork surfaces a localized ForkSubagentUnsupportedError without retrying full-access downgrade.
+    const forkErr = await conn
+      .forkSession('agy-sub-1', '/repo', { fullAccess: true })
+      .catch((error: unknown) => error)
+    expect(forkErr).toBeInstanceOf(ForkSubagentUnsupportedError)
+    expect((forkErr as Error).message).toContain('Google Antigravity')
+    expect((forkErr as Error).message).not.toContain('Failed to fork session')
+    expect(forkAttempts).toBe(1)
+
+    // Hidden side-chat fork converts to SideQuestionUnsupported so side chat falls back to hidden text copy.
+    await expect(conn.forkSession('agy-sub-1', '/repo', { hidden: 'side' })).rejects.toBeInstanceOf(
+      SideQuestionUnsupported,
+    )
+
+    // Rewind past turn 1 maps to RewindUnsupportedError (not RewindPointMissingError), even in zh-CN.
+    setLocale('zh-CN')
+    try {
+      const rewindErr = await conn.rewindSession!(
+        'agy-sub-1',
+        '/repo',
+        {
+          ref: null,
+          text: 'second',
+          occurrence: 1,
+          isFirst: false,
+          previousForkPoint: { messageId: 'step-1', text: 'first reply', occurrence: 1 },
+        },
+        null,
+      ).catch((error: unknown) => error)
+      expect(rewindErr).toBeInstanceOf(RewindUnsupportedError)
+      expect(rewindErr).not.toBeInstanceOf(RewindPointMissingError)
+      expect((rewindErr as RewindUnsupportedError).reason).toBe('subagent')
+      expect((rewindErr as Error).message).toContain('子智能体')
+      expect((rewindErr as Error).message).not.toContain('Failed to fork session')
+    } finally {
+      setLocale('en')
+    }
+
+    conn.close()
   })
 })
 
@@ -7187,6 +7667,368 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
         trigger: { type: 'cross_project_isolation', detail: '/other-repo/file.ts' },
       },
     })
+
+    connection.close()
+  })
+
+  it('self-heals an unloaded subagent when live ACP updates keep streaming instead of dropping them (#6392)', async () => {
+    let activeClient: AgentContext | null = null
+    let finishPrompt: (() => void) | null = null
+    const storeRows: Array<{
+      id: string
+      parentId: string
+      status: string
+      killed: boolean
+      agent: string
+      title: string
+    }> = [
+      {
+        id: 'child-heal-1',
+        parentId: 's-parent-heal',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        killed: false,
+        agent: 'research',
+        title: 'Worker 1',
+      },
+    ]
+
+    const app = agent({ name: 'agy-subagent-heal' })
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.31' },
+        authMethods: [],
+      }))
+      .onRequest(methods.agent.session.new, () => ({ sessionId: 's-parent-heal' }))
+      .onRequest(methods.agent.session.load, () => ({}))
+      .onRequest(methods.agent.session.prompt, async (ctx) => {
+        activeClient = ctx.client
+        await new Promise<void>((resolve) => {
+          finishPrompt = resolve
+        })
+        return { stopReason: 'end_turn' as const }
+      })
+
+    const ignored: Array<{ sessionId: string | null; what: string }> = []
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      traffic: () => {},
+      account: () => {},
+      ignored: (sessionId, what) => ignored.push({ sessionId, what }),
+      log: () => {},
+      agyStore: async (parents) => storeRows.filter((row) => parents.includes(row.parentId)),
+    })
+
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+
+    const parent = threadTarget()
+    const child = threadTarget()
+    const subagentEffects: Array<Extract<MapperEffect, { kind: 'subagent' }>> = []
+    let prepareCalls = 0
+    const origApply = parent.target.apply
+    const parentTarget: SessionTarget = {
+      ...parent.target,
+      apply: (output) => {
+        for (const effect of output.effects) {
+          if (effect.kind === 'subagent') subagentEffects.push(effect)
+        }
+        origApply(output)
+      },
+      hasSubagent: (childId) => childId === 'child-heal-1',
+      prepareSubagent: async (childId) => {
+        if (childId !== 'child-heal-1') return
+        prepareCalls += 1
+        // Simulate async threads.db hydration before re-registering the child target.
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        connection.register(childId, child.target)
+      },
+    }
+
+    connection.register(sessionId, parentTarget)
+    connection.register('child-heal-1', child.target)
+
+    const turn = connection.prompt(sessionId, text('spawn child'))
+    await vi.waitFor(() => expect(activeClient).not.toBeNull())
+
+    await activeClient!.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-sub-heal',
+        name: 'invoke_subagent',
+        title: 'Run invoke_subagent',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { TypeName: 'research', Role: 'Worker 1', Prompt: 'Keep streaming' },
+      } as unknown as SessionUpdate),
+    )
+
+    await vi.waitFor(
+      () =>
+        expect(
+          subagentEffects.some(
+            (e) => e.sessionId === 'child-heal-1' && e.state?.kind === 'running',
+          ),
+        ).toBe(true),
+      { timeout: 2_000 },
+    )
+
+    // Simulate child being unloaded from active memory while agy keeps streaming live updates.
+    prepareCalls = 0
+    connection.unregister('child-heal-1', child.target, { unload: true })
+    subagentEffects.length = 0
+
+    await activeClient!.notify(
+      methods.client.session.update,
+      update('child-heal-1', {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'chunk-1 ' },
+      }),
+    )
+    await activeClient!.notify(
+      methods.client.session.update,
+      update('child-heal-1', {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'chunk-2' },
+      }),
+    )
+
+    // Self-heal triggers prepareSubagent once, replays all buffered updates in order, and drops nothing.
+    await vi.waitFor(
+      () => {
+        expect(prepareCalls).toBe(1)
+        const texts = child
+          .entries()
+          .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
+          .map((e) => e.markdown)
+        expect(texts).toEqual(['chunk-1 chunk-2'])
+      },
+      { timeout: 2_000 },
+    )
+    expect(ignored).toEqual([])
+
+    finishPrompt!()
+    await turn
+    connection.close()
+  })
+
+  it('formats agy inline media budget warnings, error notices, and RPC errors by CLI version (#6533)', async () => {
+    const rawError =
+      'agent executor error: generating and executing: resolving message[101] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824'
+    const rawCompactError =
+      'agent executor error: pre-invocation hook: context summarization: resolving message[101] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824'
+
+    // 1. Inline warning on agy 1.5.31 shows the 1.5.32+ upgrade hint on both notice and rejected error.
+    {
+      const { connection } = connect('1.5.31', async (client, sessionId) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `\n\u26a0 ${rawError}\n` },
+          }),
+        )
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('follow up'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      const notice = base.entries().find((entry) => entry.kind === 'notice')
+      expect(notice).toMatchObject({ kind: 'notice', severity: 'error' })
+      expect((failure as AgentRequestError).noticeId).toBe(notice?.id)
+      expect((failure as AgentRequestError).message).toContain('(agy 1.5.31)')
+      expect((failure as AgentRequestError).message).toContain('1.5.32')
+      expect((failure as AgentRequestError).message).toContain('Settings › Harnesses')
+      expect((notice as Extract<ThreadEntry, { kind: 'notice' }>).title).toBe(
+        (failure as AgentRequestError).message,
+      )
+      connection.close()
+    }
+
+    // 2. Inline warning on agy 1.5.32 shows single-turn media reduction guidance without upgrade hint.
+    {
+      const { connection } = connect('1.5.32', async (client, sessionId) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `\n\u26a0 ${rawError}\n` },
+          }),
+        )
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('large turn'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      expect((failure as AgentRequestError).message).toContain('24 MiB')
+      expect((failure as AgentRequestError).message).toContain('single turn')
+      expect((failure as AgentRequestError).message).not.toContain('agy update')
+      connection.close()
+    }
+
+    // 3. Error notice update carrying raw mediaresolve text is rewritten in-place.
+    {
+      const { connection } = connect('1.5.31', async (client, sessionId) => {
+        await client.notify(
+          methods.client.session.update,
+          update(sessionId, {
+            sessionUpdate: 'notice',
+            severity: 'error',
+            title: 'Turn failed',
+            description: rawCompactError,
+          }),
+        )
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('/compact'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      const notice = base.entries().find((entry) => entry.kind === 'notice') as
+        Extract<ThreadEntry, { kind: 'notice' }> | undefined
+      expect(notice?.severity).toBe('error')
+      expect(notice?.description).toContain('(agy 1.5.31)')
+      expect(notice?.description).not.toContain('mediaresolve')
+      expect((failure as AgentRequestError).noticeId).toBe(notice?.id)
+      expect((failure as AgentRequestError).message).toBe(notice?.description)
+      connection.close()
+    }
+
+    // 4. JSON-RPC RequestError maps media budget failures according to CLI version.
+    for (const [version, expectedFragment, forbiddenFragment] of [
+      ['1.5.31', '(agy 1.5.31)', 'single turn'],
+      ['1.5.32', 'single turn', 'agy update'],
+    ] as const) {
+      const { connection } = connect(version, async () => {
+        throw new RequestError(-32603, 'Internal error', { details: rawError })
+      })
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const base = threadTarget()
+      connection.register(sessionId, base.target)
+
+      const failure = await connection
+        .prompt(sessionId, text('send media'))
+        .catch((err: unknown) => err)
+      expect(failure).toBeInstanceOf(AgentRequestError)
+      expect((failure as AgentRequestError).kind).toBe('agent_error')
+      expect((failure as AgentRequestError).message).toContain('24 MiB')
+      expect((failure as AgentRequestError).message).toContain(expectedFragment)
+      expect((failure as AgentRequestError).message).not.toContain(forbiddenFragment)
+      connection.close()
+    }
+  })
+
+  it('clamps stale thinking effort on Antigravity model switch and refreshes full effort choices (#6452)', async () => {
+    let activeModel = 'gemini-4-neon'
+    let activeThought = 'xhigh'
+    const calls: { configId: string; value: string }[] = []
+
+    const configOptions = () => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: activeModel,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level' as const,
+        type: 'select' as const,
+        currentValue: activeThought,
+        options:
+          activeModel === 'gemini-4-neon'
+            ? [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+                { value: 'xhigh', name: 'XHigh' },
+              ]
+            : [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+              ],
+      },
+    ]
+
+    const app = agent()
+      .onRequest(methods.agent.initialize, () => ({
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true },
+        agentInfo: { name: 'antigravity', version: '1.5.32' },
+      }))
+      .onRequest(methods.agent.session.new, () => ({
+        sessionId: 'agy-effort-1',
+        configOptions: configOptions(),
+      }))
+      .onRequest(methods.agent.session.setConfigOption, (ctx) => {
+        const { configId, value } = ctx.params as { configId: string; value: string }
+        calls.push({ configId, value })
+        if (configId === 'model') activeModel = value
+        if (configId === 'thought_level') activeThought = value
+        // Simulate agy returning Carbon's [low, medium, high] choices with stale currentValue: xhigh.
+        return { configOptions: configOptions() }
+      })
+
+    const connection = AcpConnection.connect(inProcessTransport(app), {
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      log: () => {},
+      traffic: () => {},
+      ignored: () => {},
+      account: () => {},
+    })
+    await connection.initialize('1.0.0')
+    const opened = await connection.newSession('/repo')
+    expect(opened.config.find((o) => o.id === 'thought_level')?.value).toBe('xhigh')
+
+    // Switching Neon (xhigh) -> Carbon clamps xhigh -> high and sends follow-up setConfigOption.
+    const carbonCfg = await connection.setConfigOption(opened.sessionId, 'model', 'gemini-4-carbon')
+    expect(carbonCfg.find((o) => o.id === 'model')?.value).toBe('gemini-4-carbon')
+    expect(carbonCfg.find((o) => o.id === 'thought_level')?.value).toBe('high')
+    expect(carbonCfg.find((o) => o.id === 'thought_level')?.choices?.map((c) => c.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+    ])
+    expect(calls).toEqual([
+      { configId: 'model', value: 'gemini-4-carbon' },
+      { configId: 'thought_level', value: 'high' },
+    ])
+
+    // Switching Carbon (high) -> Neon refreshes the full option list including xhigh.
+    const neonCfg = await connection.setConfigOption(opened.sessionId, 'model', 'gemini-4-neon')
+    expect(neonCfg.find((o) => o.id === 'model')?.value).toBe('gemini-4-neon')
+    expect(neonCfg.find((o) => o.id === 'thought_level')?.value).toBe('high')
+    expect(neonCfg.find((o) => o.id === 'thought_level')?.choices?.map((c) => c.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ])
 
     connection.close()
   })

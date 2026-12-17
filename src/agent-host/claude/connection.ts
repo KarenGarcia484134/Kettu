@@ -14,7 +14,7 @@ import type { AgentAccount, ContextBreakdown, PlanLimit } from '@shared/agent-ho
 import { canonicalClaudeModel } from '@shared/agents'
 import { carriedEffort, carriedLevel } from '@shared/effort'
 import { mcpCallOf } from '@shared/mcp-call'
-import { instantOf } from '@shared/sign-in-end'
+import type { Platform } from '@shared/platform'
 import type { ConfigOption, PendingElicitation, TokenTotals, ToolEntry } from '@shared/thread'
 import {
   AgentRequestError,
@@ -23,7 +23,9 @@ import {
   SideQuestionUnsupported,
   type AgentConnection,
   type AgentInit,
+  type AuthMethodInfo,
   type CollectedTurn,
+  type CollectOptions,
   type FolderHooks,
   type ForkPoint,
   type ListedSession,
@@ -45,7 +47,7 @@ import {
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { formFields, isWebUrl } from '../elicitation'
-import type { Env } from '../find-command'
+import { deleteEnv, getEnv, type Env } from '../find-command'
 import { t } from '../i18n'
 import { frontmatter } from '../marketplace/frontmatter'
 import {
@@ -79,6 +81,7 @@ import {
   defaultModeFromSettings,
   effortLevelsForModel,
   OPTION_IDS,
+  resolveListedModel,
   settingsModel,
   type InheritedEffort,
   type SessionChoices,
@@ -107,6 +110,7 @@ import {
 } from './permissions'
 import { findClaudeTranscript } from '../prompt-cache'
 import { readSettings } from '../settings-file'
+import { applyEntrypoint } from './entrypoint'
 import { removeFlagSettings, writeFlagSettings, writeMcpConfig } from './flag-settings'
 import { buildOfficialClaudeIsolationEnv } from '../providers/adapters'
 import { folderHooks, heldEnv, heldHelpers } from './project-hooks'
@@ -123,6 +127,7 @@ import {
 } from './reports'
 import {
   chainForkedUuids,
+  forkCut as transcriptForkCut,
   forkedFromSessions,
   forkedUuids,
   hasDirectRef,
@@ -170,6 +175,8 @@ export const WORKTREE_TOOLS = ['EnterWorktree', 'ExitWorktree'] as const
 export type LoadSdk = (entry: string) => Promise<ClaudeSdk>
 
 const CONFIG_DIR = 'CLAUDE_CONFIG_DIR'
+/** Serializes temporary process.env[CONFIG_DIR] mutations across all ClaudeConnection instances. */
+let configDirEnvQueue: Promise<unknown> = Promise.resolve()
 const CLI_VARIABLE = 'CLAUDE_CODE_EXECUTABLE'
 const LIST_PAGE = 1000
 const PENDING_SESSIONS = 32
@@ -280,6 +287,8 @@ interface Turn {
   texts: string[] | null
   /** The agent's text as it streams, for `answer`. */
   onText: ((text: string) => void) | null
+  /** Reports incremental output or reasoning activity during `collect`. */
+  onActivity: (() => void) | null
   /** Claude Code started it between Kettu's turns, so its end goes to the host as an effect. */
   byAgent: boolean
 }
@@ -396,6 +405,7 @@ function newTurn(
     failure: null,
     texts,
     onText: null,
+    onActivity: null,
     byAgent: false,
   }
 }
@@ -603,6 +613,54 @@ export function promptContent(blocks: readonly PromptBlock[]): ContentBlock[] {
   return content
 }
 
+/** Builds Claude Code's terminal sign-in methods for local or remote/SSH environments. */
+export function claudeAuthMethods(
+  env: Env,
+  command?: string | null,
+  platform: Platform = process.platform === 'win32'
+    ? 'win32'
+    : process.platform === 'linux'
+      ? 'linux'
+      : 'darwin',
+): AuthMethodInfo[] {
+  const remote = Boolean(
+    getEnv(env, 'NO_BROWSER', platform) ||
+    getEnv(env, 'SSH_CONNECTION', platform) ||
+    getEnv(env, 'SSH_CLIENT', platform) ||
+    getEnv(env, 'SSH_TTY', platform),
+  )
+  const cli = command?.trim() || 'claude'
+  const terminal = (
+    id: string,
+    name: string,
+    description: string,
+    args: string[],
+  ): AuthMethodInfo => ({
+    id,
+    name,
+    description,
+    type: 'terminal',
+    command: cli,
+    args,
+    env: {},
+  })
+  return remote
+    ? [terminal('claude-login', t('claude.auth.login'), t('claude.auth.loginDescription'), [])]
+    : [
+        terminal(
+          'claude-ai-login',
+          t('claude.auth.subscription'),
+          t('claude.auth.subscriptionDescription'),
+          ['auth', 'login', '--claudeai'],
+        ),
+        terminal('console-login', t('claude.auth.console'), t('claude.auth.consoleDescription'), [
+          'auth',
+          'login',
+          '--console',
+        ]),
+      ]
+}
+
 /** The SDK's own copy of Claude Code, from its optional platform package. */
 export function bundledCli(entry: string, platform = process.platform): string | null {
   const scope = '@anthropic-ai/claude-agent-sdk'
@@ -674,7 +732,6 @@ export class ClaudeConnection implements AgentConnection {
   private readonly asking = new Map<string, number>()
   /** The entry of each accepted `url` request, by elicitation id, until its server reports done. */
   private readonly openPages = new Map<string, { targetId: string; entryId: string }>()
-  private envQueue: Promise<unknown> = Promise.resolve()
   private account: string | null = null
   private readonly terminalCommands: TerminalCommands
   private readonly wakeupHandoffMs: number
@@ -736,7 +793,15 @@ export class ClaudeConnection implements AgentConnection {
 
   /** The agent's environment with its own variables, as Claude Code gets it. */
   private get env(): Env {
-    return { ...this.context.env, ...this.context.spec.env }
+    const merged: Env = { ...this.context.env, ...this.context.spec.env }
+    const platform: Platform =
+      this.context.platform ??
+      (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin')
+    if (this.cli && getEnv(merged, CLI_VARIABLE, platform) !== undefined) {
+      deleteEnv(merged, CLI_VARIABLE, platform)
+      merged[CLI_VARIABLE] = this.cli
+    }
+    return merged
   }
 
   /** Where Claude Code keeps its Plan mode plans: `plans` in its configuration folder. */
@@ -774,7 +839,13 @@ export class ClaudeConnection implements AgentConnection {
         ])
       : loading)
     this.sdk = sdk
-    this.cli = this.context.spec.cli ?? this.env[CLI_VARIABLE] ?? bundledCli(entry)
+    const platform: Platform =
+      this.context.platform ??
+      (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin')
+    this.cli =
+      this.context.spec.cli?.trim() ||
+      getEnv(this.env, CLI_VARIABLE, platform)?.trim() ||
+      bundledCli(entry, platform)
     await this.terminalCommands.load()
     let version: string | null = null
     try {
@@ -786,17 +857,6 @@ export class ClaudeConnection implements AgentConnection {
       // The version is only shown.
     }
     const env = this.env
-    const remote = !!(env.NO_BROWSER || env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY)
-    const command = this.cli ?? undefined
-    const terminal = (id: string, name: string, description: string, args: string[]) => ({
-      id,
-      name,
-      description,
-      type: 'terminal' as const,
-      ...(command ? { command } : {}),
-      args,
-      env: {},
-    })
     return {
       name: 'Claude Agent SDK',
       version,
@@ -819,22 +879,7 @@ export class ClaudeConnection implements AgentConnection {
         prompt: { image: true, audio: false, embeddedContext: true },
       },
       // A browser on another machine cannot finish the sign-in, so there Claude Code's own runs.
-      authMethods: remote
-        ? [terminal('claude-login', t('claude.auth.login'), t('claude.auth.loginDescription'), [])]
-        : [
-            terminal(
-              'claude-ai-login',
-              t('claude.auth.subscription'),
-              t('claude.auth.subscriptionDescription'),
-              ['auth', 'login', '--claudeai'],
-            ),
-            terminal(
-              'console-login',
-              t('claude.auth.console'),
-              t('claude.auth.consoleDescription'),
-              ['auth', 'login', '--console'],
-            ),
-          ],
+      authMethods: claudeAuthMethods(env, this.cli, platform),
       raw: { sdk: version, cli: this.cli },
     }
   }
@@ -906,8 +951,8 @@ export class ClaudeConnection implements AgentConnection {
         else process.env[CONFIG_DIR] = before
       }
     }
-    const next = this.envQueue.then(run, run)
-    this.envQueue = next.catch(() => {})
+    const next = configDirEnvQueue.then(run, run)
+    configDirEnvQueue = next.catch(() => {})
     return next
   }
 
@@ -1009,29 +1054,59 @@ export class ClaudeConnection implements AgentConnection {
 
   /**
    * The uuid of the message a fork ends at: the API message id Kettu has, as this connection saw
-   * it or the history has it, else the message with its text at its occurrence, which also finds
-   * one the ACP adapter named.
+   * it, in the full on-disk transcript (which preserves turns before automatic compactions), or
+   * else in the SDK's history; falls back to text and occurrence for adapter-era threads.
    */
   private async forkUuid(sessionId: string, cwd: string, point: ForkPoint): Promise<string | null> {
     const live = this.sessions.get(sessionId)?.uuids.get(point.messageId)
     if (live) return live
+    const records = await this.transcript(sessionId, cwd).catch(() => null)
+    if (records && records.length > 0) {
+      const hasMessageId = records.some(
+        (record) =>
+          record.type === 'assistant' &&
+          (record.message as { id?: unknown } | undefined)?.id === point.messageId,
+      )
+      const resolvedRefs =
+        !hasMessageId && forkedFromSessions(records).length > 0
+          ? await this.resolveAncestorRefs(sessionId, cwd, records, point.messageId)
+          : undefined
+      const found = transcriptForkCut(records, point, resolvedRefs)
+      if (found) return found
+    }
     const sdk = this.requireSdk()
     const history = await this.withConfigDir(() => sdk.getSessionMessages(sessionId, { dir: cwd }))
-    const groups = new Map<string, { uuid: string; text: string }>()
+    const groups = new Map<string, { uuid: string; text: string; uuids: Set<string> }>()
     for (const message of history) {
       if (message.type !== 'assistant' || message.parent_tool_use_id) continue
       const inner = message.message as AssistantMessage['message'] | undefined
       const id = inner?.id ?? message.uuid
-      const group = groups.get(id) ?? { uuid: message.uuid, text: '' }
+      const group = groups.get(id) ?? {
+        uuid: message.uuid,
+        text: '',
+        uuids: new Set<string>(),
+      }
       group.uuid = message.uuid
-      for (const block of inner?.content ?? []) {
-        if (block.type === 'text') group.text += (block as { text: string }).text
+      group.uuids.add(message.uuid)
+      const content = inner?.content
+      if (typeof content === 'string') {
+        group.text += content
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block.type === 'text') group.text += (block as { text: string }).text
+        }
       }
       groups.set(id, group)
     }
     const exact = groups.get(point.messageId)
     if (exact) return exact.uuid
-    const same = [...groups.values()].filter((group) => group.text === point.text)
+    for (const group of groups.values()) {
+      if (group.uuids.has(point.messageId)) return group.uuid
+    }
+    const targetText = point.text.replace(/\r\n/g, '\n')
+    const same = [...groups.values()].filter(
+      (group) => group.text.replace(/\r\n/g, '\n') === targetText,
+    )
     return same[point.occurrence - 1]?.uuid ?? null
   }
 
@@ -1428,6 +1503,14 @@ export class ClaudeConnection implements AgentConnection {
           ...(options.botContext ? [options.botContext] : []),
         ]
     const cli = await this.runnableCli()
+    const cliPlatform: Platform =
+      this.context.platform ??
+      (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin')
+    if (getEnv(env as Env, CLI_VARIABLE, cliPlatform) !== undefined) {
+      deleteEnv(env as Env, CLI_VARIABLE, cliPlatform)
+      env[CLI_VARIABLE] = cli
+    }
+    applyEntrypoint(env as Env, cliPlatform)
     // Written last, so nothing that could still fail leaves them behind.
     const launchFiles: string[] = []
     let settingsFile: string | null = null
@@ -1847,6 +1930,7 @@ export class ClaudeConnection implements AgentConnection {
           .join('')
         if (text) {
           turn?.texts?.push(text)
+          turn?.onActivity?.()
           this.noteTitle(session, text)
         }
       }
@@ -1863,6 +1947,15 @@ export class ClaudeConnection implements AgentConnection {
       const top = !stream.parent_tool_use_id && !stream.agent_id
       if (!turn && top && event.type === 'message_start' && !session.options.hidden) {
         turn = this.agentTurn(session)
+      }
+      if (
+        turn?.onActivity &&
+        top &&
+        (event.type === 'message_start' ||
+          event.type === 'content_block_start' ||
+          event.type === 'content_block_delta')
+      ) {
+        turn.onActivity()
       }
       if (
         turn?.onText &&
@@ -2038,8 +2131,6 @@ export class ClaudeConnection implements AgentConnection {
 
   private result(session: Session, result: ResultMessage): void {
     const turn = session.turn
-    const ends = instantOf(result.credential_expires_at)
-    if (ends !== null) this.context.hooks.signInEnds?.(ends)
     const totals = result.modelUsage ?? {}
     // The first result after a resume carries the history's totals, so only its own usage counts.
     const spent =
@@ -2451,7 +2542,15 @@ export class ClaudeConnection implements AgentConnection {
     options?: SideQuestionOverrides,
   ): Promise<string> {
     const sessionId = randomUUID()
-    const session = await this.open(sessionId, dir, { hidden: 'sample' }, { resume: false })
+    const session = await this.open(
+      sessionId,
+      dir,
+      {
+        hidden: 'sample',
+        ...(options?.providerLaunch ? { providerLaunch: options.providerLaunch } : {}),
+      },
+      { resume: false },
+    )
     const cancel = (): void => void this.cancel(sessionId).catch(() => {})
     try {
       signal.throwIfAborted()
@@ -2533,18 +2632,24 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
-    return (await this.collectWithUsage(sessionId, prompt)).texts
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
+    return (await this.collectWithUsage(sessionId, prompt, options)).texts
   }
 
   async collectWithUsage(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn> {
     const startedAt = performance.now()
     const session = await this.ready(sessionId)
     const texts: string[] = []
     const turn = this.startTurn(session, texts)
+    if (session.turn && options?.onActivity) session.turn.onActivity = options.onActivity
     this.send(session, typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt)
     const result = await turn
     const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
@@ -2694,14 +2799,18 @@ export class ClaudeConnection implements AgentConnection {
         return
       case OPTION_IDS.model: {
         if (typeof value !== 'string') break
-        await query.setModel(value === DEFAULT_MODEL ? undefined : value)
-        session.choices.model = value
+        const resolved =
+          value === DEFAULT_MODEL
+            ? DEFAULT_MODEL
+            : (resolveListedModel(session.models, value, { allowDefault: true })?.value ?? value)
+        await query.setModel(resolved === DEFAULT_MODEL ? undefined : resolved)
+        session.choices.model = resolved
         // The effort and fast mode a model offers are its own: a chosen effort it lacks goes to the
         // nearest lower level it offers, else to its default.
         const levels =
           session.customEffortLevels !== undefined
             ? [...session.customEffortLevels]
-            : effortLevelsForModel(session.models, value)
+            : effortLevelsForModel(session.models, resolved)
         const effort = session.choices.effort
         if (effort !== DEFAULT_EFFORT && !levels.includes(effort)) {
           const carried = carriedEffort(levels, effort)
@@ -2949,7 +3058,8 @@ export class ClaudeConnection implements AgentConnection {
     input: Record<string, unknown>,
     permission: ToolPermissionContext,
   ): Promise<PermissionResult> {
-    if (toolName === 'AskUserQuestion') return this.askQuestions(session, target, input, permission)
+    if (toolName === 'AskUserQuestion')
+      return this.askQuestions(session, target, targetId, input, permission)
     const plan = toolName === 'ExitPlanMode'
     const options = permissionOptions(
       toolName,
@@ -3024,6 +3134,7 @@ export class ClaudeConnection implements AgentConnection {
   private async askQuestions(
     session: Session,
     target: SessionTarget,
+    targetId: string,
     input: Record<string, unknown>,
     permission: ToolPermissionContext,
   ): Promise<PermissionResult> {
@@ -3032,7 +3143,7 @@ export class ClaudeConnection implements AgentConnection {
     if (!questions) return { behavior: 'deny', message: QUESTION_UNREADABLE, toolUseID }
     const block = { type: 'tool_use' as const, id: toolUseID, name: 'AskUserQuestion', input }
     const ctx = target.context()
-    const output = session.mapper.permissionTool(ctx, block, session.id)
+    const output = session.mapper.permissionTool(ctx, block, targetId)
     const entryId = toolEntryId(ctx, toolUseID)
     let answer: PermissionAnswer
     try {

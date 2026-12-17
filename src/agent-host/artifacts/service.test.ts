@@ -6,6 +6,7 @@ import {
   type CallToolResult,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js'
+import { KETTU_BUILTIN_GROUPS, type BuiltinMcpFilter } from '@shared/kettu-builtin'
 import { GUIDE_TOOL } from '../guide/guide'
 import { answerOf, DeviceBrowserCalls } from '../device-browser'
 import { isThreadEntry } from '@shared/thread'
@@ -100,6 +101,7 @@ describe('the servers a session attaches with', () => {
       'get_session',
       'rename_session',
       'archive_session',
+      'archive_completed_subsessions',
       'unarchive_session',
       'mark_session_read',
       'start_session',
@@ -214,6 +216,7 @@ describe('the servers a session attaches with', () => {
       'terminal_stop',
       'computer_list_windows',
       'computer_get_window_state',
+      'computer_screen_snapshot',
     ]
     const guarded = [
       'delete_artifact',
@@ -227,6 +230,7 @@ describe('the servers a session attaches with', () => {
       'computer_scroll',
       'computer_drag',
       'computer_invoke_menu',
+      'computer_screen_act',
     ]
     for (const server of [
       ...service.servers('s1', '/repo'),
@@ -336,10 +340,16 @@ describe('what an agent reads before it searches its tools', () => {
   // Claude Code and Codex put a server's prompt into their own instructions.
   it("is Kettu's guide and the plan paragraph in the server's prompt", async () => {
     const service = await everythingOn()
-    const [server] = service.servers('s1', '/repo')
-    const prompt = server?.type === 'http' ? server.prompt : undefined
-    expect(prompt).toBe(service.guidePrompt(true))
-    expect(prompt?.endsWith(`\n\n${PLAN_PROMPT}`)).toBe(true)
+    const [folderServer] = service.servers('s1', '/repo', 'all', false, true, true)
+    const folderPrompt = folderServer?.type === 'http' ? folderServer.prompt : undefined
+    expect(folderPrompt).toBe(service.guidePrompt(true, 'all', false, true, 's1'))
+    expect(folderPrompt?.endsWith(`\n\n${PLAN_PROMPT}`)).toBe(true)
+
+    const [guideServer] = service.servers('s2', '/repo', 'all', false, true, false)
+    const guideServerPrompt = guideServer?.type === 'http' ? guideServer.prompt : undefined
+    expect(guideServerPrompt).toBe(service.guidePrompt(false, 'all', false, true, 's2'))
+    expect(guideServerPrompt).toContain(GUIDE_TOOL)
+    expect(guideServerPrompt).not.toContain('kettu-* skills')
   })
 
   // set_plan 的描述不再携带规则，所以每种列法、每种引导写法都必须带上它们。
@@ -387,7 +397,12 @@ describe('what an agent reads before it searches its tools', () => {
     expect(tools.length).toBeGreaterThan(0)
     expect(tools.every((tool) => tool._meta?.['antigravity/alwaysLoad'] === true)).toBe(true)
     expect(tools.map((tool) => tool.name)).toEqual(
-      expect.arrayContaining(['read_kettu_guide', 'list_skills', 'call_kettu_tool']),
+      expect.arrayContaining([
+        'read_kettu_guide',
+        'list_skills',
+        'archive_session',
+        'call_kettu_tool',
+      ]),
     )
   })
 
@@ -1407,10 +1422,12 @@ describe('MCP tool exposure by session role', () => {
   it('crops SESSION_TOOLS and BOT_TOOLS cleanly for normal, bot_main, and derived child sessions', async () => {
     const infoById: Record<
       string,
-      { origin: 'user' | 'bot_main' | 'bot_work'; startedBy: string | null }
+      { origin: 'user' | 'bot_main' | 'bot_work'; startedBy: string | null; worktreePath?: string }
     > = {
       'user-top': { origin: 'user', startedBy: null },
       'bot-main': { origin: 'bot_main', startedBy: null },
+      'bot-work-wt': { origin: 'bot_work', startedBy: null, worktreePath: '/tmp/wt-1' },
+      'bot-work-inplace': { origin: 'bot_work', startedBy: null },
       'derived-child': { origin: 'user', startedBy: 'user-top' },
     }
     const deps = {
@@ -1440,6 +1457,7 @@ describe('MCP tool exposure by session role', () => {
             startedBy: role.startedBy,
             archived: false,
             origin: role.origin,
+            ...(role.worktreePath ? { worktreePath: role.worktreePath } : {}),
           }
         },
       },
@@ -1506,6 +1524,19 @@ describe('MCP tool exposure by session role', () => {
     expect(botMain.listed).toContain('create_bot')
     expect(botMain.listed).toContain('open_bot_chat')
     expect(botMain.listed).not.toContain('report_delivery')
+
+    // Bot work sessions: report_delivery is exposed only when the session owns an active worktree (#6622).
+    const botWorkWt = await listAndCall('bot-work-wt')
+    expect(botWorkWt.listed).toContain('report_delivery')
+    const botWorkInPlace = await listAndCall('bot-work-inplace')
+    expect(botWorkInPlace.listed).not.toContain('report_delivery')
+    const deniedDelivery = await botWorkInPlace.call('report_delivery')
+    expect(deniedDelivery.result.isError).toBe(true)
+    expect(deniedDelivery.result.structuredContent).toMatchObject({
+      code: 'not_allowed',
+      message:
+        'This work does not change code in a worktree of its own, so it has nothing to deliver.',
+    })
 
     // Derived child session (leaf): self-management session tools only, no Bot tools.
     const child = await listAndCall('derived-child')
@@ -1635,6 +1666,8 @@ describe('MCP tool exposure by session role', () => {
         'get_session',
         'read_session_history',
         'list_sessions',
+        'archive_session',
+        'archive_completed_subsessions',
       ]),
     )
     expect(top.instructions).not.toContain('Session scope:')
@@ -1642,11 +1675,17 @@ describe('MCP tool exposure by session role', () => {
     // 2. Derived leaf session omits dispatch tools but explains why in MCP instructions & guide.
     const derived = await inspectSession('codex-derived', 'all')
     expect(derived.listed).toEqual(
-      expect.arrayContaining(['get_session', 'read_session_history', 'list_sessions']),
+      expect.arrayContaining([
+        'get_session',
+        'read_session_history',
+        'list_sessions',
+        'archive_session',
+      ]),
     )
     expect(derived.listed).not.toContain('start_session')
     expect(derived.listed).not.toContain('list_targets')
     expect(derived.listed).not.toContain('list_agents')
+    expect(derived.listed).not.toContain('archive_completed_subsessions')
     expect(derived.instructions).toContain('Session scope:')
     expect(derived.instructions).toContain('start_session')
     expect(derived.instructions).toContain('list_targets')
@@ -2277,6 +2316,42 @@ describe('workflow step report_step exposure across FolderGrant, gateway/tiered,
     expect(callRes.result?.isError).toBeUndefined()
     expect(reported).toHaveLength(1)
     expect(reported[0]).toMatchObject({ sessionId: 'codex-step' })
+  })
+
+  it('scopes SessionGrant MCP URLs by workflow role and session so Codex never reuses an ordinary tool list for a step (#6237)', async () => {
+    const stepIds = new Set(['codex-step-3'])
+    const { service, reported } = makeWorkflowService({ stepIds })
+    await service.start()
+
+    const [userSrv] = service.servers('codex-user-1', '/repo', 'all')
+    const [stepSrv] = service.servers('codex-step-3', '/repo', 'all')
+    if (!userSrv || userSrv.type !== 'http' || !stepSrv || stepSrv.type !== 'http') {
+      throw new Error('Expected HTTP servers')
+    }
+
+    // Distinct scoped URLs prevent shared app-servers from caching the user thread's tool list onto a workflow step.
+    expect(userSrv.url).not.toBe(stepSrv.url)
+    expect(new URL(userSrv.url).searchParams.get('scope')).toBe('session')
+    expect(new URL(userSrv.url).searchParams.get('session')).toBe('codex-user-1')
+    expect(new URL(stepSrv.url).searchParams.get('scope')).toBe('step')
+    expect(new URL(stepSrv.url).searchParams.get('session')).toBe('codex-step-3')
+
+    const userHeaders = Object.fromEntries(userSrv.headers.map((h) => [h.name, h.value]))
+    const stepHeaders = Object.fromEntries(stepSrv.headers.map((h) => [h.name, h.value]))
+
+    const userTools = await postJsonRpc<{ tools: Tool[] }>(userSrv.url, userHeaders, 'tools/list')
+    const stepTools = await postJsonRpc<{ tools: Tool[] }>(stepSrv.url, stepHeaders, 'tools/list')
+    expect(userTools.result!.tools.map((t) => t.name)).not.toContain('report_step')
+    expect(stepTools.result!.tools.map((t) => t.name)).toContain('report_step')
+    expect(stepTools.result!.tools.map((t) => t.name)).toContain('pick_step_agents')
+
+    const reportRes = await postJsonRpc<CallToolResult>(stepSrv.url, stepHeaders, 'tools/call', {
+      name: 'report_step',
+      arguments: { outcome: 'Done', note: 'step 3/3 completed on codex' },
+    })
+    expect(reportRes.result?.isError).toBeUndefined()
+    expect(reported).toHaveLength(1)
+    expect(reported[0]).toMatchObject({ sessionId: 'codex-step-3' })
   })
 })
 
@@ -2989,5 +3064,949 @@ describe('browser_upload_file 工具目录、首屏预算、强制审批卡与�
         after: null,
       }),
     ).toBe(false)
+  })
+})
+
+describe('browser and terminal lifecycle guidance (#5907)', () => {
+  it('documents reuse and cleanup expectations across guides, service instructions, and tool descriptions', async () => {
+    const service = await everythingOn()
+    const { instructions } = await rpc<{ instructions?: string }>(service, 'initialize', INITIALIZE)
+    expect(instructions).toContain('browser_tabs (action: "close")')
+    expect(instructions).toContain('reuse idle terminals')
+    expect(instructions).toContain('terminal_stop close: true')
+
+    const browserGuide = await rpc<CallToolResult>(service, 'tools/call', {
+      name: GUIDE_TOOL,
+      arguments: { topic: 'browser' },
+    })
+    const browserBody = browserGuide.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+    expect(browserBody).toContain('browser_tabs(action: "new")')
+    expect(browserBody).toContain('browser_tabs(action: "close")')
+    expect(browserBody).toContain('Kettu` tab group')
+    expect(browserBody).toContain('Never close user-shared tabs')
+
+    const terminalGuide = await rpc<CallToolResult>(service, 'tools/call', {
+      name: GUIDE_TOOL,
+      arguments: { topic: 'terminals' },
+    })
+    const terminalBody = terminalGuide.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+    expect(terminalBody).toContain('ordinary one-shot commands')
+    expect(terminalBody).toContain('reusing the previous idle terminal')
+    expect(terminalBody).toContain('terminal_stop(close: true)')
+
+    const { tools } = await rpc<{ tools: Tool[] }>(service, 'tools/list', {})
+    const byName = new Map(tools.map((tool) => [tool.name, tool.description ?? '']))
+    expect(byName.get('browser_navigate')).toContain('reusing your active tab')
+    expect(byName.get('browser_navigate')).toContain('browser_tabs (action: "close")')
+    expect(byName.get('browser_tabs')).toContain('Kettu tab group')
+    expect(byName.get('browser_tabs')).toContain('Never close user-shared tabs')
+    expect(byName.get('terminal_run')).toContain('ordinary one-shot commands')
+    expect(byName.get('terminal_run')).toContain('reusing the previous idle terminal')
+    expect(byName.get('terminal_stop')).toContain('close temporary agent terminals')
+  })
+})
+
+describe('strict computerUse.enabled gating (#6145)', () => {
+  it('hides all 12 computer_* tools, guide flags/topics, find_tools, call_kettu_tool, autoAllow, and direct calls when disabled', async () => {
+    let computerEnabled = false
+    const computerCall = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }))
+    const deps = {
+      log: () => {},
+      plan: {},
+      sessions: {},
+      computer: {
+        call: computerCall,
+        enabled: () => computerEnabled,
+      },
+      libraryServer: (id: string) =>
+        id === 'srv-ext'
+          ? {
+              id: 'srv-ext',
+              name: 'ext',
+              on: true,
+              spec: { type: 'http', url: 'http://127.0.0.1:1/ext' },
+            }
+          : null,
+      router: {
+        tools: async () => [],
+        call: async () => ({ content: [{ type: 'text' as const, text: 'ext' }] }),
+        forget: () => {},
+      },
+    } as unknown as ArtifactServiceDeps
+    const service = new ArtifactService(deps)
+    services.push(service)
+    await service.start()
+
+    // 1. Disabled: tools/list omits all 12 computer_* tools, guideFlags.computer is false,
+    //    and prompts/instructions do not advertise computer use.
+    const listedOff = await rpc<{ tools: Tool[] }>(service, 'tools/list', {})
+    expect(listedOff.tools.some((tool) => tool.name.startsWith('computer_'))).toBe(false)
+    expect(service.guideFlags.computer).toBe(false)
+    expect(service.guidePrompt(true)).not.toContain('kettu-computer-use')
+    expect(service.guidePrompt(false)).not.toContain('desktop apps')
+    const initOff = await rpc<{ instructions?: string }>(service, 'initialize', INITIALIZE)
+    expect(initOff.instructions).not.toContain('computer_*')
+
+    const [serverOff] = service.servers('s-off', '/repo')
+    expect(serverOff?.type).toBe('http')
+    if (serverOff?.type === 'http') {
+      expect(serverOff.autoAllow?.some((name) => name.startsWith('computer_'))).toBe(false)
+      expect(serverOff.autoModeAllow?.some((name) => name.startsWith('computer_'))).toBe(false)
+    }
+
+    // 2. read_kettu_guide rejects topic "computer" when disabled.
+    const guideOff = await rpc<CallToolResult>(service, 'tools/call', {
+      name: GUIDE_TOOL,
+      arguments: { topic: 'computer' },
+    })
+    expect(guideOff.isError).toBe(true)
+
+    // 3. Gateway find_tools and call_kettu_tool hide and refuse all computer_* tools.
+    const access = service.routerAccess('s-gw', '/repo', null)
+    access?.gate(['srv-ext'])
+    const [gwServer] = service.servers('s-gw', '/repo', 'core')
+    const gwHeaders = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Authorization: gwServer?.type === 'http' ? gwServer.headers[0]!.value : '',
+    }
+    const gwCall = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(service.url!, {
+        method: 'POST',
+        headers: gwHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      })
+      return ((await res.json()) as { result: CallToolResult }).result
+    }
+    const foundOff = await gwCall(FIND_TOOL, { query: 'computer' })
+    const foundOffText = foundOff.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+    expect(foundOffText).not.toContain('computer_list_apps')
+    expect(foundOffText).not.toContain('computer_click')
+
+    const gatewayDescribeOff = await gwCall(GATEWAY_TOOL, { tool: 'computer_list_apps' })
+    expect(gatewayDescribeOff.isError).toBe(true)
+    const gatewayRunOff = await gwCall(GATEWAY_TOOL, {
+      tool: 'computer_list_apps',
+      arguments: {},
+    })
+    expect(gatewayRunOff.isError).toBe(true)
+
+    // 4. Direct MCP tools/call to any computer_* tool returns an explicit unavailable error
+    //    without invoking the computer service.
+    const directOff = await rpc<CallToolResult>(service, 'tools/call', {
+      name: 'computer_list_apps',
+      arguments: {},
+    })
+    expect(directOff.isError).toBe(true)
+    expect(directOff.structuredContent).toMatchObject({ code: 'unavailable' })
+    expect(computerCall).not.toHaveBeenCalled()
+
+    // 5. Re-enabling dynamically restores all 12 tools, guideFlags, gateway lookup, and execution.
+    computerEnabled = true
+    const listedOn = await rpc<{ tools: Tool[] }>(service, 'tools/list', {})
+    const computerNames = listedOn.tools
+      .map((tool) => tool.name)
+      .filter((name) => name.startsWith('computer_'))
+    expect(computerNames).toHaveLength(12)
+    expect(service.guideFlags.computer).toBe(true)
+    expect(service.guidePrompt(true)).toContain('kettu-computer-use')
+
+    const guideOn = await rpc<CallToolResult>(service, 'tools/call', {
+      name: GUIDE_TOOL,
+      arguments: { topic: 'computer' },
+    })
+    expect(guideOn.isError).toBeUndefined()
+
+    const directOn = await rpc<CallToolResult>(service, 'tools/call', {
+      name: 'computer_list_apps',
+      arguments: {},
+    })
+    expect(directOn.isError).toBeUndefined()
+    expect(computerCall).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('OpenCode FolderGrant lifecycle across close/reopen, Windows casing, and process exit (#6422)', () => {
+  const SESSION_META_KEY = 'ai.opencode/sessionID'
+
+  function makeFolderService(options: {
+    platform?: 'win32' | 'darwin' | 'linux'
+    sessionMap: Map<string, string>
+    stepIds?: Set<string>
+  }) {
+    const stepIds = options.stepIds ?? new Set<string>()
+    const forgotten: string[] = []
+    const deps = {
+      log: () => {},
+      appVersion: '0.1.77',
+      ...(options.platform ? { platform: options.platform } : {}),
+      plan: {},
+      sessions: {
+        info: (id: string) => ({
+          id,
+          origin: stepIds.has(id) ? 'task' : 'user',
+          startedBy: null,
+          agentId: 'opencode',
+        }),
+      },
+      sessionOf: (_proc: AgentProcess, externalId: string) =>
+        options.sessionMap.get(externalId) ?? null,
+      workflow: {
+        library: { suggest: true, list: async () => [] },
+        marketplace: { publicWorkflows: async () => ({ status: 'signed_out', items: [] }) },
+        suggestions: {
+          suggest: async () => {
+            throw new Error('unused')
+          },
+          draft: async () => ({ problems: [] }),
+          keep: async () => ({ problems: [] }),
+        },
+        report: async () => ({
+          accepted: true,
+          checks: [],
+          next: { kind: 'end', end: 'done' },
+          facts: null,
+        }),
+        pick: async () => ({ accepted: true, checks: [], next: { kind: 'start', steps: [] } }),
+        isStep: (sessionId: string) => stepIds.has(sessionId),
+        agentOf: () => 'opencode',
+      },
+      router: {
+        handle: () => {},
+        upgrade: () => {},
+        upgradeEmpty: () => {},
+        forget: (key: string) => forgotten.push(key),
+        tools: async () => [],
+        call: async () => ({ content: [] }),
+      },
+    } as unknown as ArtifactServiceDeps
+    const service = new ArtifactService(deps)
+    services.push(service)
+    return { service, forgotten }
+  }
+
+  it('retains FolderGrant across last-session close and reopen without 401 while gating tools/call until a session rejoins', async () => {
+    const sessionMap = new Map([
+      ['oc-1', 's1'],
+      ['oc-2', 's2'],
+    ])
+    const { service, forgotten } = makeFolderService({ sessionMap })
+    await service.start()
+
+    let resolveClosed!: () => void
+    const proc: AgentProcess = {
+      closed: new Promise<void>((resolve) => {
+        resolveClosed = resolve
+      }),
+    }
+    const headersOf = (srv: { headers: { name: string; value: string }[] }) =>
+      Object.fromEntries(srv.headers.map((h) => [h.name, h.value]))
+
+    const [first] = service.folderServers(proc, '/repo', 's1', 'tiered')
+    if (!first || first.type !== 'http') throw new Error('Expected HTTP server')
+    const authHeaders = headersOf(first)
+
+    // Establish a stateful Streamable HTTP MCP session (as OpenCode does on mount).
+    const initRes = await fetch(first.url, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: INITIALIZE }),
+    })
+    expect(initRes.status).toBe(200)
+    const mcpSessionId = initRes.headers.get('mcp-session-id')
+    expect(mcpSessionId).toBeTruthy()
+    await initRes.body?.cancel()
+
+    // Close the only session in the folder while OpenCode stays running.
+    service.revoke('s1')
+    expect(forgotten).toHaveLength(0)
+
+    // OpenCode's SSE GET reconnect with the mounted folder token must NOT get 401.
+    const sseAbort = new AbortController()
+    const sseRes = await fetch(first.url, {
+      method: 'GET',
+      headers: {
+        ...authHeaders,
+        Accept: 'text/event-stream',
+        'Mcp-Session-Id': mcpSessionId!,
+      },
+      signal: sseAbort.signal,
+    })
+    expect(sseRes.status).toBe(200)
+    sseAbort.abort()
+    await sseRes.body?.cancel().catch(() => {})
+
+    // While no session is active in the folder, tools/call for the closed session is refused.
+    const blockedCall = await fetch(first.url, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Session-Id': mcpSessionId!,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'list_workflows', arguments: {}, _meta: { [SESSION_META_KEY]: 'oc-1' } },
+      }),
+    })
+    expect(blockedCall.status).toBe(200)
+    const blockedBody = (await blockedCall.json()) as { error?: { message: string } }
+    expect(blockedBody.error?.message).toContain('no session of this agent in this folder')
+
+    // Reopening a new session in the same folder reuses the exact same FolderGrant token.
+    const [reopened] = service.folderServers(proc, '/repo', 's2', 'tiered')
+    if (!reopened || reopened.type !== 'http') throw new Error('Expected HTTP server')
+    expect(headersOf(reopened).Authorization).toBe(authHeaders.Authorization)
+
+    // The reopened session can call tools immediately over the existing MCP session.
+    const okCall = await fetch(reopened.url, {
+      method: 'POST',
+      headers: {
+        ...headersOf(reopened),
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'Mcp-Session-Id': mcpSessionId!,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'list_workflows', arguments: {}, _meta: { [SESSION_META_KEY]: 'oc-2' } },
+      }),
+    })
+    expect(okCall.status).toBe(200)
+    const okBody = (await okCall.json()) as { result?: CallToolResult; error?: unknown }
+    expect(okBody.error).toBeUndefined()
+    expect(okBody.result?.isError).toBeUndefined()
+
+    // When the OpenCode server process exits, the FolderGrant is cleanly revoked.
+    resolveClosed()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(forgotten).toHaveLength(1)
+
+    const getAfterExit = await fetch(first.url, {
+      method: 'GET',
+      headers: {
+        ...authHeaders,
+        Accept: 'text/event-stream',
+        'Mcp-Session-Id': mcpSessionId!,
+      },
+    })
+    expect(getAfterExit.status).toBe(401)
+
+    const deleteAfterExit = await fetch(first.url, {
+      method: 'DELETE',
+      headers: {
+        ...authHeaders,
+        'Mcp-Session-Id': mcpSessionId!,
+      },
+    })
+    expect(deleteAfterExit.status).toBe(204)
+
+    // A newly started process in the same folder gets a fresh token.
+    const proc2: AgentProcess = { closed: new Promise<void>(() => {}) }
+    const [fresh] = service.folderServers(proc2, '/repo', 's2', 'tiered')
+    if (!fresh || fresh.type !== 'http') throw new Error('Expected HTTP server')
+    expect(headersOf(fresh).Authorization).not.toBe(authHeaders.Authorization)
+  })
+
+  it('reuses the retained FolderGrant across Windows drive-letter casing and separator variants after close/reopen', async () => {
+    const sessionMap = new Map([
+      ['oc-win-1', 'win-1'],
+      ['oc-win-2', 'win-2'],
+    ])
+    const { service } = makeFolderService({ platform: 'win32', sessionMap })
+    await service.start()
+
+    const proc: AgentProcess = { closed: new Promise<void>(() => {}) }
+    const headersOf = (srv: { headers: { name: string; value: string }[] }) =>
+      Object.fromEntries(srv.headers.map((h) => [h.name, h.value]))
+
+    const [first] = service.folderServers(proc, 'C:\\Work\\DemoRepo', 'win-1', 'tiered')
+    if (!first || first.type !== 'http') throw new Error('Expected HTTP server')
+    service.revoke('win-1')
+
+    const [second] = service.folderServers(proc, 'c:/work/demorepo/', 'win-2', 'tiered')
+    if (!second || second.type !== 'http') throw new Error('Expected HTTP server')
+    expect(headersOf(second).Authorization).toBe(headersOf(first).Authorization)
+  })
+
+  it('retracts workflow step tools via tools/list_changed when the sole workflow step session leaves a FolderGrant', async () => {
+    const stepIds = new Set(['step-only'])
+    const sessionMap = new Map([['oc-step', 'step-only']])
+    const { service } = makeFolderService({ stepIds, sessionMap })
+    await service.start()
+
+    const proc: AgentProcess = { closed: new Promise<void>(() => {}) }
+    const headersOf = (srv: { headers: { name: string; value: string }[] }) =>
+      Object.fromEntries(srv.headers.map((h) => [h.name, h.value]))
+
+    const [stepSrv] = service.folderServers(proc, '/repo', 'step-only', 'tiered')
+    if (!stepSrv || stepSrv.type !== 'http') throw new Error('Expected HTTP server')
+
+    let notified = 0
+    const client = new Client({ name: 'opencode-step-test', version: '1' })
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      notified++
+    })
+    const transport = new StreamableHTTPClientTransport(new URL(stepSrv.url), {
+      requestInit: { headers: headersOf(stepSrv) },
+    })
+    await client.connect(transport)
+    try {
+      expect((await client.listTools()).tools.map((t) => t.name)).toContain('report_step')
+      service.revoke('step-only')
+      await new Promise<void>((resolve, reject) => {
+        const deadline = Date.now() + 2000
+        const check = () => {
+          if (notified >= 1) return resolve()
+          if (Date.now() > deadline) return reject(new Error('Expected tools/list_changed'))
+          setTimeout(check, 10)
+        }
+        check()
+      })
+      expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('report_step')
+    } finally {
+      await client.close()
+    }
+  })
+})
+
+describe('Gemini FunctionDeclaration inputSchema projection (#6548)', () => {
+  const VALID_SCALAR_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array', 'object'])
+
+  function assertGeminiSchema(node: unknown, context: string): void {
+    expect(typeof node === 'object' && node !== null && !Array.isArray(node), context).toBe(true)
+    const schema = node as Record<string, unknown>
+    expect(typeof schema.type, `${context}.type`).toBe('string')
+    expect(VALID_SCALAR_TYPES.has(schema.type as string), `${context}.type`).toBe(true)
+    for (const combinator of ['anyOf', 'oneOf', 'allOf', 'not']) {
+      expect(schema[combinator], `${context}.${combinator}`).toBeUndefined()
+    }
+    if (schema.enum !== undefined) {
+      expect(schema.type, `${context}.enum`).toBe('string')
+      expect(Array.isArray(schema.enum), `${context}.enum`).toBe(true)
+      const values = schema.enum as unknown[]
+      expect(values.length, `${context}.enum`).toBeGreaterThan(0)
+      for (const value of values) {
+        expect(typeof value === 'string' && value.length > 0, `${context}.enum`).toBe(true)
+      }
+    }
+    if (schema.type === 'array') {
+      assertGeminiSchema(schema.items, `${context}.items`)
+    }
+    if (schema.properties && typeof schema.properties === 'object') {
+      for (const [key, prop] of Object.entries(schema.properties as Record<string, unknown>)) {
+        assertGeminiSchema(prop, `${context}.properties.${key}`)
+      }
+    }
+    if (
+      schema.additionalProperties &&
+      typeof schema.additionalProperties === 'object' &&
+      !Array.isArray(schema.additionalProperties)
+    ) {
+      assertGeminiSchema(schema.additionalProperties, `${context}.additionalProperties`)
+    }
+  }
+
+  async function listWithGrant(
+    service: ArtifactService,
+    sessionId: string,
+    listing: ToolListing,
+    geminiSchema: boolean,
+  ): Promise<Tool[]> {
+    const [server] = service.servers(sessionId, '/repo', listing, false, true, false, geminiSchema)
+    if (!server || server.type !== 'http') throw new Error('Expected HTTP server')
+    const response = await fetch(server.url, {
+      method: 'POST',
+      headers: {
+        ...Object.fromEntries(server.headers.map((header) => [header.name, header.value])),
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    const body = (await response.json()) as { result: { tools: Tool[] } }
+    return body.result.tools
+  }
+
+  it('projects tools/list inputSchemas when geminiSchema=true while keeping CORE_TOOLS and STEP_CORE_TOOLS within 16,800 bytes', async () => {
+    const service = await everythingOn()
+
+    const coreTools = await listWithGrant(service, 's-gemini-core', 'core', true)
+    expect(coreTools.length).toBeGreaterThan(0)
+    for (const tool of coreTools) {
+      assertGeminiSchema(tool.inputSchema, `core:${tool.name}`)
+    }
+    const coreBytes = coreTools.reduce(
+      (sum, tool) => sum + JSON.stringify(declared(tool)).length,
+      0,
+    )
+    expect(coreBytes).toBeLessThanOrEqual(16_800)
+
+    const listAgents = coreTools.find((tool) => tool.name === 'list_agents')!
+    const listAgentsProps = listAgents.inputSchema.properties as Record<
+      string,
+      Record<string, unknown>
+    >
+    expect(listAgentsProps.host.type).toBe('string')
+    expect(listAgentsProps.host.nullable).toBeUndefined()
+
+    const startSession = coreTools.find((tool) => tool.name === 'start_session')!
+    const startProps = startSession.inputSchema.properties as Record<
+      string,
+      Record<string, unknown>
+    >
+    expect(startProps.project.type).toBe('string')
+    expect(startProps.project.nullable).toBe(true)
+    expect(startProps.replaces).toEqual({
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Idle child id(s) to auto-archive.',
+    })
+
+    // Step-core tools under Gemini projection also stay valid and within 16,800 bytes.
+    const stepService = new ArtifactService({
+      log: () => {},
+      appVersion: '0.1.77',
+      plan: {},
+      suggest: { note: () => true },
+      sessions: {
+        info: (id: string) => ({ id, origin: 'task', startedBy: null, agentId: 'antigravity' }),
+      },
+      memory: { service: { enabled: true } },
+      market: { on: true },
+      computer: { call: () => Promise.reject(new Error('not in this test')) },
+      workflow: { library: { suggest: true }, isStep: () => true },
+      genui: {},
+      fileAccess: {},
+      skills: { of: () => [] },
+    } as unknown as ArtifactServiceDeps)
+    services.push(stepService)
+    await stepService.start()
+
+    const stepTools = await listWithGrant(stepService, 's-gemini-step', 'core', true)
+    for (const name of STEP_CORE_TOOLS) {
+      expect(stepTools.map((tool) => tool.name)).toContain(name)
+    }
+    for (const tool of stepTools) {
+      assertGeminiSchema(tool.inputSchema, `step:${tool.name}`)
+    }
+    const stepBytes = stepTools.reduce(
+      (sum, tool) => sum + JSON.stringify(declared(tool)).length,
+      0,
+    )
+    expect(stepBytes).toBeLessThanOrEqual(16_800)
+
+    // On-demand gateway tool docs (`call_kettu_tool` without arguments) keep canonical JSON Schema.
+    const [gwServer] = service.servers('s-gemini-core', '/repo', 'core', false, true, false, true)
+    if (!gwServer || gwServer.type !== 'http') throw new Error('Expected HTTP server')
+    const describedRes = await fetch(gwServer.url, {
+      method: 'POST',
+      headers: {
+        ...Object.fromEntries(gwServer.headers.map((header) => [header.name, header.value])),
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: GATEWAY_TOOL, arguments: { tool: 'start_session' } },
+      }),
+    })
+    const describedBody = (await describedRes.json()) as { result: CallToolResult }
+    expect(texts(describedBody.result)).toContain('"type":["string","null"]')
+  })
+
+  it('preserves canonical JSON Schema when geminiSchema=false', async () => {
+    const service = await everythingOn()
+    const tools = await listWithGrant(service, 's-canonical', 'all', false)
+    const startSession = tools.find((tool) => tool.name === 'start_session')!
+    const startProps = startSession.inputSchema.properties as Record<
+      string,
+      Record<string, unknown>
+    >
+    expect(startProps.project.type).toEqual(['string', 'null'])
+    expect(startProps.project.nullable).toBeUndefined()
+  })
+
+  it('applies Gemini projection over External MCP for Gemini/Antigravity clients and preserves canonical schema for other clients', async () => {
+    const service = new ArtifactService({
+      log: () => {},
+      appVersion: '0.1.77',
+      plan: {},
+      suggest: { note: () => true },
+      sessions: {},
+      memory: { service: { enabled: true } },
+      market: { on: true },
+      extensions: {},
+      settings: {},
+      routines: {},
+      mcp: {},
+      bots: {},
+      workflow: { library: { suggest: true }, isStep: () => false },
+      skills: { of: () => [] },
+    } as unknown as ArtifactServiceDeps)
+    services.push(service)
+    await service.start()
+    const token = 'kettu_mcp_gemini_test_token_0123456789'
+    const configured = await service.configureExternal(
+      { enabled: true, httpEnabled: true, port: 0 },
+      token,
+    )
+    expect(configured.error).toBeNull()
+    const url = service.externalHttpUrl!
+
+    const listAsClient = async (clientName: string): Promise<Tool[]> => {
+      const client = new Client({ name: clientName, version: '1.0.0' })
+      const transport = new StreamableHTTPClientTransport(new URL(url), {
+        requestInit: {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Kettu-Project': '/repo',
+          },
+        },
+      })
+      await client.connect(transport)
+      try {
+        return (await client.listTools()).tools
+      } finally {
+        await client.close()
+      }
+    }
+
+    for (const geminiClientName of ['gemini-cli', 'Antigravity CLI']) {
+      const geminiTools = await listAsClient(geminiClientName)
+      expect(geminiTools.length).toBeGreaterThan(0)
+      for (const tool of geminiTools) {
+        assertGeminiSchema(tool.inputSchema, `external(${geminiClientName}):${tool.name}`)
+      }
+      const startProps = geminiTools.find((tool) => tool.name === 'start_session')!.inputSchema
+        .properties as Record<string, Record<string, unknown>>
+      expect(startProps.project.type).toBe('string')
+      expect(startProps.project.nullable).toBe(true)
+    }
+
+    const claudeTools = await listAsClient('claude-code')
+    const claudeStartProps = claudeTools.find((tool) => tool.name === 'start_session')!.inputSchema
+      .properties as Record<string, Record<string, unknown>>
+    expect(claudeStartProps.project.type).toEqual(['string', 'null'])
+    expect(claudeStartProps.project.nullable).toBeUndefined()
+  })
+})
+
+describe('内置 MCP 与内置 Skills 彻底关闭后的上下文裁剪 (#6109)', () => {
+  it('仅保留 genui 与 plan 时，各链路提示词、MCP instructions、工具清单与跨主题引用均不泄露已关闭能力', async () => {
+    const onlyUiAndPlan: BuiltinMcpFilter = {
+      disabledGroups: KETTU_BUILTIN_GROUPS.filter((group) => group !== 'genui' && group !== 'plan'),
+    }
+    const deps = {
+      log: () => {},
+      plan: {},
+      suggest: { note: () => true },
+      sessions: { info: () => ({ id: 's1', origin: 'user', startedBy: null }) },
+      memory: { service: { enabled: true } },
+      market: { on: true },
+      extensions: {},
+      computer: { call: () => Promise.reject(new Error('not in this test')) },
+      workflow: { library: { suggest: true }, isStep: () => false },
+      genui: {},
+      decision: {},
+      inbox: {},
+      settings: {},
+      routines: {},
+      mcp: {},
+      bots: {},
+      fileAccess: {},
+      skills: { of: (id: string) => (id === 'agy-1' ? [] : null) },
+      builtinFilter: () => onlyUiAndPlan,
+    } as unknown as ArtifactServiceDeps
+    const service = new ArtifactService(deps)
+    services.push(service)
+    await service.start()
+
+    // 1. memory 能力组关闭时，同步汇报禁用并清空可用记忆工具
+    expect(service.isMemoryGroupDisabled()).toBe(true)
+    expect(service.memoryAccessFor('codex-1')).toBeNull()
+    expect(service.memoryAccessFor('agy-1')).toBeNull()
+
+    // 2. Codex (skills=true, tiered)：server.prompt、initialize instructions 与 tools/list 均只含 genui/plan
+    const [codexServer] = service.servers('codex-1', '/repo', 'tiered', false, true, true)
+    expect(codexServer?.type).toBe('http')
+    if (codexServer?.type !== 'http') throw new Error('Expected HTTP server')
+    expect(codexServer.prompt).toContain('kettu-genui')
+    expect(codexServer.prompt).toContain(PLAN_PROMPT)
+    for (const leaked of [
+      'kettu-terminals',
+      'kettu-browser',
+      'kettu-artifacts',
+      'kettu-sessions',
+      'kettu-devices',
+      'kettu-workflows',
+      'kettu-bots',
+      'browser_navigate',
+      'call_kettu_tool',
+      'your memory',
+    ]) {
+      expect(codexServer.prompt).not.toContain(leaked)
+    }
+
+    const codexHeaders = {
+      ...Object.fromEntries(codexServer.headers.map((h) => [h.name, h.value])),
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    }
+    const codexInit = (await (
+      await fetch(codexServer.url, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: INITIALIZE }),
+      })
+    ).json()) as { result: { instructions?: string } }
+    const codexInstr = codexInit.result.instructions ?? ''
+    for (const leaked of [
+      'a web page',
+      'a device',
+      'a terminal',
+      'an artifact comment',
+      'another session',
+      'password',
+      'call_kettu_tool',
+      'Memory:',
+      'Terminals:',
+    ]) {
+      expect(codexInstr).not.toContain(leaked)
+    }
+
+    const codexList = (await (
+      await fetch(codexServer.url, {
+        method: 'POST',
+        headers: codexHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      })
+    ).json()) as { result: { tools: Tool[] } }
+    const codexNames = codexList.result.tools.map((t) => t.name)
+    expect(codexNames).toContain('render_ui')
+    expect(codexNames).toContain('set_plan')
+    expect(codexNames).not.toContain(GATEWAY_TOOL)
+    expect(codexNames).not.toContain('terminal_run')
+    expect(codexNames).not.toContain('remember')
+    expect(codexNames).not.toContain('browser_navigate')
+
+    // 3. Antigravity (skills=false, core)：guidePrompt 不再提及 memory；genui 指南不再提及 create_artifact / request_decision
+    const [agyServer] = service.servers('agy-1', '/repo', 'core', 'marker', false, false)
+    expect(agyServer?.type).toBe('http')
+    if (agyServer?.type !== 'http') throw new Error('Expected HTTP server')
+    const agyGuide = service.guidePrompt(false, 'core', 'marker', false, 'agy-1')
+    expect(agyGuide).toContain('(genui)')
+    expect(agyGuide).toContain('such as one a topic names')
+    expect(agyGuide).not.toContain('or your memory')
+    expect(agyGuide).not.toContain('terminals')
+    expect(agyGuide).not.toContain('browser_navigate')
+
+    const agyHeaders = {
+      ...Object.fromEntries(agyServer.headers.map((h) => [h.name, h.value])),
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    }
+    const agyInit = (await (
+      await fetch(agyServer.url, {
+        method: 'POST',
+        headers: agyHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: INITIALIZE }),
+      })
+    ).json()) as { result: { instructions?: string } }
+    const agyInstr = agyInit.result.instructions ?? ''
+    expect(agyInstr).toContain('In-session GenUI:')
+    expect(agyInstr).toContain('Topic genui.')
+    for (const leaked of [
+      'a web page',
+      'a device',
+      'a terminal',
+      'an artifact comment',
+      'another session',
+      'password',
+      'Memory:',
+      'Terminals:',
+      'Browser:',
+      'Artifacts:',
+      'Sessions:',
+    ]) {
+      expect(agyInstr).not.toContain(leaked)
+    }
+
+    const genuiGuideRes = (await (
+      await fetch(agyServer.url, {
+        method: 'POST',
+        headers: agyHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: GUIDE_TOOL, arguments: { topic: 'genui' } },
+        }),
+      })
+    ).json()) as { result: CallToolResult }
+    const genuiText = texts(genuiGuideRes.result)
+    expect(genuiText).toContain('render_ui')
+    expect(genuiText).not.toContain('create_artifact')
+    expect(genuiText).not.toContain('request_decision')
+
+    const termGuideRes = (await (
+      await fetch(agyServer.url, {
+        method: 'POST',
+        headers: agyHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: GUIDE_TOOL, arguments: { topic: 'terminals' } },
+        }),
+      })
+    ).json()) as { result: CallToolResult }
+    expect(termGuideRes.result.isError).toBe(true)
+    expect(texts(termGuideRes.result)).toBe('topic must be one of genui.')
+  })
+
+  it('全部内置能力组关闭时，清空 read_kettu_guide 与空网关 call_kettu_tool，且引导段不残留多余工具声明', async () => {
+    const allOff: BuiltinMcpFilter = { disabledGroups: [...KETTU_BUILTIN_GROUPS] }
+    const deps = {
+      log: () => {},
+      plan: {},
+      sessions: { info: () => ({ id: 'child-1', origin: 'user', startedBy: 'parent-1' }) },
+      memory: { service: { enabled: true } },
+      builtinFilter: () => allOff,
+    } as unknown as ArtifactServiceDeps
+    const service = new ArtifactService(deps)
+    services.push(service)
+    await service.start()
+
+    const [server] = service.servers('child-1', '/repo', 'core', false, true, false)
+    expect(server?.type).toBe('http')
+    if (server?.type !== 'http') throw new Error('Expected HTTP server')
+    expect(server.autoAllow).not.toContain(GUIDE_TOOL)
+    expect(server.prompt).not.toContain('kettu MCP server')
+    expect(server.prompt).not.toContain(GUIDE_TOOL)
+    expect(server.prompt).not.toContain(GATEWAY_TOOL)
+    expect(server.prompt).not.toContain('list_skills')
+    expect(server.prompt).not.toContain(PLAN_PROMPT)
+
+    const headers = {
+      ...Object.fromEntries(server.headers.map((h) => [h.name, h.value])),
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    }
+    const listed = (await (
+      await fetch(server.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      })
+    ).json()) as { result: { tools: Tool[] } }
+    expect(listed.result.tools).toEqual([])
+
+    const init = (await (
+      await fetch(server.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: INITIALIZE }),
+      })
+    ).json()) as { result: { instructions?: string } }
+    const instr = init.result.instructions ?? ''
+    expect(instr).not.toContain('Session scope:')
+    expect(instr).not.toContain(GUIDE_TOOL)
+    expect(instr).not.toContain('request_file_access')
+    expect(instr).not.toContain('a terminal')
+
+    const callGuideRes = (await (
+      await fetch(server.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: GUIDE_TOOL, arguments: { topic: 'terminals' } },
+        }),
+      })
+    ).json()) as { result: CallToolResult }
+    expect(callGuideRes.result.isError).toBe(true)
+    expect(texts(callGuideRes.result)).toBe('No Kettu guide topics are currently enabled.')
+  })
+
+  it('单独关闭内置 Skill 或单工具时，同步裁剪 read_kettu_guide 主题、跨主题指引与 memoryAccessFor', async () => {
+    const disabledTools = ['terminal_run', 'remember', 'update_memory', 'forget_memory']
+    const disabledBuiltinSkills = ['kettu-terminals', 'kettu-artifacts']
+    const deps = {
+      log: () => {},
+      plan: {},
+      sessions: {},
+      memory: { service: { enabled: true } },
+      builtinFilter: () => ({ disabledTools }),
+      disabledBuiltinSkills: () => disabledBuiltinSkills,
+    } as unknown as ArtifactServiceDeps
+    const service = new ArtifactService(deps)
+    services.push(service)
+    await service.start()
+
+    // 1. 单独关闭 kettu-terminals / kettu-artifacts 后，非目录 Agent 的 read_kettu_guide 与引导段同步隐藏对应主题
+    const { tools } = await rpc<{ tools: Tool[] }>(service, 'tools/list', {})
+    const guide = tools.find((tool) => tool.name === GUIDE_TOOL)!
+    const enumTopics = (guide.inputSchema.properties as { topic: { enum: string[] } }).topic.enum
+    expect(enumTopics).not.toContain('terminals')
+    expect(enumTopics).not.toContain('artifacts')
+    expect(enumTopics).not.toContain('files')
+    expect(enumTopics).not.toContain('canvas')
+    expect(enumTopics).not.toContain('runtime')
+    expect(enumTopics).toContain('browser')
+
+    const nonSkillGuide = service.guidePrompt(false, 'all', false, true)
+    expect(nonSkillGuide).not.toContain('terminals')
+    expect(nonSkillGuide).not.toContain('(artifacts)')
+
+    // 2. terminal_run 单关后，browser 指南不再引导到 Kettu 终端，MCP instructions 不再提及 terminal_run 或已关主题
+    const browserGuide = await rpc<CallToolResult>(service, 'tools/call', {
+      name: GUIDE_TOOL,
+      arguments: { topic: 'browser' },
+    })
+    expect(texts(browserGuide)).not.toContain('terminal the user sees')
+    expect(texts(browserGuide)).not.toContain('topic `terminals`')
+
+    const init = await rpc<{ instructions?: string }>(service, 'initialize', INITIALIZE)
+    expect(init.instructions).not.toContain('terminal_run')
+    expect(init.instructions).not.toContain('Topic terminals.')
+    expect(init.instructions).not.toContain('Topic artifacts;')
+
+    // 3. 记忆仅关闭写工具时仍保留只读工具集，不误判为整组关闭
+    expect(service.isMemoryGroupDisabled()).toBe(false)
+    expect(service.memoryAccessFor()).toEqual({
+      read: true,
+      list: true,
+      write: false,
+      update: false,
+      forget: false,
+    })
   })
 })

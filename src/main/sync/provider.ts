@@ -9,12 +9,21 @@ import {
   type AgentId,
   type HarnessId,
 } from '@shared/agents'
-import type { Bot, BotAvatar } from '@shared/bots'
-import type {
-  HostSyncInstalledPlugin,
-  HostSyncMemoryEntry,
-  HostSyncProjectMetaItem,
-  SyncUnavailableScope,
+import {
+  botSyncMode,
+  isBotSyncMode,
+  type Bot,
+  type BotAvatar,
+  type BotSyncMode,
+} from '@shared/bots'
+import {
+  disambiguatedPortableProjectKey,
+  normalizePortableProjectLabel,
+  normalizePortableRepoId,
+  type HostSyncInstalledPlugin,
+  type HostSyncMemoryEntry,
+  type HostSyncProjectMetaItem,
+  type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
 import {
   DEFAULT_SYNC_OPTIONAL_DOMAINS,
@@ -26,6 +35,7 @@ import { HANDLE, LISTING_ID, VERSION } from '@shared/market-publish'
 import type { MarketServer, MarketSkill, McpRun, McpSpec, McpValue } from '@shared/marketplace'
 import type { McpProjects } from '@shared/mcp-insight'
 import type { InstalledKettuPlugin, PluginSettingValue } from '@shared/plugins'
+import { normalizeMemoryProvidersConfig, type MemoryProvidersConfig } from '@shared/plugin-memory'
 import {
   PROVIDER_PROTOCOLS,
   type ModelPrice,
@@ -44,12 +54,16 @@ import type {
   Schedule,
   TimeLimitMinutes,
 } from '@shared/routines'
-import type { SettingsFile } from '@shared/settings'
+import type { HostRelayRoute } from '@shared/remote/hosts'
+import { isOwnRelayId } from '@shared/remote/relay'
+import type { OwnRelayConfig, RelayRoutingMode, SettingsFile } from '@shared/settings'
 import type {
   ManagedSshServer,
+  SshCredentialMeta,
   SshCredentialSecret,
   SshHostKey,
   SshServerTier,
+  SshSignInMode,
 } from '@shared/ssh-vault'
 import {
   BUILTIN_THEME_ID,
@@ -135,6 +149,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.sidebarHover',
   'appearance.sidebarAutoFollow',
   'appearance.closeSidePanelWithLastTab',
+  'appearance.sidebarPins',
   'appearance.thisComputerName',
   'appearance.sidebarOrder',
   'appearance.sidebarHidden',
@@ -159,6 +174,7 @@ export const PORTABLE_SETTINGS_KEYS = [
   'notifications.turnEnded',
   'notifications.error',
   'notifications.routines',
+  'notifications.botWork',
   'notifications.updates',
   'notifications.planLimits',
   'notifications.sound',
@@ -190,6 +206,10 @@ export const PORTABLE_SETTINGS_KEYS = [
   'usage.indicators',
   'updates.automatic',
   'updates.source',
+  // Note: updates.channel stays machine-local so opting one computer into beta never switches
+  // other synced computers away from stable.
+  'updates.autoUpdateSafeExtensions',
+  'memory.providers',
 ] as const
 
 export type PortableSettingKey = (typeof PORTABLE_SETTINGS_KEYS)[number]
@@ -463,6 +483,12 @@ export interface PortablePluginItem {
   needsCredentials: boolean
 }
 
+export interface LocalBotOwnerIdentity {
+  hostId: string | null
+  hostName: string | null
+  deviceId: string | null
+}
+
 export interface LocalBotPersonaInput {
   bot: Bot
   roleMarkdown: string
@@ -484,6 +510,11 @@ export interface PortableBotPersonaItem {
   notify?: Bot['notify']
   collab?: Bot['collab']
   showWorkInProjects?: Bot['showWorkInProjects']
+  syncMode?: BotSyncMode
+  homeHostId?: string | null
+  homeHostName?: string | null
+  homeDeviceId?: string | null
+  homeClaimedAt?: number
 }
 
 export interface PortableRoutineItem {
@@ -514,8 +545,29 @@ export interface PortableSshBookmarkItem {
   groups: string[]
   tier: SshServerTier
   note: string
+  signIn?: SshSignInMode
+  credentialId?: string
   jumpServerId?: string
   hostKey?: SshHostKey
+}
+
+export interface PortableSshCredentialItem {
+  kind: 'ssh_credential'
+  id: string
+  name: string
+  authType: 'managed_key' | 'managed_password'
+  keyAlgorithm?: string
+  keyFingerprint?: string
+  hasPassphrase?: boolean
+}
+
+export interface PortableOwnRelayItem {
+  kind: 'own_relay'
+  id: string
+  name: string | null
+  url: string
+  pin: string | null
+  enabled: boolean
 }
 
 export interface PortableProviderModel {
@@ -550,7 +602,11 @@ export interface PortableModelProviderItem {
 }
 
 export type PortableOptionalItem =
-  PortableBotPersonaItem | PortableRoutineItem | PortableSshBookmarkItem | PortableModelProviderItem
+  | PortableBotPersonaItem
+  | PortableRoutineItem
+  | PortableSshBookmarkItem
+  | PortableSshCredentialItem
+  | PortableModelProviderItem
 
 /** 轻量跨端客户端偏好键白名单（Desktop / Web / Mobile 共享，单对象解密即用）。 */
 export const CLIENT_PREFS_KEYS = [
@@ -582,17 +638,25 @@ export type PortableSecretItem =
   | { kind: 'bot_webhook_secret'; entryId: string; secret: string }
   | { kind: 'bot_channel_secret'; connectionId: string; values: Record<string, string> }
   | { kind: 'ssh_secret'; credentialId: string; secret: SshCredentialSecret }
-  | { kind: 'own_relay_key'; accessKey: string }
+  | { kind: 'own_relay_key'; relayId?: string; accessKey: string }
   | { kind: 'cloudflare_token'; apiToken: string }
 
 export type PortableHostsNetworkItem =
   | PortableSshBookmarkItem
+  | PortableSshCredentialItem
+  | PortableOwnRelayItem
   | {
       kind: 'relay_prefs'
       relayRegions?: string[] | null
       ownRelayEnabled?: boolean
       ownRelayUrl?: string | null
       ownRelayPin?: string | null
+      ownRelays?: OwnRelayConfig[]
+      relayMode?: RelayRoutingMode
+      officialRelay?: boolean
+      communityRelay?: boolean
+      relayOrder?: string[]
+      webhookRelayId?: string | null
       allowUserForwards?: boolean
       allowLanForwards?: boolean
       inboxRequireConfirm?: boolean
@@ -602,7 +666,7 @@ export type PortableHostsNetworkItem =
       kind: 'host_alias'
       hostId: string
       displayName?: string | null
-      relayRoute?: 'auto' | 'official' | 'own'
+      relayRoute?: HostRelayRoute
     }
 
 export type PortableTasksBoardItem = HostSyncProjectMetaItem
@@ -622,18 +686,29 @@ export interface LocalSecretsVaultInput {
   botWebhookSecrets?: Record<string, string>
   botChannelSecrets?: Record<string, Record<string, string>>
   sshSecrets?: Record<string, SshCredentialSecret>
+  /** Legacy single self-hosted relay key (kept for older sync adapters). */
   ownRelayKey?: string | null
+  /** Per-ID self-hosted relay access keys synced as `service:own-relay-key:<id>`. */
+  ownRelayKeys?: Record<string, string>
   cloudflareToken?: string | null
 }
 
 /** 跨机可移植主机/网络/中继偏好输入（严禁含主机/设备私钥或中继密钥）。 */
 export interface LocalHostsNetworkInput {
   sshBookmarks?: ManagedSshServer[]
+  sshCredentials?: SshCredentialMeta[]
+  ownRelays?: OwnRelayConfig[]
   relayPrefs?: {
     relayRegions?: string[] | null
     ownRelayEnabled?: boolean
     ownRelayUrl?: string | null
     ownRelayPin?: string | null
+    ownRelays?: OwnRelayConfig[]
+    relayMode?: RelayRoutingMode
+    officialRelay?: boolean
+    communityRelay?: boolean
+    relayOrder?: string[]
+    webhookRelayId?: string | null
     allowUserForwards?: boolean
     allowLanForwards?: boolean
     inboxRequireConfirm?: boolean
@@ -642,7 +717,7 @@ export interface LocalHostsNetworkInput {
   hostAliases?: Array<{
     hostId: string
     displayName?: string | null
-    relayRoute?: 'auto' | 'official' | 'own'
+    relayRoute?: HostRelayRoute
   }>
 }
 
@@ -671,12 +746,16 @@ export interface LocalSyncInput {
   plugins?: ReadonlyArray<InstalledKettuPlugin | HostSyncInstalledPlugin>
   optional?: {
     botPersonas?: LocalBotPersonaInput[]
+    botOwner?: LocalBotOwnerIdentity
     routines?: Routine[]
     sshBookmarks?: ManagedSshServer[]
+    sshCredentials?: SshCredentialMeta[]
     modelProviders?: ModelProvider[]
   }
   /** 结构化全量记忆输入（Global / Project / Bot），导出至 `memory` 域。 */
   memories?: HostSyncMemoryEntry[]
+  /** Memory backend routing config (`defaultBackend` + `layerOverrides`), exported under `settings`. */
+  memoryProviders?: MemoryProvidersConfig
   /** 结构化 E2EE 凭据库输入，仅导出至独立 HKDF 子密钥加密的 `secrets` 域。 */
   secretsVault?: LocalSecretsVaultInput
   /** 结构化主机/SSH/中继偏好输入，导出至 `hosts-network` 域。 */
@@ -841,6 +920,12 @@ export function extractPortableSettings(
         if (isHarnessId(agentKey)) filtered[compoundKey] = cloneJson(val)
       }
       out[key] = filtered
+      continue
+    }
+
+    if (key === 'memory.providers') {
+      if (!isRecord(raw)) continue
+      out[key] = normalizeMemoryProvidersConfig(raw)
       continue
     }
 
@@ -1422,13 +1507,29 @@ export function sanitizePluginItem(
   }
 }
 
-/** 导出 Bot 人设模板（剥离所有渠道凭据、Webhook、授权主机路径与运行态会话）。 */
-export function sanitizeBotPersona(input: LocalBotPersonaInput): PortableBotPersonaItem {
+/** Exports a Bot persona for E2EE sync, stripping credentials, webhooks, grants and sessions. */
+export function sanitizeBotPersona(
+  input: LocalBotPersonaInput,
+  owner?: LocalBotOwnerIdentity,
+): PortableBotPersonaItem {
   const { bot, roleMarkdown } = input
   const safeAvatar: Exclude<BotAvatar, { kind: 'image' }> =
     bot.avatar.kind === 'image'
       ? { kind: 'preset', preset: 'fox', palette: 'fox' }
       : cloneJson(bot.avatar)
+  const syncMode = botSyncMode(bot)
+  const cleanHostId =
+    owner && typeof owner.hostId === 'string' && owner.hostId.trim().length > 0
+      ? owner.hostId.trim()
+      : null
+  const cleanHostName =
+    owner && typeof owner.hostName === 'string' && owner.hostName.trim().length > 0
+      ? owner.hostName.trim()
+      : null
+  const cleanDeviceId =
+    owner && typeof owner.deviceId === 'string' && owner.deviceId.trim().length > 0
+      ? owner.deviceId.trim()
+      : null
   return {
     kind: 'bot_persona',
     id: bot.id,
@@ -1445,7 +1546,39 @@ export function sanitizeBotPersona(input: LocalBotPersonaInput): PortableBotPers
     ...(bot.notify !== undefined ? { notify: cloneJson(bot.notify) } : {}),
     ...(bot.collab !== undefined ? { collab: cloneJson(bot.collab) } : {}),
     ...(bot.showWorkInProjects === true ? { showWorkInProjects: true } : {}),
+    syncMode,
+    ...(syncMode === 'single_host' && cleanHostId !== null ? { homeHostId: cleanHostId } : {}),
+    ...(syncMode === 'single_host' && cleanHostName !== null
+      ? { homeHostName: cleanHostName }
+      : {}),
+    ...(syncMode === 'single_host' && cleanDeviceId !== null
+      ? { homeDeviceId: cleanDeviceId }
+      : {}),
+    ...(syncMode === 'single_host' &&
+    typeof bot.homeClaimedAt === 'number' &&
+    Number.isFinite(bot.homeClaimedAt)
+      ? { homeClaimedAt: bot.homeClaimedAt }
+      : {}),
   }
+}
+
+/**
+ * Normalizes an incoming synced Bot persona before merge/apply, ensuring legacy payloads without
+ * `syncMode` or `homeDeviceId` default to `'single_host'` attributed to `sourceDeviceId`.
+ */
+export function prepareBotPersonaForApply(
+  item: PortableBotPersonaItem,
+  context: { sourceDeviceId: string | null },
+): PortableBotPersonaItem {
+  const syncMode: BotSyncMode = isBotSyncMode(item.syncMode) ? item.syncMode : 'single_host'
+  const copy = cloneJson(item)
+  copy.syncMode = syncMode
+  if (syncMode === 'single_host') {
+    if (!copy.homeDeviceId && context.sourceDeviceId) {
+      copy.homeDeviceId = context.sourceDeviceId
+    }
+  }
+  return copy
 }
 
 /** 导出 Routine 模板：剥离本机绝对路径与执行历史，并强制置 `enabled: false` 防跨机重复触发。 */
@@ -1487,9 +1620,62 @@ export function prepareRoutineForApply(
   }
 }
 
-/** 导出 SSH 主机书签元数据（仅主机/端口/用户/别名/公钥指纹，绝不携带私钥、口令或本机密钥路径）。 */
-export function sanitizeSshBookmark(server: ManagedSshServer): PortableSshBookmarkItem | null {
+/**
+ * Exports portable SSH credential metadata (`managed_key` / `managed_password` only).
+ * Excludes host-local `key_file` and `ssh_agent` entries and never carries secret material.
+ */
+export function sanitizeSshCredential(cred: SshCredentialMeta): PortableSshCredentialItem | null {
+  if (cred.deletedAt) return null
+  if (cred.authType !== 'managed_key' && cred.authType !== 'managed_password') return null
+  if (typeof cred.id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(cred.id)) return null
+  const name = typeof cred.name === 'string' ? cred.name.trim() : ''
+  if (!name) return null
+  if (cred.authType === 'managed_key') {
+    return {
+      kind: 'ssh_credential',
+      id: cred.id,
+      name,
+      authType: 'managed_key',
+      ...(typeof cred.keyAlgorithm === 'string' && cred.keyAlgorithm.trim().length > 0
+        ? { keyAlgorithm: cred.keyAlgorithm.trim() }
+        : {}),
+      ...(typeof cred.keyFingerprint === 'string' && cred.keyFingerprint.trim().length > 0
+        ? { keyFingerprint: cred.keyFingerprint.trim() }
+        : {}),
+      ...(typeof cred.hasPassphrase === 'boolean' ? { hasPassphrase: cred.hasPassphrase } : {}),
+    }
+  }
+  return {
+    kind: 'ssh_credential',
+    id: cred.id,
+    name,
+    authType: 'managed_password',
+  }
+}
+
+/**
+ * Exports SSH bookmark metadata (host/port/user/alias/hostKey plus portable `signIn` and
+ * `credentialId` references), stripping private keys, passwords, and local config paths.
+ */
+export function sanitizeSshBookmark(
+  server: ManagedSshServer,
+  options?: { portableCredentialIds?: ReadonlySet<string> },
+): PortableSshBookmarkItem | null {
   if (server.deletedAt) return null
+  const signIn: SshSignInMode | undefined =
+    server.signIn === 'ssh_config' || server.signIn === 'credential' ? server.signIn : undefined
+  const rawCredentialId =
+    signIn !== 'ssh_config' &&
+    typeof server.credentialId === 'string' &&
+    server.credentialId.trim().length > 0
+      ? server.credentialId.trim()
+      : undefined
+  const credentialId =
+    rawCredentialId &&
+    (options?.portableCredentialIds === undefined ||
+      options.portableCredentialIds.has(rawCredentialId))
+      ? rawCredentialId
+      : undefined
   return {
     kind: 'ssh_bookmark',
     id: server.id,
@@ -1500,8 +1686,29 @@ export function sanitizeSshBookmark(server: ManagedSshServer): PortableSshBookma
     groups: [...server.groups],
     tier: server.tier,
     note: server.note,
+    ...(signIn ? { signIn } : {}),
+    ...(credentialId ? { credentialId } : {}),
     ...(server.jumpServerId ? { jumpServerId: server.jumpServerId } : {}),
     ...(server.hostKey ? { hostKey: cloneJson(server.hostKey) } : {}),
+  }
+}
+
+/** Exports a single self-hosted relay config entry for per-relay sync without access keys. */
+export function sanitizeOwnRelay(entry: OwnRelayConfig): PortableOwnRelayItem | null {
+  if (!entry || typeof entry !== 'object') return null
+  if (typeof entry.id !== 'string' || !isOwnRelayId(entry.id)) return null
+  const rawUrl = typeof entry.url === 'string' ? entry.url.trim() : ''
+  if (!rawUrl) return null
+  const url = sanitizeUrlSecrets(rawUrl).url
+  const name = typeof entry.name === 'string' ? entry.name : null
+  const pin = typeof entry.pin === 'string' && entry.pin.length > 0 ? entry.pin : null
+  return {
+    kind: 'own_relay',
+    id: entry.id,
+    name,
+    url,
+    pin,
+    enabled: Boolean(entry.enabled),
   }
 }
 
@@ -1661,6 +1868,9 @@ export function exportPortableWorkspace(
 
   // 1. settings 域
   const settings = extractPortableSettings(input.settings)
+  if (input.memoryProviders) {
+    settings['memory.providers'] = normalizeMemoryProvidersConfig(input.memoryProviders)
+  }
 
   // 2. themes 域
   const themes: Record<string, PortableThemeItem> = {}
@@ -1797,7 +2007,8 @@ export function exportPortableWorkspace(
   const optional: Record<string, PortableOptionalItem> = {}
   if (optionalFlags.botPersonas) {
     for (const botInput of input.optional?.botPersonas ?? []) {
-      const clean = sanitizeBotPersona(botInput)
+      if (botInput.bot.relocatedTo) continue
+      const clean = sanitizeBotPersona(botInput, input.optional?.botOwner)
       optional[`bot-persona:${clean.id}`] = clean
     }
   }
@@ -1808,8 +2019,22 @@ export function exportPortableWorkspace(
     }
   }
   if (optionalFlags.sshBookmarks) {
+    let portableCredentialIds: Set<string> | undefined
+    if (input.optional?.sshCredentials !== undefined) {
+      portableCredentialIds = new Set<string>()
+      for (const cred of input.optional.sshCredentials) {
+        const clean = sanitizeSshCredential(cred)
+        if (clean) {
+          portableCredentialIds.add(clean.id)
+          optional[`ssh-credential:${clean.id}`] = clean
+        }
+      }
+    }
     for (const server of input.optional?.sshBookmarks ?? []) {
-      const clean = sanitizeSshBookmark(server)
+      const clean = sanitizeSshBookmark(
+        server,
+        portableCredentialIds ? { portableCredentialIds } : undefined,
+      )
       if (clean) optional[`ssh-bookmark:${clean.id}`] = clean
     }
   }
@@ -1820,16 +2045,74 @@ export function exportPortableWorkspace(
     }
   }
 
+  // Detect projectKey collisions across distinct projects (e.g. direct export callers without
+  // AgentHostSyncBridge disambiguation) so sibling projects never overwrite each other.
+  const projectDiscriminatorsByKey = new Map<string, Set<string>>()
+  const discriminatorOfProjectEntry = (entry: {
+    repoId?: string | null
+    projectName?: string | null
+    name?: string | null
+  }): string | null => {
+    const repoId = entry.repoId ? normalizePortableRepoId(entry.repoId) : null
+    if (repoId) return `repo:${repoId}`
+    const normalizedName = normalizePortableProjectLabel(entry.projectName ?? entry.name ?? '')
+    return normalizedName ? `name:${normalizedName}` : null
+  }
+  const registerProjectKeyDiscriminator = (rawKey: string, disc: string | null): void => {
+    if (!disc) return
+    let set = projectDiscriminatorsByKey.get(rawKey)
+    if (!set) {
+      set = new Set<string>()
+      projectDiscriminatorsByKey.set(rawKey, set)
+    }
+    set.add(disc)
+  }
+  for (const entry of input.memories ?? []) {
+    if (!entry || entry.layer !== 'project' || typeof entry.id !== 'string' || !entry.id.trim()) {
+      continue
+    }
+    registerProjectKeyDiscriminator(
+      entry.projectKey || 'default',
+      discriminatorOfProjectEntry(entry),
+    )
+  }
+  for (const meta of input.tasksBoard ?? []) {
+    if (!meta.key) continue
+    registerProjectKeyDiscriminator(meta.key, discriminatorOfProjectEntry(meta))
+  }
+  const collidingProjectKeys = new Set<string>()
+  for (const [key, discs] of projectDiscriminatorsByKey) {
+    if (discs.size > 1) collidingProjectKeys.add(key)
+  }
+  const resolveExportedProjectKey = (
+    rawKey: string,
+    folderName: string | null | undefined,
+    disc: string | null,
+  ): string => {
+    if (!collidingProjectKeys.has(rawKey) || !disc) return rawKey
+    return disambiguatedPortableProjectKey(folderName || rawKey, disc) || rawKey
+  }
+
   // 9. memory 域（Global / Project / Bot 三层跨机记忆）
   const memory: Record<string, PortableMemoryItem> = {}
   for (const entry of input.memories ?? []) {
     if (!entry || typeof entry.id !== 'string' || !entry.id.trim()) continue
+    if (entry.layer === 'project') {
+      const rawKey = entry.projectKey || 'default'
+      const resolvedKey = resolveExportedProjectKey(
+        rawKey,
+        entry.folderName,
+        discriminatorOfProjectEntry(entry),
+      )
+      const cloned = cloneJson(entry)
+      if (resolvedKey !== rawKey) cloned.projectKey = resolvedKey
+      memory[`project:${resolvedKey}:${entry.id}`] = cloned
+      continue
+    }
     const itemId =
       entry.layer === 'global'
         ? `global:${entry.id}`
-        : entry.layer === 'project'
-          ? `project:${entry.projectKey || 'default'}:${entry.id}`
-          : `bot:${entry.botId || 'default'}:${entry.id}`
+        : `bot:${entry.botId || 'default'}:${entry.id}`
     memory[itemId] = cloneJson(entry)
   }
 
@@ -1897,7 +2180,17 @@ export function exportPortableWorkspace(
         }
       }
     }
-    if (vault.ownRelayKey) {
+    if (vault.ownRelayKeys) {
+      for (const [relayId, accessKey] of Object.entries(vault.ownRelayKeys)) {
+        if (relayId && accessKey) {
+          secrets[`service:own-relay-key:${relayId}`] = {
+            kind: 'own_relay_key',
+            relayId,
+            accessKey,
+          }
+        }
+      }
+    } else if (vault.ownRelayKey) {
       secrets['service:own-relay-key'] = { kind: 'own_relay_key', accessKey: vault.ownRelayKey }
     }
     if (vault.cloudflareToken) {
@@ -1908,16 +2201,50 @@ export function exportPortableWorkspace(
     }
   }
 
-  // 11. hosts-network 域（SSH 书签、中继偏好与主机别名，不含任何私钥）
+  // 11. hosts-network domain (SSH bookmarks/managed credentials, per-ID own relays, relay prefs, host aliases)
   const hostsNetwork: Record<string, PortableHostsNetworkItem> = {}
+  let hostsPortableCredentialIds: Set<string> | undefined
+  if (input.hostsNetwork?.sshCredentials !== undefined) {
+    hostsPortableCredentialIds = new Set<string>()
+    for (const cred of input.hostsNetwork.sshCredentials) {
+      const clean = sanitizeSshCredential(cred)
+      if (clean) {
+        hostsPortableCredentialIds.add(clean.id)
+        hostsNetwork[`ssh-credential:${clean.id}`] = clean
+      }
+    }
+  }
   for (const server of input.hostsNetwork?.sshBookmarks ?? []) {
-    const clean = sanitizeSshBookmark(server)
+    const clean = sanitizeSshBookmark(
+      server,
+      hostsPortableCredentialIds
+        ? { portableCredentialIds: hostsPortableCredentialIds }
+        : undefined,
+    )
     if (clean) hostsNetwork[`ssh-bookmark:${clean.id}`] = clean
   }
+  const rawOwnRelays =
+    input.hostsNetwork?.ownRelays ?? input.hostsNetwork?.relayPrefs?.ownRelays ?? []
+  for (const entry of rawOwnRelays) {
+    const clean = sanitizeOwnRelay(entry)
+    if (clean) hostsNetwork[`own-relay:${clean.id}`] = clean
+  }
   if (input.hostsNetwork?.relayPrefs) {
+    const {
+      ownRelays: legacyOwnRelays,
+      ownRelayEnabled,
+      ownRelayUrl,
+      ownRelayPin,
+      ...restRelayPrefs
+    } = cloneJson(input.hostsNetwork.relayPrefs)
+    const hasPerRelaySource =
+      input.hostsNetwork.ownRelays !== undefined || legacyOwnRelays !== undefined
     hostsNetwork['relay-prefs:default'] = {
       kind: 'relay_prefs',
-      ...cloneJson(input.hostsNetwork.relayPrefs),
+      ...restRelayPrefs,
+      ...(!hasPerRelaySource && ownRelayEnabled !== undefined ? { ownRelayEnabled } : {}),
+      ...(!hasPerRelaySource && ownRelayUrl !== undefined ? { ownRelayUrl } : {}),
+      ...(!hasPerRelaySource && ownRelayPin !== undefined ? { ownRelayPin } : {}),
     }
   }
   for (const alias of input.hostsNetwork?.hostAliases ?? []) {
@@ -1934,7 +2261,14 @@ export function exportPortableWorkspace(
   const tasksBoard: Record<string, PortableTasksBoardItem> = {}
   for (const meta of input.tasksBoard ?? []) {
     if (!meta.key) continue
-    tasksBoard[`project:${meta.key}`] = cloneJson(meta)
+    const resolvedKey = resolveExportedProjectKey(
+      meta.key,
+      meta.folderName,
+      discriminatorOfProjectEntry(meta),
+    )
+    const cloned = cloneJson(meta)
+    if (resolvedKey !== meta.key) cloned.key = resolvedKey
+    tasksBoard[`project:${resolvedKey}`] = cloned
   }
 
   // 13. client-prefs 域（跨端轻量 UI 偏好，供 Web/移动端单对象快速解密读取）

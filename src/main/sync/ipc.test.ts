@@ -3,7 +3,7 @@
 // 本地快照回滚、重置加密库、Free/SignedOut 降级、非法 IPC 参数拦截与远程主机只读安全边界。
 
 import { createHash } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -22,9 +22,9 @@ import {
 import type { MarketServer } from '@shared/marketplace'
 import { readOnlyHostKeys } from '@shared/remote/host-admin'
 import { SyncBackendError } from './cloud-backend'
-import { InMemorySyncKeyStore, masterKeyFingerprint } from './crypto'
+import { encodeKeyHandoff, InMemorySyncKeyStore, masterKeyFingerprint } from './crypto'
 import { registerConfigSyncIpc, type SafeConfigSyncHandle } from './ipc'
-import type { LocalSyncAdapter, SyncApplyBatch } from './manager'
+import { ConfigSyncManager, type LocalSyncAdapter, type SyncApplyBatch } from './manager'
 import {
   applyPortableSettings,
   type ExportedSyncItems,
@@ -33,7 +33,12 @@ import {
   type LocalWorkflowInput,
 } from './provider'
 import { OwnRelayCapabilities } from '../webhook-route'
-import { ConfigSyncService, resolveConfigSyncPlan, resolveOwnRelaySyncConfig } from './service'
+import {
+  ConfigSyncService,
+  ConfigSyncServiceError,
+  resolveConfigSyncPlan,
+  resolveOwnRelaySyncConfig,
+} from './service'
 
 /** 内存版零知识密文库后端，完整模拟 ETag 乐观锁、代次隔离与重置操作。 */
 class FakeCloudVaultBackend implements SyncStorageBackend {
@@ -848,6 +853,15 @@ describe('ConfigSyncService 与 registerConfigSyncIpc', () => {
       ipc.invoke('config-sync:resolve-gate-items', { approveIds: [123], rejectIds: [] }),
     ).rejects.toThrow()
     await expect(ipc.invoke('config-sync:restore-recovery-code', '   ')).rejects.toThrow()
+    await expect(ipc.invoke('config-sync:set-bot-personas-backup-only', 'yes')).rejects.toThrow()
+    await expect(ipc.invoke('config-sync:takeover-bot', '../bad-id', null)).rejects.toThrow()
+    await expect(
+      ipc.invoke('config-sync:takeover-bot', 'bot-valid123', {
+        name: 'X',
+        handle: 'x',
+        agentId: 'bad-harness',
+      }),
+    ).rejects.toThrow()
 
     // 远程主机高信任模型：配对设备可直接管理端口隧道与收件箱设置，仅底层连接开关保持主机本机只读
     expect(
@@ -1102,5 +1116,761 @@ describe('ConfigSyncService 与 registerConfigSyncIpc', () => {
     serviceMissingKey.stop()
     serviceUnsupported.stop()
     serviceRestarted.stop()
+  })
+
+  it('ignores peer notifications and detaches peer listener when sync is disabled, and resumes on re-enable', async () => {
+    const dirA = await makeTempDir()
+    const dirB = await makeTempDir()
+    const backend = new FakeCloudVaultBackend()
+    const adapterA = new MemoryLocalAdapter()
+    const adapterB = new MemoryLocalAdapter()
+    adapterA.commandsRoles.set('sample', {
+      id: 'sample',
+      kind: 'command',
+      name: 'sample',
+      content: 'v1 synced',
+    })
+
+    let backendCallsFromB = 0
+    const countingBackendB: SyncStorageBackend = {
+      id: backend.id,
+      status: () => {
+        backendCallsFromB += 1
+        return backend.status()
+      },
+      list: (params) => {
+        backendCallsFromB += 1
+        return backend.list(params)
+      },
+      get: (domain, itemId) => {
+        backendCallsFromB += 1
+        return backend.get(domain, itemId)
+      },
+      put: (params) => {
+        backendCallsFromB += 1
+        return backend.put(params)
+      },
+      delete: (params) => {
+        backendCallsFromB += 1
+        return backend.delete(params)
+      },
+      reset: () => {
+        backendCallsFromB += 1
+        return backend.reset()
+      },
+    }
+
+    const outgoingFromA: Array<Parameters<ConfigSyncService['handleIncomingPeerNotification']>[0]> =
+      []
+    const serviceA = new ConfigSyncService({
+      userDataPath: dirA,
+      getDeviceId: () => 'dev-a',
+      getDeviceName: () => 'Office Mac',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: new InMemorySyncKeyStore(),
+      adapter: adapterA,
+      createBackend: () => backend,
+      sendPeerNotification: (wire) => {
+        outgoingFromA.push(wire)
+        return true
+      },
+    })
+    const serviceB = new ConfigSyncService({
+      userDataPath: dirB,
+      getDeviceId: () => 'dev-b',
+      getDeviceName: () => 'Home Mac',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: new InMemorySyncKeyStore(),
+      adapter: adapterB,
+      createBackend: () => countingBackendB,
+    })
+
+    try {
+      await serviceA.start()
+      const { recovery } = await serviceA.enableFresh()
+      await serviceB.start()
+      await serviceB.restoreWithRecoveryCode(recovery.recoveryCode)
+      expect(adapterB.commandsRoles.get('sample')?.content).toBe('v1 synced')
+
+      // Disable sync on B and verify state reports disabled.
+      const disabledState = await serviceB.setEnabled(false)
+      expect(disabledState.enabled).toBe(false)
+      expect(disabledState.status).toBe('disabled')
+
+      // Toggling relayPushEnabled back on while master sync is disabled must not re-attach listener.
+      await serviceB.setRelayPushEnabled(false)
+      await serviceB.setRelayPushEnabled(true)
+
+      backendCallsFromB = 0
+      outgoingFromA.length = 0
+
+      // Device A updates sample and broadcasts a normal same-account peer notification.
+      adapterA.commandsRoles.set('sample', {
+        id: 'sample',
+        kind: 'command',
+        name: 'sample',
+        content: 'v2 while disabled',
+      })
+      await serviceA.syncNow()
+      expect(outgoingFromA.length).toBeGreaterThanOrEqual(1)
+
+      serviceB.handleIncomingPeerNotification(outgoingFromA[outgoingFromA.length - 1]!)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+
+      // Manual syncNow while disabled must also be a no-op.
+      const stateAfterSyncNow = await serviceB.syncNow()
+      expect(stateAfterSyncNow.status).toBe('disabled')
+      expect(adapterB.commandsRoles.get('sample')?.content).toBe('v1 synced')
+      expect(backendCallsFromB).toBe(0)
+      expect((await serviceB.getState()).status).toBe('disabled')
+
+      // Re-enabling sync on B pulls v2 and re-attaches peer listener for subsequent notifications.
+      const reenabledState = await serviceB.setEnabled(true)
+      expect(reenabledState.enabled).toBe(true)
+      expect(adapterB.commandsRoles.get('sample')?.content).toBe('v2 while disabled')
+
+      outgoingFromA.length = 0
+      adapterA.commandsRoles.set('sample', {
+        id: 'sample',
+        kind: 'command',
+        name: 'sample',
+        content: 'v3 after re-enable',
+      })
+      await serviceA.syncNow()
+      expect(outgoingFromA.length).toBeGreaterThanOrEqual(1)
+
+      serviceB.handleIncomingPeerNotification(outgoingFromA[outgoingFromA.length - 1]!)
+      await vi.waitFor(() => {
+        expect(adapterB.commandsRoles.get('sample')?.content).toBe('v3 after re-enable')
+      })
+    } finally {
+      serviceA.stop()
+      serviceB.stop()
+    }
+  })
+
+  it('isolates sync cursor per own-relay endpoint URL when keeping the same relay ID (#5959)', async () => {
+    const dirOne = await makeTempDir()
+    const dirTwo = await makeTempDir()
+    const dirFollower = await makeTempDir()
+    const keyStore = new InMemorySyncKeyStore()
+    const proStatus = makeProAccount()
+    if (proStatus.state !== 'signed-in') throw new Error('expected signed-in account')
+    const accountId = proStatus.account.id
+    await keyStore.saveKey(accountId, new Uint8Array(32).fill(23))
+
+    const backendOne = new FakeCloudVaultBackend()
+    const backendTwo = new FakeCloudVaultBackend()
+    const sourceOne = new MemoryLocalAdapter()
+    const sourceTwo = new MemoryLocalAdapter()
+    const local = new MemoryLocalAdapter()
+    sourceOne.commandsRoles.clear()
+    sourceTwo.commandsRoles.clear()
+    local.commandsRoles.clear()
+
+    sourceOne.commandsRoles.set('sample', {
+      id: 'sample',
+      kind: 'command',
+      name: 'sample',
+      content: 'Endpoint one value',
+    })
+    sourceTwo.commandsRoles.set('sample', {
+      id: 'sample',
+      kind: 'command',
+      name: 'sample',
+      content: 'Endpoint two value',
+    })
+
+    const pubOne = new ConfigSyncManager({
+      accountId,
+      deviceId: 'pub-one',
+      dataDir: dirOne,
+      keyStore,
+      backend: backendOne,
+      adapter: sourceOne,
+      enabledDomains: ['commands-roles'],
+      requireExecutableGate: false,
+    })
+    const pubTwo = new ConfigSyncManager({
+      accountId,
+      deviceId: 'pub-two',
+      dataDir: dirTwo,
+      keyStore,
+      backend: backendTwo,
+      adapter: sourceTwo,
+      enabledDomains: ['commands-roles'],
+      requireExecutableGate: false,
+    })
+    expect((await pubOne.sync()).pushed).toBe(1)
+    expect((await pubTwo.sync()).pushed).toBe(1)
+
+    let activeBackend: SyncStorageBackend = backendOne
+    let relayUrl = 'https://relay-one.invalid'
+    const backendOneListCalls: Array<number | undefined> = []
+    const backendTwoListCalls: Array<number | undefined> = []
+
+    const origListOne = backendOne.list.bind(backendOne)
+    backendOne.list = async (params) => {
+      backendOneListCalls.push(params?.since)
+      return origListOne(params)
+    }
+    const origListTwo = backendTwo.list.bind(backendTwo)
+    backendTwo.list = async (params) => {
+      backendTwoListCalls.push(params?.since)
+      return origListTwo(params)
+    }
+
+    const svc = new ConfigSyncService({
+      userDataPath: dirFollower,
+      getDeviceId: () => 'follower',
+      getDeviceName: () => 'Follower',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => null,
+      keyStore,
+      adapter: local,
+      createBackend: () => activeBackend,
+      listOwnRelaySyncConfigs: () => [
+        {
+          id: 'fixture',
+          url: relayUrl,
+          pin: null,
+          supportsSync: true,
+          getAccessKey: async () => null,
+        },
+      ],
+    })
+
+    try {
+      await svc.start()
+      await svc.setBackend('own-relay:fixture')
+      await svc.setEnabled(true)
+      expect(local.commandsRoles.get('sample')?.content).toBe('Endpoint one value')
+      expect(backendOneListCalls).toEqual([0])
+
+      // Normalization-equivalent URL change keeps the same cursor instead of re-fetching from 0.
+      relayUrl = 'HTTPS://RELAY-ONE.invalid:443/'
+      await svc.getState()
+      await svc.syncNow()
+      expect(backendOneListCalls.at(-1)).toBeGreaterThan(0)
+
+      // Changing to a different endpoint URL under the same relay ID starts from cursor 0.
+      activeBackend = backendTwo
+      relayUrl = 'https://relay-two.invalid'
+      await svc.getState()
+      await svc.syncNow()
+      expect(backendTwoListCalls[0]).toBe(0)
+      expect(local.commandsRoles.get('sample')?.content).toBe('Endpoint two value')
+
+      // Switching back to the first endpoint preserves its own cursor without resetting to 0.
+      activeBackend = backendOne
+      relayUrl = 'https://relay-one.invalid'
+      await svc.getState()
+      await svc.syncNow()
+      expect(backendOneListCalls.at(-1)).toBeGreaterThan(0)
+    } finally {
+      svc.stop()
+    }
+  })
+
+  it('migrates legacy ID-only own-relay sync state once when URL is unchanged and isolates future URL edits (#5959)', async () => {
+    const dirFollower = await makeTempDir()
+    const keyStore = new InMemorySyncKeyStore()
+    const proStatus = makeProAccount()
+    if (proStatus.state !== 'signed-in') throw new Error('expected signed-in account')
+    const accountId = proStatus.account.id
+    await keyStore.saveKey(accountId, new Uint8Array(32).fill(29))
+
+    const backendOne = new FakeCloudVaultBackend()
+    const backendTwo = new FakeCloudVaultBackend()
+    const local = new MemoryLocalAdapter()
+
+    // Seed legacy ID-only backendDir (`backends/<sha256('own-relay:fixture')>`) with cursor=7.
+    const legacyHash = createHash('sha256').update('own-relay:fixture').digest('hex').slice(0, 16)
+    const legacyDir = join(dirFollower, 'sync', accountId, 'backends', legacyHash)
+    await mkdir(legacyDir, { recursive: true })
+    await writeFile(
+      join(legacyDir, 'state.json'),
+      JSON.stringify({
+        version: 1,
+        vaultGeneration: 1,
+        cursor: 7,
+        lamport: 7,
+        lastSyncAt: 1_700_000_000_000,
+        usedBytes: 0,
+        quotaBytes: null,
+        settingsGroups: {},
+        items: {},
+        conflicts: [],
+        stagedExecutables: {},
+      }),
+    )
+
+    let activeBackend: SyncStorageBackend = backendOne
+    let relayUrl = 'https://relay-legacy.invalid'
+    const callsOne: Array<number | undefined> = []
+    const callsTwo: Array<number | undefined> = []
+    const origOne = backendOne.list.bind(backendOne)
+    backendOne.list = async (params) => {
+      callsOne.push(params?.since)
+      return origOne(params)
+    }
+    const origTwo = backendTwo.list.bind(backendTwo)
+    backendTwo.list = async (params) => {
+      callsTwo.push(params?.since)
+      return origTwo(params)
+    }
+
+    const svc = new ConfigSyncService({
+      userDataPath: dirFollower,
+      getDeviceId: () => 'migrated-follower',
+      getDeviceName: () => 'Migrated',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => null,
+      keyStore,
+      adapter: local,
+      createBackend: () => activeBackend,
+      listOwnRelaySyncConfigs: () => [
+        {
+          id: 'fixture',
+          url: relayUrl,
+          pin: null,
+          supportsSync: true,
+          getAccessKey: async () => null,
+        },
+      ],
+    })
+
+    try {
+      await svc.start()
+      await svc.setBackend('own-relay:fixture')
+      await svc.setEnabled(true)
+      // Unchanged URL preserves legacy cursor=7.
+      expect(callsOne[0]).toBe(7)
+
+      // Subsequent URL edit does not re-migrate legacy state; starts fresh at cursor=0.
+      activeBackend = backendTwo
+      relayUrl = 'https://relay-next.invalid'
+      await svc.getState()
+      await svc.syncNow()
+      expect(callsTwo[0]).toBe(0)
+    } finally {
+      svc.stop()
+    }
+  })
+
+  it('drains in-flight sync before replacing manager in ConfigSyncService and prevents stale writes', async () => {
+    const backendPrimary = new FakeCloudVaultBackend()
+    const backendAlternate = new FakeCloudVaultBackend()
+    const dirA = await makeTempDir()
+    const dirB = await makeTempDir()
+    const adapterA = new MemoryLocalAdapter()
+    const adapterB = new MemoryLocalAdapter()
+    adapterB.commandsRoles.clear()
+
+    const serviceA = new ConfigSyncService({
+      userDataPath: dirA,
+      getDeviceId: () => 'dev-a',
+      getDeviceName: () => 'Host A',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: new InMemorySyncKeyStore(),
+      adapter: adapterA,
+      createBackend: () => backendPrimary,
+    })
+    await serviceA.start()
+    const { recovery } = await serviceA.enableFresh()
+
+    let pauseList = false
+    let markListEntered!: () => void
+    const listEntered = new Promise<void>((resolve) => {
+      markListEntered = resolve
+    })
+    let releaseList!: () => void
+    const listRelease = new Promise<void>((resolve) => {
+      releaseList = resolve
+    })
+    const events: string[] = []
+    let createdBackends = 0
+
+    const gatingPrimaryBackend: SyncStorageBackend = {
+      id: backendPrimary.id,
+      status: () => backendPrimary.status(),
+      list: async (params) => {
+        if (pauseList) {
+          pauseList = false
+          events.push('old-sync:list-enter')
+          markListEntered()
+          await listRelease
+          events.push('old-sync:list-exit')
+        }
+        return backendPrimary.list(params)
+      },
+      get: (domain, itemId) => backendPrimary.get(domain, itemId),
+      put: (params) => backendPrimary.put(params),
+      delete: (params) => backendPrimary.delete(params),
+      reset: () => backendPrimary.reset(),
+    }
+
+    const serviceB = new ConfigSyncService({
+      userDataPath: dirB,
+      getDeviceId: () => 'dev-b',
+      getDeviceName: () => 'Host B',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: new InMemorySyncKeyStore(),
+      adapter: adapterB,
+      listPluginBackends: () => [
+        {
+          id: 'plugin-alt',
+          name: 'Alternate Backend',
+          kind: 'plugin',
+          requiresPro: false,
+        },
+      ],
+      createBackend: (backendId) => {
+        createdBackends += 1
+        events.push(`create-backend:${backendId}:${createdBackends}`)
+        return backendId === 'plugin-alt' ? backendAlternate : gatingPrimaryBackend
+      },
+    })
+
+    try {
+      await serviceB.start()
+      await serviceB.restoreWithRecoveryCode(recovery.recoveryCode)
+
+      // Publish a new command from Host A, then trigger a sync on Host B that pauses inside list().
+      adapterA.commandsRoles.set('late-cmd', {
+        id: 'late-cmd',
+        kind: 'command',
+        name: 'late-cmd',
+        content: 'Should not be applied by a disposed manager',
+      })
+      await serviceA.syncNow()
+
+      events.length = 0
+      pauseList = true
+      const inflightSync = serviceB.syncNow()
+      await listEntered
+
+      // Replace the active manager via setBackend() while old manager is mid-sync.
+      const replacePromise = serviceB.setBackend('plugin-alt')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      // Replacement manager must not be instantiated until the old manager finishes draining.
+      expect(events).toEqual(['old-sync:list-enter'])
+
+      releaseList()
+      await Promise.all([inflightSync, replacePromise])
+
+      // Old manager drained cleanly before the new backend/manager was constructed, and did not
+      // apply stale remote data after disposal.
+      expect(events[0]).toBe('old-sync:list-enter')
+      expect(events[1]).toBe('old-sync:list-exit')
+      expect(events[2]).toMatch(/^create-backend:plugin-alt:/)
+      expect(adapterB.commandsRoles.has('late-cmd')).toBe(false)
+    } finally {
+      serviceA.stop()
+      serviceB.stop()
+    }
+  })
+
+  it('adopts a newer vaultGeneration after recovery-code restore, key handoff, or explicit syncNow({ acceptGenerationReset: true }) (#6416)', async () => {
+    const backend = new FakeCloudVaultBackend()
+    const dirA = await makeTempDir()
+    const dirB = await makeTempDir()
+    const dirC = await makeTempDir()
+    const keyStoreA = new InMemorySyncKeyStore()
+    const keyStoreB = new InMemorySyncKeyStore()
+    const keyStoreC = new InMemorySyncKeyStore()
+    const adapterA = new MemoryLocalAdapter()
+    const adapterB = new MemoryLocalAdapter()
+    const adapterC = new MemoryLocalAdapter()
+    adapterB.commandsRoles.clear()
+    adapterC.commandsRoles.clear()
+
+    const serviceA = new ConfigSyncService({
+      userDataPath: dirA,
+      getDeviceId: () => 'dev-a',
+      getDeviceName: () => 'Host A',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: keyStoreA,
+      adapter: adapterA,
+      createBackend: () => backend,
+    })
+    const serviceB = new ConfigSyncService({
+      userDataPath: dirB,
+      getDeviceId: () => 'dev-b',
+      getDeviceName: () => 'Host B',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: keyStoreB,
+      adapter: adapterB,
+      createBackend: () => backend,
+    })
+    let resolveHandoffDone!: () => void
+    const handoffDone = new Promise<void>((resolve) => {
+      resolveHandoffDone = resolve
+    })
+    const serviceC = new ConfigSyncService({
+      userDataPath: dirC,
+      getDeviceId: () => 'dev-c',
+      getDeviceName: () => 'Host C',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: keyStoreC,
+      adapter: adapterC,
+      createBackend: () => backend,
+      listOnlinePeers: () => [{ hostId: 'host-a', name: 'Host A', platform: 'darwin' }],
+      requestRemoteKeyHandoff: async ({ accountId, targetDeviceId }) => {
+        const keyEntry = await keyStoreA.loadKey(accountId)
+        if (!keyEntry) return { ok: false, code: 'unavailable', message: 'no key' }
+        const raw = encodeKeyHandoff({
+          masterKey: keyEntry.masterKey,
+          accountId,
+          sourceDeviceId: 'dev-a',
+          targetDeviceId,
+        })
+        return {
+          ok: true,
+          masterKeyBase64: Buffer.from(keyEntry.masterKey).toString('base64'),
+          envelope: JSON.parse(raw),
+        }
+      },
+    })
+    serviceC.onChange((state) => {
+      if (state.handoff?.status === 'completed' && state.status !== 'syncing') {
+        resolveHandoffDone()
+      }
+    })
+
+    try {
+      await serviceA.start()
+      await serviceB.start()
+      await serviceC.start()
+
+      // 1. All three devices complete sync at vaultGeneration = 1.
+      const { recovery: recV1 } = await serviceA.enableFresh()
+      expect((await serviceB.restoreWithRecoveryCode(recV1.recoveryCode)).vaultGeneration).toBe(1)
+      expect((await serviceC.restoreWithRecoveryCode(recV1.recoveryCode)).vaultGeneration).toBe(1)
+
+      // 2. Devices B & C turn off sync while Device A resets the vault and generates a new v2 key.
+      await serviceB.setEnabled(false)
+      await serviceC.setEnabled(false)
+      await serviceA.resetCloudVault()
+      adapterA.commandsRoles.set('gen2-cmd', {
+        id: 'gen2-cmd',
+        kind: 'command',
+        name: 'gen2-cmd',
+        content: 'Created in vault generation 2',
+      })
+      const { recovery: recV2 } = await serviceA.enableFresh()
+      expect(recV2.fingerprint).not.toBe(recV1.fingerprint)
+
+      // 3. Device B restores using the v2 recovery code -> cleanly adopts vaultGeneration = 2.
+      const stateB = await serviceB.restoreWithRecoveryCode(recV2.recoveryCode)
+      expect(stateB.status).toBe('idle')
+      expect(stateB.vaultGeneration).toBe(2)
+      expect(stateB.error).toBeNull()
+      expect(adapterB.commandsRoles.get('gen2-cmd')?.content).toBe('Created in vault generation 2')
+
+      // 4. Device C requests key handoff from Host A -> cleanly adopts vaultGeneration = 2.
+      await serviceC.requestKeyHandoff('host-a')
+      await handoffDone
+      const stateC = await serviceC.getState()
+      expect(stateC.status).toBe('idle')
+      expect(stateC.vaultGeneration).toBe(2)
+      expect(stateC.error).toBeNull()
+      expect(adapterC.commandsRoles.get('gen2-cmd')?.content).toBe('Created in vault generation 2')
+
+      // 5. Same-key remote vault reset -> regular syncNow reports generation_mismatch, and
+      //    syncNow({ acceptGenerationReset: true }) recovers cleanly.
+      const resetOnly = await backend.reset()
+      expect(resetOnly.vaultGeneration).toBe(3)
+      const mismatchB = await serviceB.syncNow()
+      expect(mismatchB.status).toBe('generation_mismatch')
+      expect(mismatchB.vaultGeneration).toBe(2)
+
+      const recoveredB = await serviceB.syncNow({ acceptGenerationReset: true })
+      expect(recoveredB.status).toBe('idle')
+      expect(recoveredB.vaultGeneration).toBe(3)
+      expect(recoveredB.error).toBeNull()
+    } finally {
+      serviceA.stop()
+      serviceB.stop()
+      serviceC.stop()
+    }
+  })
+
+  it('refuses enableFresh when a local master key already exists, even while sync is disabled', async () => {
+    const backend = new FakeCloudVaultBackend()
+    const dirA = await makeTempDir()
+    const dirB = await makeTempDir()
+    const keyStoreA = new InMemorySyncKeyStore()
+    const keyStoreB = new InMemorySyncKeyStore()
+
+    const adapterA = new MemoryLocalAdapter()
+    adapterA.commandsRoles.set('keep-me', {
+      id: 'keep-me',
+      kind: 'command',
+      name: 'keep-me',
+      content: 'Encrypted with original key',
+    })
+    const serviceA = new ConfigSyncService({
+      userDataPath: dirA,
+      getDeviceId: () => 'dev-a',
+      getDeviceName: () => 'Mac A',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: keyStoreA,
+      adapter: adapterA,
+      createBackend: () => backend,
+    })
+
+    const adapterB = new MemoryLocalAdapter()
+    adapterB.commandsRoles.clear()
+    const serviceB = new ConfigSyncService({
+      userDataPath: dirB,
+      getDeviceId: () => 'dev-b',
+      getDeviceName: () => 'Mac B',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: keyStoreB,
+      adapter: adapterB,
+      createBackend: () => backend,
+    })
+
+    try {
+      await serviceA.start()
+      await serviceB.start()
+
+      // Device A creates a fresh key; Device B imports it and disables sync.
+      const { recovery: original } = await serviceA.enableFresh()
+      await serviceB.restoreWithRecoveryCode(original.recoveryCode)
+      const beforeKeyB = (await keyStoreB.loadKey('acc_pro_1'))!.masterKey
+      await serviceB.setEnabled(false)
+
+      // Calling enableFresh on Device A (enabled) or Device B (disabled, key present) must fail
+      // without overwriting either master key or flipping enabled back on.
+      await expect(serviceA.enableFresh()).rejects.toMatchObject({
+        name: 'ConfigSyncServiceError',
+        code: 'master_key_exists',
+      })
+
+      const ipcB = buildHarness(serviceB)
+      await expect(ipcB.invoke('config-sync:enable-fresh')).rejects.toMatchObject({
+        name: 'ConfigSyncServiceError',
+        code: 'master_key_exists',
+      })
+
+      const afterKeyB = (await keyStoreB.loadKey('acc_pro_1'))!.masterKey
+      expect(Buffer.from(afterKeyB).equals(Buffer.from(beforeKeyB))).toBe(true)
+      const disabledStateB = await serviceB.getState()
+      expect(disabledStateB.enabled).toBe(false)
+      expect(disabledStateB.keyInitialized).toBe(true)
+      expect(disabledStateB.keyFingerprint).toBe(original.fingerprint)
+
+      // Re-enabling sync still decrypts new vault writes with the preserved original key.
+      adapterA.commandsRoles.set('after-guard', {
+        id: 'after-guard',
+        kind: 'command',
+        name: 'after-guard',
+        content: 'Still readable after blocked enableFresh',
+      })
+      await serviceA.syncNow()
+      const resumedStateB = await serviceB.setEnabled(true)
+      expect(resumedStateB.status).toBe('idle')
+      expect(resumedStateB.error).toBeNull()
+      expect(adapterB.commandsRoles.get('after-guard')?.content).toBe(
+        'Still readable after blocked enableFresh',
+      )
+
+      // Explicit resetCloudVault clears the key so a subsequent enableFresh succeeds cleanly.
+      await serviceA.resetCloudVault()
+      const { recovery: afterReset } = await serviceA.enableFresh()
+      expect(afterReset.fingerprint).not.toBe(original.fingerprint)
+    } finally {
+      serviceA.stop()
+      serviceB.stop()
+    }
+  })
+
+  it('rejects concurrent enableFresh calls and fails closed when keyStore lookup errors', async () => {
+    const backend = new FakeCloudVaultBackend()
+    const dirA = await makeTempDir()
+    const dirB = await makeTempDir()
+    const keyStoreA = new InMemorySyncKeyStore()
+
+    const serviceA = new ConfigSyncService({
+      userDataPath: dirA,
+      getDeviceId: () => 'dev-concurrent',
+      getDeviceName: () => 'Mac Concurrent',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: keyStoreA,
+      adapter: new MemoryLocalAdapter(),
+      createBackend: () => backend,
+    })
+
+    const saveKeySpy = vi.fn(async () => ({ plainText: false }))
+    let keychainLocked = false
+    const lockedKeyStore = {
+      hasKey: vi.fn(async () => {
+        if (keychainLocked) throw new Error('OS keychain locked')
+        return false
+      }),
+      loadKey: vi.fn(async () => {
+        if (keychainLocked) throw new Error('OS keychain locked')
+        return null
+      }),
+      saveKey: saveKeySpy,
+      deleteKey: vi.fn(async () => {}),
+    }
+    const serviceLocked = new ConfigSyncService({
+      userDataPath: dirB,
+      getDeviceId: () => 'dev-locked',
+      getDeviceName: () => 'Mac Locked',
+      getAccountStatus: makeProAccount,
+      isCloudEnabled: () => true,
+      getAccessToken: async () => 'tok-pro',
+      keyStore: lockedKeyStore,
+      adapter: new MemoryLocalAdapter(),
+      createBackend: () => backend,
+    })
+
+    try {
+      await serviceA.start()
+      const [first, second] = await Promise.allSettled([
+        serviceA.enableFresh(),
+        serviceA.enableFresh(),
+      ])
+      expect(first.status).toBe('fulfilled')
+      expect(second.status).toBe('rejected')
+      if (second.status === 'rejected') {
+        expect(second.reason).toBeInstanceOf(ConfigSyncServiceError)
+        expect((second.reason as ConfigSyncServiceError).code).toBe('master_key_exists')
+      }
+
+      await serviceLocked.start()
+      keychainLocked = true
+      await expect(serviceLocked.enableFresh()).rejects.toThrow('OS keychain locked')
+      expect(saveKeySpy).not.toHaveBeenCalled()
+    } finally {
+      serviceA.stop()
+      serviceLocked.stop()
+    }
   })
 })

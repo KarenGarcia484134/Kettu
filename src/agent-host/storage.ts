@@ -44,7 +44,7 @@ import {
 } from '@shared/project-groups'
 import { parseProjectIcon, type ProjectIcon } from '@shared/project-icon'
 import { parseProjectScripts, type ProjectScript } from '@shared/project-scripts'
-import type { SessionTaskRef } from '@shared/workflow'
+import { isStepMode, type SessionTaskRef } from '@shared/workflow'
 import {
   isAgentId,
   isQueuedComments,
@@ -76,7 +76,7 @@ import {
   type Routine,
   type RoutineRef,
 } from '@shared/routines'
-import type { AgentInit, RewindPoint } from './connection'
+import type { AgentInit, ForkPoint, RewindPoint } from './connection'
 import type { StorageWriteOutcome } from './disk-full'
 import { isVersion } from './versions'
 
@@ -230,6 +230,12 @@ export interface JsonFileSaveOptions {
 
 export class JsonFile<T> {
   private pending: T | null = null
+  /** Monotonic generation incremented on every `save()` call to reject stale retries. */
+  private generation = 0
+  /** Generation of the snapshot currently waiting in `pending`. */
+  private pendingGeneration = 0
+  /** Highest generation confirmed written to disk. */
+  private persistedGeneration = 0
   private timer: ReturnType<typeof setTimeout> | null = null
   /** 当前已调度防抖定时器的预计触发时间戳，用于支持按更短延时动态提前落盘。 */
   private timerDueAt = 0
@@ -329,7 +335,13 @@ export class JsonFile<T> {
    */
   save(data: T, options?: JsonFileSaveOptions): void {
     if (this.readOnly) return
+    this.generation += 1
     this.pending = data
+    this.pendingGeneration = this.generation
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
     const delay = Math.max(0, options?.delayMs ?? this.options.debounceMs ?? 500)
     const dueAt = Date.now() + delay
     if (this.timer !== null) {
@@ -348,6 +360,7 @@ export class JsonFile<T> {
   private writePending(): Promise<boolean> {
     const data = this.pending
     if (data === null) return this.writing
+    const writeGen = this.pendingGeneration
     this.pending = null
     if (this.retryTimer) {
       clearTimeout(this.retryTimer)
@@ -365,7 +378,17 @@ export class JsonFile<T> {
       .then(() => writer(this.options.file, contents))
       .then(
         () => {
+          if (writeGen > this.persistedGeneration) {
+            this.persistedGeneration = writeGen
+          }
           this.failures = 0
+          if (this.pending !== null && this.pendingGeneration <= this.persistedGeneration) {
+            this.pending = null
+          }
+          if (this.retryTimer && this.pending === null) {
+            clearTimeout(this.retryTimer)
+            this.retryTimer = null
+          }
           if (customWriter) notifyStorageWrite(this.options.file, true)
           this.emitWrite({ file: this.options.file, ok: true })
           return true
@@ -377,9 +400,13 @@ export class JsonFile<T> {
           )
           if (customWriter) notifyStorageWrite(this.options.file, false, error)
           this.emitWrite({ file: this.options.file, ok: false, error })
-          // Kept for the next try, unless a later save has replaced it.
-          this.pending ??= data
-          this.retryLater()
+          // Only retry if this failed write is still the latest snapshot and has not been
+          // superseded by a newer queued or persisted save.
+          if (writeGen === this.generation && writeGen > this.persistedGeneration) {
+            this.pending = data
+            this.pendingGeneration = writeGen
+            this.retryLater()
+          }
           return false
         },
       )
@@ -532,6 +559,8 @@ export interface SessionRecord {
   customTitle?: string // the user's own title, which wins over the agent's
   cache?: PromptCache // the main thread's prompt cache as its last turn left it, for the sidebar
   model?: string // the model option as its last turn left it, which an estimate of the cache needs
+  /** Confirmed active reasoning effort (`thought_level`) from the agent's session config. */
+  effort?: string
   /** 本会话显式选用的第三方模型服务商；缺省表示不注入服务商覆盖。 */
   provider?: SessionProviderView
   /** 仅当用户显式从第三方服务商切回官方订阅时置为 true，此时允许隔离终端第三方配置。 */
@@ -621,6 +650,8 @@ export interface SessionRecord {
   memorySentAt?: string
   /** Its agent said the conversation cannot be cut, as for an older Codex thread. */
   noRewind?: true
+  /** Its agent cannot fork this conversation to rewind past its first prompt (e.g. agy subagents). */
+  noForkRewind?: true
   /** Native branch leaf id selected inside the session (Pi), kept across reopen/reconnect. */
   branchLeafId?: string | null
   /** Brought into Kettu via `sessions.import`, so its history comes from the agent on first open. */
@@ -891,6 +922,9 @@ function routineOf(value: unknown): Routine | null {
     }
     if (value.readRoots.length > 0) readRoots = [...value.readRoots]
   }
+  if (value.inheritBotAgent !== undefined && typeof value.inheritBotAgent !== 'boolean') {
+    return null
+  }
   return {
     id,
     name,
@@ -899,6 +933,9 @@ function routineOf(value: unknown): Routine | null {
     projectPath: value.projectPath as string | null,
     ...(readRoots ? { readRoots } : {}),
     ...(typeof value.botId === 'string' && value.botId.length > 0 ? { botId: value.botId } : {}),
+    ...(typeof value.botId === 'string' && value.botId.length > 0 && value.inheritBotAgent === true
+      ? { inheritBotAgent: true }
+      : {}),
     options,
     trigger: { kind: 'schedule', schedule: value.trigger.schedule },
     scope: value.scope,
@@ -1350,7 +1387,32 @@ function taskRefOf(value: unknown): { task?: SessionTaskRef } {
   ) {
     return {}
   }
-  return { task: { taskId: value.taskId, stepId: value.stepId, roundId: value.roundId } }
+  const ref: SessionTaskRef = {
+    taskId: value.taskId,
+    stepId: value.stepId,
+    roundId: value.roundId,
+    ...(typeof value.stepIndex === 'number' &&
+    Number.isSafeInteger(value.stepIndex) &&
+    value.stepIndex >= 1
+      ? { stepIndex: value.stepIndex }
+      : {}),
+    ...(isString(value.stepPrefix) && value.stepPrefix.trim()
+      ? { stepPrefix: value.stepPrefix }
+      : {}),
+    ...(typeof value.round === 'number' && Number.isSafeInteger(value.round) && value.round >= 1
+      ? { round: value.round }
+      : {}),
+    ...(isString(value.workflowShortName) && value.workflowShortName.trim()
+      ? { workflowShortName: value.workflowShortName }
+      : {}),
+    ...(isString(value.taskTitle) && value.taskTitle.trim() ? { taskTitle: value.taskTitle } : {}),
+    ...(isStepMode(value.stepMode) ? { stepMode: value.stepMode } : {}),
+    ...(value.generatedTitle === null || isString(value.generatedTitle)
+      ? { generatedTitle: value.generatedTitle }
+      : {}),
+    ...(typeof value.titleLocked === 'boolean' ? { titleLocked: value.titleLocked } : {}),
+  }
+  return { task: ref }
 }
 
 function routineRefOf(value: unknown): { routine?: RoutineRef } {
@@ -1505,6 +1567,26 @@ function outsideOf(value: unknown): { outside?: OutsideValues } {
 const isContentList = (value: unknown): value is UserContent[] =>
   Array.isArray(value) && value.every(isUserContent)
 
+function forkPointOf(value: unknown): ForkPoint | null | undefined {
+  if (value === null) return null
+  if (
+    !isRecord(value) ||
+    !isString(value.messageId) ||
+    value.messageId === '' ||
+    !isString(value.text) ||
+    typeof value.occurrence !== 'number' ||
+    !Number.isInteger(value.occurrence) ||
+    value.occurrence < 1
+  ) {
+    return undefined
+  }
+  return {
+    messageId: value.messageId,
+    text: value.text,
+    occurrence: value.occurrence,
+  }
+}
+
 function rewoundOf(value: unknown): { rewound?: RewoundRecord } {
   if (
     !isRecord(value) ||
@@ -1524,6 +1606,7 @@ function rewoundOf(value: unknown): { rewound?: RewoundRecord } {
   ) {
     return {}
   }
+  const previousForkPoint = forkPointOf(value.point.previousForkPoint)
   const { carry } = carryOf(value.carry)
   return {
     rewound: {
@@ -1535,6 +1618,8 @@ function rewoundOf(value: unknown): { rewound?: RewoundRecord } {
         ref: value.point.ref,
         text: value.point.text,
         occurrence: value.point.occurrence,
+        ...(typeof value.point.isFirst === 'boolean' ? { isFirst: value.point.isFirst } : {}),
+        ...(previousForkPoint !== undefined ? { previousForkPoint } : {}),
       },
       ...(carry ? { carry } : {}),
       ...lastTurnOf(value.lastTurn),
@@ -1744,6 +1829,10 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
     ) {
       return `session ${index} is malformed`
     }
+    const taskField = taskRefOf(item.task)
+    // A persisted session carrying workflow task metadata must retain `origin: 'task'` so step
+    // tool exposure (`report_step`) and task reconciliation never drift back to `'user'`.
+    const origin = item.origin === 'user' && taskField.task !== undefined ? 'task' : item.origin
     sessions.push({
       id: item.id,
       agentId: item.agentId as AgentId,
@@ -1764,9 +1853,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       updatedAt: item.updatedAt,
       lastViewedAt: item.lastViewedAt,
       parentId: item.parentId,
-      origin: item.origin,
+      origin,
       ...routineRefOf(item.routine),
-      ...taskRefOf(item.task),
+      ...taskField,
       ...(item.sessionAlwaysAllow === true ? { sessionAlwaysAllow: true as const } : {}),
       ...(item.botModeChosen === true ? { botModeChosen: true as const } : {}),
       ...botTurnRestoreOf(item.botTurnRestore),
@@ -1796,7 +1885,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isTime(item.pinnedAt) &&
       item.pinScope === 'project' &&
       item.scratch !== true &&
-      item.origin === 'user'
+      origin === 'user'
         ? { pinScope: 'project' as const }
         : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
@@ -1840,6 +1929,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { memorySentAt: item.memorySentAt }
         : {}),
       ...(item.noRewind === true ? { noRewind: true as const } : {}),
+      ...(item.noForkRewind === true ? { noForkRewind: true as const } : {}),
       ...(item.branchLeafId === null || (isString(item.branchLeafId) && item.branchLeafId !== '')
         ? { branchLeafId: item.branchLeafId }
         : {}),
@@ -1935,7 +2025,6 @@ function accountOf(value: unknown): AgentAccount | null {
     label: value.label,
     email: isString(value.email) ? value.email : null,
     ...(isString(value.tier) ? { tier: value.tier } : {}),
-    ...(isTime(value.signInEnds) ? { signInEnds: value.signInEnds } : {}),
   }
 }
 
@@ -2522,6 +2611,7 @@ function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null 
   return {
     bindings,
     ...(defaultSelection ? { defaultSelection } : {}),
+    ...(value.officialDisabled === true ? { officialDisabled: true } : {}),
   }
 }
 

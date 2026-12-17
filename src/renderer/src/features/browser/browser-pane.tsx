@@ -30,7 +30,9 @@ import {
   fitPageViewport,
   isAgentOwnedBrowserTab,
   isAnnotatableBrowserUrl,
+  isFixedFrameViewport,
   isUsableBrowserFrame,
+  maxAdaptiveViewportHeight,
   PANE_PAGE_SIZE_MODES,
   PAGE_SIZES,
   SIZE_LINE_ROOM,
@@ -53,6 +55,7 @@ import {
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
 import { Kbd } from '@renderer/components/ui/kbd'
+import { toast } from '@renderer/components/ui/toast'
 import {
   ResizableHandle,
   ResizablePanel,
@@ -119,6 +122,9 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     sessionId ? s.externalBySession[sessionId] : undefined,
   )
   const still = useBrowserStore((s) => (sessionId ? s.stills[sessionId] : undefined))
+  const devtoolsStill = useBrowserStore((s) =>
+    sessionId ? s.devtoolsStills[sessionId] : undefined,
+  )
   const hidden = useBrowserStore((s) => (sessionId ? !!s.unseen[sessionId] : false))
   const agentId =
     useSessionsStore((s) => (persistedSessionId ? s.byId[persistedSessionId]?.agentId : null)) ??
@@ -173,6 +179,11 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
   const frozenSession = useRef<string | null>(null)
   // 单调递增的冻结/解冻序号，防止异步 thaw 完成后误清已被后续 freeze 替换的新截图，或跳过在途 freeze 的解冻。
   const freezeOp = useRef(0)
+  // Separate freeze tracking for the docked DevTools view so overlays covering only the page do
+  // not hide or capture DevTools, and overlays covering DevTools render its own still without flashing.
+  const devtoolsFreezingSession = useRef<string | null>(null)
+  const devtoolsFrozenSession = useRef<string | null>(null)
+  const devtoolsFreezeOp = useRef(0)
   const name = agentId ? agentName(agentId, hostId) : t('empty.agent')
 
   // The pane shows the page, so the toggle's dot has done its work.
@@ -201,13 +212,33 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
       void window.kettu.browser
         .setSessionEngine(sessionId, next)
         .then((updated) => {
-          useBrowserStore.getState().receiveExternal(updated)
+          const store = useBrowserStore.getState()
+          store.receiveExternal(updated)
+          store.setExternalTabOpen(sessionId, updated.engine !== 'builtin')
           if (next !== 'builtin') void window.kettu.browser.hide(sessionId)
           else void window.kettu.browser.show(sessionId, agent, readOnly)
         })
         .catch(() => {})
     },
     [sessionId, readOnly, agent],
+  )
+
+  const selectExtensionProfile = useCallback(
+    (instanceId: string) => {
+      if (!sessionId || readOnly) return
+      void window.kettu.browser
+        .setSessionExtensionInstance(sessionId, instanceId)
+        .then((updated) => {
+          const store = useBrowserStore.getState()
+          store.receiveExternal(updated)
+          store.setExternalTabOpen(sessionId, true)
+          void window.kettu.browser.hide(sessionId)
+        })
+        .catch(() => {
+          toast(t('external.profileOffline'), undefined, { tone: 'warning' })
+        })
+    },
+    [sessionId, readOnly, t],
   )
 
   const newTab = useCallback(() => {
@@ -327,7 +358,7 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     cancelAnimationFrame(coverCheck.current)
     const target = body.current ?? page.current
     if (!sessionId || isInGlidingSidePanel(target) || isShellResizing(target)) return
-    const thaw = () => {
+    const thawPage = () => {
       const needsThaw =
         Boolean(useBrowserStore.getState().stills[sessionId]) ||
         frozenSession.current === sessionId ||
@@ -342,52 +373,103 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
         }
       })
     }
+    const thawDevTools = () => {
+      const needsThaw =
+        Boolean(useBrowserStore.getState().devtoolsStills[sessionId]) ||
+        devtoolsFrozenSession.current === sessionId ||
+        devtoolsFreezingSession.current === sessionId
+      if (devtoolsFrozenSession.current === sessionId) devtoolsFrozenSession.current = null
+      if (devtoolsFreezingSession.current === sessionId) devtoolsFreezingSession.current = null
+      if (!needsThaw) return
+      const op = ++devtoolsFreezeOp.current
+      void window.kettu.browser.thawDevTools(sessionId).finally(() => {
+        if (devtoolsFreezeOp.current === op) {
+          useBrowserStore.getState().setDevToolsStill(sessionId, null)
+        }
+      })
+    }
     if (Object.keys(useOverlayStore.getState().open).length === 0) {
-      thaw()
+      thawPage()
+      thawDevTools()
       return
     }
     coverCheck.current = requestAnimationFrame(() => {
       const area = page.current
       const dtArea = devtoolsBody.current
-      const covered = Boolean((area && covers(area)) || (dtArea && covers(dtArea)))
-      if (!area || !covered) {
-        thaw()
-        return
+      const pageCovered = Boolean(area && covers(area))
+      const dtCovered = Boolean(dtArea && covers(dtArea))
+
+      if (!pageCovered) {
+        thawPage()
+      } else if (
+        !(frozenSession.current === sessionId && useBrowserStore.getState().stills[sessionId]) &&
+        freezingSession.current !== sessionId
+      ) {
+        const op = ++freezeOp.current
+        freezingSession.current = sessionId
+        void window.kettu.browser
+          .freeze(sessionId)
+          .then((image) => {
+            if (!image || freezeOp.current !== op) return
+            // Overlays may open and close while the page is captured, and a later check finds the
+            // page already frozen, so whether to keep the still is decided by what covers it now.
+            const now = page.current
+            if (live.current === sessionId && now && covers(now)) {
+              frozenSession.current = sessionId
+              useBrowserStore.getState().setStill(sessionId, image)
+            } else {
+              if (frozenSession.current === sessionId) frozenSession.current = null
+              const thawOp = ++freezeOp.current
+              void window.kettu.browser.thaw(sessionId).finally(() => {
+                if (freezeOp.current === thawOp) {
+                  useBrowserStore.getState().setStill(sessionId, null)
+                }
+              })
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (freezingSession.current === sessionId && freezeOp.current === op) {
+              freezingSession.current = null
+            }
+          })
       }
-      if (frozenSession.current === sessionId && useBrowserStore.getState().stills[sessionId]) {
-        return
-      }
-      if (freezingSession.current === sessionId) return
-      const op = ++freezeOp.current
-      freezingSession.current = sessionId
-      void window.kettu.browser
-        .freeze(sessionId)
-        .then((image) => {
-          if (!image || freezeOp.current !== op) return
-          // Overlays may open and close while the page is captured, and a later check finds the
-          // page already frozen, so whether to keep the still is decided by what covers it now.
-          const now = page.current
-          const nowDt = devtoolsBody.current
-          const stillCovered = Boolean((now && covers(now)) || (nowDt && covers(nowDt)))
-          if (live.current === sessionId && now && stillCovered) {
-            frozenSession.current = sessionId
-            useBrowserStore.getState().setStill(sessionId, image)
-          } else {
-            if (frozenSession.current === sessionId) frozenSession.current = null
-            const thawOp = ++freezeOp.current
-            void window.kettu.browser.thaw(sessionId).finally(() => {
-              if (freezeOp.current === thawOp) {
-                useBrowserStore.getState().setStill(sessionId, null)
+
+      if (!dtCovered) {
+        thawDevTools()
+      } else if (
+        devtoolsFrozenSession.current !== sessionId &&
+        devtoolsFreezingSession.current !== sessionId
+      ) {
+        const op = ++devtoolsFreezeOp.current
+        devtoolsFreezingSession.current = sessionId
+        void window.kettu.browser
+          .freezeDevTools(sessionId)
+          .then((result) => {
+            if (!result || devtoolsFreezeOp.current !== op) return
+            const nowDt = devtoolsBody.current
+            if (live.current === sessionId && nowDt && covers(nowDt)) {
+              devtoolsFrozenSession.current = sessionId
+              useBrowserStore.getState().setDevToolsStill(sessionId, result.still)
+            } else {
+              if (devtoolsFrozenSession.current === sessionId) {
+                devtoolsFrozenSession.current = null
               }
-            })
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (freezingSession.current === sessionId && freezeOp.current === op) {
-            freezingSession.current = null
-          }
-        })
+              const thawOp = ++devtoolsFreezeOp.current
+              void window.kettu.browser.thawDevTools(sessionId).finally(() => {
+                if (devtoolsFreezeOp.current === thawOp) {
+                  useBrowserStore.getState().setDevToolsStill(sessionId, null)
+                }
+              })
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (devtoolsFreezingSession.current === sessionId && devtoolsFreezeOp.current === op) {
+              devtoolsFreezingSession.current = null
+            }
+          })
+      }
     })
   }, [sessionId])
 
@@ -413,8 +495,20 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
   }, [sessionId, zoom])
 
   useEffect(() => {
-    if (!devtoolsDocked) lastReportedDevToolsBounds.current = null
-  }, [devtoolsDocked])
+    if (devtoolsDocked) return
+    lastReportedDevToolsBounds.current = null
+    if (!sessionId) return
+    devtoolsFreezeOp.current += 1
+    const hadFreeze =
+      Boolean(useBrowserStore.getState().devtoolsStills[sessionId]) ||
+      devtoolsFrozenSession.current === sessionId ||
+      devtoolsFreezingSession.current === sessionId
+    devtoolsFrozenSession.current = null
+    devtoolsFreezingSession.current = null
+    if (!hadFreeze) return
+    void window.kettu.browser.thawDevTools(sessionId).catch(() => {})
+    useBrowserStore.getState().setDevToolsStill(sessionId, null)
+  }, [devtoolsDocked, sessionId])
 
   const syncBounds = useCallback(() => {
     report()
@@ -431,9 +525,13 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
   useEffect(() => {
     if (!sessionId) return
     if (externalMode) {
+      lastReportedBounds.current = null
+      lastReportedDevToolsBounds.current = null
       void window.kettu.browser.hide(sessionId)
       return
     }
+    lastReportedBounds.current = null
+    lastReportedDevToolsBounds.current = null
     const controller = attachBrowserGlideController({
       element: body.current,
       reportBounds: onReportBounds,
@@ -443,6 +541,9 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
         freezeOp.current += 1
         frozenSession.current = null
         freezingSession.current = null
+        devtoolsFreezeOp.current += 1
+        devtoolsFrozenSession.current = null
+        devtoolsFreezingSession.current = null
         void window.kettu.browser.show(sessionId, agent, readOnly)
       },
       hide: () => {
@@ -450,7 +551,11 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
         freezeOp.current += 1
         frozenSession.current = null
         freezingSession.current = null
+        devtoolsFreezeOp.current += 1
+        devtoolsFrozenSession.current = null
+        devtoolsFreezingSession.current = null
         useBrowserStore.getState().setStill(sessionId, null)
+        useBrowserStore.getState().setDevToolsStill(sessionId, null)
         void window.kettu.browser.hide(sessionId)
       },
       checkCover: onCheckCover,
@@ -572,15 +677,27 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
     return () => {
       live.current = null
       freezeOp.current += 1
-      const hadFreeze =
+      const hadPageFreeze =
         Boolean(useBrowserStore.getState().stills[sessionId]) ||
         frozenSession.current === sessionId ||
         freezingSession.current === sessionId
       frozenSession.current = null
       freezingSession.current = null
-      if (!hadFreeze) return
-      void window.kettu.browser.thaw(sessionId)
-      useBrowserStore.getState().setStill(sessionId, null)
+      if (hadPageFreeze) {
+        void window.kettu.browser.thaw(sessionId)
+        useBrowserStore.getState().setStill(sessionId, null)
+      }
+      devtoolsFreezeOp.current += 1
+      const hadDevToolsFreeze =
+        Boolean(useBrowserStore.getState().devtoolsStills[sessionId]) ||
+        devtoolsFrozenSession.current === sessionId ||
+        devtoolsFreezingSession.current === sessionId
+      devtoolsFrozenSession.current = null
+      devtoolsFreezingSession.current = null
+      if (hadDevToolsFreeze) {
+        void window.kettu.browser.thawDevTools(sessionId)
+        useBrowserStore.getState().setDevToolsStill(sessionId, null)
+      }
     }
   }, [sessionId])
 
@@ -650,12 +767,20 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
         )
       : null
   const fittedPercent = fitted ? Math.round(fitted.scale * 100) : null
+  const isFixedViewport = isFixedFrameViewport(state?.viewport ?? null)
+  const isClampedAdaptive =
+    !!state?.viewport &&
+    !isFixedViewport &&
+    state.viewport.height >= maxAdaptiveViewportHeight(state.viewport.width)
+  // Adaptive-height viewports (desktop and non-mobile custom widths) expand vertically in main to
+  // fill the pane, so only treat vertical slack as letterboxed for fixed mobile presets or clamped
+  // extreme strips; this also avoids a 1-frame hatched flash while IPC viewport updates settle.
   const hasLetterbox =
     !!fitted &&
     !!frameSize &&
     (fitted.showSizeLine ||
       fitted.bounds.width < frameSize.width ||
-      fitted.bounds.height < frameSize.height)
+      ((isFixedViewport || isClampedAdaptive) && fitted.bounds.height < frameSize.height))
 
   return (
     <PaneBody data-browser-panel="" onKeyDown={onPaneKeyDown}>
@@ -666,6 +791,7 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
             agentName={name}
             state={externalState}
             onSwitchEngine={switchEngine}
+            onSelectProfile={selectExtensionProfile}
           />
         ) : state && (url || state.page) ? (
           <>
@@ -675,7 +801,9 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
                   engine="builtin"
                   connected={externalState?.connected ?? false}
                   browserName={externalState?.browserName ?? null}
+                  instanceId={externalState?.instanceId ?? null}
                   onSwitch={switchEngine}
+                  onSelectProfile={selectExtensionProfile}
                 />
               )}
               {!readOnly && (
@@ -884,6 +1012,7 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
                       tabId={state.selected}
                       pageUrl={url}
                       pageTitle={selectedTab?.title ?? null}
+                      still={devtoolsStill}
                       bodyRef={devtoolsBody}
                       reportBounds={reportDevToolsBounds}
                       onLayoutChange={frameChanged}
@@ -919,7 +1048,9 @@ export function BrowserPane({ panel, maximized }: { panel: string; maximized: bo
                     engine="builtin"
                     connected={externalState?.connected ?? false}
                     browserName={externalState?.browserName ?? null}
+                    instanceId={externalState?.instanceId ?? null}
                     onSwitch={switchEngine}
+                    onSelectProfile={selectExtensionProfile}
                   />
                 </div>
               )}
@@ -1071,16 +1202,16 @@ function PageSizeMenu({
     pct !== null && pct < 100
       ? t('viewport.scaled', { width: size.width, height: size.height, percent: pct })
       : sizeOf(size)
-  const showDesktopScale = viewport?.name === 'desktop' && percent !== null && percent < 100
+  const showInlineScale = viewport !== null && !viewport.mobile && percent !== null && percent < 100
   const tooltipDetail = viewport ? scaledOf(viewport, percent) : t('viewport.fit')
   const tooltipText = t('viewport.menuDetail', { label, detail: tooltipDetail })
-  const buttonClassName = showDesktopScale
+  const buttonClassName = showInlineScale
     ? 'kp-tool kp-size-btn app-region-no-drag'
     : 'kp-tool app-region-no-drag'
   const buttonContent = (
     <>
       <PaneIcon icon={chosen === 'custom' ? ComputerIcon : SIZE_ICONS[chosen]} />
-      {showDesktopScale && <span>{percent}%</span>}
+      {showInlineScale && <span>{percent}%</span>}
     </>
   )
   const noteOf = (mode: PanePageSizeMode): string => {
@@ -1155,7 +1286,7 @@ function PageSizeMenu({
                 <PaneIcon icon={ComputerIcon} size={16} />
                 <span className="min-w-0 flex-1 truncate">{t('viewport.custom')}</span>
                 <span className="shrink-0 text-small text-tertiary tabular-nums">
-                  {sizeOf(viewport)}
+                  {scaledOf(viewport, percent)}
                 </span>
               </DropdownMenuRadioItem>
             )}

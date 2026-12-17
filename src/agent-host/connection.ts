@@ -11,6 +11,7 @@ import type {
   SessionBranchesResult,
 } from '@shared/agent-host'
 import type { ContextEstimates } from '@shared/context'
+import type { WorkflowPermissionMode } from '@shared/permission-modes'
 import type {
   ConfigOption,
   DeclaredHook,
@@ -19,6 +20,7 @@ import type {
   PendingPermission,
   PendingQuestion,
   QuestionAnswer,
+  SessionUsage,
   SideChatStep,
   StopReason,
   TokenTotals,
@@ -61,6 +63,8 @@ export interface PermissionRequest {
    * the user answers it or the session closes.
    */
   nonBlocking?: true
+  /** True when the adapter already passed this request through `checkPermissionPlugin`. */
+  pluginChecked?: true
 }
 
 /** `note` is set only for an option that takes one, and only when the user wrote something. */
@@ -76,6 +80,15 @@ export type OptionAnswer = { optionId: string; note?: string } | 'cancelled'
 export function optionAnswer(answer: PermissionAnswer): OptionAnswer {
   return answer === 'cancelled' || 'optionId' in answer ? answer : 'cancelled'
 }
+
+/** An unsent message an agent took back from its own queue: plain text, or structured content/images. */
+export type RequeuedMessage =
+  | string
+  | {
+      text: string
+      images?: readonly PromptImageBlock[]
+      content?: readonly UserContent[]
+    }
 
 /** What a live session gives the connection; Kettu types only. */
 export interface SessionTarget {
@@ -104,7 +117,7 @@ export interface SessionTarget {
    * Puts messages the agent took back unsent from a queue of its own, as on a stop, at the front
    * of the session's queue, paused, as a stopped turn leaves it.
    */
-  requeue?(texts: readonly string[]): void
+  requeue?(items: readonly RequeuedMessage[]): void
   /** The permission mode the settings start the agent's new sessions in, or null for none. */
   startMode(): string | null
   /**
@@ -133,8 +146,6 @@ export interface ConnectionHooks {
   account(account: AgentAccount): void
   /** The account's balances read alongside its plan limits (such as Codex credits). */
   balances?(balances: ProviderBalance[]): void
-  /** When the agent's stored subscription sign-in ends at the latest, as a turn's result says. */
-  signInEnds?(at: number): void
   /** The providers an agent that signs in to each one itself lists models from (Pi). */
   modelProviders?(providers: ModelProvider[]): void
   /**
@@ -152,6 +163,8 @@ export interface ConnectionHooks {
    * probes (e.g. `agy -p /skills`) unsafe.
    */
   isBusy?(): boolean
+  /** Plan limits observed passively from an in-session report (e.g. `agy acp` `/usage`). */
+  limitsObserved?(limits: PlanLimit[], now: number): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -190,6 +203,8 @@ export interface AgentInit {
     resumeSession: boolean
     closeSession: boolean
     deleteSession: boolean
+    /** Syncs session archive/unarchive state with the upstream agent (e.g. Codex `thread/archive`). */
+    archiveSession?: boolean
     forkSession: boolean
     /** A fork up to a message, which only some adapters take, outside ACP. */
     forkAtMessage: boolean
@@ -239,6 +254,21 @@ export interface SessionSetup {
    * listed model (e.g. Codex's `model/list`); `null` marks a model known to offer no speed tiers.
    */
   modelSpeeds?: Record<string, ConfigOption | null>
+  /**
+   * Model provider key reported by the agent for this session (for example, Codex's
+   * `modelProvider`, such as `'openai'` or `'kettu_<id>'`).
+   */
+  modelProvider?: string
+  /**
+   * Set when loading or resuming a session whose recorded model was deleted fell back to another
+   * model or a local history replay without attaching a live remote session.
+   */
+  modelFallback?: {
+    missingModel: string
+    fallbackModel: string | null
+    /** True when history was loaded locally without attaching a live remote session. */
+    detached?: true
+  }
 }
 
 /** A session the agent opened, with its own id for it. */
@@ -284,6 +314,32 @@ export class RewindPointMissingError extends AgentRequestError {
   }
 }
 
+/**
+ * Upstream refused `session/fork` because this conversation has invoked subagents.
+ */
+export class ForkSubagentUnsupportedError extends AgentRequestError {
+  constructor(message: string, code: number | null = null, data?: unknown) {
+    super('agent_error', message, code, data)
+    this.name = 'ForkSubagentUnsupportedError'
+  }
+}
+
+/**
+ * The agent cannot rewind this conversation due to an upstream session-level limitation
+ * (for example, an Antigravity conversation that has invoked subagents cannot be forked).
+ */
+export class RewindUnsupportedError extends AgentRequestError {
+  constructor(
+    message: string,
+    readonly reason: 'subagent' = 'subagent',
+    code: number | null = null,
+    data?: unknown,
+  ) {
+    super('agent_error', message, code, data)
+    this.name = 'RewindUnsupportedError'
+  }
+}
+
 /** Optional per-question model, reasoning effort, and fast-mode overrides for side chat. */
 export interface SideQuestionOverrides {
   /** Optional model override (unset follows the session's model or target agent default). */
@@ -292,6 +348,8 @@ export interface SideQuestionOverrides {
   effort?: string | null
   /** Optional fast-mode override (unset follows the session's fast mode or target default). */
   fast?: boolean | null
+  /** Optional Model API provider launch spec injected for hidden/forked side-chat sessions. */
+  providerLaunch?: SessionProviderLaunchSpec
 }
 
 /** A side question as a connection answers it. */
@@ -367,6 +425,14 @@ export interface RewindPoint {
   text: string
   /** 1-based, among the session's user messages up to it whose text holds the same. */
   occurrence: number
+  /** True when this prompt is the first user turn in the current underlying agent session. */
+  isFirst?: boolean
+  /**
+   * Native fork point of the latest completed agent reply before this prompt, for agents that
+   * rewind via per-turn `session/fork` (e.g. Antigravity 1.5.28+). Null when prior turns exist in
+   * the current underlying session without a native message anchor.
+   */
+  previousForkPoint?: ForkPoint | null
 }
 
 /** The agent's session an edit from a message carries on in. */
@@ -540,6 +606,18 @@ export interface CollectedTurn {
   coldStartMs?: number | null
 }
 
+/** An assistant reply part stored by the agent for its latest turn, used for crash reconciliation. */
+export interface LatestTurnReply {
+  /** Deterministic entry id suffix (e.g. OpenCode message part key), or null when unnamed. */
+  messageKey: string | null
+  /** Full assistant reply markdown stored by the agent. */
+  markdown: string
+  /** Optional timestamp (ms) recorded by the agent for this message. */
+  at?: number
+  /** User prompt text that opened the turn on the agent, when known, for alignment checks. */
+  promptText?: string | null
+}
+
 /** Per-send options for `prompt` and `steer`. */
 export interface PromptOptions {
   /**
@@ -547,6 +625,12 @@ export interface PromptOptions {
    * user prompts as turn boundaries can keep them inside the active user turn.
    */
   interSession?: boolean
+  /**
+   * Original structured user content (carrying sent attachment/blob references) for steered
+   * messages so a driver that returns unconsumed items from its own queue can restore them
+   * without collapsing attachments to plain text.
+   */
+  requeueContent?: readonly UserContent[]
 }
 
 /** What Kettu opens a session no thread shows for. */
@@ -615,10 +699,19 @@ export interface SessionOptions {
   /** Native branch leaf id to restore when reopening or reconnecting the session (Pi). */
   branchLeafId?: string | null
   /**
-   * Enforce Kettu's permission gate on every tool call (used for Routines and workflow steps on
-   * harnesses such as Pi that enforce tool permissions through Kettu's extension hook).
+   * Enforce Kettu's permission gate on every tool call (used for Routines, workflow steps, Bot
+   * work sessions, and delegated sub-sessions on harnesses such as Pi that enforce tool
+   * permissions through Kettu's extension hook).
    */
   enforcePermissions?: boolean
+  /**
+   * Authoritative permission tier Kettu enforces inside the adapter's permission gate when
+   * `enforcePermissions` is true and opt-in interactive permission modes are off (such as Pi
+   * `bot_work`, routines, workflow steps, and delegated sub-sessions). Omitted for scope-gated
+   * sessions (`routineScope !== null`), which defer every tool call to `SessionsManager`'s outer
+   * scope check.
+   */
+  enforcedPermissionMode?: WorkflowPermissionMode
   /**
    * Set when attaching after Kettu's own clean idle release (with no local turns, commands, or
    * subagents running) so adapters can distinguish an expected idle recycle from a crash.
@@ -631,8 +724,28 @@ export interface SessionOptions {
    * 默认透传会话严禁设置此项。
    */
   officialProviderIsolation?: boolean
+  /**
+   * Explicit Codex `model_provider` override when launching or resuming without a full Kettu
+   * `providerLaunch` (for example, pinning official `'openai'` or preserving an existing thread's
+   * original non-Kettu provider across external `config.toml` changes).
+   */
+  codexModelProvider?: string
   /** Aborts starting or forking a session before it finishes opening, such as a hidden fork. */
   signal?: AbortSignal
+  /** Preferred available model to use when a stored session's recorded model was deleted. */
+  fallbackModel?: string
+  /**
+   * Suppresses a harness's own native computer-use feature/plugins (such as Codex's
+   * `features.computer_use` and bundled `unified-computer-use@openai-bundled` / `mcp__cua_repl`):
+   * set whenever Kettu's Computer use setting is off or Kettu supplies its own policy-guarded
+   * `computer_*` MCP tools.
+   */
+  disableNativeComputerUse?: boolean
+  /**
+   * When true, allow loading/opening a session whose recorded model was deleted in a detached
+   * readable state if the harness cannot reattach live on a fallback model.
+   */
+  allowDetachedModelFallback?: boolean
 }
 
 /** Kettu's memory as a session starts with it. */
@@ -662,6 +775,14 @@ export interface ProjectHooksGate {
  * A connection to one running agent. Session ids here are the agent's own; each session's updates
  * reach the target registered for it.
  */
+export interface CollectOptions {
+  /**
+   * Called whenever the agent emits incremental output, reasoning, or non-user item progress
+   * during the collected turn so callers can distinguish active generation from a stalled turn.
+   */
+  onActivity?: () => void
+}
+
 export interface AgentConnection {
   /** Settles once the connection has closed, from either side. */
   readonly closed: Promise<void>
@@ -710,8 +831,20 @@ export interface AgentConnection {
    * 若该子代理已在父进程就绪则直接幂等返回。
    */
   ensureSubagentLoaded?(childId: string, parentId: string, quiet?: boolean): Promise<void>
+  /**
+   * Reads cumulative `{ used, size, tokens, cost }` usage for a subagent directly from its
+   * persisted session file without loading its full transcript into memory.
+   */
+  readSubagentUsage?(sessionId: string, cwd: string | null): Promise<SessionUsage | null>
   /** Opens a session again without replaying its history. */
   resumeSession(sessionId: string, cwd: string, options?: SessionOptions): Promise<SessionSetup>
+  /**
+   * Reads a persisted session's native model provider metadata without loading its runtime config
+   * (for example, Codex `thread/read`). Returns null when unavailable.
+   */
+  readSessionProvider?(
+    sessionId: string,
+  ): Promise<{ modelProvider: string; model?: string | null } | null>
   /** A new session that starts from this one, up to `point` for an agent with `forkAtMessage`. */
   forkSession(
     sessionId: string,
@@ -721,6 +854,10 @@ export interface AgentConnection {
   ): Promise<OpenedSession>
   closeSession(sessionId: string): Promise<void>
   deleteSession(sessionId: string): Promise<void>
+  /** Marks a session archived upstream when `capabilities.archiveSession` is true. */
+  archiveSession?(sessionId: string): Promise<void>
+  /** Restores an archived session upstream when `capabilities.archiveSession` is true. */
+  unarchiveSession?(sessionId: string): Promise<void>
   listSessions(
     cwd: string | null,
     cursor: string | null,
@@ -732,6 +869,12 @@ export interface AgentConnection {
    * may not take it. Asked without opening the session.
    */
   canRewind?(sessionId: string, cwd: string): Promise<boolean>
+  /**
+   * Whether the session can be rewound past its first prompt via native fork (for example, an
+   * Antigravity conversation that has invoked subagents cannot be forked, while resetting the
+   * first prompt still works). Asked without opening the session.
+   */
+  canForkRewind?(sessionId: string, cwd: string): Promise<boolean>
   /** `rewindSession` cuts only a session that is open. */
   readonly rewindsOpen?: boolean
   /**
@@ -794,7 +937,11 @@ export interface AgentConnection {
    * or prompt blocks, and returns the text of each agent message of the turn, in order. Its other
    * updates are dropped.
    */
-  collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]>
+  collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]>
   /**
    * Like `collect`, while also returning token usage, model, and timing metrics when the adapter
    * observes them during the turn.
@@ -802,6 +949,7 @@ export interface AgentConnection {
   collectWithUsage?(
     sessionId: string,
     prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
   ): Promise<CollectedTurn>
   /**
    * Sends a message into the running turn. An agent with no turn running answers
@@ -903,6 +1051,12 @@ export interface AgentConnection {
    * runs the agent's report command in a hidden session.
    */
   readLimits?(): Promise<PlanLimit[]>
+  /**
+   * Reads refreshed account plan limits in-process over an already-running session connection
+   * (e.g. `agy acp` 1.5.31+ `/usage`) without spawning a second CLI subprocess.
+   * Returns `null` when unavailable or unsupported.
+   */
+  readLiveLimits?(existingLimits?: readonly PlanLimit[]): Promise<PlanLimit[] | null>
   /** A request of the agent's own protocol outside any session, for what only its harness has. */
   request?<T>(method: string, params?: unknown): Promise<T>
   /**
@@ -915,4 +1069,9 @@ export interface AgentConnection {
     options: SessionOptions,
   ): Promise<ContextBreakdown | null>
   readContextEstimates?(sessionId: string, cwd: string): Promise<ContextEstimates>
+  /**
+   * Reads persisted assistant reply parts for the session's latest turn from the agent itself,
+   * used to reconcile a turn whose thread ended with `agent_stopped` before its reply reached Kettu.
+   */
+  readLatestTurnReplies?(sessionId: string): Promise<LatestTurnReply[] | null>
 }

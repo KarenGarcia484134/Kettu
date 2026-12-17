@@ -6,8 +6,10 @@ import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { AgentAccount } from '@shared/agent-host'
 import { compactDiffItem } from '@shared/diff-hunks'
 import { WORKFLOW_CARD_TOOLS, workflowToolOfCall } from '@shared/mcp-call'
+import type { Platform } from '@shared/platform'
 import {
   isToolContent,
+  type AgentId,
   type ConfigOption,
   type ContentRef,
   type DiffContent,
@@ -24,8 +26,10 @@ import {
   type ToolKind,
   type UserContent,
 } from '@shared/thread'
+import { isPlaceholderSessionCost } from '@shared/turn-usage'
 import type { ModelTokens } from '../connection'
 import { currentLocale, t } from '../i18n'
+import { normalizeLocalPath } from '../paths'
 import { parseAutoReview } from './agy-auto-review'
 import {
   appendContent,
@@ -242,7 +246,10 @@ function blocksText(blocks: readonly acp.ContentBlock[]): string {
   return blocks.map((block) => (block.type === 'text' ? block.text : '')).join('')
 }
 
-export function toolContent(item: acp.ToolCallContent): ToolContent {
+export function toolContent(
+  item: acp.ToolCallContent,
+  platform: Platform = process.platform as Platform,
+): ToolContent {
   switch (item.type) {
     case 'content':
       return item.content.type === 'text'
@@ -252,7 +259,12 @@ export function toolContent(item: acp.ToolCallContent): ToolContent {
       const raw = item as acp.ToolCallContent & Partial<DiffContent>
       const oldText = raw.oldText == null ? null : toLf(raw.oldText)
       const newText = toLf(raw.newText)
-      const plain: DiffContent = { type: 'diff', path: raw.path, oldText, newText }
+      const plain: DiffContent = {
+        type: 'diff',
+        path: normalizeLocalPath(raw.path, platform),
+        oldText,
+        newText,
+      }
       const hasStructured =
         raw.oldStart !== undefined ||
         raw.newStart !== undefined ||
@@ -295,10 +307,14 @@ export function toolContent(item: acp.ToolCallContent): ToolContent {
   }
 }
 
-function toolLocations(locations: readonly acp.ToolCallLocation[]): ToolEntry['locations'] {
-  return locations.map((location) =>
-    location.line == null ? { path: location.path } : { path: location.path, line: location.line },
-  )
+function toolLocations(
+  locations: readonly acp.ToolCallLocation[],
+  platform: Platform = process.platform as Platform,
+): ToolEntry['locations'] {
+  return locations.map((location) => {
+    const path = normalizeLocalPath(location.path, platform)
+    return location.line == null ? { path } : { path, line: location.line }
+  })
 }
 
 const TOOL_KINDS: ReadonlySet<string> = new Set([
@@ -570,17 +586,18 @@ function mapToolCall(
   if (update.title != null) changes.title = update.title
   if (update.kind != null) changes.toolKind = toolKind(update.kind)
   if (update.status != null) changes.status = update.status
+  const platform = ctx.platform ?? (process.platform as Platform)
   if (update.content != null) {
     const effectiveToolKind =
       changes.toolKind ?? (existing?.kind === 'tool' ? existing.toolKind : undefined)
     changes.content = update.content.map((item) => {
-      const mapped = toolContent(item)
+      const mapped = toolContent(item, platform)
       return mapped.type === 'diff'
         ? compactDiffItem(mapped, { toolKind: effectiveToolKind })
         : mapped
     })
   }
-  if (update.locations != null) changes.locations = toolLocations(update.locations)
+  if (update.locations != null) changes.locations = toolLocations(update.locations, platform)
   const raw = rawInputText(update.rawInput)
   if (raw !== undefined) changes.rawInput = raw
   const description = commandDescription(update.rawInput)
@@ -759,20 +776,24 @@ function parseTime(value: string | null | undefined, fallback: number): number {
  * 规范化 ACP `usage_update.cost` 字段：
  * - `undefined` 沿用已有费用，避免上下文帧与结算帧互相覆盖；
  * - `null` 显式清空费用；
- * - 对象仅在 `amount` 为有限数值且 `currency` 去除首尾空白后非空时生效，否则忽略脏数据并保留原值。
+ * - 对象仅在 `amount` 为有限数值且 `currency` 去除首尾空白后非空时生效，否则忽略脏数据并保留原值；
+ * - OpenCode 协议层 `amount === 0` 属于无定价/订阅零占位，予以忽略（不影响其他智能体显式实报的零费用）。
  */
 export function normalizeUsageCost(
   incoming: { amount: number; currency: string } | null | undefined,
   previous: { amount: number; currency: string } | null | undefined,
+  agentId?: AgentId | null,
 ): { amount: number; currency: string } | null {
-  if (incoming === undefined) return previous ?? null
+  const prev = previous && !isPlaceholderSessionCost(previous, agentId) ? previous : null
+  if (incoming === undefined) return prev
   if (incoming === null) return null
   if (typeof incoming.amount !== 'number' || !Number.isFinite(incoming.amount)) {
-    return previous ?? null
+    return prev
   }
   const currency = typeof incoming.currency === 'string' ? incoming.currency.trim() : ''
-  if (currency.length === 0) return previous ?? null
-  return { amount: incoming.amount, currency }
+  if (currency.length === 0) return prev
+  const next = { amount: incoming.amount, currency }
+  return isPlaceholderSessionCost(next, agentId) ? prev : next
 }
 
 /**
@@ -1196,7 +1217,7 @@ export function mapSessionUpdate(
         : request
           ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
           : previous?.cache
-      const cost = normalizeUsageCost(update.cost, previous?.cost)
+      const cost = normalizeUsageCost(update.cost, previous?.cost, ctx.thread.session.agentId)
       out.patches.push({
         op: 'session.update',
         changes: {

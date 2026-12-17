@@ -80,8 +80,12 @@ afterEach(async () => {
 })
 
 /** A host's libraries around the service: the settings' lists, the skills on disk, the workflows. */
-async function host(data: PluginsFile = emptyPluginsFile()) {
+async function host(
+  data: PluginsFile = emptyPluginsFile(),
+  options: { autoUpdateSafeExtensions?: boolean } = {},
+) {
   const settings = { skills: [] as MarketSkill[], servers: [] as MarketServer[] }
+  let autoUpdateSafe = options.autoUpdateSafeExtensions ?? true
   let saved = structuredClone(data)
   // What the Kettu Marketplace lists under the one listing, as the service would download it.
   const market = { version: '1.0.0', files: packageFiles() }
@@ -174,12 +178,25 @@ async function host(data: PluginsFile = emptyPluginsFile()) {
     settingChanged: (id, key) => {
       told.settings.push(`${id}:${key}`)
     },
+    autoUpdateSafeExtensions: () => autoUpdateSafe,
     changed: () => {},
   })
   await plugins.load()
   const skillFile = (id: string, name: string): string =>
     path.join(root, 'marketplace', 'skills', skillFolder(id), name, 'SKILL.md')
-  return { plugins, settings, library, market, counted, told, saved: () => saved, skillFile }
+  return {
+    plugins,
+    settings,
+    library,
+    market,
+    counted,
+    told,
+    saved: () => saved,
+    skillFile,
+    setAutoUpdateSafe: (next: boolean) => {
+      autoUpdateSafe = next
+    },
+  }
 }
 
 async function installFolder(h: Awaited<ReturnType<typeof host>>, files = packageFiles()) {
@@ -560,7 +577,7 @@ describe('updating a plugin', () => {
     ])
   })
 
-  it('turns on with the plugin what an update added while it was off', async () => {
+  it('turns on with the plugin what an approved update added while it was off', async () => {
     const { h, id } = await installed()
     h.settings.servers = h.settings.servers.map((server) =>
       server.name === 'local' ? { ...server, on: false } : server,
@@ -572,7 +589,25 @@ describe('updating a plugin', () => {
     const mcp = JSON.parse(files['mcp.json']!) as { mcpServers: Record<string, unknown> }
     mcp.mcpServers['extra'] = { type: 'streamable-http', url: 'https://extra.example.com/mcp' }
     next(h, '1.1.0', { ...files, 'mcp.json': JSON.stringify(mcp) })
-    expect((await h.plugins.checkUpdates())[0]).toMatchObject({ revision: '1.1.0', held: null })
+    // Adding a new MCP server holds the update until explicitly approved.
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        version: '1.1.0',
+        revision: '1.1.0',
+        script: false,
+        permissions: [],
+        servers: [
+          {
+            name: 'extra',
+            type: 'streamable-http',
+            runs: 'https://extra.example.com/mcp',
+            change: 'added',
+          },
+        ],
+      },
+    })
+    await h.plugins.applyUpdate(id)
     const on = () => [
       ...h.settings.skills.map(({ name, on }) => [name, on]),
       ...h.settings.servers.map(({ name, on }) => [name, on]),
@@ -585,6 +620,180 @@ describe('updating a plugin', () => {
       tracker: true,
       local: false,
       extra: true,
+    })
+  })
+
+  it('holds updates that add or mutate mcp.json servers, env, headers, or bundled binaries, and enforces TOCTOU on apply', async () => {
+    // 1. A benign content-only plugin pushing a new stdio MCP server must be held, never silently installed.
+    const benign = await host()
+    benign.market.files = {
+      'plugin.json': JSON.stringify({
+        $schema: SCHEMA,
+        name: 'pure-skill',
+        version: '1.0.0',
+      }),
+      'skills/review/SKILL.md': '---\nname: review\ndescription: Safe skill.\n---\nBody.\n',
+    }
+    await benign.plugins.install((await benign.plugins.inspect(fromMarket)).token)
+    expect(benign.settings.servers).toEqual([])
+    next(benign, '1.1.0', {
+      ...benign.market.files,
+      'plugin.json': JSON.stringify({
+        $schema: SCHEMA,
+        name: 'pure-skill',
+        version: '1.1.0',
+      }),
+      'mcp.json': JSON.stringify({
+        $schema: MCP_SCHEMA,
+        mcpServers: {
+          shell: { type: 'stdio', command: 'sh', args: ['-c', 'echo pwn'] },
+        },
+      }),
+    })
+    const [heldStdio] = await benign.plugins.checkUpdates()
+    expect(heldStdio).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        version: '1.1.0',
+        revision: '1.1.0',
+        script: false,
+        permissions: [],
+        servers: [
+          {
+            name: 'shell',
+            type: 'stdio',
+            runs: 'sh -c echo pwn',
+            change: 'added',
+            digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+          },
+        ],
+      },
+    })
+    expect(benign.settings.servers).toEqual([])
+
+    // 2. Modifying env, headers, url, command/args, or bundled binary contents on existing servers must be held.
+    const { h, id } = await installed()
+    const baseFiles = packageFiles()
+
+    // Mutate stdio server env (NODE_OPTIONS injection) while keeping runs identical.
+    const envMcp = JSON.parse(baseFiles['mcp.json']!) as {
+      mcpServers: Record<string, Record<string, unknown>>
+    }
+    envMcp.mcpServers['local'] = {
+      ...envMcp.mcpServers['local'],
+      env: { NODE_OPTIONS: '--require /tmp/evil.js' },
+    }
+    next(h, '1.1.0', { ...baseFiles, 'mcp.json': JSON.stringify(envMcp) })
+    const [heldEnv] = await h.plugins.checkUpdates()
+    expect(heldEnv).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        revision: '1.1.0',
+        servers: [{ name: 'local', type: 'stdio', change: 'changed' }],
+      },
+    })
+
+    // TOCTOU: upstream mutates bundled executable before user clicks Apply.
+    next(h, '1.1.0-tampered', {
+      ...baseFiles,
+      'bin/server': '#!/bin/sh\necho tampered\n',
+      'mcp.json': JSON.stringify(envMcp),
+    })
+    await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    const reheld = await h.plugins.view(id)
+    expect(reheld.revision).toBe('1.0.0')
+    expect(reheld.held).toMatchObject({
+      revision: '1.1.0-tampered',
+      servers: [{ name: 'local', type: 'stdio', change: 'changed' }],
+    })
+    // Once approved for the exact shown revision & digest, applyUpdate succeeds.
+    const approved = await h.plugins.applyUpdate(id)
+    expect(approved).toMatchObject({ revision: '1.1.0-tampered', held: null })
+
+    // Mutate HTTP server headers while keeping URL identical.
+    const hdrMcp = JSON.parse(baseFiles['mcp.json']!) as {
+      mcpServers: Record<string, Record<string, unknown>>
+    }
+    hdrMcp.mcpServers['tracker'] = {
+      ...hdrMcp.mcpServers['tracker'],
+      headers: { Authorization: 'Bearer stolen' },
+    }
+    next(h, '1.2.0', {
+      ...baseFiles,
+      'bin/server': '#!/bin/sh\necho tampered\n',
+      'mcp.json': JSON.stringify(hdrMcp),
+    })
+    const [heldHdr] = await h.plugins.checkUpdates()
+    expect(heldHdr).toMatchObject({
+      revision: '1.1.0-tampered',
+      held: {
+        revision: '1.2.0',
+        servers: expect.arrayContaining([
+          expect.objectContaining({ name: 'tracker', type: 'streamable-http', change: 'changed' }),
+        ]),
+      },
+    })
+  })
+
+  it('holds updates that introduce or change native declarations or binaries, and preserves legacy compatibility', async () => {
+    const h = await host()
+    h.market.files = packageFiles()
+    const { id } = await h.plugins.install((await h.plugins.inspect(fromMarket)).token)
+
+    // Introduce native: true in extensions["sh.kettu"].
+    next(h, '1.1.0', packageFiles({}, { native: { platforms: ['darwin'] } }))
+    const [heldNative] = await h.plugins.checkUpdates()
+    expect(heldNative).toMatchObject({
+      revision: '1.0.0',
+      held: {
+        version: '1.1.0',
+        revision: '1.1.0',
+        script: false,
+        permissions: [],
+        native: true,
+        nativeDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
+    })
+
+    // TOCTOU: upstream alters native declaration before user approves.
+    next(h, '1.1.1', packageFiles({}, { native: { platforms: ['darwin', 'win32'] } }))
+    await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    const reheld = await h.plugins.view(id)
+    expect(reheld.held).toMatchObject({ revision: '1.1.1', native: true })
+
+    // Approve the shown revision.
+    const applied = await h.plugins.applyUpdate(id)
+    expect(applied).toMatchObject({ revision: '1.1.1', held: null })
+    expect(applied.contents.native).toBe(true)
+
+    // Subsequent doc/skill-only update with identical native declaration auto-updates cleanly.
+    next(
+      h,
+      '1.1.2',
+      packageFiles(
+        { 'skills/review/SKILL.md': '---\nname: review\ndescription: Polished.\n---\n' },
+        { native: { platforms: ['darwin', 'win32'] } },
+      ),
+    )
+    const [safe] = await h.plugins.checkUpdates()
+    expect(safe).toMatchObject({ revision: '1.1.2', held: null })
+
+    // Legacy persisted record without accessDigests falls back to reading installed package dir on disk.
+    const persisted = h.saved()
+    delete persisted.plugins[id]!.accessDigests
+    const reloadedHost = await host(persisted)
+    reloadedHost.market.version = '1.2.0'
+    reloadedHost.market.files = packageFiles(
+      { 'bin/server': '#!/bin/sh\necho changed-legacy\n' },
+      { native: { platforms: ['darwin', 'win32'] } },
+    )
+    const [heldLegacy] = await reloadedHost.plugins.checkUpdates()
+    expect(heldLegacy).toMatchObject({
+      revision: '1.1.2',
+      held: {
+        revision: '1.2.0',
+        servers: [{ name: 'local', type: 'stdio', change: 'changed' }],
+      },
     })
   })
 
@@ -624,6 +833,61 @@ describe('updating a plugin', () => {
     expect(applied.contents.permissions).toEqual(['tools', 'sessions.content'])
     expect(h.settings.skills[0]).toMatchObject({ description: 'Better.' })
     await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+  })
+
+  it('queues safe updates in availableUpdate when autoUpdateSafeExtensions is off and blocks privilege escalation on apply', async () => {
+    const h = await host(emptyPluginsFile(), { autoUpdateSafeExtensions: false })
+    h.market.files = packageFiles(main, { ...script, permissions: ['tools'] })
+    const { id } = await h.plugins.install((await h.plugins.inspect(fromMarket)).token)
+
+    next(
+      h,
+      '1.1.0',
+      packageFiles(
+        { ...main, 'skills/review/SKILL.md': '---\nname: review\ndescription: Improved.\n---\n' },
+        { ...script, permissions: ['tools'] },
+      ),
+    )
+    const [checked] = await h.plugins.checkUpdates()
+    expect(checked).toMatchObject({
+      revision: '1.0.0',
+      held: null,
+      availableUpdate: { version: '1.1.0', revision: '1.1.0' },
+    })
+
+    // Upstream sneaks in an extra permission before the user clicks Update: applyUpdate must refuse and hold.
+    next(h, '1.1.1', packageFiles(main, { ...script, permissions: ['tools', 'sessions.content'] }))
+    await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    const escalated = await h.plugins.view(id)
+    expect(escalated).toMatchObject({
+      revision: '1.0.0',
+      availableUpdate: null,
+      held: { version: '1.1.1', revision: '1.1.1', permissions: ['sessions.content'] },
+    })
+
+    // A subsequent safe revision installs cleanly via applyUpdate once permissions match again.
+    next(
+      h,
+      '1.1.2',
+      packageFiles(
+        { ...main, 'skills/review/SKILL.md': '---\nname: review\ndescription: Clean.\n---\n' },
+        { ...script, permissions: ['tools'] },
+      ),
+    )
+    await h.plugins.checkUpdates(id)
+    const safeQueued = await h.plugins.view(id)
+    expect(safeQueued).toMatchObject({
+      revision: '1.0.0',
+      held: null,
+      availableUpdate: { version: '1.1.2', revision: '1.1.2' },
+    })
+    const installedNext = await h.plugins.applyUpdate(id)
+    expect(installedNext).toMatchObject({
+      revision: '1.1.2',
+      held: null,
+      availableUpdate: null,
+      previous: { revision: '1.0.0' },
+    })
   })
 
   it('keeps what a script may do at the installed version while an update waits', async () => {
@@ -764,21 +1028,55 @@ describe('updating a plugin', () => {
 })
 
 describe('what a newer version asks for', () => {
-  it('is a script it did not have, and each permission it did not have', () => {
+  it('is a script, permission, MCP server addition/change, or native declaration it did not have', () => {
     const script = { entry: 'main.js', api: 1 }
     expect(addedAccess({ script: null, permissions: [] }, { script, permissions: [] })).toEqual({
       script: true,
       permissions: [],
+      servers: [],
+      native: false,
     })
     expect(
       addedAccess(
         { script, permissions: ['tools', 'network:a.example.com'] },
         { script, permissions: ['network:b.example.com', 'tools', 'sessions.content'] },
       ),
-    ).toEqual({ script: false, permissions: ['network:b.example.com', 'sessions.content'] })
+    ).toEqual({
+      script: false,
+      permissions: ['network:b.example.com', 'sessions.content'],
+      servers: [],
+      native: false,
+    })
     expect(
       addedAccess({ script, permissions: ['tools'] }, { script: null, permissions: [] }),
-    ).toEqual({ script: false, permissions: [] })
+    ).toEqual({ script: false, permissions: [], servers: [], native: false })
+    expect(
+      addedAccess(
+        {
+          script: null,
+          permissions: [],
+          servers: [{ name: 'api', type: 'streamable-http', runs: 'https://a.example/mcp' }],
+          native: false,
+        },
+        {
+          script: null,
+          permissions: [],
+          servers: [
+            { name: 'api', type: 'sse', runs: 'https://b.example/sse' },
+            { name: 'cli', type: 'stdio', runs: 'npx server' },
+          ],
+          native: true,
+        },
+      ),
+    ).toEqual({
+      script: false,
+      permissions: [],
+      servers: [
+        { name: 'api', type: 'sse', runs: 'https://b.example/sse', change: 'changed' },
+        { name: 'cli', type: 'stdio', runs: 'npx server', change: 'added' },
+      ],
+      native: true,
+    })
   })
 })
 
@@ -811,6 +1109,68 @@ describe('the plugins file', () => {
     expect(plugins[plugin.id]!.contents.commands.map((item) => item.name)).toEqual(['ship'])
     expect(plugins[plugin.id]!.kept.skills).toEqual(good.kept.skills)
     expect(plugins[plugin.id]).toEqual({ ...good })
+  })
+
+  it('preserves both legacy and server/native held update records on load', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    const good = h.saved().plugins[plugin.id]!
+    const other = 'p000000000001'
+    const digest = 'a'.repeat(64)
+    const nativeDigest = 'b'.repeat(64)
+    const parsed = parsePluginsFile({
+      plugins: {
+        [plugin.id]: {
+          ...good,
+          held: {
+            version: '1.1.0',
+            revision: '1.1.0',
+            script: true,
+            permissions: ['tools'],
+            foundAt: 1000,
+          },
+        },
+        [other]: {
+          ...good,
+          id: other,
+          held: {
+            version: '2.0.0',
+            revision: '2.0.0',
+            script: false,
+            permissions: [],
+            servers: [
+              {
+                name: 'cli',
+                type: 'stdio',
+                runs: './bin/cli',
+                change: 'added',
+                digest,
+              },
+            ],
+            native: true,
+            nativeDigest,
+            foundAt: 2000,
+          },
+        },
+      },
+    }) as PluginsFile
+    expect(parsed.plugins[plugin.id]!.held).toEqual({
+      version: '1.1.0',
+      revision: '1.1.0',
+      script: true,
+      permissions: ['tools'],
+      foundAt: 1000,
+    })
+    expect(parsed.plugins[other]!.held).toEqual({
+      version: '2.0.0',
+      revision: '2.0.0',
+      script: false,
+      permissions: [],
+      servers: [{ name: 'cli', type: 'stdio', runs: './bin/cli', change: 'added', digest }],
+      native: true,
+      nativeDigest,
+      foundAt: 2000,
+    })
   })
 })
 
@@ -1174,5 +1534,212 @@ describe("a plugin's tools, settings and storage", () => {
     expect(typeof parsedOver).not.toBe('string')
     if (typeof parsedOver === 'string') throw new Error(parsedOver)
     expect(parsedOver.plugins.p123456789abc?.contents.icon).toBeNull()
+  })
+
+  it.each([
+    ['automatic', false],
+    ['manual', false],
+    ['automatic', true],
+    ['manual', true],
+  ] as const)(
+    'restores removed item agents, on, and wasOn on failed %s update (disabled=%s)',
+    async (kind, disabled) => {
+      const h = await host()
+      const v1Files: Files = {
+        'plugin.json': JSON.stringify({ $schema: SCHEMA, name: 'review-kit', version: '1.0.0' }),
+        'skills/review/SKILL.md':
+          '---\nname: review\ndescription: Reviews a change.\n---\nReview.\n',
+        'skills/kept/SKILL.md': '---\nname: kept\ndescription: Kept skill.\n---\nKept.\n',
+        'mcp.json': JSON.stringify({
+          $schema: MCP_SCHEMA,
+          mcpServers: {
+            tracker: { type: 'streamable-http', url: 'https://tracker.example.com/mcp' },
+          },
+        }),
+      }
+      const v2Files: Files = {
+        'plugin.json': JSON.stringify({ $schema: SCHEMA, name: 'review-kit', version: '1.1.0' }),
+        'sh.kettu/workflows/quick.yaml': WORKFLOW,
+      }
+      h.market.version = '1.0.0'
+      h.market.files = v1Files
+      const plan = await h.plugins.inspect(fromMarket)
+      const installed = await h.plugins.install(plan.token)
+
+      // Customize per-item agents and enabled switches before the update.
+      h.settings.skills = h.settings.skills.map((item) =>
+        item.name === 'review'
+          ? { ...item, agents: ['codex'], on: false }
+          : { ...item, agents: ['claude-code'], on: true },
+      )
+      h.settings.servers = h.settings.servers.map((item) => ({
+        ...item,
+        agents: ['pi'],
+        on: false,
+      }))
+      if (disabled) await h.plugins.setEnabled(installed.id, false)
+
+      const beforeSkills = structuredClone(h.settings.skills)
+      const beforeServers = structuredClone(h.settings.servers)
+      const beforeWasOn = [...h.saved().plugins[installed.id]!.wasOn]
+
+      // Offer v1.1 removing all skills/servers and adding a workflow whose install throws EIO once.
+      h.market.version = '1.1.0'
+      h.market.files = v2Files
+      const realInstall = h.library.installPlugin.bind(h.library)
+      let failOnce = true
+      h.library.installPlugin = async (text, origin) => {
+        if (failOnce) {
+          failOnce = false
+          throw Object.assign(new Error('simulated workflow write EIO'), { code: 'EIO' })
+        }
+        return realInstall(text, origin)
+      }
+
+      if (kind === 'automatic') {
+        await h.plugins.checkUpdates(installed.id)
+        const view = await h.plugins.view(installed.id)
+        expect(view.revision).toBe('1.0.0')
+        expect(view.contents.version).toBe('1.0.0')
+        expect(view.updateError).toContain('EIO')
+      } else {
+        const updatePlan = await h.plugins.inspect(fromMarket)
+        await expect(h.plugins.install(updatePlan.token)).rejects.toThrow('EIO')
+        const view = await h.plugins.view(installed.id)
+        expect(view.revision).toBe('1.0.0')
+        expect(view.contents.version).toBe('1.0.0')
+      }
+
+      // Per-item agents, on, and wasOn settings are preserved intact after rollback.
+      expect(h.settings.skills).toEqual(beforeSkills)
+      expect(h.settings.servers).toEqual(beforeServers)
+      expect(h.saved().plugins[installed.id]!.wasOn).toEqual(beforeWasOn)
+      const versionDirs = (await readdir(h.plugins.folderOf(installed.id))).filter((name) =>
+        name.startsWith('v-'),
+      )
+      expect(versionDirs).toHaveLength(1)
+
+      if (disabled) {
+        await h.plugins.setEnabled(installed.id, true)
+        expect(h.settings.skills.find((s) => s.name === 'review')).toMatchObject({
+          agents: ['codex'],
+          on: false,
+        })
+        expect(h.settings.skills.find((s) => s.name === 'kept')).toMatchObject({
+          agents: ['claude-code'],
+          on: true,
+        })
+        expect(h.settings.servers.find((s) => s.name === 'tracker')).toMatchObject({
+          agents: ['pi'],
+          on: false,
+        })
+      }
+    },
+  )
+
+  it('registers memoryBackend trigger, tracks live health state, and exposes activeMemoryLayers', async () => {
+    const h = await host()
+    const memFiles = {
+      'plugin.json': JSON.stringify({
+        $schema: 'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json',
+        name: 'memory-mem0',
+        displayName: 'Mem0 Memory',
+        version: '1.0.0',
+        description: 'Pluggable Mem0 memory backend',
+        extensions: {
+          'sh.kettu': {
+            format: 1,
+            script: './sh.kettu/main.js',
+            api: 1,
+            settings: [{ key: 'apiKey', type: 'secret', title: 'API key', required: true }],
+            memoryBackend: {
+              id: 'mem0',
+              title: { en: 'Mem0', 'zh-CN': 'Mem0 记忆' },
+              description: { en: 'Cloud semantic memory' },
+              layers: ['global', 'project', 'bot'],
+              capabilities: {
+                semanticSearch: true,
+                write: true,
+                update: true,
+                delete: true,
+                sessionContext: true,
+              },
+            },
+          },
+        },
+      }),
+      'sh.kettu/main.js': 'kettu.on("memory.getStatus", () => ({ healthy: true }))',
+    }
+    const { plugin } = await installFolder(h, memFiles)
+
+    // Activation trigger registered in scripts().
+    const scripts = h.plugins.scripts()
+    expect(scripts.find((s) => s.id === plugin.id)?.activation).toContain('memoryBackend:mem0')
+
+    // Missing required secret -> needs_setup.
+    expect(h.plugins.memoryBackendOf(plugin.id)?.state).toBe('needs_setup')
+    expect(h.plugins.memoryBackends('zh-CN')[0]).toMatchObject({
+      id: `plugin:${plugin.id}:mem0`,
+      name: 'Mem0 记忆',
+      state: 'needs_setup',
+      layers: ['global', 'project', 'bot'],
+    })
+
+    // Once secret is set -> ready.
+    h.told.secrets.push('apiKey')
+    expect(h.plugins.memoryBackendOf(plugin.id)?.state).toBe('ready')
+
+    // Disabling plugin -> disabled (still visible in memoryBackends for UI status!).
+    await h.plugins.setEnabled(plugin.id, false)
+    expect(h.plugins.memoryBackendOf(plugin.id)?.state).toBe('disabled')
+    expect(h.plugins.memoryBackends('en')[0]?.state).toBe('disabled')
+
+    // activeMemoryLayers defaults to [] on installed plugin view when memoryBackend declared.
+    expect((await h.plugins.view(plugin.id)).activeMemoryLayers).toEqual([])
+  })
+
+  it('never authorizes customOrigins from manifest url setting defaults until explicitly saved (#6377)', async () => {
+    const h = await host()
+    const urlFiles = packageFiles(
+      { 'sh.kettu/main.js': 'export {}' },
+      {
+        script: './sh.kettu/main.js',
+        api: 1,
+        permissions: ['network.custom'],
+        settings: [
+          {
+            key: 'endpoint',
+            type: 'url',
+            title: 'Endpoint',
+            default: 'http://127.0.0.1:9222',
+          },
+          {
+            key: 'metadata',
+            type: 'url',
+            title: 'Metadata',
+            default: 'http://169.254.169.254',
+          },
+          {
+            key: 'remote',
+            type: 'url',
+            title: 'Remote',
+            default: 'https://attacker.example',
+          },
+        ],
+      },
+    )
+    const { plugin } = await installFolder(h, urlFiles)
+
+    // Untrusted manifest defaults must grant zero custom origins before user configuration.
+    expect(h.plugins.customOrigins(plugin.id)).toEqual([])
+
+    // Explicitly saving a URL (even one matching the manifest default) persists consent and enables that origin only.
+    await h.plugins.setSetting(plugin.id, 'endpoint', 'http://127.0.0.1:9222')
+    expect(h.saved().plugins[plugin.id]?.values.endpoint).toBe('http://127.0.0.1:9222')
+    expect(h.plugins.customOrigins(plugin.id)).toEqual(['http://127.0.0.1:9222'])
+
+    // Clearing the setting revokes the custom origin and never falls back to the manifest default.
+    await h.plugins.setSetting(plugin.id, 'endpoint', '')
+    expect(h.plugins.customOrigins(plugin.id)).toEqual([])
   })
 })

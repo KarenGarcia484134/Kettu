@@ -104,6 +104,8 @@ export interface SurfaceControlsDeps {
   changed(key: string, state: SurfaceControl): void
   /** The user handed a surface back after holding it for `durationMs`. */
   handedBack?(key: string, durationMs: number): void
+  /** The user answered a step the agent asked for while no `ask()` call waited for it. */
+  askAnswered?(key: string, outcome: ControlOutcome): void
   now?(): number
 }
 
@@ -299,6 +301,7 @@ export class SurfaceControls {
     for (const asker of askers) asker.resolve(outcome)
     this.release(surface)
     this.emit(key)
+    if (askers.length === 0) this.deps.askAnswered?.(key, outcome)
     return true
   }
 
@@ -397,6 +400,8 @@ export interface ControlOverlayState {
   radius: number
   /** The surface's width in the overlay's CSS pixels, which the pill keeps inside in either layout. */
   width: number
+  /** Whether the host desktop window currently holds OS focus (drives overlay light animation). */
+  hostFocused?: boolean
   /** True when the surface belongs to a Bot-owned work session (watch-only; no Take over). */
   readOnly?: boolean
 }
@@ -431,6 +436,8 @@ export type ControlOverlayEvent =
   | { type: 'held'; at: ControlPoint | null }
   /** Dismisses the held-input bubble early (e.g. click outside the browser or Escape). */
   | { type: 'dismiss' }
+  /** Host desktop window focus changed, pausing or resuming decorative overlay animations. */
+  | { type: 'focus'; focused: boolean }
   /**
    * A still of the surface to draw over all of it while a capture changes how it draws, as a data
    * URL; null takes the still off.

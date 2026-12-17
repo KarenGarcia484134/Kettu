@@ -1,16 +1,39 @@
 import { describe, expect, it } from 'vitest'
+import { covers, observeOverlayGeometry } from '@renderer/features/browser/overlay-cover'
 import {
+  getProtectedOverlayRoots,
+  isEventInsideProtectedContainers,
+  isNodeInsideProtectedContainers,
+  onProtectedOverlayChange,
+  queryProtectedOverlayLayers,
+  registerOverlayShadowRoot,
+  registerProtectedSurface,
+} from './protected-surface'
+import {
+  BASE_UI_ARIA_HIDDEN_SELECTOR,
   buildBuiltinRootFallbackCss,
   computeClippedViewportRect,
+  createToastFloorStore,
+  createTopLayerCoordinator,
+  HARD_SUPPRESSION_SELECTOR,
   HOST_RESET_INLINE_CSS,
   HOST_RESET_OVERLAY_CSS,
   HOST_RESET_SLOT_CSS,
+  IN_DOM_MODAL_SELECTOR,
   isTrustedBuiltinStylesheet,
   PROTECTED_MIRRORED_ATTRS,
   PROTECTED_ROOT_CLASS,
+  PROTECTED_SUPPRESSED_ATTR,
   PROTECTED_SURFACE_BASE_CSS,
+  resolveClippedVisibleRect,
+  resolveToastAnchorLayout,
+  resolveToastFloorTop,
   rewriteBuiltinCssForShadow,
+  shouldSuppressElevatedPlaceholder,
+  SUPPRESSION_OBSERVED_ATTRS,
+  TOP_LAYER_TIER_RANK,
 } from './protected-surface-core'
+import { activateTopLayer, deactivateTopLayer, hasActiveModalTopLayer } from './top-layer'
 
 // Exercises display:none, opacity:0, content spoofing, full-window overlay, color:transparent, and token poisoning.
 export const ADVERSARIAL_THEME_CSS = `
@@ -230,6 +253,9 @@ describe('protected surface hardening invariants', () => {
     }
     expect(PROTECTED_SURFACE_BASE_CSS).toContain('--user-ui-face: initial;')
     expect(PROTECTED_SURFACE_BASE_CSS).toContain('color: var(--text-primary);')
+    expect(PROTECTED_SURFACE_BASE_CSS).toContain(
+      '.kettu-host-top-layer > * {\n    pointer-events: auto;\n  }',
+    )
   })
 
   it('covers every required attack vector in the adversarial test theme stylesheet', () => {
@@ -272,5 +298,1071 @@ describe('computeClippedViewportRect', () => {
     const result = computeClippedViewportRect(target, [clip], viewport)
     expect(result.visible).toBe(false)
     expect(result.clipPath).toBe('inset(100%)')
+  })
+
+  it('clips only the covered left edge when a peeking sidebar occludes part of a main-pane card (#6525)', () => {
+    const target = { left: 100, top: 200, right: 500, bottom: 360, width: 400, height: 160 }
+    const peekingSide = { left: 0, top: 38, right: 272, bottom: 800, width: 272, height: 762 }
+    const result = computeClippedViewportRect(target, [], viewport, [peekingSide])
+    expect(result).toEqual({
+      left: 100,
+      top: 200,
+      width: 400,
+      height: 160,
+      clipPath: 'inset(-16px -16px -16px 172px)',
+      visible: true,
+    })
+    expect(resolveClippedVisibleRect(target, [], viewport, [peekingSide])).toEqual({
+      left: 272,
+      top: 200,
+      right: 500,
+      bottom: 360,
+      width: 228,
+      height: 160,
+    })
+  })
+
+  it('hides a card fully covered by an occlusion and leaves non-overlapping cards untouched (#6525)', () => {
+    const peekingSide = { left: 0, top: 0, right: 272, bottom: 800, width: 272, height: 800 }
+    const covered = { left: 40, top: 200, right: 260, bottom: 360, width: 220, height: 160 }
+    const beside = { left: 300, top: 200, right: 700, bottom: 360, width: 400, height: 160 }
+    const verticallyClear = { left: 100, top: 20, right: 500, bottom: 80, width: 400, height: 60 }
+    const lowerSide = { left: 0, top: 100, right: 272, bottom: 800, width: 272, height: 700 }
+    const rightOccluded = { left: 700, top: 200, right: 1100, bottom: 360, width: 400, height: 160 }
+    const rightPanel = { left: 920, top: 0, right: 1200, bottom: 800, width: 280, height: 800 }
+
+    expect(computeClippedViewportRect(covered, [], viewport, [peekingSide])).toMatchObject({
+      visible: false,
+      clipPath: 'inset(100%)',
+    })
+    expect(computeClippedViewportRect(beside, [], viewport, [peekingSide])).toEqual({
+      left: 300,
+      top: 200,
+      width: 400,
+      height: 160,
+      clipPath: 'none',
+      visible: true,
+    })
+    expect(computeClippedViewportRect(verticallyClear, [], viewport, [lowerSide])).toMatchObject({
+      visible: true,
+      clipPath: 'none',
+    })
+    expect(computeClippedViewportRect(rightOccluded, [], viewport, [rightPanel])).toMatchObject({
+      visible: true,
+      clipPath: 'inset(-16px 180px -16px -16px)',
+    })
+  })
+})
+
+describe('createTopLayerCoordinator', () => {
+  interface FakeHandle {
+    name: string
+    connected: boolean
+  }
+
+  function createFakeBrowserTopLayer() {
+    const nativeStack: FakeHandle[] = []
+    const repromoted: string[] = []
+    const coordinator = createTopLayerCoordinator<FakeHandle>({
+      isConnected: (handle) => handle.connected,
+      isOpen: (handle) => nativeStack.includes(handle),
+      show: (handle) => {
+        if (!handle.connected || nativeStack.includes(handle)) return
+        nativeStack.push(handle)
+      },
+      hide: (handle) => {
+        const index = nativeStack.indexOf(handle)
+        if (index >= 0) nativeStack.splice(index, 1)
+      },
+      repromote: (handle) => {
+        repromoted.push(handle.name)
+        const index = nativeStack.indexOf(handle)
+        if (index >= 0) nativeStack.splice(index, 1)
+        if (handle.connected) nativeStack.push(handle)
+      },
+    })
+    return {
+      coordinator,
+      repromoted,
+      stackNames: () => nativeStack.map((item) => item.name),
+      forceClose: (handle: FakeHandle) => {
+        const index = nativeStack.indexOf(handle)
+        if (index >= 0) nativeStack.splice(index, 1)
+      },
+    }
+  }
+
+  it('enforces Protected Modal > Modal > Toaster > Popover > ElevatedInline regardless of activation order', () => {
+    expect(TOP_LAYER_TIER_RANK['elevated-inline']).toBeLessThan(TOP_LAYER_TIER_RANK.popover)
+    expect(TOP_LAYER_TIER_RANK.popover).toBeLessThan(TOP_LAYER_TIER_RANK.toast)
+    expect(TOP_LAYER_TIER_RANK.toast).toBeLessThan(TOP_LAYER_TIER_RANK.modal)
+    expect(TOP_LAYER_TIER_RANK.modal).toBeLessThan(TOP_LAYER_TIER_RANK['protected-modal'])
+
+    const env = createFakeBrowserTopLayer()
+    const approval = { name: 'approval', connected: true }
+    const composerMenu = { name: 'composer-menu', connected: true }
+    const toast = { name: 'toast', connected: true }
+    const settingsModal = { name: 'settings-modal', connected: true }
+    const protectedModal = { name: 'protected-modal', connected: true }
+
+    // Open in reverse / mixed order: modal first, then toast, then approval card, then popover, then protected modal.
+    env.coordinator.activate({ id: 'settings', handle: settingsModal, tier: 'modal' })
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
+    env.coordinator.activate({ id: 'approval', handle: approval, tier: 'elevated-inline' })
+    env.coordinator.activate({ id: 'menu', handle: composerMenu, tier: 'popover' })
+    env.coordinator.activate({ id: 'confirm', handle: protectedModal, tier: 'protected-modal' })
+
+    expect(env.stackNames()).toEqual([
+      'approval',
+      'composer-menu',
+      'toast',
+      'settings-modal',
+      'protected-modal',
+    ])
+    expect(env.coordinator.orderedIds()).toEqual([
+      'approval',
+      'menu',
+      'toast',
+      'settings',
+      'confirm',
+    ])
+  })
+
+  it('re-promotes only displaced upper tiers and leaves zero idle entries after deactivation', () => {
+    const env = createFakeBrowserTopLayer()
+    const approval = { name: 'approval', connected: true }
+    const menu = { name: 'menu', connected: true }
+    const toast = { name: 'toast', connected: true }
+
+    env.coordinator.activate({ id: 'approval', handle: approval, tier: 'elevated-inline' })
+    env.coordinator.activate({ id: 'menu', handle: menu, tier: 'popover' })
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
+    // Activating strictly upward never requires any re-promotion.
+    expect(env.repromoted).toEqual([])
+    expect(env.stackNames()).toEqual(['approval', 'menu', 'toast'])
+
+    // Mounting a second inline approval card below menu + toast only re-promotes menu and toast.
+    const approval2 = { name: 'approval-2', connected: true }
+    env.coordinator.activate({ id: 'approval-2', handle: approval2, tier: 'elevated-inline' })
+    expect(env.stackNames()).toEqual(['approval', 'approval-2', 'menu', 'toast'])
+    expect(env.repromoted).toEqual(['menu', 'toast'])
+
+    // Closing menu and toast removes them from the native Top Layer completely.
+    env.coordinator.deactivate('menu')
+    env.coordinator.deactivate('toast')
+    expect(env.stackNames()).toEqual(['approval', 'approval-2'])
+  })
+
+  it('keeps modal-owned inline surfaces and popovers above their owning modal but below newer or protected modals', () => {
+    const env = createFakeBrowserTopLayer()
+    const pageApproval = { name: 'page-approval', connected: true }
+    const toast = { name: 'toast', connected: true }
+    const settingsModal = { name: 'settings-modal', connected: true }
+    const settingsAccountCard = { name: 'settings-account-card', connected: true }
+    const settingsSelect = { name: 'settings-select', connected: true }
+    const sshDialog = { name: 'ssh-dialog', connected: true }
+    const sshDropdown = { name: 'ssh-dropdown', connected: true }
+    const secretDialog = { name: 'secret-dialog', connected: true }
+
+    env.coordinator.activate({ id: 'page-approval', handle: pageApproval, tier: 'elevated-inline' })
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
+    env.coordinator.activate({ id: 'settings', handle: settingsModal, tier: 'modal' })
+    env.coordinator.activate({
+      id: 'settings-account',
+      handle: settingsAccountCard,
+      tier: 'elevated-inline',
+      ownerId: 'settings',
+    })
+    env.coordinator.activate({
+      id: 'settings-select',
+      handle: settingsSelect,
+      tier: 'popover',
+      ownerId: 'settings',
+    })
+    env.coordinator.activate({ id: 'ssh-dialog', handle: sshDialog, tier: 'modal' })
+    env.coordinator.activate({
+      id: 'ssh-dropdown',
+      handle: sshDropdown,
+      tier: 'popover',
+      ownerId: 'ssh-dialog',
+    })
+    env.coordinator.activate({ id: 'secret-dialog', handle: secretDialog, tier: 'protected-modal' })
+
+    expect(env.stackNames()).toEqual([
+      'page-approval',
+      'toast',
+      'settings-modal',
+      'settings-account-card',
+      'settings-select',
+      'ssh-dialog',
+      'ssh-dropdown',
+      'secret-dialog',
+    ])
+  })
+
+  it('stacks a popover opened inside an older elevated surface above newer elevated surfaces and below higher tiers (#6526)', () => {
+    const env = createFakeBrowserTopLayer()
+    const olderUpdateCard = { name: 'older-update-card', connected: true }
+    const newerApprovalCard = { name: 'newer-approval-card', connected: true }
+    const cardPopover = { name: 'update-review-popover', connected: true }
+    const laterApprovalCard = { name: 'later-approval-card', connected: true }
+    const toast = { name: 'toast', connected: true }
+    const modal = { name: 'modal', connected: true }
+    const protectedModal = { name: 'protected-modal', connected: true }
+
+    env.coordinator.activate({
+      id: 'older-update-card',
+      handle: olderUpdateCard,
+      tier: 'elevated-inline',
+    })
+    env.coordinator.activate({
+      id: 'newer-approval-card',
+      handle: newerApprovalCard,
+      tier: 'elevated-inline',
+    })
+    env.coordinator.activate({
+      id: 'update-review-popover',
+      handle: cardPopover,
+      tier: 'popover',
+    })
+    expect(env.stackNames()).toEqual([
+      'older-update-card',
+      'newer-approval-card',
+      'update-review-popover',
+    ])
+
+    // Mounting another elevated card afterwards re-promotes the open popover above it.
+    env.coordinator.activate({
+      id: 'later-approval-card',
+      handle: laterApprovalCard,
+      tier: 'elevated-inline',
+    })
+    expect(env.stackNames()).toEqual([
+      'older-update-card',
+      'newer-approval-card',
+      'later-approval-card',
+      'update-review-popover',
+    ])
+
+    // Higher tiers still stay above the promoted popover.
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
+    env.coordinator.activate({ id: 'modal', handle: modal, tier: 'modal' })
+    env.coordinator.activate({
+      id: 'protected-modal',
+      handle: protectedModal,
+      tier: 'protected-modal',
+    })
+    expect(env.stackNames()).toEqual([
+      'older-update-card',
+      'newer-approval-card',
+      'later-approval-card',
+      'update-review-popover',
+      'toast',
+      'modal',
+      'protected-modal',
+    ])
+  })
+
+  it('self-heals top-layer order when a popover is closed externally', () => {
+    const env = createFakeBrowserTopLayer()
+    const approval = { name: 'approval', connected: true }
+    const modal = { name: 'modal', connected: true }
+
+    env.coordinator.activate({ id: 'approval', handle: approval, tier: 'elevated-inline' })
+    env.coordinator.activate({ id: 'modal', handle: modal, tier: 'modal' })
+    env.forceClose(approval)
+    expect(env.stackNames()).toEqual(['modal'])
+
+    env.coordinator.reconcile()
+    expect(env.stackNames()).toEqual(['approval', 'modal'])
+  })
+})
+
+describe('resolveToastAnchorLayout', () => {
+  const area = { left: 260, top: 48, right: 1260, bottom: 800, width: 1000, height: 752 }
+
+  it('keeps toasts bottom-centered above the composer floor when no approval card collides', () => {
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [],
+    })
+    expect(layout).toEqual({
+      placement: 'bottom',
+      anchorTop: 680,
+      left: 260,
+      width: 1000,
+    })
+  })
+
+  it('ignores elevated surfaces outside the active content area such as sidebar cards', () => {
+    const sidebarCard = { left: 12, top: 560, right: 248, bottom: 680, width: 236, height: 120 }
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [sidebarCard],
+    })
+    expect(layout.placement).toBe('bottom')
+    expect(layout.anchorTop).toBe(680)
+  })
+
+  it('shifts toasts to the top-center safe zone when an inline approval card occupies the bottom zone', () => {
+    const approvalCard = { left: 420, top: 520, right: 1100, bottom: 672, width: 680, height: 152 }
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [approvalCard],
+    })
+    expect(layout).toEqual({
+      placement: 'top',
+      anchorTop: 84,
+      left: 260,
+      width: 1000,
+    })
+  })
+
+  it('shifts toasts away even when an approval card sits just within the safety margin of bottom toasts', () => {
+    // Bottom toast zone is [552, 680]; card ending at 540 is within the 24px safetyGap.
+    const nearbyApproval = {
+      left: 500,
+      top: 410,
+      right: 1020,
+      bottom: 540,
+      width: 520,
+      height: 130,
+    }
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [nearbyApproval],
+    })
+    expect(layout.placement).toBe('top')
+  })
+
+  it('keeps bottom-center placement when an elevated card sits strictly in the upper half', () => {
+    const topCard = { left: 460, top: 80, right: 1060, bottom: 200, width: 600, height: 120 }
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [topCard],
+    })
+    expect(layout.placement).toBe('bottom')
+  })
+
+  it('lifts bottom-centered toasts above a visible scroll-to-bottom pill and restores when hidden', () => {
+    const composer = { top: 680, height: 120 }
+    const scrollBottomVisible = { top: 634, height: 34 }
+
+    const liftedFloor = resolveToastFloorTop(area.bottom, [composer, scrollBottomVisible])
+    expect(liftedFloor).toBe(634)
+    expect(
+      resolveToastAnchorLayout({
+        area,
+        floorTop: liftedFloor,
+        elevatedRects: [],
+      }),
+    ).toEqual({
+      placement: 'bottom',
+      anchorTop: 634,
+      left: 260,
+      width: 1000,
+    })
+
+    const restoredFloor = resolveToastFloorTop(area.bottom, [composer])
+    expect(restoredFloor).toBe(680)
+    expect(
+      resolveToastAnchorLayout({
+        area,
+        floorTop: restoredFloor,
+        elevatedRects: [],
+      }),
+    ).toEqual({
+      placement: 'bottom',
+      anchorTop: 680,
+      left: 260,
+      width: 1000,
+    })
+  })
+
+  it('shifts to top-center when lifting above the scroll-to-bottom pill collides with an inline approval card', () => {
+    const composer = { top: 680, height: 120 }
+    const scrollBottom = { top: 634, height: 34 }
+    // Card sits at [390, 496]: clear of the composer-only bottom zone ([552, 680] with 24px gap -> 528),
+    // but collides with the lifted bottom zone ([506, 634] with 24px gap -> 482).
+    const approvalCard = { left: 440, top: 390, right: 1080, bottom: 496, width: 640, height: 106 }
+
+    const withoutPill = resolveToastAnchorLayout({
+      area,
+      floorTop: resolveToastFloorTop(area.bottom, [composer]),
+      elevatedRects: [approvalCard],
+    })
+    expect(withoutPill.placement).toBe('bottom')
+    expect(withoutPill.anchorTop).toBe(680)
+
+    const withPill = resolveToastAnchorLayout({
+      area,
+      floorTop: resolveToastFloorTop(area.bottom, [composer, scrollBottom]),
+      elevatedRects: [approvalCard],
+    })
+    expect(withPill).toEqual({
+      placement: 'top',
+      anchorTop: 84,
+      left: 260,
+      width: 1000,
+    })
+
+    // Once the approval card resolves while the pill stays visible, toasts settle back above the pill.
+    const afterApproval = resolveToastAnchorLayout({
+      area,
+      floorTop: resolveToastFloorTop(area.bottom, [composer, scrollBottom]),
+      elevatedRects: [],
+    })
+    expect(afterApproval.placement).toBe('bottom')
+    expect(afterApproval.anchorTop).toBe(634)
+  })
+})
+
+describe('resolveToastFloorTop', () => {
+  it('reserves the untransformed resting top immediately while a scroll-bottom pill slides in', () => {
+    const composer = { top: 680, height: 120 }
+    // On frame 0 of translate-y-full -> translate-y-0, bounding rect top is still 668 while restingTop is 634.
+    const slidingPill = { top: 668, height: 34, restingTop: 634 }
+    expect(resolveToastFloorTop(800, [composer, slidingPill])).toBe(634)
+  })
+
+  it('picks the highest active floor among composer, open tray, and scroll-bottom pill', () => {
+    const composer = { top: 680, height: 120 }
+    const scrollBottom = { top: 634, height: 34, restingTop: 634 }
+    const openTray = { top: 520, height: 160 }
+    expect(resolveToastFloorTop(800, [composer, scrollBottom, openTray])).toBe(520)
+  })
+
+  it('ignores hidden zero-height or non-finite floor candidates', () => {
+    expect(
+      resolveToastFloorTop(800, [
+        { top: 400, height: 0 },
+        { top: 420, height: -4 },
+        { top: Number.NaN, height: 34 },
+        { top: 680, height: 120 },
+      ]),
+    ).toBe(680)
+  })
+})
+
+describe('createToastFloorStore', () => {
+  it('tracks slot registration with stable snapshots and guards release across split-pane focus handoff', () => {
+    const store = createToastFloorStore<'composer' | 'tray' | 'scroll-bottom', string>([
+      'composer',
+      'tray',
+      'scroll-bottom',
+    ])
+    let notifications = 0
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1
+    })
+
+    const initial = store.snapshot()
+    expect(initial).toEqual([])
+    expect(store.snapshot()).toBe(initial)
+
+    store.set('composer', 'pane-a-composer')
+    store.set('scroll-bottom', 'pane-a-jump')
+    expect(store.snapshot()).toEqual(['pane-a-composer', 'pane-a-jump'])
+    expect(notifications).toBe(2)
+
+    // Setting the same element is a no-op and preserves snapshot identity.
+    const beforeNoop = store.snapshot()
+    store.set('scroll-bottom', 'pane-a-jump')
+    expect(store.snapshot()).toBe(beforeNoop)
+    expect(notifications).toBe(2)
+
+    // Pane B registers before Pane A's cleanup runs; Pane A's release must not clear Pane B.
+    store.set('scroll-bottom', 'pane-b-jump')
+    store.release('scroll-bottom', 'pane-a-jump')
+    expect(store.snapshot()).toEqual(['pane-a-composer', 'pane-b-jump'])
+
+    // Scrolling back to bottom releases Pane B's pill cleanly.
+    store.release('scroll-bottom', 'pane-b-jump')
+    expect(store.snapshot()).toEqual(['pane-a-composer'])
+
+    unsubscribe()
+  })
+})
+
+function splitTopLevelSelectors(selectorList: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < selectorList.length; i++) {
+    const ch = selectorList[i]
+    if (ch === '(') depth++
+    else if (ch === ')') depth--
+    else if (ch === ',' && depth === 0) {
+      parts.push(selectorList.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  parts.push(selectorList.slice(start).trim())
+  return parts.filter(Boolean)
+}
+
+describe('shouldSuppressElevatedPlaceholder (#5760, #6127, #6500)', () => {
+  it('remains visible when connected with no suppression markers', () => {
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: true,
+        hardSuppressed: false,
+        baseUiAriaHidden: false,
+        hasActiveExternalModal: false,
+      }),
+    ).toBe(false)
+  })
+
+  it('keeps elevated surfaces visible when non-modal Popover, DropdownMenu, Select, or Combobox marks #root inert', () => {
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: true,
+        hardSuppressed: false,
+        baseUiAriaHidden: false,
+        hasActiveExternalModal: false,
+      }),
+    ).toBe(false)
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: true,
+        hardSuppressed: false,
+        baseUiAriaHidden: false,
+        hasActiveExternalModal: true,
+      }),
+    ).toBe(false)
+  })
+
+  it('keeps elevated surfaces visible when ContextMenu or external-input Combobox sets Base UI aria-hidden without a modal', () => {
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: true,
+        hardSuppressed: false,
+        baseUiAriaHidden: true,
+        hasActiveExternalModal: false,
+      }),
+    ).toBe(false)
+  })
+
+  it('suppresses when an external modal Dialog or AlertDialog is active alongside Base UI aria-hidden', () => {
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: true,
+        hardSuppressed: false,
+        baseUiAriaHidden: true,
+        hasActiveExternalModal: true,
+      }),
+    ).toBe(true)
+  })
+
+  it('always suppresses on detached placeholders or hard signals (inert, data-closed, explicit aria-hidden, data-protected-suppressed)', () => {
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: false,
+        hardSuppressed: false,
+        baseUiAriaHidden: false,
+        hasActiveExternalModal: false,
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: true,
+        hardSuppressed: true,
+        baseUiAriaHidden: false,
+        hasActiveExternalModal: false,
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldSuppressElevatedPlaceholder({
+        connected: true,
+        hardSuppressed: true,
+        baseUiAriaHidden: true,
+        hasActiveExternalModal: false,
+      }),
+    ).toBe(true)
+  })
+
+  it('keeps hard suppression, Base UI aria-hidden, in-DOM modal selectors, and observed attributes in sync (#6127, #6500)', () => {
+    expect(PROTECTED_SUPPRESSED_ATTR).toBe('data-protected-suppressed')
+    expect(HARD_SUPPRESSION_SELECTOR).toBe(
+      '[inert], [data-closed], [aria-hidden="true"]:not([data-base-ui-inert], [data-base-ui-inert] *), [data-protected-suppressed]',
+    )
+    expect(BASE_UI_ARIA_HIDDEN_SELECTOR).toBe(
+      '[aria-hidden="true"][data-base-ui-inert], [data-base-ui-inert] [aria-hidden="true"]',
+    )
+    expect(IN_DOM_MODAL_SELECTOR).toBe(
+      '[role="alertdialog"]:not([hidden]):not([data-closed]), [role="dialog"][aria-modal="true"]:not([hidden]):not([data-closed])',
+    )
+
+    expect(SUPPRESSION_OBSERVED_ATTRS).toContain('inert')
+    expect(SUPPRESSION_OBSERVED_ATTRS).not.toContain('data-base-ui-inert')
+    expect(SUPPRESSION_OBSERVED_ATTRS).toContain('data-closed')
+    expect(SUPPRESSION_OBSERVED_ATTRS).toContain('aria-hidden')
+    expect(SUPPRESSION_OBSERVED_ATTRS).toContain(PROTECTED_SUPPRESSED_ATTR)
+    expect(SUPPRESSION_OBSERVED_ATTRS).toContain('data-peek')
+    expect(new Set(SUPPRESSION_OBSERVED_ATTRS).size).toBe(SUPPRESSION_OBSERVED_ATTRS.length)
+
+    for (const part of splitTopLevelSelectors(HARD_SUPPRESSION_SELECTOR)) {
+      const match = /^\[([a-z0-9-]+)(?:=[^\]]*)?\](?::not\(.*\))?$/i.exec(part)
+      expect(match).not.toBeNull()
+      expect(SUPPRESSION_OBSERVED_ATTRS).toContain(match![1])
+    }
+  })
+})
+
+describe('hasActiveModalTopLayer', () => {
+  function createFakePopoverElement(connected = true) {
+    let open = false
+    return {
+      get isConnected() {
+        return connected
+      },
+      setConnected(next: boolean) {
+        connected = next
+      },
+      matches(selector: string) {
+        return selector === ':popover-open' && open
+      },
+      showPopover() {
+        open = true
+      },
+      hidePopover() {
+        open = false
+      },
+    }
+  }
+
+  it('reports active modal and protected-modal top layers while ignoring non-modal tiers, excluded owners, and closed/detached nodes', () => {
+    const elevated = createFakePopoverElement()
+    const popover = createFakePopoverElement()
+    const toast = createFakePopoverElement()
+    const modal = createFakePopoverElement()
+    const protectedModal = createFakePopoverElement()
+
+    try {
+      activateTopLayer({
+        id: 'test-elevated',
+        element: elevated as unknown as HTMLElement,
+        tier: 'elevated-inline',
+      })
+      activateTopLayer({
+        id: 'test-popover',
+        element: popover as unknown as HTMLElement,
+        tier: 'popover',
+      })
+      activateTopLayer({
+        id: 'test-toast',
+        element: toast as unknown as HTMLElement,
+        tier: 'toast',
+      })
+      expect(hasActiveModalTopLayer()).toBe(false)
+
+      activateTopLayer({
+        id: 'test-modal',
+        element: modal as unknown as HTMLElement,
+        tier: 'modal',
+      })
+      expect(hasActiveModalTopLayer()).toBe(true)
+      expect(hasActiveModalTopLayer('test-modal')).toBe(false)
+
+      activateTopLayer({
+        id: 'test-protected-modal',
+        element: protectedModal as unknown as HTMLElement,
+        tier: 'protected-modal',
+      })
+      expect(hasActiveModalTopLayer('test-modal')).toBe(true)
+
+      protectedModal.hidePopover()
+      expect(hasActiveModalTopLayer('test-modal')).toBe(false)
+
+      modal.setConnected(false)
+      expect(hasActiveModalTopLayer()).toBe(false)
+    } finally {
+      deactivateTopLayer('test-protected-modal')
+      deactivateTopLayer('test-modal')
+      deactivateTopLayer('test-toast')
+      deactivateTopLayer('test-popover')
+      deactivateTopLayer('test-elevated')
+    }
+  })
+})
+
+describe('protected container containment across elevated shadow hosts (#6525)', () => {
+  interface FakeNode {
+    nodeType: number
+    parentNode: FakeNode | null
+    children: FakeNode[]
+    host?: FakeNode
+    getRootNode(): FakeNode
+    contains(other: unknown): boolean
+  }
+
+  function createNode(nodeType = 1, parent: FakeNode | null = null): FakeNode {
+    const node: FakeNode = {
+      nodeType,
+      parentNode: parent,
+      children: [],
+      getRootNode() {
+        let cur: FakeNode = node
+        while (cur.parentNode) cur = cur.parentNode
+        return cur
+      },
+      contains(other: unknown) {
+        let cur = other as FakeNode | null | undefined
+        while (cur) {
+          if (cur === node) return true
+          cur = cur.parentNode
+        }
+        return false
+      },
+    }
+    if (parent) parent.children.push(node)
+    return node
+  }
+
+  it('recognizes inner shadow nodes, nested shadow nodes, retargeted hosts, and composedPath events', () => {
+    const doc = createNode(9)
+    const side = createNode(1, doc)
+    const main = createNode(1, doc)
+    const sideSlot = createNode(1, side)
+    const mainSlot = createNode(1, main)
+    const sideButtonLight = createNode(1, side)
+    const mainButtonLight = createNode(1, main)
+
+    // Elevated topHost lives on <html> (outside `.ui-as-side`), with open shadow tree.
+    const sideTopHost = createNode(1, doc)
+    const sideShadow = createNode(11)
+    sideShadow.host = sideTopHost
+    const sideRoot = createNode(1, sideShadow)
+    const sideCardBtn = createNode(1, sideRoot)
+    const nestedShadow = createNode(11)
+    nestedShadow.host = sideCardBtn
+    const nestedLeaf = createNode(1, nestedShadow)
+
+    const mainTopHost = createNode(1, doc)
+    const mainShadow = createNode(11)
+    mainShadow.host = mainTopHost
+    const mainRoot = createNode(1, mainShadow)
+    const mainCardBtn = createNode(1, mainRoot)
+
+    const unregSide = registerProtectedSurface({
+      shadowRoot: sideShadow as unknown as ShadowRoot,
+      rootElement: sideRoot as unknown as HTMLElement,
+      placeholder: sideSlot as unknown as HTMLElement,
+      kind: 'update',
+      mode: 'inline',
+    })
+    const unregMain = registerProtectedSurface({
+      shadowRoot: mainShadow as unknown as ShadowRoot,
+      rootElement: mainRoot as unknown as HTMLElement,
+      placeholder: mainSlot as unknown as HTMLElement,
+      kind: 'permission',
+      mode: 'inline',
+    })
+
+    try {
+      const regions = [side as unknown as Element]
+      expect(isNodeInsideProtectedContainers(sideButtonLight as unknown as Node, regions)).toBe(
+        true,
+      )
+      expect(isNodeInsideProtectedContainers(mainButtonLight as unknown as Node, regions)).toBe(
+        false,
+      )
+      expect(isNodeInsideProtectedContainers(sideCardBtn as unknown as Node, regions)).toBe(true)
+      expect(isNodeInsideProtectedContainers(nestedLeaf as unknown as Node, regions)).toBe(true)
+      // Light DOM pointerleave retargets relatedTarget to topHost on <html>.
+      expect(isNodeInsideProtectedContainers(sideTopHost as unknown as Node, regions)).toBe(true)
+      expect(isNodeInsideProtectedContainers(mainCardBtn as unknown as Node, regions)).toBe(false)
+      expect(isNodeInsideProtectedContainers(mainTopHost as unknown as Node, regions)).toBe(false)
+      expect(isNodeInsideProtectedContainers(null, regions)).toBe(false)
+
+      const insideEvent = {
+        target: sideTopHost,
+        composedPath: () => [sideCardBtn, sideRoot, sideShadow, sideTopHost, doc, {}],
+      } as unknown as Event
+      const fallbackTargetEvent = {
+        target: sideTopHost,
+        composedPath: () => [],
+      } as unknown as Event
+      const outsideEvent = {
+        target: mainTopHost,
+        composedPath: () => [mainCardBtn, mainRoot, mainShadow, mainTopHost, doc],
+      } as unknown as Event
+
+      expect(isEventInsideProtectedContainers(insideEvent, regions)).toBe(true)
+      expect(isEventInsideProtectedContainers(fallbackTargetEvent, regions)).toBe(true)
+      expect(isEventInsideProtectedContainers(outsideEvent, regions)).toBe(false)
+    } finally {
+      unregMain()
+      unregSide()
+    }
+  })
+})
+
+describe('browser overlay cover detection inside inline/elevated protected shadow roots (#6527)', () => {
+  interface FakeOverlayEl {
+    nodeType: number
+    isConnected: boolean
+    parentElement: FakeOverlayEl | null
+    ownerDocument: null
+    style: { opacity?: string }
+    attrs: Map<string, string>
+    rect: {
+      left: number
+      top: number
+      right: number
+      bottom: number
+      width: number
+      height: number
+    }
+    children: FakeOverlayEl[]
+    hasAttribute(name: string): boolean
+    closest(selector: string): FakeOverlayEl | null
+    querySelector(selector: string): FakeOverlayEl | null
+    querySelectorAll(selector: string): FakeOverlayEl[]
+    contains(other: unknown): boolean
+    getBoundingClientRect(): FakeOverlayEl['rect']
+  }
+
+  function makeEl(
+    opts: {
+      parent?: FakeOverlayEl | null
+      attrs?: Record<string, string>
+      opacity?: string
+      rect?: FakeOverlayEl['rect']
+    } = {},
+  ): FakeOverlayEl {
+    const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}))
+    const el: FakeOverlayEl = {
+      nodeType: 1,
+      isConnected: true,
+      parentElement: opts.parent ?? null,
+      ownerDocument: null,
+      style: opts.opacity !== undefined ? { opacity: opts.opacity } : {},
+      attrs,
+      rect: opts.rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      children: [],
+      hasAttribute(name: string) {
+        return attrs.has(name)
+      },
+      closest(selector: string) {
+        const attrMatch = /^\[([a-z0-9-]+)\]$/i.exec(selector)
+        let cur: FakeOverlayEl | null = el
+        while (cur) {
+          if (attrMatch && cur.attrs.has(attrMatch[1]!)) return cur
+          cur = cur.parentElement
+        }
+        return null
+      },
+      querySelector(selector: string) {
+        return el.querySelectorAll(selector)[0] ?? null
+      },
+      querySelectorAll(selector: string) {
+        const attrMatch = /^\[([a-z0-9-]+)\]$/i.exec(selector)
+        const out: FakeOverlayEl[] = []
+        const walk = (node: FakeOverlayEl) => {
+          for (const child of node.children) {
+            if (attrMatch && child.attrs.has(attrMatch[1]!)) out.push(child)
+            walk(child)
+          }
+        }
+        walk(el)
+        return out
+      },
+      contains(other: unknown) {
+        let cur = other as FakeOverlayEl | null | undefined
+        while (cur) {
+          if (cur === el) return true
+          cur = cur.parentElement
+        }
+        return false
+      },
+      getBoundingClientRect() {
+        return el.rect
+      },
+    }
+    if (opts.parent) opts.parent.children.push(el)
+    return el
+  }
+
+  it('notifies listeners, queries overlays, and detects covers() inside mode: inline protected surfaces', () => {
+    const browserArea = makeEl({
+      rect: { left: 400, top: 100, right: 1100, bottom: 700, width: 700, height: 600 },
+    })
+    const fakeDoc = {
+      nodeType: 9,
+      querySelectorAll: () => [] as Element[],
+    } as unknown as ParentNode
+
+    const shadowRootEl = makeEl()
+    const cardFrame = makeEl({ parent: shadowRootEl })
+    // Inline card itself carries no data-overlay-layer.
+    makeEl({
+      parent: cardFrame,
+      rect: { left: 12, top: 500, right: 250, bottom: 660, width: 238, height: 160 },
+    })
+    const topLayerWrapper = makeEl({ parent: shadowRootEl })
+    const positioner = makeEl({ parent: topLayerWrapper, opacity: '0' })
+    const reviewPopover = makeEl({
+      parent: positioner,
+      attrs: { 'data-overlay-layer': '' },
+      rect: { left: 280, top: 420, right: 650, bottom: 660, width: 370, height: 240 },
+    })
+    const toastShadowRoot = makeEl()
+
+    let notifyCount = 0
+    const unsubNotify = onProtectedOverlayChange(() => {
+      notifyCount += 1
+    })
+
+    const unregInline = registerProtectedSurface({
+      shadowRoot: shadowRootEl as unknown as ShadowRoot,
+      rootElement: shadowRootEl as unknown as HTMLElement,
+      placeholder: null,
+      kind: 'update',
+      mode: 'inline',
+    })
+    const unregToast = registerOverlayShadowRoot(toastShadowRoot as unknown as ShadowRoot)
+
+    try {
+      expect(notifyCount).toBe(2)
+      expect(queryProtectedOverlayLayers('[data-overlay-layer]')).toContain(
+        reviewPopover as unknown as Element,
+      )
+      expect(getProtectedOverlayRoots()).toContain(shadowRootEl as unknown as ParentNode)
+      expect(getProtectedOverlayRoots()).toContain(toastShadowRoot as unknown as ParentNode)
+
+      // Unpositioned (positioner opacity: 0) does not falsely cover the browser pane yet.
+      expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(false)
+
+      // Once positioned, reviewPopover overlaps the browser pane and triggers cover detection.
+      positioner.style.opacity = ''
+      expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(true)
+
+      // Closing state ([data-closed]) immediately stops covering.
+      reviewPopover.attrs.set('data-closed', '')
+      expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(false)
+    } finally {
+      unregToast()
+      unregInline()
+      unsubNotify()
+    }
+    expect(notifyCount).toBe(4)
+  })
+
+  it('tracks protected shadow roots, shadow popovers, and positioner mutations in observeOverlayGeometry()', () => {
+    const resizeObserved = new Set<Element>()
+    const mutationInstances: Array<{
+      cb: MutationCallback
+      observed: Array<{ target: Node; options?: MutationObserverInit }>
+      disconnect(): void
+    }> = []
+
+    class FakeResizeObserver {
+      constructor(private readonly cb: ResizeObserverCallback) {}
+      observe(target: Element) {
+        resizeObserved.add(target)
+      }
+      unobserve(target: Element) {
+        resizeObserved.delete(target)
+      }
+      disconnect() {
+        resizeObserved.clear()
+      }
+      trigger() {
+        this.cb([], this as unknown as ResizeObserver)
+      }
+    }
+
+    class FakeMutationObserver {
+      observed: Array<{ target: Node; options?: MutationObserverInit }> = []
+      constructor(public readonly cb: MutationCallback) {
+        mutationInstances.push(this)
+      }
+      observe(target: Node, options?: MutationObserverInit) {
+        this.observed.push({ target, options })
+      }
+      disconnect() {
+        this.observed = []
+      }
+    }
+
+    const fakeDoc = {
+      nodeType: 9,
+      querySelectorAll: () => [] as Element[],
+    } as unknown as ParentNode
+
+    const protectedRoot = makeEl()
+    const unregInline = registerProtectedSurface({
+      shadowRoot: protectedRoot as unknown as ShadowRoot,
+      rootElement: protectedRoot as unknown as HTMLElement,
+      placeholder: null,
+      kind: 'update',
+      mode: 'inline',
+    })
+
+    let changes = 0
+    const stop = observeOverlayGeometry(
+      () => {
+        changes += 1
+      },
+      {
+        root: fakeDoc,
+        ResizeObserver: FakeResizeObserver as unknown as typeof ResizeObserver,
+        MutationObserver: FakeMutationObserver as unknown as typeof MutationObserver,
+      },
+    )
+
+    try {
+      // mutationInstances[0] is positionObserver, mutationInstances[1] is portalObserver.
+      const positionObserver = mutationInstances[0]!
+      const portalObserver = mutationInstances[1]!
+      expect(
+        portalObserver.observed.some(
+          (entry) => entry.target === (protectedRoot as unknown as Node),
+        ),
+      ).toBe(true)
+
+      // Mount a popover inside the protected shadow root (top-level inside ShadowRoot, parentElement: null).
+      const positioner = makeEl({ parent: protectedRoot, opacity: '0' })
+      const popup = makeEl({ parent: positioner, attrs: { 'data-overlay-layer': '' } })
+
+      portalObserver.cb(
+        [
+          {
+            type: 'childList',
+            addedNodes: [positioner as unknown as Node],
+            removedNodes: [],
+          } as unknown as MutationRecord,
+        ],
+        portalObserver as unknown as MutationObserver,
+      )
+
+      expect(changes).toBe(1)
+      expect(resizeObserved.has(popup as unknown as Element)).toBe(true)
+      expect(
+        positionObserver.observed.some((entry) => entry.target === (popup as unknown as Node)),
+      ).toBe(true)
+      expect(
+        positionObserver.observed.some((entry) => entry.target === (positioner as unknown as Node)),
+      ).toBe(true)
+
+      // Positioner clearing inline opacity: 0 triggers onChange so BrowserPane re-checks covers().
+      positioner.style.opacity = ''
+      positionObserver.cb(
+        [{ type: 'attributes', attributeName: 'style' } as unknown as MutationRecord],
+        positionObserver as unknown as MutationObserver,
+      )
+      expect(changes).toBe(2)
+    } finally {
+      stop()
+      unregInline()
+    }
   })
 })

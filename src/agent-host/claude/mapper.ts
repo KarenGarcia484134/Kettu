@@ -65,8 +65,6 @@ import { PLAN_TOOLS, resultContent, startsBackgroundWork, SUBAGENT_TOOLS, toolVi
 interface RequestTiming {
   startedAt: number
   sentAt: number | null
-  /** The output tokens message_start already counted. */
-  startTokens: number
   tokens: number
 }
 
@@ -230,6 +228,11 @@ export class ClaudeMapper {
   private readonly taskInputs = new Map<string, Record<string, unknown>>()
   /** The commands and monitors the agent left running and those that ended since, oldest first. */
   private readonly background = new Map<string, BackgroundTaskView>()
+  /**
+   * Tasks whose `completed` status was inferred only because they disappeared from
+   * `background_tasks_changed`; a later explicit terminal report may still correct them.
+   */
+  private readonly inferredEnded = new Set<string>()
   /** Commands still blocking their tool call, which join `background` once they move there. */
   private readonly foreground = new Map<string, BackgroundTaskView>()
   /** Background work still running, background subagents among it, by task id; ambient left out. */
@@ -255,7 +258,10 @@ export class ClaudeMapper {
   private prompter: { parentId: string; messageId: string } | null = null
   /** The model of each subagent that wrote since the last `resized`, by its session. */
   private readonly subagentModels = new Map<string, string>()
-  /** When the main thread last sent the model something: a tool result, a retry or a message's end. */
+  /**
+   * When the main thread last sent the model something: a tool result, a retry or a message's end;
+   * also when Claude Code's process started or a compaction ended, which no request waits on.
+   */
   private lastSentAt: number | null = null
   /** The main thread's request streaming now, timed for its speed. */
   private timing: RequestTiming | null = null
@@ -357,14 +363,8 @@ export class ClaudeMapper {
         const id = event.message?.id
         if (id) this.lanes.set(lane, id)
         if (lane !== '' || !id) return []
-        // The first content block arrives with message_start, so it times the output's start.
-        const already = event.message?.usage?.output_tokens ?? 0
-        this.timing = {
-          startedAt: Date.now(),
-          sentAt: this.lastSentAt,
-          startTokens: already,
-          tokens: 0,
-        }
+        // The first content block arrives with message_start, so it times the first output.
+        this.timing = { startedAt: Date.now(), sentAt: this.lastSentAt, tokens: 0 }
         const usage = event.message?.usage
         const sentAt = this.lastSentAt
         return [{ sessionId, map: (ctx) => this.request(ctx, usage, sentAt) }]
@@ -627,16 +627,14 @@ export class ClaudeMapper {
   }
 
   /**
-   * One request's speed. It went out at the turn's start or the main thread's latest input. A
-   * message whose message_start already counts all its output was not streamed but sent whole, so
-   * it is timed from when the request went out.
+   * One request's speed, from when it went out (the turn's start or the main thread's latest input)
+   * to its message_stop, whether its output streamed or came whole through a buffering proxy.
    */
   private speed(ctx: MapperContext, timing: RequestTiming, endedAt: number): MapperOutput {
     const out = output()
     const session = ctx.thread.session
     const sentAt = latestTime(timing.sentAt, session.turnStartedAt)
-    const whole = timing.startTokens >= timing.tokens
-    const sample = timeRequest(timing.tokens, sentAt, whole ? null : timing.startedAt, endedAt)
+    const sample = timeRequest(timing.tokens, sentAt, timing.startedAt, endedAt)
     const speed = sample && addSpeedSample(session.speed, sample, session.turnStartedAt)
     const last = session.lastRequest
     const lastRequest =
@@ -768,6 +766,9 @@ export class ClaudeMapper {
     const description = complete ? commandDescription(block.input) : undefined
     if (existing?.kind === 'tool') {
       if (!complete) return out
+      if (existing.status === 'pending' || existing.status === 'in_progress') {
+        this.noteBackgroundStart(ctx, out, block)
+      }
       const changes = {
         title: view.title,
         toolKind: view.toolKind,
@@ -782,11 +783,7 @@ export class ClaudeMapper {
       out.patches.push({ op: 'entry.update', id, changes })
       return out
     }
-    // Once Claude Code lists its background work, the list says when this command runs.
-    if (complete && !ctx.replaying && !this.listed && startsBackgroundWork(name, block.input)) {
-      this.unreported.add(block.id)
-      out.effects.push({ kind: 'background' })
-    }
+    if (complete) this.noteBackgroundStart(ctx, out, block)
     const entry: ToolEntry = {
       kind: 'tool',
       id,
@@ -803,6 +800,21 @@ export class ClaudeMapper {
     }
     addEntry(ctx, out, entry)
     return out
+  }
+
+  /** Records fallback background work once complete input arrives, before Claude Code lists tasks. */
+  private noteBackgroundStart(ctx: MapperContext, out: MapperOutput, block: ToolUseBlock): void {
+    // Once Claude Code lists its background work, the list says when this command runs.
+    if (
+      ctx.replaying ||
+      this.listed ||
+      this.unreported.has(block.id) ||
+      !startsBackgroundWork(block.name, block.input)
+    ) {
+      return
+    }
+    this.unreported.add(block.id)
+    out.effects.push({ kind: 'background' })
   }
 
   /** The tool entry a permission request belongs to, added first if the thread has none. */
@@ -1137,10 +1149,13 @@ export class ClaudeMapper {
     const parent = this.sessionId
     switch (message.subtype) {
       case 'api_retry':
-        // The request goes out again, so its first token is timed from the retry.
+        // The request goes out again, so it is timed from the retry.
         this.lastSentAt = Date.now()
         return []
       case 'init':
+        // A process that just started sends its first request now, not when the turn began.
+        this.lastSentAt = Date.now()
+        return []
       case 'session_state_changed':
       case 'hook_started':
       case 'hook_progress':
@@ -1172,6 +1187,8 @@ export class ClaudeMapper {
         } else if (status !== 'compacting' && this.compacting && message.compact_result) {
           const ref = this.compacting
           this.compacting = null
+          // The request after a compaction goes out once it ends.
+          this.lastSentAt = Date.now()
           const failed = message.compact_result === 'failed'
           this.compacted = failed ? null : ref
           const error = typeof message.compact_error === 'string' ? message.compact_error : ''
@@ -1196,6 +1213,7 @@ export class ClaudeMapper {
       case 'compact_boundary': {
         const ref = this.compacting ?? this.compacted
         const fallbackRawId = String(message.uuid ?? Date.now())
+        this.lastSentAt = Date.now()
         this.compacting = null
         this.compacted = null
         return [
@@ -1418,6 +1436,7 @@ export class ClaudeMapper {
       this.foreground.set(taskId, view)
       return []
     }
+    this.inferredEnded.delete(taskId)
     this.background.delete(taskId)
     this.background.set(taskId, view)
     return this.backgroundDelivery()
@@ -1437,6 +1456,7 @@ export class ClaudeMapper {
     const view = this.foreground.get(taskId)
     if (!view) return []
     this.foreground.delete(taskId)
+    this.inferredEnded.delete(taskId)
     this.background.set(taskId, view)
     return this.backgroundDelivery()
   }
@@ -1458,6 +1478,7 @@ export class ClaudeMapper {
       live.add(id)
       if (entry.ambient !== true) this.working.add(id)
       if (entry.ambient === true) {
+        this.inferredEnded.delete(id)
         changed = this.background.delete(id) || changed
         this.foreground.delete(id)
         continue
@@ -1478,6 +1499,7 @@ export class ClaudeMapper {
       }
       const held = this.foreground.get(id)
       this.foreground.delete(id)
+      this.inferredEnded.delete(id)
       const command = this.taskCommand(kind, entry.tool_use_id)
       this.background.set(
         id,
@@ -1500,6 +1522,7 @@ export class ClaudeMapper {
     for (const [id, task] of this.background) {
       if (task.status !== 'running' || live.has(id)) continue
       this.background.set(id, { ...task, status: 'completed', endedAt: now })
+      this.inferredEnded.add(id)
       changed = true
     }
     return [...(changed ? this.backgroundDelivery() : []), ...this.workChanged()]
@@ -1542,7 +1565,10 @@ export class ClaudeMapper {
     return this.working.delete(taskId) ? this.workChanged() : []
   }
 
-  /** A listed task ended; one that ended already only learns how, from a later report. */
+  /**
+   * A listed task ended; an explicit report corrects a status inferred from list removal, while a
+   * task already ended explicitly only learns its summary from a later report.
+   */
   private backgroundEnded(
     taskId: string,
     status: 'completed' | 'failed' | 'stopped',
@@ -1554,19 +1580,30 @@ export class ClaudeMapper {
     const task = this.background.get(taskId)
     if (!task) return []
     const how = summary.trim() === '' ? null : clip(summary.trim(), TASK_SUMMARY_LIMIT)
-    if (task.status !== 'running') {
+    const inferred = this.inferredEnded.delete(taskId)
+    if (task.status !== 'running' && !inferred) {
       if (task.summary !== null || how === null) return []
       this.background.set(taskId, { ...task, summary: how })
       return this.backgroundDelivery()
     }
-    const endedAt = endTime ?? Date.now()
-    this.background.set(taskId, {
+    const endedAt = endTime ?? (inferred ? task.endedAt : null) ?? Date.now()
+    const next: BackgroundTaskView = {
       ...task,
       status,
       endedAt,
       startedAt: duration === null ? task.startedAt : Math.min(task.startedAt, endedAt - duration),
-      summary: how,
-    })
+      summary: how ?? task.summary,
+    }
+    if (
+      inferred &&
+      next.status === task.status &&
+      next.endedAt === task.endedAt &&
+      next.startedAt === task.startedAt &&
+      next.summary === task.summary
+    ) {
+      return []
+    }
+    this.background.set(taskId, next)
     return this.backgroundDelivery()
   }
 
@@ -1577,7 +1614,10 @@ export class ClaudeMapper {
       .map((task, index) => ({ task, index }))
       .filter(({ task }) => task.status !== 'running')
       .sort((a, b) => (b.task.endedAt ?? 0) - (a.task.endedAt ?? 0) || b.index - a.index)
-    for (const { task } of ended.slice(ENDED_TASKS_KEPT)) this.background.delete(task.id)
+    for (const { task } of ended.slice(ENDED_TASKS_KEPT)) {
+      this.background.delete(task.id)
+      this.inferredEnded.delete(task.id)
+    }
     const tasks = [...this.background.values()].map((task) => ({ ...task }))
     return [
       {
@@ -1592,6 +1632,7 @@ export class ClaudeMapper {
     this.foreground.clear()
     this.working.clear()
     this.unreported.clear()
+    this.inferredEnded.clear()
     this.listed = false
     const wasRunning = this.told?.running === true
     this.told = null

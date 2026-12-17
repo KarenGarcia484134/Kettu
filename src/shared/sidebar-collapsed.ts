@@ -1,8 +1,8 @@
 // Pure sidebar collapsed-folder status aggregation and visible-order helpers.
 
 import {
+  hasActiveBackgroundWork,
   isActivelyRunning,
-  isWaitingBackground,
   type SessionSummary,
   type StillRunning,
 } from './agent-host'
@@ -102,11 +102,7 @@ function isBackgroundRunningSummary(
   >,
 ): boolean {
   if (summary.archivedAt != null || isFailedSummary(summary)) return false
-  return (
-    isWaitingBackground(summary) ||
-    summary.workPending === true ||
-    hasActiveStillRunning(summary.stillRunning)
-  )
+  return summary.workPending === true || hasActiveBackgroundWork(summary)
 }
 
 function isRunningSubagentWithoutWait(
@@ -270,7 +266,7 @@ export function collectCollapsedFolderStatus(
       if (!isFailedSummary(summary)) {
         if (hasActiveStillRunning(summary.stillRunning)) {
           backgroundItems.push(summary.stillRunning)
-        } else if (isWaitingBackground(summary) || summary.workPending === true) {
+        } else if (hasActiveBackgroundWork(summary) || summary.workPending === true) {
           hasUnnamedBackground = true
         }
       }
@@ -278,7 +274,7 @@ export function collectCollapsedFolderStatus(
         if (agent.archivedAt != null || isFailedSummary(agent)) continue
         if (hasActiveStillRunning(agent.stillRunning)) {
           backgroundItems.push(agent.stillRunning)
-        } else if (isWaitingBackground(agent) || agent.workPending === true) {
+        } else if (hasActiveBackgroundWork(agent) || agent.workPending === true) {
           hasUnnamedBackground = true
         }
       }
@@ -337,6 +333,8 @@ export interface VisibleOrderView {
   expandedParents: Readonly<Record<string, boolean>>
   hosts?: readonly (string | null)[] | null
   away?: readonly string[]
+  /** Collect pinned items from all shown hosts into one top-level Pinned group. */
+  globalPins?: boolean
 }
 
 /** Pinned project or No-project folder entry in Pinned order. */
@@ -378,10 +376,11 @@ export interface VisibleOrderSources<
 
 /**
  * Computes the deduplicated visible sidebar row ID order across Needs you, Pinned, and each host's
- * No project, named project groups, and projects. With host headings, each host lists its own pins
- * under its heading and there is no Pinned group. Any collapsed container (Pinned, host, named
- * project group, project folder, No-project folder, parent session, or workflow task) hides all of
- * its contents.
+ * No project, named project groups, and projects. With host headings and `globalPins` off, each
+ * host lists its own pins under its heading and there is no top-level Pinned group; with
+ * `globalPins` on, all shown hosts' pins appear in the top-level Pinned group above the hosts. Any
+ * collapsed container (Pinned, host, named project group, project folder, No-project folder,
+ * parent session, or workflow task) hides all of its contents.
  */
 export function collectVisibleSidebarOrder<
   TProject extends { path: string },
@@ -391,60 +390,101 @@ export function collectVisibleSidebarOrder<
   const expanded = (id: string) => view.expandedParents[id] ?? false
   const hosts = view.hosts ?? [null]
   const hasHostHeadings = (view.hosts?.length ?? 0) > 1
+  const pinsUnderHost = hasHostHeadings && !view.globalPins
   const pinnedGroup = sources.keys?.pinnedGroup ?? SIDEBAR_PINNED_GROUP
   const getNoProjectGroup = sources.keys?.noProjectGroup ?? noProjectGroupKey
   const getHostGroup = sources.keys?.hostGroup ?? hostGroupKey
 
-  const flatten = (rows: readonly TRow[], open = true): string[] =>
-    rows.flatMap((row) =>
-      row.kind === 'session'
-        ? flattenSessionTree([row.node], open ? expanded : () => false)
-        : [
-            row.id,
-            ...(open && sources.isTaskExpanded(row as Extract<TRow, { kind: 'task' }>)
-              ? [
-                  ...(row.origin ? [row.origin.summary.id] : []),
-                  ...buildWorkflowStepRows(row.task).map((step) => step.id),
-                ]
-              : []),
-          ],
-    )
-
-  const projectRows = (project: TProject): string[] =>
-    view.collapsedProjects[project.path] ? [] : flatten(sources.projectRows(project))
-
-  const noProjectRows = (hostId: string | null): string[] =>
-    view.collapsedProjects[getNoProjectGroup(hostId)] ? [] : flatten(sources.noProjectRows(hostId))
-
-  const folderRows = (folder: VisibleOrderPinnedFolder<TProject>): string[] =>
-    folder.project ? projectRows(folder.project) : noProjectRows(folder.hostId)
-
-  const hostPins = (hostId: string | null): string[] => [
-    ...sources
-      .pinnedFolders()
-      .filter((folder) => folder.hostId === hostId)
-      .flatMap(folderRows),
-    ...flatten(sources.pinnedRows(hostId)),
-  ]
-
-  const order = [
-    ...(view.hosts ? flatten(sources.needsYouRows(), false) : []),
-    ...(hasHostHeadings || view.collapsedProjects[pinnedGroup]
-      ? []
-      : [...sources.pinnedFolders().flatMap(folderRows), ...flatten(sources.pinnedRows())]),
-    ...hosts.flatMap((hostId) => {
-      if (hasHostHeadings && view.collapsedProjects[getHostGroup(hostId)]) return []
-      return [
-        ...(hasHostHeadings ? hostPins(hostId) : []),
-        ...sources.hostEntries(hostId).flatMap((entry) => {
-          if (entry.kind === 'no-project') return noProjectRows(hostId)
-          if (entry.kind === 'project') return projectRows(entry.project)
-          return view.collapsedProjects[entry.key] ? [] : entry.projects.flatMap(projectRows)
-        }),
-      ]
-    }),
-  ]
-
   // A row Needs you lists is listed in its project as well; keyboard navigation visits it once.
-  return [...new Set(order)]
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (id: string) => {
+    if (seen.has(id)) return
+    seen.add(id)
+    out.push(id)
+  }
+
+  const pushTree = (node: TNode, open: boolean) => {
+    push(node.summary.id)
+    if (open && node.children.length > 0 && expanded(node.summary.id)) {
+      for (const child of node.children) pushTree(child as TNode, true)
+    }
+  }
+
+  const pushRows = (rows: readonly TRow[], open = true) => {
+    for (const row of rows) {
+      if (row.kind === 'session') {
+        pushTree(row.node, open)
+      } else {
+        push(row.id)
+        if (open && sources.isTaskExpanded(row as Extract<TRow, { kind: 'task' }>)) {
+          if (row.origin) push(row.origin.summary.id)
+          for (const step of buildWorkflowStepRows(row.task)) push(step.id)
+        }
+      }
+    }
+  }
+
+  const pushProjectRows = (project: TProject) => {
+    if (!view.collapsedProjects[project.path]) pushRows(sources.projectRows(project))
+  }
+
+  const pushNoProjectRows = (hostId: string | null) => {
+    if (!view.collapsedProjects[getNoProjectGroup(hostId)]) pushRows(sources.noProjectRows(hostId))
+  }
+
+  const pushFolderRows = (folder: VisibleOrderPinnedFolder<TProject>) => {
+    if (folder.project) pushProjectRows(folder.project)
+    else pushNoProjectRows(folder.hostId)
+  }
+
+  if (view.hosts) pushRows(sources.needsYouRows(), false)
+
+  if (!pinsUnderHost && !view.collapsedProjects[pinnedGroup]) {
+    for (const folder of sources.pinnedFolders()) pushFolderRows(folder)
+    pushRows(sources.pinnedRows())
+  }
+
+  const cachedPinnedFolders = pinsUnderHost ? sources.pinnedFolders() : null
+  for (const hostId of hosts) {
+    if (hasHostHeadings && view.collapsedProjects[getHostGroup(hostId)]) continue
+    if (pinsUnderHost && cachedPinnedFolders) {
+      for (const folder of cachedPinnedFolders) {
+        if (folder.hostId === hostId) pushFolderRows(folder)
+      }
+      pushRows(sources.pinnedRows(hostId))
+    }
+    for (const entry of sources.hostEntries(hostId)) {
+      if (entry.kind === 'no-project') pushNoProjectRows(hostId)
+      else if (entry.kind === 'project') pushProjectRows(entry.project)
+      else if (!view.collapsedProjects[entry.key]) {
+        for (const project of entry.projects) pushProjectRows(project)
+      }
+    }
+  }
+
+  return out
+}
+
+export interface ParentRowExpansionInput {
+  hasChildren: boolean
+  userExpanded: boolean | undefined
+  childActive: boolean
+  swarmActive: boolean
+}
+
+/**
+ * Resolves a parent sidebar row's expanded state and whether auto-expansion should latch into
+ * `expandedParents`. Latching on either sub-session or Swarm activity keeps Swarm member lists
+ * from flickering open and shut as workers alternate between working and idle, while still
+ * honoring explicit user collapse (`userExpanded === false`).
+ */
+export function resolveParentRowExpansion(input: ParentRowExpansionInput): {
+  expanded: boolean
+  shouldLatch: boolean
+} {
+  const autoExpand = input.childActive || input.swarmActive
+  const expanded = input.hasChildren && (input.userExpanded ?? autoExpand)
+  const shouldLatch = input.hasChildren && autoExpand && input.userExpanded === undefined
+  return { expanded, shouldLatch }
 }

@@ -17,11 +17,9 @@ import {
 import { useTranslation } from 'react-i18next'
 import { popupOpen } from '@renderer/app/shortcuts'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
-import { css as shellCss, Icon } from '@renderer/components/affect/app-shell'
-import { css as generalCss } from '@renderer/components/affect/settings-general'
+import { Icon } from '@renderer/components/affect/app-shell'
 import { css as modelsCss } from '@renderer/components/affect/settings-models'
 import { css as prefsCss } from '@renderer/components/affect/settings-preferences'
-import { css as securityCss } from '@renderer/components/affect/settings-security'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
 import { formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
@@ -34,9 +32,13 @@ import {
   type HostScope,
 } from '@renderer/stores/host-scope'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
+import { prefersReducedMotion } from '@renderer/stores/settings'
+import { FLEET_UPDATE_ROW } from '@shared/fleet-harness-updates'
+import { queryWords } from '@shared/word-match'
 import {
   closeSettings,
   openSettings,
+  openSettingsRow,
   settingsBack,
   useViewStore,
   type SettingsPart,
@@ -48,7 +50,7 @@ import {
   excerpt,
   FlashContext,
   highlight,
-  matches,
+  matchesWords,
   rowText,
   type RowDef,
   type SectionDef,
@@ -56,6 +58,7 @@ import {
 import { GroupLabel, PageHeader, RowFrame, RowGroup, RowText, SectionBody } from './rows'
 import { SettingsDialogFrame } from './settings-dialog'
 import { useSettingsNavGlide } from './settings-glide'
+import { SETTINGS_CORE_STYLES } from './settings-styles'
 import { webClusters } from './web-sections'
 import { useClientParts, useSettingsSections, type ClientParts } from './pages'
 
@@ -77,9 +80,7 @@ export default function SettingsPage() {
 }
 
 const SETTINGS_MODAL_STYLES: readonly PersistentStyleSheet[] = [
-  { id: 'ui-app-shell', css: shellCss },
-  { id: 'ui-settings-general', css: generalCss },
-  { id: 'ui-settings-security', css: securityCss },
+  ...SETTINGS_CORE_STYLES,
   { id: 'ui-settings-models', css: modelsCss },
   { id: 'ui-settings-preferences', css: prefsCss },
 ]
@@ -103,10 +104,27 @@ export function SettingsContent({ titleId }: { titleId?: string }) {
     <HostScopeContext.Provider value={scope}>
       <AgentMarkHost.Provider value={scope.hostId}>
         <SettingsStyles />
-        <SettingsLayout client={client} scope={scope} titleId={titleId} />
+        <SettingsSectionsHost client={client} scope={scope} titleId={titleId} />
       </AgentMarkHost.Provider>
     </HostScopeContext.Provider>
   )
+}
+
+/**
+ * Evaluates host-scoped section hooks above `SettingsLayout` so search typing, section switching,
+ * and row flashing inside `SettingsLayout` never re-run the section definitions.
+ */
+function SettingsSectionsHost({
+  client,
+  scope,
+  titleId,
+}: {
+  client: ClientParts
+  scope: HostScope
+  titleId?: string
+}) {
+  const all = useSettingsSections(client)
+  return <SettingsLayout all={all} scope={scope} titleId={titleId} />
 }
 
 /**
@@ -124,51 +142,62 @@ function useShownHost(): string | null {
 }
 
 function SettingsLayout({
-  client,
+  all,
   scope,
   titleId,
 }: {
-  client: ClientParts
+  all: SectionDef[][]
   scope: HostScope
   titleId?: string
 }) {
   const { t } = useTranslation('settings')
-  const all = useSettingsSections(client)
   // The list and the page come from the same sections, so the web client lists only its own.
-  const listed = isWeb ? webClusters(all) : all
   // Another host's sections leave out what is this computer's own.
-  const clusters =
-    scope.hostId === null
-      ? listed
-      : listed.map((cluster) =>
-          cluster.map((section) =>
-            HOST_SECTIONS.has(section.id)
-              ? { ...section, rows: section.rows.filter((row) => !row.here) }
-              : section,
-          ),
-        )
+  const { sections, groups } = useMemo(() => {
+    const listed = isWeb ? webClusters(all) : all
+    const clusters =
+      scope.hostId === null
+        ? listed
+        : listed.map((cluster) =>
+            cluster.map((section) =>
+              HOST_SECTIONS.has(section.id)
+                ? { ...section, rows: section.rows.filter((row) => !row.here) }
+                : section,
+            ),
+          )
+    const flat = clusters.flat()
+    // Drawn as three groups, as the settings list has them: this client's, the host's, About.
+    const grouped =
+      clusters.length > 2
+        ? [clusters[0]!, clusters.slice(1, -1).flat(), clusters.at(-1)!]
+        : clusters
+    return { sections: flat, groups: grouped }
+  }, [all, scope.hostId])
   const picker = !isWeb
-  const sections = clusters.flat()
-  // Drawn as three groups, as the settings list has them: this client's, the host's, About.
-  const groups =
-    clusters.length > 2 ? [clusters[0]!, clusters.slice(1, -1).flat(), clusters.at(-1)!] : clusters
   const [query, setQuery] = useState('')
   const needle = query.trim()
   const searching = needle.length > 0
   // Outside search, the sections' rows are not filtered at all.
-  const hits = searching
-    ? sections.map((s) => ({
-        ...s,
-        rows: s.rows.filter((r) => !r.unsearched && matches(r, needle)),
-      }))
-    : []
-  const hitCount = searching ? hits.reduce((sum, s) => sum + s.rows.length, 0) : 0
+  const { hits, hitCount } = useMemo(() => {
+    if (!searching) return { hits: [] as SectionDef[], hitCount: 0 }
+    const tokens = queryWords(needle)
+    let count = 0
+    const filtered = sections.map((s) => {
+      const matched = s.rows.filter((r) => !r.unsearched && matchesWords(r, tokens))
+      count += matched.length
+      return { ...s, rows: matched }
+    })
+    return { hits: filtered, hitCount: count }
+  }, [searching, needle, sections])
   const shown = useViewStore((s) => s.settings.section)
   const active = shown ?? 'general'
   const phone = usePhoneWindow()
   // A phone shows one screen at a time: the list, the search over it with its results, or a page.
   const phoneView = searching ? 'results' : shown ? 'page' : 'list'
   const page = sections.find((s) => s.id === active) ?? sections[0]!
+  const hostPage = HOST_SECTIONS.has(page.id)
+  // Another host's values show once it sent them, never the defaults in their place.
+  const waiting = scope.useSettingsStore((s) => !s.loaded) && hostPage && scope.hostId !== null
   const item = useViewStore((s) => (s.settings.section === active ? s.settings.item : null))
   const scroller = useRef<HTMLDivElement>(null)
   const navList = useRef<HTMLDivElement>(null)
@@ -189,6 +218,7 @@ function SettingsLayout({
 
   const choose = (id: SettingsPart) => {
     setQuery('')
+    setJump(null)
     openSettings(id)
   }
 
@@ -210,8 +240,19 @@ function SettingsLayout({
     }
   }
   useEffect(() => {
-    if (asked) useViewStore.setState((s) => ({ settings: { ...s.settings, row: null } }))
-  }, [asked])
+    if (!asked) return
+    // Redirect legacy `fleet-update` jumps that previously targeted Settings › Remote access.
+    if (asked === FLEET_UPDATE_ROW && active === 'remote') {
+      openSettingsRow('updates', null, FLEET_UPDATE_ROW)
+      return
+    }
+    // Redirect legacy `user-roles` jumps that previously targeted Settings › Agents.
+    if (asked === 'user-roles' && active === 'agents') {
+      openSettingsRow('roles', null, 'roles-custom')
+      return
+    }
+    useViewStore.setState((s) => ({ settings: { ...s.settings, row: null } }))
+  }, [asked, active])
 
   // Every page, and the results, start at the top; a search result starts at its row, and the
   // list, back from an item's page, at that item, which takes the focus.
@@ -229,22 +270,31 @@ function SettingsLayout({
         ? view.querySelector<HTMLElement>(`[data-item-row="${left}"]`)
         : null
     if (row) {
-      row.scrollIntoView({ block: 'center' })
+      row.scrollIntoView({
+        block: 'center',
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      })
       setFlash(jump)
       setJump(null)
     } else if (found) {
       found.scrollIntoView({ block: 'center' })
       found.focus({ preventScroll: true })
-    } else if (moved) {
+    } else if (moved && !jump) {
       view.scrollTop = 0
     }
-  }, [active, item, searching, jump])
+  }, [active, item, searching, jump, scope.hostId, waiting, page])
 
   useEffect(() => {
     if (!flash) return
     const timer = setTimeout(() => setFlash(null), FLASH_MS)
     return () => clearTimeout(timer)
   }, [flash])
+
+  useEffect(() => {
+    if (searching) return
+    const activeNav = navList.current?.querySelector<HTMLElement>('[aria-current="page"]')
+    activeNav?.scrollIntoView({ block: 'nearest' })
+  }, [page.id, searching])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -261,9 +311,6 @@ function SettingsLayout({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const hostPage = HOST_SECTIONS.has(page.id)
-  // Another host's values show once it sent them, never the defaults in their place.
-  const waiting = scope.useSettingsStore((s) => !s.loaded) && hostPage && scope.hostId !== null
   return (
     <>
       <nav
@@ -481,13 +528,26 @@ function NavRow({
     >
       <Icon icon={section.icon} size={15} />
       <span className="ui-as-side__text">{section.title}</span>
-      {section.mark && count === null && (
+      {count === null && section.badge && section.badge > 0 ? (
         <span
-          role="img"
-          aria-label={section.mark}
+          className="kettu-settings__badge"
+          data-tone={section.badgeTone ?? 'info'}
+          aria-label={section.mark ?? String(section.badge)}
           title={section.mark}
-          className="kettu-settings__dot"
-        />
+        >
+          {section.badge}
+        </span>
+      ) : (
+        section.mark &&
+        count === null && (
+          <span
+            role="img"
+            aria-label={section.mark}
+            title={section.mark}
+            data-tone={section.markTone}
+            className="kettu-settings__dot"
+          />
+        )
       )}
       {count !== null && (
         <span key={count} className="ui-as-side__count">

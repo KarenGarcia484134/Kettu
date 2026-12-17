@@ -15,7 +15,8 @@ import {
   RefreshIcon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
 import type { NotificationToggleKey } from '@shared/attention'
 import { originLabel } from '@shared/browser'
@@ -35,12 +36,14 @@ import {
   normalizeNewSessionWorkspace,
   normalizeSessionTitleConstraints,
   RUNNING_SENDS,
+  SIDEBAR_PINS_MODES,
   THOUGHT_EXPAND_MODES,
   ZOOM_LEVELS,
   stepZoom,
   type CustomProxyUrlIssue,
   type LightModel,
   type SettingsFile,
+  type SidebarPinsMode,
   type ThinkingTranslationModel,
   type ZoomStep,
 } from '@shared/settings'
@@ -88,13 +91,17 @@ import { formatShortcut, isMac, isWeb } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import { agentKey, optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
-import { agentName, isInstalled, menuAgents, usableAgents } from '@renderer/stores/agents'
+import { agentName, menuAgents, usableAgents } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openSettingsRow } from '@renderer/stores/view'
 import { advancedProxyBrowserLinkage } from '@renderer/stores/browser-proxy-state'
 import { useOtherHost } from '@renderer/stores/hosts'
 import { moveBoardPlacement } from '@renderer/features/shell/open-surfaces'
-import { setNewSessionBoardMode, useViewStore } from '@renderer/stores/view'
+import {
+  resetNewSessionDefaultAgent,
+  setNewSessionBoardMode,
+  useViewStore,
+} from '@renderer/stores/view'
 import { homeStart } from '@renderer/web/host-path'
 import { askHostPath } from '@renderer/web/host-path-request'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
@@ -130,6 +137,14 @@ import {
 } from './controls'
 import type { AllowedSite } from './allowed-sites'
 import { LanguageFlag } from './language-flag'
+import { harnessOf } from '@shared/agents'
+import {
+  decodeProviderModelChoice,
+  supportsModelProviders,
+  type AgentProvidersConfig,
+} from '@shared/agent-providers'
+import type { ModelProvider } from '@shared/providers'
+import { useAgentProvidersStore, useHostModelProviders } from '@renderer/stores/agent-providers'
 import { modelGroups, modelName, pinnedValue } from './model-picker-options'
 import { BlockLine, GroupNote, ItemLine, Notice, PendingItemRow, RowLine, Thing } from './rows'
 import { useApply } from './use-apply'
@@ -180,7 +195,7 @@ export function DefaultAgent() {
   const options = [
     { value: 'ask', label: t('general.defaultAgent.askEachTime') },
     ...agents.map((agent) => {
-      const reason = isInstalled(agent) ? null : harnessReason(agent)
+      const reason = harnessReason(agent)
       const off = agent.disabled === true
       return {
         value: agent.id as string,
@@ -198,7 +213,10 @@ export function DefaultAgent() {
         label={t('general.defaultAgent.name')}
         value={value ?? 'ask'}
         options={options}
-        onChange={(v) => apply({ general: { defaultAgent: v === 'ask' ? null : (v as AgentId) } })}
+        onChange={(v) => {
+          apply({ general: { defaultAgent: v === 'ask' ? null : (v as AgentId) } })
+          if (hostId !== null) resetNewSessionDefaultAgent(hostId)
+        }}
       />
     </>
   )
@@ -320,6 +338,7 @@ function useLightModelAgents() {
   const { hostId, request, useAgentsStore: useScopedAgentsStore } = useHostScope()
   const options = useAgentOptionsStore((s) => optionsOn(s, hostId))
   const firstReads = useAgentOptionsStore((s) => s.firstReads)
+  const { providers: hostProviders, configs: hostProviderConfigs } = useHostModelProviders(hostId)
   const enabledAgents = useScopedAgentsStore(
     useShallow((s) =>
       menuAgents(s.order, s.byId).filter((a) => !a.uninstalled && a.id !== 'fake-agent'),
@@ -338,7 +357,16 @@ function useLightModelAgents() {
         (list) => {
           if (loadSeq.current !== seq) return
           setAgentsState({ status: 'loaded', list })
-          if (models) for (const agent of list) void readFirstOptions(hostId, agent.agentId)
+          if (models) {
+            const configs =
+              useAgentProvidersStore.getState().byHost[hostId ?? '__local__']?.configs ?? {}
+            for (const agent of list) {
+              const officialDisabled =
+                supportsModelProviders(harnessOf(agent.agentId)) &&
+                configs[agent.agentId]?.officialDisabled === true
+              if (!officialDisabled) void readFirstOptions(hostId, agent.agentId)
+            }
+          }
         },
         () => {
           if (loadSeq.current !== seq) return
@@ -361,7 +389,17 @@ function useLightModelAgents() {
           ),
         })
       : null
-  return { hostId, options, firstReads, agents, hiddenAgents, hiddenAgentsList, load }
+  return {
+    hostId,
+    options,
+    firstReads,
+    hostProviders,
+    hostProviderConfigs,
+    agents,
+    hiddenAgents,
+    hiddenAgentsList,
+    load,
+  }
 }
 
 /** Shared "A specific model" submenu section for lightweight and thinking translation selectors. */
@@ -371,6 +409,8 @@ function PinnedModelMenuGroup({
   hostId,
   options,
   firstReads,
+  hostProviders,
+  hostProviderConfigs,
   agents,
   hiddenAgents,
   hiddenAgentsList,
@@ -380,6 +420,8 @@ function PinnedModelMenuGroup({
   hostId: string | null
   options: Partial<Record<AgentId, AgentOptions>>
   firstReads: Partial<Record<string, { reading?: boolean }>>
+  hostProviders: readonly ModelProvider[]
+  hostProviderConfigs: Partial<Record<AgentId, AgentProvidersConfig>>
   agents: LightAgent[] | null
   hiddenAgents: AgentStatus[]
   hiddenAgentsList: string | null
@@ -395,7 +437,11 @@ function PinnedModelMenuGroup({
           <DropdownMenuItem disabled>{t('general.lightModel.reading')}</DropdownMenuItem>
         )}
         {agents?.map((agent) => {
-          const groups = modelGroups(options[agent.agentId])
+          const groups = modelGroups(options[agent.agentId], {
+            agentId: agent.agentId,
+            providers: hostProviders,
+            config: hostProviderConfigs[agent.agentId],
+          })
           const mark = <AgentMark agent={agent.agentId} size={15} hostId={hostId} />
           if (groups.length === 0) {
             const reading = firstReads[agentKey(hostId, agent.agentId)]?.reading === true
@@ -422,25 +468,27 @@ function PinnedModelMenuGroup({
                     onPick(agent.agentId, picked.slice(agent.agentId.length + 1))
                   }
                 >
-                  {groups.map(({ group, models }) => (
-                    <DropdownMenuGroup key={group ?? ''}>
-                      {group !== null && groups.length > 1 && (
-                        <DropdownMenuLabel>{group}</DropdownMenuLabel>
-                      )}
-                      {models.map((model) => (
-                        <DropdownMenuRadioItem
-                          key={model.value}
-                          value={pinnedValue(agent.agentId, model.value)}
-                        >
-                          <span className="min-w-0 truncate">
-                            {group !== null && groups.length > 1
-                              ? splitChoiceName(model)[1]
-                              : model.name}
-                          </span>
-                        </DropdownMenuRadioItem>
-                      ))}
-                    </DropdownMenuGroup>
-                  ))}
+                  {groups.map(({ group, models }) => {
+                    const showGroupHeader =
+                      group !== null &&
+                      (groups.length > 1 ||
+                        models.some((m) => decodeProviderModelChoice(m.value) !== null))
+                    return (
+                      <DropdownMenuGroup key={group ?? ''}>
+                        {showGroupHeader && <DropdownMenuLabel>{group}</DropdownMenuLabel>}
+                        {models.map((model) => (
+                          <DropdownMenuRadioItem
+                            key={model.value}
+                            value={pinnedValue(agent.agentId, model.value)}
+                          >
+                            <span className="min-w-0 truncate">
+                              {showGroupHeader ? splitChoiceName(model)[1] : model.name}
+                            </span>
+                          </DropdownMenuRadioItem>
+                        ))}
+                      </DropdownMenuGroup>
+                    )
+                  })}
                 </DropdownMenuRadioGroup>
               </DropdownMenuSubContent>
             </DropdownMenuSub>
@@ -467,15 +515,31 @@ function PinnedModelMenuGroup({
 /** The model Kettu's own requests ask: a small one, the session's, or one agent's pinned model. */
 export function LightModelChoice({ label }: { label: string }) {
   const { t } = useTranslation('settings')
-  const { hostId, options, firstReads, agents, hiddenAgents, hiddenAgentsList, load } =
-    useLightModelAgents()
+  const {
+    hostId,
+    options,
+    firstReads,
+    hostProviders,
+    hostProviderConfigs,
+    agents,
+    hiddenAgents,
+    hiddenAgentsList,
+    load,
+  } = useLightModelAgents()
   // A host older than the setting has none, and works as its default.
   const value: LightModel = useSettings().general.lightModel ?? DEFAULT_SETTINGS.general.lightModel
   const [apply, error] = useApply()
   const pinned = value.mode === 'pinned' ? value : null
   const current = pinned ? pinnedValue(pinned.agentId, pinned.model) : value.mode
+  const pinnedProviderCtx = pinned
+    ? {
+        agentId: pinned.agentId,
+        providers: hostProviders,
+        config: hostProviderConfigs[pinned.agentId],
+      }
+    : undefined
   const shown = pinned
-    ? `${agentName(pinned.agentId, hostId)} · ${modelName(options[pinned.agentId], pinned.model) ?? pinned.model}`
+    ? `${agentName(pinned.agentId, hostId)} · ${modelName(options[pinned.agentId], pinned.model, pinnedProviderCtx) ?? pinned.model}`
     : t(`general.lightModel.${value.mode}`)
   const unavailable =
     pinned && agents !== null && !agents.some((agent) => agent.agentId === pinned.agentId)
@@ -516,6 +580,8 @@ export function LightModelChoice({ label }: { label: string }) {
             hostId={hostId}
             options={options}
             firstReads={firstReads}
+            hostProviders={hostProviders}
+            hostProviderConfigs={hostProviderConfigs}
             agents={agents}
             hiddenAgents={hiddenAgents}
             hiddenAgentsList={hiddenAgentsList}
@@ -588,8 +654,17 @@ export function ThinkingTranslationModelChoice({
   disabled?: boolean
 }) {
   const { t } = useTranslation('settings')
-  const { hostId, options, firstReads, agents, hiddenAgents, hiddenAgentsList, load } =
-    useLightModelAgents()
+  const {
+    hostId,
+    options,
+    firstReads,
+    hostProviders,
+    hostProviderConfigs,
+    agents,
+    hiddenAgents,
+    hiddenAgentsList,
+    load,
+  } = useLightModelAgents()
   // A host older than the setting has none, and follows the lightweight task model.
   const value: ThinkingTranslationModel =
     useSettings().general.thinkingTranslationModel ??
@@ -597,24 +672,34 @@ export function ThinkingTranslationModelChoice({
   const [apply, error] = useApply()
   const pinned = value.mode === 'pinned' ? value : null
   const current = pinned ? pinnedValue(pinned.agentId, pinned.model) : 'follow'
+  const pinnedProviderCtx = pinned
+    ? {
+        agentId: pinned.agentId,
+        providers: hostProviders,
+        config: hostProviderConfigs[pinned.agentId],
+      }
+    : undefined
+  const pinnedDisplayName = pinned
+    ? modelName(options[pinned.agentId], pinned.model, pinnedProviderCtx)
+    : null
   const shown = pinned
-    ? `${agentName(pinned.agentId, hostId)} · ${modelName(options[pinned.agentId], pinned.model) ?? pinned.model}`
+    ? `${agentName(pinned.agentId, hostId)} · ${pinnedDisplayName ?? pinned.model}`
     : t('general.thinkingTranslationModel.follow')
   const pinnedAgentListed =
     pinned !== null && agents !== null && agents.some((agent) => agent.agentId === pinned.agentId)
-  const pinnedGroups = pinned ? modelGroups(options[pinned.agentId]) : []
+  const pinnedGroups = pinned ? modelGroups(options[pinned.agentId], pinnedProviderCtx) : []
+  const pinnedModelAvailable = pinned
+    ? pinnedGroups.some((g) => g.models.some((m) => m.value === pinned.model))
+    : false
   const unavailable =
     pinned && agents !== null && !pinnedAgentListed
       ? t('general.thinkingTranslationModel.unavailableAgent', {
           agent: agentName(pinned.agentId, hostId),
         })
-      : pinned &&
-          pinnedAgentListed &&
-          pinnedGroups.length > 0 &&
-          modelName(options[pinned.agentId], pinned.model) === null
+      : pinned && pinnedAgentListed && pinnedGroups.length > 0 && !pinnedModelAvailable
         ? t('general.thinkingTranslationModel.unavailableModel', {
             agent: agentName(pinned.agentId, hostId),
-            model: pinned.model,
+            model: pinnedDisplayName ?? pinned.model,
           })
         : null
   const choose = (next: ThinkingTranslationModel) => {
@@ -653,6 +738,8 @@ export function ThinkingTranslationModelChoice({
             hostId={hostId}
             options={options}
             firstReads={firstReads}
+            hostProviders={hostProviders}
+            hostProviderConfigs={hostProviderConfigs}
             agents={agents}
             hiddenAgents={hiddenAgents}
             hiddenAgentsList={hiddenAgentsList}
@@ -1288,6 +1375,27 @@ export function CloseSidePanelWithLastTab({ label }: { label: string }) {
         label={label}
         checked={checked}
         onChange={(v) => apply({ appearance: { closeSidePanelWithLastTab: v } })}
+      />
+    </>
+  )
+}
+
+export function SidebarPins({ label }: { label: string }) {
+  const { t } = useTranslation('settings')
+  const value = useSettings().appearance.sidebarPins
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <Segmented<SidebarPinsMode>
+        label={label}
+        size="md"
+        value={value}
+        options={SIDEBAR_PINS_MODES.map((mode) => ({
+          value: mode,
+          label: t(`appearance.sidebarPins.${mode}`),
+        }))}
+        onChange={(next) => apply({ appearance: { sidebarPins: next } })}
       />
     </>
   )
@@ -2401,19 +2509,35 @@ export function RememberedSitesList({ label }: { label: ReactNode }) {
 export function RemoveAll() {
   const { t } = useTranslation(['settings', 'common'])
   const { hostId, request } = useHostScope()
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [lastOpenCount, setLastOpenCount] = useState(0)
   const archivedStats = useArchivedStatsStore((s) => s.byHost[archivedHostKey(hostId)] ?? null)
-  const count = useSessionsStore((s) => {
+  const archivedTotal = archivedStats?.total ?? 0
+  const hasAny = useSessionsStore((s) => {
+    if (archivedTotal > 0) return true
+    for (const summary of Object.values(s.byId)) {
+      if (hostOfSession(summary) !== hostId) continue
+      if (archivedStats !== null && sessionArchived(s.byId, summary.id)) continue
+      return true
+    }
+    return false
+  })
+  const liveOpenCount = useSessionsStore((s) => {
+    if (!open) return null
     let total = 0
     for (const summary of Object.values(s.byId)) {
       if (hostOfSession(summary) !== hostId) continue
       if (archivedStats !== null && sessionArchived(s.byId, summary.id)) continue
       total += 1
     }
-    return total + (archivedStats?.total ?? 0)
+    return total + archivedTotal
   })
-  const [open, setOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  if (open && liveOpenCount !== null && liveOpenCount !== lastOpenCount) {
+    setLastOpenCount(liveOpenCount)
+  }
+  const dialogCount = liveOpenCount ?? lastOpenCount
   useEffect(() => {
     void refreshArchivedStats(hostId)
   }, [hostId, open])
@@ -2433,14 +2557,14 @@ export function RemoveAll() {
   return (
     <>
       <ControlError error={error} />
-      <DangerButton busy={busy} disabled={count === 0} onClick={() => setOpen(true)}>
+      <DangerButton busy={busy} disabled={!hasAny} onClick={() => setOpen(true)}>
         {t('advanced.removeSessions.button')}
       </DangerButton>
       <AlertDialog open={open} onOpenChange={setOpen}>
         <AlertDialogContent className={CONFIRM}>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {t('advanced.removeSessions.dialogTitle', { count })}
+              {t('advanced.removeSessions.dialogTitle', { count: dialogCount })}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {t('advanced.removeSessions.dialogDescription')}

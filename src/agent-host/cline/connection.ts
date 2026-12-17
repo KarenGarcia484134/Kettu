@@ -14,6 +14,7 @@ import {
   RewindPointMissingError,
   type AgentConnection,
   type AgentInit,
+  type CollectOptions,
   type ConnectionHooks,
   type ListedSession,
   type McpServer,
@@ -256,7 +257,7 @@ export class ClineConnection implements AgentConnection {
   private readonly targets = new Map<string, SessionTarget>()
   private readonly pending = new Map<string, Deferred[]>()
   private readonly unregistered = new Set<string>()
-  private readonly collectors = new Map<string, string[]>()
+  private readonly collectors = new Map<string, { texts: string[]; onActivity?: () => void }>()
   private pendingCount = 0
   /** The client a sign-in runs for, which opens the page Cline hands over. */
   private signIn: SignInClient | null = null
@@ -502,6 +503,7 @@ export class ClineConnection implements AgentConnection {
     resume: boolean,
   ): Promise<Session> {
     const existing = this.sessions.get(sessionId)
+    const hasPermissionPlugins = this.targets.get(sessionId)?.hasPermissionPlugins?.() === true
     const params: OpenParams = {
       sessionId,
       cwd,
@@ -509,6 +511,7 @@ export class ClineConnection implements AgentConnection {
       settings: existing?.choices.settings ?? {},
       mcpServers: mcpServers(options.mcpServers ?? []),
       instructions: instructions(options),
+      ...(hasPermissionPlugins ? { hasPermissionPlugins: true } : {}),
     }
     const opened = await this.call<OpenResult>(METHOD.open, params)
     this.providers = opened.providers
@@ -642,7 +645,12 @@ export class ClineConnection implements AgentConnection {
     session.running = true
     session.mapper.turn()
     try {
-      const params: PromptParams = { sessionId, ...promptParts(prompt) }
+      const hasPermissionPlugins = this.targets.get(sessionId)?.hasPermissionPlugins?.() === true
+      const params: PromptParams = {
+        sessionId,
+        ...promptParts(prompt),
+        hasPermissionPlugins,
+      }
       if (isCompact(params)) return await this.compact(session)
       const result = await this.call<TurnResult>(METHOD.prompt, params)
       if (result.userRef) sent?.(result.userRef)
@@ -670,9 +678,13 @@ export class ClineConnection implements AgentConnection {
     return { stopReason: stopReason(result.finishReason), tokens: null, models: [] }
   }
 
-  async collect(sessionId: string, prompt: string | readonly PromptBlock[]): Promise<string[]> {
+  async collect(
+    sessionId: string,
+    prompt: string | readonly PromptBlock[],
+    options?: CollectOptions,
+  ): Promise<string[]> {
     const texts: string[] = []
-    this.collectors.set(sessionId, texts)
+    this.collectors.set(sessionId, { texts, onActivity: options?.onActivity })
     try {
       await this.prompt(
         sessionId,
@@ -741,10 +753,13 @@ export class ClineConnection implements AgentConnection {
       this.hooks.ignored(sessionId, event.type)
       return
     }
-    const collected = this.collectors.get(sessionId)
-    if (collected) {
+    const collector = this.collectors.get(sessionId)
+    if (collector) {
+      if (event.type === 'content_start' || event.type === 'content_end') {
+        collector.onActivity?.()
+      }
       if (event.type === 'content_end' && event.contentType === 'text' && event.text) {
-        collected.push(event.text)
+        collector.texts.push(event.text)
       }
       return
     }
@@ -810,35 +825,65 @@ export class ClineConnection implements AgentConnection {
     const session = this.sessions.get(params.sessionId)
     const target = this.targets.get(params.sessionId)
     if (!session || !target) return { approved: false }
+    const mcpOrigin = mcpTool(params.toolName)
+    const options = [
+      { id: OPTION.allow, name: t('permission.allowOnce'), kind: 'allow_once' as const },
+      { id: OPTION.always, name: t('cline.permission.allowAlways'), kind: 'allow_always' as const },
+      { id: OPTION.reject, name: t('dsh.permission.reject'), kind: 'reject_once' as const },
+    ]
+    const buildRequest = (preview: boolean) => {
+      const ctx = target.context()
+      const output = preview
+        ? session.mapper.preview(params.toolCallId, params.toolName, params.input, ctx)
+        : session.mapper.announce(params.toolCallId, params.toolName, params.input, ctx)
+      return {
+        toolCallId: params.toolCallId,
+        toolEntryId: toolEntryId(ctx, params.toolCallId),
+        output,
+        options,
+        ...(mcpOrigin
+          ? {
+              mcpTool: {
+                server: mcpOrigin.server,
+                tool: mcpOrigin.tool,
+                rawInput: params.input,
+              },
+            }
+          : {}),
+      }
+    }
+    if (params.autoApproved) {
+      if (!target.hasPermissionPlugins?.() || !target.checkPermissionPlugin) {
+        return { approved: true }
+      }
+      const asking = this.asking(session, signal)
+      try {
+        const denied = await target.checkPermissionPlugin(buildRequest(true), asking.signal)
+        if (asking.signal.aborted) return { approved: false }
+        if (denied !== null) {
+          const picked = optionAnswer(denied)
+          return {
+            approved: false,
+            ...(picked !== 'cancelled' && picked.note ? { reason: picked.note } : {}),
+          }
+        }
+        return { approved: true }
+      } catch {
+        return { approved: false }
+      } finally {
+        asking.done()
+      }
+    }
     const asking = this.asking(session, signal)
     try {
-      const mcpOrigin = mcpTool(params.toolName)
-      const ctx = target.context()
-      const output = session.mapper.announce(params.toolCallId, params.toolName, params.input, ctx)
-      const answer = await target.requestPermission(
-        {
-          toolCallId: params.toolCallId,
-          toolEntryId: toolEntryId(ctx, params.toolCallId),
-          output,
-          options: [
-            { id: OPTION.allow, name: t('permission.allowOnce'), kind: 'allow_once' },
-            { id: OPTION.always, name: t('cline.permission.allowAlways'), kind: 'allow_always' },
-            { id: OPTION.reject, name: t('dsh.permission.reject'), kind: 'reject_once' },
-          ],
-          ...(mcpOrigin
-            ? {
-                mcpTool: {
-                  server: mcpOrigin.server,
-                  tool: mcpOrigin.tool,
-                  rawInput: params.input,
-                },
-              }
-            : {}),
-        },
-        asking.signal,
-      )
+      const answer = await target.requestPermission(buildRequest(false), asking.signal)
       const picked = optionAnswer(answer)
-      if (picked === 'cancelled' || picked.optionId === OPTION.reject) return { approved: false }
+      if (picked === 'cancelled' || picked.optionId === OPTION.reject) {
+        return {
+          approved: false,
+          ...(picked !== 'cancelled' && picked.note ? { reason: picked.note } : {}),
+        }
+      }
       return { approved: true, ...(picked.optionId === OPTION.always ? { always: true } : {}) }
     } catch {
       return { approved: false }

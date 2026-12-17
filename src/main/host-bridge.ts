@@ -16,7 +16,7 @@ import type {
   RemoteToolStopResult,
   RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
-import { isPortError } from '@shared/port-rpc'
+import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import type { SessionSnapshot } from '@shared/thread'
 
@@ -47,14 +47,84 @@ function isUnsupportedMethodError(error: unknown): boolean {
       return true
     }
   }
-  const message = error instanceof Error ? error.message : String(error)
+  const message = formatPortErrorMessage(error)
   return /unknown method|method not found|not implemented|no handler/i.test(message)
 }
 
-/** 判断远程错误是否表示目标主机离线或连接断开。 */
+/** Whether a remote call error indicates the peer host is offline or disconnected. */
 function isOfflineError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
+  if (
+    isPortError(error) &&
+    (error.code === 'host_offline' ||
+      error.code === 'host_restarted' ||
+      error.code === 'unavailable')
+  ) {
+    return true
+  }
+  const message = formatPortErrorMessage(error)
   return /offline|closed|disconnect|unavailable|not open/i.test(message)
+}
+
+/**
+ * Per-host probe timeout for remote target discovery (well under the 10s bridge timeout) so one
+ * hung or reconnecting peer degrades only itself without dropping healthy paired hosts.
+ */
+export const REMOTE_HOST_DISCOVERY_TIMEOUT_MS = 3_500
+
+function settleWithinTimeout<T extends readonly unknown[]>(
+  tasks: { [K in keyof T]: () => Promise<T[K]> },
+  timeoutMs: number,
+): Promise<{ [K in keyof T]: PromiseSettledResult<T[K]> }> {
+  const count = tasks.length
+  if (count === 0) {
+    return Promise.resolve([] as unknown as { [K in keyof T]: PromiseSettledResult<T[K]> })
+  }
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : REMOTE_HOST_DISCOVERY_TIMEOUT_MS
+  return new Promise((resolve) => {
+    const timeoutError = new Error(`Remote host discovery timed out after ${effectiveTimeoutMs} ms`)
+    const results: PromiseSettledResult<unknown>[] = Array.from({ length: count }, () => ({
+      status: 'rejected' as const,
+      reason: timeoutError,
+    }))
+    let remaining = count
+    let finished = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      resolve(results as { [K in keyof T]: PromiseSettledResult<T[K]> })
+    }
+    timer = setTimeout(finish, effectiveTimeoutMs)
+    timer.unref?.()
+
+    for (let i = 0; i < count; i++) {
+      let promise: Promise<unknown>
+      try {
+        promise = Promise.resolve(tasks[i]!())
+      } catch (error) {
+        promise = Promise.reject(error)
+      }
+      promise.then(
+        (value) => {
+          if (finished) return
+          results[i] = { status: 'fulfilled', value }
+          remaining -= 1
+          if (remaining === 0) finish()
+        },
+        (reason: unknown) => {
+          if (finished) return
+          results[i] = { status: 'rejected', reason }
+          remaining -= 1
+          if (remaining === 0) finish()
+        },
+      )
+    }
+  })
 }
 
 /** 构造所有已配对远程主机的统一目标快照（已配对主机默认透明列出项目与 Agent）。 */
@@ -62,8 +132,15 @@ export async function listBridgeTargets(params: {
   hosts: readonly HostStatus[]
   openHostIds: ReadonlySet<string>
   callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+  /** Per-host timeout (ms) for discovery probes; defaults to `REMOTE_HOST_DISCOVERY_TIMEOUT_MS`. */
+  perHostTimeoutMs?: number
 }): Promise<HostBridgeTarget[]> {
-  const { hosts, openHostIds, callHost } = params
+  const {
+    hosts,
+    openHostIds,
+    callHost,
+    perHostTimeoutMs = REMOTE_HOST_DISCOVERY_TIMEOUT_MS,
+  } = params
   const known = hosts.filter(
     (host) =>
       !host.removed &&
@@ -87,11 +164,30 @@ export async function listBridgeTargets(params: {
           load: null,
         }
       }
-      const [projRes, agentRes, sessRes] = await Promise.allSettled([
-        callHost(host.id, 'projects.list', undefined) as Promise<Project[]>,
-        callHost(host.id, 'agents.list', undefined) as Promise<AgentStatus[]>,
-        callHost(host.id, 'sessions.list', {}) as Promise<SessionSummary[]>,
-      ])
+      const [projRes, agentRes, sessRes] = await settleWithinTimeout(
+        [
+          () => callHost(host.id, 'projects.list', undefined) as Promise<Project[]>,
+          () => callHost(host.id, 'agents.list', undefined) as Promise<AgentStatus[]>,
+          () => callHost(host.id, 'sessions.list', {}) as Promise<SessionSummary[]>,
+        ] as const,
+        perHostTimeoutMs,
+      )
+      const anyProbeSucceeded =
+        projRes.status === 'fulfilled' ||
+        agentRes.status === 'fulfilled' ||
+        sessRes.status === 'fulfilled'
+      if (!anyProbeSucceeded) {
+        return {
+          hostId: host.id,
+          name: hostDisplayName(host),
+          platform: host.platform,
+          online: false,
+          self: false,
+          projects: [],
+          agents: [],
+          load: null,
+        }
+      }
       const projects =
         projRes.status === 'fulfilled' && Array.isArray(projRes.value)
           ? projRes.value
@@ -229,11 +325,63 @@ export async function handleHostBridgeCall(params: {
   hosts: readonly HostStatus[]
   openHostIds: ReadonlySet<string>
   callHost(hostId: string, method: string, payload: unknown): Promise<unknown>
+  /** Optional desktop-only hook routing `computer_screen_*` to local `RemoteDesktopHostService`. */
+  remoteDesktopAgentCall?: (
+    call: Extract<HostBridgeCall, { kind: 'remote_desktop_agent_call' }>,
+  ) => Promise<unknown>
+  /** Optional desktop-only hook routing screen-vision control to local `RemoteDesktopHostService`. */
+  remoteDesktopAgentControl?: (
+    call: Extract<HostBridgeCall, { kind: 'remote_desktop_agent_control' }>,
+  ) => Promise<unknown> | unknown
+  /** Optional per-host discovery timeout override (ms) forwarded to `listBridgeTargets`. */
+  perHostTimeoutMs?: number
 }): Promise<HostBridgeAnswer> {
-  const { call, hosts, openHostIds, callHost } = params
+  const {
+    call,
+    hosts,
+    openHostIds,
+    callHost,
+    remoteDesktopAgentCall,
+    remoteDesktopAgentControl,
+    perHostTimeoutMs,
+  } = params
   if (call.kind === 'list_targets') {
-    const targets = await listBridgeTargets({ hosts, openHostIds, callHost })
+    const targets = await listBridgeTargets({ hosts, openHostIds, callHost, perHostTimeoutMs })
     return { ok: true, data: targets }
+  }
+  if (call.kind === 'remote_desktop_agent_call') {
+    if (!remoteDesktopAgentCall) {
+      return {
+        ok: false,
+        code: 'failed',
+        message: 'Remote Desktop screen automation is only available in the Kettu desktop app.',
+      }
+    }
+    try {
+      const data = await remoteDesktopAgentCall(call)
+      return { ok: true, data }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'failed',
+        message: formatPortErrorMessage(error),
+      }
+    }
+  }
+  if (call.kind === 'remote_desktop_agent_control') {
+    if (!remoteDesktopAgentControl) {
+      return { ok: true, data: { hold: null } }
+    }
+    try {
+      const data = await remoteDesktopAgentControl(call)
+      return { ok: true, data }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'failed',
+        message: formatPortErrorMessage(error),
+      }
+    }
   }
   if (!openHostIds.has(call.hostId)) {
     const known = hosts.find((host) => host.id === call.hostId)
@@ -340,7 +488,7 @@ export async function handleHostBridgeCall(params: {
         }
       }
       case 'send_session': {
-        if (call.from?.bot) {
+        if (call.from?.bot && !call.ownBotWork) {
           // An older host would take the message at the session's own mode, past the Bot's level.
           try {
             const delivery = (await callHost(call.hostId, 'sessions.botSend', {
@@ -592,15 +740,60 @@ export async function handleHostBridgeCall(params: {
           }
         }
       }
+      case 'computer_call': {
+        try {
+          const result = await callHost(call.hostId, 'computer.remoteCall', {
+            caller: call.caller,
+            tool: call.tool,
+            input: call.input,
+          })
+          return { ok: true, data: result }
+        } catch (error) {
+          if (!isUnsupportedMethodError(error)) throw error
+          const known = hosts.find((host) => host.id === call.hostId)
+          const label = known ? hostDisplayName(known) : call.hostId
+          return {
+            ok: false,
+            code: 'failed',
+            message: `Computer “${label}” needs a newer version of Kettu to support remote Agent computer use.`,
+          }
+        }
+      }
+      case 'computer_control': {
+        try {
+          const result = await callHost(call.hostId, 'computer.remoteControl', {
+            sourceSessionId: call.sourceSessionId,
+            action: call.action,
+          })
+          return { ok: true, data: result }
+        } catch (error) {
+          if (!isUnsupportedMethodError(error)) throw error
+          return { ok: true, data: { hold: null } }
+        }
+      }
     }
   } catch (error) {
+    const message = formatPortErrorMessage(error)
+    const remoteMeta = isPortError(error)
+      ? {
+          remoteCode: error.code,
+          ...(error.data !== undefined ? { data: error.data } : {}),
+        }
+      : {}
     if (isPortError(error) && error.code === 'not_found') {
-      return { ok: false, code: 'not_found', message: error.message }
+      return { ok: false, code: 'not_found', message, ...remoteMeta }
     }
     if (isPortError(error) && (error.code === 'conflict' || error.code === 'busy')) {
-      return { ok: false, code: 'conflict', message: error.message }
+      return { ok: false, code: 'conflict', message, ...remoteMeta }
     }
-    const message = error instanceof Error ? error.message : String(error)
-    return { ok: false, code: isOfflineError(error) ? 'offline' : 'failed', message }
+    if (isPortError(error) && error.code === 'invalid_params') {
+      return { ok: false, code: 'invalid', message, ...remoteMeta }
+    }
+    return {
+      ok: false,
+      code: isOfflineError(error) ? 'offline' : 'failed',
+      message,
+      ...remoteMeta,
+    }
   }
 }

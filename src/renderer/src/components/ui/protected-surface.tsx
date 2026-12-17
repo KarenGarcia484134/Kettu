@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom'
 import {
   attachProtectedShadowMirror,
   collectAncestorClipRects,
+  collectSiblingOcclusionRects,
   createProtectedRootElement,
   findScrollableAncestor,
   hideTopLayer,
@@ -23,13 +24,33 @@ import {
   computeClippedViewportRect,
   PROTECTED_SLOT_FRAME_CLASS,
   PROTECTED_TOP_LAYER_CLASS,
+  resolveClippedVisibleRect,
+  SUPPRESSION_OBSERVED_ATTRS,
   type ProtectedSurfaceKind,
   type ProtectedSurfaceScope,
+  type RectBox,
 } from '@renderer/lib/protected-surface-core'
+import {
+  activateTopLayer,
+  deactivateTopLayer,
+  nextTopLayerId,
+  notifyTopLayerGeometryChange,
+} from '@renderer/lib/top-layer'
 
-import { ProtectedPortalContext, useProtectedContainer } from './protected-surface-context'
+import {
+  ProtectedHostModeContext,
+  ProtectedPortalContext,
+  useProtectedContainer,
+  useProtectedHostMode,
+} from './protected-surface-context'
+import { useHostModalLayerId } from './top-layer-context'
 
-export { ProtectedPortalContext, useProtectedContainer }
+export {
+  ProtectedHostModeContext,
+  ProtectedPortalContext,
+  useProtectedContainer,
+  useProtectedHostMode,
+}
 
 export interface ProtectedDialogState {
   open: boolean
@@ -60,7 +81,7 @@ function subscribeSuppression(listener: () => void): () => void {
     suppressionObserver.observe(document.documentElement, {
       attributes: true,
       subtree: true,
-      attributeFilter: ['inert', 'data-base-ui-inert', 'data-closed', 'aria-hidden'],
+      attributeFilter: [...SUPPRESSION_OBSERVED_ATTRS],
     })
   }
   return () => {
@@ -86,6 +107,7 @@ function wrapWithScope(scope: ProtectedSurfaceScope, children: ReactNode): React
 }
 
 interface OverlayHostRecord {
+  layerId: string
   host: HTMLDivElement
   shadowRoot: ShadowRoot
   topLayer: HTMLDivElement
@@ -95,6 +117,7 @@ interface OverlayHostRecord {
 }
 
 function createOverlayHostRecord(surface: ProtectedSurfaceKind): OverlayHostRecord {
+  const layerId = nextTopLayerId('protected-modal')
   const host = document.createElement('div')
   host.setAttribute('data-kettu-protected', 'overlay')
   host.setAttribute('data-protected-surface', surface)
@@ -115,10 +138,11 @@ function createOverlayHostRecord(surface: ProtectedSurfaceKind): OverlayHostReco
     kind: surface,
     mode: 'overlay',
   })
-  return { host, shadowRoot, topLayer, rootEl, cleanupMirror, cleanupRegistry }
+  return { layerId, host, shadowRoot, topLayer, rootEl, cleanupMirror, cleanupRegistry }
 }
 
 function destroyOverlayHostRecord(record: OverlayHostRecord): void {
+  deactivateTopLayer(record.layerId)
   hideTopLayer(record.topLayer)
   record.cleanupRegistry()
   record.cleanupMirror()
@@ -160,7 +184,13 @@ export function useProtectedOverlayContainer(
       record.host.setAttribute('data-protected-surface', surface)
     }
 
-    if (open) showTopLayer(record.topLayer)
+    if (open) {
+      activateTopLayer({
+        id: record.layerId,
+        element: record.topLayer,
+        tier: 'protected-modal',
+      })
+    }
   }, [shouldLive, open, surface])
 
   useEffect(() => {
@@ -306,12 +336,48 @@ function InlineShadowSurface({
     >
       {rootEl &&
         createPortal(
-          <ProtectedPortalContext value={rootEl}>{content}</ProtectedPortalContext>,
+          <ProtectedPortalContext value={rootEl}>
+            <ProtectedHostModeContext value="inline">{content}</ProtectedHostModeContext>
+          </ProtectedPortalContext>,
           rootEl,
         )}
     </div>
   )
 }
+
+// CSS transition properties that can shift an elevated inline surface's viewport rect (including
+// collapsible siblings above the slot), while ignoring unrelated opacity/color/background transitions.
+const LAYOUT_TRANSITION_PROPERTIES = new Set([
+  'height',
+  'max-height',
+  'min-height',
+  'width',
+  'max-width',
+  'min-width',
+  'grid-template-rows',
+  'grid-template-columns',
+  'flex-grow',
+  'flex-basis',
+  'margin',
+  'margin-top',
+  'margin-bottom',
+  'margin-left',
+  'margin-right',
+  'padding',
+  'padding-top',
+  'padding-bottom',
+  'padding-left',
+  'padding-right',
+  'top',
+  'left',
+  'right',
+  'bottom',
+  'transform',
+  'translate',
+  'gap',
+  'row-gap',
+  'column-gap',
+])
 
 interface ElevatedSurfaceNodes {
   topHost: HTMLDivElement
@@ -333,6 +399,7 @@ function ElevatedInlineSurface({
   className?: string
   children: ReactNode
 }) {
+  const ownerModalId = useHostModalLayerId()
   const slotHostRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const nodesRef = useRef<ElevatedSurfaceNodes | null>(null)
@@ -344,6 +411,7 @@ function ElevatedInlineSurface({
   useLayoutEffect(() => {
     const slotHost = slotHostRef.current
     if (!slotHost || typeof document === 'undefined') return
+    const layerId = nextTopLayerId('protected-elevated')
 
     // Shadow root on the flow placeholder blocks theme CSS from hiding or collapsing the slot.
     const slotShadow = slotHost.shadowRoot ?? slotHost.attachShadow({ mode: 'open' })
@@ -382,31 +450,78 @@ function ElevatedInlineSurface({
       mode: 'inline',
     })
 
-    const syncGeometry = (): void => {
-      if (isPlaceholderSuppressed(slotHost)) {
+    let visibleRect: RectBox | null = null
+    let layerActive = false
+    let topLayerShown = false
+    let lastFrameWidth = ''
+    let lastSpacerHeight = ''
+    let lastTransform = ''
+    let lastClipPath = ''
+
+    const readVisibleRect = (): RectBox | null => visibleRect
+    const setVisibleRect = (next: RectBox | null): void => {
+      const prev = visibleRect
+      visibleRect = next
+      if (ownerModalId) return
+      const changed =
+        (prev === null) !== (next === null) ||
+        (prev !== null &&
+          next !== null &&
+          (Math.abs(prev.left - next.left) >= 1 ||
+            Math.abs(prev.top - next.top) >= 1 ||
+            Math.abs(prev.right - next.right) >= 1 ||
+            Math.abs(prev.bottom - next.bottom) >= 1))
+      if (changed) notifyTopLayerGeometryChange()
+    }
+
+    const hideElevated = (): void => {
+      setVisibleRect(null)
+      if (layerActive) {
+        layerActive = false
+        deactivateTopLayer(layerId)
+      }
+      if (topLayerShown) {
+        topLayerShown = false
         hideTopLayer(topLayer)
+      }
+    }
+
+    const syncGeometry = (): void => {
+      if (isPlaceholderSuppressed(slotHost, ownerModalId)) {
+        hideElevated()
         return
       }
+      // Phase 1: perform all DOM layout reads before any style or top-layer writes.
       const rect = slotHost.getBoundingClientRect()
       if (rect.width <= 0) {
-        hideTopLayer(topLayer)
+        hideElevated()
         return
       }
-      frame.style.width = `${rect.width}px`
-      // Measure rendered content before hiding so an initially 0-height spacer never deadlocks.
+      const clips = collectAncestorClipRects(slotHost)
+      const occlusions = collectSiblingOcclusionRects(slotHost)
+      const viewport = { width: window.innerWidth, height: window.innerHeight }
       const content = contentRef.current
-      let height = rect.height
-      if (content) {
-        showTopLayer(topLayer)
-        const measured = Math.ceil(content.getBoundingClientRect().height)
-        if (measured > 0) {
-          height = measured
-          if (spacer.style.height !== `${measured}px`) {
-            spacer.style.height = `${measured}px`
-          }
-        }
+      const nextWidthCss = `${rect.width}px`
+      let measuredHeight = 0
+
+      // Apply width changes before measuring content height so width drags do not clip for a frame,
+      // while still performing zero DOM writes on width-unchanged scroll ticks.
+      if (lastFrameWidth !== nextWidthCss) {
+        lastFrameWidth = nextWidthCss
+        frame.style.width = nextWidthCss
       }
-      const nextRect =
+
+      if (content && topLayerShown) {
+        measuredHeight = Math.ceil(content.getBoundingClientRect().height)
+      } else if (content) {
+        // Measure rendered content before hiding so an initially 0-height spacer never deadlocks.
+        showTopLayer(topLayer)
+        topLayerShown = true
+        measuredHeight = Math.ceil(content.getBoundingClientRect().height)
+      }
+
+      const height = measuredHeight > 0 ? measuredHeight : rect.height
+      const nextRect: RectBox =
         height !== rect.height
           ? {
               left: rect.left,
@@ -424,18 +539,41 @@ function ElevatedInlineSurface({
               width: rect.width,
               height: rect.height,
             }
-      const clips = collectAncestorClipRects(slotHost)
-      const geometry = computeClippedViewportRect(nextRect, clips, {
-        width: window.innerWidth,
-        height: window.innerHeight,
-      })
+      const geometry = computeClippedViewportRect(nextRect, clips, viewport, occlusions)
       if (!geometry.visible) {
-        hideTopLayer(topLayer)
+        hideElevated()
         return
       }
-      showTopLayer(topLayer)
-      frame.style.transform = `translate3d(${geometry.left}px, ${geometry.top}px, 0)`
-      frame.style.clipPath = geometry.clipPath
+      setVisibleRect(resolveClippedVisibleRect(nextRect, clips, viewport, occlusions))
+
+      // Phase 2: apply DOM writes only when values changed.
+      if (measuredHeight > 0) {
+        const nextSpacerHeight = `${measuredHeight}px`
+        if (lastSpacerHeight !== nextSpacerHeight) {
+          lastSpacerHeight = nextSpacerHeight
+          spacer.style.height = nextSpacerHeight
+        }
+      }
+      if (!layerActive) {
+        layerActive = true
+        topLayerShown = true
+        activateTopLayer({
+          id: layerId,
+          element: topLayer,
+          tier: 'elevated-inline',
+          ownerId: ownerModalId,
+          getRect: readVisibleRect,
+        })
+      }
+      const nextTransform = `translate3d(${geometry.left}px, ${geometry.top}px, 0)`
+      if (lastTransform !== nextTransform) {
+        lastTransform = nextTransform
+        frame.style.transform = nextTransform
+      }
+      if (lastClipPath !== geometry.clipPath) {
+        lastClipPath = geometry.clipPath
+        frame.style.clipPath = geometry.clipPath
+      }
     }
 
     const onWheel = (event: WheelEvent): void => {
@@ -462,13 +600,52 @@ function ElevatedInlineSurface({
       if (!settleRaf) settleRaf = requestAnimationFrame(pumpSettle)
     }
 
-    const onTransition = (): void => startSettle(260)
+    const isSlotAncestor = (target: EventTarget | null): boolean =>
+      target instanceof Node && (target === slotHost || target.contains(slotHost))
+
+    const onScroll = (event: Event): void => {
+      if (event.target !== document && event.target !== window && !isSlotAncestor(event.target)) {
+        return
+      }
+      syncGeometry()
+    }
+
+    const onTransitionRun = (event: TransitionEvent): void => {
+      if (!LAYOUT_TRANSITION_PROPERTIES.has(event.propertyName)) return
+      startSettle(260)
+    }
+
+    const onTransitionEnd = (event: TransitionEvent): void => {
+      if (!LAYOUT_TRANSITION_PROPERTIES.has(event.propertyName)) return
+      syncGeometry()
+    }
+
+    const isRelevantAnimationTarget = (target: EventTarget | null): boolean => {
+      if (isSlotAncestor(target)) return true
+      return (
+        target instanceof Element &&
+        target.matches('.ui-as-app[data-peek] > .ui-as-side') &&
+        slotHost.closest('.ui-as-app[data-peek] > .ui-as-main') !== null
+      )
+    }
+
+    const onAnimationStart = (event: AnimationEvent): void => {
+      if (!isRelevantAnimationTarget(event.target)) return
+      startSettle(260)
+    }
+
+    const onAnimationEnd = (event: AnimationEvent): void => {
+      if (!isRelevantAnimationTarget(event.target)) return
+      syncGeometry()
+    }
 
     frame.addEventListener('wheel', onWheel, { passive: true })
-    window.addEventListener('scroll', syncGeometry, { capture: true, passive: true })
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true })
     window.addEventListener('resize', syncGeometry, { passive: true })
-    window.addEventListener('transitionrun', onTransition, { capture: true, passive: true })
-    window.addEventListener('transitionend', syncGeometry, { capture: true, passive: true })
+    window.addEventListener('transitionrun', onTransitionRun, { capture: true, passive: true })
+    window.addEventListener('transitionend', onTransitionEnd, { capture: true, passive: true })
+    window.addEventListener('animationstart', onAnimationStart, { capture: true, passive: true })
+    window.addEventListener('animationend', onAnimationEnd, { capture: true, passive: true })
     const unsubscribeSuppression = subscribeSuppression(() => {
       syncGeometry()
       startSettle(220)
@@ -484,13 +661,17 @@ function ElevatedInlineSurface({
     return () => {
       if (settleRaf) cancelAnimationFrame(settleRaf)
       frame.removeEventListener('wheel', onWheel)
-      window.removeEventListener('scroll', syncGeometry, { capture: true })
+      window.removeEventListener('scroll', onScroll, { capture: true })
       window.removeEventListener('resize', syncGeometry)
-      window.removeEventListener('transitionrun', onTransition, { capture: true })
-      window.removeEventListener('transitionend', syncGeometry, { capture: true })
+      window.removeEventListener('transitionrun', onTransitionRun, { capture: true })
+      window.removeEventListener('transitionend', onTransitionEnd, { capture: true })
+      window.removeEventListener('animationstart', onAnimationStart, { capture: true })
+      window.removeEventListener('animationend', onAnimationEnd, { capture: true })
       unsubscribeSuppression()
       slotObserver.disconnect()
       nodesRef.current = null
+      hideElevated()
+      deactivateTopLayer(layerId)
       hideTopLayer(topLayer)
       cleanupRegistry()
       cleanupTopMirror()
@@ -498,7 +679,7 @@ function ElevatedInlineSurface({
       topHost.remove()
       setPortalTarget(null)
     }
-  }, [surface])
+  }, [surface, ownerModalId])
 
   useLayoutEffect(() => {
     const content = contentRef.current
@@ -525,7 +706,9 @@ function ElevatedInlineSurface({
     >
       {portalTarget &&
         createPortal(
-          <ProtectedPortalContext value={portalTarget.root}>{content}</ProtectedPortalContext>,
+          <ProtectedPortalContext value={portalTarget.root}>
+            <ProtectedHostModeContext value="elevated">{content}</ProtectedHostModeContext>
+          </ProtectedPortalContext>,
           portalTarget.frame,
         )}
     </div>

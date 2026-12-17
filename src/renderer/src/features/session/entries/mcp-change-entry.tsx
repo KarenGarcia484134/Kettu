@@ -10,7 +10,8 @@ import {
   Undo02Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
+import { Trans } from '@renderer/components/trans'
 import { restoreStands } from '@shared/mcp-switch'
 import type { McpSwitchTarget } from '@shared/mcp-switch'
 import type {
@@ -398,7 +399,7 @@ function AddLine({
           <Button
             variant="quiet"
             size="xs"
-            className="ks-settings-line__undo"
+            className="ks-settings-line__undo ks-settings-line__open"
             onClick={() => openServer(hostId, server.serverId)}
           >
             {t('mcpChange.open')}

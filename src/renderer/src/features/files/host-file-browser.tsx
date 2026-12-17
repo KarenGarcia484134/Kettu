@@ -1,7 +1,7 @@
 // Full-filesystem browser modal for any paired remote host (or the local host), powered by `fs.*` RPCs
 // and built-in streaming download / archive / upload transfers.
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import {
   ArrowReloadHorizontalIcon,
   ArrowUp01Icon,
@@ -20,7 +20,16 @@ import {
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import type { FileContent, HostFsEntry, HostFsRoot } from '@shared/files'
+import {
+  createHostFileBrowserState,
+  createHostFilePreviewState,
+  getHostFileSaveTarget,
+  hostFileBrowserReducer,
+  hostFilePreviewReducer,
+  isHostFilePreviewDirty,
+  shouldReloadHostBrowserDir,
+  type HostFsEntry,
+} from '@shared/files'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage, hostAt } from '@renderer/lib/host'
@@ -57,79 +66,124 @@ export function HostFileBrowserDialog({
   const canDownload = transferHostId !== null
   const canUpload = !isWeb && hostId !== null
 
-  const [sep, setSep] = useState<'/' | '\\'>('/')
-  const [roots, setRoots] = useState<HostFsRoot[]>([])
-  const [currentPath, setCurrentPath] = useState('')
-  const [pathDraft, setPathDraft] = useState('')
-  const [parentPath, setParentPath] = useState<string | null>(null)
-  const [entries, setEntries] = useState<HostFsEntry[]>([])
-  const [truncated, setTruncated] = useState(false)
+  const [browserState, dispatchBrowser] = useReducer(
+    hostFileBrowserReducer,
+    hostId,
+    createHostFileBrowserState,
+  )
+  const isSameHost = browserState.hostId === hostId
+  const browser = isSameHost ? browserState : createHostFileBrowserState(hostId, open)
+  const { sep, roots, currentPath, pathDraft, parentPath, entries, truncated, loading, error } =
+    browser
   const [showHidden, setShowHidden] = useState(false)
   const [filter, setFilter] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
 
-  const [selected, setSelected] = useState<HostFsEntry | null>(null)
-  const [preview, setPreview] = useState<FileContent | null>(null)
-  const [previewLoading, setPreviewLoading] = useState(false)
-  const [previewError, setPreviewError] = useState<string | null>(null)
-  const [draftText, setDraftText] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
+  const [previewState, dispatchPreview] = useReducer(
+    hostFilePreviewReducer,
+    hostId,
+    createHostFilePreviewState,
+  )
+  const {
+    selected,
+    preview,
+    loading: previewLoading,
+    error: previewError,
+    draftText,
+    saving,
+  } = previewState
+  const previewSeqRef = useRef(0)
+  const selectedPathRef = useRef<string | null>(null)
+  const dirSeqRef = useRef(0)
+  const openRef = useRef(open)
+  const hostIdRef = useRef(hostId)
+  const currentPathRef = useRef('')
+  const showHiddenRef = useRef(showHidden)
 
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
   const [renamingPath, setRenamingPath] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
 
+  useEffect(() => {
+    showHiddenRef.current = showHidden
+  }, [showHidden])
+
   const loadDir = useCallback(
     async (targetPath: string, includeHidden: boolean) => {
-      setLoading(true)
-      setError(null)
+      const seq = ++dirSeqRef.current
+      dispatchBrowser({ type: 'dirStart', hostId })
       try {
         const res = await hostAt(hostId, 'fs.listDir', {
           path: targetPath,
           includeHidden,
           limit: 2000,
         })
-        setCurrentPath(res.path)
-        setPathDraft(res.path)
-        setParentPath(res.parent)
-        setEntries(res.entries)
-        setTruncated(res.truncated)
+        if (dirSeqRef.current !== seq || hostIdRef.current !== hostId) return
+        currentPathRef.current = res.path
+        dispatchBrowser({
+          type: 'dirLoaded',
+          hostId,
+          path: res.path,
+          parent: res.parent,
+          entries: res.entries,
+          truncated: res.truncated,
+        })
       } catch (err) {
-        setError(errorMessage(err))
-      } finally {
-        setLoading(false)
+        if (dirSeqRef.current !== seq || hostIdRef.current !== hostId) return
+        dispatchBrowser({ type: 'fail', hostId, error: errorMessage(err) })
       }
     },
     [hostId],
   )
 
   useEffect(() => {
-    if (!open) return
+    openRef.current = open
+    hostIdRef.current = hostId
+    currentPathRef.current = ''
+    const previewSeq = ++previewSeqRef.current
+    selectedPathRef.current = null
+    dirSeqRef.current += 1
+    if (!open) {
+      void Promise.resolve().then(() => {
+        if (previewSeqRef.current !== previewSeq) return
+        dispatchBrowser({ type: 'reset', hostId, loading: false })
+        dispatchPreview({ type: 'clear', seq: previewSeq, hostId })
+        setFilter('')
+        setCreatingFolder(false)
+        setNewFolderName('')
+        setRenamingPath(null)
+        setRenameDraft('')
+      })
+      return
+    }
     let active = true
     void Promise.resolve()
       .then(async () => {
         if (!active) return
-        setError(null)
-        setSelected(null)
-        setPreview(null)
-        setDraftText(null)
+        dispatchBrowser({ type: 'reset', hostId, loading: true })
+        if (previewSeqRef.current === previewSeq) {
+          dispatchPreview({ type: 'clear', seq: previewSeq, hostId })
+        }
         setFilter('')
-        setLoading(true)
+        setCreatingFolder(false)
+        setNewFolderName('')
+        setRenamingPath(null)
+        setRenameDraft('')
         const res = await hostAt(hostId, 'fs.roots', undefined)
         if (!active) return
-        setSep(res.sep)
-        setRoots(res.roots)
-        await loadDir(res.home, showHidden)
+        dispatchBrowser({ type: 'rootsLoaded', hostId, sep: res.sep, roots: res.roots })
+        await loadDir(res.home, showHiddenRef.current)
       })
       .catch((err: unknown) => {
         if (!active) return
-        setError(errorMessage(err))
-        setLoading(false)
+        dispatchBrowser({ type: 'fail', hostId, error: errorMessage(err) })
       })
     return () => {
       active = false
+      previewSeqRef.current += 1
+      selectedPathRef.current = null
+      dirSeqRef.current += 1
+      currentPathRef.current = ''
     }
     // Load roots on open or host switch; showHidden toggles reload currentPath below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -137,50 +191,85 @@ export function HostFileBrowserDialog({
 
   const openFilePreview = useCallback(
     async (entry: HostFsEntry) => {
-      setSelected(entry)
-      setPreview(null)
-      setDraftText(null)
-      setPreviewError(null)
-      setPreviewLoading(true)
+      const seq = ++previewSeqRef.current
+      selectedPathRef.current = entry.path
+      dispatchPreview({ type: 'startRead', seq, hostId, entry })
       try {
         const content = await hostAt(hostId, 'fs.read', { path: entry.path })
-        setPreview(content)
-        if (content.kind === 'text') setDraftText(content.text)
+        if (previewSeqRef.current !== seq) return
+        dispatchPreview({ type: 'finishRead', seq, hostId, path: entry.path, content })
       } catch (err) {
-        setPreviewError(errorMessage(err))
-      } finally {
-        setPreviewLoading(false)
+        if (previewSeqRef.current !== seq) return
+        dispatchPreview({
+          type: 'failRead',
+          seq,
+          hostId,
+          path: entry.path,
+          error: errorMessage(err),
+        })
       }
     },
     [hostId],
   )
 
   const handleSaveText = async () => {
-    if (!selected || preview?.kind !== 'text' || draftText === null) return
-    setSaving(true)
+    const target = getHostFileSaveTarget(previewState, hostId)
+    if (!target || previewSeqRef.current !== target.seq) return
+    dispatchPreview({
+      type: 'startSave',
+      seq: target.seq,
+      hostId: target.hostId,
+      path: target.path,
+    })
     try {
-      const written = await hostAt(hostId, 'fs.write', {
-        path: selected.path,
-        text: draftText,
-        version: preview.version,
+      const written = await hostAt(target.hostId, 'fs.write', {
+        path: target.path,
+        text: target.text,
+        version: target.version,
       })
-      setPreview({ ...preview, text: draftText, version: written.version })
+      if (previewSeqRef.current === target.seq) {
+        dispatchPreview({
+          type: 'finishSave',
+          seq: target.seq,
+          hostId: target.hostId,
+          path: target.path,
+          savedText: target.text,
+          version: written.version,
+        })
+      }
       toast(t('hostBrowser.saved'))
     } catch (err) {
+      if (previewSeqRef.current === target.seq) {
+        dispatchPreview({
+          type: 'failSave',
+          seq: target.seq,
+          hostId: target.hostId,
+          path: target.path,
+        })
+      }
       toast(t('preview.saveFailed', { message: errorMessage(err) }))
-    } finally {
-      setSaving(false)
     }
   }
 
   const handleCreateFolder = async () => {
     const name = newFolderName.trim()
-    if (!name || !currentPath) return
+    const targetHostId = hostId
+    const targetDir = currentPathRef.current || currentPath
+    const targetSep = sep
+    if (!name || !targetDir) return
     try {
-      await hostAt(hostId, 'fs.mkdir', { path: joinHostPath(currentPath, name, sep) })
+      await hostAt(targetHostId, 'fs.mkdir', { path: joinHostPath(targetDir, name, targetSep) })
+      if (
+        !shouldReloadHostBrowserDir(
+          { open: openRef.current, hostId: hostIdRef.current, currentPath: currentPathRef.current },
+          { hostId: targetHostId, dir: targetDir },
+        )
+      ) {
+        return
+      }
       setCreatingFolder(false)
       setNewFolderName('')
-      await loadDir(currentPath, showHidden)
+      await loadDir(targetDir, showHiddenRef.current)
     } catch (err) {
       toast(errorMessage(err))
     }
@@ -189,17 +278,32 @@ export function HostFileBrowserDialog({
   const handleRenameSubmit = async (entry: HostFsEntry) => {
     const nextName = renameDraft.trim()
     setRenamingPath(null)
-    if (!nextName || nextName === entry.name || !currentPath) return
+    const targetHostId = hostId
+    const targetDir = currentPathRef.current || currentPath
+    const targetSep = sep
+    if (!nextName || nextName === entry.name || !targetDir) return
     try {
-      await hostAt(hostId, 'fs.rename', {
+      await hostAt(targetHostId, 'fs.rename', {
         from: entry.path,
-        to: joinHostPath(currentPath, nextName, sep),
+        to: joinHostPath(targetDir, nextName, targetSep),
       })
-      if (selected?.path === entry.path) {
-        setSelected(null)
-        setPreview(null)
+      if (hostIdRef.current === targetHostId && selectedPathRef.current === entry.path) {
+        selectedPathRef.current = null
+        dispatchPreview({
+          type: 'clearIfPath',
+          seq: ++previewSeqRef.current,
+          hostId: targetHostId,
+          path: entry.path,
+        })
       }
-      await loadDir(currentPath, showHidden)
+      if (
+        shouldReloadHostBrowserDir(
+          { open: openRef.current, hostId: hostIdRef.current, currentPath: currentPathRef.current },
+          { hostId: targetHostId, dir: targetDir },
+        )
+      ) {
+        await loadDir(targetDir, showHiddenRef.current)
+      }
     } catch (err) {
       toast(errorMessage(err))
     }
@@ -207,13 +311,27 @@ export function HostFileBrowserDialog({
 
   const handleDelete = async (entry: HostFsEntry) => {
     if (!window.confirm(t('hostBrowser.confirmDelete', { name: entry.name }))) return
+    const targetHostId = hostId
+    const targetDir = currentPathRef.current || currentPath
     try {
-      await hostAt(hostId, 'fs.delete', { paths: [entry.path] })
-      if (selected?.path === entry.path) {
-        setSelected(null)
-        setPreview(null)
+      await hostAt(targetHostId, 'fs.delete', { paths: [entry.path] })
+      if (hostIdRef.current === targetHostId && selectedPathRef.current === entry.path) {
+        selectedPathRef.current = null
+        dispatchPreview({
+          type: 'clearIfPath',
+          seq: ++previewSeqRef.current,
+          hostId: targetHostId,
+          path: entry.path,
+        })
       }
-      await loadDir(currentPath, showHidden)
+      if (
+        shouldReloadHostBrowserDir(
+          { open: openRef.current, hostId: hostIdRef.current, currentPath: currentPathRef.current },
+          { hostId: targetHostId, dir: targetDir },
+        )
+      ) {
+        await loadDir(targetDir, showHiddenRef.current)
+      }
     } catch (err) {
       toast(errorMessage(err))
     }
@@ -230,7 +348,7 @@ export function HostFileBrowserDialog({
     })
   }, [entries, filter])
 
-  const isDirty = preview?.kind === 'text' && draftText !== null && draftText !== preview.text
+  const isDirty = isHostFilePreviewDirty(previewState)
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -261,8 +379,11 @@ export function HostFileBrowserDialog({
             value={pathDraft}
             aria-label={t('hostBrowser.pathLabel')}
             className="h-8 min-w-48 flex-1 rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground outline-none focus:border-primary"
-            onChange={(event) => setPathDraft(event.target.value)}
+            onChange={(event) =>
+              dispatchBrowser({ type: 'setPathDraft', pathDraft: event.target.value })
+            }
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return
               if (event.key === 'Enter' && pathDraft.trim()) {
                 event.preventDefault()
                 void loadDir(pathDraft.trim(), showHidden)
@@ -319,9 +440,23 @@ export function HostFileBrowserDialog({
               type="button"
               className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 text-xs text-foreground transition-colors hover:bg-muted"
               onClick={() => {
-                if (!hostId) return
-                void uploadHostFiles(hostId, currentPath).then((res) => {
-                  if (res) void loadDir(currentPath, showHidden)
+                if (!hostId || !currentPath) return
+                const targetHostId = hostId
+                const targetDir = currentPathRef.current || currentPath
+                void uploadHostFiles(targetHostId, targetDir).then((res) => {
+                  if (
+                    res &&
+                    shouldReloadHostBrowserDir(
+                      {
+                        open: openRef.current,
+                        hostId: hostIdRef.current,
+                        currentPath: currentPathRef.current,
+                      },
+                      { hostId: targetHostId, dir: targetDir },
+                    )
+                  ) {
+                    void loadDir(targetDir, showHiddenRef.current)
+                  }
                 })
               }}
             >
@@ -341,7 +476,7 @@ export function HostFileBrowserDialog({
           )}
         </div>
 
-        {creatingFolder && (
+        {creatingFolder && isSameHost && (
           <div className="flex shrink-0 items-center gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5">
             <input
               type="text"
@@ -351,6 +486,7 @@ export function HostFileBrowserDialog({
               className="h-7 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-primary"
               onChange={(event) => setNewFolderName(event.target.value)}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return
                 if (event.key === 'Enter') {
                   event.preventDefault()
                   void handleCreateFolder()
@@ -460,6 +596,7 @@ export function HostFileBrowserDialog({
                             onChange={(event) => setRenameDraft(event.target.value)}
                             onBlur={() => void handleRenameSubmit(entry)}
                             onKeyDown={(event) => {
+                              if (event.nativeEvent.isComposing || event.keyCode === 229) return
                               if (event.key === 'Enter') {
                                 event.preventDefault()
                                 void handleRenameSubmit(entry)
@@ -649,7 +786,9 @@ export function HostFileBrowserDialog({
                       readOnly={!selected.writable || !preview.editable}
                       spellCheck={false}
                       className="h-full min-h-[260px] w-full resize-none bg-transparent font-mono text-xs leading-relaxed text-foreground outline-none"
-                      onChange={(event) => setDraftText(event.target.value)}
+                      onChange={(event) =>
+                        dispatchPreview({ type: 'editDraft', text: event.target.value })
+                      }
                     />
                   )}
                   {!previewLoading && !previewError && preview && preview.kind !== 'text' && (

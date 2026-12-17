@@ -29,6 +29,8 @@ export type SearchAction =
   | 'newSession'
   | 'newBot'
   | 'newWorkflow'
+  | 'manageRoles'
+  | 'newRole'
   | 'openProject'
   | 'openOverview'
   | 'openUsage'
@@ -36,6 +38,7 @@ export type SearchAction =
   | 'openArtifacts'
   | 'openRoutines'
   | 'openMarketplace'
+  | 'openRemoteDesktop'
   | 'openSettings'
   | 'showShortcuts'
   | 'toggleSidebar'
@@ -45,6 +48,8 @@ export const SEARCH_ACTIONS: readonly SearchAction[] = [
   'newSession',
   'newBot',
   'newWorkflow',
+  'manageRoles',
+  'newRole',
   'openProject',
   'openOverview',
   'openUsage',
@@ -52,6 +57,7 @@ export const SEARCH_ACTIONS: readonly SearchAction[] = [
   'openArtifacts',
   'openRoutines',
   'openMarketplace',
+  'openRemoteDesktop',
   'openSettings',
   'showShortcuts',
   'toggleSidebar',

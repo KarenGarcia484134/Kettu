@@ -120,6 +120,8 @@ export interface Thread {
   /** Path to the thread's rollout JSONL on disk, when reported by app-server. */
   path?: string | null
   model: string | null
+  /** Model provider key recorded with the thread (for example `'openai'` or `'kettu_<id>'`). */
+  modelProvider?: string | null
   reasoningEffort: ReasoningEffort | null
   /** Unix seconds. */
   createdAt: number
@@ -596,11 +598,17 @@ export interface ListMcpServerStatusResponse {
 export interface ConfigLayer {
   name?: { type?: string } | null
   disabledReason?: string | null
-  config?: { mcp_servers?: Record<string, JsonValue> | null } | null
+  config?: {
+    mcp_servers?: Record<string, JsonValue> | null
+    plugins?: Record<string, JsonValue> | null
+  } | null
 }
 
 export interface ConfigReadResponse {
-  config?: { mcp_servers?: Record<string, JsonValue> | null } | null
+  config?: {
+    mcp_servers?: Record<string, JsonValue> | null
+    plugins?: Record<string, JsonValue> | null
+  } | null
   layers?: ConfigLayer[] | null
 }
 

@@ -1,7 +1,7 @@
 // Unit tests for `pi-subagents` public RPC protocol parsing, node projection/collapsing,
 // local `.jsonl` resolution & security containment, fork prefix deduplication, and inspect mapping.
 
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -13,20 +13,25 @@ import {
   buildInspectRpcCommand,
   classifySubagentWidget,
   filterForkedSubagentEntries,
+  formatInspectFinalOutput,
+  isMachineSubagentTitle,
   mapInspectReplyToOutput,
   parseAsyncStatusSnapshot,
   parseInspectReply,
   parsePiSubagentSessionId,
   parseSubagentNotifyRuns,
+  parseSubagentToolDetails,
   PiSubagentRegistry,
   piSubagentSessionId,
   prepareSubagentBranchEntries,
   projectAsyncSnapshot,
   resolveSubagentSessionFile,
+  scanParentFileForSubagentMeta,
   SUBAGENT_ASYNC_PREFIX,
   SUBAGENT_ASYNC_WIDGET_KEY,
   SUBAGENT_INSPECT_PREFIX,
   SUBAGENT_INSPECT_WIDGET_KEY,
+  subagentTitleRepairPatch,
 } from './subagents'
 
 const tempDirs: string[] = []
@@ -467,6 +472,80 @@ describe('local .jsonl resolution, security containment, and fork prefix dedupli
     expect(listed.map((s) => s.sessionId)).toEqual([parentId])
   })
 
+  it('prioritizes nested child paths and never falls back to the outer task file when childId is set (#5742)', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-pi-nested-subagent-'))
+    tempDirs.push(root)
+    const sessionsDir = path.join(root, 'sessions')
+    const cwd = path.join(root, 'repo')
+    const cwdDir = path.join(sessionsDir, folderName(cwd))
+    await mkdir(cwdDir, { recursive: true })
+
+    const parentId = 'parent-nested-1'
+    const parentFile = path.join(cwdDir, `2026-12-14T09-00-00-000Z_${parentId}.jsonl`)
+    const parentBase = parentFile.slice(0, -'.jsonl'.length)
+    await writeFile(
+      parentFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: parentId, cwd })}\n`,
+    )
+
+    const outerFile = path.join(parentBase, 'outer', 'run-0', 'session.jsonl')
+    await mkdir(path.dirname(outerFile), { recursive: true })
+    await writeFile(
+      outerFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: 'outer-run', cwd, parentSession: parentFile })}\n`,
+    )
+
+    const innerFile = path.join(parentBase, 'outer', 'inner', 'run-0', 'session.jsonl')
+    await mkdir(path.dirname(innerFile), { recursive: true })
+    await writeFile(
+      innerFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: 'inner-run', cwd, parentSession: parentFile })}\n`,
+    )
+
+    const childOwnRunFile = path.join(parentBase, 'child-run-99', 'run-0', 'session.jsonl')
+    await mkdir(path.dirname(childOwnRunFile), { recursive: true })
+    await writeFile(
+      childOwnRunFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: 'child-own-run', cwd, parentSession: parentFile })}\n`,
+    )
+
+    const platform = process.platform as 'darwin' | 'linux' | 'win32'
+
+    // Both outer and nested child files exist: nested child resolves to its own file, not outer.
+    const nested = await resolveSubagentSessionFile({
+      parentFile,
+      trustedRoots: [sessionsDir],
+      platform,
+      asyncId: 'outer',
+      childId: 'inner',
+      segments: ['outer', 'inner'],
+    })
+    expect(nested?.realFile).toBe(await realpath(innerFile))
+
+    // Missing nested child file must return null rather than hijacking the outer task's file.
+    const missingChild = await resolveSubagentSessionFile({
+      parentFile,
+      trustedRoots: [sessionsDir],
+      platform,
+      asyncId: 'outer',
+      childId: 'other-missing',
+      segments: ['outer', 'other-missing'],
+    })
+    expect(missingChild).toBeNull()
+
+    // Child with its own run ID under parentBase resolves to childRunId, never outer.
+    const byChildRunId = await resolveSubagentSessionFile({
+      parentFile,
+      trustedRoots: [sessionsDir],
+      platform,
+      asyncId: 'outer',
+      childId: 'step-a',
+      childRunId: 'child-run-99',
+      segments: ['outer', 'step-a'],
+    })
+    expect(byChildRunId?.realFile).toBe(await realpath(childOwnRunFile))
+  })
+
   it('deduplicates inherited parent entries on fork subagents by shared entry ID and marker fallback', () => {
     const entries: PiEntry[] = [
       { type: 'model_change', id: 'm1', parentId: null },
@@ -519,6 +598,117 @@ describe('local .jsonl resolution, security containment, and fork prefix dedupli
     const byMarker = filterForkedSubagentEntries(entries, new Set(), true)
     expect(byMarker.skippedParentCount).toBe(3)
     expect(byMarker.entries.map((e) => e.id)).toEqual(['c_u1', 'c_a1'])
+  })
+
+  it('strips internal session_info entries from subagent branches without breaking parent chains (#5856)', () => {
+    const entries: PiEntry[] = [
+      { type: 'model_change', id: 'm1', parentId: null },
+      {
+        type: 'message',
+        id: 'p_u1',
+        parentId: 'm1',
+        message: { role: 'user', content: 'Parent prompt' },
+      },
+      {
+        type: 'session_info',
+        id: 'c_info',
+        parentId: 'p_u1',
+        name: 'subagent-delegate-7b945e68-ccd1-4fdb-ae0e-694966600001',
+      },
+      {
+        type: 'message',
+        id: 'c_u1',
+        parentId: 'c_info',
+        message: { role: 'user', content: 'Run check' },
+      },
+      {
+        type: 'message',
+        id: 'c_a1',
+        parentId: 'c_u1',
+        message: {
+          role: 'assistant',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4',
+          content: [{ type: 'text', text: 'Done.' }],
+        },
+      },
+      {
+        type: 'session_info',
+        id: 'c_info_2',
+        parentId: 'c_a1',
+        name: 'subagent-delegate-7b945e68-ccd1-4fdb-ae0e-694966600001',
+      },
+    ]
+
+    // Forked branch: parent prefix skipped, session_info stripped, branch chain intact via c_info_2 leaf.
+    const forked = prepareSubagentBranchEntries(entries, 'c_info_2', new Set(['m1', 'p_u1']), true)
+    expect(forked.skippedParentCount).toBe(2)
+    expect(forked.entries.map((e) => e.id)).toEqual(['c_u1', 'c_a1'])
+    expect(forked.model).toBe('anthropic/claude-sonnet-4')
+
+    // Standalone (fresh) subagent entries: session_info stripped even with empty parentEntryIds.
+    const freshEntries: PiEntry[] = [
+      {
+        type: 'session_info',
+        id: 'f_info',
+        parentId: null,
+        name: 'subagent-scout-1234abcd-5678-4abc-9def-0123456789ab',
+      },
+      {
+        type: 'message',
+        id: 'f_u1',
+        parentId: 'f_info',
+        message: { role: 'user', content: 'Inspect repo' },
+      },
+    ]
+    const fresh = prepareSubagentBranchEntries(freshEntries, 'f_u1', new Set(), false)
+    expect(fresh.skippedParentCount).toBe(0)
+    expect(fresh.entries.map((e) => e.id)).toEqual(['f_u1'])
+  })
+
+  it('ignores machine-generated subagent-<agent>-<uuid> titles and repairs leaked titles (#5856)', () => {
+    expect(isMachineSubagentTitle('subagent-delegate-7b945e68-ccd1-4fdb-ae0e-694966600001')).toBe(
+      true,
+    )
+    expect(isMachineSubagentTitle('subagent-code_reviewer.v2-01a2b3c4-9999-4000')).toBe(true)
+    expect(isMachineSubagentTitle('delegate')).toBe(false)
+    expect(isMachineSubagentTitle('subagent-review')).toBe(false)
+    expect(isMachineSubagentTitle(null)).toBe(false)
+
+    // Snapshot with machine-generated label falls back to clean agent name without duplicating description.
+    const snapshot = parseAsyncStatusSnapshot([
+      `${SUBAGENT_ASYNC_PREFIX}${JSON.stringify({
+        kind: 'pi-subagents.async-status-snapshot',
+        version: 1,
+        runs: [
+          {
+            id: 'run-clean-1',
+            kind: 'subagent',
+            label: 'subagent-delegate-7b945e68-ccd1-4fdb-ae0e-694966600001',
+            agent: 'delegate',
+            state: 'running',
+            children: [],
+          },
+        ],
+      })}`,
+    ])!
+    const projected = projectAsyncSnapshot('parent-1', snapshot)
+    expect(projected[0]!.title).toBe('delegate')
+    expect(projected[0]!.description).toBeNull()
+
+    // Repair helper replaces a previously leaked title and ignores clean titles.
+    const leaked = makeCtx()
+    const pollutedThread = applyPatches(leaked.thread, [
+      {
+        op: 'session.update',
+        changes: { title: 'subagent-delegate-7b945e68-ccd1-4fdb-ae0e-694966600001' },
+      },
+    ])
+    const repairOut = subagentTitleRepairPatch(makeCtx(pollutedThread).ctx(), 'delegate')
+    expect(repairOut.patches).toEqual([{ op: 'session.update', changes: { title: 'delegate' } }])
+
+    const cleanOut = subagentTitleRepairPatch(makeCtx().ctx(), 'delegate')
+    expect(cleanOut.patches).toEqual([])
   })
 })
 
@@ -602,5 +792,689 @@ describe('/subagents-inspect-rpc command validation and reply mapping', () => {
       severity: 'warning',
       description: "Async run 'run-expired01' artifacts are no longer available.",
     })
+  })
+
+  it('formats standalone JSON and workflow Return JSON in inspect finalOutput while preserving fallback and Markdown (#5856)', () => {
+    // 1. Standalone JSON object and array.
+    expect(formatInspectFinalOutput('{"ok":true,"count":2}')).toBe(
+      ['```json', '{', '  "ok": true,', '  "count": 2', '}', '```'].join('\n'),
+    )
+    expect(formatInspectFinalOutput('[{"key":"delegate"},{"key":"scout"}]')).toBe(
+      [
+        '```json',
+        '[',
+        '  {',
+        '    "key": "delegate"',
+        '  },',
+        '  {',
+        '    "key": "scout"',
+        '  }',
+        ']',
+        '```',
+      ].join('\n'),
+    )
+
+    // 2. Workflow summary with Return: <JSON> on same line.
+    const wfSimple =
+      'Workflow completed with 2 child run(s). Return: {"ok":true,"children":[{"key":"delegate"},{"key":"scout"}]}'
+    expect(formatInspectFinalOutput(wfSimple)).toBe(
+      [
+        'Workflow completed with 2 child run(s).',
+        '',
+        'Return:',
+        '',
+        '```json',
+        '{',
+        '  "ok": true,',
+        '  "children": [',
+        '    {',
+        '      "key": "delegate"',
+        '    },',
+        '    {',
+        '      "key": "scout"',
+        '    }',
+        '  ]',
+        '}',
+        '```',
+      ].join('\n'),
+    )
+
+    // 3. Workflow summary with multi-line Return JSON and trailing Emitted:/Trace: sections.
+    const wfWithTrailing = [
+      'Workflow completed with 2 child run(s).',
+      'Return: {',
+      '  "ok": true,',
+      '  "note": "contains } brace and Emitted: text"',
+      '}',
+      'Emitted: 2 event(s)',
+      'Trace: delegate -> scout',
+    ].join('\n')
+    expect(formatInspectFinalOutput(wfWithTrailing)).toBe(
+      [
+        'Workflow completed with 2 child run(s).',
+        '',
+        'Return:',
+        '',
+        '```json',
+        '{',
+        '  "ok": true,',
+        '  "note": "contains } brace and Emitted: text"',
+        '}',
+        '```',
+        '',
+        'Emitted: 2 event(s)',
+        'Trace: delegate -> scout',
+      ].join('\n'),
+    )
+
+    // 4. Malformed JSON falls back completely untouched.
+    const malformedStandalone = '{"ok": true, broken}'
+    expect(formatInspectFinalOutput(malformedStandalone)).toBe(malformedStandalone)
+
+    const malformedWorkflow = 'Workflow completed with 2 child run(s). Return: {"ok": true, broken}'
+    expect(formatInspectFinalOutput(malformedWorkflow)).toBe(malformedWorkflow)
+
+    const trailingCommaJson =
+      'Workflow completed with 2 child run(s). Return: {"ok": true}, {"extra": 2}'
+    expect(formatInspectFinalOutput(trailingCommaJson)).toBe(trailingCommaJson)
+
+    // 5. Ordinary Markdown, already-fenced JSON, and JSON scalars pass through untouched.
+    const markdown = '## Findings\n\n- No blockers found\n- See `src/cache.ts`'
+    expect(formatInspectFinalOutput(markdown)).toBe(markdown)
+
+    const alreadyFenced = [
+      'Workflow completed with 2 child run(s).',
+      '',
+      'Return:',
+      '',
+      '```json',
+      '{"ok": true}',
+      '```',
+    ].join('\n')
+    expect(formatInspectFinalOutput(alreadyFenced)).toBe(alreadyFenced)
+
+    expect(formatInspectFinalOutput('42')).toBe('42')
+    expect(formatInspectFinalOutput('"done"')).toBe('"done"')
+
+    // 6. End-to-end mapInspectReplyToOutput emits formatted finalOutput idempotently.
+    const wfReply = parseInspectReply([
+      `${SUBAGENT_INSPECT_PREFIX}${JSON.stringify({
+        kind: 'pi-subagents.inspect-reply',
+        version: 1,
+        requestId: 'req_wf_5856',
+        asyncId: 'wf-5856',
+        status: 'completed',
+        label: 'delegate, scout',
+        messages: [],
+        finalOutput: wfWithTrailing,
+      })}`,
+    ])!
+    const h1 = makeCtx()
+    const mapped1 = mapInspectReplyToOutput(h1.ctx(), 'sub-wf-5856', wfReply)
+    const t1 = applyPatches(h1.thread, mapped1.output.patches)
+    expect(t1.order).toEqual(['pi-inspect-final:sub-wf-5856'])
+    const entry = t1.byId['pi-inspect-final:sub-wf-5856']
+    expect(entry).toMatchObject({
+      kind: 'agent',
+      markdown: formatInspectFinalOutput(wfWithTrailing),
+    })
+
+    // Re-applying identical inspect reply produces zero patches.
+    const mapped2 = mapInspectReplyToOutput(makeCtx(t1).ctx(), 'sub-wf-5856', wfReply)
+    expect(mapped2.output.patches).toEqual([])
+  })
+
+  it('decodes object-shaped truncated metadata from inspect replies and emits a truncation notice (#6248)', () => {
+    const objTruncReply = parseInspectReply([
+      `${SUBAGENT_INSPECT_PREFIX}${JSON.stringify({
+        kind: 'pi-subagents.inspect-reply',
+        version: 1,
+        requestId: 'req_trunc_obj',
+        asyncId: 'wf-trunc-1',
+        status: 'completed',
+        messages: [{ role: 'assistant', kind: 'text', text: 'Partial log' }],
+        truncated: { task: false, messages: 12, finalOutput: true },
+      })}`,
+    ])!
+    expect(objTruncReply.truncated).toBe(true)
+    expect(objTruncReply.truncatedDetails).toEqual({ messages: 12, finalOutput: true })
+
+    const holder = makeCtx()
+    const mapped = mapInspectReplyToOutput(holder.ctx(), 'sub-trunc-1', objTruncReply)
+    const thread = applyPatches(holder.thread, mapped.output.patches)
+    const notice = thread.byId['pi-inspect-trunc:sub-trunc-1']
+    expect(notice).toMatchObject({
+      kind: 'notice',
+      severity: 'info',
+      title: 'Output truncated',
+    })
+    expect(notice?.kind === 'notice' ? notice.description : '').toContain('12 earlier messages')
+    expect(notice?.kind === 'notice' ? notice.description : '').toContain('final output truncated')
+
+    // All-false / zero truncated object must NOT emit a truncation notice.
+    const notTruncReply = parseInspectReply([
+      `${SUBAGENT_INSPECT_PREFIX}${JSON.stringify({
+        kind: 'pi-subagents.inspect-reply',
+        version: 1,
+        requestId: 'req_trunc_none',
+        asyncId: 'wf-trunc-2',
+        messages: [{ role: 'assistant', kind: 'text', text: 'Complete log' }],
+        truncated: { task: false, messages: 0, finalOutput: false },
+      })}`,
+    ])!
+    expect(notTruncReply.truncated).toBeUndefined()
+    const holder2 = makeCtx()
+    const mapped2 = mapInspectReplyToOutput(holder2.ctx(), 'sub-trunc-2', notTruncReply)
+    const thread2 = applyPatches(holder2.thread, mapped2.output.patches)
+    expect(thread2.byId['pi-inspect-trunc:sub-trunc-2']).toBeUndefined()
+
+    // Legacy boolean `truncated: true` stays supported.
+    const boolTruncReply = parseInspectReply([
+      `${SUBAGENT_INSPECT_PREFIX}${JSON.stringify({
+        kind: 'pi-subagents.inspect-reply',
+        version: 1,
+        requestId: 'req_trunc_bool',
+        asyncId: 'wf-trunc-3',
+        messages: [],
+        truncated: true,
+      })}`,
+    ])!
+    expect(boolTruncReply.truncated).toBe(true)
+  })
+})
+
+describe('parseSubagentToolDetails management filtering, foreground workflows, and SingleResult mapping (#6247)', () => {
+  it('filters out management/query/control actions and mode="management" while keeping resume', async () => {
+    // Read-only `action: "status"` on a finished child run must not spawn a ghost top-level node.
+    expect(
+      parseSubagentToolDetails(
+        { action: 'status', id: '641a2151-45ee-4bf0-a8a0-000000000001' },
+        {
+          mode: 'single',
+          runId: '641a2151-45ee-4bf0-a8a0-000000000001',
+          results: [],
+          lifecycleStatus: { state: 'complete', exitCode: 0 },
+        },
+        false,
+        'tc-status',
+        true,
+      ),
+    ).toEqual([])
+
+    // Defense-in-depth: `lifecycleStatus` without args (e.g. truncated replay) is still filtered.
+    expect(
+      parseSubagentToolDetails(
+        undefined,
+        {
+          mode: 'single',
+          runId: '641a2151-45ee-4bf0-a8a0-000000000001',
+          results: [],
+          lifecycleStatus: { state: 'complete' },
+        },
+        false,
+        'tc-status-no-args',
+        true,
+      ),
+    ).toEqual([])
+
+    // `mode: "management"` (e.g. `action: "append"`) and other management actions even with `async: false`.
+    expect(
+      parseSubagentToolDetails(
+        { action: 'append', id: 'chain-1', task: 'extra step' },
+        { mode: 'management', results: [], asyncId: 'chain-1', asyncDir: '/tmp/async' },
+        false,
+        'tc-append',
+        true,
+      ),
+    ).toEqual([])
+
+    for (const action of [
+      'list',
+      'doctor',
+      'guide',
+      'models',
+      'validate',
+      'stop',
+      'steer',
+      'interrupt',
+      'dismiss',
+      'debug.run',
+    ]) {
+      expect(
+        parseSubagentToolDetails(
+          { action, async: false, id: 'run-1' },
+          { mode: 'single', runId: 'run-1', results: [] },
+          false,
+          `tc-${action}`,
+          true,
+        ),
+      ).toEqual([])
+    }
+
+    // `action: "resume"` starts a real run and remains tracked.
+    const resumed = parseSubagentToolDetails(
+      { action: 'resume', id: 'wf-resumed', async: true },
+      { mode: 'workflow', runId: 'wf-resumed', asyncId: 'wf-resumed', results: [] },
+      false,
+      'tc-resume',
+      true,
+    )
+    expect(resumed).toHaveLength(1)
+    expect(resumed[0]).toMatchObject({ runId: 'wf-resumed', status: 'running', async: true })
+
+    // Offline transcript scan also ignores `action: "status"` results so ghosts are never rebuilt.
+    const root = await makeTempDir()
+    const parentFile = path.join(root, 'parent.jsonl')
+    await writeFile(
+      parentFile,
+      [
+        JSON.stringify({ type: 'session', version: 3, id: 'p1', cwd: root }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          message: {
+            role: 'assistant',
+            content: [
+              {
+                type: 'toolCall',
+                id: 'tc-stat-1',
+                name: 'subagent',
+                arguments: { action: 'status', id: 'child-1' },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'm2',
+          parentId: 'm1',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'tc-stat-1',
+            toolName: 'subagent',
+            isError: false,
+            details: {
+              mode: 'single',
+              runId: 'child-1',
+              results: [],
+              sessionFile: '/should/not/be/picked.jsonl',
+              lifecycleStatus: { state: 'complete' },
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+    )
+    const meta = await scanParentFileForSubagentMeta(parentFile, 'child-1')
+    expect(meta.sessionFile).toBeUndefined()
+  })
+
+  it('keeps foreground workflows rooted at parent det.runId with nested children across progress and completion', () => {
+    const registry = new PiSubagentRegistry('parent-wf')
+    const wfArgs = {
+      workflow: 'parallel',
+      async: false,
+      args: { tasks: [{ agent: 'worker' }, { agent: 'reviewer' }] },
+    }
+
+    // 1. Streaming progress update (`terminal = false`, empty `results[]`).
+    const progressRuns = parseSubagentToolDetails(
+      wfArgs,
+      {
+        mode: 'workflow',
+        runId: 'wf-fg-1',
+        results: [],
+        workflowChildren: {
+          workflowState: 'running',
+          children: [
+            { key: 'step-a', runId: 'c-1', agent: 'worker', state: 'running' },
+            { key: 'step-b', runId: 'c-2', agent: 'reviewer', state: 'queued' },
+          ],
+        },
+      },
+      false,
+      'tc-wf-1',
+      false,
+    )
+    expect(progressRuns).toHaveLength(1)
+    expect(progressRuns[0]).toMatchObject({ runId: 'wf-fg-1', status: 'running', async: false })
+    expect(progressRuns[0]!.childRuns).toHaveLength(2)
+
+    registry.applyToolRuns(progressRuns, false)
+    const wfId = piSubagentSessionId('parent-wf', ['wf-fg-1'])
+    const stepAId = piSubagentSessionId('parent-wf', ['wf-fg-1', 'step-a'])
+    const stepBId = piSubagentSessionId('parent-wf', ['wf-fg-1', 'step-b'])
+    expect(registry.get(wfId)?.isRunning).toBe(true)
+    expect(registry.get(stepAId)?.parentSessionId).toBe(wfId)
+    expect(registry.get(stepBId)?.parentSessionId).toBe(wfId)
+
+    // 2. Completion (`terminal = true`, populated `results[]`): parent settles & children stay nested.
+    const endRuns = parseSubagentToolDetails(
+      wfArgs,
+      {
+        mode: 'workflow',
+        runId: 'wf-fg-1',
+        results: [
+          {
+            index: 0,
+            agent: 'worker',
+            task: '[prompt redacted]',
+            exitCode: 0,
+            sessionFile: '/sessions/c-1.jsonl',
+          },
+          {
+            index: 1,
+            agent: 'reviewer',
+            task: '[prompt redacted]',
+            exitCode: 1,
+            errorMessage: 'Tests failed',
+            sessionFile: '/sessions/c-2.jsonl',
+          },
+        ],
+        workflowChildren: {
+          workflowState: 'failed',
+          children: [
+            { key: 'step-a', runId: 'c-1', agent: 'worker', state: 'completed' },
+            { key: 'step-b', runId: 'c-2', agent: 'reviewer', state: 'failed' },
+          ],
+        },
+      },
+      true,
+      'tc-wf-1',
+      true,
+    )
+    expect(endRuns).toHaveLength(1)
+    expect(endRuns[0]).toMatchObject({ runId: 'wf-fg-1', status: 'failed', async: false })
+    expect(endRuns[0]!.childRuns).toEqual([
+      {
+        runId: 'c-1',
+        workflowKey: 'step-a',
+        agent: 'worker',
+        status: 'complete',
+        sessionValue: '/sessions/c-1.jsonl',
+      },
+      {
+        runId: 'c-2',
+        workflowKey: 'step-b',
+        agent: 'reviewer',
+        status: 'failed',
+        sessionValue: '/sessions/c-2.jsonl',
+        error: 'Tests failed',
+      },
+    ])
+
+    const endDiffs = registry.applyToolRuns(endRuns, false)
+    // Only the 3 existing nodes (parent + 2 nested children); zero flattened top-level ghosts.
+    expect(registry.all()).toHaveLength(3)
+    expect(registry.get(wfId)?.isRunning).toBe(false)
+    expect(registry.get(stepAId)?.isRunning).toBe(false)
+    expect(registry.get(stepBId)?.isRunning).toBe(false)
+    expect(registry.get(stepAId)?.sessionFile).toBe('/sessions/c-1.jsonl')
+    expect(registry.get(stepBId)?.sessionFile).toBe('/sessions/c-2.jsonl')
+    expect(endDiffs.find((d) => d.sessionId === wfId)?.effect?.state).toMatchObject({
+      kind: 'idle',
+      stopReason: 'error',
+    })
+    expect(endDiffs.find((d) => d.sessionId === stepAId)?.effect?.state).toMatchObject({
+      kind: 'idle',
+      stopReason: 'end_turn',
+    })
+    expect(endDiffs.find((d) => d.sessionId === stepBId)?.effect?.state).toMatchObject({
+      kind: 'idle',
+      stopReason: 'error',
+    })
+  })
+
+  it('handles foreground SingleResult without async:false, aligns det.runId, decodes exitCode/detached/interrupted/stopped, and ignores [prompt redacted]', () => {
+    // 1. Synchronous single run without explicit `async: false` (e.g. `asyncByDefault: false` / `foregroundOnly: true`).
+    const syncSingle = parseSubagentToolDetails(
+      { agent: 'delegate', task: 'Verify token rotation', foregroundOnly: true },
+      {
+        mode: 'single',
+        runId: 'run-fg-single',
+        results: [
+          {
+            index: 0,
+            agent: 'delegate',
+            task: '[prompt redacted]',
+            exitCode: 0,
+            sessionFile: '/sessions/fg.jsonl',
+          },
+        ],
+      },
+      false,
+      'tc-fg-1',
+      true,
+    )
+    expect(syncSingle).toEqual([
+      {
+        runId: 'run-fg-single',
+        agent: 'delegate',
+        task: 'Verify token rotation',
+        status: 'complete',
+        sessionValue: '/sessions/fg.jsonl',
+        async: false,
+        childRuns: [],
+      },
+    ])
+
+    // 2. Foreground run that detaches mid-run stays running under `det.runId` and merges cleanly with async notify.
+    const detached = parseSubagentToolDetails(
+      { agent: 'scout', task: 'Deep repo scan' },
+      {
+        mode: 'single',
+        runId: 'run-detach-1',
+        results: [
+          { index: 0, agent: 'scout', task: '[prompt redacted]', exitCode: 0, detached: true },
+        ],
+      },
+      false,
+      'tc-detach-1',
+      true,
+    )
+    expect(detached[0]).toMatchObject({
+      runId: 'run-detach-1',
+      status: 'running',
+      async: true,
+      task: 'Deep repo scan',
+    })
+    const registry = new PiSubagentRegistry('parent-fg')
+    registry.applyToolRuns(detached, false)
+    const notifyDiffs = registry.applyNotify(
+      parseSubagentNotifyRuns({
+        runs: [{ runId: 'run-detach-1', agent: 'scout', status: 'completed', source: 'async' }],
+      }),
+    )
+    expect(registry.all()).toHaveLength(1)
+    expect(notifyDiffs).toHaveLength(1)
+    expect(notifyDiffs[0]!.transitionedToTerminal).toBe(true)
+
+    // 3. `interrupted: true` -> paused; `stopped: true` -> stopped.
+    const interrupted = parseSubagentToolDetails(
+      { agent: 'worker', task: 'Step 1' },
+      {
+        mode: 'single',
+        runId: 'run-int-1',
+        results: [{ index: 0, agent: 'worker', exitCode: 0, interrupted: true }],
+      },
+      false,
+      'tc-int-1',
+      true,
+    )
+    expect(interrupted[0]).toMatchObject({ runId: 'run-int-1', status: 'paused', async: false })
+
+    const stopped = parseSubagentToolDetails(
+      { agent: 'worker', task: 'Step 2' },
+      {
+        mode: 'single',
+        runId: 'run-stop-1',
+        results: [{ index: 0, agent: 'worker', exitCode: 0, stopped: true }],
+      },
+      false,
+      'tc-stop-1',
+      true,
+    )
+    expect(stopped[0]).toMatchObject({ runId: 'run-stop-1', status: 'stopped', async: false })
+
+    // 4. Multi-step partial failure derives per-step status from exitCode and restores per-step tasks.
+    const partial = parseSubagentToolDetails(
+      {
+        tasks: [
+          { agent: 'worker', task: 'Build package' },
+          { agent: 'reviewer', task: 'Run lint' },
+        ],
+      },
+      {
+        mode: 'parallel',
+        results: [
+          { index: 0, agent: 'worker', task: '[prompt redacted]', exitCode: 0 },
+          {
+            index: 1,
+            agent: 'reviewer',
+            task: '[prompt redacted]',
+            exitCode: 1,
+            errorMessage: 'ESLint error',
+          },
+        ],
+      },
+      true,
+      'tc-par-1',
+      true,
+    )
+    expect(partial).toHaveLength(2)
+    expect(partial[0]).toMatchObject({
+      agent: 'worker',
+      task: 'Build package',
+      status: 'complete',
+      async: false,
+    })
+    expect(partial[1]).toMatchObject({
+      agent: 'reviewer',
+      task: 'Run lint',
+      status: 'failed',
+      error: 'ESLint error',
+      async: false,
+    })
+  })
+})
+
+describe('PiSubagentRegistry async-only settle and dismissed snapshot reconciliation (#6248)', () => {
+  it('settles only async nodes when asyncOnly is set while preserving concurrent foreground runs', () => {
+    const parentId = 'parent-mix'
+    const registry = new PiSubagentRegistry(parentId)
+    const snap = parseAsyncStatusSnapshot([
+      `${SUBAGENT_ASYNC_PREFIX}${JSON.stringify({
+        kind: 'pi-subagents.async-status-snapshot',
+        version: 1,
+        omitted: { runs: 0, children: 0, byteLimitExceeded: false },
+        runs: [
+          {
+            id: 'async-1',
+            kind: 'subagent',
+            label: 'Async worker',
+            state: 'running',
+            children: [],
+          },
+        ],
+      })}`,
+    ])!
+    registry.applySnapshot(snap)
+    registry.applyToolRuns(
+      parseSubagentToolDetails(
+        { agent: 'delegate', task: 'Sync task', async: false },
+        { mode: 'single', runId: 'fg-1', results: [] },
+        false,
+        'tc-fg',
+        false,
+      ),
+      false,
+    )
+
+    const asyncId = piSubagentSessionId(parentId, ['async-1'])
+    const fgId = piSubagentSessionId(parentId, ['fg-1'])
+    expect(registry.get(asyncId)?.isRunning).toBe(true)
+    expect(registry.get(fgId)?.isRunning).toBe(true)
+
+    const diffs = registry.settleAllRunning('end_turn', { asyncOnly: true })
+    expect(diffs.map((d) => d.sessionId)).toEqual([asyncId])
+    expect(registry.get(asyncId)?.isRunning).toBe(false)
+    expect(registry.get(fgId)?.isRunning).toBe(true)
+
+    // Full settle (e.g. Pi process exit) still settles the remaining foreground run.
+    const exitDiffs = registry.settleAllRunning('cancelled')
+    expect(exitDiffs.map((d) => d.sessionId)).toEqual([fgId])
+    expect(registry.get(fgId)?.isRunning).toBe(false)
+  })
+
+  it('reconciles dismissed async runs missing from untruncated snapshots without touching truncated, tool-only, or foreground runs', () => {
+    const parentId = 'parent-dismiss'
+    const registry = new PiSubagentRegistry(parentId)
+
+    const makeSnap = (
+      runs: Array<{ id: string; label: string; state: string }>,
+      omitted = { runs: 0, children: 0, byteLimitExceeded: false },
+    ) =>
+      parseAsyncStatusSnapshot([
+        `${SUBAGENT_ASYNC_PREFIX}${JSON.stringify({
+          kind: 'pi-subagents.async-status-snapshot',
+          version: 1,
+          omitted,
+          runs: runs.map((r) => ({ ...r, kind: 'subagent', children: [] })),
+        })}`,
+      ])!
+
+    const snap1 = makeSnap([
+      { id: 'run-dismissed', label: 'Dismiss me', state: 'running' },
+      { id: 'run-active', label: 'Keep running', state: 'running' },
+    ])
+    expect(snap1.omitted).toEqual({ runs: 0, children: 0, byteLimitExceeded: false })
+    registry.applySnapshot(snap1)
+
+    // Add a brand-new async run seen only from tool result (not yet in any snapshot) + a foreground run.
+    registry.applyToolRuns(
+      [
+        { runId: 'run-fresh-tool', agent: 'scout', status: 'running', async: true, childRuns: [] },
+        { runId: 'run-fg', agent: 'delegate', status: 'running', async: false, childRuns: [] },
+      ],
+      false,
+    )
+
+    // Untruncated snapshot 2 drops `run-dismissed` while keeping `run-active`.
+    const res2 = registry.applySnapshot(
+      makeSnap([{ id: 'run-active', label: 'Keep running', state: 'running' }]),
+    )
+    expect(res2.hasActive).toBe(true)
+    const dismissedId = piSubagentSessionId(parentId, ['run-dismissed'])
+    const activeId = piSubagentSessionId(parentId, ['run-active'])
+    const freshId = piSubagentSessionId(parentId, ['run-fresh-tool'])
+    const fgId = piSubagentSessionId(parentId, ['run-fg'])
+
+    expect(res2.diffs).toHaveLength(1)
+    expect(res2.diffs[0]).toMatchObject({
+      sessionId: dismissedId,
+      transitionedToTerminal: true,
+      effect: {
+        kind: 'subagent',
+        sessionId: dismissedId,
+        state: { kind: 'idle', stopReason: 'end_turn' },
+      },
+    })
+    expect(registry.get(dismissedId)?.isRunning).toBe(false)
+    expect(registry.get(activeId)?.isRunning).toBe(true)
+    expect(registry.get(freshId)?.isRunning).toBe(true)
+    expect(registry.get(fgId)?.isRunning).toBe(true)
+
+    // Truncated snapshot (`omitted.runs > 0` or `byteLimitExceeded: true`) must NOT settle missing runs.
+    const res3 = registry.applySnapshot(
+      makeSnap([], { runs: 1, children: 0, byteLimitExceeded: false }),
+    )
+    expect(res3.diffs).toEqual([])
+    expect(registry.get(activeId)?.isRunning).toBe(true)
+
+    const res4 = registry.applySnapshot(
+      makeSnap([], { runs: 0, children: 0, byteLimitExceeded: true }),
+    )
+    expect(res4.diffs).toEqual([])
+    expect(registry.get(activeId)?.isRunning).toBe(true)
   })
 })

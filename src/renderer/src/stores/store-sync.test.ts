@@ -1,0 +1,4305 @@
+import { EditorState } from '@codemirror/state'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
+import type { FileContent } from '@shared/files'
+import type { FileDiff } from '@shared/git'
+import type { RoutineView } from '@shared/routines'
+import type {
+  AgentId,
+  Attachment,
+  ConfigOption,
+  HarnessId,
+  SessionSnapshot,
+  ThreadEntry,
+  ThreadState,
+  ToolEntry,
+} from '@shared/thread'
+
+const hostMock = vi.fn()
+const hostAtMock = vi.fn()
+const terminalsMock = vi.fn()
+const terminalsAtMock = vi.fn()
+const notifyTerminalMock = vi.fn()
+const attachmentHosts = new Map<string, string>()
+const terminalHosts = new Map<string, string>()
+
+vi.mock('@renderer/lib/host', () => ({
+  host: (method: string, params?: unknown) => hostMock(method, params),
+  hostAt: (hostId: string | null, method: string, params?: unknown) =>
+    hostAtMock(hostId, method, params),
+  terminals: (method: string, params?: unknown) => terminalsMock(method, params),
+  terminalsAt: (hostId: string | null, method: string, params?: unknown) =>
+    terminalsAtMock(hostId, method, params),
+  notifyTerminal: (method: string, params?: unknown) => notifyTerminalMock(method, params),
+  terminalHost: (id: string) => terminalHosts.get(id) ?? null,
+  errorCode: (error: unknown) =>
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : undefined,
+  errorMessage: (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  isWindowRevokedError: () => false,
+  sessionHost: () => null,
+  learnSessionHosts: () => {},
+  routineHost: () => null,
+  learnRoutineHost: () => true,
+  attachmentHost: (id: string) => attachmentHosts.get(id) ?? null,
+  learnAttachmentHost: (id: string, hostId: string | null) => {
+    if (hostId === null) attachmentHosts.delete(id)
+    else attachmentHosts.set(id, hostId)
+  },
+}))
+
+vi.mock('@renderer/lib/platform', () => ({
+  isMac: true,
+  isWindows: false,
+  isLinux: false,
+  isMod: () => false,
+  isWeb: false,
+  platform: 'darwin',
+  hostPlatform: () => 'darwin',
+  hasBand: false,
+  formatShortcut: (shortcut: string) => shortcut,
+}))
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (error: unknown) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+const flushMicrotasks = async (): Promise<void> => {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>()
+  return {
+    get length() {
+      return store.size
+    },
+    clear() {
+      store.clear()
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null
+    },
+    removeItem(key: string) {
+      store.delete(key)
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value)
+    },
+  }
+}
+
+function makeSnapshot(sessionId: string, seq: number, title = `msg-${seq}`): SessionSnapshot {
+  return {
+    session: {
+      id: sessionId,
+      agentId: 'claude-code',
+      projectPath: '/project',
+      acpSessionId: null,
+      status: 'ready',
+      title,
+      config: [],
+      commands: [],
+      usage: null,
+      error: null,
+      turnStartedAt: null,
+      turnStartUsed: null,
+      createdAt: 1,
+      updatedAt: seq,
+      parentId: null,
+      origin: 'user',
+      subagent: null,
+      routine: null,
+      queue: [],
+      queuePaused: false,
+      suggestion: null,
+    },
+    entries: [
+      {
+        kind: 'user',
+        id: `u-${seq}`,
+        content: [{ type: 'text', text: title }],
+        at: seq,
+      },
+    ],
+    seq,
+    older: null,
+    plan: null,
+  }
+}
+
+function makeTextContent(path: string, text: string, version: string): FileContent {
+  return {
+    kind: 'text',
+    path,
+    size: text.length,
+    text,
+    version,
+    editable: true,
+  }
+}
+
+function makeDiff(path: string, newText: string): FileDiff {
+  return {
+    path,
+    oldText: 'old\n',
+    newText,
+    binary: false,
+    tooLarge: false,
+  }
+}
+
+describe('renderer store async synchronization races', () => {
+  let setUnsavedMock: ReturnType<typeof vi.fn>
+  let kettuClient: 'desktop' | 'web'
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.resetModules()
+    hostMock.mockReset()
+    hostAtMock.mockReset()
+    terminalsMock.mockReset()
+    terminalsAtMock.mockReset()
+    notifyTerminalMock.mockReset()
+    attachmentHosts.clear()
+    terminalHosts.clear()
+    setUnsavedMock = vi.fn()
+    kettuClient = 'desktop'
+    vi.stubGlobal('localStorage', createMemoryStorage())
+    vi.stubGlobal('window', {
+      kettu: {
+        get client() {
+          return kettuClient
+        },
+        app: {
+          setUnsaved: setUnsavedMock,
+        },
+      },
+    })
+  })
+
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  describe('files store autosave close race (#5991)', () => {
+    it('awaits an in-flight autosave and keeps the buffer + prompts on failure instead of closing', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      const path = 'notes.txt'
+      const write = deferred<{ version: string; size: number }>()
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'files.read') return Promise.resolve(makeTextContent(path, 'v0', 'v0'))
+        if (method === 'files.write') return write.promise
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      viewMod.openFileTab(panel, { kind: 'file', id: path })
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      await flushMicrotasks()
+
+      const baseState = EditorState.create({ doc: 'v0' })
+      const editedState = EditorState.create({ doc: 'unsaved edit' })
+      filesMod.putBuffer(project, {
+        path,
+        version: 'v0',
+        base: baseState.doc,
+        state: editedState,
+        scroll: null,
+        jumped: 0,
+      })
+      filesMod.setDirty(project, path, true)
+
+      // Start an autosave whose host write remains pending.
+      const firstAutoSave = filesMod.autoSaveFile(project, path)
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.saving).toBe(true)
+
+      // Simulate tab close / Mod+W calling autoSaveFile while the first save is still in flight.
+      let closeSettled = false
+      let closedTab = false
+      const closeAttempt = filesMod.autoSaveFile(project, path).then((saved) => {
+        closeSettled = true
+        if (saved) {
+          closedTab = true
+          filesMod.closeFileTab(panel, project, path)
+        } else if (!filesMod.asksBeforeClose(panel, project, path)) {
+          closedTab = true
+          filesMod.closeFileTab(panel, project, path)
+        }
+        return saved
+      })
+
+      await flushMicrotasks()
+      // Must wait for the pending write rather than resolving true early and discarding the buffer.
+      expect(closeSettled).toBe(false)
+      expect(closedTab).toBe(false)
+      expect(filesMod.getBuffer(project, path)?.state.sliceDoc()).toBe('unsaved edit')
+
+      // Fail the in-flight write: close must keep the buffer and trigger the save-changes prompt.
+      write.reject(new Error('disk full'))
+      expect(await firstAutoSave).toBe(false)
+      expect(await closeAttempt).toBe(false)
+
+      expect(closedTab).toBe(false)
+      expect(filesMod.getBuffer(project, path)?.state.sliceDoc()).toBe('unsaved edit')
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.dirty).toBe(true)
+      expect(filesMod.useFilesStore.getState().pending).toEqual({
+        projectPath: project,
+        panel,
+        path,
+      })
+      expect(filesMod.unsavedFiles()).toEqual([{ projectPath: project, path }])
+    })
+
+    it('re-saves edits typed during an in-flight autosave before resolving true', async () => {
+      const filesMod = await import('./files')
+
+      const project = '/project'
+      const panel = 's1'
+      const path = 'draft.txt'
+      const write1 = deferred<{ version: string; size: number }>()
+      const write2 = deferred<{ version: string; size: number }>()
+      const writtenTexts: string[] = []
+
+      hostMock.mockImplementation((method: string, params?: { text?: string }) => {
+        if (method === 'files.read') return Promise.resolve(makeTextContent(path, 'v0', 'v0'))
+        if (method === 'files.write') {
+          writtenTexts.push(params?.text ?? '')
+          return writtenTexts.length === 1 ? write1.promise : write2.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      await flushMicrotasks()
+
+      const buffer = {
+        path,
+        version: 'v0',
+        base: EditorState.create({ doc: 'v0' }).doc,
+        state: EditorState.create({ doc: 'edit-1' }),
+        scroll: null,
+        jumped: 0,
+      }
+      filesMod.putBuffer(project, buffer)
+      filesMod.setDirty(project, path, true)
+
+      const firstSave = filesMod.autoSaveFile(project, path)
+      // Additional typing occurs while write1 is still pending.
+      buffer.state = EditorState.create({ doc: 'edit-2' })
+
+      let closeResolved = false
+      const closeSave = filesMod.autoSaveFile(project, path).then((ok) => {
+        closeResolved = true
+        return ok
+      })
+
+      // First write succeeds, but buffer still has edit-2 so autoSaveFile must run a second write.
+      write1.resolve({ version: 'v1', size: 6 })
+      await flushMicrotasks()
+      expect(writtenTexts).toEqual(['edit-1', 'edit-2'])
+      expect(closeResolved).toBe(false)
+
+      write2.resolve({ version: 'v2', size: 6 })
+      expect(await firstSave).toBe(true)
+      expect(await closeSave).toBe(true)
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.dirty).toBe(false)
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.content).toMatchObject({
+        kind: 'text',
+        text: 'edit-2',
+        version: 'v2',
+      })
+    })
+
+    it('returns false without writing when a dirty file has an unresolved disk conflict', async () => {
+      const filesMod = await import('./files')
+
+      const project = '/project'
+      const path = 'conflict.txt'
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'files.read') return Promise.resolve(makeTextContent(path, 'disk-v2', 'v2'))
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      await flushMicrotasks()
+
+      filesMod.putBuffer(project, {
+        path,
+        version: 'v0',
+        base: EditorState.create({ doc: 'v0' }).doc,
+        state: EditorState.create({ doc: 'local-edit' }),
+        scroll: null,
+        jumped: 0,
+      })
+      filesMod.setDirty(project, path, true)
+      filesMod.readAgain(project, path)
+      await flushMicrotasks()
+
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.changedOnDisk).toBe(true)
+      hostMock.mockClear()
+
+      expect(await filesMod.autoSaveFile(project, path)).toBe(false)
+      expect(hostMock).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('files store read generation guard (#5992)', () => {
+    it('discards an older file read that resolves after a save installs a newer version', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      const path = 'app.ts'
+      const initialRead = deferred<FileContent>()
+      const staleRead = deferred<FileContent>()
+      const refreshRead = deferred<FileContent>()
+      let readCall = 0
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'files.read') {
+          readCall++
+          if (readCall === 1) return initialRead.promise
+          if (readCall === 2) return staleRead.promise
+          return refreshRead.promise
+        }
+        if (method === 'files.write') {
+          return Promise.resolve({ version: 'v1', size: 11 })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      viewMod.openFileTab(panel, { kind: 'file', id: path })
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      initialRead.resolve(makeTextContent(path, 'const v = 0', 'v0'))
+      await flushMicrotasks()
+
+      filesMod.putBuffer(project, {
+        path,
+        version: 'v0',
+        base: EditorState.create({ doc: 'const v = 0' }).doc,
+        state: EditorState.create({ doc: 'const v = 1' }),
+        scroll: null,
+        jumped: 0,
+      })
+      filesMod.setDirty(project, path, true)
+
+      // Start a read before saving and keep its response pending.
+      filesMod.readAgain(project, path)
+      expect(readCall).toBe(2)
+
+      // Save succeeds and installs version v1.
+      expect(await filesMod.saveFile(project, path)).toBe(true)
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.content).toMatchObject({
+        kind: 'text',
+        text: 'const v = 1',
+        version: 'v1',
+      })
+
+      // Trigger a post-save refresh read and let it resolve first with v1.
+      filesMod.refreshFiles(project)
+      expect(readCall).toBe(3)
+      refreshRead.resolve(makeTextContent(path, 'const v = 1', 'v1'))
+      await flushMicrotasks()
+
+      // Resolve the older pre-save v0 read last: it must be discarded.
+      staleRead.resolve(makeTextContent(path, 'const v = 0', 'v0'))
+      await flushMicrotasks()
+
+      const openFile = filesMod.useFilesStore.getState().open[project]?.[0]
+      expect(openFile?.dirty).toBe(false)
+      expect(openFile?.content).toMatchObject({
+        kind: 'text',
+        text: 'const v = 1',
+        version: 'v1',
+      })
+    })
+
+    it('discards a stale read error after a newer save or close/reopen', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      const path = 'reopen.ts'
+      const read1 = deferred<FileContent>()
+      const read2 = deferred<FileContent>()
+      let calls = 0
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'files.read') {
+          calls++
+          return calls === 1 ? read1.promise : read2.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      viewMod.openFileTab(panel, { kind: 'file', id: path })
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      expect(calls).toBe(1)
+
+      // Close and reopen while read1 is still in flight.
+      filesMod.closeFileTab(panel, project, path)
+      viewMod.openFileTab(panel, { kind: 'file', id: path })
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      expect(calls).toBe(2)
+
+      read2.resolve(makeTextContent(path, 'fresh', 'v2'))
+      await flushMicrotasks()
+      read1.reject(new Error('transient read error'))
+      await flushMicrotasks()
+
+      const openFile = filesMod.useFilesStore.getState().open[project]?.[0]
+      expect(openFile?.error).toBeNull()
+      expect(openFile?.content).toMatchObject({ kind: 'text', text: 'fresh', version: 'v2' })
+    })
+  })
+
+  describe('files store working-tree diff generation guard (#6016)', () => {
+    it('discards an older working-tree diff read and stale errors once a newer read starts', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      const target = {
+        path: 'src/index.ts',
+        oldPath: null,
+        ref: null,
+        projectFile: 'src/index.ts',
+      }
+      const key = filesMod.diffKey(project, filesMod.diffId(target))
+      const diff1 = deferred<FileDiff>()
+      const diff2 = deferred<FileDiff>()
+      const diff3 = deferred<FileDiff>()
+      let calls = 0
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'git.fileDiff') {
+          calls++
+          if (calls === 1) return diff1.promise
+          if (calls === 2) return diff2.promise
+          return diff3.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      viewMod.openDoc(panel, {
+        kind: 'diff',
+        id: filesMod.diffId(target),
+        ...target,
+      })
+      filesMod.showOpenDiff(project, target)
+      expect(calls).toBe(1)
+
+      // Trigger a second overlapping working-tree diff read via refreshFiles.
+      filesMod.refreshFiles(project)
+      expect(calls).toBe(2)
+
+      // Newer diff resolves first, older diff resolves last.
+      const newer = makeDiff(target.path, '@@ -1 +1 @@\n-old\n+new-v2\n')
+      const older = makeDiff(target.path, '@@ -1 +1 @@\n-old\n+old-v1\n')
+      diff2.resolve(newer)
+      await flushMicrotasks()
+      expect(filesMod.useFilesStore.getState().diffs[key]).toEqual({ result: newer, error: null })
+
+      diff1.resolve(older)
+      await flushMicrotasks()
+      expect(filesMod.useFilesStore.getState().diffs[key]).toEqual({ result: newer, error: null })
+
+      // Start a third read whose failure arrives after a fourth newer read already succeeded.
+      const diff4 = deferred<FileDiff>()
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'git.fileDiff') {
+          calls++
+          if (calls === 3) return diff3.promise
+          return diff4.promise
+        }
+        return Promise.resolve(undefined)
+      })
+      filesMod.showOpenDiff(project, target)
+      expect(calls).toBe(3)
+      filesMod.refreshFiles(project)
+      expect(calls).toBe(4)
+
+      const newest = makeDiff(target.path, '@@ -1 +1 @@\n-old\n+new-v3\n')
+      diff4.resolve(newest)
+      await flushMicrotasks()
+      diff3.reject(new Error('stale diff failure'))
+      await flushMicrotasks()
+      expect(filesMod.useFilesStore.getState().diffs[key]).toEqual({ result: newest, error: null })
+
+      // Close the diff tab while a fifth read is pending; its late failure must not resurrect it.
+      const diff5 = deferred<FileDiff>()
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'git.fileDiff') {
+          calls++
+          return diff5.promise
+        }
+        return Promise.resolve(undefined)
+      })
+      filesMod.showOpenDiff(project, target)
+      expect(calls).toBe(5)
+      filesMod.closeFileDoc(panel, project, {
+        kind: 'diff',
+        id: filesMod.diffId(target),
+        ...target,
+        preview: false,
+      })
+      expect(filesMod.useFilesStore.getState().diffs[key]).toBeUndefined()
+
+      diff5.reject(new Error('closed diff failure'))
+      await flushMicrotasks()
+      expect(filesMod.useFilesStore.getState().diffs[key]).toBeUndefined()
+    })
+  })
+
+  describe('composer cancel-restore attachment reconciliation (#5993)', () => {
+    it('inserts only clones whose pending placeholder remains and releases removed clones', async () => {
+      const attachmentsMod = await import('@renderer/features/session/composer/attachments')
+      const draftsMod = await import('@renderer/features/session/composer/drafts')
+      const storeMod = await import('./attachments')
+
+      const draft = 'session-cancel-1'
+      const readA = deferred<{ mimeType: string; bytes: ArrayBuffer }>()
+      const readB = deferred<{ mimeType: string; bytes: ArrayBuffer }>()
+      const removedIds: string[] = []
+
+      const makeAttachment = (id: string, name: string): Attachment => ({
+        id,
+        type: 'text',
+        name,
+        mimeType: 'text/plain',
+        size: 12,
+        thumb: null,
+        uri: null,
+        sent: 'inline',
+        blob: null,
+      })
+
+      const sourceA = {
+        attachment: makeAttachment('orig-a', 'first.txt'),
+        pixels: null,
+        scaled: null,
+      }
+      const sourceB = {
+        attachment: makeAttachment('orig-b', 'second.txt'),
+        pixels: null,
+        scaled: null,
+      }
+
+      hostMock.mockImplementation((method: string, params?: Record<string, unknown>) => {
+        if (method === 'attachments.read') {
+          return params?.id === 'orig-a' ? readA.promise : readB.promise
+        }
+        if (method === 'attachments.add') {
+          const source = params?.source as { name: string }
+          const id = source.name === 'first.txt' ? 'clone-a' : 'clone-b'
+          return Promise.resolve(makeAttachment(id, source.name))
+        }
+        if (method === 'attachments.remove') {
+          removedIds.push(String(params?.id))
+          return Promise.resolve(undefined)
+        }
+        if (method === 'attachments.held') {
+          return Promise.resolve([])
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Activate global draft persistence subscription just like production boot.
+      await attachmentsMod.restoreDraftAttachments()
+
+      const clone = attachmentsMod.cloneSentAttachmentsForRestore(
+        draft,
+        [sourceA, sourceB],
+        null,
+        '/project',
+      )
+      const onSkipped = vi.fn()
+      attachmentsMod.attachClonedRestoreToDraft(draft, [sourceA, sourceB], clone, onSkipped)
+
+      const placeholders = storeMod.draftAttachments(draft)
+      expect(placeholders).toHaveLength(2)
+      expect(placeholders.map((item) => item.name)).toEqual(['first.txt', 'second.txt'])
+      expect(placeholders.every((item) => item.status === 'adding')).toBe(true)
+
+      // Remove the first pending placeholder before cloning finishes.
+      attachmentsMod.removeAttachment(draft, placeholders[0]!.key)
+      expect(storeMod.draftAttachments(draft).map((item) => item.name)).toEqual(['second.txt'])
+
+      // Resolve cloning for both attachments.
+      readA.resolve({ mimeType: 'text/plain', bytes: new TextEncoder().encode('AAA').buffer })
+      readB.resolve({ mimeType: 'text/plain', bytes: new TextEncoder().encode('BBB').buffer })
+      await clone.promise
+      await flushMicrotasks()
+
+      // Only the kept attachment is restored in memory and persisted to draft storage.
+      const finalItems = storeMod.draftAttachments(draft)
+      expect(finalItems).toHaveLength(1)
+      expect(finalItems[0]?.status).toBe('ready')
+      expect(finalItems[0]?.name).toBe('second.txt')
+      expect(finalItems[0]?.attachment?.id).toBe('clone-b')
+      expect(draftsMod.readDraftAttachments(draft).map((item) => item.attachment.id)).toEqual([
+        'clone-b',
+      ])
+
+      // Unused clone for the removed placeholder is explicitly released; kept clone is not.
+      expect(removedIds).toEqual(['clone-a'])
+      expect(onSkipped).not.toHaveBeenCalled()
+    })
+
+    it('reports skipped count only for remaining failed placeholders and releases all when all removed', async () => {
+      const attachmentsMod = await import('@renderer/features/session/composer/attachments')
+      const storeMod = await import('./attachments')
+
+      const removedIds: string[] = []
+      const makeAttachment = (id: string, name: string): Attachment => ({
+        id,
+        type: 'text',
+        name,
+        mimeType: 'text/plain',
+        size: 8,
+        thumb: null,
+        uri: null,
+        sent: 'inline',
+        blob: null,
+      })
+
+      hostMock.mockImplementation((method: string, params?: Record<string, unknown>) => {
+        if (method === 'attachments.remove') {
+          removedIds.push(String(params?.id))
+          return Promise.resolve(undefined)
+        }
+        return Promise.resolve(undefined)
+      })
+
+      const sourceA = {
+        attachment: makeAttachment('orig-1', 'one.txt'),
+        pixels: null,
+        scaled: null,
+      }
+      const sourceB = {
+        attachment: makeAttachment('orig-2', 'two.txt'),
+        pixels: null,
+        scaled: null,
+      }
+      const sourceC = {
+        attachment: makeAttachment('orig-3', 'three.txt'),
+        pixels: null,
+        scaled: null,
+      }
+      const cloneA = {
+        attachment: makeAttachment('clone-1', 'one.txt'),
+        pixels: null,
+        scaled: null,
+      }
+      const cloneC = {
+        attachment: makeAttachment('clone-3', 'three.txt'),
+        pixels: null,
+        scaled: null,
+      }
+
+      const d1 =
+        deferred<
+          import('@renderer/features/session/composer/attachments').ClonedAttachmentsResult
+        >()
+      const onSkipped = vi.fn()
+      attachmentsMod.attachClonedRestoreToDraft(
+        'session-partial',
+        [sourceA, sourceB, sourceC],
+        { settled: () => null, promise: d1.promise },
+        onSkipped,
+      )
+      const [p1, , p3] = storeMod.draftAttachments('session-partial')
+      // User removes p1; p2 remains and fails to clone; p3 remains and succeeds.
+      attachmentsMod.removeAttachment('session-partial', p1!.key)
+
+      d1.resolve({ restored: [cloneA, cloneC], byIndex: [cloneA, null, cloneC], skipped: 1 })
+      await flushMicrotasks()
+
+      const finalItems = storeMod.draftAttachments('session-partial')
+      expect(finalItems).toHaveLength(1)
+      expect(finalItems[0]?.key).toBe(p3!.key)
+      expect(finalItems[0]?.attachment?.id).toBe('clone-3')
+      expect(removedIds).toEqual(['clone-1'])
+      expect(onSkipped).toHaveBeenCalledWith(1)
+
+      // Second draft: user removes all pending placeholders -> all clones released, no skip toast.
+      removedIds.length = 0
+      const cloneD = {
+        attachment: makeAttachment('clone-4', 'one.txt'),
+        pixels: null,
+        scaled: null,
+      }
+      const cloneE = {
+        attachment: makeAttachment('clone-5', 'three.txt'),
+        pixels: null,
+        scaled: null,
+      }
+      const d2 =
+        deferred<
+          import('@renderer/features/session/composer/attachments').ClonedAttachmentsResult
+        >()
+      const onSkippedAllRemoved = vi.fn()
+      attachmentsMod.attachClonedRestoreToDraft(
+        'session-cleared',
+        [sourceA, sourceC],
+        { settled: () => null, promise: d2.promise },
+        onSkippedAllRemoved,
+      )
+      for (const item of storeMod.draftAttachments('session-cleared')) {
+        attachmentsMod.removeAttachment('session-cleared', item.key)
+      }
+      d2.resolve({ restored: [cloneD, cloneE], byIndex: [cloneD, cloneE], skipped: 0 })
+      await flushMicrotasks()
+
+      expect(storeMod.draftAttachments('session-cleared')).toEqual([])
+      expect(removedIds).toEqual(['clone-4', 'clone-5'])
+      expect(onSkippedAllRemoved).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('threads store eviction snapshot race (#5994)', () => {
+    it('discards a late snapshot for an evicted unwatched replica and fetches fresh history on reentry', async () => {
+      kettuClient = 'web'
+      const threadsMod = await import('./threads')
+
+      const openA1 = deferred<SessionSnapshot>()
+      const openA2 = deferred<SessionSnapshot>()
+      let openACalls = 0
+      const unwatched: string[] = []
+
+      hostMock.mockImplementation((method: string, params?: { sessionId?: string }) => {
+        const id = params?.sessionId ?? ''
+        if (method === 'sessions.unwatch') {
+          unwatched.push(id)
+          return Promise.resolve(undefined)
+        }
+        if (method === 'sessions.watch') {
+          return Promise.resolve(undefined)
+        }
+        if (method === 'sessions.open') {
+          if (id === 'A') {
+            openACalls++
+            return openACalls === 1 ? openA1.promise : openA2.promise
+          }
+          return Promise.resolve(makeSnapshot(id, 1))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Open session A and leave its initial snapshot pending.
+      threadsMod.keepWatched(['A'])
+      void threadsMod.focusSession('A')
+      expect(openACalls).toBe(1)
+      expect(threadsMod.useThreadsStore.getState().replicas['A']?.status).toBe('loading')
+
+      // Switch through B and C so web's KEEP_WATCHED_WEB=1 evicts and unwatches A.
+      threadsMod.keepWatched(['B'])
+      void threadsMod.focusSession('B')
+      threadsMod.keepWatched(['C'])
+      void threadsMod.focusSession('C')
+      await flushMicrotasks()
+
+      expect(unwatched).toContain('A')
+      expect(threadsMod.useThreadsStore.getState().replicas['A']).toBeUndefined()
+
+      // Resolve A's original seq 1 snapshot late: must NOT resurrect A in ready state.
+      openA1.resolve(makeSnapshot('A', 1, 'stale-v1'))
+      await flushMicrotasks()
+      expect(threadsMod.useThreadsStore.getState().replicas['A']).toBeUndefined()
+
+      // Re-enter A after host advanced to seq 2: must issue a fresh snapshot open and load seq 2.
+      threadsMod.keepWatched(['A'])
+      const reentry = threadsMod.focusSession('A')
+      expect(openACalls).toBe(2)
+
+      openA2.resolve(makeSnapshot('A', 2, 'fresh-v2'))
+      await reentry
+      await flushMicrotasks()
+
+      const replica = threadsMod.useThreadsStore.getState().replicas['A']
+      expect(replica?.status).toBe('ready')
+      expect(replica?.seq).toBe(2)
+      expect(replica?.state?.session.title).toBe('fresh-v2')
+    })
+
+    it('discards a pre-eviction snapshot even when the session is refocused before it settles', async () => {
+      kettuClient = 'web'
+      const threadsMod = await import('./threads')
+
+      const openA1 = deferred<SessionSnapshot>()
+      const openA2 = deferred<SessionSnapshot>()
+      let openACalls = 0
+
+      hostMock.mockImplementation((method: string, params?: { sessionId?: string }) => {
+        const id = params?.sessionId ?? ''
+        if (method === 'sessions.open') {
+          if (id === 'A') {
+            openACalls++
+            return openACalls === 1 ? openA1.promise : openA2.promise
+          }
+          return Promise.resolve(makeSnapshot(id, 1))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      threadsMod.keepWatched(['A'])
+      void threadsMod.focusSession('A')
+      threadsMod.keepWatched(['B'])
+      void threadsMod.focusSession('B')
+      threadsMod.keepWatched(['C'])
+      void threadsMod.focusSession('C')
+      await flushMicrotasks()
+      expect(threadsMod.useThreadsStore.getState().replicas['A']).toBeUndefined()
+
+      // Immediately return to A while openA1 is STILL pending: must start openA2.
+      threadsMod.keepWatched(['A'])
+      const reentry = threadsMod.focusSession('A')
+      expect(openACalls).toBe(2)
+
+      // Resolving openA2 first then openA1 last must keep seq 2.
+      openA2.resolve(makeSnapshot('A', 2, 'fresh-v2'))
+      await reentry
+      openA1.resolve(makeSnapshot('A', 1, 'stale-v1'))
+      await flushMicrotasks()
+
+      expect(threadsMod.useThreadsStore.getState().replicas['A']?.seq).toBe(2)
+      expect(threadsMod.useThreadsStore.getState().replicas['A']?.state?.session.title).toBe(
+        'fresh-v2',
+      )
+
+      // A late rejection from an evicted session's snapshot must not resurrect an error replica.
+      const openD1 = deferred<SessionSnapshot>()
+      hostMock.mockImplementation((method: string, params?: { sessionId?: string }) => {
+        const id = params?.sessionId ?? ''
+        if (method === 'sessions.open') {
+          return id === 'D' ? openD1.promise : Promise.resolve(makeSnapshot(id, 1))
+        }
+        return Promise.resolve(undefined)
+      })
+      threadsMod.keepWatched(['D'])
+      void threadsMod.focusSession('D')
+      threadsMod.keepWatched(['E'])
+      void threadsMod.focusSession('E')
+      threadsMod.keepWatched(['F'])
+      void threadsMod.focusSession('F')
+      await flushMicrotasks()
+      expect(threadsMod.useThreadsStore.getState().replicas['D']).toBeUndefined()
+
+      openD1.reject(new Error('late snapshot error'))
+      await flushMicrotasks()
+      expect(threadsMod.useThreadsStore.getState().replicas['D']).toBeUndefined()
+    })
+
+    it('discards late snapshot resolutions and rejections after forgetSession', async () => {
+      const threadsMod = await import('./threads')
+
+      const openResolve = deferred<SessionSnapshot>()
+      const openReject = deferred<SessionSnapshot>()
+
+      hostMock.mockImplementation((method: string, params?: { sessionId?: string }) => {
+        if (method === 'sessions.open') {
+          return params?.sessionId === 'S-ok' ? openResolve.promise : openReject.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      void threadsMod.focusSession('S-ok')
+      void threadsMod.focusSession('S-err')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-ok']?.status).toBe('loading')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-err']?.status).toBe('loading')
+
+      threadsMod.forgetSession('S-ok')
+      threadsMod.forgetSession('S-err')
+
+      openResolve.resolve(makeSnapshot('S-ok', 1))
+      openReject.reject(new Error('session deleted'))
+      await flushMicrotasks()
+
+      expect(threadsMod.useThreadsStore.getState().replicas['S-ok']).toBeUndefined()
+      expect(threadsMod.useThreadsStore.getState().replicas['S-err']).toBeUndefined()
+    })
+
+    it('keeps visible non-layout live viewers frame-eligible while throttling background replicas', async () => {
+      const rafQueue: FrameRequestCallback[] = []
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        rafQueue.push(cb)
+        return rafQueue.length
+      })
+      vi.stubGlobal('cancelAnimationFrame', () => {})
+
+      const threadsMod = await import('./threads')
+      hostMock.mockImplementation((method: string, params?: { sessionId?: string }) => {
+        if (method === 'sessions.open')
+          return Promise.resolve(makeSnapshot(params?.sessionId ?? '', 1))
+        return Promise.resolve(undefined)
+      })
+
+      threadsMod.keepWatched(['main'])
+      await threadsMod.focusSession('main')
+      await threadsMod.focusSession('live')
+      await threadsMod.focusSession('bg')
+
+      const releaseLive = threadsMod.registerLiveViewer('live')
+      const makeAgentPatch = (sessionId: string, seq: number, text: string) => ({
+        sessionId,
+        seq,
+        patches: [
+          {
+            op: 'entry.add' as const,
+            entry: {
+              kind: 'agent' as const,
+              id: `a-${seq}`,
+              markdown: text,
+              attachments: [],
+              streaming: true,
+              at: seq,
+            },
+          },
+        ],
+      })
+
+      threadsMod.receiveBatch(makeAgentPatch('main', 2, 'main-stream'))
+      threadsMod.receiveBatch(makeAgentPatch('live', 2, 'live-stream'))
+      threadsMod.receiveBatch(makeAgentPatch('bg', 2, 'bg-stream'))
+
+      // Run one animation frame: main (pinned) and live (viewer) flush immediately; bg waits for timer.
+      const pendingFrames = rafQueue.splice(0, rafQueue.length)
+      for (const cb of pendingFrames) cb(16)
+
+      expect(threadsMod.useThreadsStore.getState().replicas['main']?.seq).toBe(2)
+      expect(threadsMod.useThreadsStore.getState().replicas['live']?.seq).toBe(2)
+      expect(threadsMod.useThreadsStore.getState().replicas['bg']?.seq).toBe(1)
+
+      // Background timer flushes the hidden background session.
+      vi.advanceTimersByTime(threadsMod.BACKGROUND_FLUSH_MS)
+      expect(threadsMod.useThreadsStore.getState().replicas['bg']?.seq).toBe(2)
+
+      // Once the non-layout viewer unmounts, it drops back to the background timer.
+      releaseLive()
+      threadsMod.receiveBatch(makeAgentPatch('main', 3, 'main-2'))
+      threadsMod.receiveBatch(makeAgentPatch('live', 3, 'live-2'))
+      const nextFrames = rafQueue.splice(0, rafQueue.length)
+      for (const cb of nextFrames) cb(32)
+
+      expect(threadsMod.useThreadsStore.getState().replicas['main']?.seq).toBe(3)
+      expect(threadsMod.useThreadsStore.getState().replicas['live']?.seq).toBe(2)
+
+      vi.advanceTimersByTime(threadsMod.BACKGROUND_FLUSH_MS)
+      expect(threadsMod.useThreadsStore.getState().replicas['live']?.seq).toBe(3)
+    })
+  })
+
+  describe('SessionIndex incremental parity and cache isolation', () => {
+    const REMOTE_HOST_A = '0123456789abcdef0123456789abcdef'
+    const REMOTE_HOST_B = 'fedcba9876543210fedcba9876543210'
+
+    function mulberry32(seed: number): () => number {
+      let a = seed >>> 0
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0
+        let t = Math.imul(a ^ (a >>> 15), 1 | a)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+    }
+
+    function makeSummary(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
+      return {
+        id,
+        agentId: 'claude-code',
+        projectPath: '/proj-a',
+        scratch: false,
+        title: `Session ${id}`,
+        status: 'ready',
+        attention: 'none',
+        permissionCount: 0,
+        createdAt: 100,
+        updatedAt: 100,
+        parentId: null,
+        origin: 'user',
+        routine: null,
+        description: null,
+        missing: false,
+        branch: null,
+        pr: null,
+        cache: null,
+        model: null,
+        pinnedAt: null,
+        archivedAt: null,
+        acpSessionId: null,
+        ...overrides,
+      }
+    }
+
+    it('re-evaluates root activity and overview membership when unarchiving a middle child in R -> P -> C', async () => {
+      const sessionsMod = await import('./sessions')
+      const store = sessionsMod.useSessionsStore.getState()
+
+      const root = makeSummary('R', { status: 'ready', attention: 'none', updatedAt: 10 })
+      const parent = makeSummary('P', {
+        parentId: 'R',
+        archivedAt: 50,
+        status: 'ready',
+        attention: 'none',
+        updatedAt: 20,
+      })
+      const grandchild = makeSummary('C', {
+        parentId: 'P',
+        archivedAt: null,
+        status: 'running',
+        attention: 'unread',
+        updatedAt: 30,
+      })
+
+      store.upsertMany([root, parent, grandchild])
+      const before = sessionsMod.useSessionsStore.getState().byId
+      // Prime the index on the initial state.
+      expect(sessionsMod.activeActivityTree(before).map((n) => n.summary.id)).toEqual([])
+      expect(sessionsMod.activeOverviewTree(before).map((n) => n.summary.id)).toEqual([])
+
+      // Unarchiving idle middle node P exposes active grandchild C under root R.
+      store.upsert({ ...parent, archivedAt: null, updatedAt: 40 })
+      const afterUnarchive = sessionsMod.useSessionsStore.getState().byId
+      const freshUnarchive = { ...afterUnarchive }
+      expect(sessionsMod.activeActivityTree(afterUnarchive).map((n) => n.summary.id)).toEqual(
+        sessionsMod.activeActivityTree(freshUnarchive).map((n) => n.summary.id),
+      )
+      expect(sessionsMod.activeActivityTree(afterUnarchive).map((n) => n.summary.id)).toEqual(['R'])
+      expect(sessionsMod.activeOverviewTree(afterUnarchive).map((n) => n.summary.id)).toEqual(
+        sessionsMod.activeOverviewTree(freshUnarchive).map((n) => n.summary.id),
+      )
+      expect(sessionsMod.activeOverviewTree(afterUnarchive).map((n) => n.summary.id)).toEqual(['R'])
+
+      // Re-archiving P hides C again so R leaves both trees.
+      store.upsert({ ...parent, archivedAt: 60, updatedAt: 60 })
+      const afterReArchive = sessionsMod.useSessionsStore.getState().byId
+      expect(sessionsMod.activeActivityTree(afterReArchive).map((n) => n.summary.id)).toEqual([])
+      expect(sessionsMod.activeOverviewTree(afterReArchive).map((n) => n.summary.id)).toEqual([])
+    })
+
+    it('drops ghost remotePersisted entries when a lazy-archive host reconnects', async () => {
+      const sessionsMod = await import('./sessions')
+      const { onHost } = await import('@renderer/lib/host-paths')
+      let lazyOnline = false
+      sessionsMod.registerSessionsArchiveBridge({
+        hostSupportsLazy: (hostId) => hostId === REMOTE_HOST_A && lazyOnline,
+        refreshLocal: async () => [],
+        notePresent: () => {},
+        scheduleStatsRefresh: () => {},
+      })
+
+      const store = sessionsMod.useSessionsStore.getState()
+      const archivedA = makeSummary('rem-a', {
+        projectPath: onHost(REMOTE_HOST_A, '/repo'),
+        archivedAt: 500,
+      })
+      const archivedB = makeSummary('rem-b', {
+        projectPath: onHost(REMOTE_HOST_A, '/repo'),
+        archivedAt: 600,
+      })
+      store.upsertMany([archivedA, archivedB])
+
+      // While host is offline (lazy unsupported), archived remote sessions are persisted.
+      expect(
+        sessionsMod
+          .remotePersistedSummaries(sessionsMod.useSessionsStore.getState().byId)
+          .map((s) => s.id)
+          .sort(),
+      ).toEqual(['rem-a', 'rem-b'])
+
+      // Host reconnects with lazy-archive support enabled.
+      lazyOnline = true
+
+      // Removing rem-a and evicting rem-b must clear both from remotePersisted.
+      store.remove('rem-a')
+      const afterRemove = sessionsMod.useSessionsStore.getState().byId
+      expect(sessionsMod.remotePersistedSummaries(afterRemove).map((s) => s.id)).toEqual(['rem-b'])
+
+      store.evictArchivedSubtree('rem-b')
+      const afterEvict = sessionsMod.useSessionsStore.getState().byId
+      expect(sessionsMod.remotePersistedSummaries(afterEvict)).toEqual([])
+      expect(sessionsMod.remotePersistedSummaries({ ...afterEvict })).toEqual([])
+    })
+
+    it('does not share mutable tree or archived-activity cache maps between prevIndex and nextIndex', async () => {
+      const sessionsMod = await import('./sessions')
+      const store = sessionsMod.useSessionsStore.getState()
+
+      const projA: Project = {
+        path: '/proj-a',
+        name: 'proj-a',
+        missing: false,
+        lastOpenedAt: 0,
+        pinnedAt: null,
+        archivedAt: null,
+      }
+      const projB: Project = {
+        path: '/proj-b',
+        name: 'proj-b',
+        missing: false,
+        lastOpenedAt: 0,
+        pinnedAt: null,
+        archivedAt: null,
+      }
+      const projects = [projA, projB]
+
+      store.upsertMany([
+        makeSummary('p1', { projectPath: '/proj-a', updatedAt: 10 }),
+        makeSummary('s1', { projectPath: '/scratch/1', scratch: true, updatedAt: 10 }),
+        makeSummary('a1', { projectPath: '/proj-a', archivedAt: 100, updatedAt: 100 }),
+        makeSummary('sa1', {
+          projectPath: '/scratch/a1',
+          scratch: true,
+          archivedAt: 100,
+          updatedAt: 100,
+        }),
+      ])
+      const prevById = sessionsMod.useSessionsStore.getState().byId
+      // Prime prevIndex without populating projectTrees, scratchTrees, or archived activity maps.
+      sessionsMod.runningByHostKey(prevById)
+
+      store.upsertMany([
+        makeSummary('p2', { projectPath: '/proj-a', updatedAt: 20 }),
+        makeSummary('s2', { projectPath: '/scratch/2', scratch: true, updatedAt: 20 }),
+        makeSummary('a2', { projectPath: '/proj-b', archivedAt: 900, updatedAt: 900 }),
+        makeSummary('sa2', {
+          projectPath: '/scratch/a2',
+          scratch: true,
+          archivedAt: 900,
+          updatedAt: 900,
+        }),
+      ])
+      const nextById = sessionsMod.useSessionsStore.getState().byId
+
+      // Populate prevById's caches AFTER nextById was derived; nextById must not see stale entries.
+      expect(sessionsMod.sessionTree(prevById, '/proj-a').map((n) => n.summary.id)).toEqual(['p1'])
+      expect(sessionsMod.sessionTree(nextById, '/proj-a').map((n) => n.summary.id)).toEqual([
+        'p2',
+        'p1',
+      ])
+
+      expect(sessionsMod.sessionTree(prevById, null, null).map((n) => n.summary.id)).toEqual(['s1'])
+      expect(sessionsMod.sessionTree(nextById, null, null).map((n) => n.summary.id)).toEqual([
+        's2',
+        's1',
+      ])
+
+      const orderPrev = sessionsMod.hostOrderedSidebarEntries({
+        mode: 'activity',
+        hostId: null,
+        projects,
+        allProjects: projects,
+        groups: [],
+        noProjectPinned: false,
+        away: false,
+        byId: prevById,
+        tasks: {},
+      })
+      const orderNext = sessionsMod.hostOrderedSidebarEntries({
+        mode: 'activity',
+        hostId: null,
+        projects,
+        allProjects: projects,
+        groups: [],
+        noProjectPinned: false,
+        away: false,
+        byId: nextById,
+        tasks: {},
+      })
+      const orderNextFresh = sessionsMod.hostOrderedSidebarEntries({
+        mode: 'activity',
+        hostId: null,
+        projects,
+        allProjects: projects,
+        groups: [],
+        noProjectPinned: false,
+        away: false,
+        byId: { ...nextById },
+        tasks: {},
+      })
+      expect(orderPrev.length).toBeGreaterThan(0)
+      expect(orderNext).toEqual(orderNextFresh)
+    })
+
+    it('keeps incremental applyIndexChanges equivalent to full indexOf rebuild under randomized sequences', async () => {
+      const sessionsMod = await import('./sessions')
+      const { onHost } = await import('@renderer/lib/host-paths')
+      const rand = mulberry32(0x5e551001)
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!
+
+      const lazyHosts = new Set<string>()
+      sessionsMod.registerSessionsArchiveBridge({
+        hostSupportsLazy: (hostId) => hostId !== null && lazyHosts.has(hostId),
+        refreshLocal: async () => [],
+        notePresent: () => {},
+        scheduleStatsRefresh: () => {},
+      })
+
+      const hostIds: (string | null)[] = [null, REMOTE_HOST_A, REMOTE_HOST_B]
+      const projectPaths = [
+        '/proj-a',
+        '/proj-b',
+        onHost(REMOTE_HOST_A, '/repo-1'),
+        onHost(REMOTE_HOST_B, '/repo-2'),
+      ]
+      const origins: SessionSummary['origin'][] = [
+        'user',
+        'subagent',
+        'bot_main',
+        'bot_work',
+        'routine',
+        'task',
+      ]
+      const statuses: SessionSummary['status'][] = [
+        'ready',
+        'running',
+        'starting',
+        'awaiting_permission',
+        'failed',
+        'closed',
+      ]
+      const attentions: SessionSummary['attention'][] = ['none', 'unread', 'error', 'permission']
+      const agents: SessionSummary['agentId'][] = ['claude-code', 'codex', 'pi']
+      const botIds = ['bot-1', 'bot-2']
+
+      let clock = 1000
+      let seqId = 0
+      const activeIds = () => Object.keys(sessionsMod.useSessionsStore.getState().byId)
+
+      const makeRandomSummary = (id: string, parentId: string | null): SessionSummary => {
+        const scratch = rand() < 0.25
+        const hostId = pick(hostIds)
+        const projectPath = scratch
+          ? onHost(hostId, `/scratch/${id}`)
+          : hostId === null
+            ? pick(['/proj-a', '/proj-b'])
+            : onHost(hostId, hostId === REMOTE_HOST_A ? '/repo-1' : '/repo-2')
+        const origin = pick(origins)
+        const hasBot = origin === 'bot_main' || origin === 'bot_work'
+        const status = pick(statuses)
+        const attention = pick(attentions)
+        const permissionCount = rand() < 0.2 ? 1 : 0
+        const pinnedAt = parentId === null && rand() < 0.2 ? ++clock : null
+        const pinScope = pinnedAt !== null && rand() < 0.35 ? 'project' : undefined
+        const archivedAt = rand() < 0.3 ? ++clock : null
+        const now = ++clock
+        return makeSummary(id, {
+          agentId: pick(agents),
+          projectPath,
+          scratch,
+          status,
+          attention,
+          permissionCount,
+          createdAt: now,
+          updatedAt: now,
+          parentId,
+          origin,
+          bot: hasBot
+            ? {
+                botId: pick(botIds),
+                role: origin === 'bot_main' ? 'main' : 'work',
+                visibility:
+                  origin === 'bot_work'
+                    ? pick(['project', 'bot_private', undefined] as const)
+                    : undefined,
+              }
+            : null,
+          pinnedAt,
+          ...(pinScope ? { pinScope } : {}),
+          archivedAt,
+          lastTurn: rand() < 0.3 ? { endedAt: now, reason: 'end_turn', summary: 'done' } : null,
+          interrupted: rand() < 0.1 ? { at: now, reason: 'restart' } : null,
+        })
+      }
+
+      const sortIds = (items: readonly { id: string }[]) => items.map((x) => x.id).sort()
+      const serializeNode = (node: {
+        summary: SessionSummary
+        children: readonly unknown[]
+        subagents: readonly SessionSummary[]
+        permissionCount: number
+        running: boolean
+      }): unknown => ({
+        id: node.summary.id,
+        updatedAt: node.summary.updatedAt,
+        permissionCount: node.permissionCount,
+        running: node.running,
+        subagents: node.subagents.map((s) => s.id).sort(),
+        children: (node.children as (typeof node)[]).map(serializeNode),
+      })
+      const serializeTreeSet = (nodes: readonly { summary: SessionSummary }[]) =>
+        [...nodes]
+          .sort((a, b) => a.summary.id.localeCompare(b.summary.id))
+          .map((n) => serializeNode(n as Parameters<typeof serializeNode>[0]))
+
+      const assertIndexParity = (checkRemotePersisted: boolean) => {
+        const live = sessionsMod.useSessionsStore.getState().byId
+        const fresh = { ...live }
+
+        expect(sortIds(sessionsMod.pinnedSummaries(live))).toEqual(
+          sortIds(sessionsMod.pinnedSummaries(fresh)),
+        )
+        expect(sortIds(sessionsMod.needsYouSummaries(live))).toEqual(
+          sortIds(sessionsMod.needsYouSummaries(fresh)),
+        )
+        expect(sortIds(sessionsMod.waitingSessionSummaries(live))).toEqual(
+          sortIds(sessionsMod.waitingSessionSummaries(fresh)),
+        )
+        expect(sortIds(sessionsMod.runningNowSessionSummaries(live))).toEqual(
+          sortIds(sessionsMod.runningNowSessionSummaries(fresh)),
+        )
+        expect([...sessionsMod.activeBrowserIdsOf(live)].sort()).toEqual(
+          [...sessionsMod.activeBrowserIdsOf(fresh)].sort(),
+        )
+        expect(sessionsMod.runningByHostKey(live)).toBe(sessionsMod.runningByHostKey(fresh))
+        expect([...sessionsMod.runningByHostCounts(live).entries()].sort()).toEqual(
+          [...sessionsMod.runningByHostCounts(fresh).entries()].sort(),
+        )
+        expect(sessionsMod.localHarnessCounts(live)).toEqual(sessionsMod.localHarnessCounts(fresh))
+        expect(sessionsMod.harnessRunningByHostKey(live)).toBe(
+          sessionsMod.harnessRunningByHostKey(fresh),
+        )
+        if (checkRemotePersisted) {
+          expect(sortIds(sessionsMod.remotePersistedSummaries(live))).toEqual(
+            sortIds(sessionsMod.remotePersistedSummaries(fresh)),
+          )
+        }
+
+        const liveActiveBots = [...sessionsMod.activeBotSessionsByBotId(live).entries()]
+          .map(([k, v]) => [k, sortIds(v)] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+        const freshActiveBots = [...sessionsMod.activeBotSessionsByBotId(fresh).entries()]
+          .map(([k, v]) => [k, sortIds(v)] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+        expect(liveActiveBots).toEqual(freshActiveBots)
+
+        const liveBotWork = [...sessionsMod.botWorkTrees(live).entries()]
+          .map(([k, v]) => [k, serializeTreeSet(v)] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+        const freshBotWork = [...sessionsMod.botWorkTrees(fresh).entries()]
+          .map(([k, v]) => [k, serializeTreeSet(v)] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+        expect(liveBotWork).toEqual(freshBotWork)
+
+        expect(serializeTreeSet(sessionsMod.activeActivityTree(live))).toEqual(
+          serializeTreeSet(sessionsMod.activeActivityTree(fresh)),
+        )
+        expect(serializeTreeSet(sessionsMod.activeOverviewTree(live))).toEqual(
+          serializeTreeSet(sessionsMod.activeOverviewTree(fresh)),
+        )
+
+        for (const p of projectPaths) {
+          expect(sortIds(sessionsMod.projectSummaries(live, p))).toEqual(
+            sortIds(sessionsMod.projectSummaries(fresh, p)),
+          )
+          expect(serializeTreeSet(sessionsMod.sessionTree(live, p))).toEqual(
+            serializeTreeSet(sessionsMod.sessionTree(fresh, p)),
+          )
+        }
+        for (const h of hostIds) {
+          expect(sessionsMod.hasNoProjectSessions(live, h)).toBe(
+            sessionsMod.hasNoProjectSessions(fresh, h),
+          )
+          expect(serializeTreeSet(sessionsMod.sessionTree(live, null, h))).toEqual(
+            serializeTreeSet(sessionsMod.sessionTree(fresh, null, h)),
+          )
+        }
+      }
+
+      const store = sessionsMod.useSessionsStore.getState()
+      // Seed an explicit 3-level chain R -> P -> C plus a handful of varied nodes.
+      store.upsertMany([
+        makeSummary('chain-r', { status: 'ready', attention: 'none', archivedAt: null }),
+        makeSummary('chain-p', {
+          parentId: 'chain-r',
+          status: 'ready',
+          attention: 'none',
+          archivedAt: 500,
+        }),
+        makeSummary('chain-c', {
+          parentId: 'chain-p',
+          status: 'running',
+          attention: 'unread',
+          archivedAt: null,
+        }),
+      ])
+      assertIndexParity(true)
+
+      let remoteLazyDirty = false
+      for (let step = 0; step < 220; step++) {
+        const ids = activeIds()
+        const op = rand()
+        if (op < 0.22 || ids.length < 6) {
+          // Add 1-3 new sessions, including nested 2nd/3rd-level children.
+          const count = 1 + Math.floor(rand() * 3)
+          const batch: SessionSummary[] = []
+          for (let i = 0; i < count; i++) {
+            const id = `s-${++seqId}`
+            const existing = [...ids, ...batch.map((b) => b.id)]
+            const parentId = existing.length > 0 && rand() < 0.55 ? pick(existing) : null
+            batch.push(makeRandomSummary(id, parentId))
+          }
+          store.upsertMany(batch)
+        } else if (op < 0.62) {
+          // Mutate 1-3 existing sessions: archive flips, attention/permission flips, status, reparent.
+          const count = 1 + Math.floor(rand() * Math.min(3, ids.length))
+          const current = sessionsMod.useSessionsStore.getState().byId
+          const batch: SessionSummary[] = []
+          const chosen = new Set<string>()
+          for (let i = 0; i < count; i++) {
+            const id = pick(ids)
+            if (chosen.has(id)) continue
+            chosen.add(id)
+            const prev = current[id]!
+            const mut = rand()
+            if (mut < 0.3) {
+              batch.push({
+                ...prev,
+                archivedAt: prev.archivedAt === null ? ++clock : null,
+                updatedAt: ++clock,
+              })
+            } else if (mut < 0.55) {
+              batch.push({
+                ...prev,
+                attention: pick(attentions),
+                permissionCount: rand() < 0.35 ? 1 : 0,
+                updatedAt: ++clock,
+              })
+            } else if (mut < 0.78) {
+              batch.push({
+                ...prev,
+                status: pick(statuses),
+                lastTurn:
+                  rand() < 0.5 ? { endedAt: ++clock, reason: 'end_turn', summary: 'ok' } : null,
+                interrupted: rand() < 0.15 ? { at: ++clock, reason: 'restart' } : null,
+                updatedAt: ++clock,
+              })
+            } else if (mut < 0.9) {
+              // Reparent to another non-self session or top-level (avoiding trivial self-loop).
+              const candidateParent = rand() < 0.5 ? null : pick(ids)
+              batch.push({
+                ...prev,
+                parentId: candidateParent === id ? null : candidateParent,
+                updatedAt: ++clock,
+              })
+            } else {
+              batch.push({
+                ...prev,
+                pinnedAt: prev.pinnedAt === null ? ++clock : null,
+                updatedAt: ++clock,
+              })
+            }
+          }
+          if (batch.length === 1) store.upsert(batch[0]!)
+          else if (batch.length > 1) store.upsertMany(batch)
+        } else if (op < 0.78) {
+          // Remove a random session (leaf or parent with surviving children).
+          store.remove(pick(ids))
+        } else if (op < 0.9) {
+          // Evict an archived subtree.
+          const current = sessionsMod.useSessionsStore.getState().byId
+          const archived = ids.filter((id) => current[id]?.archivedAt !== null)
+          if (archived.length > 0) store.evictArchivedSubtree(pick(archived))
+          else store.remove(pick(ids))
+        } else {
+          // Toggle remote host lazy-archive support and simulate host reconnect refresh via setAll.
+          const remoteHost = pick([REMOTE_HOST_A, REMOTE_HOST_B])
+          if (lazyHosts.has(remoteHost)) lazyHosts.delete(remoteHost)
+          else lazyHosts.add(remoteHost)
+          const current = sessionsMod.useSessionsStore.getState().byId
+          const survivors = Object.values(current).filter(
+            (s) =>
+              sessionsMod.hostOfSession(s) === remoteHost &&
+              (!lazyHosts.has(remoteHost) || s.archivedAt === null),
+          )
+          store.setAll(survivors, remoteHost)
+          await flushMicrotasks()
+          remoteLazyDirty = false
+        }
+
+        assertIndexParity(!remoteLazyDirty)
+      }
+    })
+  })
+
+  describe('editor-chips incremental fence and chip parity', () => {
+    function mulberry32(seed: number): () => number {
+      let a = seed >>> 0
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0
+        let t = Math.imul(a ^ (a >>> 15), 1 | a)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+    }
+
+    it('remaps fenced lines on net-zero line-count shifts across a fence', async () => {
+      const chipsMod = await import('@renderer/features/session/composer/editor-chips')
+      const hooks = chipsMod.chipHooks.of({
+        commands: [],
+        githubRepo: { owner: 'kettu', repo: 'app' },
+        resolve: () => null,
+      })
+
+      const initialDoc = ['top-1', 'top-2', '```ts', 'const ref = #12', '```', 'bottom #34'].join(
+        '\n',
+      )
+      let state = EditorState.create({ doc: initialDoc, extensions: [hooks] })
+      let fenced: ReadonlySet<number> = chipsMod.fencedCodeLinesOfDoc(state.doc)
+      let found = chipsMod.findAllChips(state, fenced)
+      expect([...fenced].sort((a, b) => a - b)).toEqual([3, 4, 5])
+      expect(found.map((c) => (c.kind === 'link' ? c.url : c.kind))).toEqual([
+        'https://github.com/kettu/app/issues/34',
+      ])
+
+      // Single transaction deleting 1 line above the fence and inserting 1 line below it (net 0).
+      const tr = state.update({
+        changes: [
+          { from: 0, to: state.doc.line(1).to + 1, insert: '' },
+          { from: state.doc.length, to: state.doc.length, insert: '\nextra #56' },
+        ],
+      })
+      expect(tr.startState.doc.lines).toBe(tr.state.doc.lines)
+
+      const next = chipsMod.refindChips(found, fenced, tr)
+      const freshFenced = chipsMod.fencedCodeLinesOfDoc(tr.state.doc)
+      const freshChips = chipsMod.findAllChips(tr.state, freshFenced)
+
+      expect([...next.fenced].sort((a, b) => a - b)).toEqual([2, 3, 4])
+      expect([...next.fenced].sort((a, b) => a - b)).toEqual([...freshFenced].sort((a, b) => a - b))
+      expect(next.chips).toEqual(freshChips)
+
+      // Follow-up edit on the shifted bottom line (`bottom #34` now at line 5) must see unfenced.
+      state = tr.state
+      fenced = next.fenced
+      found = next.chips
+      const line5 = state.doc.line(5)
+      const tr2 = state.update({
+        changes: { from: line5.to, to: line5.to, insert: ' and #78' },
+      })
+      const next2 = chipsMod.refindChips(found, fenced, tr2)
+      const freshFenced2 = chipsMod.fencedCodeLinesOfDoc(tr2.state.doc)
+      expect([...next2.fenced].sort((a, b) => a - b)).toEqual(
+        [...freshFenced2].sort((a, b) => a - b),
+      )
+      expect(next2.chips).toEqual(chipsMod.findAllChips(tr2.state, freshFenced2))
+    })
+
+    it('matches full fencedCodeLinesOfDoc and findAllChips across randomized multi-range edits', async () => {
+      const chipsMod = await import('@renderer/features/session/composer/editor-chips')
+      const hooks = chipsMod.chipHooks.of({
+        commands: ['plan'],
+        githubRepo: { owner: 'kettu', repo: 'app' },
+        resolve: () => null,
+      })
+
+      const rand = mulberry32(0xc0de7777)
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!
+      const snippets = [
+        'plain text',
+        '#12',
+        'see #45 and #99',
+        'https://example.com/path',
+        '```',
+        '```ts',
+        '~~~',
+        '  ```',
+        '``',
+        '\n',
+        '\n#77\n',
+        '\n```\n#88\n```\n',
+        ' ',
+        '',
+      ]
+
+      let state = EditorState.create({
+        doc: ['intro #1', 'line-2', '```', 'inside #2', '```', 'after #3', 'tail'].join('\n'),
+        extensions: [hooks],
+      })
+      let fenced: ReadonlySet<number> = chipsMod.fencedCodeLinesOfDoc(state.doc)
+      let found = chipsMod.findAllChips(state, fenced)
+
+      for (let step = 0; step < 200; step++) {
+        const len = state.doc.length
+        const mode = rand()
+        const changes: { from: number; to: number; insert: string }[] = []
+
+        if (mode < 0.35 && state.doc.lines >= 4) {
+          // Net-zero multi-range shift: remove a line in first half, insert a line in second half.
+          const delLine = 1 + Math.floor(rand() * Math.floor(state.doc.lines / 2))
+          const lineInfo = state.doc.line(delLine)
+          const delTo = Math.min(len, lineInfo.to + 1)
+          const insLine =
+            Math.max(delLine + 1, Math.floor(state.doc.lines / 2) + 1) +
+            Math.floor(rand() * Math.max(1, state.doc.lines - Math.floor(state.doc.lines / 2)))
+          const clampedIns = state.doc.line(Math.min(state.doc.lines, insLine))
+          if (delTo < clampedIns.to) {
+            changes.push(
+              { from: lineInfo.from, to: delTo, insert: '' },
+              { from: clampedIns.to, to: clampedIns.to, insert: `\n${pick(snippets)}` },
+            )
+          }
+        }
+
+        if (changes.length === 0) {
+          const rangeCount = rand() < 0.4 ? 2 : 1
+          const points: number[] = []
+          for (let i = 0; i < rangeCount * 2; i++) {
+            points.push(Math.floor(rand() * (len + 1)))
+          }
+          points.sort((a, b) => a - b)
+          for (let i = 0; i < rangeCount; i++) {
+            const from = points[i * 2]!
+            const to = points[i * 2 + 1]!
+            const prevEnd = changes.at(-1)?.to ?? -1
+            if (from < prevEnd) continue
+            changes.push({ from, to, insert: pick(snippets) })
+          }
+        }
+
+        const tr = state.update({ changes })
+        if (!tr.docChanged) continue
+        const next = chipsMod.refindChips(found, fenced, tr)
+        const freshFenced = chipsMod.fencedCodeLinesOfDoc(tr.state.doc)
+        const freshChips = chipsMod.findAllChips(tr.state, freshFenced)
+
+        expect([...next.fenced].sort((a, b) => a - b)).toEqual(
+          [...freshFenced].sort((a, b) => a - b),
+        )
+        expect(next.chips).toEqual(freshChips)
+
+        state = tr.state
+        fenced = next.fenced
+        found = next.chips
+      }
+    })
+  })
+
+  describe('thread-items and mention-list cache accuracy', () => {
+    function makeTool(id: string, overrides: Partial<ToolEntry> = {}): ToolEntry {
+      return {
+        kind: 'tool',
+        id,
+        toolKind: 'edit',
+        title: `tool-${id}`,
+        status: 'completed',
+        locations: [],
+        content: [],
+        permission: null,
+        permissionResult: null,
+        ...overrides,
+      }
+    }
+
+    it('recomputes reply height estimates on middle-tool updates without cross-session collisions', async () => {
+      const { estimateOf } = await import('@renderer/features/session/thread-items')
+      const replyItem = {
+        type: 'reply' as const,
+        key: 'e:3',
+        agentIds: [],
+        endId: null,
+        latest: true,
+        toolIds: ['e:1', 'e:2', 'e:3'],
+      }
+
+      const t1 = makeTool('e:1', {
+        content: [{ type: 'diff', path: 'src/a.ts', oldText: 'a', newText: 'b' }],
+      })
+      const t2Before = makeTool('e:2', { content: [] })
+      const t3 = makeTool('e:3', { content: [] })
+      const byIdBefore: Record<string, ThreadEntry> = { 'e:1': t1, 'e:2': t2Before, 'e:3': t3 }
+
+      const h1 = estimateOf(replyItem, byIdBefore)
+
+      // Update middle tool e:2 to add a second changed file while e:1 and e:3 keep the same refs.
+      const t2After = makeTool('e:2', {
+        content: [{ type: 'diff', path: 'src/b.ts', oldText: 'c', newText: 'd' }],
+      })
+      const byIdAfter: Record<string, ThreadEntry> = { 'e:1': t1, 'e:2': t2After, 'e:3': t3 }
+      const h2 = estimateOf(replyItem, byIdAfter)
+      expect(h2).toBeGreaterThan(h1)
+
+      // A different session with the same itemKey and toolIds count must not collide.
+      const otherById: Record<string, ThreadEntry> = {
+        'e:1': makeTool('e:1', { content: [] }),
+        'e:2': makeTool('e:2', { content: [] }),
+        'e:3': makeTool('e:3', { content: [] }),
+      }
+      expect(estimateOf(replyItem, otherById)).toBeLessThan(h1)
+    })
+
+    it('invalidates used-file mention cache on active and parallel tool updates while skipping agent chunks', async () => {
+      const { usedIn, threadUsedRevision } =
+        await import('@renderer/features/session/composer/use-mention-list')
+      const known = new Set(['src/a.ts', 'src/b.ts', 'src/c.ts'])
+      const baseSession = makeSnapshot('sess-mention', 1).session
+
+      const toolAInitial = makeTool('tool-a', {
+        toolKind: 'edit',
+        status: 'in_progress',
+        locations: [],
+      })
+      const toolBCompleted = makeTool('tool-b', {
+        toolKind: 'read',
+        status: 'completed',
+        locations: [{ path: '/project/src/b.ts' }],
+      })
+      const agentStream1: Extract<ThreadEntry, { kind: 'agent' }> = {
+        kind: 'agent',
+        id: 'agent-1',
+        markdown: 'hello',
+        attachments: [],
+        streaming: true,
+        at: 2,
+      }
+
+      const state1: ThreadState = {
+        session: baseSession,
+        order: ['tool-a', 'tool-b', 'agent-1'],
+        byId: { 'tool-a': toolAInitial, 'tool-b': toolBCompleted, 'agent-1': agentStream1 },
+      }
+      const used1 = usedIn('sess-mention', state1, '/project', known)
+      const rev1 = threadUsedRevision('sess-mention', state1)
+      expect(used1).toEqual(['src/b.ts'])
+
+      // Streaming agent chunk must reuse the cached array reference and revision in O(1 + k).
+      const state2: ThreadState = {
+        session: baseSession,
+        order: state1.order,
+        byId: {
+          ...state1.byId,
+          'agent-1': { ...agentStream1, markdown: 'hello world' },
+        },
+      }
+      expect(usedIn('sess-mention', state2, '/project', known)).toBe(used1)
+      expect(threadUsedRevision('sess-mention', state2)).toBe(rev1)
+
+      // Earlier parallel tool A receives a path while still in_progress: must invalidate immediately.
+      const toolAWithPath = makeTool('tool-a', {
+        toolKind: 'edit',
+        status: 'in_progress',
+        locations: [{ path: '/project/src/a.ts' }],
+      })
+      const state3: ThreadState = {
+        session: baseSession,
+        order: state2.order,
+        byId: { ...state2.byId, 'tool-a': toolAWithPath },
+      }
+      const used3 = usedIn('sess-mention', state3, '/project', known)
+      const rev3 = threadUsedRevision('sess-mention', state3)
+      expect(used3).toEqual(['src/b.ts', 'src/a.ts'])
+      expect(rev3).not.toBe(rev1)
+
+      // Parallel tool A completes with an additional path after tool B already settled.
+      const toolADone = makeTool('tool-a', {
+        toolKind: 'edit',
+        status: 'completed',
+        locations: [{ path: '/project/src/a.ts' }, { path: '/project/src/c.ts' }],
+      })
+      const state4: ThreadState = {
+        session: baseSession,
+        order: state3.order,
+        byId: { ...state3.byId, 'tool-a': toolADone },
+      }
+      const used4 = usedIn('sess-mention', state4, '/project', known)
+      expect(used4).toEqual(['src/b.ts', 'src/a.ts', 'src/c.ts'])
+      expect(threadUsedRevision('sess-mention', state4)).not.toBe(rev3)
+    })
+  })
+
+  describe('harness update cancellation and CLI settlement (#6223)', () => {
+    function makeAgentStatus(id: AgentId, overrides: Partial<AgentStatus> = {}): AgentStatus {
+      const harnessId = (overrides.harnessId ?? id.split('~')[0]) as HarnessId
+      return {
+        id,
+        harnessId,
+        harnessName: overrides.harnessName ?? id,
+        name: overrides.name ?? id,
+        isDefault: overrides.isDefault ?? !id.includes('~'),
+        registered: overrides.registered ?? true,
+        disabled: false,
+        hidden: false,
+        uninstalled: false,
+        state: 'ready',
+        version: '0.30.0',
+        package: null,
+        release: null,
+        cli: null,
+        update: null,
+        updateCheckedAt: 1_700_000_000_000,
+        updateSkipped: false,
+        task: null,
+        ...overrides,
+      } as unknown as AgentStatus
+    }
+
+    it('coalesces concurrent cancelTask RPCs per harness in createAgentsStore and allows retries after settling', async () => {
+      const { createAgentsStore } = await import('./agents')
+      const claudeFirst = deferred<void>()
+      const claudeSecond = deferred<void>()
+      const codexFirst = deferred<void>()
+      let claudeCalls = 0
+      const calls: { method: string; agentId: AgentId }[] = []
+
+      const request = vi.fn((method: string, params: unknown) => {
+        const { agentId } = params as { agentId: AgentId }
+        calls.push({ method, agentId })
+        if (agentId.startsWith('claude-code')) {
+          claudeCalls += 1
+          if (claudeCalls === 1) return claudeFirst.promise
+          if (claudeCalls === 2) return claudeSecond.promise
+          return Promise.resolve()
+        }
+        return codexFirst.promise
+      })
+
+      const store = createAgentsStore(request as never)
+      store.setState({
+        taskErrors: {
+          'claude-code': { kind: 'update', message: 'stale' },
+          'claude-code~work': { kind: 'update', message: 'stale' },
+        },
+      })
+
+      const p1 = store.getState().cancelTask('claude-code')
+      const p2 = store.getState().cancelTask('claude-code')
+      const p3 = store.getState().cancelTask('claude-code~work' as AgentId)
+      const pCodex = store.getState().cancelTask('codex')
+
+      expect(calls).toEqual([
+        { method: 'agents.cancelTask', agentId: 'claude-code' },
+        { method: 'agents.cancelTask', agentId: 'codex' },
+      ])
+      expect(store.getState().taskErrors).toEqual({})
+
+      claudeFirst.resolve()
+      codexFirst.resolve()
+      await Promise.all([p1, p2, p3, pCodex])
+
+      // Once settled, a subsequent cancellation issues a fresh RPC.
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const p4 = store.getState().cancelTask('claude-code')
+        expect(calls).toHaveLength(3)
+        claudeSecond.reject(new Error('transient'))
+        await p4
+      } finally {
+        warnSpy.mockRestore()
+      }
+      // Rejection cleans up the in-flight slot so later calls can proceed too.
+      const p5 = store.getState().cancelTask('claude-code')
+      expect(calls).toHaveLength(4)
+      await p5
+    })
+
+    it('does not mark cancelled local updateCli as updated, and marks it updated once cli.update clears', async () => {
+      const { createAgentsStore } = await import('./agents')
+      const cliOffer = { version: '0.31.0', command: 'npm install -g @openai/codex@latest' }
+      const makeCodex = (hasUpdate: boolean) =>
+        makeAgentStatus('codex', {
+          cli: {
+            command: 'codex',
+            installed: {
+              path: '/usr/bin/codex',
+              version: hasUpdate ? '0.30.0' : '0.31.0',
+              variable: null,
+              problem: null,
+            },
+            method: 'npm',
+            update: hasUpdate ? cliOffer : null,
+            checkable: true,
+            newerVersion: hasUpdate ? '0.31.0' : null,
+          },
+          task: null,
+        })
+
+      let mode: 'cancel' | 'complete' = 'cancel'
+      const store = createAgentsStore(
+        vi.fn(async (method: string) => {
+          if (method === 'agents.updateCli') {
+            // Simulate agent-host clearing h.task while keeping cli.update on abort, or clearing
+            // cli.update on real completion.
+            store.getState().setOne(makeCodex(mode === 'cancel'))
+          }
+        }) as never,
+      )
+      store.getState().setAll([makeCodex(true)])
+
+      await store.getState().updateCli('codex')
+      expect(store.getState().updated.codex).toBeUndefined()
+
+      mode = 'complete'
+      await store.getState().updateCli('codex')
+      expect(store.getState().updated.codex).toBe(true)
+    })
+
+    it('cancels untracked running updates across local and online remote hosts, coalesces remote cancels, and resets on host close', async () => {
+      const agentsMod = await import('./agents')
+      const hostsMod = await import('./hosts')
+      const updatesMod = await import('./updates')
+      const harnessMod = await import('@renderer/features/updates/harness-updates')
+
+      const runningUpdate = {
+        kind: 'update' as const,
+        state: 'running' as const,
+        command: 'npm install -g codex',
+        method: 'npm' as const,
+        progress: [],
+        error: null,
+      }
+
+      hostsMod.useHostsStore.setState({
+        status: {
+          self: { id: 'self', name: 'Local', platform: 'darwin', version: '0.1.0' },
+          hosts: [
+            {
+              id: 'host-a',
+              name: 'Linux A',
+              platform: 'linux',
+              connection: { state: 'online', relay: 'self' },
+            },
+            {
+              id: 'host-offline',
+              name: 'Offline Box',
+              platform: 'linux',
+              connection: { state: 'offline' },
+            },
+          ],
+        } as never,
+      })
+
+      agentsMod.useAgentsStore.getState().setAll([
+        makeAgentStatus('claude-code~work' as AgentId, {
+          harnessId: 'claude-code',
+          isDefault: false,
+          task: runningUpdate,
+        }),
+        makeAgentStatus('claude-code', {
+          harnessId: 'claude-code',
+          isDefault: true,
+          task: runningUpdate,
+        }),
+      ])
+      agentsMod.setHostAgents('host-a', [makeAgentStatus('codex', { task: runningUpdate })])
+      agentsMod.setHostAgents('host-offline', [makeAgentStatus('pi', { task: runningUpdate })])
+      updatesMod.useUpdatesStore.setState({
+        fleetHarnessWaiting: [],
+        fleetHarnessQueued: [],
+        fleetHarnessInstalling: [],
+        fleetHarnessBatch: [],
+      })
+
+      const localCancel = deferred<void>()
+      const remoteCancel1 = deferred<void>()
+      const remoteCancel2 = deferred<void>()
+      let remoteCancelCalls = 0
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'agents.cancelTask') return localCancel.promise
+        return Promise.resolve()
+      })
+      hostAtMock.mockImplementation((_hostId: string | null, method: string) => {
+        if (method === 'agents.cancelTask') {
+          remoteCancelCalls += 1
+          return remoteCancelCalls === 1 ? remoteCancel1.promise : remoteCancel2.promise
+        }
+        return Promise.resolve()
+      })
+
+      // Even with empty fleetHarnessInstalling, stopFleetHarnessBatch cancels untracked running
+      // tasks on local (deduped to default agent) and online remote host-a, skipping host-offline.
+      harnessMod.stopFleetHarnessBatch()
+      // Immediate second click while in-flight coalesces and sends no duplicate RPCs.
+      harnessMod.stopFleetHarnessBatch()
+
+      expect(hostMock).toHaveBeenCalledTimes(1)
+      expect(hostMock).toHaveBeenCalledWith('agents.cancelTask', { agentId: 'claude-code' })
+      expect(hostAtMock).toHaveBeenCalledTimes(1)
+      expect(hostAtMock).toHaveBeenCalledWith('host-a', 'agents.cancelTask', { agentId: 'codex' })
+
+      // Host disconnects while remoteCancel1 is still hung, then reconnects and user cancels again.
+      harnessMod.fleetHarnessHostClosed('host-a')
+      harnessMod.stopFleetHarnessUpdate('host-a', 'codex')
+      expect(hostAtMock).toHaveBeenCalledTimes(2)
+
+      // Old hung promise finally resolves: must NOT clear remoteCancel2's in-flight map entry.
+      remoteCancel1.resolve()
+      await flushMicrotasks()
+      harnessMod.stopFleetHarnessUpdate('host-a', 'codex')
+      expect(hostAtMock).toHaveBeenCalledTimes(2)
+
+      // Once remoteCancel2 settles, another cancel call issues a fresh RPC.
+      remoteCancel2.resolve()
+      localCancel.resolve()
+      await flushMicrotasks()
+      harnessMod.stopFleetHarnessUpdate('host-a', 'codex')
+      expect(hostAtMock).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not mark cancelled remote updateCli as updated in runRemoteAgentUpdate', async () => {
+      const agentsMod = await import('./agents')
+      const hostsMod = await import('./hosts')
+      const updatesMod = await import('./updates')
+      const harnessMod = await import('@renderer/features/updates/harness-updates')
+
+      const cliOffer = { version: '0.31.0', command: 'npm install -g @openai/codex@latest' }
+      const makeRemoteCodex = (hasUpdate: boolean) =>
+        makeAgentStatus('codex', {
+          cli: {
+            command: 'codex',
+            installed: {
+              path: '/usr/bin/codex',
+              version: hasUpdate ? '0.30.0' : '0.31.0',
+              variable: null,
+              problem: null,
+            },
+            method: 'npm',
+            update: hasUpdate ? cliOffer : null,
+            checkable: true,
+            newerVersion: hasUpdate ? '0.31.0' : null,
+          },
+          task: null,
+        })
+
+      hostsMod.useHostsStore.setState({
+        status: {
+          self: { id: 'self', name: 'Local', platform: 'darwin', version: '0.1.0' },
+          hosts: [
+            {
+              id: 'host-a',
+              name: 'Linux A',
+              platform: 'linux',
+              features: [],
+              connection: { state: 'online', relay: 'self' },
+            },
+          ],
+        } as never,
+      })
+      agentsMod.setHostAgents('host-a', [makeRemoteCodex(true)])
+
+      let remoteMode: 'cancel' | 'complete' = 'cancel'
+      hostAtMock.mockImplementation(async (hostId: string | null, method: string) => {
+        if (hostId === 'host-a' && method === 'sessions.list') return []
+        if (hostId === 'host-a' && method === 'agents.updateCli') {
+          agentsMod.hostAgentChanged('host-a', makeRemoteCodex(remoteMode === 'cancel'))
+        }
+        return undefined
+      })
+
+      // Cancelled remote CLI update resolves with task=null and cli.update still present: must NOT
+      // mark hostsUpdated and must drop the cancelled entry from the batch.
+      harnessMod.updateFleetHarnesses([{ hostId: 'host-a', agentId: 'codex' }])
+      expect(updatesMod.useUpdatesStore.getState().fleetHarnessBatch).toHaveLength(1)
+      await flushMicrotasks()
+      await flushMicrotasks()
+      expect(agentsMod.useAgentsStore.getState().hostsUpdated['host-a']?.codex).toBeUndefined()
+      expect(updatesMod.useUpdatesStore.getState().fleetHarnessBatch).toEqual([])
+
+      // Completed remote CLI update clears cli.update: marks hostsUpdated and settles batch as updated.
+      remoteMode = 'complete'
+      harnessMod.updateFleetHarnesses([{ hostId: 'host-a', agentId: 'codex' }])
+      await flushMicrotasks()
+      await flushMicrotasks()
+      expect(agentsMod.useAgentsStore.getState().hostsUpdated['host-a']?.codex).toBe(true)
+      expect(updatesMod.useUpdatesStore.getState().fleetHarnessBatch).toMatchObject([
+        { hostId: 'host-a', agentId: 'codex', ended: 'updated' },
+      ])
+    })
+  })
+
+  describe('New Session custom-provider effort picks vs native prepared sessions (#6306)', () => {
+    function makePreparedSummary(
+      id: string,
+      agentId: AgentId,
+      config: ConfigOption[],
+    ): SessionSummary {
+      return {
+        id,
+        agentId,
+        projectPath: '/project',
+        scratch: false,
+        title: null,
+        status: 'ready',
+        attention: 'none',
+        permissionCount: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        parentId: null,
+        origin: 'user',
+        routine: null,
+        description: null,
+        missing: false,
+        branch: null,
+        pr: null,
+        cache: null,
+        model: null,
+        pinnedAt: null,
+        archivedAt: null,
+        acpSessionId: null,
+        prepared: { openedAt: 1, config, commands: [], notices: [] },
+      }
+    }
+
+    it('keeps custom-provider effort picks local without dispatching to or being reverted by a native prepared session', async () => {
+      const optionsMod = await import('./agent-options')
+      const preparedMod = await import('@renderer/features/session/new-session/prepared')
+      const startOptionsMod = await import('@renderer/features/session/new-session/start-options')
+
+      const nativeConfig: ConfigOption[] = [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          value: 'auto',
+          choices: [
+            { value: 'auto', name: 'Auto' },
+            { value: 'plan', name: 'Plan' },
+          ],
+        },
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'native/plain',
+          choices: [
+            { value: 'native/plain', name: 'Native Plain' },
+            { value: 'native/reasoner', name: 'Native Reasoner' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking',
+          category: 'thought_level',
+          type: 'select',
+          value: 'off',
+          choices: [{ value: 'off', name: 'Thinking: off' }],
+        },
+      ]
+
+      optionsMod.useAgentOptionsStore.setState({
+        loaded: true,
+        byId: {
+          pi: {
+            agentId: 'pi',
+            config: nativeConfig,
+            levels: {
+              'native/reasoner': {
+                id: 'thought_level',
+                name: 'Thinking',
+                category: 'thought_level',
+                type: 'select',
+                value: 'medium',
+                choices: [
+                  { value: 'off', name: 'Thinking: off' },
+                  { value: 'low', name: 'Thinking: low' },
+                  { value: 'medium', name: 'Thinking: medium' },
+                  { value: 'high', name: 'Thinking: high' },
+                ],
+              },
+            },
+            noLevels: ['native/plain'],
+            remembered: {},
+            observedAt: 1,
+            pinned: [],
+            recent: [],
+          },
+        },
+      })
+
+      const setOptionCalls: { sessionId: string; optionId: string; value: string | boolean }[] = []
+      const failingNativeEffort = deferred<unknown>()
+      let failFirstEffort = true
+      hostMock.mockImplementation((method: string, params?: Record<string, unknown>) => {
+        if (method === 'sessions.prepare') {
+          return Promise.resolve(makePreparedSummary('prep-1', 'pi', nativeConfig))
+        }
+        if (method === 'sessions.setConfigOption') {
+          const call = params as { sessionId: string; optionId: string; value: string | boolean }
+          setOptionCalls.push(call)
+          if (call.optionId === 'thought_level' && call.value === 'high' && failFirstEffort) {
+            failFirstEffort = false
+            return failingNativeEffort.promise
+          }
+          return Promise.resolve(undefined)
+        }
+        return Promise.resolve(undefined)
+      })
+
+      await preparedMod.prepare({
+        hostId: null,
+        agentId: 'pi',
+        projectPath: '/project',
+        parentId: null,
+      })
+
+      // First trigger an in-flight native effort RPC that will reject (e.g. before switching to a custom provider).
+      preparedMod.setOption(null, 'pi', 'thought_level', 'high')
+      expect(setOptionCalls).toEqual([
+        { sessionId: 'prep-1', optionId: 'thought_level', value: 'high' },
+      ])
+
+      // Now select a custom-provider thinking level with sendToPrepared: false.
+      preparedMod.setOption(null, 'pi', 'thought_level', 'max', { sendToPrepared: false })
+      expect(optionsMod.picksOf(optionsMod.useAgentOptionsStore.getState(), null, 'pi')).toEqual({
+        thought_level: 'max',
+      })
+      // Must NOT send another sessions.setConfigOption RPC to the native prepared session.
+      expect(setOptionCalls).toHaveLength(1)
+
+      // Even after the earlier native RPC fails, the draft-only custom pick must stay intact and settle cleanly.
+      failingNativeEffort.reject(new Error('Thinking level high is not supported by native/plain'))
+      await flushMicrotasks()
+      await flushMicrotasks()
+      expect(optionsMod.picksOf(optionsMod.useAgentOptionsStore.getState(), null, 'pi')).toEqual({
+        thought_level: 'max',
+      })
+      await expect(
+        preparedMod.settleOptions(null, 'pi', { ignoreOptionIds: ['thought_level'] }),
+      ).resolves.toBeUndefined()
+
+      // Building create options preserves the custom-provider thought_level pick over the native 'off' prepared value.
+      const state = optionsMod.useAgentOptionsStore.getState()
+      const picks = optionsMod.picksOf(state, null, 'pi')
+      const baseOptions = startOptionsMod.startValues(state.byId.pi, picks, {
+        startMode: true,
+        prepared: state.prepared?.summary?.prepared?.config,
+      })
+      const createOptions = { ...baseOptions, thought_level: picks?.thought_level }
+      expect(createOptions.thought_level).toBe('max')
+
+      // Switching back to a native reasoning model clears draft-only tracking and flushes the carried level.
+      preparedMod.setOption(null, 'pi', 'model', 'native/reasoner')
+      await preparedMod.settleOptions(null, 'pi')
+      expect(setOptionCalls).toEqual([
+        { sessionId: 'prep-1', optionId: 'thought_level', value: 'high' },
+        { sessionId: 'prep-1', optionId: 'model', value: 'native/reasoner' },
+        { sessionId: 'prep-1', optionId: 'thought_level', value: 'high' },
+      ])
+    })
+
+    it('preserves draft-only effort picks across an in-flight native sessions.prepare and ignores stale thought_level refusals', async () => {
+      const optionsMod = await import('./agent-options')
+      const preparedMod = await import('@renderer/features/session/new-session/prepared')
+
+      const nativeConfig: ConfigOption[] = [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          value: 'auto',
+          choices: [
+            { value: 'auto', name: 'Auto' },
+            { value: 'plan', name: 'Plan' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking',
+          category: 'thought_level',
+          type: 'select',
+          value: 'off',
+          choices: [{ value: 'off', name: 'Thinking: off' }],
+        },
+      ]
+
+      const prepDeferred = deferred<SessionSummary>()
+      const prepareCalls: Record<string, unknown>[] = []
+      const setOptionCalls: { optionId: string; value: string | boolean }[] = []
+
+      hostMock.mockImplementation((method: string, params?: Record<string, unknown>) => {
+        if (method === 'sessions.prepare') {
+          prepareCalls.push(params ?? {})
+          return prepDeferred.promise
+        }
+        if (method === 'sessions.setConfigOption') {
+          const call = params as { optionId: string; value: string | boolean }
+          setOptionCalls.push({ optionId: call.optionId, value: call.value })
+          if (call.optionId === 'thought_level') {
+            return Promise.reject(new Error('Unsupported thinking level'))
+          }
+          if (call.optionId === 'mode' && call.value === 'plan') {
+            return Promise.reject(new Error('Plan mode unavailable'))
+          }
+          return Promise.resolve(undefined)
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Draft-only custom-provider effort pick set before prepare starts is omitted from sessions.prepare.
+      preparedMod.setOption(null, 'pi', 'thought_level', 'high', { sendToPrepared: false })
+      const preparing = preparedMod.prepare({
+        hostId: null,
+        agentId: 'pi',
+        projectPath: '/project',
+        parentId: null,
+      })
+      expect(prepareCalls).toEqual([{ agentId: 'pi', projectPath: '/project' }])
+
+      // Updating the draft-only effort while prepare is still opening keeps it out of flushPicks.
+      preparedMod.setOption(null, 'pi', 'thought_level', 'max', { sendToPrepared: false })
+      prepDeferred.resolve(makePreparedSummary('prep-2', 'pi', nativeConfig))
+      await preparing
+      await flushMicrotasks()
+
+      expect(setOptionCalls).toEqual([])
+      expect(optionsMod.picksOf(optionsMod.useAgentOptionsStore.getState(), null, 'pi')).toEqual({
+        thought_level: 'max',
+      })
+
+      // A stale refusal on thought_level is ignored when settleOptions ignores thought_level,
+      // while a refusal on mode still surfaces.
+      preparedMod.setOption(null, 'pi', 'thought_level', 'high')
+      preparedMod.setOption(null, 'pi', 'mode', 'plan')
+      await flushMicrotasks()
+      await flushMicrotasks()
+      await expect(
+        preparedMod.settleOptions(null, 'pi', { ignoreOptionIds: ['thought_level'] }),
+      ).rejects.toThrow('Plan mode unavailable')
+
+      // After clearing a thought_level refusal via clearOptionRefused, settleOptions resolves cleanly.
+      preparedMod.setOption(null, 'pi', 'thought_level', 'high')
+      await flushMicrotasks()
+      await flushMicrotasks()
+      preparedMod.clearOptionRefused(null, 'pi', 'thought_level')
+      await expect(preparedMod.settleOptions(null, 'pi')).resolves.toBeUndefined()
+    })
+  })
+
+  describe('files store missing & changedOnDisk recovery (#6482)', () => {
+    it('resets missing to false when a missing file recovers on subsequent readOpenFile', async () => {
+      const filesMod = await import('./files')
+
+      const project = '/project'
+      const panel = 's1'
+      const path = 'report.docx'
+      let shouldFail = true
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'files.read') {
+          if (shouldFail) {
+            return Promise.reject(Object.assign(new Error('not found'), { code: 'not_found' }))
+          }
+          return Promise.resolve(makeTextContent(path, 'restored', 'v1'))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      await flushMicrotasks()
+
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.missing).toBe(true)
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.error).toBe('not found')
+
+      shouldFail = false
+      filesMod.readAgain(project, path)
+      await flushMicrotasks()
+
+      const recovered = filesMod.useFilesStore.getState().open[project]?.[0]
+      expect(recovered?.missing).toBe(false)
+      expect(recovered?.error).toBeNull()
+      expect(recovered?.content).toEqual(makeTextContent(path, 'restored', 'v1'))
+    })
+
+    it('clears changedOnDisk and unblocks autoSaveFile when disk reverts to buffer.version or kept', async () => {
+      const filesMod = await import('./files')
+
+      const project = '/project'
+      const panel = 's1'
+      const path = 'notes.txt'
+      let diskContent = makeTextContent(path, 'v0', 'v0')
+      const writes: string[] = []
+
+      hostMock.mockImplementation((method: string, params?: { text?: string }) => {
+        if (method === 'files.read') return Promise.resolve(diskContent)
+        if (method === 'files.write') {
+          writes.push(params?.text ?? '')
+          return Promise.resolve({ version: 'v-saved', size: (params?.text ?? '').length })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      await flushMicrotasks()
+
+      const base = EditorState.create({ doc: 'v0' })
+      filesMod.putBuffer(project, {
+        path,
+        version: 'v0',
+        base: base.doc,
+        state: EditorState.create({ doc: 'local edits' }),
+        scroll: null,
+        jumped: 0,
+      })
+      filesMod.setDirty(project, path, true)
+
+      // External edit changes disk version -> marks changedOnDisk and blocks autoSaveFile.
+      diskContent = makeTextContent(path, 'external', 'v1')
+      filesMod.readAgain(project, path)
+      await flushMicrotasks()
+
+      let state = filesMod.useFilesStore.getState().open[project]?.[0]
+      expect(state?.changedOnDisk).toBe(true)
+      expect(state?.diskVersion).toBe('v1')
+      expect(await filesMod.autoSaveFile(project, path)).toBe(false)
+      expect(writes).toEqual([])
+
+      // Disk file reverts to baseline buffer.version -> clears changedOnDisk and unblocks autosave.
+      diskContent = makeTextContent(path, 'v0', 'v0')
+      filesMod.readAgain(project, path)
+      await flushMicrotasks()
+
+      state = filesMod.useFilesStore.getState().open[project]?.[0]
+      expect(state?.changedOnDisk).toBe(false)
+      expect(state?.diskVersion).toBeNull()
+      expect(state?.missing).toBe(false)
+      expect(await filesMod.autoSaveFile(project, path)).toBe(true)
+      expect(writes).toEqual(['local edits'])
+    })
+
+    it('clears missing on dirty file recovery even when disk content matches buffer.version', async () => {
+      const filesMod = await import('./files')
+
+      const project = '/project'
+      const panel = 's1'
+      const path = 'dirty.txt'
+      let failNotFound = false
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'files.read') {
+          if (failNotFound) {
+            return Promise.reject(Object.assign(new Error('missing'), { code: 'not_found' }))
+          }
+          return Promise.resolve(makeTextContent(path, 'v0', 'v0'))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      await flushMicrotasks()
+
+      filesMod.putBuffer(project, {
+        path,
+        version: 'v0',
+        base: EditorState.create({ doc: 'v0' }).doc,
+        state: EditorState.create({ doc: 'edited' }),
+        scroll: null,
+        jumped: 0,
+      })
+      filesMod.setDirty(project, path, true)
+
+      failNotFound = true
+      filesMod.readAgain(project, path)
+      await flushMicrotasks()
+      expect(filesMod.useFilesStore.getState().open[project]?.[0]?.missing).toBe(true)
+
+      failNotFound = false
+      filesMod.readAgain(project, path)
+      await flushMicrotasks()
+      const recovered = filesMod.useFilesStore.getState().open[project]?.[0]
+      expect(recovered?.missing).toBe(false)
+      expect(recovered?.error).toBeNull()
+      expect(recovered?.changedOnDisk).toBe(false)
+    })
+  })
+
+  describe('file tabbar batch close conflict & autosave failure handling (#6483)', () => {
+    it('focuses and prompts conflicted dirty tabs instead of silently skipping them', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      let conflictDisk = makeTextContent('conflict.ts', 'v0', 'v0')
+      const writes: string[] = []
+
+      hostMock.mockImplementation((method: string, params?: { path?: string }) => {
+        if (method === 'files.read') {
+          if (params?.path === 'conflict.ts') return Promise.resolve(conflictDisk)
+          return Promise.resolve(makeTextContent(params?.path ?? 'x', 'clean', 'v0'))
+        }
+        if (method === 'files.write') {
+          writes.push(params?.path ?? '')
+          return Promise.resolve({ version: 'v1', size: 5 })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      for (const path of ['clean.ts', 'conflict.ts', 'keep.ts']) {
+        viewMod.openFileTab(panel, { kind: 'file', id: path })
+        filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      }
+      await flushMicrotasks()
+
+      filesMod.putBuffer(project, {
+        path: 'conflict.ts',
+        version: 'v0',
+        base: EditorState.create({ doc: 'v0' }).doc,
+        state: EditorState.create({ doc: 'local edit' }),
+        scroll: null,
+        jumped: 0,
+      })
+      filesMod.setDirty(project, 'conflict.ts', true)
+
+      conflictDisk = makeTextContent('conflict.ts', 'disk edit', 'v2')
+      filesMod.readAgain(project, 'conflict.ts')
+      await flushMicrotasks()
+      expect(
+        filesMod.useFilesStore.getState().open[project]?.find((f) => f.path === 'conflict.ts')
+          ?.changedOnDisk,
+      ).toBe(true)
+
+      viewMod.selectFileTab(panel, 'file:keep.ts')
+      const result = await filesMod.closeFileTabsBatch(panel, project, ['clean.ts', 'conflict.ts'])
+
+      expect(writes).toEqual([])
+      expect(result).toEqual({
+        closed: ['clean.ts'],
+        blocked: [{ path: 'conflict.ts', reason: 'conflict', error: null }],
+        focused: 'conflict.ts',
+        prompted: 'conflict.ts',
+      })
+      expect(viewMod.useViewStore.getState().sideDocs[panel]?.map((t) => t.id)).toEqual([
+        'conflict.ts',
+        'keep.ts',
+      ])
+      expect(viewMod.useViewStore.getState().sideFile[panel]).toBe('file:conflict.ts')
+      expect(filesMod.useFilesStore.getState().pending).toEqual({
+        projectPath: project,
+        panel,
+        path: 'conflict.ts',
+      })
+      expect(filesMod.getBuffer(project, 'conflict.ts')?.state.sliceDoc()).toBe('local edit')
+    })
+
+    it('surfaces autoSaveFile failures and chains confirmation across multiple blocked tabs', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      let conflictDisk = makeTextContent('race-conflict.ts', 'v0', 'v0')
+
+      hostMock.mockImplementation((method: string, params?: { path?: string }) => {
+        if (method === 'files.read') {
+          if (params?.path === 'race-conflict.ts') return Promise.resolve(conflictDisk)
+          return Promise.resolve(makeTextContent(params?.path ?? 'x', 'v0', 'v0'))
+        }
+        if (method === 'files.write') {
+          if (params?.path === 'ok.ts') return Promise.resolve({ version: 'v1', size: 6 })
+          if (params?.path === 'fail.ts') return Promise.reject(new Error('disk full'))
+          if (params?.path === 'race-conflict.ts') {
+            conflictDisk = makeTextContent('race-conflict.ts', 'external', 'v2')
+            return Promise.reject(Object.assign(new Error('conflict'), { code: 'conflict' }))
+          }
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      for (const path of ['clean.ts', 'ok.ts', 'fail.ts', 'race-conflict.ts', 'keep.ts']) {
+        viewMod.openFileTab(panel, { kind: 'file', id: path })
+        filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      }
+      await flushMicrotasks()
+
+      for (const path of ['ok.ts', 'fail.ts', 'race-conflict.ts']) {
+        filesMod.putBuffer(project, {
+          path,
+          version: 'v0',
+          base: EditorState.create({ doc: 'v0' }).doc,
+          state: EditorState.create({ doc: `edit-${path}` }),
+          scroll: null,
+          jumped: 0,
+        })
+        filesMod.setDirty(project, path, true)
+      }
+
+      viewMod.selectFileTab(panel, 'file:keep.ts')
+      const result = await filesMod.closeFileTabsBatch(panel, project, [
+        'clean.ts',
+        'ok.ts',
+        'fail.ts',
+        'race-conflict.ts',
+      ])
+
+      expect(result.closed).toEqual(['clean.ts', 'ok.ts'])
+      expect(result.blocked).toEqual([
+        { path: 'fail.ts', reason: 'save-failed', error: 'disk full' },
+        { path: 'race-conflict.ts', reason: 'conflict', error: null },
+      ])
+      expect(result.focused).toBe('fail.ts')
+      expect(result.prompted).toBe('fail.ts')
+      expect(viewMod.useViewStore.getState().sideFile[panel]).toBe('file:fail.ts')
+      expect(filesMod.useFilesStore.getState().pending).toEqual({
+        projectPath: project,
+        panel,
+        path: 'fail.ts',
+      })
+      expect(filesMod.useFilesStore.getState().pendingQueue).toEqual([
+        { projectPath: project, panel, path: 'race-conflict.ts' },
+      ])
+
+      // Discarding the first blocked tab advances focus + prompt to the second blocked tab.
+      const discarded = await filesMod.answerPending('discard')
+      expect(discarded).toEqual({ projectPath: project, panel, path: 'fail.ts' })
+      filesMod.closeFileTab(panel, project, discarded!.path)
+      expect(viewMod.useViewStore.getState().sideFile[panel]).toBe('file:race-conflict.ts')
+      expect(filesMod.useFilesStore.getState().pending).toEqual({
+        projectPath: project,
+        panel,
+        path: 'race-conflict.ts',
+      })
+      expect(filesMod.useFilesStore.getState().pendingQueue).toEqual([])
+
+      // Cancelling dismisses the prompt and leaves the conflicted tab focused for resolution.
+      expect(await filesMod.answerPending('cancel')).toBeNull()
+      expect(filesMod.useFilesStore.getState().pending).toBeNull()
+      expect(viewMod.useViewStore.getState().sideFile[panel]).toBe('file:race-conflict.ts')
+      expect(viewMod.useViewStore.getState().sideDocs[panel]?.map((t) => t.id)).toEqual([
+        'race-conflict.ts',
+        'keep.ts',
+      ])
+    })
+
+    it('stops the pending queue when retrying save fails and advances when save succeeds', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      let allowWrite = false
+
+      hostMock.mockImplementation((method: string, params?: { path?: string }) => {
+        if (method === 'files.read') {
+          return Promise.resolve(makeTextContent(params?.path ?? 'x', 'v0', 'v0'))
+        }
+        if (method === 'files.write') {
+          if (!allowWrite) return Promise.reject(new Error('permission denied'))
+          return Promise.resolve({ version: 'v1', size: 5 })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      for (const path of ['a.ts', 'b.ts', 'keep.ts']) {
+        viewMod.openFileTab(panel, { kind: 'file', id: path })
+        filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      }
+      await flushMicrotasks()
+
+      for (const path of ['a.ts', 'b.ts']) {
+        filesMod.putBuffer(project, {
+          path,
+          version: 'v0',
+          base: EditorState.create({ doc: 'v0' }).doc,
+          state: EditorState.create({ doc: 'edits' }),
+          scroll: null,
+          jumped: 0,
+        })
+        filesMod.setDirty(project, path, true)
+      }
+
+      await filesMod.closeFileTabsBatch(panel, project, ['a.ts', 'b.ts'])
+      expect(filesMod.useFilesStore.getState().pending?.path).toBe('a.ts')
+      expect(filesMod.useFilesStore.getState().pendingQueue.map((item) => item.path)).toEqual([
+        'b.ts',
+      ])
+
+      // Save still fails -> stays on a.ts and clears the queue so the user sees its error bar.
+      expect(await filesMod.answerPending('save')).toBeNull()
+      expect(filesMod.useFilesStore.getState().pending).toBeNull()
+      expect(filesMod.useFilesStore.getState().pendingQueue).toEqual([])
+      expect(viewMod.useViewStore.getState().sideFile[panel]).toBe('file:a.ts')
+
+      // Trigger again, then allow write before confirming Save -> closes a.ts and advances to b.ts.
+      await filesMod.closeFileTabsBatch(panel, project, ['a.ts', 'b.ts'])
+      allowWrite = true
+      const saved = await filesMod.answerPending('save')
+      expect(saved).toEqual({ projectPath: project, panel, path: 'a.ts' })
+      filesMod.closeFileTab(panel, project, saved!.path)
+      expect(filesMod.useFilesStore.getState().pending).toEqual({
+        projectPath: project,
+        panel,
+        path: 'b.ts',
+      })
+      expect(viewMod.useViewStore.getState().sideFile[panel]).toBe('file:b.ts')
+    })
+
+    it('closes elsewhere-held conflicted tabs and ignores tabs closed while autosave is in flight', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panelA = 's1'
+      const panelB = 's2'
+      const write = deferred<{ version: string; size: number }>()
+      let sharedDisk = makeTextContent('shared.ts', 'v0', 'v0')
+
+      hostMock.mockImplementation((method: string, params?: { path?: string }) => {
+        if (method === 'files.read') {
+          if (params?.path === 'shared.ts') return Promise.resolve(sharedDisk)
+          return Promise.resolve(makeTextContent(params?.path ?? 'x', 'v0', 'v0'))
+        }
+        if (method === 'files.write') return write.promise
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panelA, project)
+      filesMod.notePanel(panelB, project)
+      viewMod.openFileTab(panelA, { kind: 'file', id: 'shared.ts' })
+      viewMod.openFileTab(panelB, { kind: 'file', id: 'shared.ts' })
+      viewMod.openFileTab(panelA, { kind: 'file', id: 'vanished.ts' })
+      filesMod.showOpenFile(project, { kind: 'file', id: 'shared.ts', preview: false })
+      filesMod.showOpenFile(project, { kind: 'file', id: 'vanished.ts', preview: false })
+      await flushMicrotasks()
+
+      for (const path of ['shared.ts', 'vanished.ts']) {
+        filesMod.putBuffer(project, {
+          path,
+          version: 'v0',
+          base: EditorState.create({ doc: 'v0' }).doc,
+          state: EditorState.create({ doc: `dirty-${path}` }),
+          scroll: null,
+          jumped: 0,
+        })
+        filesMod.setDirty(project, path, true)
+      }
+
+      sharedDisk = makeTextContent('shared.ts', 'disk', 'v2')
+      filesMod.readAgain(project, 'shared.ts')
+      await flushMicrotasks()
+
+      const batchPromise = filesMod.closeFileTabsBatch(panelA, project, [
+        'shared.ts',
+        'vanished.ts',
+      ])
+      // Close vanished.ts manually before its in-flight autosave rejects.
+      filesMod.closeFileTab(panelA, project, 'vanished.ts')
+      write.reject(new Error('network lost'))
+
+      const result = await batchPromise
+      expect(result).toEqual({
+        closed: ['shared.ts'],
+        blocked: [],
+        focused: null,
+        prompted: null,
+      })
+      // shared.ts stays open in panelB with its dirty buffer intact.
+      expect(viewMod.useViewStore.getState().sideDocs[panelB]?.map((t) => t.id)).toEqual([
+        'shared.ts',
+      ])
+      expect(filesMod.getBuffer(project, 'shared.ts')?.state.sliceDoc()).toBe('dirty-shared.ts')
+      expect(filesMod.useFilesStore.getState().pending).toBeNull()
+    })
+
+    it('appends to pendingQueue without clobbering an already-open confirmation dialog', async () => {
+      const filesMod = await import('./files')
+      const viewMod = await import('./view')
+
+      const project = '/project'
+      const panel = 's1'
+      let secondDisk = makeTextContent('second.ts', 'v0', 'v0')
+
+      hostMock.mockImplementation((method: string, params?: { path?: string }) => {
+        if (method === 'files.read') {
+          if (params?.path === 'second.ts') return Promise.resolve(secondDisk)
+          return Promise.resolve(makeTextContent(params?.path ?? 'x', 'v0', 'v0'))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      filesMod.notePanel(panel, project)
+      for (const path of ['first.ts', 'second.ts']) {
+        viewMod.openFileTab(panel, { kind: 'file', id: path })
+        filesMod.showOpenFile(project, { kind: 'file', id: path, preview: false })
+      }
+      await flushMicrotasks()
+
+      for (const path of ['first.ts', 'second.ts']) {
+        filesMod.putBuffer(project, {
+          path,
+          version: 'v0',
+          base: EditorState.create({ doc: 'v0' }).doc,
+          state: EditorState.create({ doc: `dirty-${path}` }),
+          scroll: null,
+          jumped: 0,
+        })
+        filesMod.setDirty(project, path, true)
+      }
+
+      secondDisk = makeTextContent('second.ts', 'disk', 'v2')
+      filesMod.readAgain(project, 'second.ts')
+      await flushMicrotasks()
+
+      viewMod.selectFileTab(panel, 'file:first.ts')
+      expect(filesMod.asksBeforeClose(panel, project, 'first.ts')).toBe(true)
+
+      const result = await filesMod.closeFileTabsBatch(panel, project, ['second.ts'])
+      expect(result).toEqual({
+        closed: [],
+        blocked: [{ path: 'second.ts', reason: 'conflict', error: null }],
+        focused: null,
+        prompted: null,
+      })
+      expect(filesMod.useFilesStore.getState().pending?.path).toBe('first.ts')
+      expect(filesMod.useFilesStore.getState().pendingQueue).toEqual([
+        { projectPath: project, panel, path: 'second.ts' },
+      ])
+      expect(viewMod.useViewStore.getState().sideFile[panel]).toBe('file:first.ts')
+    })
+  })
+
+  describe('terminals reattach liveness & xterm WebGL disposal (#6484)', () => {
+    it('skips stale replay callbacks if a terminal disappears, goes stale, or changes sink during attach', async () => {
+      const termsMod = await import('./terminals')
+      const hostId = 'remote-host-1'
+      const makeInfo = (id: string) => ({
+        id,
+        projectPath: '/remote/proj',
+        sessionId: 's1',
+        shell: '/bin/zsh',
+        title: 'zsh',
+        name: null,
+        namedBy: null,
+        createdAt: 1,
+        busy: false,
+        exitCode: null,
+        owner: null,
+        agentAllowed: false,
+        control: { kind: 'idle' as const },
+        waiting: null,
+        localUrl: null,
+      })
+
+      for (const id of ['t-gone', 't-stale', 't-replaced', 't-live']) {
+        terminalHosts.set(id, hostId)
+      }
+      termsMod.useTerminalsStore.setState({
+        byId: {
+          't-gone': { ...makeInfo('t-gone'), activity: false, stale: false },
+          't-stale': { ...makeInfo('t-stale'), activity: false, stale: false },
+          't-replaced': { ...makeInfo('t-replaced'), activity: false, stale: false },
+          't-live': { ...makeInfo('t-live'), activity: false, stale: false },
+        },
+      })
+
+      const goneReplay = vi.fn()
+      const staleReplay = vi.fn()
+      const oldReplacedReplay = vi.fn()
+      const newReplacedReplay = vi.fn()
+      const liveReplay = vi.fn()
+
+      termsMod.setSink('t-gone', () => {}, goneReplay)
+      termsMod.setSink('t-stale', () => {}, staleReplay)
+      termsMod.setSink('t-replaced', () => {}, oldReplacedReplay)
+      termsMod.setSink('t-live', () => {}, liveReplay)
+
+      const attachDeferred = new Map<string, Deferred<{ replay: string }>>()
+      terminalsAtMock.mockResolvedValue([
+        makeInfo('t-gone'),
+        makeInfo('t-stale'),
+        makeInfo('t-replaced'),
+        makeInfo('t-live'),
+      ])
+      terminalsMock.mockImplementation((method: string, params?: { id?: string }) => {
+        if (method === 'terminals.attach' && params?.id) {
+          const d = deferred<{ replay: string }>()
+          attachDeferred.set(params.id, d)
+          return d.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      const reattaching = termsMod.reattachTerminals(hostId)
+      await flushMicrotasks()
+      expect(attachDeferred.size).toBe(4)
+
+      // Mutate liveness across the in-flight attach await.
+      termsMod.useTerminalsStore.setState((s) => {
+        const byId = { ...s.byId }
+        delete byId['t-gone']
+        return { byId }
+      })
+      termsMod.endTerminals(['t-stale'])
+      termsMod.setSink('t-replaced', () => {}, newReplacedReplay)
+
+      for (const [id, d] of attachDeferred) {
+        d.resolve({ replay: `replay:${id}` })
+      }
+      await reattaching
+
+      expect(goneReplay).not.toHaveBeenCalled()
+      expect(staleReplay).not.toHaveBeenCalled()
+      expect(oldReplacedReplay).not.toHaveBeenCalled()
+      expect(newReplacedReplay).not.toHaveBeenCalled()
+      expect(liveReplay).toHaveBeenCalledTimes(1)
+      expect(liveReplay).toHaveBeenCalledWith('replay:t-live')
+    })
+
+    it('clears instance.visible on disposeInstance and aborts in-flight loadWebgl without leaking WebGL2 contexts', async () => {
+      let webglConstructed = 0
+      const addonDisposed = vi.fn()
+
+      class FakeTerminal {
+        element: HTMLElement | null = null
+        cols = 80
+        rows = 24
+        options: Record<string, unknown> = {}
+        unicode = { register: () => {}, activeVersion: '' }
+        parser = { registerOscHandler: () => ({ dispose() {} }) }
+        buffer = { active: { viewportY: 0, baseY: 0 } }
+        loadAddon() {}
+        attachCustomKeyEventHandler() {}
+        onData() {}
+        open(el: HTMLElement) {
+          this.element = el
+        }
+        write() {}
+        reset() {}
+        resize() {}
+        refresh() {}
+        dispose() {}
+      }
+      class FakeFitAddon {
+        proposeDimensions() {
+          return { cols: 80, rows: 24 }
+        }
+      }
+      class FakeWebglAddon {
+        constructor() {
+          webglConstructed++
+        }
+        onContextLoss() {}
+        dispose() {
+          addonDisposed()
+        }
+      }
+      class FakeWebLinksAddon {}
+
+      vi.doMock('@xterm/xterm', () => ({ Terminal: FakeTerminal }))
+      vi.doMock('@xterm/addon-fit', () => ({ FitAddon: FakeFitAddon }))
+      vi.doMock('@xterm/addon-webgl', () => ({ WebglAddon: FakeWebglAddon }))
+      vi.doMock('@xterm/addon-web-links', () => ({ WebLinksAddon: FakeWebLinksAddon }))
+      vi.doMock('@xterm/xterm/css/xterm.css', () => ({}))
+
+      const makeEl = () => ({
+        className: '',
+        dataset: {} as Record<string, string>,
+        isConnected: false,
+        style: {},
+        appendChild() {},
+        remove() {},
+        addEventListener() {},
+        closest() {
+          return null
+        },
+        querySelectorAll() {
+          return []
+        },
+        getBoundingClientRect() {
+          return { left: 0, top: 0, width: 800, height: 400 }
+        },
+      })
+      vi.stubGlobal('document', {
+        documentElement: makeEl(),
+        fonts: { load: () => Promise.resolve([]) },
+        createElement: () => makeEl(),
+      })
+      vi.stubGlobal('getComputedStyle', () => ({
+        getPropertyValue: () => '',
+      }))
+      vi.stubGlobal(
+        'MutationObserver',
+        class {
+          observe() {}
+          disconnect() {}
+        },
+      )
+
+      terminalsMock.mockResolvedValue({ replay: '' })
+
+      const termsMod = await import('./terminals')
+      const registryMod = await import('../features/terminal/xterm-registry')
+
+      termsMod.useTerminalsStore.setState({
+        byId: {
+          't-webgl': {
+            id: 't-webgl',
+            projectPath: '/project',
+            sessionId: 's1',
+            shell: '/bin/zsh',
+            title: 'zsh',
+            name: null,
+            namedBy: null,
+            createdAt: 1,
+            busy: false,
+            exitCode: null,
+            owner: null,
+            agentAllowed: false,
+            control: { kind: 'idle' },
+            waiting: null,
+            localUrl: null,
+            activity: false,
+            stale: false,
+          },
+        },
+      })
+
+      const instance = await registryMod.getInstance('t-webgl')
+      const container = makeEl() as unknown as HTMLElement
+
+      // Mount starts async loadWebgl (suspended at await loadModules()).
+      registryMod.mount(instance, container, true)
+      expect(instance.visible).toBe(true)
+
+      // Dispose synchronously while loadWebgl is still in flight.
+      termsMod.useTerminalsStore.setState({ byId: {} })
+      expect(instance.disposed).toBe(true)
+      expect(instance.visible).toBe(false)
+      expect(instance.container).toBeNull()
+
+      // Let the suspended loadWebgl continuation resume: must bail out and never construct WebglAddon.
+      await flushMicrotasks()
+      expect(webglConstructed).toBe(0)
+      expect(instance.webgl).toBeNull()
+
+      // Late mount attempt on the disposed instance must also be ignored.
+      registryMod.mount(instance, container, true)
+      await flushMicrotasks()
+      expect(instance.visible).toBe(false)
+      expect(webglConstructed).toBe(0)
+    })
+  })
+
+  describe('settings roles host switching state isolation (#6466)', () => {
+    it('discards previous host roles/rolesDir on host switch and reports error state without stale entries', async () => {
+      const rolesMod = await import('../features/settings/roles/roles-section')
+      const hostARole = {
+        ref: 'user:reviewer',
+        slug: 'reviewer',
+        title: 'Reviewer',
+        description: 'Reviews PRs',
+        body: 'Review carefully.',
+        suggests: {},
+        needs: { skills: [], mcp: [] },
+        origin: { kind: 'user' as const },
+        file: '/host-a/roles/reviewer.md',
+      }
+      const hostAReady = {
+        hostId: 'host-a',
+        status: 'ready' as const,
+        roles: [hostARole],
+        rolesDir: '/host-a/roles',
+        error: null,
+      }
+
+      // On host-a, roles and rolesDir render normally.
+      expect(rolesMod.resolveRolesViewState(hostAReady, 'host-a', true)).toEqual({
+        status: 'ready',
+        roles: [hostARole],
+        rolesDir: '/host-a/roles',
+        error: null,
+      })
+
+      // Immediately upon switching to host-b (before host-b finishes loading), host-a state is discarded.
+      expect(rolesMod.resolveRolesViewState(hostAReady, 'host-b', true)).toEqual({
+        status: 'loading',
+        roles: [],
+        rolesDir: null,
+        error: null,
+      })
+
+      // Even when inactive, host-a roles are never exposed for host-b.
+      expect(rolesMod.resolveRolesViewState(hostAReady, 'host-b', false)).toEqual({
+        status: 'ready',
+        roles: [],
+        rolesDir: null,
+        error: null,
+      })
+
+      // After host-b request fails, state is error with empty roles and null rolesDir.
+      const hostBFailed = {
+        hostId: 'host-b',
+        status: 'error' as const,
+        roles: [] as [],
+        rolesDir: null,
+        error: 'Host unreachable',
+      }
+      expect(rolesMod.resolveRolesViewState(hostBFailed, 'host-b', true)).toEqual({
+        status: 'error',
+        roles: [],
+        rolesDir: null,
+        error: 'Host unreachable',
+      })
+    })
+  })
+
+  describe('long-session auto-fold pagination budget, replica trimming, and estimate caching (#6358)', () => {
+    it('caps restingAtBottom auto loadOlder and pauses stalled collapsed turns while allowing manual pagination', async () => {
+      const rp = await import('@renderer/features/session/reading-position')
+      const shortViewport = { scrollTop: 0, clientHeight: 800, scrollHeight: 160 }
+      const tallViewport = { scrollTop: 0, clientHeight: 800, scrollHeight: 2400 }
+
+      // First mount on a short session (< 500 entries) allows 1 resting auto-load.
+      expect(
+        rp.nearStartAction(shortViewport, {
+          held: false,
+          returnPending: false,
+          shownFrom: 0,
+          hasOlder: true,
+          restingAtBottom: true,
+          restingAutoLoads: 0,
+          loadedEntries: 102,
+        }),
+      ).toBe('load-older')
+
+      // Once MAX_RESTING_AUTO_LOAD_OLDER is spent, resting auto-load pauses instead of cascading.
+      const budgetSpent = {
+        held: false,
+        returnPending: false,
+        shownFrom: 0,
+        hasOlder: true,
+        restingAtBottom: true,
+        restingAutoLoads: rp.MAX_RESTING_AUTO_LOAD_OLDER,
+        loadedEntries: 150,
+      }
+      expect(rp.nearStartAction(shortViewport, budgetSpent)).toBe('none')
+      expect(rp.isLoadOlderAutoPaused(shortViewport, budgetSpent)).toBe(true)
+
+      // Initial page already at PAGE_LIMIT (500 entries) triggers 0 resting auto-loads.
+      const fullFirstPage = {
+        held: false,
+        returnPending: false,
+        shownFrom: 0,
+        hasOlder: true,
+        restingAtBottom: true,
+        restingAutoLoads: 0,
+        loadedEntries: rp.MAX_RESTING_AUTO_LOAD_ENTRIES,
+      }
+      expect(rp.nearStartAction(shortViewport, fullFirstPage)).toBe('none')
+      expect(rp.isLoadOlderAutoPaused(shortViewport, fullFirstPage)).toBe(true)
+
+      // Already-loaded items (`shownFrom > 0`) still reveal via show-more without RPCs.
+      expect(
+        rp.nearStartAction(shortViewport, {
+          ...fullFirstPage,
+          shownFrom: 4,
+        }),
+      ).toBe('show-more')
+
+      // Explicit user scroll (`restingAtBottom: false`) resumes load-older near top.
+      expect(
+        rp.nearStartAction(tallViewport, {
+          held: false,
+          returnPending: false,
+          shownFrom: 0,
+          hasOlder: true,
+          restingAtBottom: false,
+          restingAutoLoads: rp.MAX_RESTING_AUTO_LOAD_OLDER,
+          loadedEntries: 600,
+        }),
+      ).toBe('load-older')
+
+      // Stalled non-resting collapsed turn pauses until next scroll gesture clears the flag.
+      const stalledOpts = {
+        held: false,
+        returnPending: false,
+        shownFrom: 0,
+        hasOlder: true,
+        restingAtBottom: false,
+        stalledWithoutScroll: true,
+      }
+      expect(rp.nearStartAction(tallViewport, stalledOpts)).toBe('none')
+      expect(rp.isLoadOlderAutoPaused(tallViewport, stalledOpts)).toBe(true)
+    })
+
+    it('retains single-page background replicas and trims multi-page background replicas to their tail boundary', async () => {
+      const threadsMod = await import('./threads')
+
+      const makeEntries = (prefix: string, start: number, count: number): ThreadEntry[] =>
+        Array.from({ length: count }, (_, i) => ({
+          kind: 'thought' as const,
+          id: `${prefix}-${start + i}`,
+          markdown: `step ${start + i}`,
+          streaming: false,
+        }))
+
+      const makePagedSnapshot = (
+        sessionId: string,
+        entries: ThreadEntry[],
+        older: number | null,
+      ): SessionSnapshot => ({
+        ...makeSnapshot(sessionId, 1),
+        entries,
+        older,
+      })
+
+      const unwatched: string[] = []
+      const opened: string[] = []
+      const pageRequests: { sessionId: string; before: number }[] = []
+
+      hostMock.mockImplementation(
+        (method: string, params?: { sessionId?: string; before?: number }) => {
+          const id = params?.sessionId ?? ''
+          if (method === 'sessions.unwatch') {
+            unwatched.push(id)
+            return Promise.resolve(undefined)
+          }
+          if (method === 'sessions.watch') return Promise.resolve(undefined)
+          if (method === 'sessions.open') {
+            opened.push(id)
+            if (id === 'S-single') {
+              return Promise.resolve(makePagedSnapshot(id, makeEntries('s', 500, 500), 500))
+            }
+            if (id === 'S-multi') {
+              return Promise.resolve(makePagedSnapshot(id, makeEntries('m', 1500, 500), 1500))
+            }
+            return Promise.resolve(makeSnapshot(id, 1))
+          }
+          if (method === 'sessions.page') {
+            const before = params?.before ?? 0
+            pageRequests.push({ sessionId: id, before })
+            if (before === 1500) {
+              const planEntry: ThreadEntry = {
+                kind: 'plan',
+                id: 'plan-1000',
+                items: [{ content: 'kept plan', status: 'in_progress', priority: 'high' }],
+              }
+              return Promise.resolve({
+                entries: [planEntry, ...makeEntries('m', 1001, 499)],
+                older: 1000,
+              })
+            }
+            if (before === 1000) {
+              const olderPlan: ThreadEntry = {
+                kind: 'plan',
+                id: 'plan-500',
+                items: [{ content: 'trimmed plan', status: 'in_progress', priority: 'high' }],
+              }
+              return Promise.resolve({
+                entries: [olderPlan, ...makeEntries('m', 501, 499)],
+                older: 500,
+              })
+            }
+            return Promise.resolve({ entries: [], older: null })
+          }
+          return Promise.resolve(undefined)
+        },
+      )
+
+      // 1. Single 500-entry page stays intact across switching through 2 other sessions (no eviction).
+      threadsMod.keepWatched(['S-single'])
+      await threadsMod.focusSession('S-single')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-single']?.state?.order).toHaveLength(
+        500,
+      )
+      const tailEntryRefBefore =
+        threadsMod.useThreadsStore.getState().replicas['S-single']?.state?.byId['s-999']
+
+      // 2. Multi-page session loads 2 older pages (1,500 entries total > MAX_BACKGROUND_REPLICA_ENTRIES).
+      threadsMod.keepWatched(['S-multi'])
+      await threadsMod.focusSession('S-multi')
+      const multiTailEntryRef =
+        threadsMod.useThreadsStore.getState().replicas['S-multi']?.state?.byId['m-1999']
+      await threadsMod.loadOlder('S-multi')
+      await threadsMod.loadOlder('S-multi')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-multi']?.state?.order).toHaveLength(
+        1500,
+      )
+      expect(threadsMod.useThreadsStore.getState().replicas['S-multi']?.older).toBe(500)
+
+      // Switch to S-other1 then S-other2 so both S-single and S-multi become non-mostRecent background replicas.
+      threadsMod.keepWatched(['S-other1'])
+      await threadsMod.focusSession('S-other1')
+      threadsMod.keepWatched(['S-other2'])
+      await threadsMod.focusSession('S-other2')
+
+      // S-single was NOT evicted and kept its exact entry references.
+      expect(unwatched).not.toContain('S-single')
+      const singleAfter = threadsMod.useThreadsStore.getState().replicas['S-single']
+      expect(singleAfter?.status).toBe('ready')
+      expect(singleAfter?.state?.order).toHaveLength(500)
+      expect(singleAfter?.state?.byId['s-999']).toBe(tailEntryRefBefore)
+
+      // S-multi was NOT dropped; it was trimmed back to the 1,000-entry boundary with exact `older = 1000`
+      // and preserved the latest plan from the trimmed prefix in `replica.plan`.
+      expect(unwatched).not.toContain('S-multi')
+      const multiAfter = threadsMod.useThreadsStore.getState().replicas['S-multi']
+      expect(multiAfter?.status).toBe('ready')
+      expect(multiAfter?.state?.order).toHaveLength(1000)
+      expect(multiAfter?.older).toBe(1000)
+      expect(multiAfter?.plan?.id).toBe('plan-500')
+      expect(multiAfter?.state?.byId['m-1999']).toBe(multiTailEntryRef)
+
+      // Focusing S-multi again is a hot switch (no second sessions.open) and loadOlder resumes from older=1000.
+      const opensBefore = opened.filter((id) => id === 'S-multi').length
+      threadsMod.keepWatched(['S-multi'])
+      await threadsMod.focusSession('S-multi')
+      expect(opened.filter((id) => id === 'S-multi').length).toBe(opensBefore)
+
+      await threadsMod.loadOlder('S-multi')
+      expect(pageRequests.at(-1)).toEqual({ sessionId: 'S-multi', before: 1000 })
+      expect(threadsMod.useThreadsStore.getState().replicas['S-multi']?.state?.order).toHaveLength(
+        1500,
+      )
+      expect(threadsMod.useThreadsStore.getState().replicas['S-multi']?.older).toBe(500)
+    })
+
+    it('caches estimateOf across identical and shareSignatureSlot-linked byId snapshots', async () => {
+      const { estimateOf, shareSignatureSlot } =
+        await import('@renderer/features/session/thread-items')
+      let reads = 0
+      const tool1: ToolEntry = {
+        kind: 'tool',
+        id: 't1',
+        toolKind: 'other',
+        get title() {
+          reads++
+          return 'Run shell'
+        },
+        status: 'completed',
+        locations: [],
+        content: [],
+        permission: null,
+        permissionResult: null,
+      }
+      const agent1: ThreadEntry = {
+        kind: 'agent',
+        id: 'a1',
+        markdown: 'hello',
+        attachments: [],
+        streaming: true,
+      }
+      const baseSession = makeSnapshot('s-est', 1).session
+      const state1: ThreadState = {
+        session: baseSession,
+        order: ['t1', 'a1'],
+        byId: { t1: tool1, a1: agent1 },
+      }
+      const turnItem = {
+        type: 'turn_steps' as const,
+        key: 'turn:t1',
+        ids: ['t1'],
+        items: [],
+      }
+
+      expect(estimateOf(turnItem, state1.byId)).toBe(32)
+      expect(reads).toBe(1)
+
+      // Repeat call on the same byId (e.g. remount / re-render) hits the cache without rescanning.
+      expect(estimateOf(turnItem, state1.byId)).toBe(32)
+      expect(reads).toBe(1)
+
+      // Streaming agent text delta sharing signature slot also reuses the cached turn estimate.
+      const state2: ThreadState = {
+        session: baseSession,
+        order: state1.order,
+        byId: { ...state1.byId, a1: { ...agent1, markdown: 'hello world' } },
+      }
+      shareSignatureSlot(state1, state2)
+      expect(estimateOf(turnItem, state2.byId)).toBe(32)
+      expect(reads).toBe(1)
+    })
+  })
+
+  describe('Bot memory store version gating (#6540)', () => {
+    it('skips redundant memory.query when cached version matches, handles mid-flight memory.changed, and honors force', async () => {
+      const memStore = await import('./memory')
+      const botMem = await import('@renderer/features/bots/bot-memory-store')
+
+      const makeEntry = (id: string, title: string) => ({
+        id,
+        title,
+        description: title,
+        body: title,
+        createdAt: 1,
+        updatedAt: 1,
+        source: { agentId: null, sessionId: null },
+      })
+
+      const firstFetch = deferred<{ items: ReturnType<typeof makeEntry>[]; hasMore: boolean }>()
+      const secondFetch = deferred<{ items: ReturnType<typeof makeEntry>[]; hasMore: boolean }>()
+      let queryCalls = 0
+
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'memory.query') {
+          queryCalls++
+          if (queryCalls === 1) return firstFetch.promise
+          if (queryCalls === 2) return secondFetch.promise
+          return Promise.resolve({ items: [makeEntry('m-3', 'third')], hasMore: false })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // 1. Concurrent callers at version 0 coalesce onto one memory.query RPC.
+      const p1 = botMem.refreshBotMemory('bot-1', { home: null })
+      const p2 = botMem.refreshBotMemory('bot-1', { home: null })
+      expect(queryCalls).toBe(1)
+
+      // Mid-flight memory.changed bumps version 0 -> 1 BEFORE firstFetch resolves.
+      memStore.memoryChanged(null)
+
+      firstFetch.resolve({ items: [makeEntry('m-1', 'stale-v0')], hasMore: false })
+      await Promise.all([p1, p2])
+      expect(botMem.useBotMemoryStore.getState().fetchedVersion['bot-1']).toEqual({
+        hostKey: '',
+        version: 0,
+      })
+
+      // 2. Because version was captured BEFORE the first RPC, the next call sees 0 !== 1 and refetches!
+      const p3 = botMem.refreshBotMemory('bot-1', { home: null })
+      expect(queryCalls).toBe(2)
+      secondFetch.resolve({ items: [makeEntry('m-2', 'fresh-v1')], hasMore: false })
+      const fresh = await p3
+      expect(fresh.map((item) => item.id)).toEqual(['m-2'])
+      expect(botMem.useBotMemoryStore.getState().fetchedVersion['bot-1']).toEqual({
+        hostKey: '',
+        version: 1,
+      })
+
+      // 3. Subsequent view switches at the same version (1) skip memory.query completely.
+      const cached = await botMem.refreshBotMemory('bot-1', { home: null })
+      expect(queryCalls).toBe(2)
+      expect(cached.map((item) => item.id)).toEqual(['m-2'])
+
+      // 4. Explicit force bypasses the version cache and issues a fresh RPC.
+      const forced = await botMem.refreshBotMemory('bot-1', { home: null, force: true })
+      expect(queryCalls).toBe(3)
+      expect(forced.map((item) => item.id)).toEqual(['m-3'])
+
+      // 5. Custom fetchList always runs without skipping.
+      const customFetch = vi.fn(async () => [makeEntry('m-custom', 'custom')])
+      const custom = await botMem.refreshBotMemory('bot-1', customFetch)
+      expect(customFetch).toHaveBeenCalledTimes(1)
+      expect(custom.map((item) => item.id)).toEqual(['m-custom'])
+    })
+  })
+
+  describe('threads store rewatchAll generation & focusSession error recovery (#6481)', () => {
+    it('starts a new-generation snapshot on rewatchAll instead of coalescing onto an older in-flight request', async () => {
+      const threadsMod = await import('./threads')
+
+      const open1 = deferred<SessionSnapshot>()
+      const watch1 = deferred<undefined>()
+      const snap2 = deferred<SessionSnapshot>()
+      const openOther = deferred<SessionSnapshot>()
+      let snapshotCalls = 0
+      let watchCalls = 0
+
+      hostMock.mockImplementation((method: string, params?: { sessionId?: string }) => {
+        const id = params?.sessionId ?? ''
+        if (method === 'sessions.watch') {
+          if (id === 'S-rewatch') {
+            watchCalls++
+            // First watch is from focusSession; second is from rewatchAll.
+            return watchCalls === 1 ? Promise.resolve(undefined) : watch1.promise
+          }
+          return Promise.resolve(undefined)
+        }
+        if (method === 'sessions.open') {
+          if (id === 'S-rewatch') return open1.promise
+          if (id === 'S-untouched') return openOther.promise
+        }
+        if (method === 'sessions.snapshot' && id === 'S-rewatch') {
+          snapshotCalls++
+          return snap2.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Start initial opens for both sessions and leave them pending.
+      const firstFocus = threadsMod.focusSession('S-rewatch')
+      const otherFocus = threadsMod.focusSession('S-untouched')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-rewatch']?.status).toBe('loading')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-untouched']?.status).toBe('loading')
+
+      // Trigger rewatchAll scoped only to S-rewatch while open1 is still in flight.
+      threadsMod.rewatchAll((id) => id === 'S-rewatch')
+      watch1.resolve(undefined)
+      await flushMicrotasks()
+
+      // Must issue a fresh sessions.snapshot for the bumped generation rather than reusing open1.
+      expect(snapshotCalls).toBe(1)
+
+      // Late resolution of the pre-rewatch open1 must be discarded without clearing snap2.
+      open1.resolve(makeSnapshot('S-rewatch', 1, 'stale-v1'))
+      await firstFocus
+      await flushMicrotasks()
+      expect(threadsMod.useThreadsStore.getState().replicas['S-rewatch']?.status).toBe('loading')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-rewatch']?.state).toBeNull()
+
+      // Newer generation snapshot populates the replica.
+      snap2.resolve(makeSnapshot('S-rewatch', 2, 'fresh-v2'))
+      await flushMicrotasks()
+      const rewatched = threadsMod.useThreadsStore.getState().replicas['S-rewatch']
+      expect(rewatched?.status).toBe('ready')
+      expect(rewatched?.seq).toBe(2)
+      expect(rewatched?.state?.session.title).toBe('fresh-v2')
+
+      // Excluded session S-untouched was unaffected by the filtered rewatchAll.
+      openOther.resolve(makeSnapshot('S-untouched', 1, 'other-v1'))
+      await otherFocus
+      await flushMicrotasks()
+      const untouched = threadsMod.useThreadsStore.getState().replicas['S-untouched']
+      expect(untouched?.status).toBe('ready')
+      expect(untouched?.state?.session.title).toBe('other-v1')
+    })
+
+    it('discards stale pre-rewatch snapshot rejections both before and after the new snapshot resolves', async () => {
+      const threadsMod = await import('./threads')
+
+      const open1 = deferred<SessionSnapshot>()
+      const snap2 = deferred<SessionSnapshot>()
+      const gapSnap = deferred<SessionSnapshot>()
+      const rewatchSnap = deferred<SessionSnapshot>()
+      let snapCalls = 0
+
+      hostMock.mockImplementation((method: string, params?: { sessionId?: string }) => {
+        const id = params?.sessionId ?? ''
+        if (method === 'sessions.watch') return Promise.resolve(undefined)
+        if (method === 'sessions.open' && id === 'S-a') return open1.promise
+        if (method === 'sessions.open' && id === 'S-b') {
+          return Promise.resolve(makeSnapshot('S-b', 1, 'initial-b'))
+        }
+        if (method === 'sessions.snapshot' && id === 'S-a') return snap2.promise
+        if (method === 'sessions.snapshot' && id === 'S-b') {
+          snapCalls++
+          return snapCalls === 1 ? gapSnap.promise : rewatchSnap.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Case 1: old open1 rejects BEFORE rewatchAll's snap2 resolves -> must stay loading, not error.
+      const focusA = threadsMod.focusSession('S-a')
+      threadsMod.rewatchAll((id) => id === 'S-a')
+      await flushMicrotasks()
+
+      open1.reject(new Error('old connection closed'))
+      await focusA
+      await flushMicrotasks()
+      expect(threadsMod.useThreadsStore.getState().replicas['S-a']?.status).toBe('loading')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-a']?.error).toBeNull()
+
+      snap2.resolve(makeSnapshot('S-a', 2, 'recovered-a'))
+      await flushMicrotasks()
+      expect(threadsMod.useThreadsStore.getState().replicas['S-a']?.status).toBe('ready')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-a']?.state?.session.title).toBe(
+        'recovered-a',
+      )
+
+      // Case 2: gap refetch in flight -> rewatchAll starts newer snapshot that resolves first ->
+      // late rejection of the older gap refetch must not overwrite the ready replica.
+      await threadsMod.focusSession('S-b')
+      threadsMod.receiveBatch({ sessionId: 'S-b', seq: 5, patches: [] })
+      await flushMicrotasks()
+      expect(snapCalls).toBe(1)
+
+      threadsMod.rewatchAll((id) => id === 'S-b')
+      await flushMicrotasks()
+      expect(snapCalls).toBe(2)
+
+      rewatchSnap.resolve(makeSnapshot('S-b', 6, 'fresh-b'))
+      await flushMicrotasks()
+      gapSnap.reject(new Error('stale gap refetch failed'))
+      await flushMicrotasks()
+
+      const replicaB = threadsMod.useThreadsStore.getState().replicas['S-b']
+      expect(replicaB?.status).toBe('ready')
+      expect(replicaB?.error).toBeNull()
+      expect(replicaB?.seq).toBe(6)
+      expect(replicaB?.state?.session.title).toBe('fresh-b')
+    })
+
+    it('resets error status to loading in focusSession for both empty and previously loaded replicas', async () => {
+      const threadsMod = await import('./threads')
+
+      const retryOpen = deferred<SessionSnapshot>()
+      const retrySnap = deferred<SessionSnapshot>()
+      const snapshotParams: Array<{ sessionId?: string; from?: number }> = []
+      let openErrCalls = 0
+      let loadedSnapCalls = 0
+
+      hostMock.mockImplementation(
+        (method: string, params?: { sessionId?: string; from?: number }) => {
+          const id = params?.sessionId ?? ''
+          if (method === 'sessions.watch') return Promise.resolve(undefined)
+          if (method === 'sessions.open') {
+            if (id === 'S-empty-err') {
+              openErrCalls++
+              return openErrCalls === 1
+                ? Promise.reject(new Error('host offline'))
+                : retryOpen.promise
+            }
+            if (id === 'S-loaded-err') {
+              return Promise.resolve({
+                ...makeSnapshot('S-loaded-err', 1, 'loaded-v1'),
+                older: 500,
+              })
+            }
+            return Promise.resolve(makeSnapshot(id, 1))
+          }
+          if (method === 'sessions.snapshot' && id === 'S-loaded-err') {
+            snapshotParams.push(params ?? {})
+            loadedSnapCalls++
+            return loadedSnapCalls === 1
+              ? Promise.reject(new Error('snapshot timeout'))
+              : retrySnap.promise
+          }
+          return Promise.resolve(undefined)
+        },
+      )
+
+      // 1. Initial open fails -> replica enters status: 'error' with state: null.
+      await threadsMod.focusSession('S-empty-err')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-empty-err']).toMatchObject({
+        status: 'error',
+        error: 'host offline',
+        state: null,
+      })
+
+      // Switch away and back while the retry open is pending -> must immediately reset to loading.
+      await threadsMod.focusSession('S-other')
+      const emptyRetry = threadsMod.focusSession('S-empty-err')
+      expect(threadsMod.useThreadsStore.getState().replicas['S-empty-err']).toMatchObject({
+        status: 'loading',
+        error: null,
+        state: null,
+      })
+
+      retryOpen.resolve(makeSnapshot('S-empty-err', 2, 'recovered-empty'))
+      await emptyRetry
+      expect(threadsMod.useThreadsStore.getState().replicas['S-empty-err']).toMatchObject({
+        status: 'ready',
+        error: null,
+        seq: 2,
+      })
+      expect(
+        threadsMod.useThreadsStore.getState().replicas['S-empty-err']?.state?.session.title,
+      ).toBe('recovered-empty')
+
+      // 2. Loaded replica fails on rewatch snapshot -> enters status: 'error' while retaining state/older.
+      await threadsMod.focusSession('S-loaded-err')
+      threadsMod.rewatchAll((id) => id === 'S-loaded-err')
+      await flushMicrotasks()
+      const erroredLoaded = threadsMod.useThreadsStore.getState().replicas['S-loaded-err']
+      expect(erroredLoaded?.status).toBe('error')
+      expect(erroredLoaded?.error).toBe('snapshot timeout')
+      expect(erroredLoaded?.older).toBe(500)
+      expect(erroredLoaded?.state?.session.title).toBe('loaded-v1')
+
+      // Focusing again resets status to loading and clears error while preserving loaded state/older.
+      const loadedRetry = threadsMod.focusSession('S-loaded-err')
+      expect(loadedSnapCalls).toBe(2)
+      const loadingLoaded = threadsMod.useThreadsStore.getState().replicas['S-loaded-err']
+      expect(loadingLoaded?.status).toBe('loading')
+      expect(loadingLoaded?.error).toBeNull()
+      expect(loadingLoaded?.older).toBe(500)
+      expect(loadingLoaded?.state?.session.title).toBe('loaded-v1')
+      expect(snapshotParams.at(-1)).toEqual({ sessionId: 'S-loaded-err', from: 500 })
+
+      retrySnap.resolve({ ...makeSnapshot('S-loaded-err', 2, 'loaded-v2'), older: 500 })
+      await loadedRetry
+      const readyLoaded = threadsMod.useThreadsStore.getState().replicas['S-loaded-err']
+      expect(readyLoaded?.status).toBe('ready')
+      expect(readyLoaded?.error).toBeNull()
+      expect(readyLoaded?.seq).toBe(2)
+      expect(readyLoaded?.state?.session.title).toBe('loaded-v2')
+    })
+  })
+
+  describe('routines draft saver and editingDrafts races (#6337)', () => {
+    const makeRoutine = (overrides: Partial<RoutineView> = {}): RoutineView => ({
+      id: 'r-000000000001',
+      name: 'Daily check',
+      prompt: 'Check status',
+      agentId: 'claude-code',
+      projectPath: '/project',
+      options: [],
+      trigger: {
+        kind: 'schedule',
+        schedule: { kind: 'weekly', days: [1, 2, 3, 4, 5], time: '09:00' },
+      },
+      scope: { level: 'read', web: false },
+      timeLimitMinutes: 60,
+      keptRunSessions: 100,
+      enabled: true,
+      createdAt: 1000,
+      updatedAt: 1000,
+      checkedThrough: 1000,
+      state: 'on',
+      nextRunAt: null,
+      pause: null,
+      activeRun: null,
+      lastRun: null,
+      unseen: { failed: 0, ended: 0 },
+      runs: 0,
+      sessions: 0,
+      ...overrides,
+    })
+
+    it('preserves editingDrafts across failed saves, remounts while saving, and stale completions', async () => {
+      const routinesMod = await import('./routines')
+      const base = makeRoutine()
+      routinesMod.useRoutinesStore.setState({
+        byId: { [base.id]: base },
+        order: [base.id],
+        editingDrafts: {},
+      })
+
+      const call1 = deferred<RoutineView>()
+      const call2 = deferred<RoutineView>()
+      const call3 = deferred<RoutineView>()
+      let updateCount = 0
+      hostMock.mockImplementation((method: string, params?: Record<string, unknown>) => {
+        if (method === 'routines.update') {
+          updateCount++
+          if (updateCount === 1) return call1.promise
+          if (updateCount === 2) return call2.promise
+          return call3.promise
+        }
+        return Promise.resolve(params)
+      })
+
+      // 1. Failed prompt save keeps both local draft and store editingDrafts intact.
+      const saver1 = routinesMod.acquireRoutineDraftSaver(base.id)
+      const unsub1 = saver1.subscribe(() => {})
+      saver1.edit('prompt', 'Draft B')
+      const failedSave = saver1.commit('prompt')
+      call1.reject(new Error('host unreachable'))
+      expect(await failedSave).toBe('failed')
+
+      expect(saver1.getState().prompt.draft).toBe('Draft B')
+      expect(routinesMod.useRoutinesStore.getState().editingDrafts[base.id]).toEqual({
+        prompt: 'Draft B',
+      })
+
+      // Unmount and remount: draft survives in editingDrafts.
+      unsub1()
+      const saver2 = routinesMod.acquireRoutineDraftSaver(base.id)
+      const unsub2 = saver2.subscribe(() => {})
+      expect(saver2.getState().prompt.draft).toBe('Draft B')
+
+      // 2. Retry starts RPC #2; unmount and remount before RPC #2 settles reuses the same saver.
+      const retryB = saver2.commit('prompt')
+      unsub2()
+      const saver3 = routinesMod.acquireRoutineDraftSaver(base.id)
+      expect(saver3).toBe(saver2)
+      const unsub3 = saver3.subscribe(() => {})
+
+      // Edit B -> C while save B is still in flight; late resolution of B must not wipe C.
+      saver3.edit('prompt', 'Draft C')
+      call2.resolve(makeRoutine({ prompt: 'Draft B', updatedAt: 2000 }))
+      expect(await retryB).toBe('stale')
+      expect(routinesMod.useRoutinesStore.getState().byId[base.id]?.prompt).toBe('Draft B')
+      expect(saver3.getState().prompt.draft).toBe('Draft C')
+      expect(routinesMod.useRoutinesStore.getState().editingDrafts[base.id]).toEqual({
+        prompt: 'Draft C',
+      })
+
+      // Committing C saves cleanly and clears editingDrafts.
+      const saveC = saver3.commit('prompt')
+      call3.resolve(makeRoutine({ prompt: 'Draft C', updatedAt: 3000 }))
+      expect(await saveC).toBe('saved')
+      expect(routinesMod.useRoutinesStore.getState().byId[base.id]?.prompt).toBe('Draft C')
+      expect(routinesMod.useRoutinesStore.getState().editingDrafts[base.id]).toBeUndefined()
+
+      // 3. Routine removal disposes live draft state and clears editingDrafts.
+      saver3.edit('name', 'Unsaved Rename')
+      expect(routinesMod.useRoutinesStore.getState().editingDrafts[base.id]).toEqual({
+        name: 'Unsaved Rename',
+      })
+      routinesMod.useRoutinesStore.getState().removed(base.id, null)
+      expect(routinesMod.useRoutinesStore.getState().editingDrafts[base.id]).toBeUndefined()
+      unsub3()
+    })
+  })
+
+  describe('remote reply file links and file index recovery (#5602)', () => {
+    const REMOTE_HOST = '0123456789abcdef0123456789abcdef'
+
+    it('resolves remote host platform from useHostsStore for parseFileRef, previewImagePath, and agentFileRef', async () => {
+      const hostsMod = await import('./hosts')
+      const refsMod = await import('@renderer/features/files/file-refs')
+
+      hostsMod.useHostsStore.setState({
+        status: {
+          self: {
+            name: 'MacA',
+            systemName: 'MacA',
+            platform: 'linux',
+            version: '0.1.79',
+            model: 'Mac',
+          },
+          hosts: [
+            {
+              id: REMOTE_HOST,
+              publicKey: 'pk',
+              name: 'MacB',
+              platform: 'darwin',
+              version: '0.1.79',
+              addresses: [],
+              deviceName: 'MacA',
+              addedAt: 1,
+              lastOnlineAt: 1,
+              removed: false,
+              connection: { state: 'online', peer: true, terminal: true },
+            },
+          ],
+          plainTextKey: false,
+          keyFailed: false,
+        },
+        kept: [],
+      })
+
+      const remoteRoot = `kettu-host:${REMOTE_HOST}:/var/folders/ab/work`
+      expect(
+        refsMod.parseFileRef(
+          '/private/var/folders/ab/work/batch2_skc_review.html',
+          remoteRoot,
+          true,
+        ),
+      ).toEqual({
+        path: 'batch2_skc_review.html',
+        line: null,
+        absolute: true,
+        explicitRelative: false,
+        trailingSlash: false,
+      })
+
+      expect(
+        refsMod.parseFileRef(
+          '/Users/Dev/Project/batch2_skc_review.html',
+          `kettu-host:${REMOTE_HOST}:/Users/dev/project`,
+          true,
+        ),
+      ).toEqual({
+        path: 'batch2_skc_review.html',
+        line: null,
+        absolute: true,
+        explicitRelative: false,
+        trailingSlash: false,
+      })
+
+      expect(
+        refsMod.previewImagePath('/private/tmp/work/img/qa-1.jpg', {
+          projectPath: `kettu-host:${REMOTE_HOST}:/tmp/work`,
+          path: 'docs/report.md',
+        }),
+      ).toBe('img/qa-1.jpg')
+
+      expect(
+        refsMod.agentFileRef('/private/var/folders/agent/plan.md', '/var/folders/agent', 'darwin'),
+      ).toEqual({
+        path: '/var/folders/agent/plan.md',
+        line: null,
+      })
+    })
+
+    it('recovers from transient remote files.list errors without retry loops and defers cooldown misses', async () => {
+      const filesMod = await import('./files')
+      const remoteProject = `kettu-host:${REMOTE_HOST}:/Users/dev/work`
+      let listCalls = 0
+      let mode: 'offline' | 'initial' | 'with-html' = 'offline'
+
+      hostMock.mockImplementation((method: string, params?: { projectPath?: string }) => {
+        if (method === 'files.list' && params?.projectPath === remoteProject) {
+          listCalls++
+          if (mode === 'offline') return Promise.reject(new Error('Host offline'))
+          if (mode === 'initial') {
+            return Promise.resolve({
+              paths: ['README.md'],
+              folders: [],
+              ignored: [],
+              ignoredFolders: [],
+              truncated: false,
+            })
+          }
+          return Promise.resolve({
+            paths: ['README.md', 'batch2_skc_review.html'],
+            folders: [],
+            ignored: [],
+            ignoredFolders: [],
+            truncated: false,
+          })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // 1. Initial mount while remote host is offline stores an error snapshot.
+      const stop = filesMod.keepFilesFresh(remoteProject)
+      await flushMicrotasks()
+      expect(listCalls).toBe(1)
+      const firstErrSnapshot = filesMod.useFilesStore.getState().byProject[remoteProject]
+      expect(firstErrSnapshot?.error).toBe('Host offline')
+
+      // Repeated identical errors reuse the same snapshot and ensureLinkChecked retries at most once.
+      vi.advanceTimersByTime(2_000)
+      filesMod.ensureLinkChecked(remoteProject, 'batch2_skc_review.html')
+      await flushMicrotasks()
+      expect(listCalls).toBe(2)
+      expect(filesMod.useFilesStore.getState().byProject[remoteProject]).toBe(firstErrSnapshot)
+
+      vi.advanceTimersByTime(2_000)
+      filesMod.ensureLinkChecked(remoteProject, 'other.html')
+      await flushMicrotasks()
+      expect(listCalls).toBe(2)
+
+      // 2. Once the remote host comes back, keepFilesFresh / ensureFreshFiles recover automatically.
+      mode = 'initial'
+      filesMod.ensureFreshFiles(remoteProject)
+      await flushMicrotasks()
+      expect(listCalls).toBe(3)
+      expect(filesMod.useFilesStore.getState().byProject[remoteProject]?.error).toBeNull()
+      expect(
+        filesMod.useFilesStore.getState().byProject[remoteProject]?.known.has('README.md'),
+      ).toBe(true)
+
+      // 3. A newly generated link arriving during the 1.5s cooldown is deferred instead of dropped.
+      vi.advanceTimersByTime(2_000)
+      filesMod.ensureLinkChecked(remoteProject, 'missing-first.html')
+      await flushMicrotasks()
+      expect(listCalls).toBe(4)
+
+      mode = 'with-html'
+      vi.advanceTimersByTime(300)
+      filesMod.ensureLinkChecked(remoteProject, 'batch2_skc_review.html')
+      await flushMicrotasks()
+      expect(listCalls).toBe(4)
+
+      vi.advanceTimersByTime(1_300)
+      await flushMicrotasks()
+      expect(listCalls).toBe(5)
+      expect(
+        filesMod.useFilesStore
+          .getState()
+          .byProject[remoteProject]?.known.has('batch2_skc_review.html'),
+      ).toBe(true)
+
+      stop()
+    })
+
+    it('marks non-active cached remote projects stale on rewatchFiles so revisiting reloads newly created files', async () => {
+      const filesMod = await import('./files')
+      const remoteProject = `kettu-host:${REMOTE_HOST}:/Users/dev/project-b`
+      let listCalls = 0
+      let includeGenerated = false
+
+      hostMock.mockImplementation((method: string, params?: { projectPath?: string }) => {
+        if (method === 'files.list' && params?.projectPath === remoteProject) {
+          listCalls++
+          return Promise.resolve({
+            paths: includeGenerated ? ['README.md', 'batch2_skc_review.html'] : ['README.md'],
+            folders: [],
+            ignored: [],
+            ignoredFolders: [],
+            truncated: false,
+          })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Load and leave the remote session (no longer in activeSessions).
+      const stopFirst = filesMod.keepFilesFresh(remoteProject)
+      await flushMicrotasks()
+      expect(listCalls).toBe(1)
+      stopFirst()
+
+      // Remote host reconnects / resyncs while this project is not mounted.
+      includeGenerated = true
+      filesMod.rewatchFiles(REMOTE_HOST)
+      await flushMicrotasks()
+      expect(listCalls).toBe(1)
+
+      // Revisiting the session must detect the stale marker and refresh immediately.
+      const stopSecond = filesMod.keepFilesFresh(remoteProject)
+      await flushMicrotasks()
+      expect(listCalls).toBe(2)
+      expect(
+        filesMod.useFilesStore
+          .getState()
+          .byProject[remoteProject]?.known.has('batch2_skc_review.html'),
+      ).toBe(true)
+      stopSecond()
+    })
+
+    it('sessionWorkspaceRoots includes session folders and multi-repo worktree roots without leaking main checkout', async () => {
+      const { sessionWorkspaceRoots } = await import('@renderer/features/files/multi-root')
+      const remotePrimary = `kettu-host:${REMOTE_HOST}:/Users/dev/a`
+      const remoteSecondary = `kettu-host:${REMOTE_HOST}:/Users/dev/b`
+      expect(
+        sessionWorkspaceRoots(
+          remotePrimary,
+          { folders: [remotePrimary, remoteSecondary], worktree: undefined },
+          [],
+        ),
+      ).toEqual([remotePrimary, remoteSecondary])
+
+      const wtRoot = `kettu-host:${REMOTE_HOST}:/Users/dev/.kettu/worktrees/w1`
+      const wtRepoA = `${wtRoot}/repo-a`
+      const wtRepoB = `${wtRoot}/repo-b`
+      expect(
+        sessionWorkspaceRoots(
+          wtRepoA,
+          {
+            folders: [remotePrimary, remoteSecondary],
+            worktree: {
+              path: wtRoot,
+              cwd: wtRepoA,
+              branch: 'feat',
+              base: 'dev',
+              baseOid: 'abc123',
+              state: 'ready',
+              repositories: [
+                { repo: remotePrimary, path: wtRepoA, base: 'dev', baseOid: 'abc123' },
+                { repo: remoteSecondary, path: wtRepoB, base: 'dev', baseOid: 'def456' },
+              ],
+            },
+          },
+          [],
+        ),
+      ).toEqual([wtRepoA, wtRoot, wtRepoB])
+    })
+  })
+
+  describe('archived session summary hydration outcomes (#6485)', () => {
+    function makeHydratedSummary(
+      id: string,
+      overrides: Partial<SessionSummary> = {},
+    ): SessionSummary {
+      return {
+        id,
+        agentId: 'claude-code',
+        projectPath: '/proj-a',
+        scratch: false,
+        title: `Session ${id}`,
+        status: 'ready',
+        attention: 'none',
+        permissionCount: 0,
+        createdAt: 100,
+        updatedAt: 100,
+        parentId: null,
+        origin: 'user',
+        routine: null,
+        description: null,
+        missing: false,
+        branch: null,
+        pr: null,
+        cache: null,
+        model: null,
+        pinnedAt: null,
+        archivedAt: 200,
+        acpSessionId: null,
+        ...overrides,
+      }
+    }
+
+    it('distinguishes RPC failure from confirmed missing sessions, does not poison miss cache, and recovers on retry', async () => {
+      const archivedMod = await import('./archived-sessions')
+      const sessionsMod = await import('./sessions')
+
+      const parent = makeHydratedSummary('parent-1')
+      const child = makeHydratedSummary('child-1', { parentId: 'parent-1' })
+      const pendingError = deferred<{
+        summary: SessionSummary | null
+        related?: SessionSummary[]
+      }>()
+      let calls = 0
+
+      hostAtMock.mockImplementation((_hostId: string | null, method: string) => {
+        if (method === 'sessions.summary') {
+          calls++
+          if (calls === 1) return pendingError.promise
+          return Promise.resolve({ summary: child, related: [parent] })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Two concurrent callers share the in-flight RPC: detailed caller sees the error while legacy caller gets null.
+      const detailedPromise = archivedMod.hydrateSessionSummaryResult('child-1', null, {
+        includeFamily: true,
+      })
+      const legacyPromise = archivedMod.hydrateSessionSummary('child-1', null, {
+        includeFamily: true,
+      })
+      expect(calls).toBe(1)
+
+      pendingError.reject(new Error('agent host timed out'))
+      expect(await detailedPromise).toEqual({
+        status: 'error',
+        error: 'agent host timed out',
+      })
+      expect(await legacyPromise).toBeNull()
+      expect(sessionsMod.useSessionsStore.getState().byId['child-1']).toBeUndefined()
+
+      // Failed RPC must not populate the negative miss cache; retry immediately hits the host and recovers.
+      const recovered = await archivedMod.hydrateSessionSummaryResult('child-1', null, {
+        includeFamily: true,
+        force: true,
+      })
+      expect(calls).toBe(2)
+      expect(recovered).toEqual({ status: 'found', summary: child })
+      expect(sessionsMod.useSessionsStore.getState().byId['child-1']).toEqual(child)
+      expect(sessionsMod.useSessionsStore.getState().byId['parent-1']).toEqual(parent)
+    })
+
+    it('returns not_found for confirmed missing sessions and caches misses unless forced', async () => {
+      const archivedMod = await import('./archived-sessions')
+      const sessionsMod = await import('./sessions')
+
+      const restored = makeHydratedSummary('gone-1')
+      let calls = 0
+
+      hostAtMock.mockImplementation((_hostId: string | null, method: string) => {
+        if (method === 'sessions.summary') {
+          calls++
+          if (calls === 1) return Promise.resolve({ summary: null })
+          return Promise.resolve({ summary: restored })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      expect(
+        await archivedMod.hydrateSessionSummaryResult('gone-1', null, { includeFamily: true }),
+      ).toEqual({ status: 'not_found' })
+      expect(calls).toBe(1)
+
+      // Negative cache serves subsequent non-forced lookups without extra RPCs.
+      expect(
+        await archivedMod.hydrateSessionSummaryResult('gone-1', null, { includeFamily: true }),
+      ).toEqual({ status: 'not_found' })
+      expect(calls).toBe(1)
+
+      // Forced retry bypasses the miss cache and hydrates once present.
+      expect(
+        await archivedMod.hydrateSessionSummaryResult('gone-1', null, {
+          includeFamily: true,
+          force: true,
+        }),
+      ).toEqual({ status: 'found', summary: restored })
+      expect(calls).toBe(2)
+      expect(sessionsMod.useSessionsStore.getState().byId['gone-1']).toEqual(restored)
+    })
+
+    it('distinguishes offline remote hosts from legacy online hosts without archived-sessions-lazy', async () => {
+      const archivedMod = await import('./archived-sessions')
+      const hostsMod = await import('./hosts')
+      const sessionsMod = await import('./sessions')
+
+      const remoteSummary = makeHydratedSummary('remote-1', {
+        projectPath: 'kettu-host:host-lazy:/proj',
+      })
+      let calls = 0
+
+      hostAtMock.mockImplementation((_hostId: string | null, method: string) => {
+        if (method === 'sessions.summary') {
+          calls++
+          return Promise.resolve({ summary: remoteSummary })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      hostsMod.useHostsStore.setState({
+        status: {
+          self: { id: 'self', name: 'Local', platform: 'darwin', version: '0.1.0' },
+          hosts: [
+            {
+              id: 'host-legacy',
+              name: 'Legacy Box',
+              platform: 'linux',
+              connection: { state: 'online', relay: 'self' },
+            },
+            {
+              id: 'host-lazy',
+              name: 'Lazy Box',
+              platform: 'linux',
+              connection: { state: 'offline' },
+            },
+          ],
+        } as never,
+      })
+
+      // Legacy online host already sent all sessions in sessions.list -> confirmed not_found without RPC.
+      expect(
+        await archivedMod.hydrateSessionSummaryResult('missing-legacy', 'host-legacy', {
+          includeFamily: true,
+        }),
+      ).toEqual({ status: 'not_found' })
+      expect(calls).toBe(0)
+
+      // Offline host cannot be confirmed missing -> error result so SessionView renders retry fallback.
+      const offlineResult = await archivedMod.hydrateSessionSummaryResult('remote-1', 'host-lazy', {
+        includeFamily: true,
+      })
+      expect(offlineResult.status).toBe('error')
+      expect(calls).toBe(0)
+
+      // Once the host reconnects with lazy archived support, retry succeeds and hydrates the summary.
+      hostsMod.useHostsStore.setState({
+        status: {
+          self: { id: 'self', name: 'Local', platform: 'darwin', version: '0.1.0' },
+          hosts: [
+            {
+              id: 'host-lazy',
+              name: 'Lazy Box',
+              platform: 'linux',
+              connection: {
+                state: 'online',
+                relay: 'self',
+                features: ['archived-sessions-lazy'],
+              },
+            },
+          ],
+        } as never,
+      })
+
+      expect(
+        await archivedMod.hydrateSessionSummaryResult('remote-1', 'host-lazy', {
+          includeFamily: true,
+          force: true,
+        }),
+      ).toEqual({ status: 'found', summary: remoteSummary })
+      expect(calls).toBe(1)
+      expect(sessionsMod.useSessionsStore.getState().byId['remote-1']).toEqual(remoteSummary)
+    })
+  })
+})

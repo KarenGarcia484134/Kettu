@@ -1,5 +1,5 @@
 import type { HostEvent } from '@shared/agent-host'
-import type { AgentId } from '@shared/agents'
+import { hasValidAgentId, type AgentId } from '@shared/agents'
 import { botChats } from '@shared/bots'
 import { FrontSessionsTracker } from '@shared/front-sessions'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
@@ -20,14 +20,18 @@ import { openCatalogRow } from '@renderer/features/marketplace/plugin-landing'
 import {
   botHost,
   errorMessage,
+  followRemoteHosts,
   forgetSessionHost,
+  fromLocalHostEvent,
   host,
   hostAt,
   learnSessionHosts,
+  reloadAppWindow,
   sessionHost,
 } from '@renderer/lib/host'
 import { whenHostHas } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { syncPlatformStyles } from '@renderer/lib/conditional-styles'
 import { isHosted, isWeb, platform } from '@renderer/lib/platform'
 import {
   followPageVisibility,
@@ -184,12 +188,14 @@ import {
 } from '@renderer/stores/session-browser-tabs'
 import { forgetViewers, receiveViewers } from '@renderer/stores/viewers'
 import { initUpdates } from '@renderer/stores/updates'
+import { initBrowserExtensionUpdates } from '@renderer/stores/browser-extension-updates'
 import { initDebug } from '@renderer/stores/debug'
 import {
   followUsageHosts,
   loadToday,
   loadUsageStatus,
   receiveUsageStatus,
+  refreshOpenCodeLimits,
   usageChanged,
 } from '@renderer/stores/usage'
 import {
@@ -230,6 +236,7 @@ export function refreshHostPlugins(
 
 /** An event of this computer's agent host, or with `hostId` of another host's. */
 export function onHostEvent(event: HostEvent, hostId: string | null = null): void {
+  if (hostId === null) fromLocalHostEvent(event)
   // Another host's requests of devices of the account, which this computer may answer too.
   if (hostId !== null && hostRequestEvent(hostId, event)) return
   switch (event.type) {
@@ -327,6 +334,7 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       receiveAutoFixWatch(hostId, event.watch)
       return
     case 'agent.status':
+      if (!hasValidAgentId(event.status)) return
       if (hostId === null) useAgentsStore.getState().setOne(event.status)
       else {
         hostAgentChanged(hostId, event.status)
@@ -417,7 +425,10 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
   if (event.type === 'artifacts.changed') artifactsChanged(hostId)
   if (event.type === 'artifacts.syncStopped') saveBackSyncStopped(event.path)
   if (event.type === 'memory.changed') memoryChanged(hostId)
-  if (event.type === 'plugins.changed') refreshHostPlugins(hostId)
+  if (event.type === 'plugins.changed') {
+    refreshHostPlugins(hostId)
+    memoryChanged(hostId)
+  }
   // The rest is each host's own: another host's goes to its Settings, if they have shown it.
   if (hostId !== null && event.type === 'usage.changed') usageChanged(hostId)
   // Only this window's own host is asked to star, as the prompts show its record.
@@ -507,6 +518,44 @@ function loadAgents(): Promise<void> {
     .catch((error: unknown) => console.warn(`Could not read the agents: ${errorMessage(error)}`))
 }
 
+const MARKETPLACE_WARMUP_DELAY_MS = 4_000
+const MARKETPLACE_WARMUP_INTERVAL_MS = 6 * 60 * 60_000
+let marketplaceWarmupTimer: ReturnType<typeof setTimeout> | null = null
+let marketplaceWarmupInterval: ReturnType<typeof setInterval> | null = null
+
+/**
+ * Lightweight background warmup of installed Marketplace state (plugins, workflows, community
+ * standings, managed skill updates, and MCP statuses) so Sidebar badges and Settings › Updates
+ * reflect pending reviews and available updates without opening Marketplace first.
+ */
+function runMarketplaceWarmup(): void {
+  const market = useMarketplaceStore.getState()
+  const settings = useSettingsStore.getState().settings
+  const tasks: Promise<unknown>[] = [
+    market.loadPlugins(),
+    market.loadCommunityInstalled(false),
+    useWorkflowsStore.getState().load(null),
+  ]
+  if (settings.marketplace.skills.length > 0) {
+    tasks.push(market.checkSkillUpdates())
+  }
+  if (settings.marketplace.mcp.length > 0) {
+    tasks.push(market.loadConnections(), market.loadMcpChecks(), market.loadMcpToolChanges())
+  }
+  void Promise.allSettled(tasks)
+}
+
+function scheduleMarketplaceWarmup(): void {
+  if (marketplaceWarmupTimer !== null) clearTimeout(marketplaceWarmupTimer)
+  marketplaceWarmupTimer = setTimeout(() => {
+    marketplaceWarmupTimer = null
+    runMarketplaceWarmup()
+  }, MARKETPLACE_WARMUP_DELAY_MS)
+  if (marketplaceWarmupInterval === null) {
+    marketplaceWarmupInterval = setInterval(runMarketplaceWarmup, MARKETPLACE_WARMUP_INTERVAL_MS)
+  }
+}
+
 /** Loads everything the shell shows; also runs after the agent host comes back. */
 export async function loadHostState(): Promise<void> {
   useIdleReleaseStore.getState().reload(null)
@@ -523,6 +572,7 @@ export async function loadHostState(): Promise<void> {
     loadHostModelProviders(null),
     loadHostSshForwards(null),
   ])
+  scheduleMarketplaceWarmup()
 }
 
 /**
@@ -532,7 +582,7 @@ export async function loadHostState(): Promise<void> {
 export async function retryHostState(): Promise<void> {
   const state = useConnectionStore.getState().agentHost
   if (state === 'revoked') {
-    window.location.reload()
+    reloadAppWindow()
     return
   }
   if (state !== 'failed') return loadHostState()
@@ -781,6 +831,7 @@ let wasDisconnected = false
 export function bootstrap(): Promise<unknown> {
   // Platform styles, such as the Windows scrollbars, key off these.
   document.documentElement.dataset.platform = platform
+  syncPlatformStyles(platform)
   document.documentElement.dataset.client = window.kettu.client
   registerOpenSessionIdsReader(() => {
     const state = useViewStore.getState()
@@ -894,8 +945,12 @@ export function bootstrap(): Promise<unknown> {
     window.kettu.app.onFullScreen?.(setWindowFullScreen)
     initDebug().catch((error: unknown) => console.error('Could not read debug mode', error))
     initHosts()
-    followBotHosts((id) => otherHosts(useHostsStore.getState()).some((h) => h.id === id))
+    const knowsRemoteHost = (id: string) =>
+      otherHosts(useHostsStore.getState()).some((h) => h.id === id)
+    followRemoteHosts(knowsRemoteHost)
+    followBotHosts(knowsRemoteHost)
     initFleetUpdates()
+    initBrowserExtensionUpdates()
     void loadHosts()
     initHostSessions({
       event: (hostId, event) => onHostEvent(event, hostId),
@@ -941,6 +996,7 @@ export function bootstrap(): Promise<unknown> {
         rewatchAll((sessionId) => sessionHost(sessionId) === hostId)
         showFront(true)
         rewatchGit(hostId)
+        rewatchFiles(hostId)
       },
     })
     useHostsStore.subscribe((state, previous) => {
@@ -1007,7 +1063,10 @@ export function bootstrap(): Promise<unknown> {
   // Leaving the launch view waits for the session list, not for the agents or git tools, whose
   // detection and `gh auth status` can take seconds.
   void Promise.allSettled([settingsReady, sessionState]).then(() =>
-    hydrateSavedLaunchSessions().finally(finishLaunch),
+    hydrateSavedLaunchSessions().finally(() => {
+      finishLaunch()
+      scheduleMarketplaceWarmup()
+    }),
   )
 
   // 同步页面遮挡/隐藏态到 DOM 属性及主进程，驱动按窗口独立的流式补丁节流。
@@ -1023,10 +1082,14 @@ export function bootstrap(): Promise<unknown> {
       ? (listener) => onDesktopWindowFocus.call(window.kettu.app, listener)
       : undefined,
   )
+  window.addEventListener('online', () => {
+    refreshOpenCodeLimits({ force: true, onlyWhenNeedsRecovery: true, includeRemote: true })
+  })
   window.addEventListener('focus', () => {
     showFront()
     refreshShownProject()
     refreshWatchedFiles()
+    refreshOpenCodeLimits({ force: false, onlyWhenNeedsRecovery: false, includeRemote: false })
   })
   // 窗口短时隐藏时延迟 15s 再向宿主发送空引用列表，避免快速切窗造成 <1 items>/<0 items> 震荡。
   let hideReferencesTimer: ReturnType<typeof setTimeout> | null = null

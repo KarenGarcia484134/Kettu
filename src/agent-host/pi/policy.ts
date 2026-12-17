@@ -4,7 +4,6 @@
 // permission mode (`default`, `accept-edits`, `auto`, `plan`, `full-access`), reusing Kettu's shared
 // path/shell risk engine and session-scoped grants without restarting the Pi process.
 
-import { lstatSync, realpathSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
@@ -12,12 +11,13 @@ import type { PermissionOption } from '@shared/thread'
 import {
   AgySessionGrants,
   buildSessionGrantOption,
+  canonicalizePathSync,
   evaluateAgyCommand,
   isInTempDir,
   isSensitiveReadPath,
   isSensitiveWritePath,
+  matchesCommandGrant,
   normalizePath,
-  parseShellCommand,
   SESSION_ALLOW_OPTION_ID,
   type AgyEvalContext,
   type AgyRiskLevel,
@@ -69,6 +69,8 @@ export interface PiPolicyContext {
    * `<piAgentDir>/{auth,models-store,settings}.json` via `isPiAuthPath`.
    */
   readonly piAgentDir?: string
+  /** Exact tool names auto-allowed for this session (Kettu's own MCP `autoAllow` tools + `tool_search`). */
+  readonly autoAllow?: ReadonlySet<string>
   readonly platform?: Platform
   readonly homeDir?: string
   readonly tempDirs?: readonly string[]
@@ -103,54 +105,6 @@ function isAbsoluteOrHomePath(raw: string, platform: Platform): boolean {
 function isFilesystemRoot(normalized: string, platform: Platform): boolean {
   if (normalized === '' || normalized === '/') return true
   return platform === 'win32' && /^[A-Za-z]:\/?$/.test(normalized)
-}
-
-/**
- * Resolves symlinks synchronously using `realpathSync`, falling back to the nearest existing
- * ancestor when the tail does not exist yet. Returns `null` on symlink loops, dangling symlinks,
- * or unresolvable filesystem errors so callers fail closed.
- *
- * When evaluating paths for a foreign OS family (for example `win32` paths tested on POSIX),
- * skips host filesystem calls and returns the lexically normalized path.
- */
-function canonicalizePathSync(
-  rawPath: string,
-  cwd: string | null,
-  platform: Platform,
-  homeDir: string,
-): string | null {
-  const lexical = normalizePath(rawPath, cwd, platform, homeDir)
-  const isWin = platform === 'win32'
-  if (isWin !== (process.platform === 'win32')) {
-    return lexical
-  }
-  const pathApi = isWin ? path.win32 : path.posix
-  const nativeTarget = isWin ? lexical.replace(/\//g, '\\') : lexical
-  const tail: string[] = []
-  let current = pathApi.resolve(nativeTarget)
-  for (let depth = 0; depth < 256; depth++) {
-    try {
-      const resolved = realpathSync(current)
-      const joined = tail.length > 0 ? pathApi.join(resolved, ...tail.reverse()) : resolved
-      return normalizePath(joined, null, platform, homeDir)
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT') {
-        try {
-          if (lstatSync(current).isSymbolicLink()) return null
-        } catch {
-          // Path segment genuinely does not exist; walk up to the nearest existing ancestor.
-        }
-      } else if (code !== 'ENOTDIR') {
-        return null
-      }
-      const parent = pathApi.dirname(current)
-      if (parent === current) return null
-      tail.push(pathApi.basename(current))
-      current = parent
-    }
-  }
-  return null
 }
 
 function isInsideWorkspace(
@@ -283,35 +237,19 @@ function writeGrantScope(
   return { kind: 'write_dir', dir, displayDir }
 }
 
-function matchesCommandGrant(
-  command: string,
-  shell: 'posix' | 'powershell',
-  grants: AgySessionGrants,
-): boolean {
-  const parsed = parseShellCommand(command, shell)
-  if (parsed.unparseable || parsed.clauses.length === 0 || parsed.substitutions.length > 0) {
-    return false
-  }
-  return parsed.clauses.every(
-    (clause) =>
-      clause.words.length > 0 &&
-      clause.writeRedirects.length === 0 &&
-      clause.heredocBody === null &&
-      grants.allowsCommandWords(clause.words),
-  )
-}
-
 function makeEvalContext(
   ctx: PiPolicyContext,
   details: Pick<PiPermissionRequestDetails, 'shell'>,
+  toolName?: string,
 ): AgyEvalContext {
+  const effectiveShell = details.shell ?? (toolName === 'bash' ? 'posix' : undefined)
   return {
     cwd: ctx.cwd,
     autoMode: ctx.mode === 'auto',
     allowed: undefined,
     ...(ctx.grants ? { sessionGrants: ctx.grants } : {}),
     ...(ctx.platform ? { platform: ctx.platform } : {}),
-    ...(details.shell ? { shell: details.shell } : {}),
+    ...(effectiveShell ? { shell: effectiveShell } : {}),
     ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
     ...(ctx.tempDirs ? { tempDirs: ctx.tempDirs } : {}),
   }
@@ -342,6 +280,12 @@ export function evaluatePiPermission(
   // 1. Full access mode always allows without prompting.
   if (ctx.mode === 'full-access') {
     return { action: 'allow', source: 'full_access' }
+  }
+
+  // 1b. Kettu's own auto-allowed MCP tools and `tool_search` bypass prompts even when invoked
+  // inside Pi 1.10 `codemode` (non-empty `parentToolCallId`) or enforced sessions.
+  if (payload.toolName !== '' && ctx.autoAllow?.has(payload.toolName)) {
+    return { action: 'allow', source: 'auto' }
   }
 
   // 2. Enforced sessions pinned to `default` (e.g. scope-gated routines or Bot work sessions)
@@ -418,16 +362,14 @@ export function evaluatePiPermission(
     if (details.locations.length === 0) {
       return { action: 'ask', risk: 'risky', sessionGrant: null }
     }
-    const normalizedTargets = details.locations.map((loc) => ({
-      raw: loc.path,
-      normalized: normalizePath(loc.path, ctx.cwd, platform, home),
-    }))
-    for (const target of normalizedTargets) {
-      const sensitiveWrite = isSensitiveWritePath(target.raw, ctx.cwd, platform, home)
+    const resolvedTargets: { raw: string; normalized: string; canonical: string }[] = []
+    for (const loc of details.locations) {
+      const normalized = normalizePath(loc.path, ctx.cwd, platform, home)
+      const sensitiveWrite = isSensitiveWritePath(loc.path, ctx.cwd, platform, home)
       if (
-        isGitMetadataPath(target.normalized, platform) ||
+        isGitMetadataPath(normalized, platform) ||
         sensitiveWrite.sensitive ||
-        isPiAuthPath(target.normalized, authDirs, platform)
+        isPiAuthPath(normalized, authDirs, platform)
       ) {
         return {
           action: 'ask',
@@ -435,15 +377,30 @@ export function evaluatePiPermission(
           reason: t('antigravity.auto.reason.sensitiveWrite', {
             target: sensitiveWrite.sensitive
               ? sensitiveWrite.label
-              : displayTarget(target.raw, ctx.cwd, platform),
+              : displayTarget(loc.path, ctx.cwd, platform),
           }),
           sessionGrant: null,
         }
       }
+      const canonical = canonicalizePathSync(loc.path, ctx.cwd, platform, home)
+      if (canonical === null) {
+        return { action: 'ask', risk: 'risky', sessionGrant: null }
+      }
+      if (isGitMetadataPath(canonical, platform) || isPiAuthPath(canonical, authDirs, platform)) {
+        return {
+          action: 'ask',
+          risk: 'risky',
+          reason: t('antigravity.auto.reason.sensitiveWrite', {
+            target: displayTarget(loc.path, ctx.cwd, platform),
+          }),
+          sessionGrant: null,
+        }
+      }
+      resolvedTargets.push({ raw: loc.path, normalized, canonical })
     }
-    const allInWorkspaceOrTemp = normalizedTargets.every(
+    const allInWorkspaceOrTemp = resolvedTargets.every(
       (target) =>
-        isInsideWorkspace(target.normalized, ctx.cwd, ctx.additionalDirectories, platform, home) ||
+        isInsideWorkspace(target.canonical, ctx.cwd, ctx.additionalDirectories, platform, home) ||
         isInTempDir(target.raw, ctx.cwd, platform, home, ctx.tempDirs),
     )
     if (allInWorkspaceOrTemp) {
@@ -455,13 +412,13 @@ export function evaluatePiPermission(
     if (
       allowSessionGrants &&
       ctx.grants &&
-      normalizedTargets.every((target) => ctx.grants!.allowsWrite(target.normalized))
+      resolvedTargets.every((target) => ctx.grants!.allowsWrite(target.canonical))
     ) {
       return { action: 'allow', source: 'session_grant' }
     }
-    const firstOutside = normalizedTargets.find(
+    const firstOutside = resolvedTargets.find(
       (target) =>
-        !isInsideWorkspace(target.normalized, ctx.cwd, ctx.additionalDirectories, platform, home) &&
+        !isInsideWorkspace(target.canonical, ctx.cwd, ctx.additionalDirectories, platform, home) &&
         !isInTempDir(target.raw, ctx.cwd, platform, home, ctx.tempDirs),
     )!
     return {
@@ -472,7 +429,7 @@ export function evaluatePiPermission(
       }),
       sessionGrant:
         allowSessionGrants && (ctx.mode === 'accept-edits' || ctx.mode === 'auto')
-          ? writeGrantScope(firstOutside.normalized, ctx.cwd, platform, home)
+          ? writeGrantScope(firstOutside.canonical, ctx.cwd, platform, home)
           : null,
     }
   }
@@ -480,9 +437,11 @@ export function evaluatePiPermission(
   // 5. Shell execution tools (`bash`, `powershell`).
   if (details.toolKind === 'execute') {
     const command = details.rawInput?.trim() ?? ''
-    const evalCtx = makeEvalContext(ctx, details)
+    const evalCtx = makeEvalContext(ctx, details, payload.toolName)
     const verdict = evaluateAgyCommand(command, evalCtx)
-    const shell = details.shell ?? (platform === 'win32' ? 'powershell' : 'posix')
+    const shell =
+      details.shell ??
+      (payload.toolName === 'bash' ? 'posix' : platform === 'win32' ? 'powershell' : 'posix')
     if (ctx.mode === 'auto' && verdict.safe) {
       return { action: 'allow', source: 'auto' }
     }

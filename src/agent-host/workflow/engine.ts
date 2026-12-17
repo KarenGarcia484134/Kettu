@@ -4,19 +4,23 @@
 // picked by the agent that hands off to it; the engine only checks that a pick holds.
 
 import { randomBytes } from 'node:crypto'
-import { stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
   DEFAULT_EXTEND_DURATION_MINUTES,
   DEFAULT_EXTEND_ROUNDS,
   DEFAULT_WORKING_STEPS,
   DEFAULT_WORKFLOW_STEP_AGENT,
+  DELIVERABLE_PATH_CHARS,
   MAX_TASK_NOTES,
   MAX_TASK_STEPS,
   isBackArrow,
   isInAutoModelPool,
   normalizeAutoModelPool,
   stepIndex,
+  stepModeOf,
+  stepPrefixOf,
+  workflowShortName,
   type AutoModelCandidate,
   type AutoPoolSource,
   type BlockedReason,
@@ -29,7 +33,9 @@ import {
   type SentBack,
   type SessionTaskRef,
   type StepDeliverable,
+  type StepInputAttachment,
   type StepTools,
+  type StepUserInput,
   type TaskCircuitBreaker,
   type TaskStepModelPolicy,
   type WorkflowDefaultStepAgent,
@@ -66,7 +72,7 @@ import type { Platform } from '@shared/platform'
 import type { AgentId, SessionProviderView } from '@shared/thread'
 import { HostError, invalidParams, notFound } from '../errors'
 import { t } from '../i18n'
-import { pathKey } from '../paths'
+import { isInside, pathKey, samePath } from '../paths'
 import { SYNTHETIC_MODE_ID } from '../session-updates'
 import type { LogFn, WorktreeRecord } from '../storage'
 import type { MergeResult, TaskGit } from './git'
@@ -144,7 +150,7 @@ export interface TaskStepStart {
   prompt: string
   /** Fallback first prompt when the session attaches without Kettu's MCP server. */
   fallbackPrompt?: string
-  title: string
+  title: string | null
   task: SessionTaskRef
   /** The step's role, by its reference; its session is given the role's instructions. */
   role?: string
@@ -160,6 +166,18 @@ export interface StepSendOptions {
   onDelivered?: () => void
   /** Called if a queued prompt is dropped or removed before delivery. */
   onDropped?: () => void
+}
+
+/** Summary of a live pending user request blocking a workflow step session. */
+export interface PendingSessionRequest {
+  /** Pending request id (e.g. `p1`), or entry id when no request id is exposed. */
+  id: string
+  /** Tool entry id in the session thread, when available. */
+  entryId?: string
+  /** Short human-readable question or tool title for diagnostics. */
+  summary?: string
+  /** True when the request is a non-blocking async question card. */
+  nonBlocking?: boolean
 }
 
 export interface TaskSessions {
@@ -183,10 +201,17 @@ export interface TaskSessions {
   withdrawPending(sessionId: string): void
   /** 检查会话在内存中是否仍有活跃的待答请求卡片（用于强对账 round.asking 防止死锁）。 */
   hasPending?(sessionId: string): boolean
+  /** Lists live pending permission/question requests for asking reconciliation and diagnostics. */
+  pendingRequests?(sessionId: string): readonly PendingSessionRequest[]
   delete(sessionId: string): Promise<void>
   has(sessionId: string): boolean
   /** Whether a step session lacks Kettu MCP and reports via a fenced JSON block. */
   usesStructuredReport?(sessionId: string): boolean
+  /** Updates structured workflow step metadata (dynamic title, task title, round) on the session. */
+  updateTaskMeta?(
+    sessionId: string,
+    patch: Partial<Pick<SessionTaskRef, 'taskTitle' | 'generatedTitle' | 'titleLocked' | 'round'>>,
+  ): void
 }
 
 export interface TaskWorktrees {
@@ -269,8 +294,22 @@ export interface TaskEngineDeps {
   }
   library: WorkflowLibrary
   sessions: TaskSessions
-  /** Writes a suggested task title, with the source session as its fallback. */
-  titleTask(sessionId: string, text: string, language?: string): Promise<string | null>
+  /** Writes a suggested task title, with the source session as its fallback when provided. */
+  titleTask(
+    sessionId: string | null,
+    text: string,
+    language?: string,
+    preferred?: { agentId: AgentId; model?: string | null },
+  ): Promise<string | null>
+  /** Writes a concise dynamic suffix title for a workflow step round (without prefix). */
+  titleStep?(params: {
+    sessionId?: string | null
+    agentId: AgentId
+    model?: string | null
+    stepName: string
+    summary: string
+    language?: string
+  }): Promise<string | null>
   /** Null on a host that makes no worktrees: every step works in the project folder. */
   worktrees: TaskWorktrees | null
   git: TaskGit
@@ -422,6 +461,8 @@ export interface TaskSessionHooks {
   working(sessionId: string): boolean
   /** Whether an automatic plan-limit account handoff to `(agentId, model)` stays inside this step's Auto pool. */
   allowsAutoFallback?(sessionId: string, agentId: AgentId, model: string): boolean
+  /** Called when the user manually renames a step session, locking its dynamic title suffix. */
+  stepRenamed?(sessionId: string, title: string | null): void
 }
 
 export interface TaskSessionHooksRef {
@@ -526,6 +567,160 @@ function mergeTargetsFor(
   return into.repositories
     .filter((entry) => sourceRepos === null || sourceRepos.has(repoKey(entry.repo)))
     .map((entry) => ({ path: entry.path, label: repoLabel(into.path, entry.path) }))
+}
+
+interface WorktreePathMapping {
+  from: string
+  to: string | null
+  fromKey: string
+  platform: Platform
+}
+
+function pathPlatformFor(value: string): Platform {
+  if (/^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\/]/.test(value)) return 'win32'
+  return process.platform as Platform
+}
+
+function pathApiFor(platform: Platform): path.PlatformPath {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
+/**
+ * Pairs roots of a merged source worktree with their counterparts in the retained target worktree,
+ * ordered deepest-first so nested or same-basename repositories resolve unambiguously by repo identity.
+ */
+function worktreePathMappings(
+  source: WorktreeRecord,
+  target: WorktreeRecord,
+): WorktreePathMapping[] {
+  const out: WorktreePathMapping[] = []
+  const seenFrom = new Set<string>()
+  const push = (from: string, to: string | null) => {
+    if (!from) return
+    const platform = pathPlatformFor(from)
+    const fromKey = pathKey(from, platform)
+    if (seenFrom.has(fromKey)) return
+    if (to !== null && fromKey === pathKey(to, platform)) return
+    seenFrom.add(fromKey)
+    out.push({ from, to, fromKey, platform })
+  }
+
+  if (isMultiRepoWorktree(source)) {
+    const targetByRepo = isMultiRepoWorktree(target)
+      ? new Map(target.repositories.map((entry) => [repoKey(entry.repo), entry.path]))
+      : new Map<string, string>()
+    for (const entry of source.repositories) {
+      push(entry.path, targetByRepo.get(repoKey(entry.repo)) ?? null)
+    }
+  }
+  if (source.cwd && target.cwd) {
+    push(source.cwd, target.cwd)
+  }
+  push(source.path, target.path)
+
+  out.sort((a, b) => b.fromKey.length - a.fromKey.length)
+  return out
+}
+
+function mapUnderRoot(
+  filePath: string,
+  fromRoot: string,
+  toRoot: string,
+  platform: Platform,
+): string | null {
+  const p = pathApiFor(platform)
+  const resolvedFile = p.resolve(filePath)
+  const resolvedFrom = p.resolve(fromRoot)
+  if (samePath(resolvedFile, resolvedFrom, platform)) return p.resolve(toRoot)
+  if (!isInside(resolvedFile, resolvedFrom, platform)) return null
+  const rel = p.relative(resolvedFrom, resolvedFile)
+  if (!rel || rel.startsWith('..') || p.isAbsolute(rel)) return null
+  return p.join(p.resolve(toRoot), rel)
+}
+
+function matchWorktreeMapping(
+  filePath: string,
+  mappings: readonly WorktreePathMapping[],
+): { matched: true; path: string | null } | { matched: false } {
+  const filePlatform = pathPlatformFor(filePath)
+  for (const mapping of mappings) {
+    if (filePlatform !== mapping.platform) continue
+    const p = pathApiFor(mapping.platform)
+    const resolvedFile = p.resolve(filePath)
+    const resolvedFrom = p.resolve(mapping.from)
+    if (
+      !samePath(resolvedFile, resolvedFrom, mapping.platform) &&
+      !isInside(resolvedFile, resolvedFrom, mapping.platform)
+    ) {
+      continue
+    }
+    if (mapping.to === null) return { matched: true, path: null }
+    return {
+      matched: true,
+      path: mapUnderRoot(resolvedFile, resolvedFrom, mapping.to, mapping.platform),
+    }
+  }
+  return { matched: false }
+}
+
+function worktreeRootsOf(worktree: WorktreeRecord): WorktreePathMapping[] {
+  const out: WorktreePathMapping[] = []
+  const seen = new Set<string>()
+  const push = (root: string) => {
+    if (!root) return
+    const platform = pathPlatformFor(root)
+    const fromKey = pathKey(root, platform)
+    if (seen.has(fromKey)) return
+    seen.add(fromKey)
+    out.push({ from: root, to: null, fromKey, platform })
+  }
+  if (isMultiRepoWorktree(worktree)) {
+    for (const entry of worktree.repositories) push(entry.path)
+  }
+  if (worktree.cwd) push(worktree.cwd)
+  push(worktree.path)
+  return out
+}
+
+async function resolveRealMappings(
+  mappings: readonly WorktreePathMapping[],
+): Promise<WorktreePathMapping[]> {
+  const resolved: WorktreePathMapping[] = await Promise.all(
+    mappings.map(async (mapping) => {
+      if (mapping.platform !== process.platform) return mapping
+      const realFrom = await realpath(mapping.from).catch(() => mapping.from)
+      return {
+        ...mapping,
+        from: realFrom,
+        fromKey: pathKey(realFrom, mapping.platform),
+      }
+    }),
+  )
+  resolved.sort((a, b) => b.fromKey.length - a.fromKey.length)
+  return resolved
+}
+
+async function relocateWorktreeFile(
+  filePath: string,
+  mappings: readonly WorktreePathMapping[],
+  otherRoots: readonly WorktreePathMapping[],
+  getRealMappings: () => Promise<WorktreePathMapping[]>,
+): Promise<string | null> {
+  const direct = matchWorktreeMapping(filePath, mappings)
+  if (direct.matched) return direct.path
+
+  // Skip filesystem realpath I/O for files that already reside lexically in another lane's worktree.
+  if (otherRoots.length > 0 && matchWorktreeMapping(filePath, otherRoots).matched) {
+    return null
+  }
+
+  if (pathPlatformFor(filePath) !== process.platform) return null
+  const realFile = await realpath(filePath).catch(() => null)
+  if (!realFile) return null
+
+  const realMappings = await getRealMappings()
+  const resolved = matchWorktreeMapping(realFile, realMappings)
+  return resolved.matched ? resolved.path : null
 }
 
 interface ReportMetrics {
@@ -704,6 +899,10 @@ export class TaskEngine implements TaskSessionHooks {
    */
   private readonly deliveredDispatch = new Set<string>()
   private readonly deferredChecks = new Set<NodeJS.Immediate>()
+  /** Round ids currently generating an async dynamic step title. */
+  private readonly stepTitleInFlight = new Set<string>()
+  /** In-flight store.put writes per task id, drained before store.remove during deletion. */
+  private readonly pendingSaves = new Map<string, Promise<void>>()
   private chain: Promise<unknown> = Promise.resolve()
   private timer: ReturnType<typeof setTimeout> | null = null
   private breakerTimer: ReturnType<typeof setTimeout> | null = null
@@ -867,6 +1066,8 @@ export class TaskEngine implements TaskSessionHooks {
     this.pendingRemoteCalls.clear()
     for (const cancel of [...this.activeReports]) cancel()
     this.activeReports.clear()
+    this.pendingSaves.clear()
+    this.stepTitleInFlight.clear()
     if (this.remoteEventsNeeded) {
       this.remoteEventsNeeded = false
       this.deps.remote?.onEventsNeeded?.(false)
@@ -961,8 +1162,29 @@ export class TaskEngine implements TaskSessionHooks {
   refOf(sessionId: string): SessionTaskRef | null {
     const ref = this.bySession.get(sessionId)
     if (!ref) return null
-    const round = this.tasks.get(ref.taskId)?.rounds.find((r) => r.id === ref.roundId)
-    return round ? { taskId: ref.taskId, stepId: round.stepId, roundId: round.id } : null
+    const task = this.tasks.get(ref.taskId)
+    const round = task?.rounds.find((r) => r.id === ref.roundId)
+    return task && round ? this.buildStepTaskRef(task, round) : null
+  }
+
+  /** Builds structured step metadata stored alongside a step session (immutable prefix + dynamic title). */
+  private buildStepTaskRef(task: TaskRecord, round: RoundRecord): SessionTaskRef {
+    const step = stepOf(task.workflow, round.stepId)
+    const idx = stepIndex(task.workflow, round.stepId)
+    const normalizedIdx = idx >= 0 ? idx : 0
+    return {
+      taskId: task.id,
+      stepId: round.stepId,
+      roundId: round.id,
+      stepIndex: normalizedIdx,
+      stepPrefix: step ? stepPrefixOf(task.workflow, step.id, task.language) : round.stepId,
+      round: round.n,
+      workflowShortName: workflowShortName(task.workflow, task.language),
+      taskTitle: task.title,
+      ...(step ? { stepMode: stepModeOf(step) } : {}),
+      generatedTitle: round.generatedTitle ?? null,
+      ...(round.titleLocked ? { titleLocked: true } : {}),
+    }
   }
 
   /** How long the workflow's tasks that ended done took: their count and the middle one. */
@@ -1003,9 +1225,13 @@ export class TaskEngine implements TaskSessionHooks {
     const resolved = given ?? (await this.deps.library.resolve(params.workflowId))
     const projectPath = await this.deps.resolveProject(params.projectPath)
     const first = resolved.workflow.steps[0]!
+    const initialPins: Record<string, StepPick> = {
+      ...(params.pins ?? {}),
+      ...(params.stepOverrides ?? {}),
+    }
     const workflowPins = this.deps.library.pins(resolved.id)
     const firstHostSpec =
-      params.pins?.[first.id]?.host ?? workflowPins[first.id]?.host ?? first.host ?? null
+      initialPins[first.id]?.host ?? workflowPins[first.id]?.host ?? first.host ?? null
     const firstIsRemote =
       first.by === 'agent' &&
       firstHostSpec !== null &&
@@ -1030,26 +1256,15 @@ export class TaskEngine implements TaskSessionHooks {
         : null
     const rawDefaultStepAgent = this.deps.defaultStepAgent?.() ?? DEFAULT_WORKFLOW_STEP_AGENT
     const defaultStepAgent: WorkflowDefaultStepAgent =
-      params.stepModel?.mode === 'auto' ? { mode: 'auto' } : rawDefaultStepAgent
-    // Snapshot Auto mode + pool onto stepModel so subsequent Settings edits never mutate this task.
-    const stepModel: TaskStepModelPolicy | null = params.stepModel
-      ? params.stepModel.mode === 'auto'
-        ? {
-            mode: 'auto',
-            pool: effectivePool ? effectivePool.map((c) => ({ ...c })) : null,
-            ...(autoPoolSource ? { poolSource: autoPoolSource } : {}),
-          }
-        : structuredClone(params.stepModel)
-      : defaultStepAgent.mode === 'auto' && effectivePool !== null
-        ? {
-            mode: 'auto',
-            pool: effectivePool.map((c) => ({ ...c })),
-            ...(autoPoolSource ? { poolSource: autoPoolSource } : {}),
-          }
-        : null
-    const ignorePlanLimits = params.ignorePlanLimits === true
+      params.stepModel?.mode === 'auto'
+        ? { mode: 'auto' }
+        : params.stepModel?.mode === 'follow'
+          ? { mode: 'session' }
+          : rawDefaultStepAgent
     let origin: StepPick | null = null
-    if (from) {
+    if (params.stepModel?.mode === 'follow' && params.stepModel.pick) {
+      origin = { ...params.stepModel.pick }
+    } else if (from) {
       const sourceAgentId =
         this.deps.sourceAgent !== undefined
           ? await this.deps.sourceAgent(from.sessionId)
@@ -1062,6 +1277,28 @@ export class TaskEngine implements TaskSessionHooks {
       // 从新建会话页主动发起且未切 Auto 时，记录托盘所选 Agent/自定义模型/Effort 供 Follow session 沿用。
       origin = this.deps.pickOf(params.agentId, params.options)
     }
+    // Snapshot Auto/Follow policy onto stepModel so subsequent Settings edits never mutate this task.
+    const stepModel: TaskStepModelPolicy | null = params.stepModel
+      ? params.stepModel.mode === 'auto'
+        ? {
+            mode: 'auto',
+            pool: effectivePool ? effectivePool.map((c) => ({ ...c })) : null,
+            ...(autoPoolSource ? { poolSource: autoPoolSource } : {}),
+          }
+        : params.stepModel.mode === 'follow'
+          ? {
+              mode: 'follow',
+              ...(origin ? { pick: { ...origin } } : {}),
+            }
+          : structuredClone(params.stepModel)
+      : defaultStepAgent.mode === 'auto' && effectivePool !== null
+        ? {
+            mode: 'auto',
+            pool: effectivePool.map((c) => ({ ...c })),
+            ...(autoPoolSource ? { poolSource: autoPoolSource } : {}),
+          }
+        : null
+    const ignorePlanLimits = params.ignorePlanLimits === true
 
     // Capture explicit permission intent from the caller's original params before any agent switch.
     const rawModeKey = modeOptionIdFor(params.agentId)
@@ -1089,7 +1326,7 @@ export class TaskEngine implements TaskSessionHooks {
               ? ((await this.deps.sourcePermission?.(from.sessionId)) ?? null)
               : null
 
-    const firstPinned = Boolean(params.pins?.[first.id] || workflowPins[first.id])
+    const firstPinned = Boolean(initialPins[first.id] || workflowPins[first.id])
     const firstExplicit = firstPinned || first.role !== undefined
     const firstDefault =
       first.by === 'agent' && !firstIsRemote && !firstPinned
@@ -1104,16 +1341,19 @@ export class TaskEngine implements TaskSessionHooks {
     let firstPoolPick: StepPick | null = null
     let firstPoolBlocked = false
     const firstIsAutoMode =
-      stepModel?.mode === 'auto' || defaultStepAgent.mode === 'auto' || params.autoAgent === true
+      stepModel?.mode === 'auto' ||
+      (stepModel === null && defaultStepAgent.mode === 'auto') ||
+      (stepModel?.mode !== 'follow' && stepModel?.mode !== 'locked' && params.autoAgent === true)
     const firstUsesAuto =
       first.by === 'agent' &&
       !firstIsRemote &&
       !firstPinned &&
       stepModel?.mode !== 'locked' &&
+      stepModel?.mode !== 'follow' &&
       (firstIsAutoMode || first.role !== undefined)
     const firstPinConflictsPool = (() => {
       if (!firstPinned || effectivePool === null || !firstIsAutoMode || firstIsRemote) return false
-      const pin = params.pins?.[first.id] ?? workflowPins[first.id]
+      const pin = initialPins[first.id] ?? workflowPins[first.id]
       if (!pin) return false
       const agent = agents.find((a) => a.id === pin.agentId)
       const callerPick = this.deps.pickOf(params.agentId, params.options)
@@ -1222,7 +1462,7 @@ export class TaskEngine implements TaskSessionHooks {
     }
     const anyRemote = resolved.workflow.steps.some((step) => {
       if (step.by !== 'agent') return false
-      const spec = params.pins?.[step.id]?.host ?? workflowPins[step.id]?.host ?? step.host ?? null
+      const spec = initialPins[step.id]?.host ?? workflowPins[step.id]?.host ?? step.host ?? null
       return (
         spec !== null &&
         !isSelfHostRef(
@@ -1234,21 +1474,32 @@ export class TaskEngine implements TaskSessionHooks {
     })
     if (anyRemote) await this.refreshRemoteTargets(true)
     const explicitTitle = params.title?.trim()
+    const shouldGenerateDirectTitle = !explicitTitle && !from
     const worktrees = this.deps.worktrees
-    const hasWorktree = worktrees && (await this.deps.git.isRepo(projectPath))
+    const requestedWorktree = params.worktree
+    const hasWorktree =
+      worktrees !== null &&
+      requestedWorktree !== false &&
+      (Boolean(requestedWorktree?.repositories?.length) ||
+        (await this.deps.git.isRepo(projectPath)))
     const [title, worktree] = await Promise.all([
       explicitTitle ||
         (from
           ? this.deps
               .titleTask(from.sessionId, params.text, params.language)
               .then((title) => title ?? resolved.name)
-          : firstLine(params.text)),
+          : firstLine(params.text) || resolved.name),
       hasWorktree
         ? worktrees.create(
             projectPath,
             {
-              base: params.worktree?.base ?? 'HEAD',
-              ...(params.worktree?.branch ? { branch: params.worktree.branch } : {}),
+              base: (requestedWorktree && requestedWorktree.base) || 'HEAD',
+              ...(requestedWorktree && requestedWorktree.branch
+                ? { branch: requestedWorktree.branch }
+                : {}),
+              ...(requestedWorktree && requestedWorktree.repositories
+                ? { repositories: requestedWorktree.repositories }
+                : {}),
               text: params.text,
             },
             { agentId: effectiveAgentId, options: startOptions },
@@ -1275,14 +1526,14 @@ export class TaskEngine implements TaskSessionHooks {
       id: `t-${this.random().padEnd(12, '0').slice(0, 12)}`,
       projectPath,
       title: title.slice(0, 120),
+      ...(explicitTitle ? { titleManuallySet: true } : {}),
+      ...(params.language ? { language: params.language } : {}),
       text: params.text,
       workflowId: resolved.id,
       workflowName: resolved.name,
       workflowSource: resolved.source,
       workflowHash: resolved.hash,
       workflow: resolved.workflow,
-      pace: params.pace ?? 'balanced',
-      paceReason: params.paceReason?.trim() || null,
       first: { agentId: effectiveAgentId, options: { ...startOptions } },
       origin,
       ...(permission ? { permission } : {}),
@@ -1291,7 +1542,7 @@ export class TaskEngine implements TaskSessionHooks {
       ...(autoPoolSource !== null ? { autoPoolSource } : {}),
       ...(ignorePlanLimits ? { ignorePlanLimits: true } : {}),
       ...(circuitBreaker ? { circuitBreaker } : {}),
-      pins: structuredClone(params.pins ?? {}),
+      pins: structuredClone(initialPins),
       status: 'running',
       end: null,
       rounds: [],
@@ -1312,7 +1563,7 @@ export class TaskEngine implements TaskSessionHooks {
       endedAt: null,
     }
     if (!TASK_ID.test(task.id)) throw new Error('Bad task id')
-    return this.locked(() => {
+    const view = await this.locked(() => {
       this.tasks.set(task.id, task)
       this.activate(task, first.id, MAIN, {})
       this.advance(task)
@@ -1321,6 +1572,14 @@ export class TaskEngine implements TaskSessionHooks {
       this.pump()
       return this.view(task)
     })
+    if (shouldGenerateDirectTitle) {
+      const startPick = this.deps.pickOf(effectiveAgentId, startOptions)
+      void this.generateTaskTitle(task.id, params.text, params.language, {
+        agentId: effectiveAgentId,
+        model: startPick.model,
+      })
+    }
+    return view
   }
 
   // The flow.
@@ -1330,11 +1589,16 @@ export class TaskEngine implements TaskSessionHooks {
     task: TaskRecord,
     stepId: string,
     lane: string,
-    extra: { sentBack?: SentBack; retryNote?: string | null },
+    extra: { sentBack?: SentBack; retryNote?: string | null; userInput?: StepUserInput | null },
   ): void {
     const existing = task.waiting.find((w) => w.stepId === stepId)
     if (existing) {
       if (!existing.arrivals.includes(lane)) existing.arrivals.push(lane)
+      if (extra.retryNote !== undefined) existing.retryNote = extra.retryNote
+      if (extra.userInput !== undefined) {
+        if (extra.userInput) existing.userInput = structuredClone(extra.userInput)
+        else delete existing.userInput
+      }
       return
     }
     task.waiting.push({
@@ -1343,6 +1607,7 @@ export class TaskEngine implements TaskSessionHooks {
       arrivals: [lane],
       sentBack: extra.sentBack ?? null,
       retryNote: extra.retryNote ?? null,
+      ...(extra.userInput ? { userInput: structuredClone(extra.userInput) } : {}),
       blocked: null,
       picker: null,
     })
@@ -1551,6 +1816,18 @@ export class TaskEngine implements TaskSessionHooks {
     }
     if (task.stepModel?.mode === 'auto') return null
     if (this.isExplicitStep(task, step, workflowPins)) return null
+    if (task.stepModel?.mode === 'follow') {
+      const origin =
+        task.stepModel.pick ?? (task.origin !== undefined ? task.origin : this.inheritedPick(task))
+      const base = this.resolveDefaultStepPickFor(
+        { mode: 'session' },
+        origin,
+        task.from !== null,
+        agents,
+      )
+      if (!base) return null
+      return this.applyCrossReviewAvoidance(task, step, base, agents)
+    }
     const setting = this.deps.defaultStepAgent?.() ?? DEFAULT_WORKFLOW_STEP_AGENT
     const origin = task.origin !== undefined ? task.origin : this.inheritedPick(task)
     const base = this.resolveDefaultStepPickFor(setting, origin, task.from !== null, agents)
@@ -1558,9 +1835,9 @@ export class TaskEngine implements TaskSessionHooks {
     return this.applyCrossReviewAvoidance(task, step, base, agents)
   }
 
-  /** Whether `task` executes unpinned steps in Auto mode (as opposed to session/locked). */
+  /** Whether `task` executes unpinned steps in Auto mode (as opposed to follow/session/locked). */
   private isAutoModeTask(task: Pick<TaskRecord, 'stepModel'>): boolean {
-    if (task.stepModel?.mode === 'locked') return false
+    if (task.stepModel?.mode === 'locked' || task.stepModel?.mode === 'follow') return false
     if (task.stepModel?.mode === 'auto') return true
     return (this.deps.defaultStepAgent?.() ?? DEFAULT_WORKFLOW_STEP_AGENT).mode === 'auto'
   }
@@ -1854,11 +2131,15 @@ export class TaskEngine implements TaskSessionHooks {
     const defaultPick = this.resolveDefaultStepPick(task, step, workflowPins, agents)
     if (defaultPick) return defaultPick
     if (waiting.picker) return { blocked: { kind: 'picking', roundId: waiting.picker } }
-    // When a local Auto step follows a remote or non-MCP structured-report predecessor (which
-    // cannot call local pick_step_agents), auto-pick from ready local agents so flow never stalls.
+    // When a local Auto step follows a remote, structured-report, triggered input, or user-completed
+    // collab predecessor (which cannot call pick_step_agents), auto-pick from ready local agents.
     const autoPickPrev = this.latestAutoPickPredecessor(task, step)
     if (autoPickPrev) {
       return this.autoPickLocal(task, step, agents, autoPickPrev)
+    }
+    if (waiting.userInput && autoModeTask) {
+      const prevDone = task.rounds.findLast((r) => r.state === 'done' && r.by !== null) ?? null
+      return this.autoPickLocal(task, step, agents, prevDone)
     }
     if (enforcePool && pool !== null) {
       const prevDone = task.rounds.findLast((r) => r.state === 'done' && r.by !== null)
@@ -1875,7 +2156,7 @@ export class TaskEngine implements TaskSessionHooks {
     return { blocked: { kind: 'no_picker' } }
   }
 
-  /** Finds the latest completed remote or structured-report predecessor that handed off to `step`. */
+  /** Finds the latest completed predecessor that could not call pick_step_agents when handing off to `step`. */
   private latestAutoPickPredecessor(task: TaskRecord, step: WorkflowStep): RoundRecord | null {
     const visited = new Set<string>()
     const incoming = (stepId: string): WorkflowStep[] =>
@@ -1891,18 +2172,18 @@ export class TaskEngine implements TaskSessionHooks {
       const candidate = queue.shift()!
       if (visited.has(candidate.id)) continue
       visited.add(candidate.id)
+      predecessorIds.add(candidate.id)
       if (candidate.by === 'you') {
         queue.push(...incoming(candidate.id))
-      } else {
-        predecessorIds.add(candidate.id)
       }
     }
     return (
       task.rounds.findLast(
         (r) =>
           r.state === 'done' &&
-          Boolean(r.hostId || r.structuredReport) &&
-          predecessorIds.has(r.stepId),
+          predecessorIds.has(r.stepId) &&
+          (Boolean(r.hostId || r.structuredReport || r.userInput) ||
+            isInteractiveStep(task, r.stepId)),
       ) ?? null
     )
   }
@@ -1912,9 +2193,9 @@ export class TaskEngine implements TaskSessionHooks {
     task: TaskRecord,
     step: WorkflowStep,
     agents: readonly WorkflowAgent[],
-    prev: RoundRecord,
+    prev: RoundRecord | null,
   ): HeldPick | { blocked: NonNullable<WaitingRecord['blocked']> } {
-    const pickedBy: PickedBy = prev.by
+    const pickedBy: PickedBy = prev?.by
       ? {
           kind: 'agent',
           stepId: prev.stepId,
@@ -2069,6 +2350,7 @@ export class TaskEngine implements TaskSessionHooks {
         document: null,
         sentBack: waiting.sentBack,
         retryNote: waiting.retryNote,
+        ...(waiting.userInput ? { userInput: structuredClone(waiting.userInput) } : {}),
         stuck: null,
         asking: false,
         merge: merging.length > 0 ? { lanes: merging, conflicts: [], error: null } : null,
@@ -2310,6 +2592,10 @@ export class TaskEngine implements TaskSessionHooks {
       if (sessionId && this.deps.sessions.has(sessionId)) {
         const reusedId = sessionId
         this.bySession.set(reusedId, { taskId, roundId })
+        this.deps.sessions.updateTaskMeta?.(reusedId, {
+          round: round.n,
+          taskTitle: task.title,
+        })
         this.deps.events.sessionBound?.(reusedId)
         // A session made for this round before a restart may never have had its first message.
         const own = !task.rounds.some((r) => r !== round && r.sessionId === reusedId)
@@ -2436,8 +2722,8 @@ export class TaskEngine implements TaskSessionHooks {
           ...(stepPermission ? { permission: { ...stepPermission } } : {}),
           prompt: stepPrompt(task, round, where),
           fallbackPrompt: localStructuredStepPrompt(task, round, where),
-          title: `${task.title} · ${step.name}`,
-          task: { taskId, stepId: round.stepId, roundId },
+          title: round.generatedTitle ?? null,
+          task: this.buildStepTaskRef(task, round),
           ...(step.role === undefined ? {} : { role: step.role }),
         })
         sessionId = summary.id
@@ -2674,6 +2960,7 @@ export class TaskEngine implements TaskSessionHooks {
       if (result.merged) {
         lane.state = 'merged'
         round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
+        await this.relocateMergedDeliverables(task, source, into.worktree)
         continue
       }
       // The rest merge once the step's agent committed this one.
@@ -2694,6 +2981,95 @@ export class TaskEngine implements TaskSessionHooks {
     }
     this.save(task)
     return true
+  }
+
+  private isDescendantLane(task: TaskRecord, laneId: string, ancestorId: string): boolean {
+    let cur = task.lanes.find((l) => l.id === laneId)
+    const seen = new Set<string>()
+    while (cur?.parent && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      if (cur.parent === ancestorId) return true
+      cur = task.lanes.find((l) => l.id === cur!.parent)
+    }
+    return false
+  }
+
+  /** Relocates verified file deliverables inside a merged branch worktree to the target worktree. */
+  private async relocateMergedDeliverables(
+    task: TaskRecord,
+    source: WorktreeRecord,
+    target: WorktreeRecord,
+  ): Promise<boolean> {
+    const mappings = worktreePathMappings(source, target)
+    if (mappings.length === 0) return false
+    const sourceKey = worktreeKey(source)
+    const otherRoots: WorktreePathMapping[] = []
+    for (const lane of task.lanes) {
+      if (!lane.worktree || worktreeKey(lane.worktree) === sourceKey) continue
+      otherRoots.push(...worktreeRootsOf(lane.worktree))
+    }
+    let realMappingsPromise: Promise<WorktreePathMapping[]> | null = null
+    const getRealMappings = (): Promise<WorktreePathMapping[]> => {
+      realMappingsPromise ??= resolveRealMappings(mappings)
+      return realMappingsPromise
+    }
+    let changed = false
+    for (const round of task.rounds) {
+      if (round.hostId || !round.deliverables || round.deliverables.length === 0) continue
+      for (const item of round.deliverables) {
+        if (item.kind !== 'file') continue
+        const candidate = await relocateWorktreeFile(
+          item.path,
+          mappings,
+          otherRoots,
+          getRealMappings,
+        )
+        if (!candidate || candidate === item.path || candidate.length > DELIVERABLE_PATH_CHARS) {
+          continue
+        }
+        if (!(await this.exists(candidate))) continue
+        item.path = candidate
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /** Relocates any remaining file deliverables from merged descendant lanes into `target`. */
+  private async relocateDescendantMergedDeliverables(
+    task: TaskRecord,
+    targetLaneId: string,
+    target: WorktreeRecord,
+  ): Promise<boolean> {
+    let changed = false
+    for (let i = task.lanes.length - 1; i >= 0; i--) {
+      const lane = task.lanes[i]!
+      if (
+        lane.id === MAIN ||
+        lane.id === targetLaneId ||
+        lane.state !== 'merged' ||
+        !lane.worktree
+      ) {
+        continue
+      }
+      if (!this.isDescendantLane(task, lane.id, targetLaneId)) continue
+      if (await this.relocateMergedDeliverables(task, lane.worktree, target)) {
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /** Collects non-main lanes (the round's own plus pending join arrivals) to merge on `done`. */
+  private lanesToMergeOnEnd(round: RoundRecord): string[] {
+    const lanes: string[] = []
+    if (round.lane !== MAIN) lanes.push(round.lane)
+    if (round.merge) {
+      for (const laneId of round.merge.lanes) {
+        if (laneId !== MAIN && !lanes.includes(laneId)) lanes.push(laneId)
+      }
+    }
+    return lanes
   }
 
   // What a step's session hears.
@@ -2852,6 +3228,9 @@ export class TaskEngine implements TaskSessionHooks {
           // 交互式步骤正常结束用户对话回合：保持会话存活等待用户继续多轮交互，绝不催促或标 stuck。
           round.awaitingUser = true
           round.reminded = false
+          if (turn.output && turn.output.trim().length >= 12) {
+            this.maybeGenerateStepTitle(task, round, turn.output)
+          }
           this.save(task)
           this.pump()
           return
@@ -2917,6 +3296,9 @@ export class TaskEngine implements TaskSessionHooks {
         }
         void this.settleLocalStructuredTurn(task.id, round.id, sessionId, turn.output ?? '')
         return
+      }
+      if (turn.output && turn.output.trim().length >= 12) {
+        this.maybeGenerateStepTitle(task, round, turn.output)
       }
       if (interactiveWorking) {
         // 交互式步骤正常结束回合而未调 report_step：保持会话存活进入等待用户多轮对话态，不追促也不标 stuck。
@@ -3880,8 +4262,9 @@ export class TaskEngine implements TaskSessionHooks {
         return
       }
 
+      const remoteInteractive = isInteractiveStep(task, round.stepId)
       if (
-        step.interactive === true &&
+        remoteInteractive &&
         (summary.status === 'failed' || summary.lastTurn?.reason === 'failed')
       ) {
         // 远端交互式步骤异常报错时不吞错，直接收敛为 stuck。
@@ -3893,7 +4276,7 @@ export class TaskEngine implements TaskSessionHooks {
         return
       }
 
-      if (step.interactive === true && !parsed.ok && parsed.reason === 'missing') {
+      if (remoteInteractive && !parsed.ok && parsed.reason === 'missing') {
         // 远端交互式步骤正常结束回复且未附汇报块：保持存活等待用户多轮对话，不催促也不标 stuck。
         round.awaitingUser = true
         round.reminded = false
@@ -3906,7 +4289,7 @@ export class TaskEngine implements TaskSessionHooks {
         return
       }
 
-      if (!parsed.ok && parsed.reason === 'missing' && step.interactive === true) {
+      if (!parsed.ok && parsed.reason === 'missing' && remoteInteractive) {
         // 防御性兜底：交互式结构化步骤未附汇报块时保持等待用户对话态，不追促也不标 stuck。
         round.awaitingUser = true
         round.reminded = false
@@ -4124,9 +4507,7 @@ export class TaskEngine implements TaskSessionHooks {
               : undefined
             : outcomeOf(snapStep, input.outcome)
         const snapSplits = (snapOutcome?.to.length ?? 0) > 1
-        const askingBlocks =
-          snapRound.asking &&
-          (this.deps.sessions.hasPending === undefined || this.deps.sessions.hasPending(sessionId))
+        const askingBlocks = snapRound.asking && this.pendingForAsking(sessionId, false).blocked
 
         // 阶段 2：在全局锁之外执行所有只读 I/O 校验（文档元数据/版本、交付文件 stat、只读 git 状态）。
         const prechecked: PrecheckedReport = {}
@@ -4191,10 +4572,7 @@ export class TaskEngine implements TaskSessionHooks {
 
           // 复核轮次在锁外校验期间是否发生变化，若只读预检缓存缺失或过期则释放锁重检，严禁锁内等待只读 I/O。
           const step = stepOf(task.workflow, round.stepId)!
-          const stillAskingBlocks =
-            round.asking &&
-            (this.deps.sessions.hasPending === undefined ||
-              this.deps.sessions.hasPending(sessionId))
+          const stillAskingBlocks = round.asking && this.pendingForAsking(sessionId, false).blocked
           if (!stillAskingBlocks) {
             const latestSince = round.startedAt ?? round.queuedAt
             const latestLane = task.lanes.find((l) => l.id === round.lane)
@@ -4269,6 +4647,21 @@ export class TaskEngine implements TaskSessionHooks {
     }
   }
 
+  private pendingForAsking(
+    sessionId: string | null,
+    remote: boolean,
+  ): { blocked: boolean; items: readonly PendingSessionRequest[] } {
+    if (remote || sessionId === null) return { blocked: true, items: [] }
+    if (this.deps.sessions.pendingRequests !== undefined) {
+      const items = this.deps.sessions.pendingRequests(sessionId)
+      return { blocked: items.length > 0, items }
+    }
+    if (this.deps.sessions.hasPending !== undefined) {
+      return { blocked: this.deps.sessions.hasPending(sessionId), items: [] }
+    }
+    return { blocked: true, items: [] }
+  }
+
   /** Unified report validation and advancement shared by MCP `report_step` and structured reports. */
   private async applyReport(
     task: TaskRecord,
@@ -4298,21 +4691,15 @@ export class TaskEngine implements TaskSessionHooks {
     if (closed) return closed
     line('step_open', true)
     if (round.asking) {
-      // 与内存活待答卡片强对账：防止不可见或已失效的异步待答永久阻塞 report_step（KR-P4SZS2）。
-      const hasLivePending =
-        !mode.remote && round.sessionId !== null && this.deps.sessions.hasPending !== undefined
-          ? this.deps.sessions.hasPending(round.sessionId)
-          : true
-      if (!hasLivePending) {
+      // Reconcile against live pending requests in memory so already-settled or empty-answer
+      // questions never deadlock report_step, and include actionable details when a real one blocks.
+      const pending = this.pendingForAsking(round.sessionId, mode.remote)
+      if (!pending.blocked) {
         round.asking = false
         this.pausedByQuestion.delete(round.id)
         this.save(task)
       } else {
-        line(
-          'answered',
-          false,
-          'A question or request is still waiting for the user. End your turn and wait for their reply before calling report_step.',
-        )
+        line('answered', false, formatAskingRejection(pending.items))
         return refused()
       }
     }
@@ -4475,6 +4862,16 @@ export class TaskEngine implements TaskSessionHooks {
     // 原子提交前最后一次确认是否已超时或取消，防止迟到请求推进状态机。
     deadline?.throwIfAborted('commit')
 
+    if (hadMerge && worktree) {
+      await (deadline
+        ? deadline.race(
+            this.relocateDescendantMergedDeliverables(task, round.lane, worktree),
+            'commit',
+          )
+        : this.relocateDescendantMergedDeliverables(task, round.lane, worktree))
+      deadline?.throwIfAborted('commit')
+    }
+
     const needed = this.picksNeeded(task, round, outcome)
     const facts =
       needed.length > 0
@@ -4495,6 +4892,12 @@ export class TaskEngine implements TaskSessionHooks {
     if (deliverables.length > 0) round.deliverables = deliverables
     else delete round.deliverables
     if (round.merge) round.merge = null
+    const reportSummary = [document?.title, note].filter(Boolean).join('\n')
+    if (reportSummary) {
+      this.maybeGenerateStepTitle(task, round, reportSummary, {
+        directTitle: document?.title ?? null,
+      })
+    }
     if (back) {
       const key = arrowKey(step.id, outcome.name)
       const limit = (outcome.limit ?? task.workflow.sendBackLimit) + (task.extra[key] ?? 0)
@@ -4774,7 +5177,12 @@ export class TaskEngine implements TaskSessionHooks {
       }
       next = { kind: 'start', steps: [...outcome.to] }
     } else {
-      this.activate(task, outcome.to[0]!, round.lane, {})
+      const arrivals =
+        round.merge && round.merge.lanes.length > 0
+          ? [...new Set([round.lane, ...round.merge.lanes])]
+          : [round.lane]
+      for (const arrival of arrivals) this.activate(task, outcome.to[0]!, arrival, {})
+      if (round.merge) round.merge = null
       next = { kind: 'start', steps: [...outcome.to] }
     }
     if (task.status === 'running') {
@@ -4799,23 +5207,90 @@ export class TaskEngine implements TaskSessionHooks {
   }
 
   /**
-   * A send back to `target` stops what came after it: the steps it reaches, their waiting and
-   * their parallel branches, which are dropped with their changes when the task ends.
+   * A send back or retrigger at `target` stops what came after it: live rounds in `reached`,
+   * downstream waiting arrivals from affected branches, and abandoned parallel branches. Sibling
+   * branch arrivals waiting at a downstream join and any lanes listed in `keepLanes` stay intact.
    */
-  private stopFrom(task: TaskRecord, target: string, except: string): void {
+  private stopFrom(
+    task: TaskRecord,
+    target: string,
+    except: string,
+    keepLanes: readonly string[] = [],
+  ): void {
     const reached = forwardReach(task.workflow, target)
     reached.add(target)
     for (const round of task.rounds) {
       if (round.id === except || !LIVE.has(round.state) || !reached.has(round.stepId)) continue
       this.stopRound(round)
     }
-    task.waiting = task.waiting.filter((w) => !reached.has(w.stepId))
+    const keep = new Set<string>(keepLanes)
+    const exceptLane = task.rounds.find((r) => r.id === except)?.lane
+    if (exceptLane) keep.add(exceptLane)
+
+    const laneAffected = (laneId: string, seen = new Set<string>()): boolean => {
+      if (seen.has(laneId)) return false
+      seen.add(laneId)
+      if (keep.has(laneId)) return true
+      const users = task.rounds.filter((r) => r.lane === laneId)
+      if (users.length > 0) return users.some((r) => reached.has(r.stepId))
+      if (laneId === MAIN) return false
+      const lane = task.lanes.find((l) => l.id === laneId)
+      if (!lane) return false
+      const sep = lane.id.lastIndexOf('~')
+      const originStepId = sep > 0 ? lane.id.slice(0, sep) : null
+      if (!originStepId || !reached.has(originStepId)) return false
+      if (lane.parent && lane.parent !== MAIN && laneAffected(lane.parent, seen)) return true
+      return task.workflow.steps.some(
+        (step) =>
+          reached.has(step.id) &&
+          step.outcomes.some((o) => o.to.length > 1 && o.to.includes(originStepId)),
+      )
+    }
+
+    const remainingWaiting: WaitingRecord[] = []
+    for (const waiting of task.waiting) {
+      if (!reached.has(waiting.stepId)) {
+        remainingWaiting.push(waiting)
+        continue
+      }
+      if (waiting.stepId === target) continue
+      const keptArrivals = waiting.arrivals.filter((laneId) => !laneAffected(laneId))
+      if (keptArrivals.length === 0) continue
+      waiting.arrivals = keptArrivals
+      waiting.blocked = null
+      if (waiting.picker) {
+        const pickerRound = task.rounds.find((r) => r.id === waiting.picker)
+        if (!pickerRound || reached.has(pickerRound.stepId) || pickerRound.state === 'stopped') {
+          waiting.picker = null
+        }
+      }
+      if (waiting.sentBack && reached.has(waiting.sentBack.stepId)) {
+        waiting.sentBack = null
+      }
+      remainingWaiting.push(waiting)
+    }
+    task.waiting = remainingWaiting
+
     for (const stepId of reached) delete task.ahead[stepId]
-    const keep = task.rounds.find((r) => r.id === except)?.lane
+    const waitingLanes = new Set<string>()
+    for (const waiting of task.waiting) {
+      for (const laneId of waiting.arrivals) waitingLanes.add(laneId)
+    }
     for (const lane of task.lanes) {
-      if (lane.id === MAIN || lane.id === keep || lane.state !== 'open') continue
+      if (
+        lane.id === MAIN ||
+        keep.has(lane.id) ||
+        waitingLanes.has(lane.id) ||
+        lane.state !== 'open'
+      ) {
+        continue
+      }
       const users = task.rounds.filter((r) => r.lane === lane.id)
-      if (users.every((r) => reached.has(r.stepId))) lane.state = 'abandoned'
+      if (users.length > 0) {
+        if (users.every((r) => reached.has(r.stepId))) lane.state = 'abandoned'
+      } else if (laneAffected(lane.id)) {
+        lane.state = 'abandoned'
+      }
     }
   }
 
@@ -4854,31 +5329,84 @@ export class TaskEngine implements TaskSessionHooks {
     this.leaveWorking(round)
   }
 
-  /** Ends the task; a branch that ends it as done merges into the task's own first. */
+  /** Ends the task; any non-main or pending join branches merge into the task's own first on done. */
   private async end(task: TaskRecord, round: RoundRecord, end: TaskEnd): Promise<void> {
     for (const other of task.rounds)
       if (other.id !== round.id && LIVE.has(other.state)) this.stopRound(other)
     task.waiting = []
     task.ahead = {}
     const main = task.lanes.find((l) => l.id === MAIN)!
-    const lane = task.lanes.find((l) => l.id === round.lane)
-    if (end === 'done' && lane && lane.id !== MAIN && lane.worktree && main.worktree) {
-      const result = await this.mergeWorktreeBranch(
-        main.worktree,
-        lane.worktree,
-        `Merge ${lane.worktree.branch}`,
-      )
-      if (!result.merged) {
-        task.ending = {
-          roundId: round.id,
-          end,
-          lane: lane.id,
-          conflicts: result.conflicts,
-          error: result.error,
+    if (end === 'done' && main.worktree) {
+      const pendingLaneIds = this.lanesToMergeOnEnd(round)
+      if (pendingLaneIds.length > 0) {
+        const mergeState = await this.worktreeMergeState(main.worktree)
+        if (mergeState.merging || mergeState.conflicts.length > 0) {
+          const activeLane =
+            pendingLaneIds.find((id) => {
+              const lane = task.lanes.find((l) => l.id === id)
+              return lane && lane.state !== 'merged' && lane.state !== 'removed'
+            }) ?? pendingLaneIds[0]!
+          const error =
+            mergeState.conflicts.length > 0
+              ? null
+              : 'The merge is not committed yet. Resolve and commit it before retrying.'
+          if (round.merge) {
+            round.merge.conflicts = mergeState.conflicts
+            round.merge.error = error
+          }
+          task.ending = {
+            roundId: round.id,
+            end,
+            lane: activeLane,
+            conflicts: mergeState.conflicts,
+            error,
+          }
+          return
         }
-        return
+        for (const laneId of pendingLaneIds) {
+          const lane = task.lanes.find((l) => l.id === laneId)
+          if (!lane || lane.id === MAIN || !lane.worktree) {
+            if (round.merge) {
+              round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
+            }
+            continue
+          }
+          if (lane.state === 'merged' || lane.state === 'removed') {
+            if (round.merge) {
+              round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
+            }
+            continue
+          }
+          const result = await this.mergeWorktreeBranch(
+            main.worktree,
+            lane.worktree,
+            `Merge ${lane.worktree.branch}`,
+          )
+          if (!result.merged) {
+            if (round.merge) {
+              round.merge.conflicts = result.conflicts
+              round.merge.error = result.error
+            }
+            task.ending = {
+              roundId: round.id,
+              end,
+              lane: lane.id,
+              conflicts: result.conflicts,
+              error: result.error,
+            }
+            return
+          }
+          lane.state = 'merged'
+          if (round.merge) {
+            round.merge.lanes = round.merge.lanes.filter((id) => id !== laneId)
+          }
+          await this.relocateMergedDeliverables(task, lane.worktree, main.worktree)
+        }
+        if (round.merge && round.merge.lanes.length === 0) {
+          round.merge = null
+        }
       }
-      lane.state = 'merged'
+      await this.relocateDescendantMergedDeliverables(task, MAIN, main.worktree)
     }
     this.finish(task, end)
   }
@@ -4914,6 +5442,7 @@ export class TaskEngine implements TaskSessionHooks {
   private async cleanLanes(task: TaskRecord): Promise<void> {
     const worktrees = this.deps.worktrees
     if (!worktrees) return
+    let changed = false
     for (const lane of task.lanes) {
       if (lane.id === MAIN || !lane.worktree) continue
       if (lane.state !== 'merged' && lane.state !== 'abandoned') continue
@@ -4924,6 +5453,7 @@ export class TaskEngine implements TaskSessionHooks {
           lane.state === 'merged' ? 'delete' : 'keep',
         )
         lane.state = 'removed'
+        changed = true
       } catch (error) {
         this.deps.log(
           'warn',
@@ -4931,7 +5461,11 @@ export class TaskEngine implements TaskSessionHooks {
         )
       }
     }
-    await this.locked(() => this.save(task))
+    if (!changed) return
+    await this.locked(() => {
+      if (this.tasks.get(task.id) !== task) return
+      this.save(task)
+    })
   }
 
   // What the user does.
@@ -5003,6 +5537,266 @@ export class TaskEngine implements TaskSessionHooks {
       round.startedAt ??= round.queuedAt
       await this.follow(task, round)
       return this.view(task)
+    })
+  }
+
+  /**
+   * Submits user input (text, attachments, optional quick choice) on an `input` (`by: you`) step,
+   * injecting it into downstream context and immediately triggering the next step(s).
+   */
+  triggerInput(
+    taskId: string,
+    params: {
+      stepId: string
+      roundId?: string
+      text?: string
+      choice?: string
+      outcome?: string
+      attachments?: StepInputAttachment[]
+    },
+  ): Promise<TaskView> {
+    return this.locked(async () => {
+      const task = this.task(taskId)
+      if (task.status !== 'running') throw new HostError('conflict', t('tasks.ended'))
+      if (task.circuitBreaker?.tripped) throw new HostError('conflict', t('tasks.pausedByBreaker'))
+      const round = params.roundId
+        ? this.mustRound(taskId, params.roundId).round
+        : task.rounds.findLast((r) => r.stepId === params.stepId && r.state === 'person')
+      if (!round || round.stepId !== params.stepId || round.state !== 'person') {
+        throw new HostError('conflict', t('tasks.notPerson'))
+      }
+      const step = stepOf(task.workflow, round.stepId)!
+      const text = params.text?.trim() || ''
+      const choice = params.choice?.trim() || null
+      const attachments = params.attachments?.length
+        ? params.attachments.map((att) => ({ ...att }))
+        : []
+      if (step.input?.required === true && !text && !choice && attachments.length === 0) {
+        throw invalidParams(t('tasks.inputRequired'))
+      }
+      const outcome = params.outcome
+        ? outcomeOf(step, params.outcome)
+        : choice && outcomeOf(step, choice)
+          ? outcomeOf(step, choice)
+          : step.outcomes.length === 1
+            ? step.outcomes[0]
+            : undefined
+      if (!outcome) {
+        throw invalidParams(
+          params.outcome
+            ? t('tasks.noOutcome', { step: step.name, outcome: params.outcome })
+            : t('tasks.outcomeRequired', { step: step.name }),
+        )
+      }
+      const userInput: StepUserInput = {
+        text: text || null,
+        at: this.now(),
+        ...(choice ? { choice } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+      }
+      round.userInput = userInput
+      const noteParts = [choice && choice !== outcome.name ? choice : null, text || null].filter(
+        Boolean,
+      )
+      round.outcome = outcome.name
+      round.note = noteParts.length > 0 ? noteParts.join('\n\n') : null
+      round.startedAt ??= round.queuedAt
+      const summary = [choice, text].filter(Boolean).join(' · ')
+      if (summary) {
+        this.maybeGenerateStepTitle(task, round, summary, {
+          directTitle: firstLine(summary).slice(0, 48),
+        })
+      }
+      await this.follow(task, round)
+      return this.view(task)
+    })
+  }
+
+  /**
+   * Explicitly completes an active `collab` (interactive) step and advances to the chosen or sole
+   * downstream branch without relying on the agent guessing when collaboration is finished.
+   */
+  completeStep(
+    taskId: string,
+    params: {
+      stepId: string
+      roundId?: string
+      outcome?: string
+      note?: string
+    },
+  ): Promise<TaskView> {
+    return this.locked(async () => {
+      const task = this.task(taskId)
+      if (task.status !== 'running') throw new HostError('conflict', t('tasks.ended'))
+      if (task.circuitBreaker?.tripped) throw new HostError('conflict', t('tasks.pausedByBreaker'))
+      const step = stepOf(task.workflow, params.stepId)
+      if (!step) throw notFound(t('tasks.noStep'))
+      if (!isInteractiveStep(task, step.id)) {
+        throw new HostError('conflict', t('tasks.notCollab'))
+      }
+      const round = params.roundId
+        ? this.mustRound(taskId, params.roundId).round
+        : task.rounds.findLast((r) => r.stepId === params.stepId && LIVE.has(r.state))
+      if (!round || round.stepId !== params.stepId || !LIVE.has(round.state)) {
+        throw new HostError('conflict', t('tasks.notCollab'))
+      }
+      const outcome = params.outcome
+        ? outcomeOf(step, params.outcome)
+        : step.outcomes.length === 1
+          ? step.outcomes[0]
+          : undefined
+      if (!outcome) {
+        throw invalidParams(
+          params.outcome
+            ? t('tasks.noOutcome', { step: step.name, outcome: params.outcome })
+            : t('tasks.outcomeRequired', { step: step.name }),
+        )
+      }
+      this.leaveWorking(round)
+      if (round.sessionId) {
+        if (round.hostId) {
+          void this.stopRemoteSession(round.hostId, round.sessionId)
+        } else {
+          void this.deps.sessions.cancel(round.sessionId).catch(() => {})
+        }
+      }
+      round.outcome = outcome.name
+      const note = params.note?.trim() || null
+      if (note !== null) round.note = note
+      round.endedAt = this.now()
+      round.stuck = null
+      round.limited = null
+      round.reminded = false
+      if (note) {
+        this.maybeGenerateStepTitle(task, round, note)
+      }
+      await this.afterReport(task, round)
+      return this.view(task)
+    })
+  }
+
+  /**
+   * Retriggers any step (completed, waiting, stuck, or on an ended task) with new user instructions
+   * and/or attachments, stopping downstream work and re-running from this step forward.
+   */
+  retriggerStep(
+    taskId: string,
+    params: {
+      stepId: string
+      text?: string
+      attachments?: StepInputAttachment[]
+      outcome?: string
+      choice?: string
+    },
+  ): Promise<TaskView> {
+    return this.locked(async () => {
+      const task = this.task(taskId)
+      if (task.circuitBreaker?.tripped) throw new HostError('conflict', t('tasks.pausedByBreaker'))
+      const step = stepOf(task.workflow, params.stepId)
+      if (!step) throw notFound(t('tasks.noStep'))
+      const text = params.text?.trim() || ''
+      const choice = params.choice?.trim() || null
+      const attachments = params.attachments?.length
+        ? params.attachments.map((att) => ({ ...att }))
+        : []
+      const hasInput = Boolean(text || choice || attachments.length > 0)
+      const userInput: StepUserInput | null = hasInput
+        ? {
+            text: text || null,
+            at: this.now(),
+            ...(choice ? { choice } : {}),
+            ...(attachments.length > 0 ? { attachments } : {}),
+          }
+        : null
+
+      if (task.status !== 'running') {
+        task.status = 'running'
+        task.end = null
+        task.endedAt = null
+        task.ending = null
+        for (const r of task.rounds) delete r.pausedByCircuitBreaker
+      }
+
+      const isReusableLane = (id: string): boolean =>
+        task.lanes.some((l) => l.id === id && (l.id === MAIN || l.state === 'open'))
+      const prevRound = task.rounds.findLast((r) => r.stepId === step.id)
+      const currentWaiting = task.waiting.find((w) => w.stepId === step.id)
+      const waitingArrivals = currentWaiting ? currentWaiting.arrivals.filter(isReusableLane) : []
+      const reuseArrivals: string[] = []
+      if (waitingArrivals.length > 0) {
+        reuseArrivals.push(...waitingArrivals)
+      } else if (prevRound && isReusableLane(prevRound.lane)) {
+        reuseArrivals.push(prevRound.lane)
+        for (const mergeLane of prevRound.merge?.lanes ?? []) {
+          if (isReusableLane(mergeLane) && !reuseArrivals.includes(mergeLane)) {
+            reuseArrivals.push(mergeLane)
+          }
+        }
+      } else {
+        reuseArrivals.push(MAIN)
+      }
+
+      this.stopFrom(task, step.id, '', reuseArrivals)
+      for (const arrival of reuseArrivals) {
+        this.activate(task, step.id, arrival, {
+          retryNote: text || null,
+          userInput,
+        })
+      }
+      this.advance(task)
+
+      if (step.by === 'you' && (hasInput || params.outcome !== undefined)) {
+        const fresh = task.rounds.findLast((r) => r.stepId === step.id && r.state === 'person')
+        if (fresh) {
+          const outcome = params.outcome
+            ? outcomeOf(step, params.outcome)
+            : choice && outcomeOf(step, choice)
+              ? outcomeOf(step, choice)
+              : step.outcomes.length === 1
+                ? step.outcomes[0]
+                : undefined
+          if (outcome) {
+            if (step.input?.required === true && !hasInput) {
+              throw invalidParams(t('tasks.inputRequired'))
+            }
+            fresh.userInput = userInput ?? { text: null, at: this.now() }
+            const noteParts = [
+              choice && choice !== outcome.name ? choice : null,
+              text || null,
+            ].filter(Boolean)
+            fresh.outcome = outcome.name
+            fresh.note = noteParts.length > 0 ? noteParts.join('\n\n') : null
+            fresh.startedAt ??= fresh.queuedAt
+            const summary = [choice, text].filter(Boolean).join(' · ')
+            if (summary) {
+              this.maybeGenerateStepTitle(task, fresh, summary, {
+                directTitle: firstLine(summary).slice(0, 48),
+              })
+            }
+            await this.follow(task, fresh)
+            return this.view(task)
+          }
+        }
+      }
+
+      this.save(task)
+      this.armBreakerTimer()
+      this.syncRemoteEvents()
+      this.pump()
+      return this.view(task)
+    })
+  }
+
+  /** Called when the user renames a step session, locking its dynamic title suffix while preserving prefix. */
+  stepRenamed(sessionId: string, title: string | null): void {
+    void this.locked(() => {
+      const found = this.roundOfSession(sessionId)
+      if (!found) return
+      const { task, round } = found
+      round.generatedTitle = title
+      if (title !== null) round.titleLocked = true
+      else delete round.titleLocked
+      this.save(task, { touchUpdatedAt: false })
     })
   }
 
@@ -5276,6 +6070,8 @@ export class TaskEngine implements TaskSessionHooks {
           this.deps.log('warn', `Could not delete a step's session: ${(error as Error).message}`)
         })
       }
+      const pendingSave = this.pendingSaves.get(taskId)
+      if (pendingSave) await pendingSave
       await this.deps.store.remove(taskId)
       this.deps.events.removed(taskId)
       this.syncRemoteEvents()
@@ -5782,17 +6578,124 @@ export class TaskEngine implements TaskSessionHooks {
   ): Promise<TaskView> {
     return this.locked(() => {
       const task = this.task(taskId)
-      if (change.title !== undefined && change.title.trim())
+      if (change.title !== undefined && change.title.trim()) {
         task.title = change.title.trim().slice(0, 120)
+        task.titleManuallySet = true
+        this.propagateTaskTitle(task)
+      }
       if (change.pinned !== undefined) task.pinnedAt = change.pinned ? this.now() : null
       if (change.archived !== undefined) task.archivedAt = change.archived ? this.now() : null
       if (change.unread !== undefined) task.unread = change.unread
       if (change.permissionMode !== undefined) {
         task.permission = explicitTaskPermission({ permissionMode: change.permissionMode })
       }
-      this.save(task)
+      // Archiving or unarchiving is housekeeping and must not bump the task's real activity time.
+      const touchUpdatedAt =
+        change.archived === undefined ||
+        change.title !== undefined ||
+        change.permissionMode !== undefined
+      this.save(task, { touchUpdatedAt })
       return this.view(task)
     })
+  }
+
+  /** Propagates a task's updated title to all of its local step sessions. */
+  private propagateTaskTitle(task: TaskRecord): void {
+    const seen = new Set<string>()
+    for (const round of task.rounds) {
+      if (!round.sessionId || round.hostId || seen.has(round.sessionId)) continue
+      seen.add(round.sessionId)
+      this.deps.sessions.updateTaskMeta?.(round.sessionId, { taskTitle: task.title })
+    }
+  }
+
+  /** Asynchronously generates a crisp task title for directly-launched tasks (unless manually renamed). */
+  private async generateTaskTitle(
+    taskId: string,
+    text: string,
+    language?: string,
+    preferred?: { agentId: AgentId; model?: string | null },
+  ): Promise<void> {
+    try {
+      const generated = await this.deps.titleTask(null, text, language, preferred)
+      const clean = generated?.trim().slice(0, 120)
+      if (!clean || this.closed) return
+      await this.locked(() => {
+        const task = this.tasks.get(taskId)
+        if (!task || task.titleManuallySet) return
+        if (task.title === clean) return
+        task.title = clean
+        this.propagateTaskTitle(task)
+        this.save(task, { touchUpdatedAt: false })
+      })
+    } catch {
+      // Best-effort background titling; keep the initial first-line placeholder on failure.
+    }
+  }
+
+  /**
+   * Generates or fills a concise dynamic title suffix for a workflow step round (never modifying
+   * the system-locked step prefix and never overwriting a user-locked rename).
+   */
+  private maybeGenerateStepTitle(
+    task: TaskRecord,
+    round: RoundRecord,
+    summaryText: string,
+    options?: { directTitle?: string | null },
+  ): void {
+    if (round.titleLocked || this.closed) return
+    const summary = summaryText.trim()
+    if (!summary) return
+    const fallback = options?.directTitle?.trim().slice(0, 60) || null
+    if (!this.deps.titleStep) {
+      if (fallback && !round.generatedTitle) {
+        round.generatedTitle = fallback
+        if (round.sessionId && !round.hostId) {
+          this.deps.sessions.updateTaskMeta?.(round.sessionId, { generatedTitle: fallback })
+        }
+      }
+      return
+    }
+    if (round.generatedTitle || this.stepTitleInFlight.has(round.id)) return
+    if (fallback) {
+      round.generatedTitle = fallback
+      if (round.sessionId && !round.hostId) {
+        this.deps.sessions.updateTaskMeta?.(round.sessionId, { generatedTitle: fallback })
+      }
+    }
+    const taskId = task.id
+    const roundId = round.id
+    const step = stepOf(task.workflow, round.stepId)
+    this.stepTitleInFlight.add(roundId)
+    void this.deps
+      .titleStep({
+        sessionId: round.hostId ? null : round.sessionId,
+        agentId: round.by?.agentId ?? task.first.agentId,
+        model: round.by?.model ?? null,
+        stepName: step?.name ?? round.stepId,
+        summary: summary.slice(0, 1200),
+        ...(task.language ? { language: task.language } : {}),
+      })
+      .then((generated) => {
+        const clean = generated
+          ?.replace(/^\[[^\]]{1,40}\]\s*/, '')
+          .trim()
+          .slice(0, 60)
+        if (!clean || this.closed) return
+        return this.locked(() => {
+          const found = this.roundOf(taskId, roundId)
+          if (!found || found.round.titleLocked) return
+          found.round.generatedTitle = clean
+          if (found.round.sessionId && !found.round.hostId) {
+            this.deps.sessions.updateTaskMeta?.(found.round.sessionId, { generatedTitle: clean })
+          }
+          this.save(found.task, { touchUpdatedAt: false })
+        })
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.stepTitleInFlight.delete(roundId)
+      })
   }
 
   /** The user changed how many step sessions may work at once. */
@@ -6060,19 +6963,28 @@ export class TaskEngine implements TaskSessionHooks {
    * Stores the task, tells clients and notifies once each time it starts to need the user. A
    * step's session asking notifies by itself, so that alone does not.
    */
-  private save(task: TaskRecord): void {
-    if (this.closed) return
-    task.updatedAt = this.now()
+  private save(task: TaskRecord, options: { touchUpdatedAt?: boolean } = {}): void {
+    if (this.closed || this.tasks.get(task.id) !== task) return
+    if (options.touchUpdatedAt !== false) task.updatedAt = this.now()
     const needing = needsOf(task).some((need) => need.kind !== 'asking')
     if (needing && !task.needing) {
       task.unread = true
       this.deps.events.attention(summaryOf(task), 'needs-you')
     }
     task.needing = needing
-    this.deps.store.put(task).catch((error: unknown) => {
-      this.deps.log('error', `Could not store task ${task.id}: ${(error as Error).message}`)
+    const write: Promise<void> = this.deps.store.put(task).then(
+      () => undefined,
+      (error: unknown) => {
+        this.deps.log('error', `Could not store task ${task.id}: ${(error as Error).message}`)
+      },
+    )
+    const prev = this.pendingSaves.get(task.id)
+    const tracked = prev ? Promise.all([prev, write]).then(() => undefined) : write
+    this.pendingSaves.set(task.id, tracked)
+    void tracked.finally(() => {
+      if (this.pendingSaves.get(task.id) === tracked) this.pendingSaves.delete(task.id)
     })
-    if (this.tasks.has(task.id)) this.deps.events.changed(this.view(task))
+    this.deps.events.changed(this.view(task))
   }
 }
 
@@ -6092,9 +7004,10 @@ function samePick(a: StepPick | null, b: StepPick): boolean {
   )
 }
 
-/** 判断工作流步骤是否开启了多轮自由对话模式（缺省为 false）。 */
+/** 判断工作流步骤是否开启了多轮自由对话模式（`mode: 'collab'` 或 v1 `interactive: true`）。 */
 function isInteractiveStep(task: TaskRecord, stepId: string): boolean {
-  return stepOf(task.workflow, stepId)?.interactive === true
+  const step = stepOf(task.workflow, stepId)
+  return step !== undefined && (stepModeOf(step) === 'collab' || step.interactive === true)
 }
 
 function isReportStuck(round: RoundRecord): boolean {
@@ -6107,4 +7020,21 @@ function isPickStuck(round: RoundRecord): boolean {
     round.picks !== null &&
     (round.stuck?.reason === 'no_pick' || round.stuck?.reason === 'picks_refused')
   )
+}
+
+function formatPendingRequest(item: PendingSessionRequest): string {
+  const ref = item.entryId ? `${item.id} (${item.entryId})` : item.id
+  const summary = item.summary?.replace(/\s+/g, ' ').trim()
+  if (!summary) return ref
+  const clipped = summary.length > 80 ? `${summary.slice(0, 77)}...` : summary
+  return `${ref}: "${clipped}"`
+}
+
+function formatAskingRejection(items: readonly PendingSessionRequest[]): string {
+  if (items.length === 0) {
+    return 'A question or request is still waiting for the user. End your turn and wait for their reply before calling report_step.'
+  }
+  const listed = items.slice(0, 3).map(formatPendingRequest).join('; ')
+  const more = items.length > 3 ? ` (+${items.length - 3} more)` : ''
+  return `A question or request is still waiting for the user (${listed}${more}). End your turn and wait for their reply before calling report_step.`
 }

@@ -6,6 +6,8 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type {
   BrowserCallAnswer,
   BrowserCallRequest,
+  BrowserCallResult,
+  BrowserScreenshotMimeType,
   BrowserToolErrorCode,
   BrowserToolName,
   BrowserUploadApprovalRequest,
@@ -14,6 +16,7 @@ import {
   BROWSER_TAB_ACTIONS,
   BROWSER_TOOL_NAMES,
   isBrowserForwardPort,
+  isBrowserScreenshotMimeType,
   loopbackForward,
   MAX_COMPANION_FORWARDS,
   MAX_PAGE_SIDE,
@@ -33,6 +36,7 @@ import {
   isControlStep,
   type SurfaceAccessAnswer,
 } from '@shared/control'
+import { imageType } from '../media'
 import type { Caller } from './tools'
 
 /** A navigation and everything that waits on one. */
@@ -211,7 +215,8 @@ const CURRENT_BROWSER_TARGET = object(
     },
     browserId: {
       type: ['string', 'null'],
-      description: 'Normalized browser type (e.g. chrome, edge, brave, arc, vivaldi), or null.',
+      description:
+        'Normalized browser type (e.g. chrome, edge, brave, arc, dia, vivaldi), or null.',
     },
     browserName: {
       type: ['string', 'null'],
@@ -237,7 +242,8 @@ const EXTERNAL_BROWSER_TARGET = object(
     },
     browserId: {
       type: ['string', 'null'],
-      description: 'Normalized browser type (e.g. chrome, edge, brave, arc, vivaldi, chromium).',
+      description:
+        'Normalized browser type (e.g. chrome, edge, brave, arc, dia, vivaldi, chromium).',
     },
     browserName: { type: 'string', description: 'Browser brand display name.' },
     browserVersion: {
@@ -310,9 +316,9 @@ export const BROWSER_TOOLS: Tool[] = [
     description:
       'Lists this session’s effective browser engine, currently bound target, whether this session ' +
       'is an isolated Bot work session restricted to Kettu’s built-in browser, and all connected ' +
-      'external desktop browser profiles (Chrome, Edge, Brave, Arc, Vivaldi, Chromium via extension ' +
-      'or Chrome direct) with their IDs, profile names, connection mode, extension version, online ' +
-      'status, default external target flag and active tab count.',
+      'external desktop browser profiles (Chrome, Edge, Brave, Arc, Dia, Vivaldi, Chromium via ' +
+      'extension or Chrome direct) with their IDs, profile names, connection mode, extension ' +
+      'version, online status, default external target flag and active tab count.',
     inputSchema: object({}),
     outputSchema: output({
       engine: {
@@ -385,11 +391,10 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_navigate',
     title: 'Navigate',
     description:
-      'Opens a URL in the session browser (Kettu built-in, or the user’s connected desktop ' +
-      'Chrome/Edge when Desktop extension or Chrome direct is active) and returns the page with ' +
-      'a snapshot. Local dev servers (localhost, 127.0.0.1, [::1], *.localhost, *.test) open ' +
-      'immediately; external sites ask the user to allow the origin once. After you change a web ' +
-      'page, open it here to check it before you finish.',
+      'Opens a URL in the session browser (built-in or connected desktop browser) and returns a ' +
+      'snapshot, reusing your active tab. Local dev servers (localhost, 127.0.0.1, [::1], ' +
+      '*.localhost, *.test) open at once; other sites ask once. Check changed web pages here, keep ' +
+      'user-facing tabs open, and close temporary check tabs with browser_tabs (action: "close").',
     inputSchema: object(
       {
         url: { type: 'string', maxLength: 8_192, description: 'An absolute http(s) address.' },
@@ -594,7 +599,7 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_take_screenshot',
     title: 'Screenshot',
     description:
-      'Takes a PNG screenshot of the page, of the whole page scrolled out, or of an element ' +
+      'Takes a screenshot of the page, of the whole page scrolled out, or of an element ' +
       'from the snapshot. The longer side is at most 2000 px.',
     inputSchema: object({
       ref: { ...REF, description: 'The element to capture; the viewport by default.' },
@@ -739,7 +744,13 @@ export const BROWSER_TOOLS: Tool[] = [
     description:
       'Lists the browser’s tabs, opens a blank one, switches to one or closes one. Your other ' +
       'browser tools act on your current tab; a tab you open or switch to becomes it, and a tab ' +
-      'the user selects does not. Answers the tabs with their indexes.',
+      'the user selects does not. Prefer reusing your active tab with browser_navigate instead ' +
+      'of opening extra tabs with action "new". Keep tabs the user should view or interact with ' +
+      '(such as dev previews, pages waiting for sign-in/review, or pages they asked to open), and ' +
+      'close temporary verification, self-check, or screenshot tabs with action "close" before ' +
+      'finishing so tabs do not pile up (especially in the desktop browser Kettu tab group). ' +
+      'Never close user-shared tabs unless disconnecting them is needed. Answers the tabs with ' +
+      'their indexes.',
     inputSchema: object(
       {
         action: { type: 'string', enum: [...BROWSER_TAB_ACTIONS] },
@@ -760,11 +771,13 @@ export const BROWSER_TOOLS: Tool[] = [
     name: 'browser_resize',
     title: 'Resize page',
     description:
-      'Sets the size your page lays out at: desktop (at least 1280 px wide, filling the panel’s ' +
-      `height, the one it starts with), tablet ${sizeText('tablet')} or phone ${sizeText('phone')}, ` +
-      'or a width and height of your own. Tablet and phone lay it out as a touch device with a ' +
-      'mobile user agent. The size stays with the tab, and desktop stays fixed during your turn ' +
-      'so panel resizes never reflow it. Returns the page with a snapshot.',
+      'Sets the size your page lays out at: desktop (at least 1280 px wide, automatically filling ' +
+      `the panel’s height — the default, so no call is needed for normal desktop browsing), tablet ${sizeText('tablet')} or phone ${sizeText('phone')}, ` +
+      'or a custom width and height for breakpoint checks (the built-in browser honors width and ' +
+      'adapts height to fill the panel without bottom empty space). Tablet and phone lay it out as ' +
+      'a fixed-aspect touch device with a mobile user agent. The size stays with the tab, and ' +
+      'desktop keeps its logical width stable during your turn while height adapts to panel ' +
+      'resizes. Returns the page with a snapshot.',
     inputSchema: object({
       size: { type: 'string', enum: [...PAGE_SIZE_NAMES] },
       width: {
@@ -1523,16 +1536,31 @@ export class BrowserTools {
     return Promise.race([forwarded, timeout]).finally(clear)
   }
 
-  private result(
-    tool: BrowserToolName,
-    result: { text: string; value: Record<string, unknown>; image?: string },
-  ): CallToolResult {
+  private result(tool: BrowserToolName, result: BrowserCallResult): CallToolResult {
     const content: CallToolResult['content'] = [
       { type: 'text', text: formatBrowserResultText(tool, result.text, result.value) },
     ]
     if (tool === 'browser_take_screenshot' && result.image) {
-      content.push({ type: 'image', data: result.image, mimeType: 'image/png' })
+      content.push({
+        type: 'image',
+        data: result.image,
+        mimeType: screenshotMimeType(result.image, result.imageMimeType),
+      })
     }
     return { content, structuredContent: result.value }
   }
+}
+
+/**
+ * Resolves the screenshot MIME type from magic bytes first so older hosts omitting `imageMimeType`
+ * or mismatched declarations never emit a wrong MIME header, falling back to `declared` or PNG.
+ */
+function screenshotMimeType(
+  data: string,
+  declared?: BrowserScreenshotMimeType,
+): BrowserScreenshotMimeType {
+  // 24 base64 chars decode to 18 bytes, covering PNG (8 B) and JPEG (3 B) magic signatures.
+  const sniffed = imageType(Buffer.from(data.trimStart().slice(0, 24), 'base64'))
+  if (sniffed === 'image/jpeg' || sniffed === 'image/png') return sniffed
+  return isBrowserScreenshotMimeType(declared) ? declared : 'image/png'
 }

@@ -21,12 +21,18 @@ import {
   PopoverTrigger,
 } from '@renderer/components/ui/popover'
 import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
+import { undoToast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { WaveFill } from '@renderer/components/wave-fill'
 import { i18n } from '@renderer/lib/i18n'
 import { cn } from '@renderer/lib/utils'
+import {
+  dismissBrowserExtensionUpdate,
+  openBrowserExtensionUpdateDialog,
+} from '@renderer/stores/browser-extension-updates'
+import { dismissFleetTasks, restoreFleetDismissed } from '@renderer/stores/fleet-updates'
 import { prefersReducedMotion } from '@renderer/stores/settings'
-import { setSettingsDot, useUpdatesStore } from '@renderer/stores/updates'
+import { dismissUpdatedNotice, setSettingsDot, useUpdatesStore } from '@renderer/stores/updates'
 import { openHarnessSettings } from '@renderer/stores/view'
 import type { HarnessFailure } from './agent-updates'
 import { appUpdateText, type AppUpdateNotice } from './app-updates'
@@ -37,6 +43,7 @@ import {
   versionsText,
   type BatchItem,
   type BatchState,
+  type BrowserExtensionItem,
   type HarnessItem,
   type UpdateCard,
   type UpdateItem,
@@ -51,7 +58,14 @@ import {
   stopHarnessBatch,
   stopHarnessUpdate,
 } from './harness-updates'
-import { AppAction, CardButton, UpdateMark, UpdateNowDialog } from './update-parts'
+import {
+  AppAction,
+  BrowserExtensionMark,
+  CardButton,
+  UpdateMark,
+  UpdateNowDialog,
+} from './update-parts'
+import { BetaMiniPill } from './beta-verification-well'
 import { runAppAction } from './update-actions'
 import { UpdateReview } from './update-review'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -93,6 +107,7 @@ const BAR_ONLY = /^[#=>\-.\s]*\d{1,3}(?:\.\d+)?%$/
 /** One mark of the stack and what it names on hover: "Claude Code 2.4.1 → 2.5.0". */
 interface StackEntry {
   key: string
+  kind?: 'browser-extension'
   agentId: AgentId | null
   name: string
   versions: string
@@ -107,6 +122,15 @@ function itemEntry(item: UpdateItem, current: string | undefined): StackEntry {
       agentId: offer.agentId,
       name: offer.name,
       versions: versionsText(offer),
+    }
+  }
+  if (item.kind === 'browser-extension') {
+    return {
+      key: 'browser-extension',
+      kind: 'browser-extension',
+      agentId: null,
+      name: i18n.t('updates:browserExtension.name'),
+      versions: item.offer.versionsText,
     }
   }
   const { notice } = item
@@ -203,7 +227,11 @@ function UpdateStack({ entries, onOpen }: { entries: StackEntry[]; onOpen?: () =
                 />
               }
             >
-              <UpdateMark agentId={entry.agentId} size={MARK} />
+              {entry.kind === 'browser-extension' ? (
+                <BrowserExtensionMark size={MARK} round />
+              ) : (
+                <UpdateMark agentId={entry.agentId} size={MARK} />
+              )}
               {entry.updated && <MarkBadge state="updated" className="-right-0.25 -bottom-0.25" />}
             </TooltipTrigger>
             {/* Clear of the card's top edge, as the marks sit 12 px into it. */}
@@ -304,26 +332,28 @@ function CardFrame({
         </span>
         {aside && <span className="shrink-0 text-small text-(--shell-muted) tabular">{aside}</span>}
         {action && <span className="pointer-events-auto relative flex shrink-0">{action}</span>}
+        {onClose && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={closeLabel ?? t('close')}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onClose()
+                  }}
+                  className="pointer-events-auto relative z-10 -mr-0.5 grid size-6 shrink-0 cursor-pointer place-items-center rounded-md border-0 bg-transparent text-(--shell-faint) transition-colors duration-(--duration-fast) hover:bg-(--shell-hover) hover:text-(--shell-ink) focus-visible:focus-ring"
+                />
+              }
+            >
+              <Glyph icon={Cancel01Icon} size={13} />
+            </TooltipTrigger>
+            <TooltipContent>{closeLabel ?? t('close')}</TooltipContent>
+          </Tooltip>
+        )}
       </div>
       {below && <div className="relative px-2.5 pb-2.25">{below}</div>}
-      {onClose && (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant="outline"
-                size="icon-xs"
-                aria-label={closeLabel ?? t('close')}
-                onClick={onClose}
-                className="absolute -top-1.5 -right-1.5 size-4.5 rounded-full text-(--shell-faint) opacity-0 transition-opacity duration-(--duration-fast) group-focus-within/card:opacity-100 group-hover/card:opacity-100 hover:text-(--shell-ink) focus-visible:opacity-100 no-hover:opacity-100 [&_svg:not([class*=size-])]:size-3"
-              />
-            }
-          >
-            <Glyph icon={Cancel01Icon} size={12} />
-          </TooltipTrigger>
-          <TooltipContent>{closeLabel ?? t('close')}</TooltipContent>
-        </Tooltip>
-      )}
     </div>
   )
 }
@@ -348,8 +378,12 @@ function closeItems(items: readonly UpdateItem[]): void {
     if (item.kind === 'harness') {
       skipHarnessUpdates([item.offer.agentId])
       pending = true
+    } else if (item.kind === 'browser-extension') {
+      void dismissBrowserExtensionUpdate(item.offer.version)
+      dismissFleetTasks([item.offer.dismissId], { markDot: true })
+      pending = true
     } else if (item.notice.kind === 'updated') {
-      useUpdatesStore.setState({ updatedDismissed: true })
+      dismissUpdatedNotice()
     } else {
       void window.kettu.updates.dismiss()
       pending = true
@@ -393,6 +427,8 @@ export function UpdateCardView({
       content =
         card.item.kind === 'app' ? (
           <AppCard notice={card.item.notice} updated={card.updated} label={label} />
+        ) : card.item.kind === 'browser-extension' ? (
+          <BrowserExtensionCard item={card.item} label={label} />
         ) : (
           <HarnessCard item={card.item} label={label} />
         )
@@ -437,7 +473,16 @@ function AppCard({
     <CardFrame
       label={label}
       icon={<UpdateMark agentId={null} size={ONE_MARK} />}
-      title={text.title}
+      title={
+        notice.beta ? (
+          <span className="inline-flex max-w-full items-center gap-1.5">
+            <span className="truncate">{text.title}</span>
+            <BetaMiniPill />
+          </span>
+        ) : (
+          text.title
+        )
+      }
       note={text.note}
       action={<AppAction notice={notice} />}
       below={updated > 0 && <UpdatedLine text={t('batch.updated', { count: updated })} />}
@@ -465,6 +510,46 @@ function HarnessCard({ item, label }: { item: HarnessItem; label: string }) {
       hit={hitButton(t('harness.update'), update)}
       onClose={() => closeItems([item])}
       closeLabel={t('harness.skipVersion')}
+    />
+  )
+}
+
+function BrowserExtensionCard({ item, label }: { item: BrowserExtensionItem; label: string }) {
+  const { t } = useTranslation('updates')
+  const { offer } = item
+  const openDialog = () => openBrowserExtensionUpdateDialog(offer.primaryTarget)
+  const dismiss = () => {
+    const snapshot = dismissFleetTasks([offer.dismissId], { markDot: true })
+    void dismissBrowserExtensionUpdate(offer.version)
+    undoToast(
+      {
+        title: t('browserExtension.dismissedToast', { version: offer.version }),
+        description: t('browserExtension.dismissedToastDesc'),
+      },
+      {
+        label: t('review.undo'),
+        onClick: () => {
+          restoreFleetDismissed(snapshot)
+          void dismissBrowserExtensionUpdate(null)
+        },
+      },
+      { id: 'browser-extension-update-dismissed', duration: 3500 },
+    )
+  }
+  return (
+    <CardFrame
+      label={label}
+      icon={<BrowserExtensionMark size={ONE_MARK} />}
+      title={t('browserExtension.cardTitle', { version: offer.version })}
+      note={t('browserExtension.cardNote', { versions: offer.versionsText })}
+      action={
+        <CardButton primary onClick={openDialog}>
+          {t('app.update')}
+        </CardButton>
+      }
+      hit={hitButton(t('app.update'), openDialog)}
+      onClose={dismiss}
+      closeLabel={t('browserExtension.skipVersion')}
     />
   )
 }
@@ -542,14 +627,15 @@ function SeveralCard({
           </PopoverTrigger>
         }
         below={
-          <Button
-            size="sm"
-            disabled={harnesses.length === 0}
-            onClick={() => void requestHarnessUpdates(harnesses)}
-            className="w-full rounded-lg"
-          >
-            {t('several.updateAll')}
-          </Button>
+          harnesses.length > 0 && (
+            <Button
+              size="sm"
+              onClick={() => void requestHarnessUpdates(harnesses)}
+              className="w-full rounded-lg"
+            >
+              {t('several.updateAll')}
+            </Button>
+          )
         }
         onClose={() => closeItems(shown)}
         closeLabel={t('several.skip')}
@@ -858,7 +944,16 @@ function InstallingCard({
           <UpdateMark agentId={null} size={ONE_MARK} />
         )
       }
-      title={label}
+      title={
+        run.kind === 'app' && run.notice.beta ? (
+          <span className="inline-flex max-w-full items-center gap-1.5">
+            <span className="truncate">{label}</span>
+            <BetaMiniPill />
+          </span>
+        ) : (
+          label
+        )
+      }
       note={<StepNote text={note} title={harness?.command} />}
       aside={
         percent !== null ? `${percent}%` : card.more > 0 && t('harness.more', { count: card.more })

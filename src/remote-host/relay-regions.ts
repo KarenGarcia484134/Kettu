@@ -7,8 +7,10 @@
 // only with a relay token, which is all such a region ever gets.
 
 import path from 'node:path'
+import type { P2pFailureReason } from '@shared/remote/p2p'
 import { effectiveRtt, failurePenalty } from '@shared/remote/paths'
 import {
+  MAX_REGIONS,
   RELAY_PROTOCOL,
   RELAY_TOKENS_FEATURE,
   REGIONS_FEATURE,
@@ -17,6 +19,7 @@ import {
   relayInfoPath,
   reportsPath,
   trustedRelay,
+  type RelayGroup,
   type RelayRegion,
 } from '@shared/remote/relay'
 import {
@@ -35,6 +38,7 @@ import {
   parseRelayPreference,
   parseRelayRegions,
   parseSignedRegionList,
+  regionGroupOf,
   sortOfficialRelayNodes,
   verifyRegionList,
   type ListedRegion,
@@ -105,6 +109,10 @@ export interface RemoteRegionsOptions {
   relayOn(): boolean
   /** The regions the host signs in to, null for those `GET /v1` lists. */
   plan(regions: RelayRegion[] | null): void
+  /** Paid official-tier regions for the independent official switch (never includes `main`). */
+  planOfficial?(regions: RelayRegion[]): void
+  /** Community-tier + fallback main regions for the independent community switch. */
+  planCommunity?(regions: RelayRegion[] | null): void
   /** The list or the host's regions changed: devices hear `relay.regions` again. */
   hostChanged(): void
   /**
@@ -152,6 +160,8 @@ export class RemoteRegions {
   private running = false
   private stopped = false
   private sentPlan = 'null'
+  private sentOfficialPlan = '[]'
+  private sentCommunityPlan = 'null'
   private sentPrefer = ''
   private selectedRegions: string[] | null
   /** Every region's id by its origin, for counting the day by region. */
@@ -494,6 +504,7 @@ export class RemoteRegions {
     url: string
     name?: string
     names?: Record<string, string>
+    group?: RelayGroup
     rtt: number | null
   }[] {
     if (!this.running) return []
@@ -506,6 +517,7 @@ export class RemoteRegions {
       url: string
       name?: string
       names?: Record<string, string>
+      group?: RelayGroup
       rtt: number | null
     }[] = []
     const listedMain = own.regions.find((region) => region.url === this.options.main)
@@ -524,6 +536,7 @@ export class RemoteRegions {
         url: region.url,
         name: region.name,
         ...(region.names ? { names: region.names } : {}),
+        ...(region.group ? { group: region.group } : {}),
         rtt: this.hostRtt(region),
       })
     }
@@ -592,14 +605,18 @@ export class RemoteRegions {
 
     const own = this.source.list
     if (!own) {
-      return connected.map((entry) => ({
-        id: entry.id,
-        url: entry.url,
-        ...(entry.name !== undefined ? { name: entry.name } : {}),
-        ...(entry.names ? { names: entry.names } : {}),
-        connection: entry.connection,
-        rtt: rttOf(entry.url, entry),
-      }))
+      return connected.map((entry) => {
+        const group = this.regionGroup(entry.url)
+        return {
+          id: entry.id,
+          url: entry.url,
+          ...(entry.name !== undefined ? { name: entry.name } : {}),
+          ...(entry.names ? { names: entry.names } : {}),
+          ...(entry.group ? { group: entry.group } : group && group !== 'main' ? { group } : {}),
+          connection: entry.connection,
+          rtt: rttOf(entry.url, entry),
+        }
+      })
     }
 
     const result: RelayRegionStatus[] = []
@@ -621,11 +638,13 @@ export class RemoteRegions {
       if (result.some((item) => item.url === region.url || item.id === region.id)) continue
       const status = connectedByUrl.get(region.url)
       const relay = asRelay(region)
+      const group = regionGroupOf(region)
       result.push({
         id: relay.id,
         url: relay.url,
         ...(relay.name !== undefined ? { name: relay.name } : {}),
         ...(relay.names ? { names: relay.names } : {}),
+        ...(group !== 'main' ? { group } : {}),
         connection: status?.connection ?? { state: 'standby' },
         rtt: rttOf(region.url, status),
       })
@@ -634,17 +653,41 @@ export class RemoteRegions {
     // Preserve any active signed-in region not present in the host's own list (e.g. device-preferred).
     for (const entry of connected) {
       if (result.some((item) => item.url === entry.url || item.id === entry.id)) continue
+      const group = this.regionGroup(entry.url)
       result.push({
         id: entry.id,
         url: entry.url,
         ...(entry.name !== undefined ? { name: entry.name } : {}),
         ...(entry.names ? { names: entry.names } : {}),
+        ...(entry.group ? { group: entry.group } : group && group !== 'main' ? { group } : {}),
         connection: entry.connection,
         rtt: rttOf(entry.url, entry),
       })
     }
 
     return result
+  }
+
+  private resolvedPreferences(own: { regions: ListedRegion[] }): ListedRegion[] {
+    const ownById = new Map(
+      own.regions
+        .filter((region) => region.state === 'active')
+        .map((region) => [region.id, region]),
+    )
+    const newest = this.source.serial.current
+    return [...this.preferences.values()]
+      .sort((a, b) => b.seenAt - a.seenAt)
+      .flatMap((preference) =>
+        preference.ids.flatMap((id) => {
+          // Resolve against the host's current verified list first so unrelated serial bumps do
+          // not wipe 30-day offline device preferences (and always pick up rotated URLs/pins).
+          const current = ownById.get(id)
+          if (current) return [current]
+          if (preference.serial < newest) return []
+          const forwarded = preference.regions.find((region) => region.id === id)
+          return forwarded ? [forwarded] : []
+        }),
+      )
   }
 
   /**
@@ -659,32 +702,56 @@ export class RemoteRegions {
     }
     const own = this.source.list
     if (!own) return null
-    const ownById = new Map(
-      own.regions
-        .filter((region) => region.state === 'active')
-        .map((region) => [region.id, region]),
-    )
-    const newest = this.source.serial.current
-    const preferred = [...this.preferences.values()]
-      .sort((a, b) => b.seenAt - a.seenAt)
-      .flatMap((preference) =>
-        preference.ids.flatMap((id) => {
-          // Resolve against the host's current verified list first so unrelated serial bumps do
-          // not wipe 30-day offline device preferences (and always pick up rotated URLs/pins).
-          const current = ownById.get(id)
-          if (current) return [current]
-          if (preference.serial < newest) return []
-          const forwarded = preference.regions.find((region) => region.id === id)
-          return forwarded ? [forwarded] : []
-        }),
-      )
     const hostId = this.options.hostId?.() ?? undefined
     return hostRegions({
       main: this.options.main,
       own,
-      preferred,
+      preferred: this.resolvedPreferences(own),
       hostRtt: (region) => this.hostRtt(region),
       ...(hostId ? { hostId } : {}),
+    })
+  }
+
+  /**
+   * Paid official-tier regions for the independent official switch. Never includes `main`, and
+   * returns `[]` until a relay token and verified signed list with official regions are present.
+   */
+  planOfficial(): RelayRegion[] {
+    if (this.options.relayToken() === null) return []
+    const own = this.source.list
+    if (!own) return []
+    const hostId = this.options.hostId?.() ?? undefined
+    return hostRegions({
+      main: this.options.main,
+      own,
+      preferred: this.resolvedPreferences(own),
+      hostRtt: (region) => this.hostRtt(region),
+      ...(hostId ? { hostId } : {}),
+      group: 'official',
+      includeMain: false,
+    })
+  }
+
+  /**
+   * Community-tier regions plus the fallback main relay for the independent community switch.
+   */
+  planCommunity(): RelayRegion[] | null {
+    if (this.options.relayToken() === null) {
+      const takesRelayTokens =
+        this.features === null || this.features.includes(RELAY_TOKENS_FEATURE)
+      return takesRelayTokens ? [{ id: 'main', url: this.options.main }] : null
+    }
+    const own = this.source.list
+    if (!own) return null
+    const hostId = this.options.hostId?.() ?? undefined
+    return hostRegions({
+      main: this.options.main,
+      own,
+      preferred: this.resolvedPreferences(own),
+      hostRtt: (region) => this.hostRtt(region),
+      ...(hostId ? { hostId } : {}),
+      group: 'community',
+      includeMain: true,
     })
   }
 
@@ -692,21 +759,117 @@ export class RemoteRegions {
   replan(): void {
     const plan = this.plan()
     const key = JSON.stringify(plan)
-    if (key === this.sentPlan) return
-    this.sentPlan = key
-    this.options.plan(plan)
+    if (key !== this.sentPlan) {
+      this.sentPlan = key
+      this.options.plan(plan)
+    }
+    if (this.options.planOfficial) {
+      const official = this.planOfficial()
+      const officialKey = JSON.stringify(official)
+      if (officialKey !== this.sentOfficialPlan) {
+        this.sentOfficialPlan = officialKey
+        this.options.planOfficial(official)
+      }
+    }
+    if (this.options.planCommunity) {
+      const community = this.planCommunity()
+      const communityKey = JSON.stringify(community)
+      if (communityKey !== this.sentCommunityPlan) {
+        this.sentCommunityPlan = communityKey
+        this.options.planCommunity(community)
+      }
+    }
   }
 
-  /** What a device that reads it hears of the host's regions; null without a list. */
+  /**
+   * What a device that reads it hears of the host's regions; null without a list. Caps entries at
+   * `MAX_REGIONS`, deduplicating by `id`, preserving `main` when present, and prioritizing
+   * connected official + community legs so `parseRelayRegions()` never rejects the message.
+   */
   regionsMessage(
-    legs: readonly (RelayRegion & { hostRtt: number | null })[],
+    legs: readonly (RelayRegion & {
+      hostRtt: number | null
+      connection?: RelayStatus['connection']
+    })[],
   ): RelayRegionsMessage | null {
     const signed = this.source.signed
     if (!signed || !this.source.list) return null
+    type AnnotatedLeg = {
+      id: string
+      hostRtt: number | null
+      order: number
+      connected: boolean
+      isMain: boolean
+      group: RelayGroup | 'main'
+    }
+    const byId = new Map<string, AnnotatedLeg>()
+    legs.forEach((leg, order) => {
+      const isMain = leg.url === this.options.main || leg.id === 'main'
+      const connected = leg.connection ? leg.connection.state === 'connected' : true
+      const group: RelayGroup | 'main' = isMain
+        ? 'main'
+        : (leg.group ?? (this.regionGroup(leg.url) === 'official' ? 'official' : 'community'))
+      const existing = byId.get(leg.id)
+      if (!existing || (!existing.connected && connected)) {
+        byId.set(leg.id, {
+          id: leg.id,
+          hostRtt: leg.hostRtt,
+          order: existing?.order ?? order,
+          connected,
+          isMain,
+          group,
+        })
+      }
+    })
+    const unique = [...byId.values()].sort((a, b) => a.order - b.order)
+    if (unique.length <= MAX_REGIONS) {
+      return {
+        type: 'relay.regions',
+        list: signed,
+        regions: unique.map((leg) => ({ id: leg.id, rtt: leg.hostRtt })),
+      }
+    }
+    const compareLegs = (a: AnnotatedLeg, b: AnnotatedLeg): number => {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1
+      if (a.hostRtt !== null && b.hostRtt !== null && a.hostRtt !== b.hostRtt) {
+        return a.hostRtt - b.hostRtt
+      }
+      if (a.hostRtt === null && b.hostRtt !== null) return 1
+      if (a.hostRtt !== null && b.hostRtt === null) return -1
+      return a.order - b.order
+    }
+    const mainLeg = unique.find((leg) => leg.isMain) ?? null
+    const officialConnected = unique
+      .filter((leg) => !leg.isMain && leg.group === 'official' && leg.connected)
+      .sort(compareLegs)
+    const communityConnected = unique
+      .filter((leg) => !leg.isMain && leg.group !== 'official' && leg.connected)
+      .sort(compareLegs)
+    const officialOther = unique
+      .filter((leg) => !leg.isMain && leg.group === 'official' && !leg.connected)
+      .sort(compareLegs)
+    const communityOther = unique
+      .filter((leg) => !leg.isMain && leg.group !== 'official' && !leg.connected)
+      .sort(compareLegs)
+
+    const budget = MAX_REGIONS - (mainLeg ? 1 : 0)
+    const picked: AnnotatedLeg[] = []
+    const interleave = (a: readonly AnnotatedLeg[], b: readonly AnnotatedLeg[]): void => {
+      let i = 0
+      let j = 0
+      while (picked.length < budget && (i < a.length || j < b.length)) {
+        if (i < a.length && picked.length < budget) picked.push(a[i++]!)
+        if (j < b.length && picked.length < budget) picked.push(b[j++]!)
+      }
+    }
+    interleave(officialConnected, communityConnected)
+    interleave(officialOther, communityOther)
+    const selected = mainLeg ? [...picked, mainLeg] : picked
+    selected.sort((a, b) => a.order - b.order)
     return {
       type: 'relay.regions',
       list: signed,
-      regions: legs.map((leg) => ({ id: leg.id, rtt: leg.hostRtt })),
+      regions: selected.map((leg) => ({ id: leg.id, rtt: leg.hostRtt })),
     }
   }
 
@@ -822,6 +985,7 @@ export class RemoteRegions {
             ...(region.names ? { names: region.names } : {}),
             ...(region.pin ? { pin: region.pin } : {}),
             ...(region.bulk ? { bulk: true } : {}),
+            ...(region.group ? { group: region.group } : {}),
             rtt,
             penaltyMs: region.penaltyMs,
           } satisfies RankedRegion,
@@ -867,6 +1031,22 @@ export class RemoteRegions {
   /** Whether an official region is currently marked as draining. */
   isDrained(url: string): boolean {
     return this.devices.isDrained(url)
+  }
+
+  /** Whether an official region is currently cooling down after recent failures. */
+  isCoolingDown(url: string): boolean {
+    return this.devices.isCoolingDown(url)
+  }
+
+  /**
+   * Authoritative group classification of `url` from the verified signed region list:
+   * `'main'` for the fallback main relay, `'official'` or `'community'` for verified listed
+   * regions, or `null` when unknown.
+   */
+  regionGroup(url: string): RelayGroup | 'main' | null {
+    if (url === this.options.main) return 'main'
+    const listed = this.source.regionByUrl(url)
+    return listed ? regionGroupOf(listed) : null
   }
 
   /** Server-reported load penalty in ms for an official region from the verified list, or 0. */
@@ -931,8 +1111,9 @@ export class RemoteRegions {
   }
 
   /** A peer to peer attempt ended, for the day's report. */
-  punched(opened: boolean): void {
-    this.stats.punched(opened)
+  punched(opened: boolean, reason?: P2pFailureReason): void {
+    if (!this.running || !this.options.relayOn()) return
+    this.stats.punched(opened, reason)
   }
 
   // The report.

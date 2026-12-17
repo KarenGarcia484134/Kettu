@@ -15,7 +15,6 @@ import type { Platform } from '@shared/platform'
 import type { HostSettings } from '@shared/settings'
 import { harnessOf, type AgentId, type HarnessId } from '@shared/thread'
 import { listInstalled, type InstalledAdapter } from './adapter-install'
-import { AGORAGENTIC } from './agents/agoragentic'
 import { AMP } from './agents/amp'
 import { ANTIGRAVITY } from './agents/antigravity'
 import { AUGGIE } from './agents/auggie'
@@ -95,6 +94,10 @@ const SESSION_FLAG = '--session-flag='
 /** The router's flag naming a value flag (`--flag <value>`) a session's process may start with. */
 const SESSION_ARG = '--session-arg='
 
+function sessionFlagArgs(sessionFlag?: string): string[] {
+  return sessionFlag ? [`${SESSION_FLAG}${sessionFlag}`] : []
+}
+
 export type LaunchKind =
   // Installed from npm into the data directory and run on the user's Node.js. With `perSession`,
   // through the session router, which gives each session an adapter process of its own. `args`
@@ -105,6 +108,8 @@ export type LaunchKind =
       kind: 'package'
       package: string
       perSession?: true
+      /** Per-session CLI flag forwarded through the session router when the harness's help lists it. */
+      sessionFlag?: string
       library?: true
       /**
        * Not in the Registry as Kettu installs it: the bundled version is the oldest that runs, and
@@ -300,7 +305,6 @@ export function protocolOf(def: AgentDefinition): AgentProtocol {
 
 // Re-exported so a definition is still read from the catalog that lists it.
 export {
-  AGORAGENTIC,
   AMP,
   ANTIGRAVITY,
   AUGGIE,
@@ -370,7 +374,6 @@ export function buildCatalog(fakeAgentPath: string | null): AgentDefinition[] {
     QODER,
     QODER_CN,
     SIGIT,
-    AGORAGENTIC,
     AUTOHAND,
     ANTIGRAVITY,
     GEMINI,
@@ -493,7 +496,10 @@ export function displayCommand(
       if (def.launch.library)
         return { command: entry, args: [], env: { ...def.env, ...def.launch.env } }
       // A per-session agent reads as the router's own command line.
-      const prefix = def.launch.perSession && sessionRouterPath ? [sessionRouterPath, 'node'] : []
+      const prefix =
+        def.launch.perSession && sessionRouterPath
+          ? [sessionRouterPath, ...sessionFlagArgs(def.launch.sessionFlag), 'node']
+          : []
       const args = [...prefix, entry, ...(def.launch.args ?? [])]
       return { command: 'node', args, env: { ...def.env, ...def.launch.env } }
     }
@@ -561,6 +567,8 @@ export type Detection =
        * in place of what Kettu installs, the one picked in Settings included.
        */
       cli?: InstalledCli
+      /** True when `cli` is a custom launcher/wrapper rather than the harness's own CLI binary. */
+      cliCustomLauncher?: true
       /**
        * Kettu's own install of a registry release that a start runs: a release archive and its
        * folder, or a uvx package's version, which uv keeps. Absent when the user's program runs.
@@ -574,6 +582,8 @@ export type Detection =
       reason: HarnessReason
       /** The user's CLI when one was found that cannot run, such as one too old. */
       cli?: InstalledCli
+      /** True when `cli` is a custom launcher/wrapper rather than the harness's own CLI binary. */
+      cliCustomLauncher?: true
       unused?: UnusedProgram
     }
 
@@ -652,7 +662,7 @@ export async function installedSpec(
   if (node === null) throw new Error(t('detect.nodeMissing', { agent: def.name }))
   const prefix =
     launch.kind === 'package' && launch.perSession && sessionRouterPath
-      ? [sessionRouterPath, node]
+      ? [sessionRouterPath, ...sessionFlagArgs(launch.sessionFlag), node]
       : []
   return packageSpec(
     node,
@@ -739,7 +749,7 @@ function routedDetection(
   env: Record<string, string>,
 ): Detection {
   const runtime = ctx.nodeRuntime
-  const flag = launch.sessionFlag ? [`${SESSION_FLAG}${launch.sessionFlag}`] : []
+  const flag = sessionFlagArgs(launch.sessionFlag)
   const valueFlags = (launch.sessionArgs ?? []).map((name) => `${SESSION_ARG}${name}`)
   return {
     state: 'available',
@@ -927,7 +937,14 @@ function checkUserCli(
   const problem = cliProblem(def, cli, installed)
   // A program the environment names is the user's choice, and runs whatever its version.
   if (problem && !installed.variable) {
-    return { missing: { state: 'not-installed', ...problem, cli: installed } }
+    return {
+      missing: {
+        state: 'not-installed',
+        ...problem,
+        cli: installed,
+        ...(found.customLauncher ? { cliCustomLauncher: true as const } : {}),
+      },
+    }
   }
   return { found: { ...found, installed } }
 }
@@ -945,7 +962,10 @@ function ownProgramDetection(
   ctx: Pick<DetectContext, 'platform' | 'nodeRuntime' | 'sessionRouterPath'>,
 ): Detection {
   const command = found.runner ?? found.installed.path
-  const args = [...(found.runner ? [found.installed.path] : []), ...(launch.args ?? [])]
+  const args = [
+    ...(found.runner ? [...(found.runnerArgs ?? []), found.installed.path] : []),
+    ...(launch.args ?? []),
+  ]
   const env = { ...chosenEnv(def), ...found.env }
   if (launch.kind === 'package' && launch.perSession) {
     // A per-session package harness runs through the router without --folder-per-session so each
@@ -964,7 +984,7 @@ function ownProgramDetection(
       state: 'available',
       spec: {
         command: runtime.command,
-        args: [ctx.sessionRouterPath, command, ...args],
+        args: [ctx.sessionRouterPath, ...sessionFlagArgs(launch.sessionFlag), command, ...args],
         env: { ...runtime.env, ...env },
         shell: false,
         display: { command, args, env },
@@ -1219,7 +1239,7 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
       }
       const prefix =
         launch.perSession && ctx.sessionRouterPath && nodePath
-          ? [ctx.sessionRouterPath, nodePath]
+          ? [ctx.sessionRouterPath, ...sessionFlagArgs(launch.sessionFlag), nodePath]
           : []
       const lookup = {
         platform: ctx.platform,
@@ -1278,6 +1298,7 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
               : null,
         },
         ...(cli ? { cli: cli.installed } : {}),
+        ...(cli?.customLauncher ? { cliCustomLauncher: true as const } : {}),
       }
     }
     case 'binary': {
@@ -1286,20 +1307,22 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
       if (def.cli && !ctx.binaryOverride) {
         const result = await userCli(def, def.cli, ctx, def.cli.oldest ?? null)
         if ('missing' in result) return result.missing
-        const { installed, env: cliEnv, runner } = result.found
+        const { installed, env: cliEnv, runner, runnerArgs } = result.found
         const command = runner ?? installed.path
-        const args = [...(runner ? [installed.path] : []), ...launch.args]
+        const args = [...(runner ? [...(runnerArgs ?? []), installed.path] : []), ...launch.args]
         const runEnv = { ...env, ...cliEnv }
         const cliDisplay = runner ? { command, args, env: runEnv } : { ...display, env: runEnv }
         if (launch.perSession && ctx.sessionRouterPath) {
           return {
             ...routedDetection(command, { ...launch, args }, ctx, cliDisplay, runEnv),
             cli: installed,
+            ...(result.found.customLauncher ? { cliCustomLauncher: true as const } : {}),
           }
         }
         return {
           ...binaryDetection(command, args, ctx.platform, cliDisplay, runEnv),
           cli: installed,
+          ...(result.found.customLauncher ? { cliCustomLauncher: true as const } : {}),
         }
       }
       if (ctx.binaryOverride) {
@@ -1314,8 +1337,9 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
         if (await isDesktopApp(ctx.binaryOverride, ctx)) {
           return chosenDesktopApp(def, ctx.binaryOverride)
         }
+        const isWindowsShimOverride = needsShell(ctx.binaryOverride, ctx.platform)
         const resolvedOverride =
-          isScriptOverride && def.cli
+          (isScriptOverride || isWindowsShimOverride) && def.cli
             ? await def.cli.resolve(
                 ctx.binaryOverride,
                 ctx.platform,
@@ -1324,9 +1348,36 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
                 ctx.env,
               )
             : null
+        if (!resolvedOverride && def.cli) {
+          if (isWindowsShimOverride && def.cli.requiresNativeWindowsBinary) {
+            const installed: InstalledCli = {
+              path: ctx.binaryOverride,
+              version: null,
+              variable: null,
+              problem: { kind: 'unsupported', reason: 'windows-shim' },
+            }
+            const problem = cliProblem(def, def.cli, installed)!
+            return { state: 'not-installed', ...problem, cli: installed }
+          }
+          if (isScriptOverride && ctx.platform === 'win32') {
+            return chosenUnusable(def, ctx.binaryOverride)
+          }
+        }
+        const targetPath = resolvedOverride?.path ?? ctx.binaryOverride
+        if (
+          targetPath !== ctx.binaryOverride &&
+          !resolvedOverride?.runner &&
+          (await isDesktopApp(targetPath, ctx))
+        ) {
+          return chosenDesktopApp(def, targetPath)
+        }
         const overrideRunner = resolvedOverride?.runner
-        const command = overrideRunner ?? ctx.binaryOverride
-        const args = [...(overrideRunner ? [ctx.binaryOverride] : []), ...launch.args]
+        const overrideRunnerArgs = resolvedOverride?.runnerArgs ?? []
+        const command = overrideRunner ?? targetPath
+        const args = [
+          ...(overrideRunner ? [...overrideRunnerArgs, targetPath] : []),
+          ...launch.args,
+        ]
         const runEnv = resolvedOverride ? { ...env, ...resolvedOverride.env } : env
         const overrideDisplay = overrideRunner
           ? { command, args, env: runEnv }
@@ -1337,10 +1388,10 @@ async function detectInstall(def: AgentDefinition, ctx: DetectContext): Promise<
         if (ctx.probeCli) {
           const probeEnv = resolvedOverride ? { ...ctx.env, ...resolvedOverride.env } : ctx.env
           const asked = overrideRunner
-            ? await ctx.probeCli(overrideRunner, probeEnv, [ctx.binaryOverride])
-            : await ctx.probeCli(ctx.binaryOverride, probeEnv)
+            ? await ctx.probeCli(overrideRunner, probeEnv, [...overrideRunnerArgs, targetPath])
+            : await ctx.probeCli(targetPath, probeEnv)
           const version = 'version' in asked ? asked.version : null
-          cli = { path: ctx.binaryOverride, version, variable: null, problem: null }
+          cli = { path: targetPath, version, variable: null, problem: null }
         }
         const detected =
           launch.perSession && ctx.sessionRouterPath

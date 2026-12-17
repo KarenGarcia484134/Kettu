@@ -1,6 +1,7 @@
 import type { SessionUpdate, ToolCallUpdate } from '@agentclientprotocol/sdk/unstable'
 import { describe, expect, it } from 'vitest'
 import type { PlanLimit } from '@shared/agent-host'
+import type { Platform } from '@shared/platform'
 import {
   applyPatches,
   threadEntries,
@@ -74,6 +75,7 @@ interface RunOptions {
   scope?: TurnScope
   session?: Partial<SessionView>
   hasEntry?: (id: string) => boolean
+  platform?: Platform
 }
 
 /** Runs a fixture of updates and returns the final thread and every effect. */
@@ -95,6 +97,7 @@ function run(updates: SessionUpdate[], options: RunOptions = {}) {
       nextId: () => `e:${++counter}`,
       sessionIdFor: (id) => (id === 'acp-parent' ? 'parent' : null),
       ...(options.hasEntry ? { hasEntry: options.hasEntry } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
     })
     thread = applyPatches(thread, out.patches)
     effects.push(...out.effects)
@@ -1125,6 +1128,57 @@ describe('session-level updates', () => {
       },
     ])
     expect(emptyOnly.thread.session.usage?.cost).toBeNull()
+
+    // OpenCode ACP 上报的 $0 属于无定价/订阅零占位，应忽略并清除历史零占位；正数费用与非 OpenCode 实报零费用正常保留。
+    const openCodeZero = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 1500,
+          size: 200_000,
+          cost: { amount: 0, currency: 'USD' },
+        },
+      ],
+      {
+        session: {
+          agentId: 'opencode',
+          usage: { used: 1000, size: 200_000, cost: { amount: 0, currency: 'USD' }, tokens: null },
+        },
+      },
+    )
+    expect(openCodeZero.thread.session.usage?.cost).toBeNull()
+
+    const openCodePositive = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 1500,
+          size: 200_000,
+          cost: { amount: 0.18, currency: 'USD' },
+        },
+        {
+          sessionUpdate: 'usage_update',
+          used: 1600,
+          size: 200_000,
+          cost: { amount: 0, currency: 'USD' },
+        },
+      ],
+      { session: { agentId: 'opencode' } },
+    )
+    expect(openCodePositive.thread.session.usage?.cost).toEqual({ amount: 0.18, currency: 'USD' })
+
+    const explicitZero = run(
+      [
+        {
+          sessionUpdate: 'usage_update',
+          used: 1500,
+          size: 200_000,
+          cost: { amount: 0, currency: 'USD' },
+        },
+      ],
+      { session: { agentId: 'claude-code' } },
+    )
+    expect(explicitZero.thread.session.usage?.cost).toEqual({ amount: 0, currency: 'USD' })
   })
 
   it('lists each command name once, the first the agent sent', () => {
@@ -2357,5 +2411,55 @@ describe('entry ID collision isolation across turns and trimmed windows (#5221)'
     expect(next.thread.byId['t:call_done']).toMatchObject({ title: 'Old command' })
     expect(next.thread.byId['t:call_done#2']).toMatchObject({ title: 'New command' })
     expect(next.thread.byId['t:call_open']).toMatchObject({ status: 'completed' })
+  })
+
+  it('normalizes Windows URL-style diff and location paths on win32 without altering POSIX paths', () => {
+    const update: SessionUpdate = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'win-diff',
+      title: 'Edit AGENTS.md',
+      kind: 'edit',
+      status: 'completed',
+      content: [
+        {
+          type: 'diff',
+          path: '/C:/Users/Administrator/.gemini/rules/AGENTS.md',
+          oldText: 'old\n',
+          newText: 'new\n',
+        },
+      ],
+      locations: [
+        { path: '/c%3A/Users/Administrator/My%20Docs/notes.md', line: 12 },
+        { path: '/C:/Users/Administrator/.gemini/rules/AGENTS.md' },
+      ],
+    }
+
+    const win = run([update], { platform: 'win32' })
+    expect(win.thread.byId['t:win-diff']).toMatchObject({
+      content: [
+        {
+          type: 'diff',
+          path: 'C:\\Users\\Administrator\\.gemini\\rules\\AGENTS.md',
+        },
+      ],
+      locations: [
+        { path: 'C:\\Users\\Administrator\\My Docs\\notes.md', line: 12 },
+        { path: 'C:\\Users\\Administrator\\.gemini\\rules\\AGENTS.md' },
+      ],
+    })
+
+    const mac = run([update], { platform: 'darwin' })
+    expect(mac.thread.byId['t:win-diff']).toMatchObject({
+      content: [
+        {
+          type: 'diff',
+          path: '/C:/Users/Administrator/.gemini/rules/AGENTS.md',
+        },
+      ],
+      locations: [
+        { path: '/c%3A/Users/Administrator/My%20Docs/notes.md', line: 12 },
+        { path: '/C:/Users/Administrator/.gemini/rules/AGENTS.md' },
+      ],
+    })
   })
 })

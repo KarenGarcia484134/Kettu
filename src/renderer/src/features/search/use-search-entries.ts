@@ -53,6 +53,7 @@ import {
   useSessionsStore,
 } from '@renderer/stores/sessions'
 import { sidebarPageForSearchAction } from '@shared/sidebar-nav-hidden'
+import { useRemoteDesktopAvailability } from '@renderer/features/remote-desktop/remote-desktop-availability'
 import { useGitHubStarStore } from '@renderer/stores/github-star'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { useTasksStore } from '@renderer/stores/tasks'
@@ -297,6 +298,15 @@ function useLazyArchivedSessions(includeArchived: boolean, query: string): Sessi
   return includeArchived && lazyHosts.length > 0 ? state.summaries : []
 }
 
+interface CachedSessionSearchEntry {
+  lineOf: ReturnType<typeof useSessionLine>
+  isArchivedRow: boolean
+  trailing: string
+  entry: SearchEntry
+}
+
+const sessionEntryCache = new WeakMap<SessionSummary, CachedSessionSearchEntry>()
+
 function useSessionEntries(includeArchived: boolean, query: string): SearchEntry[] {
   const { t } = useTranslation('sidebar')
   const byId = useSessionsStore((s) => s.byId)
@@ -328,16 +338,33 @@ function useSessionEntries(includeArchived: boolean, query: string): SearchEntry
         return
       }
       seen.add(summary.id)
-      const { title, project, host, meta } = lineOf(summary)
-      const hostId = hostOfSession(summary)
       const isArchivedRow = includeArchived && archived
       const age = shortAgo(summary.updatedAt)
-      out.push({
+      const trailing = isArchivedRow ? `${archivedTag} \u00b7 ${age}` : age
+      const cached = sessionEntryCache.get(summary)
+      if (cached && cached.lineOf === lineOf && cached.isArchivedRow === isArchivedRow) {
+        if (cached.trailing === trailing) {
+          out.push(cached.entry)
+          return
+        }
+        const refreshed: SearchEntry = { ...cached.entry, trailing }
+        sessionEntryCache.set(summary, {
+          lineOf,
+          isArchivedRow,
+          trailing,
+          entry: refreshed,
+        })
+        out.push(refreshed)
+        return
+      }
+      const { title, project, host, meta } = lineOf(summary)
+      const hostId = hostOfSession(summary)
+      const entry: SearchEntry = {
         kind: 'session',
         key: `session:${summary.id}`,
         title,
         meta,
-        trailing: isArchivedRow ? `${archivedTag} \u00b7 ${age}` : age,
+        trailing,
         haystack: haystackOf(title, project, host, summary.branch, summary.description),
         primary: haystackOf(title),
         at: summary.updatedAt,
@@ -346,7 +373,9 @@ function useSessionEntries(includeArchived: boolean, query: string): SearchEntry
         agentId: summary.agentId,
         hostId,
         ...(isArchivedRow ? { archived: true, summary } : {}),
-      })
+      }
+      sessionEntryCache.set(summary, { lineOf, isArchivedRow, trailing, entry })
+      out.push(entry)
     }
     for (const summary of Object.values(byId)) pushSummary(summary, false)
     if (includeArchived) {
@@ -792,6 +821,7 @@ function useActionEntries(): SearchEntry[] {
   const starred = useGitHubStarStore((s) => s.state?.starred ?? false)
   const overrides = useSettingsStore((s) => s.settings.shortcuts?.overrides)
   const sidebarHidden = useSettingsStore((s) => s.settings.appearance.sidebarHidden)
+  const remoteDesktopAvailable = useRemoteDesktopAvailability().available
   return useMemo(() => {
     const english = i18n.getFixedT('en', 'sidebar')
     const keys = new Map(
@@ -801,7 +831,9 @@ function useActionEntries(): SearchEntry[] {
       ]),
     )
     const listed = (action: SearchAction): boolean =>
-      !(isWeb && action === 'openProject') && !(starred && action === 'starKettu')
+      !(isWeb && action === 'openProject') &&
+      !(starred && action === 'starKettu') &&
+      !(!remoteDesktopAvailable && action === 'openRemoteDesktop')
     return SEARCH_ACTIONS.filter(listed).map((action): SearchEntry => {
       const title = t(`search.action.${action}`)
       const shortcut = ACTION_SHORTCUT[action]
@@ -825,7 +857,7 @@ function useActionEntries(): SearchEntry[] {
         shortcut: (shortcut && keys.get(shortcut)) || null,
       }
     })
-  }, [overrides, sidebarHidden, t, starred])
+  }, [overrides, sidebarHidden, t, starred, remoteDesktopAvailable])
 }
 
 /** The hosts Search reads plugins from: the narrowed host, or every reachable shown host. */

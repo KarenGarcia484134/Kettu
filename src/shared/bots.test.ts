@@ -6,17 +6,23 @@ import {
   botShowsWorkInProjects,
   botSpaceBreadcrumbs,
   botSpaceFolderParent,
+  botSyncMode,
   botWorkVisibility,
   canDeleteBotRequest,
   canUserDeleteBotWorkSession,
+  DEFAULT_BOT_LIMITS,
+  isBlankBotClone,
   isBotWorkProjectVisible,
   isBotWorkReadOnly,
+  normalizeBotRelocation,
   normalizeBotSpaceFolderPath,
   resolveBotEmptyPermissionMode,
   shouldBotChatInheritAgentStartMode,
   type BotChat,
   type BotRequestStatus,
+  type BotView,
 } from './bots'
+import { sortBotsByPriority, sortedBotsForHost, visibleBotsForHost } from './bot-sidebar-dedupe'
 
 const CLAUDE_CHOICES = [
   { value: 'default' },
@@ -601,5 +607,250 @@ describe('Bot work session visibility helpers', () => {
     // Non-bot_work sessions are never read-only via isBotWorkReadOnly
     expect(isBotWorkReadOnly({ origin: 'user' }, undefined)).toBe(false)
     expect(isBotWorkReadOnly({ origin: 'bot_main' }, undefined)).toBe(false)
+  })
+})
+
+function makeSidebarBot(overrides: Partial<BotView> & { id: string }): BotView {
+  return {
+    name: 'Dev',
+    handle: 'dev',
+    description: '',
+    avatar: { kind: 'preset', preset: 'fox', palette: 'fox' },
+    agentId: 'claude-code',
+    model: null,
+    effort: null,
+    grants: [],
+    limits: { ...DEFAULT_BOT_LIMITS },
+    paused: false,
+    mainSessionId: null,
+    chats: [],
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    roleMarkdown: '',
+    authorizedHosts: [],
+    unassignedTargetPolicy: 'ask',
+    targetMode: 'local',
+    targets: [],
+    scope: { level: 'read', web: false },
+    status: 'idle',
+    unread: false,
+    activeCount: 0,
+    needsYouCount: 0,
+    pendingHostCount: 0,
+    todayCount: 0,
+    memoryCount: 0,
+    lastActivityAt: null,
+    ...overrides,
+  }
+}
+
+describe('Single-host Bot sync mode and sidebar deduplication', () => {
+  it('defaults syncMode to single_host and detects blank clones and relocation metadata', () => {
+    expect(botSyncMode(undefined)).toBe('single_host')
+    expect(botSyncMode({})).toBe('single_host')
+    expect(botSyncMode({ syncMode: 'replica' })).toBe('replica')
+
+    const blank = makeSidebarBot({ id: 'bot-a111111' })
+    expect(isBlankBotClone(blank)).toBe(true)
+    expect(isBlankBotClone({ ...blank, mainSessionId: 'sess-1' })).toBe(false)
+    expect(
+      isBlankBotClone({
+        ...blank,
+        grants: [{ kind: 'computer', hostId: null, level: 'commands' }],
+      }),
+    ).toBe(false)
+
+    expect(normalizeBotRelocation({ hostId: 'host-b', hostName: 'MacBook', at: 42 })).toEqual({
+      hostId: 'host-b',
+      hostName: 'MacBook',
+      at: 42,
+    })
+    expect(normalizeBotRelocation({ hostId: null, hostName: null, at: 42 })).toBeUndefined()
+    expect(normalizeBotRelocation({ hostId: 'host-b', at: 0 })).toBeUndefined()
+  })
+
+  it('deduplicates relocated copies and legacy blank single-host clones while keeping replica copies', () => {
+    const remoteCanonical = makeSidebarBot({
+      id: 'kettu-host:host-a:bot-single1',
+      mainSessionId: 'sess-live',
+      grants: [{ kind: 'computer', hostId: null, level: 'commands' }],
+    })
+    const localBlankClone = makeSidebarBot({ id: 'bot-single1' })
+    const localRelocated = makeSidebarBot({
+      id: 'bot-moved1',
+      paused: true,
+      relocatedTo: { hostId: 'host-a', hostName: 'Mac Studio', at: 5_000 },
+      mainSessionId: 'sess-old',
+    })
+    const remoteTakenOver = makeSidebarBot({
+      id: 'kettu-host:host-a:bot-moved1',
+      homeClaimedAt: 5_000,
+    })
+    const localReplica = makeSidebarBot({ id: 'bot-rep1', syncMode: 'replica' })
+    const remoteReplica = makeSidebarBot({
+      id: 'kettu-host:host-a:bot-rep1',
+      syncMode: 'replica',
+      mainSessionId: 'sess-rep',
+    })
+
+    const byId: Record<string, BotView> = {
+      [remoteCanonical.id]: remoteCanonical,
+      [localBlankClone.id]: localBlankClone,
+      [localRelocated.id]: localRelocated,
+      [remoteTakenOver.id]: remoteTakenOver,
+      [localReplica.id]: localReplica,
+      [remoteReplica.id]: remoteReplica,
+    }
+    const homes: Record<string, string | null> = {
+      [remoteCanonical.id]: 'host-a',
+      [localBlankClone.id]: null,
+      [localRelocated.id]: null,
+      [remoteTakenOver.id]: 'host-a',
+      [localReplica.id]: null,
+      [remoteReplica.id]: 'host-a',
+    }
+
+    // Local list hides both the blank legacy clone and the relocated former copy, keeping the replica.
+    const localVisible = visibleBotsForHost({ byId, homes, hostId: null })
+    expect(localVisible.map((b) => b.id)).toEqual(['bot-rep1'])
+
+    // Remote host keeps all three active Bots.
+    const remoteVisible = visibleBotsForHost({ byId, homes, hostId: 'host-a' })
+    expect(remoteVisible.map((b) => b.id).sort()).toEqual([
+      'kettu-host:host-a:bot-moved1',
+      'kettu-host:host-a:bot-rep1',
+      'kettu-host:host-a:bot-single1',
+    ])
+  })
+
+  it('synthesizes offline single-host Bot backups under an away Home Host when not yet loaded', () => {
+    const visible = visibleBotsForHost({
+      byId: {},
+      homes: {},
+      hostId: 'host-a',
+      away: true,
+      remoteBotBackups: [
+        {
+          id: 'bot-offline1',
+          name: 'Ops Bot',
+          handle: 'ops',
+          description: 'Manages both Macs',
+          avatar: { kind: 'preset', preset: 'owl', palette: 'indigo' },
+          agentId: 'claude-code',
+          model: null,
+          effort: null,
+          syncMode: 'single_host',
+          homeHostId: 'host-a',
+          homeHostName: 'Mac Studio',
+          homeDeviceId: 'dev-a',
+          updatedAt: 9_000,
+        },
+      ],
+    })
+    expect(visible).toHaveLength(1)
+    expect(visible[0]?.id).toBe('kettu-host:host-a:bot-offline1')
+    expect(visible[0]?.name).toBe('Ops Bot')
+  })
+
+  it('scopes and sorts Bots per host for Settings > Bots without cross-host leaks (#6429)', () => {
+    const localIdle = makeSidebarBot({
+      id: 'bot-local-1',
+      name: 'Local Bot',
+      status: 'idle',
+      createdAt: 1_000,
+    })
+    const remoteIdleOlder = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-old',
+      name: 'Remote Older',
+      status: 'idle',
+      createdAt: 1_000,
+      lastActivityAt: 2_000,
+    })
+    const remoteTestBot = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-new',
+      name: 'test-bot',
+      status: 'idle',
+      createdAt: 3_000,
+      lastActivityAt: 4_000,
+    })
+    const remoteRunning = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-run',
+      name: 'Remote Running',
+      status: 'running',
+      createdAt: 500,
+    })
+    const remoteNeedsYou = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-need',
+      name: 'Remote Attention',
+      status: 'needs_you',
+      createdAt: 100,
+    })
+    const remotePaused = makeSidebarBot({
+      id: 'kettu-host:host-b:bot-b-paused',
+      name: 'Remote Paused',
+      status: 'paused',
+      paused: true,
+      createdAt: 9_000,
+    })
+    const otherHostBot = makeSidebarBot({
+      id: 'kettu-host:host-c:bot-c-1',
+      name: 'Host C Bot',
+      status: 'needs_you',
+      createdAt: 9_999,
+    })
+
+    const byId: Record<string, BotView> = {
+      [localIdle.id]: localIdle,
+      [remoteIdleOlder.id]: remoteIdleOlder,
+      [remoteTestBot.id]: remoteTestBot,
+      [remoteRunning.id]: remoteRunning,
+      [remoteNeedsYou.id]: remoteNeedsYou,
+      [remotePaused.id]: remotePaused,
+      [otherHostBot.id]: otherHostBot,
+    }
+    const homes: Record<string, string | null> = {
+      [localIdle.id]: null,
+      [remoteIdleOlder.id]: 'host-b',
+      [remoteTestBot.id]: 'host-b',
+      [remoteRunning.id]: 'host-b',
+      [remoteNeedsYou.id]: 'host-b',
+      [remotePaused.id]: 'host-b',
+      [otherHostBot.id]: 'host-c',
+    }
+
+    expect(sortedBotsForHost({ byId, homes, hostId: 'host-b' }).map((b) => b.name)).toEqual([
+      'Remote Attention',
+      'Remote Running',
+      'test-bot',
+      'Remote Older',
+      'Remote Paused',
+    ])
+    expect(sortedBotsForHost({ byId, homes, hostId: null }).map((b) => b.name)).toEqual([
+      'Local Bot',
+    ])
+    expect(sortedBotsForHost({ byId, homes, hostId: 'host-c' }).map((b) => b.name)).toEqual([
+      'Host C Bot',
+    ])
+
+    // Falls back to the scoped key's embedded host ID when homes omits an entry.
+    expect(
+      sortedBotsForHost({
+        byId: { [remoteTestBot.id]: remoteTestBot },
+        homes: {},
+        hostId: 'host-b',
+      }).map((b) => b.name),
+    ).toEqual(['test-bot'])
+    expect(
+      sortedBotsForHost({ byId: { [remoteTestBot.id]: remoteTestBot }, homes: {}, hostId: null }),
+    ).toEqual([])
+
+    // sortBotsByPriority does not mutate its input array.
+    const input = [remotePaused, remoteRunning, remoteNeedsYou]
+    expect(sortBotsByPriority(input).map((b) => b.name)).toEqual([
+      'Remote Attention',
+      'Remote Running',
+      'Remote Paused',
+    ])
+    expect(input[0]).toBe(remotePaused)
   })
 })

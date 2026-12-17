@@ -47,10 +47,17 @@ export type AppEvent =
   | { kind: 'draft-written'; draft: string; focus?: true }
   | { kind: 'add-attachments' } // Mod+U: the composer's Add files or photos…
   | { kind: 'open-add-menu' } // Mod+Shift+A: the composer's plus menu
-  | { kind: 'stash-prompt' } // Alt+Shift+S: 暂存聚焦输入框中的提示词或展开暂存草稿箱
+  | { kind: 'stash-prompt' } // Alt+Shift+S: stash focused draft or toggle its composer's stash tray
+  | {
+      kind: 'stash-tray'
+      scopeKey: string
+      paneId: string | null
+      action: 'toggle' | 'open' | 'close'
+    }
   | { kind: 'find-in-session' } // Mod+F: the find bar of the session in focus
   | { kind: 'find-in-terminal'; terminalId?: string } // Cmd+F / Ctrl+Shift+F: the find bar of the focused terminal
   | { kind: 'find-in-browser'; sessionId?: string | null } // Mod+F: the find bar of the built-in browser
+  | { kind: 'find-in-file'; target: string } // Mod+F: the find bar of the active Markdown preview in Files
   | { kind: 'toggle-browser-devtools'; sessionId?: string | null } // Alt+Cmd+I / Ctrl+Shift+I: built-in browser DevTools
   | { kind: 'focus-files-search'; panel: string } // Mod+P: expand and focus search in the active Files workspace
   | { kind: 'toggle-outline' } // Mod+Shift+J: the message outline's list of the session in focus

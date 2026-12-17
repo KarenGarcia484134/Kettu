@@ -10,7 +10,9 @@ import {
   MAX_STEP_DELIVERABLES,
   REPORT_NOTE_CHARS,
   stepIndex,
+  stepModeOf,
   type StepDeliverable,
+  type StepInputAttachment,
   type WorkflowOutcome,
   type WorkflowStep,
 } from '@shared/workflow'
@@ -46,9 +48,20 @@ const HOW_INTERACTIVE =
   `made something for the user beyond its document, such as an installer or a build sent to a ` +
   `store, pass it in \`deliverables\`, so the user finds it when the task ends.`
 
-/** 根据步骤是否开启 interactive 选择对应的步骤执行说明。 */
 function howText(step: WorkflowStep): string {
-  return step.interactive === true ? HOW_INTERACTIVE : HOW
+  return stepModeOf(step) === 'collab' || step.interactive === true ? HOW_INTERACTIVE : HOW
+}
+
+function formatAttachmentsContext(
+  attachments: readonly StepInputAttachment[] | undefined,
+): string | null {
+  if (!attachments || attachments.length === 0) return null
+  const lines = attachments.map((att) =>
+    att.path
+      ? `- [${att.kind}] ${att.name} (\`${att.path}\`)`
+      : `- [${att.kind}] ${att.name}${att.mimeType ? ` (${att.mimeType})` : ''}`,
+  )
+  return `Attachments:\n${lines.join('\n')}`
 }
 
 function arrowText(task: TaskRecord, step: WorkflowStep, outcome: WorkflowOutcome): string {
@@ -101,7 +114,10 @@ function earlierText(task: TaskRecord, round: RoundRecord): string | null {
         `  Document "${r.document.title}" (\`${r.document.artifactId}\`, version ${r.document.version}); read it with \`read_artifact\`.`,
       )
     }
+    if (r.userInput?.choice) parts.push(`  Choice: ${r.userInput.choice}`)
     if (r.note) parts.push(`  Note: ${r.note.replace(/\n/g, '\n  ')}`)
+    const attText = formatAttachmentsContext(r.userInput?.attachments)
+    if (attText) parts.push(`  ${attText.replace(/\n/g, '\n  ')}`)
     return parts.join('\n')
   })
   return lines.join('\n')
@@ -119,6 +135,30 @@ function sentBackText(task: TaskRecord, round: RoundRecord): string | null {
   }
   lines.push('Address every point, then report again.')
   return lines.join('\n\n')
+}
+
+function userInputText(round: RoundRecord): string | null {
+  const blocks = [
+    round.retryNote ?? '',
+    formatAttachmentsContext(round.userInput?.attachments) ?? '',
+  ].filter(Boolean)
+  return blocks.length > 0 ? blocks.join('\n\n') : null
+}
+
+function roundContextSections(task: TaskRecord, round: RoundRecord): string[] {
+  const sections: string[] = []
+  const before = earlierText(task, round)
+  if (before) sections.push(`## Earlier steps\n\n${before}`)
+  if (task.notes.length > 0) {
+    sections.push(
+      '## Notes from the user\n\n' + task.notes.map((note) => `- ${note.text}`).join('\n'),
+    )
+  }
+  const back = sentBackText(task, round)
+  if (back) sections.push(`## Sent back\n\n${back}`)
+  const fromUser = userInputText(round)
+  if (fromUser) sections.push(`## From the user\n\n${fromUser}`)
+  return sections
 }
 
 function whereText(round: RoundRecord, folder: string, branch: string | null): string {
@@ -172,7 +212,8 @@ export function stepPrompt(
   }
   const back = sentBackText(task, round)
   if (back) sections.push(`## Sent back\n\n${back}`)
-  if (round.retryNote) sections.push(`## From the user\n\n${round.retryNote}`)
+  const fromUser = userInputText(round)
+  if (fromUser) sections.push(`## From the user\n\n${fromUser}`)
   sections.push(`## Where you work\n\n${whereText(round, where.folder, where.branch)}`)
   return sections.join('\n\n')
 }
@@ -186,11 +227,10 @@ export function againPrompt(
   const step = stepOf(task.workflow, round.stepId)!
   const parts = [
     `The step "${step.name}" starts again (round ${round.n}). ${howText(step)}`,
-    sentBackText(task, round) ?? '',
-    round.retryNote ? `From the user:\n\n${round.retryNote}` : '',
-    whereText(round, where.folder, where.branch),
+    ...roundContextSections(task, round),
+    `## Where you work\n\n${whereText(round, where.folder, where.branch)}`,
   ]
-  return parts.filter(Boolean).join('\n\n')
+  return parts.join('\n\n')
 }
 
 /** Sent once when a step's turn ended without the call it owes. */
@@ -246,7 +286,7 @@ function remoteHowText(step: WorkflowStep, coordinatorName: string): string {
       ? `,\n  "document": { "title": "Short document title", "content": "Full markdown document" }`
       : ''
   const interactiveGuidance =
-    step.interactive === true
+    stepModeOf(step) === 'collab' || step.interactive === true
       ? ` This step is interactive and supports normal multi-turn conversation with the user in this ` +
         `session: reply normally and end your turn whenever you need feedback or confirmation ` +
         `(do not abuse blocking question cards just to keep the session open), and only include ` +
@@ -315,7 +355,8 @@ export function remoteStepPrompt(
   }
   const back = sentBackText(task, round)
   if (back) sections.push(`## Sent back\n\n${back}`)
-  if (round.retryNote) sections.push(`## From the user\n\n${round.retryNote}`)
+  const fromUser = userInputText(round)
+  if (fromUser) sections.push(`## From the user\n\n${fromUser}`)
   sections.push(
     `## Where you work\n\n` +
       (where.folder
@@ -325,7 +366,7 @@ export function remoteStepPrompt(
   return sections.join('\n\n')
 }
 
-/** 远端步骤退回重做或复用会话时的追发提示词。 */
+/** Follow-up message when reusing a remote step session for another round. */
 export function remoteAgainPrompt(
   task: TaskRecord,
   round: RoundRecord,
@@ -335,11 +376,13 @@ export function remoteAgainPrompt(
   const parts = [
     `The remote step "${step.name}" starts again (round ${round.n}) on host "${where.hostName}".`,
     remoteHowText(step, where.coordinatorName),
-    sentBackText(task, round) ?? '',
-    round.retryNote ? `From the user:\n\n${round.retryNote}` : '',
-    where.folder ? `You work in \`${where.folder}\`.` : '',
+    ...roundContextSections(task, round),
+    `## Where you work\n\n` +
+      (where.folder
+        ? `You work on host "${where.hostName}" in \`${where.folder}\`.`
+        : `You work on host "${where.hostName}".`),
   ]
-  return parts.filter(Boolean).join('\n\n')
+  return parts.join('\n\n')
 }
 
 /** Shared fenced JSON report instructions for local sessions running without Kettu MCP. */
@@ -350,7 +393,7 @@ function localStructuredHowText(step: WorkflowStep): string {
       ? `,\n  "document": { "title": "Short document title", "content": "Full markdown document" }`
       : ''
   const interactiveGuidance =
-    step.interactive === true
+    stepModeOf(step) === 'collab' || step.interactive === true
       ? ` This step is interactive and supports normal multi-turn conversation with the user in this ` +
         `session: reply normally and end your turn whenever you need feedback or confirmation ` +
         `(do not abuse blocking question cards just to keep the session open), and only include ` +
@@ -406,7 +449,8 @@ export function localStructuredStepPrompt(
   }
   const back = sentBackText(task, round)
   if (back) sections.push(`## Sent back\n\n${back}`)
-  if (round.retryNote) sections.push(`## From the user\n\n${round.retryNote}`)
+  const fromUser = userInputText(round)
+  if (fromUser) sections.push(`## From the user\n\n${fromUser}`)
   sections.push(`## Where you work\n\n${whereText(round, where.folder, where.branch)}`)
   return sections.join('\n\n')
 }
@@ -421,11 +465,10 @@ export function localStructuredAgainPrompt(
   const parts = [
     `The step "${step.name}" starts again (round ${round.n}).`,
     localStructuredHowText(step),
-    sentBackText(task, round) ?? '',
-    round.retryNote ? `From the user:\n\n${round.retryNote}` : '',
-    whereText(round, where.folder, where.branch),
+    ...roundContextSections(task, round),
+    `## Where you work\n\n${whereText(round, where.folder, where.branch)}`,
   ]
-  return parts.filter(Boolean).join('\n\n')
+  return parts.join('\n\n')
 }
 
 /** Carry-on prompt after a plan-limit pause for a local structured-report step session. */

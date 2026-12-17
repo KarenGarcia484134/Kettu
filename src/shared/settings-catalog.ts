@@ -7,6 +7,7 @@ import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from './autofix'
 import { takesAutoCompact } from './auto-compact'
 import { IDLE_RELEASE_MODES } from './idle-release'
 import { LOCALE_NAMES, LOCALES } from './locale'
+import type { MemoryLayer } from './memory'
 import {
   NOTIFICATION_SOUND_PRESETS,
   NOTIFICATION_SOUND_TIMINGS,
@@ -36,6 +37,7 @@ import {
   NEW_SESSION_WORKSPACES,
   REMOTE_PREVENT_SLEEP_MODES,
   RUNNING_SENDS,
+  SIDEBAR_PINS_MODES,
   THIS_COMPUTER_NAMES,
   THOUGHT_EXPAND_MODES,
   TOKEN_UNITS,
@@ -67,6 +69,7 @@ export const SETTINGS_SECTIONS = [
   'browser',
   'remote',
   'agents',
+  'roles',
   'harnesses',
   'providers',
   'memory',
@@ -78,6 +81,7 @@ export const SETTINGS_SECTIONS = [
   'usage',
   'storage',
   'advanced',
+  'updates',
   'about',
 ] as const
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]
@@ -192,6 +196,13 @@ export interface CatalogPlugin {
   settings: readonly CatalogPluginSetting[]
 }
 
+export interface CatalogMemoryBackend {
+  id: string
+  /** Localized display name. */
+  name: string
+  layers: readonly MemoryLayer[]
+}
+
 /** What the host knows when it lists its entries: its system, whether it draws a window. */
 export interface CatalogContext {
   platform: Platform
@@ -207,6 +218,8 @@ export interface CatalogContext {
   modes: Readonly<Partial<Record<AgentId, readonly { value: string; name: string }[]>>>
   /** The plugins that are installed, with the settings each declares. */
   plugins: readonly CatalogPlugin[]
+  /** Installed pluggable memory backend plugins available for routing selection. */
+  memoryBackends?: readonly CatalogMemoryBackend[]
 }
 
 export interface CatalogEntry {
@@ -237,8 +250,8 @@ export interface CatalogEntry {
   literal?(ctx: CatalogContext, item: string | null): { name: string; description?: string }
   /** Where the page shows the row, when it is not `row` on the section's page. */
   target?(item: string | null): { item: string | null; row: string }
-  /** The value lives in the plugin's own record, which the host sets, not in the settings file. */
-  store?: 'plugin'
+  /** The value lives in a plugin's own record or in MemoryService's settings, not in the settings file. */
+  store?: 'plugin' | 'memory'
   /** Whether the host has the row; always when absent. */
   on?(ctx: CatalogContext, item: string | null): boolean
   options?:
@@ -1289,11 +1302,28 @@ const ENTRIES = {
       (file) => file.appearance.closeSidePanelWithLastTab,
     ),
   },
+  'appearance.sidebar-pins': {
+    section: 'appearance',
+    row: 'sidebar-pins',
+    group: 'appearance.groups.sidebar',
+    name: 'appearance.sidebarPins.name',
+    description: 'appearance.sidebarPins.description',
+    keywords: 'appearance.sidebarPins.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...pick(
+      'appearance',
+      'sidebarPins',
+      (file) => file.appearance.sidebarPins,
+      choices(SIDEBAR_PINS_MODES, (mode) => `appearance.sidebarPins.${mode}`),
+    ),
+  },
   'appearance.sidebar-overview': sidebarPage('overview'),
   'appearance.sidebar-artifacts': sidebarPage('artifacts'),
   'appearance.sidebar-routines': sidebarPage('routines'),
   'appearance.sidebar-marketplace': sidebarPage('marketplace'),
   'appearance.sidebar-usage': sidebarPage('usage'),
+  'appearance.sidebar-remoteDesktop': sidebarPage('remoteDesktop'),
   'appearance.sidebar-accounts': sidebarPage('accounts'),
   'appearance.reduce-motion': {
     section: 'appearance',
@@ -1376,6 +1406,17 @@ const ENTRIES = {
     part: 'desktop',
     access: 'change',
     ...flag('notifications', 'error', (file) => file.notifications.error),
+  },
+  'notifications.bot-work': {
+    section: 'notifications',
+    row: 'bot-work',
+    group: 'notifications.groups.when',
+    name: 'notifications.botWork.name',
+    description: 'notifications.botWork.description',
+    keywords: 'notifications.botWork.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('notifications', 'botWork', (file) => file.notifications.botWork),
   },
   'notifications.updates': {
     section: 'notifications',
@@ -1717,6 +1758,17 @@ const ENTRIES = {
     group: 'sync.optional.group',
     name: 'sync.optional.botPersonas.name',
     description: 'sync.optional.botPersonas.description',
+    keywords: 'sync.keywords',
+    part: 'desktop',
+    kind: 'action',
+    on: (ctx) => ctx.desktop,
+  },
+  'sync.bot-personas-backup-only': {
+    section: 'sync',
+    row: 'bot-personas-backup-only',
+    group: 'sync.optional.group',
+    name: 'sync.optional.botPersonasBackupOnly.name',
+    description: 'sync.optional.botPersonasBackupOnly.description',
     keywords: 'sync.keywords',
     part: 'desktop',
     kind: 'action',
@@ -2161,6 +2213,17 @@ const ENTRIES = {
     warning: 'agentSettings.warning.computer',
     ...flag('computerUse', 'enabled', (file) => file.computerUse.enabled),
   },
+  'computer-use.allow-remote-agent-automation': {
+    section: 'computer-use',
+    row: 'allow-remote-agent-automation',
+    group: 'sections.computer-use',
+    name: 'computer.allowRemoteAgentAutomation.name',
+    description: 'computer.allowRemoteAgentAutomation.description',
+    keywords: 'computer.allowRemoteAgentAutomation.keywords',
+    part: 'desktop',
+    kind: 'info',
+    get: (file) => file.computerUse.allowRemoteAgentAutomation,
+  },
   'computer-use.pause-on-use': {
     section: 'computer-use',
     row: 'pause-on-use',
@@ -2312,14 +2375,24 @@ const ENTRIES = {
     kind: 'info',
   },
   'agents.user-roles': {
-    section: 'agents',
-    row: 'user-roles',
-    group: 'agents.groups.commandsAndRoles',
-    name: 'agents.commandsAndRoles.rolesName',
-    description: 'agents.commandsAndRoles.rolesDescription',
-    keywords: 'agents.commandsAndRoles.keywords',
+    section: 'roles',
+    row: 'roles-custom',
+    group: 'roles.groups.custom',
+    name: 'roles.groups.custom',
+    description: 'pages.roles',
+    keywords: 'roles.keywords',
     part: 'host',
-    kind: 'info',
+    kind: 'list',
+  },
+  'roles.plugins': {
+    section: 'roles',
+    row: 'roles-plugins',
+    group: 'roles.groups.plugins',
+    name: 'roles.groups.plugins',
+    description: 'roles.plugins.description',
+    keywords: 'roles.keywords',
+    part: 'host',
+    kind: 'list',
   },
   'agents.account': {
     section: 'agents',
@@ -2763,6 +2836,82 @@ const ENTRIES = {
     part: 'host',
     kind: 'info',
   },
+  'memory.defaultBackend': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.default.name',
+    description: 'memory.providers.default.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? []).map((backend) => ({
+        value: backend.id,
+        label: { text: backend.name },
+      })),
+    ],
+  },
+  'memory.layerOverrides.global': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.global.name',
+    description: 'memory.providers.global.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: null, label: { key: 'memory.providers.inherit' } },
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? [])
+        .filter((backend) => backend.layers.includes('global'))
+        .map((backend) => ({ value: backend.id, label: { text: backend.name } })),
+    ],
+  },
+  'memory.layerOverrides.project': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.project.name',
+    description: 'memory.providers.project.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: null, label: { key: 'memory.providers.inherit' } },
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? [])
+        .filter((backend) => backend.layers.includes('project'))
+        .map((backend) => ({ value: backend.id, label: { text: backend.name } })),
+    ],
+  },
+  'memory.layerOverrides.bot': {
+    section: 'memory',
+    row: 'providers',
+    name: 'memory.providers.bot.name',
+    description: 'memory.providers.bot.description',
+    keywords: ['memory.keywords', 'memory.providers.keywords'],
+    part: 'host',
+    kind: 'choice',
+    access: 'ask',
+    warning: 'memory.providers.warning',
+    store: 'memory',
+    options: (ctx) => [
+      { value: null, label: { key: 'memory.providers.inherit' } },
+      { value: 'builtin', label: { key: 'memory.providers.builtin' } },
+      ...(ctx.memoryBackends ?? [])
+        .filter((backend) => backend.layers.includes('bot'))
+        .map((backend) => ({ value: backend.id, label: { text: backend.name } })),
+    ],
+  },
   'memory.entries': {
     section: 'memory',
     row: 'search',
@@ -2950,6 +3099,16 @@ const ENTRIES = {
   },
 
   // ---- Artifacts
+  'artifacts.builtin-mcp': {
+    section: 'artifacts',
+    row: 'builtin-mcp',
+    group: 'artifacts.builtinMcp.group',
+    name: 'artifacts.builtinMcp.name',
+    description: 'artifacts.builtinMcp.description',
+    keywords: 'artifacts.builtinMcp.keywords',
+    part: 'host',
+    kind: 'action',
+  },
   'artifacts.document-project-files': {
     section: 'artifacts',
     row: 'document-project-files',
@@ -3520,7 +3679,7 @@ const ENTRIES = {
     on: () => false,
   },
   'about.update': {
-    section: 'about',
+    section: 'updates',
     row: 'update',
     group: 'about.groups.updates',
     name: 'about.updates.name',
@@ -3528,8 +3687,24 @@ const ENTRIES = {
     part: 'host',
     kind: 'info',
   },
+  'about.channel': {
+    section: 'updates',
+    row: 'channel',
+    group: 'about.groups.preferences',
+    name: 'about.channel.name',
+    description: 'about.channel.description',
+    keywords: 'about.channel.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...pick(
+      'updates',
+      'channel',
+      (file) => file.updates.channel,
+      choices(['stable', 'beta'], (channel) => `about.channel.${channel}`),
+    ),
+  },
   'about.automatic': {
-    section: 'about',
+    section: 'updates',
     row: 'automatic',
     group: 'about.groups.updates',
     name: 'about.automatic.name',
@@ -3544,7 +3719,7 @@ const ENTRIES = {
     ),
   },
   'about.source': {
-    section: 'about',
+    section: 'updates',
     row: 'source',
     group: 'about.groups.updates',
     name: 'about.source.name',
@@ -3559,6 +3734,21 @@ const ENTRIES = {
       'source',
       (file) => file.updates.source,
       choices(['auto', 'github'], (source) => `about.source.${source}`),
+    ),
+  },
+  'about.auto-update-safe-extensions': {
+    section: 'updates',
+    row: 'auto-update-safe-extensions',
+    group: 'about.groups.preferences',
+    name: 'about.autoUpdateSafeExtensions.name',
+    description: 'about.autoUpdateSafeExtensions.description',
+    keywords: 'about.autoUpdateSafeExtensions.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag(
+      'updates',
+      'autoUpdateSafeExtensions',
+      (file) => file.updates.autoUpdateSafeExtensions !== false,
     ),
   },
   'about.issues': {
@@ -3694,7 +3884,7 @@ export function isSettingId(value: unknown): value is SettingId {
 export function changeable(entry: CatalogEntry): boolean {
   return (
     (entry.access === 'change' || entry.access === 'ask' || entry.access === 'raise') &&
-    (entry.patch !== undefined || entry.store === 'plugin') &&
+    (entry.patch !== undefined || entry.store === 'plugin' || entry.store === 'memory') &&
     (entry.kind === 'switch' ||
       entry.kind === 'choice' ||
       entry.kind === 'number' ||

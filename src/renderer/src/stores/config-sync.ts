@@ -2,6 +2,7 @@
 
 import { create } from 'zustand'
 import type {
+  ConfigSyncBotTakeoverFallback,
   ConfigSyncConflictItem,
   ConfigSyncConflictStrategy,
   ConfigSyncDomainKey,
@@ -10,15 +11,18 @@ import type {
   ConfigSyncState,
   PendingExecutableApproval,
 } from '@shared/config-sync'
+import { useBotsStore } from './bots'
 import { formatStorageBytes } from './remote-data-services'
 
 export {
   buildSyncBackendOptions,
+  isOwnRelaySyncBackendId,
   isUsingOwnRelaySyncBackend,
   isUsingPluginSyncBackend,
   listInstalledPluginBackends,
   OFFICIAL_SYNC_BACKEND_ID,
   OWN_RELAY_SYNC_BACKEND_ID,
+  parseOwnRelaySyncBackendId,
   resolveFreePluginBackendRowState,
   resolveSyncPageMode,
   shouldShowOnboardingBackendRow,
@@ -193,6 +197,8 @@ export interface ConfigSyncStore {
   loadRecoveryCode: () => Promise<ConfigSyncRecoveryCodeResult>
   setEnabled: (enabled: boolean) => Promise<void>
   setDomainEnabled: (domain: ConfigSyncDomainKey, enabled: boolean) => Promise<void>
+  setBotPersonasBackupOnly: (backupOnly: boolean) => Promise<void>
+  takeoverBot: (botId: string, fallback?: ConfigSyncBotTakeoverFallback) => Promise<string>
   setRelayPushEnabled: (enabled: boolean) => Promise<void>
   setAutoTrustKeyHandoff: (enabled: boolean) => Promise<void>
   setRequireExecutableGate: (enabled: boolean) => Promise<void>
@@ -279,6 +285,21 @@ export const useConfigSyncStore = create<ConfigSyncStore>()((set) => {
       runAction(`domain:${domain}`, async () => {
         const state = await window.kettu.configSync.setDomainEnabled(domain, enabled)
         set({ state, loaded: true })
+      }),
+    setBotPersonasBackupOnly: (backupOnly) =>
+      runAction('bot-personas-backup-only', async () => {
+        const state = await window.kettu.configSync.setBotPersonasBackupOnly(backupOnly)
+        set({ state, loaded: true })
+      }),
+    takeoverBot: (botId, fallback) =>
+      runAction(`takeover:${botId}`, async () => {
+        const { botId: takenId, state } = await window.kettu.configSync.takeoverBot(botId, fallback)
+        set({ state, loaded: true })
+        await useBotsStore
+          .getState()
+          .load(null)
+          .catch(() => {})
+        return takenId
       }),
     setRelayPushEnabled: (enabled) =>
       runAction('relay-push', async () => {

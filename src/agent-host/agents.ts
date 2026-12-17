@@ -70,6 +70,7 @@ import {
 } from './vendor-usage/codex'
 import {
   chatGptPlanLabel,
+  configuredCodexAccount,
   mergeCodexWhamSupplement,
   planName,
   pruneStaleCodexSpendLimits,
@@ -77,10 +78,15 @@ import {
 import type { VendorUsage } from './vendor-usage/common'
 import type { ToolListing } from './tool-gateway'
 import {
+  ANTIGRAVITY_ACP_USAGE_VERSION,
   ANTIGRAVITY_PLAN_SIGN_INS,
   ANTIGRAVITY_USAGE_VERSION,
   antigravityAuthStateFile,
+  antigravityLimitsExpectMultipleModels,
   antigravityLimitsRead,
+  antigravityQuotaGroupsChanged,
+  antigravityQuotaGroupsShrank,
+  antigravityQuotaSignature,
   antigravitySignIn,
   antigravitySignInMethod,
 } from './vendor-usage/antigravity'
@@ -93,7 +99,12 @@ import {
   inspectGeminiSavedAuth,
   isGeminiOAuthPromptStderr,
 } from './acp/gemini-auth'
-import { isAgyPoisonedModelError } from './acp/agy-model'
+import {
+  hasEmptyAgyModelTable,
+  isAgyPoisonedModelError,
+  isSuspiciousAgyModelShrink,
+  validAgyModelChoices,
+} from './acp/agy-model'
 import {
   antigravityAuthFailureKind,
   antigravityLimitsErrorAction,
@@ -203,18 +214,22 @@ import {
   readGlmSignInState,
   writeGlmKey,
 } from './glm/credentials'
+import { hasModelOption } from './agent-options'
 import {
   ZCODE_HTTP_PROXY_VAR,
   ZCODE_NO_PROXY_VAR,
   ZCODE_PERSONAL_PROVIDER_CONFIG_VAR,
   applyZCodeEnvCompat,
   ensureZCodeIsolatedSecret,
+  fingerprintZCodeProviderConfig,
   inspectZCodeSignIn,
+  resolveZCodeConfigEnv,
   zcodeAccountCacheFile,
   zcodeCredentialsFile,
   zcodeProviderConfigFile,
 } from './zcode/credentials'
 import { zcodeAuthMethods } from './zcode/auth'
+import { buildZCodeConfigOptions } from './zcode/connection'
 import { PI_SIGN_IN_METHOD } from './pi/connection'
 import { readAccountBalance, type AccountBalance } from './dsh/balance'
 import {
@@ -222,7 +237,9 @@ import {
   fingerprintClaudeUserConfig,
   type ClaudeConfigSnapshot,
 } from './claude/config-fingerprint'
+import { claudeAuthMethods } from './claude/connection'
 import { allowsBypassPermissions } from './claude/config'
+import { claudeUpdateChannel, type ClaudeUpdateChannel } from './agents/claude-code'
 import {
   readClaudeDefaultMode,
   readClaudeSettings,
@@ -240,16 +257,19 @@ import {
 import { readAutoCompact, writeAutoCompact, type CompactPlace } from './auto-compact/settings'
 import {
   fingerprintCodexCatalog,
+  readCodexConfig,
+  resolveCodexHome,
   withCodexOriginator,
   type CodexCatalogSnapshot,
 } from './codex/originator'
 import type { CodexRequest } from './codex/rpc'
 import { takesSkills } from './marketplace/skill-tools'
 import {
-  globalInstallOf,
   installedFolder,
   installMethodOf,
   installPlans,
+  isAppManagedBinaryPath,
+  packageGlobalInstallOf,
   selfUpdatePlan,
   shellShimTarget,
   uninstallPlan,
@@ -341,6 +361,7 @@ import {
   CliVersions,
   shimTarget as cmdShimTarget,
   type CliProbe,
+  type CliProbeOptions,
   type CliVersion,
 } from './installed-cli'
 import {
@@ -364,7 +385,8 @@ import { claudeJsonPath, readClaudeProfile } from './plan-tier'
 import { watchSettings } from './prepared'
 import { QUIT_REASON, type ToolOptions } from './process-tree'
 import { proxyFetch, type Fetch } from './proxy-fetch'
-import { formatCommand, formatCommandForShell, type CommandLine } from './quote'
+import { shellKindForPath } from '@shared/windows-shell'
+import { formatCommand, formatCommandForShell, type CommandLine, type ShellKind } from './quote'
 import {
   fetchRegistry,
   followsRegistry,
@@ -442,10 +464,12 @@ export interface AgentTimings {
   limitsBackgroundMs: number
   /** How long one read of the plan limits may take before later refreshes stop waiting for it. */
   limitsReadMs: number
-  /** How often Claude Code is asked when its sign-in ends while nothing else asks. */
-  signInEndMs: number
   /** How long the hidden `session/new` that reads an agent's options may take. */
   optionsMs: number
+  /** How old a non-running agent's cached options may be before refreshing on demand. */
+  optionsStaleMs: number
+  /** Cooldown before retrying a failed or empty stale-options refresh for the same binary. */
+  optionsStaleRetryMs: number
   /** How long a read of a per-session agent's own waits for its sessions that are opening. */
   openingWaitMs: number
   /** How long one `npm view` of the update check may take. */
@@ -473,8 +497,9 @@ export const AGENT_TIMINGS: AgentTimings = {
   limitsMs: 60_000,
   limitsBackgroundMs: 5 * 60_000,
   limitsReadMs: 90_000,
-  signInEndMs: 24 * 60 * 60_000,
   optionsMs: 30_000,
+  optionsStaleMs: 6 * 60 * 60_000,
+  optionsStaleRetryMs: 5 * 60_000,
   openingWaitMs: 30_000,
   updateViewMs: 20_000,
   updateDelayMs: 60_000,
@@ -501,6 +526,13 @@ export interface AgentSessionHooks {
    * active background work (background commands, timers, or subagents).
    */
   busySessions?(agentId: AgentId): number
+  /**
+   * Sessions of `agentId` with an active/unfinished ACP conversation or turn activity (including
+   * `waitingBackground`, running non-schedule background tasks, and working subagents), excluding
+   * idle sessions that only hold scheduled timers/crons or post-turn non-blocking waiting cards;
+   * falls back to `busySessions`.
+   */
+  activeTurnSessions?(agentId: AgentId): number
   agentExited(agentId: AgentId, info: ExitInfo): void
   signedIn(agentId: AgentId): void
   /** The agent's sign-in or account changed: release idle live sessions and defer busy ones. */
@@ -508,7 +540,12 @@ export interface AgentSessionHooks {
   /** Whether New session knows the agent's config options already. */
   optionsKnown(agentId: AgentId): boolean
   /** Metadata about cached options for `agentId`, used to detect external config edits. */
-  optionsMeta?(agentId: AgentId): { observedAt: number; configFingerprint: string | null } | null
+  optionsMeta?(agentId: AgentId): {
+    observedAt: number
+    configFingerprint: string | null
+    hasModelOption?: boolean
+    config?: readonly ConfigOption[]
+  } | null
   /** Persists the external config fingerprint reflected in `agentId`'s cached options. */
   optionsFingerprintSeen?(agentId: AgentId, fingerprint: string): void
   /** The config options of a hidden session in `folder`, at the agent's own values. */
@@ -518,6 +555,7 @@ export interface AgentSessionHooks {
     folder: string,
     modelLevels?: Record<string, ConfigOption | null>,
     modelSpeeds?: Record<string, ConfigOption | null>,
+    options?: { allowAgyShrink?: boolean },
   ): void
   /** Drops un-adopted prepared draft sessions for `agentId` before restarting an idle runtime. */
   dropPrepared?(agentId: AgentId): Promise<void>
@@ -603,6 +641,8 @@ export interface AgentManagerDeps extends DriverOverrides {
   /** The environment the agent's own process starts with, from the one it would have. */
   launchEnv?(agentId: AgentId, env: Env): Env
   envKeyIsSet?(agentId: AgentId, variable: string): boolean
+  /** True when the agent's official/native source is disabled so background plan limit polls skip it. */
+  isOfficialDisabled?(agentId: AgentId): boolean
 }
 
 /** Read-only cached usage/quota snapshot of one configured agent slot (never triggers network I/O). */
@@ -636,6 +676,10 @@ interface UpdateCheck {
 /** What a harness's agents share: its program and installs, and the updates found for them. */
 class Harness {
   detection: Detection | null = null
+  /** In-flight `detect(h)` call, awaited before reading `detection` for a new process. */
+  detecting: Promise<void> | null = null
+  /** Configured `binaryPath` setting that produced the current `detection`. */
+  detectedBinaryPath: string | null | undefined = undefined
   /** An install on its own, from a reinstall; installs before a start run inside `starting`. */
   installing: Promise<unknown> | null = null
   installAbort: AbortController | null = null
@@ -667,6 +711,8 @@ class Harness {
   latest: AgentUpdate | null = null
   /** The newest version of the user's own CLI on npm, from the same check. */
   cliLatest: string | null = null
+  /** The configured release channel used when checking/updating the user's CLI (e.g. Claude Code `stable`). */
+  cliChannel: string | null = null
   checkedAt: number | null = null
   /** The update whose notice the user dismissed in the sidebar, until a newer one is found. */
   skipped: AgentUpdate | null = null
@@ -681,6 +727,11 @@ class Harness {
   cliMethod: ProgramMethod | null = null
   /** The package manager's global install it lies in, and the folder its commands name. */
   cliGlobal: GlobalInstall | null = null
+  /**
+   * True when the user's CLI lives inside an enclosing desktop app or store package (such as
+   * Windows `WindowsApps` or a macOS `.app/Contents/` bundle) that owns its updates.
+   */
+  cliExternallyManaged = false
   /** A binary agent's version, from its own `--version`, until it starts and reports its own. */
   binaryVersion: string | null = null
   /** The program `binaryVersion` was read from, so an answer for another one is dropped. */
@@ -703,6 +754,20 @@ class Harness {
 }
 
 const OPENCODE_WATCH_DEBOUNCE_MS = 400
+const MAX_CONCURRENT_GENERIC_OPTIONS_REFRESH = 2
+
+interface GenericOptionsCheck {
+  fingerprint: string | null
+  stale: boolean
+}
+
+interface ZCodeConfigCheck {
+  file: string
+  exists: boolean
+  mtimeMs: number
+  fingerprint: string
+  stale: boolean
+}
 
 interface OpenCodeConfigCheck {
   user: OpenCodeConfigSnapshot
@@ -769,6 +834,8 @@ class Slot {
   providersError: string | null = null
   providersRun: Promise<void> | null = null
   providersReadAt = 0
+  /** Earliest timestamp for the next non-forced provider/usage read (0 after usage errors). */
+  providersNextReadAt = 0
   modelProviders: ModelProvider[] | null = null
   providerActionRun: Promise<void> | null = null
   /** DeepSeek Harness's balance at DeepSeek, on an API key or a DeepSeek account. */
@@ -789,6 +856,8 @@ class Slot {
   /** Whether the in-flight `limitsRun` already probes Antigravity's plan tier. */
   limitsRunProbesPlan = false
   limitsReadAt = 0
+  /** Whether this Antigravity slot was busy on the previous activity check, to detect busy->idle flushes. */
+  agyWasBusy = false
   /** Earliest timestamp for the next non-forced limits read after a transient failure. */
   limitsNextReadAt = 0
   /** 最近一次瞬时配额读取失败的时间戳，供已过期窗口按短间隔提前重试。 */
@@ -802,10 +871,12 @@ class Slot {
    * account home were busy, so it should flush automatically once all of them become idle.
    */
   limitsDeferred = false
-  signInEndRun: Promise<void> | null = null
-  signInEndReadAt = 0
+  /** Timestamp of the last deferred-limits diagnostic event; 0 when not currently deferred. */
+  limitsDeferredLoggedAt = 0
+  claudeAuthStatusRun: Promise<void> | null = null
+  claudeAuthStatusReadAt = 0
   /** Upgrades an in-flight `claude auth status` probe to report signed-out state when refreshAccount joins it. */
-  signInEndReportSignedOut = false
+  claudeAuthStatusReportSignedOut = false
   /** Why the last limits read failed; null once one succeeds. */
   limitsError: string | null = null
   /** Structured recovery details paired with `limitsError`, such as account verification. */
@@ -823,6 +894,14 @@ class Slot {
   optionsRun: Promise<void> | null = null
   /** Queued background options re-read when an account/plan transition occurs mid-start or mid-read. */
   optionsRefreshPending = false
+  /** Deferred options refresh while an Antigravity home has active turns or subagents. */
+  agyOptionsRefreshPending = false
+  /** Allows the next deferred Antigravity options refresh to shrink cached models (e.g. downgrade). */
+  agyOptionsAllowShrink = false
+  /** True while `readInHiddenSession` is probing Antigravity options/plan so `readPlan` does not schedule a duplicate refresh. */
+  agyProbingOptions = false
+  /** Last Antigravity quota signature for which a background stale-catalog re-probe was attempted. */
+  agyStaleCatalogProbedSignature: string | null = null
   firstOptionsRun: Promise<void> | null = null
   /** Last OpenCode user-config fingerprint reflected in cached options, or null before baseline. */
   openCodeOptionsFingerprint: string | null = null
@@ -882,6 +961,16 @@ class Slot {
   claudeIdleFlush: Promise<void> | null = null
   /** Last observed Hermes `config.yaml` mtime/size fingerprint reflected in cached options. */
   hermesConfigFingerprint: string | null = null
+  /** Last observed ZCode `provider_config.json` stat fingerprint reflected in cached options. */
+  zcodeConfigFingerprint: string | null = null
+  /** Last observed binary/version fingerprint reflected in cached options for generic agents. */
+  genericOptionsFingerprint: string | null = null
+  /** Timestamp of the last failed or empty stale-options probe for this generic agent. */
+  genericOptionsProbedAt = 0
+  /** Binary/version fingerprint active at `genericOptionsProbedAt`. */
+  genericOptionsProbedFingerprint: string | null = null
+  /** Binary/version fingerprint whose runtime reported `unpromptedSessions === false`. */
+  genericOptionsUnsupportedFingerprint: string | null = null
   /** Its sessions opening now, each settled once its start has. */
   openings = new Set<Promise<void>>()
   /** The removal of the hidden session that read the options, once its `session/new` answered. */
@@ -912,6 +1001,8 @@ class Slot {
   signInFile: string | null = null
   /** Whether an isolated Antigravity agent currently holds a usable file-backed OAuth token. */
   agyTokenPresent = false
+  /** Whether the default Antigravity account uses file-based token storage with a usable local token file. */
+  agyUsesFileStorage = false
   /** Observed Google account email for an Antigravity agent (from file token or read-only log). */
   agyEmail: string | null = null
   /** Latest observed local identity fingerprint for the default Antigravity agent. */
@@ -1005,15 +1096,6 @@ function programOf(def: AgentDefinition): AgentStatus['program'] {
     case 'node-script':
       return null
   }
-}
-
-/** Whether two subscription accounts are one sign-in, as far as their addresses tell. */
-function sameSignIn(before: AgentAccount | null, after: AgentAccount): boolean {
-  return (
-    before?.kind === 'account' &&
-    after.kind === 'account' &&
-    (before.email === null || after.email === null || before.email === after.email)
-  )
 }
 
 interface OpenCodeProviderSnapshot {
@@ -1421,11 +1503,13 @@ export class AgentManager {
   private readManifest: HarnessManifest | null = null
   private manifestReadAt: number | null = null
   private limitsTimer: ReturnType<typeof setInterval> | null = null
-  private signInEndTimer: ReturnType<typeof setInterval> | null = null
   private openCodeWatchEnabled = false
   private readonly openCodeWatchers = new Map<AgentId, () => void>()
-  /** 待在微任务中补刷配额的 Antigravity 目录映射，值为 true 表示空闲后也主动刷新到期/超冷却配额。 */
-  private readonly deferredLimitsHomes = new Map<string, boolean>()
+  /** 待在微任务中补刷配额的 Antigravity 目录映射，记录是否需在空闲后主动跟进刷新。 */
+  private readonly deferredLimitsHomes = new Map<
+    string,
+    { triggerFresh: boolean; becameIdle: boolean }
+  >()
   private stopped = false
   private readonly cliVersions: CliVersions
   private readonly agyLogin = new AntigravityLoginManager()
@@ -1584,9 +1668,18 @@ export class AgentManager {
     return this.detected
   }
 
-  private async detect(h: Harness): Promise<void> {
+  private detect(h: Harness): Promise<void> {
+    const run = this.runDetect(h).finally(() => {
+      if (h.detecting === run) h.detecting = null
+    })
+    h.detecting = run
+    return run
+  }
+
+  private async runDetect(h: Harness): Promise<void> {
     const platform = this.deps.platform
     const harnessSettings = this.deps.settings().agents[h.def.id]
+    const configuredBinaryPath = harnessSettings?.binaryPath ?? null
     const env = this.deps.env.agentEnv()
     const node = this.deps.env.nodeProbe()
     const isExecutable = (file: string): Promise<boolean> => isExecutableFile(file, platform)
@@ -1594,9 +1687,14 @@ export class AgentManager {
     let effective: Detection
     let installedCli: string | null = null
     let plans: InstallPlan[]
-    let route: { method: ProgramMethod | null; global: GlobalInstall | null } = {
+    let route: {
+      method: ProgramMethod | null
+      global: GlobalInstall | null
+      externallyManaged: boolean
+    } = {
       method: null,
       global: null,
+      externallyManaged: false,
     }
     if (uninstalled) {
       // Never probe or execute binaries for an uninstalled harness, even if a stale binaryPath
@@ -1631,7 +1729,8 @@ export class AgentManager {
         manifestRule: this.rule(h),
         isExecutable,
         ...(this.deps.isDesktopApp ? { isDesktopApp: this.deps.isDesktopApp } : {}),
-        probeCli: (program, cliEnv, words) => this.askVersion(program, cliEnv, words),
+        probeCli: (program, cliEnv, words, options) =>
+          this.askVersion(program, cliEnv, words, options),
       })
       const adapter = detection.state === 'available' ? detection.adapter : null
       const running = adapter?.current ?? adapter?.fallback
@@ -1655,10 +1754,12 @@ export class AgentManager {
       effective = detection
     }
     h.detection = effective
+    h.detectedBinaryPath = configuredBinaryPath
     h.installedCli = installedCli
     h.installPlans = plans
     h.cliMethod = route.method
     h.cliGlobal = route.global
+    h.cliExternallyManaged = route.externallyManaged
     // A binary agent's own version is asked in the background, so detection never waits for it.
     // A routed program's launch command is the runtime the router runs on, not the program.
     const program =
@@ -1706,6 +1807,11 @@ export class AgentManager {
         if (this.has(slot.id)) await this.syncClaudeConfiguredAccount(slot)
       }
     }
+    if (!uninstalled && h.def.id === 'codex' && effective.state === 'available') {
+      for (const slot of this.agentsOf(h)) {
+        if (this.has(slot.id)) await this.syncCodexConfiguredAccount(slot)
+      }
+    }
     this.emit(this.home(h))
     if (program && !alreadyProbedVersion) {
       h.binaryVersionAsked = this.askBinaryVersion(h, program, env)
@@ -1720,8 +1826,13 @@ export class AgentManager {
     h: Harness,
     detection: Detection,
     env: Env,
-  ): Promise<{ method: ProgramMethod | null; global: GlobalInstall | null }> {
-    const none = { method: null, global: null }
+  ): Promise<{
+    method: ProgramMethod | null
+    global: GlobalInstall | null
+    externallyManaged: boolean
+  }> {
+    const none = { method: null, global: null, externallyManaged: false }
+    if (detection.cliCustomLauncher) return none
     const { platform } = this.deps
     const installs = { ...h.def.installs }
     installs.npm ??= this.programPackage(h) ?? undefined
@@ -1739,8 +1850,12 @@ export class AgentManager {
         ...(xdgDataHome ? { xdgDataHome } : {}),
       })
       if (!method) return null
-      const global = installs.npm ? globalInstallOf(file, installs.npm, platform) : null
-      return { method, global: global?.manager === method ? global : null }
+      const global = packageGlobalInstallOf(installs, file, platform)
+      return {
+        method,
+        global: global?.manager === method ? global : null,
+        externallyManaged: false,
+      }
     }
     // Check package-manager shims first so a pnpm/Windows shim living under ~/.local/bin keeps its
     // package-manager method instead of falling into a script fallback folder.
@@ -1752,10 +1867,21 @@ export class AgentManager {
     const real = await realpath(found).catch(() => found)
     const direct = routeOf(real)
     if (direct) return direct
-    if (installs.npm && (await isLocalNpmWrapper(real, installs.npm, platform))) {
-      return { method: 'npm', global: null }
+    const managedRoot =
+      detection.state === 'available'
+        ? detection.spec?.env?.CODEX_MANAGED_PACKAGE_ROOT?.trim() || null
+        : null
+    if (managedRoot) {
+      const p = platform === 'win32' ? path.win32 : path.posix
+      const fromRoot = routeOf(p.join(managedRoot, 'package.json'))
+      if (fromRoot) return fromRoot
     }
-    return none
+    if (installs.npm && (await isLocalNpmWrapper(real, installs.npm, platform))) {
+      return { method: 'npm', global: null, externallyManaged: false }
+    }
+    const externallyManaged =
+      isAppManagedBinaryPath(found, platform) || isAppManagedBinaryPath(real, platform)
+    return { method: null, global: null, externallyManaged }
   }
 
   /**
@@ -1768,10 +1894,15 @@ export class AgentManager {
   }
 
   /** A program's `--version` answer: the test's probe, or the cache the CLIs are asked through. */
-  private askVersion(program: string, env: Env, words?: readonly string[]): Promise<CliVersion> {
+  private askVersion(
+    program: string,
+    env: Env,
+    words?: readonly string[],
+    options?: CliProbeOptions,
+  ): Promise<CliVersion> {
     return this.deps.probeCli
-      ? this.deps.probeCli(program, env, words)
-      : this.cliVersions.probe(program, env, words)
+      ? this.deps.probeCli(program, env, words, options)
+      : this.cliVersions.probe(program, env, words, options)
   }
 
   /**
@@ -1798,29 +1929,49 @@ export class AgentManager {
         )
       }
     } else {
+      const prevVersion = h.binaryVersion
       h.binaryVersion = answer.version
       h.binaryVersionFailure = null
+      if (prevVersion !== answer.version) {
+        const hasCached = this.agentsOf(h).some(
+          (slot) => this.has(slot.id) && this.hooks.optionsKnown(slot.id),
+        )
+        if (hasCached) void this.refreshStaleConfigOptions()
+      }
     }
     this.emit(this.home(h))
   }
 
   async list(): Promise<AgentStatus[]> {
     await this.detectAll()
-    // 外部工具（如 Magpie 或手动修改 settings.json/settings.local.json）写入第三方 API 后，
-    // 列表刷新时同步检测，确保无需重启即可清除误报的「需要登录」状态。
-    const claudeChecks: Promise<unknown>[] = []
+    // Re-evaluate configured third-party gateway accounts from local config files so edits to
+    // Claude settings.json or Codex config.toml clear stale sign-in state on reconnect or list.
+    const configuredChecks: Promise<unknown>[] = []
     for (const slot of this.slots.values()) {
       if (
+        !this.has(slot.id) ||
+        this.isDisabled(slot.id) ||
+        slot.h.detection?.state !== 'available'
+      ) {
+        continue
+      }
+      if (
         slot.def.id === 'claude-code' &&
-        this.has(slot.id) &&
-        !this.isDisabled(slot.id) &&
-        slot.h.detection?.state === 'available' &&
         (slot.signIn === 'required' || slot.account === null || slot.account.kind === 'none')
       ) {
-        claudeChecks.push(this.syncClaudeConfiguredAccount(slot))
+        configuredChecks.push(this.syncClaudeConfiguredAccount(slot))
+      } else if (
+        slot.def.id === 'codex' &&
+        (!slot.runtime ||
+          slot.signIn === 'required' ||
+          slot.signIn === 'unknown' ||
+          slot.account === null ||
+          slot.account.kind === 'none')
+      ) {
+        configuredChecks.push(this.syncCodexConfiguredAccount(slot))
       }
     }
-    if (claudeChecks.length > 0) await Promise.all(claudeChecks)
+    if (configuredChecks.length > 0) await Promise.all(configuredChecks)
     void this.refreshStaleConfigOptions()
     return this.statuses()
   }
@@ -1893,6 +2044,7 @@ export class AgentManager {
         if (h.def.id === 'glm') await this.readGlmSignIn(home)
         if (h.def.id === 'zcode') await this.readZCodeSignIn(home)
         if (h.def.id === 'claude-code') await this.syncClaudeConfiguredAccount(home)
+        if (h.def.id === 'codex') await this.syncCodexConfiguredAccount(home)
         this.emit(home)
       }
     }
@@ -1917,7 +2069,10 @@ export class AgentManager {
         this.emit(slot)
       } else if (slot.def.id === 'claude-code' && (!prev || prev.configDir !== added.configDir)) {
         await this.syncClaudeConfiguredAccount(slot)
+      } else if (slot.def.id === 'codex' && (!prev || prev.configDir !== added.configDir)) {
+        await this.syncCodexConfiguredAccount(slot)
       } else if (slot.def.id === 'zcode' && (!prev || prev.configDir !== added.configDir)) {
+        slot.zcodeConfigFingerprint = null
         await this.readZCodeSignIn(slot)
       }
     }
@@ -2527,43 +2682,157 @@ export class AgentManager {
   }
 
   /**
-   * A hosted agent's user CLI to start a process with: the one it started with while it is there,
-   * else the one detection finds again, so a CLI replaced or moved since needs no restart and
-   * stops none of the sessions that still run. Concurrent starts share one detection.
+   * Resolves the CLI executable from a harness detection when compatible with the running spec:
+   * - package/library harnesses (e.g. Claude Code) require the same loaded SDK entry (`spec.command`)
+   * - binary harnesses (e.g. Pi, ZCode) require matching launch args and env so swapping the
+   *   executable path alone stays valid without a full agent restart.
+   */
+  private detectedCli(
+    slot: Slot,
+    spec: LaunchSpec,
+    detection: Detection | null,
+  ):
+    | { ok: true; path: string }
+    | {
+        ok: false
+        needsRestart: boolean
+        keepStarted?: boolean
+        found: string | null
+        reason: string
+      } {
+    const { h } = slot
+    if (detection?.state !== 'available') {
+      return {
+        ok: false,
+        needsRestart: false,
+        found: null,
+        reason: detection?.detail ?? t('agent.notAvailable', { agent: slot.name }),
+      }
+    }
+    const detectedSpec = detection.spec ?? detection.adapter?.fallback?.spec ?? null
+    if (slot.def.launch.kind === 'binary') {
+      const found = detectedSpec?.command?.trim() || null
+      if (
+        found &&
+        detectedSpec &&
+        sameStringList(detectedSpec.args, spec.args) &&
+        sameStringRecord(detectedSpec.env, spec.env)
+      ) {
+        return { ok: true, path: found }
+      }
+      return {
+        ok: false,
+        needsRestart: found !== null,
+        found,
+        reason: found
+          ? t('agent.cliRestart', { agent: h.def.name, path: found })
+          : t('agent.notAvailable', { agent: slot.name }),
+      }
+    }
+    const found =
+      detectedSpec?.cli?.trim() ||
+      detection.cli?.path?.trim() ||
+      (h.def.cli?.variable && detectedSpec?.env
+        ? getEnv(detectedSpec.env, h.def.cli.variable, this.deps.platform)?.trim() || null
+        : null)
+    // A CLI that needs another install of the SDK than the running one cannot be swapped in.
+    if (found && detectedSpec?.command === spec.command) {
+      return { ok: true, path: found }
+    }
+    // An available package detection with no separate CLI path (e.g. bundled/env-injected CLI)
+    // stays on the started executable while it remains on disk.
+    if (!found && detectedSpec?.command === spec.command) {
+      return {
+        ok: false,
+        needsRestart: false,
+        keepStarted: true,
+        found: null,
+        reason: t('agent.notAvailable', { agent: slot.name }),
+      }
+    }
+    return {
+      ok: false,
+      needsRestart: found !== null,
+      found,
+      reason: found
+        ? t('agent.cliRestart', { agent: h.def.name, path: found })
+        : t('agent.notAvailable', { agent: slot.name }),
+    }
+  }
+
+  /**
+   * A hosted agent's user CLI to start a process with: follows the harness's latest detected
+   * program (so changing `binaryPath` in Settings takes effect on new sessions without restarting
+   * running ones), or re-detects if the target disappeared or settings changed. Concurrent starts
+   * share one detection.
    */
   private currentCli(slot: Slot, spec: LaunchSpec): (started: string) => Promise<string> {
     let finding: Promise<string> | null = null
     return async (started) => {
-      if (await isExecutableFile(started, this.deps.platform)) return started
+      const { h } = slot
+      if (h.detecting) await h.detecting
+      const configuredBinary = this.deps.settings().agents[h.def.id]?.binaryPath ?? null
+      const detectionStale =
+        h.detection !== null &&
+        h.detectedBinaryPath !== undefined &&
+        h.detectedBinaryPath !== configuredBinary
+      if (!detectionStale && h.detection !== null) {
+        const resolved = this.detectedCli(slot, spec, h.detection)
+        if (resolved.ok && (await isExecutableFile(resolved.path, this.deps.platform))) {
+          if (resolved.path !== started) {
+            this.deps.diagnostics.event(slot.id, 'cli changed', `${started} -> ${resolved.path}`)
+          }
+          return resolved.path
+        }
+        // Keep running on the loaded SDK when only the SDK package updated in the background and
+        // the CLI path itself did not change, or when the detection carries no external CLI path.
+        if (
+          !resolved.ok &&
+          slot.def.launch.kind === 'package' &&
+          ((resolved.needsRestart && resolved.found === started) || resolved.keepStarted) &&
+          (await isExecutableFile(started, this.deps.platform))
+        ) {
+          return started
+        }
+      } else if (!detectionStale && h.detection === null && !configuredBinary) {
+        if (await isExecutableFile(started, this.deps.platform)) return started
+      }
       finding ??= this.findCliAgain(slot, spec, started).finally(() => (finding = null))
       return finding
     }
   }
 
-  private async findCliAgain(slot: Slot, spec: LaunchSpec, gone: string): Promise<string> {
+  private async findCliAgain(slot: Slot, spec: LaunchSpec, previous: string): Promise<string> {
     const { h } = slot
     this.cliVersions.clear()
     await this.detect(h)
-    const detection = h.detection
-    let reason: string
-    if (detection?.state === 'available') {
-      const found = detection.spec?.cli
-      // A CLI that needs another install of the SDK than the running one cannot be swapped in.
-      if (found && detection.spec?.command === spec.command) {
-        if (found !== gone) {
-          this.deps.diagnostics.event(slot.id, 'cli moved', `${gone} is gone; ${found} runs`)
-        }
-        return found
+    const resolved = this.detectedCli(slot, spec, h.detection)
+    if (resolved.ok) {
+      if (resolved.path !== previous) {
+        const stillThere = await isExecutableFile(previous, this.deps.platform)
+        this.deps.diagnostics.event(
+          slot.id,
+          stillThere ? 'cli changed' : 'cli moved',
+          stillThere
+            ? `${previous} -> ${resolved.path}`
+            : `${previous} is gone; ${resolved.path} runs`,
+        )
       }
-      reason = found
-        ? t('agent.cliRestart', { agent: h.def.name, path: found })
-        : t('agent.notAvailable', { agent: slot.name })
-    } else {
-      reason = detection?.detail ?? t('agent.notAvailable', { agent: slot.name })
+      return resolved.path
     }
+    if (
+      slot.def.launch.kind === 'package' &&
+      ((resolved.needsRestart && resolved.found === previous) || resolved.keepStarted) &&
+      (await isExecutableFile(previous, this.deps.platform))
+    ) {
+      return previous
+    }
+    const stillThere = await isExecutableFile(previous, this.deps.platform)
     throw new AgentRequestError(
       'agent_error',
-      t('agent.cliGone', { agent: h.def.name, path: gone, reason }),
+      stillThere
+        ? resolved.reason
+        : t('agent.cliGone', { agent: h.def.name, path: previous, reason: resolved.reason }),
     )
   }
 
@@ -2718,7 +2987,10 @@ export class AgentManager {
     this.clearClaudeRuntimeState(slot)
     slot.proxyRestartPending = false
     slot.unhealthyRestartPending = false
-    if (!slot.starting) slot.optionsRefreshPending = false
+    if (!slot.starting) {
+      slot.optionsRefreshPending = false
+      slot.agyOptionsRefreshPending = false
+    }
     this.emitProcesses()
     if (slot.intentionalStop || slot.starting) {
       // A stop we asked for, or a start that failed and reports itself.
@@ -3521,26 +3793,6 @@ export class AgentManager {
   }
 
   /**
-   * Asks when each Claude Code agent's sign-in ends soon after the host starts, then once a day
-   * whether or not it is in use; each ask is a short `claude auth status`.
-   */
-  startSignInEndReads(): void {
-    if (this.signInEndTimer || this.stopped) return
-    const readDue = (): void => {
-      if (this.stopped) return
-      for (const slot of this.slots.values()) {
-        if (Date.now() - slot.signInEndReadAt >= this.timings.signInEndMs) {
-          void this.readSignInEnd(slot)
-        }
-      }
-    }
-    const first = setTimeout(readDue, SIGN_IN_FIRST_READ_MS)
-    first.unref?.()
-    this.signInEndTimer = setInterval(readDue, Math.min(this.timings.signInEndMs, HOUR_MS))
-    this.signInEndTimer.unref?.()
-  }
-
-  /**
    * Keeps the plan limits current while agents are in use, since rate-limit events rarely carry
    * the used share: only agents already running with a live session, so none starts or stays up
    * for it.
@@ -3564,6 +3816,7 @@ export class AgentManager {
         if (!hasActive && !idleAntigravityDue) continue
         if (
           slot.signIn === 'required' ||
+          this.deps.isOfficialDisabled?.(slot.id) === true ||
           throughGateway(slot) ||
           claudeWithoutSubscription(slot) ||
           codexWithoutChatGptAuth(slot) ||
@@ -3572,7 +3825,7 @@ export class AgentManager {
         ) {
           continue
         }
-        if (this.antigravityUsageBusy(slot)) {
+        if (this.shouldDeferAntigravityUsage(slot)) {
           this.deferAntigravityLimits(slot)
           continue
         }
@@ -3615,8 +3868,17 @@ export class AgentManager {
    * Null for one whose install route tells none, such as WinGet's, which gets new versions after
    * npm does.
    */
+  private async readClaudeUpdateChannel(h: Harness): Promise<ClaudeUpdateChannel | undefined> {
+    if (h.def.id !== 'claude-code') return undefined
+    const slot = this.home(h)
+    const env = this.startEnv(slot)
+    const settings = await this.readClaudeUserSettings(slot, env)
+    return claudeUpdateChannel(settings)
+  }
+
   private programSource(
     h: Harness,
+    channel?: string,
   ):
     | { kind: 'npm'; package: string; tag?: string }
     | { kind: 'brew'; name: string; cask: boolean }
@@ -3624,19 +3886,30 @@ export class AgentManager {
     | null {
     if (!this.userProgram(h)) return null
     const installs = h.def.installs
+    const resolvedChannel = channel ?? h.cliChannel ?? undefined
     if (h.cliMethod === 'brew') {
       const name = installs?.brewCask ?? installs?.brew
       return name ? { kind: 'brew', name, cask: !!installs?.brewCask } : null
     }
     // WinGet gets new versions after npm does, so npm's would offer an upgrade it cannot make.
     if (h.cliMethod === 'winget') return null
-    const httpUrls = installs?.versionCheck?.urls(this.deps.platform, process.arch) ?? []
+    // Binaries bundled inside a store/desktop app package (such as WindowsApps or macOS `.app`)
+    // are updated by that app rather than through Kettu or standalone self-update.
+    if (h.cliExternallyManaged) return null
+    const httpUrls =
+      installs?.versionCheck?.urls(this.deps.platform, process.arch, resolvedChannel) ?? []
     const httpSource =
       installs?.versionCheck && httpUrls.length > 0
         ? ({ kind: 'http', check: installs.versionCheck, urls: httpUrls } as const)
         : null
     if (h.cliMethod === 'script' && httpSource) return httpSource
     const npmPackage = h.cliGlobal ? this.programPackage(h) : (installs?.npm ?? null)
+    const npmTag =
+      resolvedChannel && resolvedChannel !== 'latest'
+        ? resolvedChannel
+        : installs?.npm === npmPackage && installs.npmTag
+          ? installs.npmTag
+          : undefined
     // Package-manager installs (including legacy local npm wrappers like ~/.claude/local) must
     // follow npm rather than falling back to a standalone native binary release endpoint.
     if (
@@ -3649,7 +3922,7 @@ export class AgentManager {
         ? {
             kind: 'npm',
             package: npmPackage,
-            ...(installs?.npm === npmPackage && installs.npmTag ? { tag: installs.npmTag } : {}),
+            ...(npmTag ? { tag: npmTag } : {}),
           }
         : null
     }
@@ -3658,7 +3931,7 @@ export class AgentManager {
       return {
         kind: 'npm',
         package: npmPackage,
-        ...(installs?.npm === npmPackage && installs.npmTag ? { tag: installs.npmTag } : {}),
+        ...(npmTag ? { tag: npmTag } : {}),
       }
     }
     return httpSource
@@ -3980,7 +4253,9 @@ export class AgentManager {
       (detection?.state === 'available' ? detection.adapter?.npm : null) ??
       this.deps.env.nodeProbe().npmPath
     const env = this.deps.env.agentEnv()
-    const source = this.programSource(h)
+    const channel = await this.readClaudeUpdateChannel(h)
+    h.cliChannel = channel ?? null
+    const source = this.programSource(h, channel)
     const brew =
       source?.kind === 'brew'
         ? await findCommand('brew', {
@@ -4347,7 +4622,15 @@ export class AgentManager {
     this.assertNoInstall(h)
     const { platform, diagnostics } = this.deps
     const timeoutMs = this.timings.installMs
+    const wasAvailable = h.detection?.state === 'available'
     const versionBefore = this.userProgram(h)?.version ?? null
+    const verifyAfterUpdate = (): void => {
+      if (wasAvailable && h.detection?.state !== 'available') {
+        throw new Error(
+          h.detection?.detail ?? t('agent.binaryInstall.incomplete', { agent: h.def.name }),
+        )
+      }
+    }
     const settleCliUpdate = (): void => {
       const versionAfter = this.userProgram(h)?.version ?? null
       const remaining = this.cliUpdateVersion(h)
@@ -4377,6 +4660,10 @@ export class AgentManager {
         'update',
         plan.command,
         async (signal, onOutput) => {
+          if (platform === 'win32') {
+            await this.stopRunningForWindowsCliUpdate(h)
+            if (signal.aborted) return
+          }
           diagnostics.event(h.def.id, 'update', plan.command)
           await (this.deps.installManifestBinary ?? installManifestBinary)({
             name: h.def.name,
@@ -4390,6 +4677,7 @@ export class AgentManager {
             onOutput,
           })
           await this.refreshHarnesses([h], true)
+          verifyAfterUpdate()
           settleCliUpdate()
         },
         (message) => t('agent.updateFailed', { agent: h.def.name, message }),
@@ -4403,6 +4691,10 @@ export class AgentManager {
       'update',
       plan.command,
       async (signal, onOutput) => {
+        if (platform === 'win32') {
+          await this.stopRunningForWindowsCliUpdate(h)
+          if (signal.aborted) return
+        }
         diagnostics.event(h.def.id, 'update', plan.command)
         const result = await (this.deps.runProgram ?? runProgram)({
           program: run.program,
@@ -4418,6 +4710,7 @@ export class AgentManager {
         const failure = programFailure(name, result, timeoutMs)
         if (failure) throw new Error(failure)
         await this.refreshHarnesses([h], true)
+        verifyAfterUpdate()
         settleCliUpdate()
         const update = this.updateOf(h)
         if (update && h.def.cli && !this.stopped && !this.targeted(h)) {
@@ -4431,14 +4724,75 @@ export class AgentManager {
     if (this.targeted(h)) void this.autoUpdate(h)
   }
 
+  /**
+   * Windows locks running `.exe` images and loaded DLLs, so updating a CLI in place (especially
+   * via `npm install -g`, which deletes unlocked sibling binaries and silently drops locked
+   * optional platform packages) while Kettu holds its process open corrupts the install. Release
+   * idle/prepared sessions and stop any running processes for `h` first; refuse while active
+   * sessions still hold the process.
+   */
+  private async stopRunningForWindowsCliUpdate(h: Harness): Promise<void> {
+    const agents = this.agentsOf(h)
+    const hasRunning = agents.some((slot) =>
+      Boolean(slot.launched || slot.starting || this.givenUpRuns(slot)),
+    )
+    if (!hasRunning) return
+    const busyCountOf = (slot: Slot): number =>
+      (this.hooks.busySessions ?? this.hooks.liveSessions)(slot.id)
+    if (agents.some((slot) => busyCountOf(slot) > 0)) {
+      throw new HostError('busy', t('agent.closeSessionsFirst', { agent: h.def.name }))
+    }
+    for (const slot of agents) {
+      if (this.hooks.liveSessions(slot.id) > 0) {
+        await this.hooks.accountChanged(slot.id)
+      }
+      if (this.hooks.liveSessions(slot.id) > 0 && this.hooks.dropPrepared) {
+        await this.hooks.dropPrepared(slot.id)
+      }
+    }
+    if (this.liveSessionsOf(h) > 0) {
+      throw new HostError('busy', t('agent.closeSessionsFirst', { agent: h.def.name }))
+    }
+    await this.stopAutoUpdate(h)
+    await Promise.all(agents.map((slot) => this.stopProcess(slot)))
+    if (agents.some((slot) => this.givenUpRuns(slot))) {
+      throw new HostError('busy', t('agent.stillRunning', { agent: h.def.name }))
+    }
+  }
+
   /** The update the user's program takes, the way it was installed; null when that is unknown. */
   private async cliUpdatePlan(h: Harness): Promise<UpdatePlan | null> {
+    // Custom launchers/wrappers and store/desktop-app-bundled CLIs must never run CLI self-updates.
+    if (h.detection?.cliCustomLauncher || h.cliExternallyManaged) return null
     const mine = this.userProgram(h)
     if (!mine) return null
     const installs = { ...h.def.installs }
     installs.npm ??= this.programPackage(h) ?? undefined
+    const channel = await this.readClaudeUpdateChannel(h)
+    h.cliChannel = channel ?? null
+    if (channel && channel !== 'latest' && installs.npm === h.def.installs?.npm) {
+      installs.npmTag = channel
+    }
     const platform = this.deps.platform
     const method = h.cliMethod
+    if (
+      h.cliLatest !== null &&
+      mine.version &&
+      h.detection?.cli?.problem?.kind !== 'too-old' &&
+      compareVersions(h.cliLatest, mine.version) <= 0
+    ) {
+      return null
+    }
+    const targetVersion = this.cliUpdateVersion(h)
+    // Pin only a remotely confirmed target version strictly newer than the installed binary so
+    // native self-updates never downgrade or pin a too-old minimum floor.
+    const pinnedVersion =
+      targetVersion &&
+      h.cliLatest !== null &&
+      targetVersion === h.cliLatest &&
+      (!mine.version || compareVersions(targetVersion, mine.version) > 0)
+        ? targetVersion
+        : null
     if (method) {
       const global = h.cliGlobal
       // A copy npm installed outside a global prefix, such as into a project, is not what
@@ -4454,8 +4808,13 @@ export class AgentManager {
         }
         return null
       }
-      // Within a range, the version on offer, since the package's newest may lie outside it.
-      const version = this.ownRange(h) ? this.cliUpdateVersion(h) : null
+      // Within a range, or for a native CLI with version-pinned self-update, pass the exact target
+      // version so execution aligns with detection.
+      const version = this.ownRange(h)
+        ? targetVersion
+        : method === 'script' && installs.selfUpdateVersion
+          ? pinnedVersion
+          : null
       const plan = await updatePlan(installs, method, {
         platform,
         env: this.deps.env.agentEnv(),
@@ -4471,12 +4830,12 @@ export class AgentManager {
     if (method === null) {
       // Standalone CLIs (like `agy`, `codex`, `claude`, `pi`) that live outside a package manager
       // store can self-update in place from custom paths.
-      const selfPlan = selfUpdatePlan(installs, mine.path, platform, true)
+      const selfPlan = selfUpdatePlan(installs, mine.path, platform, true, pinnedVersion)
       if (selfPlan) return selfPlan
     }
     const manifestSpec = installs.manifestUpdate
     if (manifestSpec && (method === null || method === 'script')) {
-      const selfPlan = selfUpdatePlan(installs, mine.path, platform, method === null)
+      const selfPlan = selfUpdatePlan(installs, mine.path, platform, method === null, pinnedVersion)
       if (selfPlan) return selfPlan
       const manifestUrl = manifestSpec.urls(platform, process.arch)[0]
       if (manifestUrl) {
@@ -5041,7 +5400,11 @@ export class AgentManager {
    * as by a program picked in Settings, or the update it was for is no longer offered.
    */
   private taskSettled(h: Harness): boolean {
-    if (h.task?.kind === 'update') return this.updateOf(h) === null && !this.cliUpdateVersion(h)
+    if (h.task?.kind === 'update') {
+      return (
+        h.detection?.state === 'available' && this.updateOf(h) === null && !this.cliUpdateVersion(h)
+      )
+    }
     const adapter = h.detection?.state === 'available' ? h.detection.adapter : null
     return h.detection?.state === 'available' && (!adapter || !!adapter.current)
   }
@@ -5103,6 +5466,9 @@ export class AgentManager {
       this.scheduleUnhealthyPendingFlush(slot)
       return
     }
+    if (slot.def.id === 'antigravity' && !this.stopped) {
+      this.flushPendingAntigravityOptions(slot)
+    }
     if (live > 0 || !slot.runtime) {
       if (slot.idleTimer) {
         clearTimeout(slot.idleTimer)
@@ -5126,9 +5492,22 @@ export class AgentManager {
   sessionActivityChanged(agentId: AgentId): void {
     const slot = this.slots.get(agentId)
     if (!slot) return
-    // 会话从忙碌转为空闲时，除了补刷此前延后的请求，也立即跟进已过冷却或已过期的 Antigravity 配额。
-    this.scheduleDeferredLimitsFlush(slot, true)
     const busy = (this.hooks.busySessions ?? this.hooks.liveSessions)(agentId)
+    const agyBusy =
+      slot.def.id === 'antigravity'
+        ? (this.hooks.activeTurnSessions ?? this.hooks.busySessions ?? this.hooks.liveSessions)(
+            agentId,
+          )
+        : busy
+    const wasBusy = slot.agyWasBusy
+    slot.agyWasBusy = agyBusy > 0
+    const becameIdle = wasBusy && agyBusy === 0
+    // When sessions become idle or pause into background wait, flush deferred reads and follow up
+    // on expired or cooldown-eligible Antigravity limits.
+    this.scheduleDeferredLimitsFlush(slot, true, becameIdle)
+    if (slot.def.id === 'antigravity' && agyBusy === 0 && !this.stopped) {
+      this.flushPendingAntigravityOptions(slot)
+    }
     if (busy === 0 && slot.proxyRestartPending && !this.stopped) {
       this.scheduleProxyPendingFlush(slot)
     }
@@ -5256,6 +5635,7 @@ export class AgentManager {
     slot.proxyRestartPending = false
     slot.unhealthyRestartPending = false
     slot.optionsRefreshPending = false
+    slot.agyOptionsRefreshPending = false
     this.givenUp.set(launched, slot)
     this.emitProcesses()
     void this.reapTree(slot, launched)
@@ -5300,14 +5680,12 @@ export class AgentManager {
     this.registryTimer = null
     if (this.limitsTimer) clearInterval(this.limitsTimer)
     this.limitsTimer = null
-    if (this.signInEndTimer) clearInterval(this.signInEndTimer)
-    this.signInEndTimer = null
     this.openCodeWatchEnabled = false
     for (const unwatch of this.openCodeWatchers.values()) unwatch()
     this.openCodeWatchers.clear()
     this.deferredLimitsHomes.clear()
     for (const slot of this.slots.values()) {
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
       slot.openCodeRestartPending = false
       slot.openCodeOptionsDirty = false
       slot.openCodeProbedFingerprint = null
@@ -5382,12 +5760,6 @@ export class AgentManager {
         slot.balances = balances
         this.emit(slot)
       },
-      signInEnds: (at) => {
-        if (epoch !== slot.credentialsEpoch) return
-        // A process that has not yet noticed a new sign-in still reports the old one's end.
-        const known = slot.account?.signInEnds
-        if (known === undefined || at > known) this.setSignInEnds(slot, at)
-      },
       modelProviders: (providers) => {
         if (JSON.stringify(providers) === JSON.stringify(slot.modelProviders)) return
         slot.modelProviders = providers
@@ -5437,7 +5809,40 @@ export class AgentManager {
         slot.accountRefused = true
         this.emit(slot)
       },
-      ...(slot.def.id === 'antigravity' ? { isBusy: () => this.antigravityBusy(slot) } : {}),
+      ...(slot.def.id === 'antigravity'
+        ? {
+            isBusy: () => this.antigravityBusy(slot),
+            limitsObserved: (limits: PlanLimit[], now: number) => {
+              if (limits.length === 0 || throughGateway(slot)) return
+              const merged = limits.map((limit) => {
+                if (limit.models && limit.models.length > 0) return limit
+                const existing = slot.limits.get(limit.window)
+                const models = existing?.models
+                const existingReset =
+                  existing?.resetsAt !== null && existing?.resetsAt !== undefined
+                    ? existing.resetsAt
+                    : null
+                const keepExistingReset =
+                  limit.resetsAt !== null &&
+                  existingReset !== null &&
+                  (Math.abs(existingReset - limit.resetsAt) < 60_000 ||
+                    (limit.window.startsWith('five_hour_') &&
+                      existingReset > now &&
+                      existingReset <= now + 6 * 60 * 60 * 1_000 &&
+                      limit.resetsAt > now + 6 * 60 * 60 * 1_000))
+                const resetsAt = keepExistingReset ? existingReset : limit.resetsAt
+                return {
+                  ...limit,
+                  resetsAt,
+                  ...(models && models.length > 0 ? { models: [...models] } : {}),
+                }
+              })
+              this.applyVendorUsage(slot, { limits: merged, balances: [] }, now)
+              this.resetLimitsBackoff(slot)
+              this.limitsReadEnded(slot, null)
+            },
+          }
+        : {}),
     }
   }
 
@@ -5461,7 +5866,7 @@ export class AgentManager {
       slot.agyEmail = null
       slot.limits.clear()
       slot.limitsReadAt = 0
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
     }
     const enriched =
       agyWithoutAuthStatus && slot.agyEmail ? { ...account, email: slot.agyEmail } : account
@@ -5478,11 +5883,6 @@ export class AgentManager {
         : named
     if (slot.def.id === 'antigravity' && slot.account.kind === 'account' && slot.account.label) {
       slot.agyPlanNeedsRefresh = false
-    }
-    // A report without the end, such as a session's start, keeps the one read for the sign-in.
-    const ends = before?.signInEnds
-    if (named.signInEnds === undefined && ends !== undefined && sameSignIn(before, named)) {
-      slot.account = { ...slot.account, signInEnds: ends }
     }
     // A gateway has no plan: windows kept from a sign-in before it would show as its limits.
     if (throughGateway(slot) || claudeWithoutSubscription(slot) || codexWithoutChatGptAuth(slot)) {
@@ -5527,7 +5927,7 @@ export class AgentManager {
       void this.hooks.accountChanged(slot.id)
     }
     if (wasRequired && slot.signIn === 'signed-in') this.hooks.signedIn(slot.id)
-    if (modelsMayHaveChanged) {
+    if (modelsMayHaveChanged && !(slot.def.id === 'antigravity' && slot.agyProbingOptions)) {
       this.scheduleOptionsRefresh(slot)
     }
     if (slot.def.id === 'claude-code' && account.kind === 'account') {
@@ -5566,22 +5966,10 @@ export class AgentManager {
     const before = slot.account
     slot.account = { kind: account.kind, label, email }
     if (tier) slot.account.tier = tier
-    if (account.signInEnds !== undefined) slot.account.signInEnds = account.signInEnds
     this.emit(slot)
     if (accountModelsMayHaveChanged(slot, before, slot.account)) {
       this.scheduleOptionsRefresh(slot)
     }
-  }
-
-  /** Sets or clears when the agent's subscription sign-in ends; only a subscription has one. */
-  private setSignInEnds(slot: Slot, at: number | null): void {
-    const account = slot.account
-    if (account?.kind !== 'account' || (account.signInEnds ?? null) === at) return
-    const next: AgentAccount = { ...account }
-    if (at === null) delete next.signInEnds
-    else next.signInEnds = at
-    slot.account = next
-    this.emit(slot)
   }
 
   private claudeSettingsPath(slot: Slot, env: Env): string {
@@ -5637,13 +6025,78 @@ export class AgentManager {
   }
 
   /**
-   * Asks Claude Code's own `auth status` for its account and when a stored sign-in ends, at most
-   * once a minute unless forced. Non-subscription sign-ins (gateway, API key, external provider)
-   * update the slot whenever they differ; signed-out (`none`) is only applied when
-   * `reportSignedOut` is set (e.g. from Settings refreshAccount) so background polling never
-   * prompts sign-in for unused agents. Never rejects.
+   * Re-evaluates a Codex slot's account from its effective `config.toml` (e.g. a custom provider
+   * section with `requires_openai_auth = false`) without spawning `codex app-server`.
    */
-  private readSignInEnd(
+  private async syncCodexConfiguredAccount(
+    slot: Slot,
+    options?: { clearWhenRemoved?: boolean },
+  ): Promise<AgentAccount | null> {
+    if (slot.def.id !== 'codex') return null
+    if (slot.h.detection !== null && slot.h.detection.state !== 'available') return null
+    if (this.deps.settings().agents.codex?.uninstalled === true) return null
+    const env = this.startEnv(slot)
+    const home = this.openCodeHome(env)
+    const chosen = this.chosenFolder(slot)
+    const p = this.deps.platform === 'win32' ? path.win32 : path.posix
+    const codexHome = chosen
+      ? p.resolve(home, chosen)
+      : resolveCodexHome(env, this.deps.platform, home)
+    const config = await readCodexConfig(p.join(codexHome, 'config.toml'))
+    const configured = configuredCodexAccount(config)
+    if (!configured) {
+      if (options?.clearWhenRemoved && slot.account?.kind === 'gateway') {
+        slot.account = null
+        slot.signIn = 'unknown'
+        this.emit(slot)
+      }
+      return null
+    }
+    const current = slot.account
+    const unchanged =
+      current?.kind === configured.kind &&
+      current.label === configured.label &&
+      current.email === configured.email &&
+      slot.signIn === 'signed-in' &&
+      slot.limits.size === 0 &&
+      slot.limitsError === null
+    if (!unchanged) {
+      slot.credentialExpired = false
+      this.setAccount(slot, configured)
+    }
+    return configured
+  }
+
+  /**
+   * Re-evaluates sign-in state and runtime freshness after Kettu writes or clears an agent's
+   * managed terminal configuration file (`config.toml` or `settings.json`).
+   */
+  async terminalConfigChanged(agentId: AgentId, cleared = false): Promise<void> {
+    const slot = this.slots.get(agentId)
+    if (!slot || !this.has(agentId)) return
+    if (slot.def.id === 'claude-code') {
+      await this.syncClaudeConfiguredAccount(slot)
+      return
+    }
+    if (slot.def.id !== 'codex') return
+    const configured = await this.syncCodexConfiguredAccount(slot, {
+      clearWhenRemoved: cleared,
+    })
+    if (slot.runtime) {
+      const check = await this.inspectCodexConfig(slot)
+      if (check.runtimeStale || (cleared && configured === null)) {
+        await this.reconcileCodexRuntime(slot, { ...check, runtimeStale: true, stale: true })
+      }
+    }
+  }
+
+  /**
+   * Asks Claude Code's own `auth status` for its account, at most once a minute unless forced.
+   * Non-subscription sign-ins (gateway, API key, external provider) update the slot whenever they
+   * differ; signed-out (`none`) is only applied when `reportSignedOut` is set (e.g. from Settings
+   * refreshAccount) so silent probes never prompt sign-in for unused agents. Never rejects.
+   */
+  private readClaudeAuthStatus(
     slot: Slot,
     options?: { force?: boolean; reportSignedOut?: boolean },
   ): Promise<void> {
@@ -5651,27 +6104,27 @@ export class AgentManager {
       return Promise.resolve()
     }
     const force = options?.force === true
-    if (options?.reportSignedOut) slot.signInEndReportSignedOut = true
-    if (slot.signInEndRun) return slot.signInEndRun
-    if (!force && Date.now() - slot.signInEndReadAt < this.timings.limitsMs) {
-      slot.signInEndReportSignedOut = false
+    if (options?.reportSignedOut) slot.claudeAuthStatusReportSignedOut = true
+    if (slot.claudeAuthStatusRun) return slot.claudeAuthStatusRun
+    if (!force && Date.now() - slot.claudeAuthStatusReadAt < this.timings.limitsMs) {
+      slot.claudeAuthStatusReportSignedOut = false
       return Promise.resolve()
     }
-    const run = this.signInEndRead(slot)
+    const run = this.claudeAuthStatusRead(slot)
       .catch((error: unknown) => {
         const message = (error as Error).message
-        this.deps.diagnostics.log('warn', `${slot.name}: its sign-in end was not read: ${message}`)
+        this.deps.diagnostics.log('warn', `${slot.name}: its auth status was not read: ${message}`)
       })
       .finally(() => {
-        if (slot.signInEndRun !== run) return
-        slot.signInEndRun = null
-        slot.signInEndReportSignedOut = false
+        if (slot.claudeAuthStatusRun !== run) return
+        slot.claudeAuthStatusRun = null
+        slot.claudeAuthStatusReportSignedOut = false
       })
-    slot.signInEndRun = run
+    slot.claudeAuthStatusRun = run
     return run
   }
 
-  private async signInEndRead(slot: Slot): Promise<void> {
+  private async claudeAuthStatusRead(slot: Slot): Promise<void> {
     const epoch = slot.credentialsEpoch
     const env = this.startEnv(slot)
     const settings = await this.readClaudeUserSettings(slot, env)
@@ -5679,7 +6132,7 @@ export class AgentManager {
     const configured = configuredClaudeAccount(env, settings, this.deps.platform)
     if (configured) {
       // 生效配置已明确指向第三方 API / API Key / 云厂商，直接应用，避免 CLI 漏读 settings.local.json 误报未登录。
-      slot.signInEndReadAt = Date.now()
+      slot.claudeAuthStatusReadAt = Date.now()
       const account = slot.account
       if (
         account === null ||
@@ -5688,8 +6141,6 @@ export class AgentManager {
         (configured.kind === 'external' && account.label !== configured.label)
       ) {
         this.setAccount(slot, configured)
-      } else {
-        this.setSignInEnds(slot, null)
       }
       return
     }
@@ -5701,10 +6152,10 @@ export class AgentManager {
       cwd: os.homedir(),
       env,
       platform: this.deps.platform,
-      timeoutMs: SIGN_IN_STATUS_MS,
+      timeoutMs: CLAUDE_AUTH_STATUS_MS,
     })
     if (epoch !== slot.credentialsEpoch) return
-    slot.signInEndReadAt = Date.now()
+    slot.claudeAuthStatusReadAt = Date.now()
     if (run.error || run.timedOut || run.aborted) {
       throw new Error(run.error ?? `claude auth status ${run.timedOut ? 'timed out' : 'stopped'}`)
     }
@@ -5716,8 +6167,7 @@ export class AgentManager {
     if (!status) return
     const account = slot.account
     if (status.kind === 'none') {
-      this.setSignInEnds(slot, null)
-      if (slot.signInEndReportSignedOut) this.setAccount(slot, status)
+      if (slot.claudeAuthStatusReportSignedOut) this.setAccount(slot, status)
       return
     }
     if (status.kind !== 'account') {
@@ -5728,14 +6178,12 @@ export class AgentManager {
         (status.kind === 'external' && account.label !== status.label)
       ) {
         this.setAccount(slot, status)
-      } else {
-        this.setSignInEnds(slot, null)
       }
       return
     }
-    // 显式账号刷新或登录后回调（signInEndReportSignedOut）测得有效订阅时，必须把此前卡在 required 的状态恢复为 signed-in；
-    // 后台定时轮询保持谨慎，避免用本地未失效缓存覆盖刚被服务端拒绝的会话状态。
-    const recoverRequired = slot.signIn === 'required' && slot.signInEndReportSignedOut
+    // 显式账号刷新或登录后回调（claudeAuthStatusReportSignedOut）测得有效订阅时，必须把此前卡在 required 的状态恢复为 signed-in；
+    // 静默探测保持谨慎，避免用本地未失效缓存覆盖刚被服务端拒绝的会话状态。
+    const recoverRequired = slot.signIn === 'required' && slot.claudeAuthStatusReportSignedOut
     if (
       recoverRequired ||
       (account === null && slot.signIn !== 'required') ||
@@ -5747,8 +6195,6 @@ export class AgentManager {
     ) {
       // No account was reported yet, the auth kind changed, or the stored sign-in is another one.
       this.setAccount(slot, status)
-    } else {
-      this.setSignInEnds(slot, status.signInEnds ?? null)
     }
   }
 
@@ -5874,6 +6320,7 @@ export class AgentManager {
     options?: { force?: boolean; probePlan?: boolean; skipCooldown?: boolean },
   ): Promise<void> {
     if (!this.has(agentId) || this.isDisabled(agentId)) return
+    if (!options?.force && this.deps.isOfficialDisabled?.(agentId) === true) return
     const slot = this.slot(agentId)
     if (slot.def.id === 'opencode') return this.refreshProviders(slot, options?.force === true)
     if (slot.def.id === 'deepseek') return this.refreshBalance(slot, options?.force === true)
@@ -5893,8 +6340,12 @@ export class AgentManager {
       await this.syncClaudeConfiguredAccount(slot)
       if (epoch !== slot.credentialsEpoch) return
     }
+    if (slot.def.id === 'codex' && slot.signIn === 'required') {
+      await this.syncCodexConfiguredAccount(slot)
+      if (epoch !== slot.credentialsEpoch) return
+    }
     if (!external && !force && slot.signIn === 'required') {
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
       return
     }
     if (slot.limitsRun) {
@@ -5930,7 +6381,7 @@ export class AgentManager {
       if (epoch !== slot.credentialsEpoch || slot.stopAfterSwitchPromise) return
       if (slot.limitsRun) return slot.limitsRun
       if (!external && slot.signIn === 'required') {
-        slot.limitsDeferred = false
+        this.clearAntigravityLimitsDeferred(slot)
         return
       }
       now = Date.now()
@@ -5943,14 +6394,24 @@ export class AgentManager {
       return
     }
     if (!force && now - slot.limitsReadAt < minGapOf(expired)) {
-      slot.limitsDeferred = false
+      this.clearAntigravityLimitsDeferred(slot)
       return
     }
-    if (!force && this.antigravityUsageBusy(slot)) {
-      this.deferAntigravityLimits(slot)
-      return
+    if (!force && this.shouldDeferAntigravityUsage(slot)) {
+      if (!inCooldown && slot.def.id === 'antigravity' && !this.ownHome(slot)) {
+        await this.syncAntigravityIdentity(slot)
+        if (slot.limitsRun) return slot.limitsRun
+        if (slot.signIn === 'required') {
+          this.clearAntigravityLimitsDeferred(slot)
+          return
+        }
+      }
+      if (this.shouldDeferAntigravityUsage(slot)) {
+        this.deferAntigravityLimits(slot)
+        return
+      }
     }
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     const probesPlan = (slot.def.id === 'antigravity' || slot.def.id === 'codex') && probePlan
     slot.limitsRunProbesPlan = probesPlan
     slot.limitsRun = (external ? Promise.resolve() : this.afterOpenings(slot))
@@ -6137,7 +6598,7 @@ export class AgentManager {
       const hadNonSubscription = claudeWithoutSubscription(slot)
       const neverSignedIn = slot.account === null && slot.signIn !== 'signed-in'
       if (force && hadNonSubscription) {
-        await this.readSignInEnd(slot, { force: true, reportSignedOut: true })
+        await this.readClaudeAuthStatus(slot, { force: true, reportSignedOut: true })
         if (epoch !== slot.credentialsEpoch) return
         if (slot.signIn === 'required' || claudeWithoutSubscription(slot)) {
           const now = Date.now()
@@ -6157,7 +6618,7 @@ export class AgentManager {
       } else if (!force && neverSignedIn) {
         // 后台或配额浮层刷新到从未登录的闲置实例时，先做无副作用 CLI 探测：
         // 已登录订阅或配了自定义网关则自动补齐；未登录则静默跳过，避免拉起 SDK 并误弹侧边栏「需要登录」。
-        await this.readSignInEnd(slot, { force: false, reportSignedOut: false })
+        await this.readClaudeAuthStatus(slot, { force: false, reportSignedOut: false })
         if (epoch !== slot.credentialsEpoch) return
         if (claudeWithoutSubscription(slot)) {
           const now = Date.now()
@@ -6171,6 +6632,25 @@ export class AgentManager {
           slot.limitsReadAt = Date.now()
           return
         }
+      }
+    }
+    if (
+      slot.def.id === 'codex' &&
+      (!slot.runtime ||
+        slot.signIn === 'required' ||
+        slot.account === null ||
+        slot.account.kind === 'none' ||
+        slot.account.kind === 'gateway')
+    ) {
+      const configured = await this.syncCodexConfiguredAccount(slot)
+      if (configured) {
+        slot.limitsReadAt = Date.now()
+        this.clearLimitsError(slot)
+        slot.limits.clear()
+        slot.resets = null
+        slot.resetsError = null
+        this.emit(slot)
+        return
       }
     }
     const runtime = await this.ensureReady(slot.id)
@@ -6712,6 +7192,77 @@ export class AgentManager {
     return config
   }
 
+  private zcodeConfigContext(slot: Slot): { env: Env; home: string; platform: Platform } {
+    const rawEnv = this.startEnv(slot)
+    const chosen = this.chosenFolder(slot)
+    const base: Env =
+      chosen && slot.def.configVariable ? { ...rawEnv, [slot.def.configVariable]: chosen } : rawEnv
+    const home =
+      (this.deps.platform === 'win32'
+        ? getEnv(base, 'USERPROFILE', this.deps.platform)
+        : getEnv(base, 'HOME', this.deps.platform)
+      )?.trim() ||
+      this.deps.homeDir ||
+      os.homedir()
+    const detection = slot.h.detection
+    const specEnv =
+      slot.launchSpec?.env ?? (detection?.state === 'available' ? detection.spec?.env : undefined)
+    const env = resolveZCodeConfigEnv({
+      env: base,
+      specEnv,
+      home,
+      platform: this.deps.platform,
+    })
+    return { env, home, platform: this.deps.platform }
+  }
+
+  /**
+   * Checks whether ZCode's cached options lag behind `provider_config.json`, including legacy
+   * non-provisional caches that stored only `mode` before `defaultModelSelection` was configured.
+   */
+  private async inspectZCodeConfig(slot: Slot): Promise<ZCodeConfigCheck> {
+    const snapshot = await fingerprintZCodeProviderConfig(this.zcodeConfigContext(slot))
+    if (!this.hooks.optionsKnown(slot.id)) {
+      return { ...snapshot, stale: false }
+    }
+    const meta = this.hooks.optionsMeta?.(slot.id) ?? null
+    const last = slot.zcodeConfigFingerprint ?? meta?.configFingerprint ?? null
+    if (last !== null && last.startsWith('zcode:')) {
+      const stale = snapshot.fingerprint !== last
+      if (!stale && slot.zcodeConfigFingerprint === null) {
+        slot.zcodeConfigFingerprint = snapshot.fingerprint
+      }
+      return { ...snapshot, stale }
+    }
+    if (!meta) {
+      return { ...snapshot, stale: false }
+    }
+    const missingModel = meta.hasModelOption === false
+    const modifiedAfterObserved =
+      snapshot.exists && meta.observedAt > 0 && snapshot.mtimeMs > meta.observedAt
+    if (missingModel || modifiedAfterObserved) {
+      return { ...snapshot, stale: true }
+    }
+    slot.zcodeConfigFingerprint = snapshot.fingerprint
+    this.hooks.optionsFingerprintSeen?.(slot.id, snapshot.fingerprint)
+    return { ...snapshot, stale: false }
+  }
+
+  /**
+   * Populates ZCode's mode and active default model directly from `provider_config.json` without
+   * spawning a CLI process, then persists the file fingerprint so unchanged model-less configs
+   * are not re-probed in a tight loop.
+   */
+  private async readZCodeConfigOptions(slot: Slot): Promise<ConfigOption[]> {
+    const ctx = this.zcodeConfigContext(slot)
+    const snapshot = await fingerprintZCodeProviderConfig(ctx)
+    const config = await buildZCodeConfigOptions(ctx)
+    this.hooks.optionsSeen(slot.id, config, this.deps.reportsDir)
+    slot.zcodeConfigFingerprint = snapshot.fingerprint
+    this.hooks.optionsFingerprintSeen?.(slot.id, snapshot.fingerprint)
+    return config
+  }
+
   /** Cursor's sign-in, account and plan from its CLI's `about`; null when that cannot be read. */
   private async readCursorSignIn(slot: Slot): Promise<CursorSignIn | null> {
     const epoch = slot.credentialsEpoch
@@ -6750,7 +7301,7 @@ export class AgentManager {
   ): Promise<void> {
     await slot.h.binaryVersionAsked
     if (epoch !== slot.credentialsEpoch) return
-    const ownHome = this.ownHome(slot)
+    const { ownHome, home } = this.antigravityHome(slot)
     const detection = slot.h.detection
     const version =
       slot.init?.version ??
@@ -6773,10 +7324,22 @@ export class AgentManager {
       await this.releaseAfterAntigravitySwitch(slot)
       if (epoch !== slot.credentialsEpoch) return
     }
-    // 独立文件 Token 账号会在不含 conversations 的探针目录内执行，不与活跃会话冲突；仅默认账号需检查忙碌状态。
-    if (!force && this.antigravityUsageBusy(slot)) {
-      this.deferAntigravityLimits(slot)
-      return
+    // Isolated probe accounts (added accounts and file-backed default accounts) run `agy usage --json`
+    // in a probe home without `conversations/`, avoiding races with active ACP sessions. Keyring-backed
+    // default accounts prefer in-process ACP `/usage` on agy 1.5.31+ while busy, or defer.
+    if (this.antigravityUsageBusy(slot)) {
+      if (antigravityLimitsRead(method) === 'none') return
+      if ((!force || !probePlan) && this.canReadAntigravityOverAcp(slot)) {
+        const liveLimits = await slot.runtime!.connection.readLiveLimits!([...slot.limits.values()])
+        if (liveLimits && liveLimits.length > 0) {
+          this.applyVendorUsage(slot, { limits: liveLimits, balances: [] }, Date.now())
+          return
+        }
+      }
+      if (!force) {
+        this.deferAntigravityLimits(slot)
+        return
+      }
     }
     let signInProbed = false
     if (ownHome) {
@@ -6814,8 +7377,26 @@ export class AgentManager {
     const env = ownHome ? withHome(baseEnv, ownHome, this.deps.platform) : baseEnv
     await mkdir(this.deps.reportsDir, { recursive: true })
     if (epoch !== slot.credentialsEpoch) return
-    // 在拉起 `agy usage --json` 前再次复核默认账号是否刚进入忙碌状态，防止等待预检期间发生并发冲突。
+    let isolatedTokenHome: string | null = ownHome
+    if (!ownHome && this.antigravityUsesIsolatedProbe(slot)) {
+      const tokenSummary = await readAgyTokenSummary(antigravityTokenFile(home, this.deps.platform))
+      if (epoch !== slot.credentialsEpoch) return
+      if (tokenSummary.usable) {
+        isolatedTokenHome = home
+      } else {
+        slot.agyUsesFileStorage = false
+      }
+    }
+    // Re-check busy status right before spawning `agy usage --json` (including if a default-account
+    // file token became unavailable above and fell back to the shared home).
     if (!force && this.antigravityUsageBusy(slot)) {
+      if (this.canReadAntigravityOverAcp(slot)) {
+        const liveLimits = await slot.runtime!.connection.readLiveLimits!([...slot.limits.values()])
+        if (liveLimits && liveLimits.length > 0) {
+          this.applyVendorUsage(slot, { limits: liveLimits, balances: [] }, Date.now())
+          return
+        }
+      }
       this.deferAntigravityLimits(slot)
       return
     }
@@ -6832,7 +7413,7 @@ export class AgentManager {
           platform: this.deps.platform,
           timeoutMs: 30_000,
           version,
-          isolatedTokenHome: ownHome,
+          isolatedTokenHome,
           ...(this.deps.runProgram ? { run: this.deps.runProgram } : {}),
         },
         now,
@@ -6851,18 +7432,37 @@ export class AgentManager {
       await this.releaseAfterAntigravitySwitch(slot)
       if (epoch !== slot.credentialsEpoch) return
     }
+    const beforeLimits = [...slot.limits.values()]
     // 拿到最新配额后先立即推送给前端，避免被后续的套餐探测或空闲进程重启阻塞展示。
-    this.applyVendorUsage(slot, usage, now)
+    this.applyVendorUsage(slot, usage, now, { skipOptionsRefresh: true })
+    const afterLimits = [...slot.limits.values()]
+    const quotaChanged = antigravityQuotaGroupsChanged(beforeLimits, afterLimits)
+    const quotaShrank = antigravityQuotaGroupsShrank(beforeLimits, afterLimits)
+    const catalogStale = force
+      ? this.isAntigravityCatalogStaleForLimits(slot)
+      : this.shouldAutoReprobeStaleAntigravityCatalog(slot)
     const shouldProbePlan =
       afterSync.accountSwitched ||
       (slot.agyPlanNeedsRefresh && !slot.account?.label) ||
-      (probePlan && !signInProbed)
+      (probePlan && !signInProbed) ||
+      quotaChanged ||
+      catalogStale
     if (shouldProbePlan) {
+      if (catalogStale) {
+        slot.agyStaleCatalogProbedSignature = antigravityQuotaSignature(afterLimits)
+      }
       const epochBeforeProbe = slot.agyStateEpoch
-      await this.probeAntigravityPlan(slot, {
+      const probed = await this.probeAntigravityPlan(slot, {
         restartIdle: probePlan && !afterSync.accountSwitched,
+        allowShrink: afterSync.accountSwitched || quotaShrank,
+        limitsSnapshot: afterLimits,
+        limitsAuthoritative: true,
       })
       if (epoch !== slot.credentialsEpoch) return
+      if (!probed && slot.runtime?.init.capabilities.authStatus && (quotaChanged || catalogStale)) {
+        if (afterSync.accountSwitched || quotaShrank) slot.agyOptionsAllowShrink = true
+        this.scheduleOptionsRefresh(slot)
+      }
       // 若同邮箱套餐升级导致 setAccount 清空了旧配额，立即把刚才读出的新配额还原回去。
       if (
         usage.limits.length > 0 &&
@@ -6870,7 +7470,7 @@ export class AgentManager {
         !throughGateway(slot) &&
         (slot.agyStateEpoch !== epochBeforeProbe || slot.limits.size === 0)
       ) {
-        this.applyVendorUsage(slot, usage, now)
+        this.applyVendorUsage(slot, usage, now, { skipOptionsRefresh: true })
       }
     }
   }
@@ -6886,7 +7486,9 @@ export class AgentManager {
     const log = (message: string): void =>
       this.deps.diagnostics.log('warn', `${slot.name}: ${message}`)
     try {
-      const read = await this.readInHiddenSession(slot, runtime, log, undefined)
+      const read = await this.readInHiddenSession(slot, runtime, log, undefined, {
+        retryDegradedAgy: true,
+      })
       if (epoch !== slot.credentialsEpoch) return null
       if (read) {
         this.signedIn(slot.id)
@@ -6983,12 +7585,28 @@ export class AgentManager {
   }
 
   /**
-   * Whether any Antigravity slot sharing `slot`'s home directory currently has busy sessions
-   * (running turns, pending approvals/prompts, or active background commands/subagents).
+   * Whether `slot` executes `agy usage --json` inside an isolated probe home
+   * (`<home>/.kettu-usage-probe`, without `conversations/`), avoiding upstream
+   * `antigravity-cli#1884` races with active ACP sessions.
+   */
+  private antigravityUsesIsolatedProbe(slot: Slot): boolean {
+    if (slot.def.id !== 'antigravity') return false
+    if (this.ownHome(slot) !== null) return true
+    if (!slot.agyUsesFileStorage) return false
+    const detection = slot.h.detection
+    const version =
+      slot.init?.version ??
+      this.programVersion(slot.h, detection?.state === 'available' ? detection.spec : null)
+    return version === null || supportsAgyIsolation(version)
+  }
+
+  /**
+   * Whether any Antigravity slot sharing `slot`'s home directory currently has active ACP
+   * conversation or turn activity that could race with `agy` CLI startup recovery.
    */
   private antigravityBusy(slot: Slot): boolean {
     if (slot.def.id !== 'antigravity') return false
-    const busyCount = this.hooks.busySessions
+    const busyCount = this.hooks.activeTurnSessions ?? this.hooks.busySessions
     if (!busyCount) return false
     if (busyCount(slot.id) > 0) return true
     const targetHome = pathKey(this.antigravityHome(slot).home, this.deps.platform)
@@ -7001,19 +7619,20 @@ export class AgentManager {
   }
 
   /**
-   * 判断当前槽位读取 `agy usage --json` 是否需要因活跃会话而延后：
-   * - 独立文件 Token 账号运行在不含 conversations 的专用探针目录内，不会触发上游 #1884，但自身高并发（>=3 个忙碌会话）时同样延后以避免子进程争抢 CPU/IO；
-   * - 默认账号走系统钥匙串，仍共用用户主目录，因此活跃会话运行期间延后并在空闲时立刻补刷。
+   * Whether reading `agy usage --json` for `slot` must defer due to active sessions:
+   * - Isolated probe accounts (added `antigravity~*` accounts and file-backed default accounts)
+   *   run inside `<home>/.kettu-usage-probe` without `conversations/`, so they never trigger
+   *   upstream `antigravity-cli#1884` and never defer for busy sessions (per-slot `limitsRun`,
+   *   `limitsMs` cooldown, and `afterOpenings()` prevent overlap).
+   * - Keyring-backed default accounts share the user's home directory, so they defer while
+   *   active ACP turns/activity are running on that home.
    */
   private antigravityUsageBusy(slot: Slot): boolean {
     if (slot.def.id !== 'antigravity') return false
     if (slot.id === 'antigravity' && this.deps.readAntigravityLimits) {
       return slot.agyPlanNeedsRefresh && this.antigravityBusy(slot)
     }
-    if (this.ownHome(slot)) {
-      const busyOf = this.hooks.busySessions ?? this.hooks.liveSessions
-      return busyOf(slot.id) >= 3
-    }
+    if (this.antigravityUsesIsolatedProbe(slot)) return false
     return this.antigravityBusy(slot)
   }
 
@@ -7035,21 +7654,63 @@ export class AgentManager {
     return antigravityLimitsRead(slot.signInMethod) === 'read'
   }
 
+  /**
+   * Whether `slot` can read refreshed plan limits in-process via `agy acp` 1.5.31+'s `/usage`
+   * slash command on an already-running session child without spawning a second `agy` process.
+   */
+  private canReadAntigravityOverAcp(slot: Slot): boolean {
+    if (slot.def.id !== 'antigravity') return false
+    const runtime = slot.runtime
+    if (!runtime || runtime.connection.isClosed || !runtime.connection.readLiveLimits) return false
+    if (this.hooks.liveSessions(slot.id) <= 0) return false
+    const version =
+      runtime.init.version ??
+      slot.init?.version ??
+      this.programVersion(
+        slot.h,
+        slot.h.detection?.state === 'available' ? slot.h.detection.spec : null,
+      )
+    return versionAtLeast(version, ANTIGRAVITY_ACP_USAGE_VERSION)
+  }
+
+  /** Whether reading Antigravity limits right now must be deferred due to busy sessions. */
+  private shouldDeferAntigravityUsage(slot: Slot): boolean {
+    return this.antigravityUsageBusy(slot) && !this.canReadAntigravityOverAcp(slot)
+  }
+
+  private clearAntigravityLimitsDeferred(slot: Slot): void {
+    slot.limitsDeferred = false
+    slot.limitsDeferredLoggedAt = 0
+  }
+
   private deferAntigravityLimits(slot: Slot): void {
-    if (slot.limitsDeferred) return
-    slot.limitsDeferred = true
-    this.deps.diagnostics.event(slot.id, 'limits read deferred', 'busy sessions')
+    slot.agyWasBusy = true
+    const now = Date.now()
+    if (!slot.limitsDeferred) {
+      slot.limitsDeferred = true
+      slot.limitsDeferredLoggedAt = now
+      this.deps.diagnostics.event(slot.id, 'limits read deferred', 'busy sessions')
+      return
+    }
+    if (now - slot.limitsDeferredLoggedAt >= DEFERRED_LIMITS_LOG_INTERVAL_MS) {
+      slot.limitsDeferredLoggedAt = now
+      const detail =
+        slot.limitsReadAt > 0
+          ? `busy sessions (last read ${Math.max(0, Math.round((now - slot.limitsReadAt) / 60_000))}m ago)`
+          : 'busy sessions'
+      this.deps.diagnostics.event(slot.id, 'limits read still deferred', detail)
+    }
   }
 
   /**
    * 在微任务中补刷 Antigravity 配额，确保连续 turn 切换稳定后再触发：
    * - `triggerFresh = false`：仅补刷之前因忙碌被延后的读取；
-   * - `triggerFresh = true`（会话活动状态变化时）：账号进入空闲瞬间，若已有窗口过期或距上次读取已满冷却期，也主动跟进刷新。
+   * - `triggerFresh = true`（会话活动状态变化时）：账号进入空闲瞬间，若此前被延后、刚从忙碌转空闲，或已有窗口过期/超冷却，立即跟进刷新。
    */
-  private scheduleDeferredLimitsFlush(slot: Slot, triggerFresh = false): void {
+  private scheduleDeferredLimitsFlush(slot: Slot, triggerFresh = false, becameIdle = false): void {
     if (this.stopped || slot.def.id !== 'antigravity') return
     const targetHome = pathKey(this.antigravityHome(slot).home, this.deps.platform)
-    let hasCandidate = triggerFresh
+    let hasCandidate = triggerFresh || becameIdle
     if (!hasCandidate) {
       for (const peer of this.slots.values()) {
         if (peer.def.id !== 'antigravity' || !peer.limitsDeferred) continue
@@ -7062,20 +7723,21 @@ export class AgentManager {
     if (!hasCandidate) return
     const existing = this.deferredLimitsHomes.get(targetHome)
     if (existing !== undefined) {
-      if (triggerFresh && !existing) this.deferredLimitsHomes.set(targetHome, true)
+      if (triggerFresh) existing.triggerFresh = true
+      if (becameIdle) existing.becameIdle = true
       return
     }
-    this.deferredLimitsHomes.set(targetHome, triggerFresh)
+    this.deferredLimitsHomes.set(targetHome, { triggerFresh, becameIdle })
     queueMicrotask(() => {
-      const shouldTriggerFresh = this.deferredLimitsHomes.get(targetHome) === true
+      const pending = this.deferredLimitsHomes.get(targetHome)
       this.deferredLimitsHomes.delete(targetHome)
-      if (this.stopped) return
+      if (this.stopped || !pending) return
       const now = Date.now()
       for (const peer of this.slots.values()) {
         if (peer.def.id !== 'antigravity') continue
         if (pathKey(this.antigravityHome(peer).home, this.deps.platform) !== targetHome) continue
         if (this.isDisabled(peer.id) || peer.limitsRun || peer.stopAfterSwitchPromise) continue
-        if (this.antigravityUsageBusy(peer)) continue
+        if (this.shouldDeferAntigravityUsage(peer)) continue
         const expired = this.hasExpiredLimits(peer, now)
         if (
           throughGateway(peer) ||
@@ -7083,23 +7745,30 @@ export class AgentManager {
           peer.signIn === 'required' ||
           this.isLimitsInBackoff(peer, now, expired)
         ) {
-          peer.limitsDeferred = false
+          this.clearAntigravityLimitsDeferred(peer)
           continue
         }
-        const expiredCooldownMs = Math.min(this.timings.limitsMs, 15_000)
+        const shortDebounceMs = Math.min(this.timings.limitsMs, EXPIRED_LIMITS_DEBOUNCE_MS)
+        const skipCooldown =
+          peer.limitsDeferred ||
+          (pending.becameIdle &&
+            this.canReadAntigravityInBackground(peer) &&
+            now - peer.limitsReadAt >= shortDebounceMs)
         const freshDue =
-          shouldTriggerFresh &&
+          pending.triggerFresh &&
           this.canReadAntigravityInBackground(peer) &&
-          ((expired && now - peer.limitsReadAt >= expiredCooldownMs) ||
+          ((expired && now - peer.limitsReadAt >= shortDebounceMs) ||
             now - peer.limitsReadAt >= this.timings.limitsMs)
-        if (!peer.limitsDeferred && !freshDue) continue
-        this.refreshLimits(peer.id).catch((error: unknown) => {
-          const message = (error as Error).message
-          this.deps.diagnostics.log(
-            'warn',
-            `${peer.name}: the deferred plan limits read failed: ${message}`,
-          )
-        })
+        if (!skipCooldown && !freshDue) continue
+        this.refreshLimits(peer.id, skipCooldown ? { skipCooldown: true } : undefined).catch(
+          (error: unknown) => {
+            const message = (error as Error).message
+            this.deps.diagnostics.log(
+              'warn',
+              `${peer.name}: the deferred plan limits read failed: ${message}`,
+            )
+          },
+        )
       }
     })
   }
@@ -7128,13 +7797,44 @@ export class AgentManager {
   }
 
   /**
+   * Returns true when Antigravity's cached model catalog has at most one model (e.g. a pre-upgrade
+   * or degraded Hydrogen-only snapshot) while its observed quota groups already prove multi-model access.
+   */
+  private isAntigravityCatalogStaleForLimits(slot: Slot): boolean {
+    if (slot.def.id !== 'antigravity') return false
+    const cachedConfig = this.hooks.optionsMeta?.(slot.id)?.config
+    if (!cachedConfig) return false
+    const limits = [...slot.limits.values()]
+    return (
+      antigravityLimitsExpectMultipleModels(limits) &&
+      validAgyModelChoices(cachedConfig).length <= 1
+    )
+  }
+
+  /**
+   * Returns true when an automatic (non-forced) refresh should re-probe a stale Antigravity model
+   * catalog, throttled to once per observed quota signature to avoid retry loops on persistent flakes.
+   */
+  private shouldAutoReprobeStaleAntigravityCatalog(slot: Slot): boolean {
+    if (!this.isAntigravityCatalogStaleForLimits(slot)) return false
+    const signature = antigravityQuotaSignature([...slot.limits.values()])
+    return slot.agyStaleCatalogProbedSignature !== signature
+  }
+
+  /**
    * Opens a short-lived hidden ACP session to refresh Google Antigravity's plan tier (`label` /
-   * `tier`) and sync the email observed in `agy`'s log. Never interrupts live sessions and never
+   * `tier`), available model catalog, and observed email. Never interrupts live sessions (restarts
+   * only an idle runtime with zero live sessions, and defers while active turns run) and never
    * throws so callers keep any email and limits already read.
    */
   private async probeAntigravityPlan(
     slot: Slot,
-    options?: { restartIdle?: boolean },
+    options?: {
+      restartIdle?: boolean
+      allowShrink?: boolean
+      limitsSnapshot?: readonly PlanLimit[]
+      limitsAuthoritative?: boolean
+    },
   ): Promise<boolean> {
     if (slot.def.id !== 'antigravity' || this.isDisabled(slot.id)) return false
     if (slot.runtime?.init.capabilities.authStatus) return false
@@ -7144,17 +7844,26 @@ export class AgentManager {
     if (!slot.runtime && (slot.h.detection?.state !== 'available' || !slot.h.detection.spec)) {
       return false
     }
-    if (this.hooks.liveSessions(slot.id) > 0 || this.antigravityBusy(slot)) return false
     const ownHome = this.ownHome(slot)
     if (ownHome && !slot.agyTokenPresent) return false
     if (antigravityLimitsRead(slot.signInMethod) === 'none') return false
+    if (this.antigravityBusy(slot)) {
+      slot.agyOptionsRefreshPending = true
+      if (options?.allowShrink) slot.agyOptionsAllowShrink = true
+      return false
+    }
     if (slot.runtime && !slot.runtime.connection.unpromptedSessions) return false
-    if (options?.restartIdle && slot.runtime) {
+    const wasRunning = Boolean(slot.runtime)
+    if (options?.restartIdle && slot.runtime && this.hooks.liveSessions(slot.id) === 0) {
       // A long-lived idle `agy acp` process keeps pre-upgrade tier metadata cached; restart it
-      // while idle so the hidden probe reads the current tier without disturbing live sessions.
+      // only when no live sessions are attached so existing sessions are never interrupted.
       await this.stopProcess(slot)
       if (epoch !== slot.credentialsEpoch) return false
-      if (this.hooks.liveSessions(slot.id) > 0 || this.antigravityBusy(slot)) return false
+      if (this.antigravityBusy(slot)) {
+        slot.agyOptionsRefreshPending = true
+        if (options?.allowShrink) slot.agyOptionsAllowShrink = true
+        return false
+      }
     }
     slot.agyPlanNeedsRefresh = false
     const log = (message: string): void =>
@@ -7165,7 +7874,12 @@ export class AgentManager {
     try {
       const runtime = await this.ensureReady(slot.id)
       if (epoch !== slot.credentialsEpoch || !runtime.connection.unpromptedSessions) return false
-      const read = await this.readInHiddenSession(slot, runtime, log, undefined)
+      const read = await this.readInHiddenSession(slot, runtime, log, undefined, {
+        allowAgyShrink: options?.allowShrink === true,
+        retryDegradedAgy: true,
+        limitsSnapshot: options?.limitsSnapshot,
+        limitsAuthoritative: options?.limitsAuthoritative === true,
+      })
       if (epoch !== slot.credentialsEpoch || read === null) return false
       await this.syncAntigravityIdentity(slot)
       return epoch === slot.credentialsEpoch
@@ -7187,6 +7901,15 @@ export class AgentManager {
       }
       log(`could not refresh its plan tier: ${agentError(error).message}`)
       return false
+    } finally {
+      if (
+        !wasRunning &&
+        slot.runtime &&
+        this.hooks.liveSessions(slot.id) === 0 &&
+        !slot.idleTimer
+      ) {
+        this.sessionsChanged(slot.id)
+      }
     }
   }
 
@@ -7265,6 +7988,7 @@ export class AgentManager {
           slot.answeredSignIn = null
           slot.signInAnswered = false
           slot.agyPlanNeedsRefresh = true
+          slot.agyStaleCatalogProbedSignature = null
           method = this.decideSignIn(slot)
           changed = true
         } else if (slot.account) {
@@ -7286,48 +8010,53 @@ export class AgentManager {
           changed = true
         }
       }
-    } else if (!slot.runtime?.init.capabilities.authStatus) {
+    } else {
       // Default Antigravity agent: read-only local log/file lookup so external `agy` switches
-      // refresh cached identity without triggering OS keychain prompts or overriding live
-      // `auth/status` identity.
+      // refresh cached identity (and detect file-backed token storage) without triggering OS
+      // keychain prompts or overriding live `auth/status` identity.
       const observed = await readDefaultAgyObservedIdentity(home, this.deps.platform).catch(() => ({
         email: null,
         usesFileStorage: null,
         sourceKey: null,
+        tokenUsable: false,
       }))
       if (slot.agyStateEpoch !== epoch) return { method: slot.signInMethod, accountSwitched: false }
-      const stalePreLogout =
-        observed.sourceKey !== null && observed.sourceKey === slot.agyClearedIdentityKey
-      if (!stalePreLogout && observed.email) {
-        slot.agyClearedIdentityKey = null
-        slot.agyIdentityKey = observed.sourceKey
-        if (slot.agyEmail !== observed.email) {
-          slot.agyEmail = observed.email
-          changed = true
-        }
-        const isApiKey = slot.account?.kind === 'api_key' || method === 'gemini-api-key'
-        if (slot.signIn !== 'required' && !isApiKey) {
-          const switched = Boolean(beforeEmail && beforeEmail !== observed.email)
-          if (switched) {
-            accountSwitched = true
-            slot.account = { kind: 'account', label: '', email: observed.email }
-            slot.limits.clear()
-            slot.limitsReadAt = 0
-            this.clearLimitsError(slot)
-            this.resetLimitsBackoff(slot)
-            slot.answeredSignIn = null
-            slot.signInAnswered = false
-            slot.agyPlanNeedsRefresh = true
-            method = this.decideSignIn(slot)
+      slot.agyUsesFileStorage = observed.usesFileStorage === true && observed.tokenUsable === true
+      if (!slot.runtime?.init.capabilities.authStatus) {
+        const stalePreLogout =
+          observed.sourceKey !== null && observed.sourceKey === slot.agyClearedIdentityKey
+        if (!stalePreLogout && observed.email) {
+          slot.agyClearedIdentityKey = null
+          slot.agyIdentityKey = observed.sourceKey
+          if (slot.agyEmail !== observed.email) {
+            slot.agyEmail = observed.email
             changed = true
-          } else if (slot.account?.kind === 'account') {
-            if (slot.account.email !== observed.email) {
-              slot.account = { ...slot.account, email: observed.email }
+          }
+          const isApiKey = slot.account?.kind === 'api_key' || method === 'gemini-api-key'
+          if (slot.signIn !== 'required' && !isApiKey) {
+            const switched = Boolean(beforeEmail && beforeEmail !== observed.email)
+            if (switched) {
+              accountSwitched = true
+              slot.account = { kind: 'account', label: '', email: observed.email }
+              slot.limits.clear()
+              slot.limitsReadAt = 0
+              this.clearLimitsError(slot)
+              this.resetLimitsBackoff(slot)
+              slot.answeredSignIn = null
+              slot.signInAnswered = false
+              slot.agyPlanNeedsRefresh = true
+              slot.agyStaleCatalogProbedSignature = null
+              method = this.decideSignIn(slot)
+              changed = true
+            } else if (slot.account?.kind === 'account') {
+              if (slot.account.email !== observed.email) {
+                slot.account = { ...slot.account, email: observed.email }
+                changed = true
+              }
+            } else if (!slot.account && slot.signIn === 'signed-in') {
+              slot.account = { kind: 'account', label: '', email: observed.email }
               changed = true
             }
-          } else if (!slot.account && slot.signIn === 'signed-in') {
-            slot.account = { kind: 'account', label: '', email: observed.email }
-            changed = true
           }
         }
       }
@@ -7745,7 +8474,9 @@ export class AgentManager {
     slot.account = null
     slot.grokIdentityCache = null
     slot.limits.clear()
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
+    slot.agyOptionsAllowShrink = false
+    slot.agyStaleCatalogProbedSignature = null
     slot.balances = []
     slot.resets = null
     slot.resetsError = null
@@ -7755,8 +8486,15 @@ export class AgentManager {
     }
   }
 
-  private applyVendorUsage(slot: Slot, usage: VendorUsage, now: number): void {
+  private applyVendorUsage(
+    slot: Slot,
+    usage: VendorUsage,
+    now: number,
+    options?: { skipOptionsRefresh?: boolean },
+  ): void {
     const wasRequired = slot.signIn === 'required'
+    const beforeAccount = slot.account
+    const beforeLimits = [...slot.limits.values()]
     // Keep previously valid balances when a read returns empty limits and empty balances.
     if (usage.balances.length > 0 || usage.limits.length > 0) {
       slot.balances = usage.balances
@@ -7775,11 +8513,15 @@ export class AgentManager {
     } else if (slot.account?.kind === 'none') {
       slot.account = null
     }
+    if (slot.def.id === 'antigravity' && !gateway && !slot.account && slot.agyEmail) {
+      slot.account = { kind: 'account', label: '', email: slot.agyEmail }
+    }
     // 成功读到厂商配额即证明当前凭据有效，需同步翻转登录态避免卡在「需要登录」。
     slot.signIn = 'signed-in'
     slot.credentialExpired = false
     slot.accountRefused = false
     slot.limitsReadAt = now
+    this.clearAntigravityLimitsDeferred(slot)
     this.clearLimitsError(slot)
     const dropLimits = gateway || (usage.account?.kind === 'api_key' && usage.limits.length === 0)
     slot.limits = new Map(
@@ -7789,6 +8531,32 @@ export class AgentManager {
     )
     this.emit(slot)
     if (wasRequired) this.hooks.signedIn(slot.id)
+    if (!options?.skipOptionsRefresh) {
+      const modelsChangedByAccount = accountModelsMayHaveChanged(slot, beforeAccount, slot.account)
+      if (slot.def.id === 'antigravity') {
+        const afterLimits = [...slot.limits.values()]
+        const quotaChanged = antigravityQuotaGroupsChanged(beforeLimits, afterLimits)
+        const quotaShrank = antigravityQuotaGroupsShrank(beforeLimits, afterLimits)
+        const catalogStale = this.shouldAutoReprobeStaleAntigravityCatalog(slot)
+        if (modelsChangedByAccount || quotaChanged || catalogStale) {
+          if (catalogStale) {
+            slot.agyStaleCatalogProbedSignature = antigravityQuotaSignature(afterLimits)
+          }
+          if (quotaShrank) slot.agyOptionsAllowShrink = true
+          if (slot.runtime || slot.starting) {
+            this.scheduleOptionsRefresh(slot)
+          } else if (quotaChanged || catalogStale) {
+            void this.probeAntigravityPlan(slot, {
+              allowShrink: quotaShrank,
+              limitsSnapshot: afterLimits,
+              limitsAuthoritative: true,
+            })
+          }
+        }
+      } else if (modelsChangedByAccount) {
+        this.scheduleOptionsRefresh(slot)
+      }
+    }
   }
 
   /**
@@ -7810,8 +8578,12 @@ export class AgentManager {
         runtime,
         async () => {
           const setup = await runtime.connection.newSession(dir, { hidden: 'limits' })
+          const degradedAgy =
+            slot.def.id === 'antigravity' &&
+            (hasEmptyAgyModelTable(setup.config, { requireModelOption: true }) ||
+              runtime.connection.isAgySessionPoisoned?.(setup.sessionId) === true)
           // Only while none are known: the empty folder's defaults never replace a session's.
-          if (!this.hooks.optionsKnown(slot.id)) {
+          if (!this.hooks.optionsKnown(slot.id) && !degradedAgy) {
             this.hooks.optionsSeen(slot.id, setup.config, dir, setup.modelLevels, setup.modelSpeeds)
           }
           return setup.sessionId
@@ -7846,6 +8618,18 @@ export class AgentManager {
     return agentError(error)
   }
 
+  private flushPendingAntigravityOptions(slot: Slot): void {
+    if (this.stopped || slot.def.id !== 'antigravity') return
+    const targetHome = pathKey(this.antigravityHome(slot).home, this.deps.platform)
+    for (const candidate of this.slots.values()) {
+      if (candidate.def.id !== 'antigravity' || !candidate.agyOptionsRefreshPending) continue
+      if (pathKey(this.antigravityHome(candidate).home, this.deps.platform) !== targetHome) continue
+      if (this.antigravityBusy(candidate)) continue
+      candidate.agyOptionsRefreshPending = false
+      this.scheduleOptionsRefresh(candidate)
+    }
+  }
+
   /**
    * Schedules a background options re-read after a meaningful account or subscription-plan change
    * on a signed-in running agent. Coalesces concurrent requests so an in-flight read runs one
@@ -7854,6 +8638,10 @@ export class AgentManager {
   private scheduleOptionsRefresh(slot: Slot): void {
     if (this.stopped || !this.has(slot.id) || this.isDisabled(slot.id)) return
     if (slot.signIn === 'required') return
+    if (slot.def.id === 'antigravity' && this.antigravityBusy(slot)) {
+      slot.agyOptionsRefreshPending = true
+      return
+    }
     if (!slot.runtime) {
       if (slot.starting) slot.optionsRefreshPending = true
       return
@@ -7912,12 +8700,21 @@ export class AgentManager {
     // A limits report running meanwhile reads them too.
     await slot.limitsRun?.catch(() => {})
     if (slot.signIn === 'required') return null
+    if (slot.def.id === 'antigravity' && this.antigravityBusy(slot)) {
+      // Spawning a temporary hidden `agy acp` process in the shared `appDataDir` while active
+      // turns or subagents are running triggers startup SQLite recovery on
+      // `conversation_summaries.db`. Defer until the Antigravity home becomes idle.
+      slot.agyOptionsRefreshPending = true
+      return null
+    }
     const prevState = slot.state
     const prevDetail = slot.detail
     const prevFailures = [...slot.failures]
+    const wasRunning = Boolean(slot.runtime)
     let openCodeCheck: OpenCodeConfigCheck | null = null
     let codexCheck: CodexConfigCheck | null = null
     let claudeCheck: ClaudeConfigCheck | null = null
+    let genericCheck: GenericOptionsCheck | null = null
     let shouldStart = start
     let autoStartedForConfig = false
     try {
@@ -7955,6 +8752,12 @@ export class AgentManager {
             autoStartedForConfig = !start
           }
         }
+      } else if (this.usesGenericOptionsFreshness(slot)) {
+        genericCheck = await this.inspectGenericOptions(slot)
+        if (genericCheck.stale && !slot.runtime && (await this.canStartOpenCodeForRefresh(slot))) {
+          shouldStart = true
+          autoStartedForConfig = !start
+        }
       }
       if (slot.def.id === 'cursor') {
         if (this.hooks.optionsKnown(agentId)) return null
@@ -7973,21 +8776,55 @@ export class AgentManager {
         if (!start && this.hooks.optionsKnown(agentId) && !stale) return null
         return await this.readHermesConfigModels(slot, log)
       }
+      if (slot.def.id === 'zcode') {
+        if (slot.h.detection === null) await this.detectAll()
+        if ((slot.signIn as string) === 'required') return null
+        const hasSpec = slot.h.detection?.state === 'available' && Boolean(slot.h.detection.spec)
+        if (!hasSpec && !slot.runtime) return null
+        const check = await this.inspectZCodeConfig(slot)
+        if (!start && this.hooks.optionsKnown(agentId) && !check.stale) return null
+        return await this.readZCodeConfigOptions(slot)
+      }
       const runtime = shouldStart ? await this.ensureReady(agentId) : this.runtime(agentId)
-      if (!runtime?.connection.unpromptedSessions) return null
-      const config = await this.readInHiddenSession(slot, runtime, log, folder)
+      if (!runtime?.connection.unpromptedSessions) {
+        if (runtime && genericCheck) {
+          slot.genericOptionsUnsupportedFingerprint = genericCheck.fingerprint
+        }
+        return null
+      }
+      const config = await this.readInHiddenSession(slot, runtime, log, folder, {
+        retryDegradedAgy: slot.def.id === 'antigravity',
+      })
       if (slot.def.id === 'opencode' && config && config.length > 0) {
         this.recordOpenCodeOptionsObserved(slot, folder, openCodeCheck)
       } else if (slot.def.id === 'codex' && config && config.length > 0) {
         this.recordCodexOptionsObserved(slot, codexCheck)
       } else if (slot.def.id === 'claude-code' && config && config.length > 0) {
         this.recordClaudeOptionsObserved(slot, folder, claudeCheck)
+      } else if (this.usesGenericOptionsFreshness(slot)) {
+        if (config && config.length > 0) {
+          const healthyModels =
+            hasModelOption(config) &&
+            !(
+              slot.def.id === 'antigravity' &&
+              antigravityLimitsExpectMultipleModels([...slot.limits.values()]) &&
+              validAgyModelChoices(config).length <= 1
+            )
+          await this.recordGenericOptionsObserved(slot, genericCheck, healthyModels)
+        } else if (genericCheck?.stale) {
+          slot.genericOptionsProbedAt = Date.now()
+          slot.genericOptionsProbedFingerprint = genericCheck.fingerprint
+        }
       }
       return config
     } catch (error) {
       if (error instanceof AgentRequestError && error.kind === 'auth_required') {
         this.authRequired(agentId)
         return null
+      }
+      if (genericCheck?.stale) {
+        slot.genericOptionsProbedAt = Date.now()
+        slot.genericOptionsProbedFingerprint = genericCheck.fingerprint
       }
       // A background config-change refresh (e.g. mid-edit invalid JSON) must not wedge the slot
       // in `failed` and block subsequent refreshes once the user saves valid config.
@@ -8004,6 +8841,15 @@ export class AgentManager {
       }
       log(`could not read its options: ${agentError(error).message}`)
       return null
+    } finally {
+      if (
+        autoStartedForConfig &&
+        !wasRunning &&
+        slot.runtime &&
+        this.hooks.liveSessions(agentId) === 0
+      ) {
+        this.sessionsChanged(agentId)
+      }
     }
   }
 
@@ -8055,9 +8901,28 @@ export class AgentManager {
       await this.readHermesConfigModels(slot, log)
       return
     }
+    if (slot.def.id === 'zcode') {
+      if (slot.h.detection === null) await this.detectAll()
+      await this.afterOpenings(slot)
+      await slot.limitsRun?.catch(() => {})
+      await slot.optionsRun?.catch(() => {})
+      if (slot.signIn === 'required') return
+      const check = await this.inspectZCodeConfig(slot)
+      if (this.hooks.optionsKnown(agentId) && !check.stale) return
+      const hasSpec = slot.h.detection?.state === 'available' && Boolean(slot.h.detection.spec)
+      if (!hasSpec && !slot.runtime) {
+        await this.ensureReady(agentId)
+        if ((slot.signIn as string) === 'required') return
+        const afterReady = await this.inspectZCodeConfig(slot)
+        if (this.hooks.optionsKnown(agentId) && !afterReady.stale) return
+      }
+      await this.readZCodeConfigOptions(slot)
+      return
+    }
     let openCodeCheck: OpenCodeConfigCheck | null = null
     let codexCheck: CodexConfigCheck | null = null
     let claudeCheck: ClaudeConfigCheck | null = null
+    let genericCheck: GenericOptionsCheck | null = null
     if (slot.def.id === 'opencode') {
       openCodeCheck = await this.inspectOpenCodeConfig(slot, undefined)
       if (openCodeCheck.stale) {
@@ -8073,6 +8938,8 @@ export class AgentManager {
       if (claudeCheck.stale) {
         await this.reconcileClaudeRuntime(slot, claudeCheck)
       }
+    } else if (this.usesGenericOptionsFreshness(slot)) {
+      genericCheck = await this.inspectGenericOptions(slot)
     }
     const runtime = await this.ensureReady(agentId)
     await this.afterOpenings(slot)
@@ -8083,24 +8950,47 @@ export class AgentManager {
       this.hooks.optionsKnown(agentId) &&
       !openCodeCheck?.stale &&
       !codexCheck?.stale &&
-      !claudeCheck?.stale
+      !claudeCheck?.stale &&
+      !genericCheck?.stale
     ) {
       return
     }
-    if (slot.signIn === 'required' || !runtime.connection.unpromptedSessions) return
+    if (slot.signIn === 'required') return
+    if (
+      slot.def.id === 'antigravity' &&
+      this.antigravityBusy(slot) &&
+      this.hooks.optionsKnown(agentId)
+    ) {
+      slot.agyOptionsRefreshPending = true
+      return
+    }
+    if (!runtime.connection.unpromptedSessions) {
+      if (genericCheck) slot.genericOptionsUnsupportedFingerprint = genericCheck.fingerprint
+      return
+    }
     const log = (message: string): void =>
       this.deps.diagnostics.log('warn', `${slot.name}: ${message}`)
     let read: ConfigOption[] | null
     try {
-      read = await this.readInHiddenSession(slot, runtime, log, undefined)
+      read = await this.readInHiddenSession(slot, runtime, log, undefined, {
+        retryDegradedAgy: slot.def.id === 'antigravity',
+      })
     } catch (error) {
       if (error instanceof AgentRequestError && error.kind === 'auth_required') {
         this.authRequired(agentId)
         return
       }
+      if (genericCheck?.stale) {
+        slot.genericOptionsProbedAt = Date.now()
+        slot.genericOptionsProbedFingerprint = genericCheck.fingerprint
+      }
       throw agentError(error)
     }
     if (!read) {
+      if (genericCheck?.stale) {
+        slot.genericOptionsProbedAt = Date.now()
+        slot.genericOptionsProbedFingerprint = genericCheck.fingerprint
+      }
       throw new HostError(
         'agent_unavailable',
         t('agent.noOptions', {
@@ -8115,6 +9005,20 @@ export class AgentManager {
       this.recordCodexOptionsObserved(slot, codexCheck)
     } else if (slot.def.id === 'claude-code' && read.length > 0) {
       this.recordClaudeOptionsObserved(slot, undefined, claudeCheck)
+    } else if (this.usesGenericOptionsFreshness(slot)) {
+      if (read.length > 0) {
+        const healthyModels =
+          hasModelOption(read) &&
+          !(
+            slot.def.id === 'antigravity' &&
+            antigravityLimitsExpectMultipleModels([...slot.limits.values()]) &&
+            validAgyModelChoices(read).length <= 1
+          )
+        await this.recordGenericOptionsObserved(slot, genericCheck, healthyModels)
+      } else if (genericCheck?.stale) {
+        slot.genericOptionsProbedAt = Date.now()
+        slot.genericOptionsProbedFingerprint = genericCheck.fingerprint
+      }
     }
   }
 
@@ -8127,67 +9031,350 @@ export class AgentManager {
     runtime: AgentRuntime,
     log: (message: string) => void,
     folder: string | undefined,
+    options?: {
+      allowAgyShrink?: boolean
+      retryDegradedAgy?: boolean
+      limitsSnapshot?: readonly PlanLimit[]
+      limitsAuthoritative?: boolean
+    },
   ): Promise<ConfigOption[] | null> {
     const agentId = slot.id
+    const isAgy = slot.def.id === 'antigravity'
     const remove = (sessionId: string): Promise<void> =>
       runtime.connection.removeHidden(sessionId, (message) =>
         log(`could not remove the session its options were read in: ${message}`),
       )
     const dir = folder ?? this.deps.reportsDir
     if (!folder) await mkdir(dir, { recursive: true })
-    const opening = runtime.connection.newSession(dir, { hidden: 'options' })
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const setup = await Promise.race([
-      opening,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), this.timings.optionsMs)
-      }),
-    ]).finally(() => {
-      if (timer) clearTimeout(timer)
-    })
-    if (!setup) {
-      log(`gave no options within ${this.timings.optionsMs / 1000} s`)
-      // A late answer still opened a session, which goes like any other.
-      void opening.then(
-        (late) => remove(late.sessionId),
-        () => {},
-      )
-      return null
-    }
+
+    const limitsBefore = options?.limitsSnapshot ?? [...slot.limits.values()]
+    const limitsAuthoritative = options?.limitsAuthoritative === true
+    const cachedConfig = isAgy ? (this.hooks.optionsMeta?.(agentId)?.config ?? []) : []
+    const beforePlan =
+      isAgy && slot.account?.kind === 'account'
+        ? { label: slot.account.label, tier: slot.account.tier ?? null }
+        : null
+    const beforeEmail =
+      isAgy && slot.account?.kind === 'account'
+        ? (slot.account.email ?? slot.agyEmail)
+        : slot.agyEmail
+    const epochBefore = slot.agyStateEpoch
+    const maxAttempts =
+      isAgy && options?.retryDegradedAgy === true && runtime.init.capabilities.closeSession ? 2 : 1
+
+    if (isAgy) slot.agyProbingOptions = true
     try {
-      if (this.connectionEpochs.get(runtime.connection) === slot.credentialsEpoch) {
-        if (setup.config.length > 0) {
-          this.hooks.optionsSeen(agentId, setup.config, dir, setup.modelLevels, setup.modelSpeeds)
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const opening = runtime.connection.newSession(dir, { hidden: 'options' })
+        let timer: ReturnType<typeof setTimeout> | null = null
+        const setup = await Promise.race([
+          opening,
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), this.timings.optionsMs)
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer)
+        })
+        if (!setup) {
+          log(`gave no options within ${this.timings.optionsMs / 1000} s`)
+          // A late answer still opened a session, which goes like any other.
+          void opening.then(
+            (late) => remove(late.sessionId),
+            () => {},
+          )
+          return null
         }
-        this.signedIn(agentId)
+
+        const emptyAgyConfig =
+          isAgy &&
+          (hasEmptyAgyModelTable(setup.config, { requireModelOption: true }) ||
+            runtime.connection.isAgySessionPoisoned?.(setup.sessionId) === true)
+        const afterPlan =
+          isAgy && slot.account?.kind === 'account'
+            ? { label: slot.account.label, tier: slot.account.tier ?? null }
+            : null
+        const planTierChanged =
+          isAgy &&
+          beforePlan !== null &&
+          afterPlan !== null &&
+          beforePlan.label !== '' &&
+          afterPlan.label !== '' &&
+          (beforePlan.label !== afterPlan.label || beforePlan.tier !== afterPlan.tier)
+        const effectiveLimits =
+          slot.limits.size > 0
+            ? [...slot.limits.values()]
+            : limitsAuthoritative || !planTierChanged
+              ? limitsBefore
+              : []
+        const limitsExpectMultiple =
+          isAgy &&
+          (limitsAuthoritative || !planTierChanged) &&
+          antigravityLimitsExpectMultipleModels(effectiveLimits)
+        const allowShrink =
+          isAgy &&
+          (options?.allowAgyShrink === true ||
+            slot.agyOptionsAllowShrink ||
+            (planTierChanged && !limitsExpectMultiple))
+        const contradictsLimits =
+          isAgy &&
+          !emptyAgyConfig &&
+          limitsExpectMultiple &&
+          validAgyModelChoices(setup.config).length <= 1
+        const suspiciousShrink =
+          isAgy &&
+          !emptyAgyConfig &&
+          !allowShrink &&
+          isSuspiciousAgyModelShrink(cachedConfig, setup.config)
+        const willRetry =
+          (emptyAgyConfig || contradictsLimits || suspiciousShrink) &&
+          attempt + 1 < maxAttempts &&
+          !this.stopped &&
+          !runtime.connection.isClosed &&
+          !this.antigravityBusy(slot)
+
+        try {
+          if (willRetry) {
+            log(
+              emptyAgyConfig
+                ? 'hidden session returned an empty or missing model table; retrying once'
+                : 'hidden session returned a degraded single-model list; retrying once',
+            )
+          } else if (emptyAgyConfig) {
+            log('hidden session returned an empty or missing model table; keeping cached options')
+          } else if (suspiciousShrink) {
+            log('hidden session returned a degraded single-model subset; keeping cached options')
+          } else if (this.connectionEpochs.get(runtime.connection) === slot.credentialsEpoch) {
+            slot.agyOptionsRefreshPending = false
+            slot.agyOptionsAllowShrink = false
+            if (isAgy && !contradictsLimits) {
+              slot.agyStaleCatalogProbedSignature = null
+            }
+            if (setup.config.length > 0) {
+              this.hooks.optionsSeen(
+                agentId,
+                setup.config,
+                dir,
+                setup.modelLevels,
+                setup.modelSpeeds,
+                allowShrink ? { allowAgyShrink: true } : undefined,
+              )
+            }
+          }
+          if (!willRetry && this.connectionEpochs.get(runtime.connection) === slot.credentialsEpoch) {
+            this.signedIn(agentId)
+          }
+        } finally {
+          const removing = remove(setup.sessionId)
+          slot.optionsRemoval = removing
+          try {
+            await removing
+          } finally {
+            slot.optionsRemoval = null
+          }
+        }
+
+        if (willRetry) continue
+
+        if (isAgy && slot.agyStateEpoch !== epochBefore && slot.signIn !== 'required') {
+          await this.syncAntigravityIdentity(slot)
+          if (
+            slot.limits.size === 0 &&
+            !slot.limitsRun &&
+            limitsBefore.length > 0 &&
+            beforeEmail !== null &&
+            slot.agyEmail === beforeEmail &&
+            !throughGateway(slot)
+          ) {
+            slot.limits = new Map(limitsBefore.map((item) => [item.window, item]))
+            this.emit(slot)
+          }
+        }
+
+        if (emptyAgyConfig) {
+          if (!runtime.init.capabilities.closeSession) {
+            await this.recycleUnhealthy(agentId, 'empty model table on hidden session/new').catch(
+              () => {},
+            )
+          }
+          return []
+        }
+        if (suspiciousShrink) {
+          slot.agyOptionsRefreshPending = false
+          return []
+        }
+        return setup.config
       }
+      return null
     } finally {
-      const removing = remove(setup.sessionId)
-      slot.optionsRemoval = removing
-      try {
-        await removing
-      } finally {
-        slot.optionsRemoval = null
-      }
+      if (isAgy) slot.agyProbingOptions = false
     }
-    return setup.config
+  }
+
+  private usesGenericOptionsFreshness(slot: Slot): boolean {
+    return (
+      slot.def.id !== 'opencode' &&
+      slot.def.id !== 'codex' &&
+      slot.def.id !== 'claude-code' &&
+      slot.def.id !== 'hermes' &&
+      slot.def.id !== 'zcode' &&
+      slot.def.id !== 'cursor'
+    )
   }
 
   /**
-   * 判断 `agentId`（OpenCode、Codex 或 Claude Code 及其附加账号）的外部配置文件是否发生变更，
-   * 导致已缓存的模型选项或运行中实例失效。其他 harness 直接返回 false。
+   * Computes a lightweight runtime/binary fingerprint for a generic agent and checks whether its
+   * persisted options cache is stale due to a CLI/adapter update or age past `optionsStaleMs`.
+   */
+  private async inspectGenericOptions(slot: Slot): Promise<GenericOptionsCheck> {
+    if (!this.usesGenericOptionsFreshness(slot)) {
+      return { fingerprint: null, stale: false }
+    }
+    const meta = this.hooks.optionsMeta?.(slot.id) ?? null
+    if (!meta || !this.hooks.optionsKnown(slot.id)) {
+      return { fingerprint: null, stale: false }
+    }
+    if (slot.h.detection === null) await this.detectAll()
+    const detection = slot.h.detection
+    if (detection?.state !== 'available' || !detection.spec) {
+      return { fingerprint: null, stale: false }
+    }
+    const program = binaryProgramOf(slot.def, detection)
+    const adapter = detection.adapter
+    const adapterVersion = adapter?.current?.version ?? adapter?.fallback?.version ?? null
+    const storedHasVersion =
+      meta.configFingerprint !== null && /^runtime:[^|]+\|/.test(meta.configFingerprint)
+    if (
+      slot.h.binaryVersion === null &&
+      !detection.cli?.version &&
+      storedHasVersion &&
+      slot.h.binaryVersionAsked
+    ) {
+      await slot.h.binaryVersionAsked
+    }
+    const version =
+      slot.h.binaryVersion ??
+      detection.cli?.version ??
+      slot.h.installedCli ??
+      adapterVersion ??
+      slot.init?.version ??
+      null
+
+    let binaryPart = ''
+    let binaryMtimeMs = 0
+    if (program) {
+      const resolved = await realpath(program).catch(() => program)
+      const info = await stat(resolved, { bigint: true }).catch(() => null)
+      if (info) {
+        binaryMtimeMs =
+          Number(info.mtimeNs / 1_000_000n) + Number(info.mtimeNs % 1_000_000n) / 1_000_000
+        binaryPart = `bin:${pathKey(resolved, this.deps.platform)}:${info.ino}:${info.size}:${info.mtimeNs}`
+      } else {
+        binaryPart = `cmd:${pathKey(program, this.deps.platform)}`
+      }
+    } else if (adapterVersion) {
+      binaryPart = `adapter:${adapterVersion}`
+    }
+    const fingerprint = version || binaryPart ? `runtime:${version ?? ''}|${binaryPart}` : null
+
+    const now = Date.now()
+    const versionChanged =
+      fingerprint !== null &&
+      (slot.genericOptionsFingerprint !== null
+        ? fingerprint !== slot.genericOptionsFingerprint
+        : meta.configFingerprint !== null
+          ? fingerprint !== meta.configFingerprint
+          : binaryMtimeMs > 0 && meta.observedAt > 0 && binaryMtimeMs > meta.observedAt)
+    const ageStale = meta.observedAt > 0 && now - meta.observedAt >= this.timings.optionsStaleMs
+    const missingModel = meta.hasModelOption === false
+    const agyCatalogContradictsLimits =
+      slot.def.id === 'antigravity' &&
+      meta.config !== undefined &&
+      antigravityLimitsExpectMultipleModels([...slot.limits.values()]) &&
+      validAgyModelChoices(meta.config).length <= 1
+    if (!versionChanged && !ageStale && !missingModel && !agyCatalogContradictsLimits) {
+      if (
+        fingerprint !== null &&
+        slot.genericOptionsFingerprint === null &&
+        meta.configFingerprint === null &&
+        meta.observedAt > 0
+      ) {
+        slot.genericOptionsFingerprint = fingerprint
+        this.hooks.optionsFingerprintSeen?.(slot.id, fingerprint)
+      }
+      return { fingerprint, stale: false }
+    }
+    if (
+      slot.genericOptionsUnsupportedFingerprint !== null &&
+      slot.genericOptionsUnsupportedFingerprint === fingerprint
+    ) {
+      return { fingerprint, stale: false }
+    }
+    if (
+      slot.genericOptionsProbedAt > 0 &&
+      now - slot.genericOptionsProbedAt < this.timings.optionsStaleRetryMs &&
+      slot.genericOptionsProbedFingerprint === fingerprint
+    ) {
+      return { fingerprint, stale: false }
+    }
+    return { fingerprint, stale: true }
+  }
+
+  private async recordGenericOptionsObserved(
+    slot: Slot,
+    check: GenericOptionsCheck | null,
+    hasModel = true,
+  ): Promise<void> {
+    if (!this.usesGenericOptionsFreshness(slot)) return
+    let fingerprint = check?.fingerprint ?? null
+    if (fingerprint === null || /^runtime:\|/.test(fingerprint)) {
+      if (slot.h.binaryVersion === null && slot.h.binaryVersionAsked) {
+        await slot.h.binaryVersionAsked
+      }
+      const detection = slot.h.detection
+      const program = detection?.state === 'available' ? binaryProgramOf(slot.def, detection) : null
+      const adapter = detection?.state === 'available' ? detection.adapter : null
+      const adapterVersion = adapter?.current?.version ?? adapter?.fallback?.version ?? null
+      const version =
+        slot.h.binaryVersion ??
+        detection?.cli?.version ??
+        slot.h.installedCli ??
+        adapterVersion ??
+        slot.init?.version ??
+        null
+      let binaryPart = ''
+      if (program) {
+        const resolved = await realpath(program).catch(() => program)
+        const info = await stat(resolved, { bigint: true }).catch(() => null)
+        binaryPart = info
+          ? `bin:${pathKey(resolved, this.deps.platform)}:${info.ino}:${info.size}:${info.mtimeNs}`
+          : `cmd:${pathKey(program, this.deps.platform)}`
+      } else if (adapterVersion) {
+        binaryPart = `adapter:${adapterVersion}`
+      }
+      fingerprint = version || binaryPart ? `runtime:${version ?? ''}|${binaryPart}` : fingerprint
+    }
+    if (fingerprint !== null) {
+      slot.genericOptionsFingerprint = fingerprint
+      this.hooks.optionsFingerprintSeen?.(slot.id, fingerprint)
+    }
+    if (hasModel) {
+      slot.genericOptionsProbedAt = 0
+      slot.genericOptionsProbedFingerprint = null
+    } else {
+      // Throttle retries when a live probe still reports no model option.
+      slot.genericOptionsProbedAt = Date.now()
+      slot.genericOptionsProbedFingerprint = fingerprint
+    }
+    slot.genericOptionsUnsupportedFingerprint = null
+  }
+
+  /**
+   * Returns true when `agentId`'s cached model options are stale because an external config file
+   * changed (OpenCode/Codex/Claude/Hermes) or a non-config-watched agent's binary/cache aged out.
    */
   async hasStaleConfigOptions(agentId: AgentId, folder?: string): Promise<boolean> {
     const slot = this.slots.get(agentId)
-    if (
-      !slot ||
-      (slot.def.id !== 'opencode' &&
-        slot.def.id !== 'codex' &&
-        slot.def.id !== 'claude-code' &&
-        slot.def.id !== 'hermes')
-    ) {
-      return false
-    }
+    if (!slot || slot.def.id === 'cursor') return false
     if (
       !this.has(agentId) ||
       this.stopped ||
@@ -8199,6 +9386,18 @@ export class AgentManager {
     if (slot.state === 'failed') return false
     if (slot.def.id === 'hermes') {
       return await this.hasStaleHermesConfig(slot)
+    }
+    if (slot.def.id === 'zcode') {
+      if (!slot.runtime) {
+        if (slot.h.detection === null) await this.detectAll()
+        if (slot.h.detection?.state !== 'available' || !slot.h.detection.spec) return false
+      }
+      const check = await this.inspectZCodeConfig(slot)
+      return check.stale
+    }
+    if (this.usesGenericOptionsFreshness(slot)) {
+      const check = await this.inspectGenericOptions(slot)
+      return check.stale
     }
     if (slot.def.id === 'claude-code') {
       if (!slot.runtime) {
@@ -8252,23 +9451,41 @@ export class AgentManager {
   }
 
   /**
-   * 对外部配置文件已变更的 OpenCode、Codex 与 Claude Code（含附加账号）槽位触发非阻塞选项刷新。
-   * 供 `agents.list` 与 `agents.options` 安全调用。
+   * Triggers non-blocking option refreshes for slots with changed external configs or stale cached
+   * model lists (bounded concurrency for generic non-running agents).
    */
   async refreshStaleConfigOptions(): Promise<void> {
     if (this.stopped) return
+    let runningGeneric = 0
     for (const slot of this.slots.values()) {
       if (
-        slot.def.id !== 'opencode' &&
-        slot.def.id !== 'codex' &&
-        slot.def.id !== 'claude-code' &&
-        slot.def.id !== 'hermes'
+        this.usesGenericOptionsFreshness(slot) &&
+        (slot.optionsRun !== null || slot.firstOptionsRun !== null)
       ) {
-        continue
+        runningGeneric++
       }
+    }
+    let hasDeferredGeneric = false
+    for (const slot of this.slots.values()) {
+      if (slot.def.id === 'cursor') continue
       if (!this.has(slot.id)) continue
       if (slot.optionsRun || slot.firstOptionsRun) continue
-      if (await this.hasStaleConfigOptions(slot.id)) {
+      const isGeneric = this.usesGenericOptionsFreshness(slot)
+      if (isGeneric) {
+        const busyCount = (this.hooks.busySessions ?? this.hooks.liveSessions)(slot.id)
+        if (busyCount > 0) continue
+      }
+      if (!(await this.hasStaleConfigOptions(slot.id))) continue
+      if (isGeneric) {
+        if (runningGeneric >= MAX_CONCURRENT_GENERIC_OPTIONS_REFRESH) {
+          hasDeferredGeneric = true
+          continue
+        }
+        runningGeneric++
+        void this.readOptions(slot.id).finally(() => {
+          if (hasDeferredGeneric && !this.stopped) void this.refreshStaleConfigOptions()
+        })
+      } else {
         void this.readOptions(slot.id)
       }
     }
@@ -8315,19 +9532,22 @@ export class AgentManager {
   /** 在观测到最新会话选项后记录当前外部配置指纹，并持久化到 agent-options.json。 */
   async noteOptionsObserved(agentId: AgentId, folder?: string): Promise<void> {
     const slot = this.slots.get(agentId)
-    if (
-      !slot ||
-      (slot.def.id !== 'opencode' &&
-        slot.def.id !== 'codex' &&
-        slot.def.id !== 'claude-code' &&
-        slot.def.id !== 'hermes')
-    ) {
+    if (!slot || slot.def.id === 'cursor') return
+    if (this.usesGenericOptionsFreshness(slot)) {
+      const hasModel = this.hooks.optionsMeta?.(slot.id)?.hasModelOption !== false
+      await this.recordGenericOptionsObserved(slot, null, hasModel)
       return
     }
     if (slot.def.id === 'hermes') {
       const fingerprint = await fingerprintHermesConfig(this.hermesConfigOptions(slot))
       slot.hermesConfigFingerprint = fingerprint
       this.hooks.optionsFingerprintSeen?.(slot.id, fingerprint)
+      return
+    }
+    if (slot.def.id === 'zcode') {
+      const snapshot = await fingerprintZCodeProviderConfig(this.zcodeConfigContext(slot))
+      slot.zcodeConfigFingerprint = snapshot.fingerprint
+      this.hooks.optionsFingerprintSeen?.(slot.id, snapshot.fingerprint)
       return
     }
     if (slot.def.id === 'claude-code') {
@@ -8374,8 +9594,25 @@ export class AgentManager {
     this.openCodeWatchers.clear()
     if (this.stopped || !this.openCodeWatchEnabled) return
     for (const slot of this.slots.values()) {
-      if (slot.def.id !== 'opencode' || this.isDisabled(slot.id)) continue
+      if (this.isDisabled(slot.id)) continue
       if (slot.h.detection?.state !== 'available' || !slot.h.detection.spec) continue
+      if (slot.def.id === 'zcode') {
+        const ctx = this.zcodeConfigContext(slot)
+        const file = zcodeProviderConfigFile(ctx.env, ctx.home, ctx.platform)
+        const p = ctx.platform === 'win32' ? path.win32 : path.posix
+        const unwatch = watchSettings(
+          [{ dir: p.dirname(file), names: [p.basename(file)] }],
+          () => {
+            if (this.stopped || this.isDisabled(slot.id)) return
+            void this.onZCodeProviderConfigChanged(slot)
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id !== 'opencode') continue
       const env = this.openCodeEnv(slot)
       const targets = openCodeUserWatchTargets(
         (name) => getEnv(env, name, this.deps.platform),
@@ -8386,7 +9623,11 @@ export class AgentManager {
       const unwatch = watchSettings(
         targets,
         () => {
-          if (this.stopped || this.isDisabled(slot.id) || slot.signIn === 'required') return
+          if (this.stopped || this.isDisabled(slot.id)) return
+          if (this.has(slot.id)) {
+            void this.refreshProviders(slot, true).catch(() => {})
+          }
+          if (slot.signIn === 'required') return
           if (!slot.runtime && !this.hooks.optionsKnown(slot.id)) return
           void this.readOptions(slot.id)
         },
@@ -8395,6 +9636,16 @@ export class AgentManager {
       )
       this.openCodeWatchers.set(slot.id, unwatch)
     }
+  }
+
+  private async onZCodeProviderConfigChanged(slot: Slot): Promise<void> {
+    if (this.stopped || !this.has(slot.id) || this.isDisabled(slot.id)) return
+    if (slot.signIn === 'required') {
+      await this.readZCodeSignIn(slot).catch(() => {})
+    }
+    if ((slot.signIn as string) === 'required') return
+    if (!slot.runtime && !this.hooks.optionsKnown(slot.id)) return
+    await this.readOptions(slot.id)
   }
 
   private clearOpenCodeRuntimeState(slot: Slot): void {
@@ -9156,6 +10407,9 @@ export class AgentManager {
     if (slot.def.id === 'zcode') {
       await this.detectAll()
       await this.readZCodeSignIn(slot)
+      if (slot.signIn !== 'required' && (await this.hasStaleConfigOptions(agentId))) {
+        void this.readOptions(agentId)
+      }
       return
     }
     const wasRequired = slot.signIn === 'required'
@@ -9186,7 +10440,7 @@ export class AgentManager {
         if (refreshPlan) {
           await this.releaseAfterAntigravitySwitch(slot)
           if (epoch !== slot.credentialsEpoch) return
-          await this.probeAntigravityPlan(slot)
+          await this.probeAntigravityPlan(slot, { allowShrink: sync.accountSwitched })
           if (epoch !== slot.credentialsEpoch) return
           planProbed = true
         }
@@ -9209,25 +10463,36 @@ export class AgentManager {
           if (afterSignIn) slot.limitsReadAt = 0
           const shouldProbe = (force || afterSignIn) && !planProbed
           let limitsFailed = false
+          let limitsTransientNetworkFailure = false
           await this.refreshLimits(agentId, {
             force: force || afterSignIn || refreshExternalLimits,
             probePlan: shouldProbe,
           }).catch((error: unknown) => {
             limitsFailed = true
+            const message = agentError(error).message
+            const rawMessage = error instanceof Error ? error.message : ''
+            limitsTransientNetworkFailure =
+              isAgyTransientNetworkError(message) ||
+              (rawMessage !== '' && isAgyTransientNetworkError(rawMessage))
             this.deps.diagnostics.log(
               'warn',
-              `${slot.name}: the plan limits read failed: ${agentError(error).message}`,
+              `${slot.name}: the plan limits read failed: ${message}`,
             )
           })
           // If `/usage` failed before `readAntigravityLimits` could probe the plan tier, still
-          // refresh the plan badge on an explicit forced account refresh when idle.
+          // refresh the plan badge and model catalog on an explicit forced account refresh, unless
+          // the failure was a transient network error where probing would hit the same outage window.
           if (
             limitsFailed &&
+            !limitsTransientNetworkFailure &&
             shouldProbe &&
             epoch === slot.credentialsEpoch &&
             slot.signIn !== 'required'
           ) {
-            await this.probeAntigravityPlan(slot, { restartIdle: true })
+            await this.probeAntigravityPlan(slot, {
+              restartIdle: true,
+              allowShrink: afterSignIn || sync.accountSwitched,
+            })
           }
         } else if (
           (force || afterSignIn) &&
@@ -9235,7 +10500,18 @@ export class AgentManager {
           slot.signIn !== 'required' &&
           antigravityLimitsRead(slot.signInMethod) !== 'none'
         ) {
-          await this.probeAntigravityPlan(slot, { restartIdle: true })
+          await this.probeAntigravityPlan(slot, {
+            restartIdle: true,
+            allowShrink: afterSignIn || sync.accountSwitched,
+          })
+        }
+        if (
+          (force || afterSignIn) &&
+          slot.runtime?.init.capabilities.authStatus &&
+          slot.signIn !== 'required' &&
+          this.isAntigravityCatalogStaleForLimits(slot)
+        ) {
+          this.scheduleOptionsRefresh(slot)
         }
         return
       }
@@ -9271,9 +10547,33 @@ export class AgentManager {
       if (afterSignIn && wasRequired && slot.signIn === 'required' && !signInVerified) {
         this.clearUnverifiableRequiredAfterSignIn(slot)
       }
+      if (
+        this.usesGenericOptionsFreshness(slot) &&
+        slot.signIn !== 'required' &&
+        (await this.hasStaleConfigOptions(agentId))
+      ) {
+        void this.readOptions(agentId)
+      }
       return
     }
     await this.detectAll()
+    if (
+      slot.def.id === 'codex' &&
+      (!authStatusRead ||
+        slot.signIn === 'required' ||
+        slot.account === null ||
+        slot.account.kind === 'none')
+    ) {
+      const configured = await this.syncCodexConfiguredAccount(slot)
+      if (configured) {
+        if (slot.runtime) {
+          const check = await this.inspectCodexConfig(slot)
+          if (check.runtimeStale) await this.reconcileCodexRuntime(slot, check)
+        }
+        this.limitsReadEnded(slot, null)
+        return
+      }
+    }
     if (slot.def.id === 'claude-code') {
       const configured = await this.syncClaudeConfiguredAccount(slot)
       if (configured) {
@@ -9283,12 +10583,12 @@ export class AgentManager {
       const wasNonSubscription = slot.account !== null && slot.account.kind !== 'account'
       const probeAuth =
         force || slot.account === null || wasNonSubscription || slot.signIn === 'required'
-      const beforeReadAt = slot.signInEndReadAt
-      const ends = this.readSignInEnd(slot, { force: probeAuth, reportSignedOut: true })
+      const beforeReadAt = slot.claudeAuthStatusReadAt
+      const probe = this.readClaudeAuthStatus(slot, { force: probeAuth, reportSignedOut: true })
       // 先等待轻量 CLI 状态解析完成：若是已确认未登录或第三方自定义网关（如仅配置 ANTHROPIC_BASE_URL），
       // 无需再启动 SDK 子进程查询不存在的套餐配额；若 CLI 探测失败且为 force，仍允许走后续回退。
-      await ends
-      const authProbed = slot.signInEndReadAt > beforeReadAt
+      await probe
+      const authProbed = slot.claudeAuthStatusReadAt > beforeReadAt
       if (claudeWithoutSubscription(slot)) {
         this.limitsReadEnded(slot, null)
         return
@@ -9373,6 +10673,17 @@ export class AgentManager {
               `${slot.name}: its user info read failed: ${(error as Error).message}`,
             )
           })
+        }
+        if (
+          slot.def.id === 'codebuddy' &&
+          slot.signIn !== 'required' &&
+          !slot.optionsRun &&
+          runtime.connection.unpromptedSessions &&
+          (afterSignIn ||
+            !this.hooks.optionsKnown(agentId) ||
+            (await this.hasStaleConfigOptions(agentId)))
+        ) {
+          this.scheduleOptionsRefresh(slot)
         }
       }
     } catch (error) {
@@ -9464,7 +10775,7 @@ export class AgentManager {
     await this.detectAll()
     if (slot.h.detection?.state !== 'available' || !slot.h.detection.spec) return
     if (slot.providersRun) return slot.providersRun
-    if (!force && Date.now() - slot.providersReadAt < this.timings.limitsMs) {
+    if (!force && Date.now() < slot.providersNextReadAt) {
       if (await this.hasStaleConfigOptions(slot.id)) await this.readOptions(slot.id)
       return
     }
@@ -9479,6 +10790,7 @@ export class AgentManager {
     const before = accountSnapshot(slot)
     try {
       const display = this.display(slot)
+      const coldStart = slot.providersReadAt === 0
       const providers = (await this.openCodeClient(slot).providers()).map((provider) => {
         const previous = slot.providers.find((p) => p.id === provider.id)
         const sameAccounts = previous
@@ -9505,6 +10817,37 @@ export class AgentManager {
             },
           }
         }
+        // On cold start, `slot.providers` is empty while persisted limits are already restored in
+        // `slot.limits`; preserve matching historical limits on a transient usage read error.
+        if (
+          provider.usage?.state === 'error' &&
+          !previous &&
+          coldStart &&
+          accounts.some((account) => !account.needsAuth)
+        ) {
+          const prefix = `${provider.id}:`
+          const labelPrefix = `${provider.name} · `
+          const restoredLimits = [...slot.limits.values()]
+            .filter((limit) => limit.window.startsWith(prefix))
+            .map((limit) => ({
+              ...limit,
+              window: limit.window.slice(prefix.length),
+              label: limit.label.startsWith(labelPrefix)
+                ? limit.label.slice(labelPrefix.length)
+                : limit.label,
+            }))
+          if (restoredLimits.length > 0) {
+            return {
+              ...provider,
+              accounts,
+              usage: {
+                ...provider.usage,
+                limits: restoredLimits,
+                observedAt: Math.max(...restoredLimits.map((limit) => limit.observedAt)),
+              },
+            }
+          }
+        }
         return accounts === provider.accounts ? provider : { ...provider, accounts }
       })
       slot.providers = providers.map((provider) => ({
@@ -9516,10 +10859,14 @@ export class AgentManager {
             env: display.env,
           },
           this.deps.platform,
+          this.terminalShellKind(),
         ),
       }))
       slot.providersError = null
-      slot.providersReadAt = Date.now()
+      const now = Date.now()
+      slot.providersReadAt = now
+      const hasUsageError = providers.some((provider) => provider.usage?.state === 'error')
+      slot.providersNextReadAt = hasUsageError ? 0 : now + this.timings.limitsMs
       slot.limits.clear()
       for (const provider of providers) {
         for (const limit of provider.usage?.limits ?? []) {
@@ -9644,7 +10991,7 @@ export class AgentManager {
     if (slot.signIn === 'required' && slot.credentialExpired === nextExpired) return
     slot.signIn = 'required'
     slot.credentialExpired = nextExpired
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     this.emit(slot)
   }
 
@@ -9716,7 +11063,7 @@ export class AgentManager {
     if (slot.signIn === 'required' && slot.credentialExpired === nextExpired) return
     slot.signIn = 'required'
     slot.credentialExpired = nextExpired
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     this.emit(slot)
   }
 
@@ -9767,6 +11114,9 @@ export class AgentManager {
     if (wasRequired && options?.verified === true) this.hooks.signedIn(slot.id)
     if (slot.def.id === 'claude-code' && slot.account === null) {
       void this.syncClaudeConfiguredAccount(slot)
+    }
+    if (slot.def.id === 'codex' && slot.account === null) {
+      void this.syncCodexConfiguredAccount(slot)
     }
   }
 
@@ -9893,6 +11243,9 @@ export class AgentManager {
         )
       })
     }
+    if (slot.def.id === 'codebuddy' && !slot.optionsRun && runtime.connection.unpromptedSessions) {
+      this.scheduleOptionsRefresh(slot)
+    }
   }
 
   /** Stops the agent's sign-in in progress, whose `authenticate` then rejects. */
@@ -9919,11 +11272,14 @@ export class AgentManager {
       slot.agyTokenPresent = false
       slot.agyEmail = null
       slot.agyPlanNeedsRefresh = false
+      slot.agyOptionsAllowShrink = false
+      slot.agyStaleCatalogProbedSignature = null
       slot.signInFile = null
       slot.answeredSignIn = null
       slot.signInAnswered = false
       slot.limits.clear()
       slot.limitsReadAt = 0
+      this.clearAntigravityLimitsDeferred(slot)
       this.emit(slot)
       await this.hooks.accountChanged(agentId)
       return
@@ -9943,12 +11299,16 @@ export class AgentManager {
     slot.grokIdentityCache = null
     slot.limits.clear()
     slot.limitsReadAt = 0
+    this.clearAntigravityLimitsDeferred(slot)
     slot.answeredSignIn = null
     slot.signInAnswered = false
     if (slot.def.id === 'antigravity') {
       slot.agyStateEpoch++
+      slot.agyUsesFileStorage = false
       slot.agyEmail = null
       slot.agyPlanNeedsRefresh = false
+      slot.agyOptionsAllowShrink = false
+      slot.agyStaleCatalogProbedSignature = null
       slot.agyClearedIdentityKey = await this.captureAgyIdentityKey(slot)
     }
     this.emit(slot)
@@ -9995,7 +11355,7 @@ export class AgentManager {
     slot.accountRefused = false
     slot.limits.clear()
     slot.limitsReadAt = 0
-    slot.limitsDeferred = false
+    this.clearAntigravityLimitsDeferred(slot)
     slot.answeredSignIn = null
     slot.signInAnswered = false
     this.emit(slot)
@@ -10071,7 +11431,7 @@ export class AgentManager {
     this.resetAntigravityAccountCache(slot, 'signed-in')
     await this.syncAntigravityIdentity(slot)
     if (!slot.account?.label || !slot.account?.email) {
-      await this.probeAntigravityPlan(slot)
+      await this.probeAntigravityPlan(slot, { allowShrink: true })
     }
     this.emit(slot)
     this.hooks.signedIn(agentId)
@@ -10092,13 +11452,17 @@ export class AgentManager {
     slot.credentialExpired = false
     if (signIn !== undefined) slot.signIn = signIn
     slot.agyStateEpoch++
+    slot.agyUsesFileStorage = false
     slot.account = null
     slot.agyEmail = null
     slot.answeredSignIn = null
     slot.signInAnswered = false
     slot.agyPlanNeedsRefresh = true
+    slot.agyOptionsAllowShrink = false
+    slot.agyStaleCatalogProbedSignature = null
     slot.limits.clear()
     slot.limitsReadAt = 0
+    this.clearAntigravityLimitsDeferred(slot)
     this.clearLimitsError(slot)
     this.resetLimitsBackoff(slot)
   }
@@ -10259,6 +11623,30 @@ export class AgentManager {
     }
     if (slot.def.id === 'glm') await this.readGlmSignIn(slot, { wasRequired })
     if (slot.def.id === 'claude-code') await this.syncClaudeConfiguredAccount(slot)
+    if (slot.def.id === 'codex') await this.syncCodexConfiguredAccount(slot)
+  }
+
+  /**
+   * 内置或托管 Skills 变更后刷新 OpenCode 进程环境变量：空闲时立即回收以重新加载
+   * `OPENCODE_CONFIG_CONTENT` 中的最新技能目录，有活跃会话时延后至空闲回收。
+   */
+  async openCodeSkillsChanged(): Promise<void> {
+    for (const slot of this.slots.values()) {
+      if (slot.def.id !== 'opencode' || !slot.runtime) continue
+      const activeCount = (this.hooks.activeSessions ?? this.hooks.liveSessions)(slot.id)
+      if (activeCount === 0) {
+        if (this.hooks.liveSessions(slot.id) > 0 && this.hooks.dropPrepared) {
+          await this.hooks.dropPrepared(slot.id)
+        }
+        if (this.hooks.liveSessions(slot.id) === 0) {
+          await this.stopProcess(slot)
+        } else {
+          slot.openCodeRestartPending = true
+        }
+      } else {
+        slot.openCodeRestartPending = true
+      }
+    }
   }
 
   private glmCredentialsPath(slot: Slot): string {
@@ -10305,32 +11693,24 @@ export class AgentManager {
    * 零解密探测 ZCode 的 OAuth/个人配置登录态，并在多账号隔离目录首次登录前排他初始化受管密钥文件。
    */
   private async readZCodeSignIn(slot: Slot): Promise<void> {
-    const rawEnv = this.deps.env.agentEnv(slot.id)
-    const chosen = this.chosenFolder(slot)
-    const env =
-      chosen && slot.def.configVariable ? { ...rawEnv, [slot.def.configVariable]: chosen } : rawEnv
-    const home =
-      (this.deps.platform === 'win32'
-        ? getEnv(env, 'USERPROFILE', this.deps.platform)
-        : getEnv(env, 'HOME', this.deps.platform)
-      )?.trim() || os.homedir()
+    const { env, home, platform } = this.zcodeConfigContext(slot)
     await ensureZCodeIsolatedSecret({
       env,
       home,
-      platform: this.deps.platform,
+      platform,
     }).catch((error: unknown) => {
       this.deps.diagnostics.log(
         'warn',
         `${slot.name}: isolated credential secret setup failed: ${(error as Error).message}`,
       )
     })
-    const credsFile = zcodeCredentialsFile(env, home, this.deps.platform)
+    const credsFile = zcodeCredentialsFile(env, home, platform)
     const kettuDir = path.join(this.deps.adaptersDir, EXTENSIONS_FOLDER, slot.def.id)
-    const cacheFile = zcodeAccountCacheFile(kettuDir, credsFile, this.deps.platform)
+    const cacheFile = zcodeAccountCacheFile(kettuDir, credsFile, platform)
     const state = await inspectZCodeSignIn({
       env,
       home,
-      platform: this.deps.platform,
+      platform,
       cacheFile,
     })
     if (state.signedIn && state.account) {
@@ -10613,11 +11993,12 @@ export class AgentManager {
   private async credentialsChanged(slot: Slot, options?: { external: true }): Promise<void> {
     slot.credentialsEpoch++
     slot.limitsDeferred = false
-    slot.signInEndRun = null
-    slot.signInEndReadAt = 0
-    slot.signInEndReportSignedOut = false
+    slot.claudeAuthStatusRun = null
+    slot.claudeAuthStatusReadAt = 0
+    slot.claudeAuthStatusReportSignedOut = false
     slot.account = null
     slot.providersReadAt = 0
+    slot.providersNextReadAt = 0
     slot.limits.clear()
     slot.limitsReadAt = 0
     this.resetLimitsBackoff(slot)
@@ -10684,6 +12065,15 @@ export class AgentManager {
   }
 
   /** What a terminal sign-in runs: the command the agent names, or its launch command. */
+  /** Shell syntax expected by the built-in terminal on this host (posix for Git Bash on Windows). */
+  private terminalShellKind(): ShellKind {
+    const { platform } = this.deps
+    const configured =
+      this.deps.settings().terminalShellPath ??
+      (platform === 'win32' ? this.deps.env.get('SHELL') : null)
+    return shellKindForPath(configured, platform)
+  }
+
   private signInCommand(
     slot: Slot,
     display: CommandWords,
@@ -10705,18 +12095,25 @@ export class AgentManager {
         this.deps.platform,
       )
     }
+    const terminalShell = this.terminalShellKind()
     if (slot.def.id === 'kimi' && method.id === 'login') {
       return formatCommand(
         { command: display.command, args: [display.args[0], '--login'], env },
         this.deps.platform,
+        terminalShell,
       )
     }
     if (method.command) {
-      return formatCommand({ command: method.command, args: method.args, env }, this.deps.platform)
+      return formatCommand(
+        { command: method.command, args: method.args, env },
+        this.deps.platform,
+        terminalShell,
+      )
     }
     return formatCommand(
       { command: display.command, args: [...display.args, ...method.args, ...folderArgs], env },
       this.deps.platform,
+      terminalShell,
     )
   }
 
@@ -10796,6 +12193,7 @@ export class AgentManager {
       const kept = authMethods.filter((item) => !replaced.includes(item) && item !== own)
       // The program's own sign-in takes no folder flag, so an agent with a folder of its own would
       // sign the default agent in; such an agent signs in only through the one its launch declares.
+      const terminalShell = this.terminalShellKind()
       const terminal: AgentAuthMethod | null =
         own ??
         (replaced.length > 0 && folderArgs.length === 0
@@ -10803,10 +12201,41 @@ export class AgentManager {
               id: `${slot.def.id}-terminal-login`,
               name: replaced.map((item) => item.name).join(' / '),
               type: 'terminal',
-              command: formatCommand({ ...display, args: [] }, platform),
+              command: formatCommand({ ...display, args: [] }, platform, terminalShell),
             }
           : null)
       authMethods.splice(0, authMethods.length, ...(terminal ? [terminal] : []), ...kept)
+    }
+    const terminalShell = this.terminalShellKind()
+    if (
+      slot.def.id === 'claude-code' &&
+      this.has(agentId) &&
+      !signsInWithKeyOnly(agentId) &&
+      authMethods.length === 0 &&
+      h.detection?.state === 'available'
+    ) {
+      // Expose terminal login before Claude's SDK connection initializes (including right after
+      // native binary installation when the SDK package has not been downloaded yet).
+      const env = this.deps.env.agentEnv(agentId)
+      const cliVar = slot.def.cli?.variable
+      const cliCommand =
+        (this.running(slot) ? slot.launchSpec?.cli : null)?.trim() ||
+        h.detection.spec?.cli?.trim() ||
+        h.detection.cli?.path?.trim() ||
+        (cliVar ? getEnv(env, cliVar, platform)?.trim() : undefined) ||
+        slot.def.cli?.command ||
+        'claude'
+      for (const method of claudeAuthMethods(env, cliCommand, platform)) {
+        authMethods.push({
+          id: method.id,
+          name: method.name,
+          ...(method.description ? { description: method.description } : {}),
+          type: method.type,
+          ...(method.type === 'terminal'
+            ? { command: this.signInCommand(slot, display, method, folderEnv, folderArgs) }
+            : {}),
+        })
+      }
     }
     if (slot.def.id === 'gemini' && this.has(agentId) && authMethods.length === 0) {
       const launched = slot.def.launch.kind === 'package' ? (slot.def.launch.args ?? []) : []
@@ -10818,6 +12247,7 @@ export class AgentManager {
           command: formatCommand(
             { ...display, args: display.args.slice(0, display.args.length - launched.length) },
             platform,
+            terminalShell,
           ),
         },
         {
@@ -10844,6 +12274,7 @@ export class AgentManager {
         command: formatCommand(
           { ...display, args: display.args.slice(0, display.args.length - launched.length) },
           platform,
+          terminalShell,
         ),
       })
     }
@@ -10864,6 +12295,7 @@ export class AgentManager {
             ],
           },
           platform,
+          terminalShell,
         ),
       })
     }
@@ -10876,19 +12308,26 @@ export class AgentManager {
         command: formatCommand(
           { ...display, args: [...display.args.filter((arg) => arg !== 'acp'), 'login'] },
           platform,
+          terminalShell,
         ),
       })
     }
     if (slot.def.id === 'kilo') {
       const method = authMethods.find((item) => item.type === 'terminal')
-      if (method) method.command = formatCommand({ ...display, args: ['auth', 'login'] }, platform)
+      if (method) {
+        method.command = formatCommand(
+          { ...display, args: ['auth', 'login'] },
+          platform,
+          terminalShell,
+        )
+      }
     }
     if (slot.def.id === 'opencode' && this.has(agentId)) {
       authMethods.push({
         id: 'opencode-login',
         name: 'OpenCode login',
         type: 'terminal',
-        command: formatCommand({ ...display, args: ['auth', 'login'] }, platform),
+        command: formatCommand({ ...display, args: ['auth', 'login'] }, platform, terminalShell),
       })
     }
     if (slot.def.id === 'glm' && this.has(agentId)) {
@@ -10902,7 +12341,11 @@ export class AgentManager {
           name: t('glm.auth.setup'),
           description: t('glm.auth.setupDescription'),
           type: 'terminal',
-          command: formatCommand({ ...display, args: [...display.args, '--setup'] }, platform),
+          command: formatCommand(
+            { ...display, args: [...display.args, '--setup'] },
+            platform,
+            terminalShell,
+          ),
         })
       }
       authMethods.push({
@@ -10955,6 +12398,7 @@ export class AgentManager {
               env: { ...display.env, ...folderEnv },
             },
             platform,
+            terminalShell,
           ),
         })
       }
@@ -11031,6 +12475,7 @@ export class AgentManager {
                     },
                   },
                   platform,
+                  terminalShell,
                 )
               : null
             return {
@@ -11058,6 +12503,13 @@ export class AgentManager {
         : slot.def.id === 'antigravity' && agyVersionSupportsForkAtMessage(resolvedVersion)
     // Keep fallback enabled on Antigravity so cached pre-1.5.28 replies without messageId still fork.
     const forkAtMessageFallback = slot.def.id === 'antigravity' && forkSession
+    const rewind =
+      init?.capabilities !== undefined
+        ? init.capabilities.rewind === true
+        : (capabilities?.rewind ?? false) ||
+          (slot.def.id === 'antigravity' &&
+            forkAtMessage &&
+            agyVersionSupportsForkAtMessage(resolvedVersion))
     return {
       id: slot.id,
       name: slot.name,
@@ -11222,7 +12674,7 @@ export class AgentManager {
         forkAtMessage,
         ...(forkAtMessageFallback ? { forkAtMessageFallback: true } : {}),
         steering: capabilities?.steering ?? false,
-        ...(capabilities?.rewind ? { rewind: true } : {}),
+        ...(rewind ? { rewind: true } : {}),
         ...(capabilities?.rewindFiles ? { rewindFiles: true } : {}),
         ...(capabilities?.branches || slot.def.protocol === 'pi-rpc' ? { branches: true } : {}),
         ...(capabilities?.additionalDirectories !== undefined
@@ -11383,7 +12835,7 @@ export class AgentManager {
     const locations = configLocations(
       slot.def.id,
       (name) => getEnv(env, name, platform),
-      os.homedir(),
+      this.deps.homeDir ?? os.homedir(),
       platform,
       this.chosenFolder(slot),
     )
@@ -11498,7 +12950,15 @@ export class AgentManager {
       return
     }
     const mine = this.userProgram(h)
-    const key = [version, h.cliMethod, h.cliGlobal?.dir, mine?.path].join('\0')
+    const key = [
+      version,
+      h.cliMethod,
+      h.cliGlobal?.dir,
+      h.cliExternallyManaged ? '1' : '0',
+      mine?.path,
+      h.cliChannel,
+      h.detection?.cliCustomLauncher ? '1' : '0',
+    ].join('\0')
     if (this.cliCommandKeys.get(h) === key) return
     this.cliCommandKeys.set(h, key)
     const plan = await this.cliUpdatePlan(h).catch(() => null)
@@ -11554,10 +13014,7 @@ const RESETS_GAP_MS = 5_000
 /** How soon a read that fell short of the credits' expiries is tried again. */
 const RESETS_RETRY_MS = 20_000
 /** How long `claude auth status` may take; it answers from the stored sign-in, without a request. */
-const SIGN_IN_STATUS_MS = 10_000
-/** How soon after the host starts its first ask of when Claude Code's sign-in ends runs. */
-const SIGN_IN_FIRST_READ_MS = 30_000
-const HOUR_MS = 60 * 60_000
+const CLAUDE_AUTH_STATUS_MS = 10_000
 /** 存在已过期窗口时的短防抖间隔（10 秒），避免重置时间已过却仍被 60 秒常规冷却拦截。 */
 const EXPIRED_LIMITS_DEBOUNCE_MS = 10_000
 /** 瞬时读取失败时的指数退避起步上限（1 分钟），避免单次超时直接锁死 5 分钟。 */
@@ -11566,6 +13023,8 @@ const LIMITS_BACKOFF_BASE_CAP_MS = 60_000
 const LIMITS_BACKOFF_MAX_MS = 15 * 60_000
 /** 空闲 Antigravity 账号已有配额缓存时的最大陈旧阈值（15 分钟），超时后由后台定时自动补刷。 */
 const IDLE_ANTIGRAVITY_STALE_MS = 15 * 60_000
+/** Rate limit for repeated diagnostic events while Antigravity plan limit reads remain deferred. */
+const DEFERRED_LIMITS_LOG_INTERVAL_MS = 15 * 60_000
 
 /** Waits for `promise`, which never rejects, for at most `ms`. */
 function settledWithin(promise: Promise<void>, ms: number): Promise<void> {
@@ -11622,4 +13081,21 @@ export function agentError(error: unknown): HostError {
     }
   }
   return new HostError('internal', (error as Error)?.message ?? String(error))
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+function sameStringRecord(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>,
+): boolean {
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) if (a[key] !== b[key]) return false
+  return true
 }

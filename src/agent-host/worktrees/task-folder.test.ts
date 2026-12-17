@@ -22,6 +22,7 @@ import { createWorktreeGit } from './git'
 import { WorktreeManager } from './manager'
 import {
   computeTaskFolderLayout,
+  countContainerExtraFiles,
   formatTooManyReposMessage,
   isLightweightAgentConfigDir,
   lowestCommonAncestor,
@@ -1175,6 +1176,328 @@ describe('multi-repository task-folder worktrees', () => {
       expect(extRes.linked).toContain(extAgentsDst)
       expect(extRes.copied).not.toContain(extAgentsDst)
       expect(extWarnings.some((w) => w.includes('outside project root'))).toBe(true)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('restores shared plain-folder root files when recreating a multi-repo worktree (#6011)', async () => {
+    const ws = path.join(dir, 'recreate-shared-ws')
+    await mkdir(path.join(ws, '.agents'), { recursive: true })
+    await writeFile(path.join(ws, 'README.md'), 'project docs\n')
+    await writeFile(path.join(ws, '.agents', 'config.md'), 'project config\n')
+    const repoA = await initRepo(path.join(ws, 'a'), 'main')
+    const repoB = await initRepo(path.join(ws, 'b'), 'main')
+    // Unborn repository must stay excluded on both initial creation and recreation.
+    const unborn = path.join(ws, 'unborn')
+    await mkdir(unborn, { recursive: true })
+    git(unborn, 'init', '-q', '-b', 'main')
+
+    const wsReal = await realpath(ws)
+    const record = await worktrees.create({
+      projectPath: wsReal,
+      projectRoot: wsReal,
+      projectRepositories: [repoA, repoB, unborn],
+      root: null,
+      template: 'kettu/{slug}',
+      text: 'restore shared files',
+    })
+
+    expect(await readFile(path.join(record.path, 'README.md'), 'utf8')).toBe('project docs\n')
+    expect(await readFile(path.join(record.path, '.agents', 'config.md'), 'utf8')).toBe(
+      'project config\n',
+    )
+    expect(await exists(path.join(record.path, 'unborn'))).toBe(false)
+
+    await worktrees.remove(wsReal, record, {
+      branch: 'keep',
+      expected: await worktrees.inspect(wsReal, record),
+    })
+    expect(await exists(record.path)).toBe(false)
+
+    // Recreate through WorktreeManager without a projectRepositories callback (direct fallback).
+    const manager = new WorktreeManager({
+      git: worktrees,
+      platform: PLATFORM,
+      settings: () => ({
+        branchTemplate: 'kettu/{slug}',
+        copy: [],
+        setup: null,
+        waitForSetup: false,
+      }),
+      root: () => null,
+      env: async () => ({ ...process.env, ...ENV }),
+      log: () => {},
+    })
+    await manager.recreate(wsReal, record)
+
+    for (const entry of record.repositories!) {
+      expect(await exists(path.join(entry.path, 'init.txt'))).toBe(true)
+    }
+    expect(await readFile(path.join(record.path, 'README.md'), 'utf8')).toBe('project docs\n')
+    expect(await readFile(path.join(record.path, '.agents', 'config.md'), 'utf8')).toBe(
+      'project config\n',
+    )
+    expect(await exists(path.join(record.path, 'unborn'))).toBe(false)
+    // Source files in the project root must remain untouched.
+    expect(await readFile(path.join(wsReal, 'README.md'), 'utf8')).toBe('project docs\n')
+    expect(await readFile(path.join(wsReal, '.agents', 'config.md'), 'utf8')).toBe(
+      'project config\n',
+    )
+  })
+
+  it('counts unique extra files outside sub-repos in multi-repo inspect while ignoring shared root entries (#6008)', async () => {
+    const ws = path.join(dir, 'extra-files-ws')
+    await mkdir(path.join(ws, '.agents'), { recursive: true })
+    await writeFile(path.join(ws, 'shared.txt'), 'source file\n')
+    await writeFile(path.join(ws, '.agents', 'config.md'), 'shared config\n')
+    const repoA = await initRepo(path.join(ws, 'a'), 'main')
+    const repoB = await initRepo(path.join(ws, 'b'), 'main')
+    const wsReal = await realpath(ws)
+
+    const record = await worktrees.create({
+      projectPath: wsReal,
+      projectRoot: wsReal,
+      projectRepositories: [repoA, repoB],
+      root: null,
+      template: 'kettu/{slug}',
+      text: 'extra container files',
+    })
+
+    // Clean container with shared root entries must report uncommitted === 0.
+    const cleanState = await worktrees.inspect(wsReal, record)
+    expect(cleanState.exists).toBe(true)
+    expect(cleanState.uncommitted).toBe(0)
+    expect(cleanState.unpushed).toBe(0)
+    expect(cleanState.merged).toBe(true)
+
+    // Write unique extra files in the container outside sub-repos.
+    const rootExtra = path.join(record.path, 'task-notes.md')
+    const nestedExtraDir = path.join(record.path, 'notes')
+    const nestedExtra = path.join(nestedExtraDir, 'scratch.txt')
+    await writeFile(rootExtra, 'only copy of these notes\n')
+    await mkdir(nestedExtraDir, { recursive: true })
+    await writeFile(nestedExtra, 'more unique notes\n')
+
+    const dirtyState = await worktrees.inspect(wsReal, record)
+    expect(dirtyState.uncommitted).toBe(2)
+    expect(dirtyState.repositories!.every((repo) => repo.uncommitted === 0)).toBe(true)
+
+    // Removing with the stale clean inspection must fail with conflict and preserve extra files.
+    await expect(
+      worktrees.remove(wsReal, record, { branch: 'keep', expected: cleanState }),
+    ).rejects.toMatchObject({ code: 'conflict' })
+    expect(await exists(rootExtra)).toBe(true)
+    expect(await exists(nestedExtra)).toBe(true)
+
+    // Removing after explicitly confirming the updated dirty inspection succeeds.
+    await worktrees.remove(wsReal, record, { branch: 'keep', expected: dirtyState })
+    expect(await exists(record.path)).toBe(false)
+    expect(await readFile(path.join(wsReal, 'shared.txt'), 'utf8')).toBe('source file\n')
+  })
+
+  it('excludes unmodified Windows shared copies in countContainerExtraFiles but flags new or edited files (#6008)', async () => {
+    const tmp = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-win-extra-count-')))
+    try {
+      const ws = path.join(tmp, 'ws')
+      const repoA = path.join(ws, 'repo-a')
+      const container = path.join(tmp, 'container')
+      const containerRepoA = path.join(container, 'repo-a')
+      await mkdir(path.join(ws, '.agents', 'skills'), { recursive: true })
+      await mkdir(path.join(ws, 'docs'), { recursive: true })
+      await mkdir(repoA, { recursive: true })
+      await mkdir(containerRepoA, { recursive: true })
+      await writeFile(path.join(ws, 'README.md'), 'shared readme\n')
+      await writeFile(path.join(ws, '.agents', 'skills', 'SKILL.md'), '# skill\n')
+      await writeFile(path.join(ws, 'docs', 'guide.md'), '# guide\n')
+      await writeFile(path.join(containerRepoA, 'dirty-in-repo.txt'), 'repo file\n')
+
+      await sharePlainProjectEntries({
+        sourceDir: ws,
+        targetDir: container,
+        repositoryRoots: [repoA],
+        platform: PLATFORM,
+        shareMode: 'win32',
+      })
+
+      expect(
+        await countContainerExtraFiles({
+          containerRoot: container,
+          repositoryPaths: [containerRepoA],
+          platform: PLATFORM,
+          sharedRoot: { sourceDir: ws, targetDir: container },
+          shareMode: 'win32',
+        }),
+      ).toBe(0)
+
+      // Adding a container-only file and modifying a copied shared file are both counted.
+      await writeFile(path.join(container, 'task-notes.md'), 'unique\n')
+      await writeFile(path.join(container, 'README.md'), 'edited copy in container\n')
+      expect(
+        await countContainerExtraFiles({
+          containerRoot: container,
+          repositoryPaths: [containerRepoA],
+          platform: PLATFORM,
+          sharedRoot: { sourceDir: ws, targetDir: container },
+          shareMode: 'win32',
+        }),
+      ).toBe(2)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('creates, inspects, renames, recreates, extends, and removes multi-repo worktrees for a superproject with git submodules (#6393)', async () => {
+    const tmp = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-submod-wt-')))
+    try {
+      const originA = await initRepo(path.join(tmp, 'origin-a'), 'main')
+      const originB = await initRepo(path.join(tmp, 'origin-b'), 'main')
+      const superRepo = await initRepo(path.join(tmp, 'super'), 'main')
+
+      git(superRepo, '-c', 'protocol.file.allow=always', 'submodule', 'add', originA, 'sub-a')
+      git(superRepo, '-c', 'protocol.file.allow=always', 'submodule', 'add', originB, 'libs/sub-b')
+      git(superRepo, 'commit', '-q', '-m', 'add submodules')
+      // Ensure submodule.recurse=true does not collide with nested worktree creation.
+      git(superRepo, 'config', 'submodule.recurse', 'true')
+
+      const subA = await realpath(path.join(superRepo, 'sub-a'))
+      const subB = await realpath(path.join(superRepo, 'libs', 'sub-b'))
+      const wtRoot = path.join(tmp, 'worktrees')
+
+      // 1. Create a multi-repo worktree covering superproject + both submodules.
+      const record = await worktrees.create({
+        projectPath: superRepo,
+        projectRoot: superRepo,
+        projectRepositories: [superRepo, subA, subB],
+        root: wtRoot,
+        base: 'main',
+        template: 'kettu/{slug}',
+        text: 'submodule workflow',
+      })
+      expect(record.repositories).toHaveLength(3)
+      expect(await worktrees.isIntact!(record)).toBe(true)
+      const [wtSuper, wtA, wtB] = record.repositories!
+      expect(wtSuper!.repo).toBe(superRepo)
+      expect(wtSuper!.path).toBe(record.path)
+      expect(wtA!.repo).toBe(subA)
+      expect(wtA!.path).toBe(path.join(record.path, 'sub-a'))
+      expect(wtB!.repo).toBe(subB)
+      expect(wtB!.path).toBe(path.join(record.path, 'libs', 'sub-b'))
+      for (const entry of record.repositories!) {
+        expect(git(entry.path, 'branch', '--show-current').trim()).toBe(record.branch)
+      }
+
+      // 2. Rename all 3 repositories atomically.
+      const renamed = await worktrees.renameBranch({
+        projectPath: superRepo,
+        record,
+        template: 'kettu/{slug}',
+        slug: 'submod rename',
+      })
+      expect(renamed).toBe('kettu/submod-rename')
+      record.branch = renamed!
+      for (const entry of record.repositories!) {
+        expect(git(entry.path, 'branch', '--show-current').trim()).toBe('kettu/submod-rename')
+      }
+
+      // 3. Inspect when clean reports 0 uncommitted across superproject and submodules.
+      const cleanState = await worktrees.inspect(superRepo, record)
+      expect(cleanState.uncommitted).toBe(0)
+      expect(cleanState.merged).toBe(true)
+
+      // 4. Dirty file inside sub-a is counted once (on sub-a, not duplicated on superproject),
+      // and partial remove keeps both sub-a and its enclosing superproject while cleanly removing sub-b.
+      const dirtyFile = path.join(wtA!.path, 'wip.txt')
+      await writeFile(dirtyFile, 'work in progress\n')
+      const dirtyState = await worktrees.inspect(superRepo, record)
+      expect(dirtyState.uncommitted).toBe(1)
+      expect(dirtyState.repositories!.find((r) => r.repo === superRepo)?.uncommitted).toBe(0)
+      expect(dirtyState.repositories!.find((r) => r.repo === subA)?.uncommitted).toBe(1)
+      expect(dirtyState.repositories!.find((r) => r.repo === subB)?.uncommitted).toBe(0)
+
+      const partial = await worktrees.remove(superRepo, record, {
+        branch: 'delete',
+        expected: dirtyState,
+      })
+      expect(partial.branchDeleted).toBe(false)
+      expect(partial.kept?.map((k) => k.repo)).toEqual([subA, superRepo])
+      expect(await exists(wtA!.path)).toBe(true)
+      expect(await exists(wtSuper!.path)).toBe(true)
+      // Empty mountpoint for removed sub-b is restored so superproject stays clean of `D libs/sub-b`.
+      expect(git(wtSuper!.path, 'status', '--porcelain=v1', '--', 'libs/sub-b').trim()).toBe('')
+
+      // 5. Runtime addRepository refuses a non-empty target directory, then succeeds once empty.
+      const remainingTwo: WorktreeRecord = { ...record, repositories: [wtSuper!, wtA!] }
+      const blockingFile = path.join(wtB!.path, 'blocking.txt')
+      await writeFile(blockingFile, 'do not overwrite\n')
+      await expect(
+        worktrees.addRepository({
+          projectRoot: superRepo,
+          sessionCwd: superRepo,
+          record: remainingTwo,
+          repositoryPath: subB,
+          base: 'main',
+        }),
+      ).rejects.toMatchObject({ code: 'conflict' })
+      await rm(blockingFile)
+
+      const readdedB = await worktrees.addRepository({
+        projectRoot: superRepo,
+        sessionCwd: superRepo,
+        record: remainingTwo,
+        repositoryPath: subB,
+        base: 'main',
+      })
+      expect(readdedB.repo).toBe(subB)
+      expect(readdedB.path).toBe(wtB!.path)
+      expect(git(readdedB.path, 'branch', '--show-current').trim()).toBe(record.branch)
+
+      // 6. Clean up dirty file, commit inside sub-a (unstaged in super), verify super still reports
+      // uncommitted === 0 while staging `git add sub-a` in super IS counted as uncommitted === 1.
+      await rm(dirtyFile)
+      const fullRecord: WorktreeRecord = { ...record, repositories: [wtSuper!, wtA!, readdedB] }
+      await commit(wtA!.path, 'feature.txt', 'submodule commit\n')
+      const afterSubCommit = await worktrees.inspect(superRepo, fullRecord)
+      expect(afterSubCommit.uncommitted).toBe(0)
+      expect(afterSubCommit.repositories!.find((r) => r.repo === superRepo)?.uncommitted).toBe(0)
+      expect(afterSubCommit.repositories!.find((r) => r.repo === subA)?.unpushed).toBe(1)
+
+      git(wtSuper!.path, 'add', 'sub-a')
+      const afterStagedPointer = await worktrees.inspect(superRepo, fullRecord)
+      expect(afterStagedPointer.repositories!.find((r) => r.repo === superRepo)?.uncommitted).toBe(
+        1,
+      )
+      git(wtSuper!.path, 'reset', 'HEAD', '--', 'sub-a')
+
+      // 7. Remove with branch: 'keep', then recreate all 3 worktrees cleanly.
+      const readyToRemove = await worktrees.inspect(superRepo, fullRecord)
+      expect(readyToRemove.uncommitted).toBe(0)
+      const keptBranches = await worktrees.remove(superRepo, fullRecord, {
+        branch: 'keep',
+        expected: readyToRemove,
+      })
+      expect(keptBranches).toEqual({ branchDeleted: false })
+      expect(await exists(fullRecord.path)).toBe(false)
+
+      await worktrees.recreate(superRepo, fullRecord, {
+        projectRoot: superRepo,
+        projectRepositories: [superRepo, subA, subB],
+      })
+      expect(await worktrees.isIntact!(fullRecord)).toBe(true)
+      expect(await exists(path.join(wtA!.path, 'feature.txt'))).toBe(true)
+
+      // 8. Final full removal (discarding the unmerged branch) cleans container and all branches.
+      const finalInspect = await worktrees.inspect(superRepo, fullRecord)
+      expect(finalInspect.uncommitted).toBe(0)
+      const removed = await worktrees.remove(superRepo, fullRecord, {
+        branch: 'discard',
+        expected: finalInspect,
+      })
+      expect(removed).toEqual({ branchDeleted: true })
+      expect(await exists(fullRecord.path)).toBe(false)
+      expect(git(superRepo, 'branch', '--list', fullRecord.branch).trim()).toBe('')
+      expect(git(subA, 'branch', '--list', fullRecord.branch).trim()).toBe('')
+      expect(git(subB, 'branch', '--list', fullRecord.branch).trim()).toBe('')
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }

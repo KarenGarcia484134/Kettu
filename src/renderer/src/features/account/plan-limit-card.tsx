@@ -3,6 +3,7 @@ import { useSortable } from '@dnd-kit/react/sortable'
 import { ArrowReloadHorizontalIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { PlanLimit } from '@shared/agent-host'
+import { resolvePlanCardFaceLayout } from '@shared/plan-limits'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark, AgentTile } from '@renderer/components/agents/agent-mark'
 import { PlanRings } from '@renderer/components/plan-rings'
@@ -25,7 +26,7 @@ import type { CardResets } from '@renderer/lib/plan-readings'
 import { cn } from '@renderer/lib/utils'
 import { prefersReducedMotion } from '@renderer/stores/settings'
 import { useHostName, useWindowHost } from '@renderer/stores/window-host'
-import { hasModelGroups, joinPlanTier, type PlanCard } from './model'
+import { hasModelGroups, joinPlanTier, planCardModelGroups, type PlanCard } from './model'
 
 /**
  * An account's plan windows: its rings and, from the outer ring in, each window's figure. It
@@ -74,7 +75,7 @@ export function PlanLimitCard({
           />
         }
       >
-        <CardFace card={card} />
+        <CardFace card={card} fullWidth={fullWidth} />
       </HoverCardTrigger>
       <HoverCardContent side="right" align="start" sideOffset={6} className="w-77 p-3">
         <PlanLimitCardDetails card={card} />
@@ -127,7 +128,29 @@ export function PlanLimitCardDetails({ card, holding }: { card: PlanCard; holdin
   )
 }
 
-function CardFace({ card }: { card: PlanCard }) {
+function poolRingStroke(count: number): { stroke: number; gap: number } {
+  if (count <= 1) return { stroke: 4.2, gap: 0 }
+  if (count === 2) return { stroke: 3.8, gap: 1.8 }
+  return ringStroke(count, 32)
+}
+
+function ResetBadge({ resets, inline = false }: { resets: CardResets; inline?: boolean }) {
+  const { t } = useTranslation('usage')
+  return (
+    <span
+      className={cn(
+        'flex h-3.5 shrink-0 items-center justify-center gap-0.5 rounded-full bg-[color-mix(in_srgb,var(--shell-accent)_14%,var(--bg-surface))] px-1.25 text-badge leading-3.5 font-medium text-(--primary-foreground) tabular',
+        !inline && 'absolute -right-1.5 -bottom-px shadow-[0_0_0_1.5px_var(--bg-surface)]',
+      )}
+    >
+      <Icon icon={ArrowReloadHorizontalIcon} size={10} />
+      <span aria-hidden>{resets.count}</span>
+      <span className="sr-only">{t('resets.count', { count: resets.count })}</span>
+    </span>
+  )
+}
+
+function CardFace({ card, fullWidth }: { card: PlanCard; fullWidth: boolean }) {
   const { t } = useTranslation(['sidebar', 'composer', 'common', 'usage'])
   const view = useLimitView()
   const windowHost = useWindowHost()
@@ -136,6 +159,8 @@ function CardFace({ card }: { card: PlanCard }) {
   const scopedHost = windowHost.kind === 'all' && card.hostScoped ? hostName(card.hostId) : null
   const count = card.windows.length
   const groups = hasModelGroups(card)
+  const poolGroups = fullWidth ? planCardModelGroups(card) : null
+  const headerResets = poolGroups ? card.resets : null
   const amounts = card.windows.flatMap((window) => {
     if (!window.amount) return []
     const unit =
@@ -147,117 +172,187 @@ function CardFace({ card }: { card: PlanCard }) {
     const amount = planAmount(window.amount.used, window.amount.total, window.amount.unit, unit)
     return [{ id: window.id, amount }]
   })
+  const { hasFooterRows, centerBody } = resolvePlanCardFaceLayout({
+    amountCount: amounts.length,
+    balanceCount: card.balances.length,
+  })
   return (
     <>
-      <span className="flex h-4 min-w-0 items-center gap-1.25">
+      <span className="flex h-4 min-w-0 shrink-0 items-center gap-1.25">
         <AgentMark agent={card.agentId} hostId={card.hostId} size={14} />
         <span className="min-w-0 truncate text-small font-medium text-primary">{card.name}</span>
-        {card.tier && (
-          <span className="ml-auto shrink-0 text-badge leading-3.75 font-medium text-tertiary">
-            {card.tier}
+        {(headerResets || card.tier) && (
+          <span className="ml-auto flex shrink-0 items-center gap-1.25">
+            {headerResets && <ResetBadge resets={headerResets} inline />}
+            {card.tier && (
+              <span className="shrink-0 text-badge leading-3.75 font-medium text-tertiary">
+                {card.tier}
+              </span>
+            )}
           </span>
         )}
       </span>
       {scopedHost && (
-        <span className="mt-0.5 flex min-w-0 items-center gap-1 text-badge leading-3.5 text-tertiary">
+        <span className="mt-0.5 flex min-w-0 shrink-0 items-center gap-1 text-badge leading-3.5 text-tertiary">
           <HostIcon platform={hostInfo.platform} className="size-2.75 shrink-0" />
           <span className="min-w-0 truncate">{scopedHost}</span>
         </span>
       )}
-      <span className="mt-1.75 flex min-w-0 items-center gap-2.25">
-        <span className="relative flex shrink-0">
-          {count > 0 ? (
-            <PlanRings
-              rings={[...card.windows].reverse().map((w) => ({
-                id: w.id,
-                percent: shownPercent(w.percent, view),
-                level: w.level,
-              }))}
-              size={36}
-              {...(count > 3
-                ? ringStroke(count, 36)
-                : { stroke: count > 2 ? 3.5 : count > 1 ? 4 : 4.5, gap: count > 2 ? 1.5 : 2 })}
-              track="neutral"
-              className="size-9"
-            />
-          ) : (
-            <span aria-hidden className="size-9 shrink-0 rounded-full border border-border-soft" />
-          )}
-          {card.resets && (
-            <span className="absolute -right-1.5 -bottom-1 flex h-3.5 items-center justify-center gap-0.5 rounded-full bg-[color-mix(in_srgb,var(--shell-accent)_14%,var(--bg-surface))] px-1.25 text-badge leading-3.5 font-medium text-(--primary-foreground) tabular shadow-[0_0_0_1.5px_var(--bg-surface)]">
-              <Icon icon={ArrowReloadHorizontalIcon} size={10} />
-              <span aria-hidden>{card.resets.count}</span>
-              <span className="sr-only">
-                {t('usage:resets.count', { count: card.resets.count })}
+      {poolGroups ? (
+        <span className="kettu-plan-card__pools">
+          {poolGroups.map((group) => (
+            <span key={group.key} className="kettu-plan-card__pool">
+              <span className="kettu-plan-card__pool-name" title={group.fullName}>
+                <span aria-hidden>{group.title}</span>
+                <span className="sr-only">{group.fullName}</span>
               </span>
-            </span>
-          )}
-        </span>
-        <span className="flex min-w-0 flex-1 flex-col gap-px">
-          {card.windows.map((w) => {
-            const parts = { kind: w.window, count: null, scope: w.model }
-            const name = windowLabel(parts)
-            // Model groups have windows of two lengths each, so their lines name the length and
-            // the group; another model's line is named for the model alone.
-            const short = w.model && !groups ? w.model : windowShort(parts)
-            return (
-              <span key={w.id} className="flex min-w-0 flex-col gap-px">
-                <span className="flex justify-between gap-1 text-caption leading-3.25 whitespace-nowrap">
-                  <span aria-hidden className="min-w-0 truncate text-tertiary">
-                    {short}
-                  </span>
-                  <span
-                    aria-hidden
-                    className={cn(
-                      'tabular shrink-0',
-                      w.level === 'ok' ? 'text-primary' : LIMIT_TEXT[w.level],
-                    )}
-                  >
-                    {shownPercent(w.percent, view)}%
-                  </span>
-                  <span className="sr-only">
-                    {t(
-                      view === 'left' ? 'sidebar:account.limitLeft' : 'sidebar:account.limitUsed',
-                      {
-                        window: name,
-                        percent: shownPercent(w.percent, view),
-                      },
-                    )}
-                  </span>
+              <span className="kettu-plan-card__pool-body">
+                <PlanRings
+                  rings={[...group.windows].reverse().map((w) => ({
+                    id: w.id,
+                    percent: shownPercent(w.percent, view),
+                    level: w.level,
+                  }))}
+                  size={32}
+                  {...poolRingStroke(group.windows.length)}
+                  track="neutral"
+                  className="size-8"
+                />
+                <span className="flex min-w-0 flex-1 flex-col gap-px">
+                  {group.windows.map((w) => {
+                    const name = windowLabel({ kind: w.window, count: null, scope: w.model })
+                    const short = windowShort({ kind: w.window, count: null, scope: null })
+                    return (
+                      <span
+                        key={w.id}
+                        className="flex justify-between gap-1 text-caption leading-3.25 whitespace-nowrap"
+                      >
+                        <span aria-hidden className="min-w-0 truncate text-tertiary">
+                          {short}
+                        </span>
+                        <span
+                          aria-hidden
+                          className={cn(
+                            'tabular shrink-0',
+                            w.level === 'ok' ? 'text-primary' : LIMIT_TEXT[w.level],
+                          )}
+                        >
+                          {shownPercent(w.percent, view)}%
+                        </span>
+                        <span className="sr-only">
+                          {t(
+                            view === 'left'
+                              ? 'sidebar:account.limitLeft'
+                              : 'sidebar:account.limitUsed',
+                            {
+                              window: name,
+                              percent: shownPercent(w.percent, view),
+                            },
+                          )}
+                        </span>
+                      </span>
+                    )
+                  })}
                 </span>
               </span>
-            )
-          })}
+            </span>
+          ))}
         </span>
-      </span>
-      {amounts.map(({ id, amount }) => (
-        <span
-          key={id}
-          className="-mt-px min-w-0 truncate text-badge leading-3.25 text-tertiary tabular whitespace-nowrap"
-          title={amount}
-        >
-          {amount}
-        </span>
-      ))}
-      {card.balances.map((balance) => (
-        <span
-          key={`${balance.label}/${balance.currency}`}
-          className="-mt-px flex min-w-0 justify-between gap-0 text-badge leading-3.25 tracking-tight whitespace-nowrap"
-        >
-          <span className="min-w-0 truncate text-tertiary">{balanceLabel(balance.label)}</span>
-          <span className="shrink-0 text-primary tabular">
-            {planBalance(
-              balance.amount,
-              balance.currency,
-              balance.currency === 'credits'
-                ? t('usage:limits.units.credits')
-                : balance.currency === 'requests'
-                  ? t('usage:limits.units.premiumRequests')
-                  : balance.currency,
+      ) : (
+        <span className={cn('mt-1.75 flex min-w-0 items-center gap-2.25', centerBody && 'flex-1')}>
+          <span className="relative flex shrink-0">
+            {count > 0 ? (
+              <PlanRings
+                rings={[...card.windows].reverse().map((w) => ({
+                  id: w.id,
+                  percent: shownPercent(w.percent, view),
+                  level: w.level,
+                }))}
+                size={36}
+                {...(count > 3
+                  ? ringStroke(count, 36)
+                  : { stroke: count > 2 ? 3.5 : count > 1 ? 4 : 4.5, gap: count > 2 ? 1.5 : 2 })}
+                track="neutral"
+                className="size-9"
+              />
+            ) : (
+              <span
+                aria-hidden
+                className="size-9 shrink-0 rounded-full border border-border-soft"
+              />
             )}
+            {card.resets && <ResetBadge resets={card.resets} />}
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col gap-px">
+            {card.windows.map((w) => {
+              const parts = { kind: w.window, count: null, scope: w.model }
+              const name = windowLabel(parts)
+              // Model groups have windows of two lengths each, so their lines name the length and
+              // the group; another model's line is named for the model alone.
+              const short = w.model && !groups ? w.model : windowShort(parts)
+              return (
+                <span key={w.id} className="flex min-w-0 flex-col gap-px">
+                  <span className="flex justify-between gap-1 text-caption leading-3.25 whitespace-nowrap">
+                    <span aria-hidden className="min-w-0 truncate text-tertiary">
+                      {short}
+                    </span>
+                    <span
+                      aria-hidden
+                      className={cn(
+                        'tabular shrink-0',
+                        w.level === 'ok' ? 'text-primary' : LIMIT_TEXT[w.level],
+                      )}
+                    >
+                      {shownPercent(w.percent, view)}%
+                    </span>
+                    <span className="sr-only">
+                      {t(
+                        view === 'left' ? 'sidebar:account.limitLeft' : 'sidebar:account.limitUsed',
+                        {
+                          window: name,
+                          percent: shownPercent(w.percent, view),
+                        },
+                      )}
+                    </span>
+                  </span>
+                </span>
+              )
+            })}
           </span>
         </span>
-      ))}
+      )}
+      {hasFooterRows && (
+        <span className="mt-1 flex min-w-0 flex-col gap-0.5">
+          {amounts.map(({ id, amount }) => (
+            <span
+              key={id}
+              className="min-w-0 truncate text-badge leading-3.25 text-tertiary tabular whitespace-nowrap"
+              title={amount}
+            >
+              {amount}
+            </span>
+          ))}
+          {card.balances.map((balance) => (
+            <span
+              key={`${balance.label}/${balance.currency}`}
+              className="flex min-w-0 justify-between gap-0 text-badge leading-3.25 tracking-tight whitespace-nowrap"
+            >
+              <span className="min-w-0 truncate text-tertiary">{balanceLabel(balance.label)}</span>
+              <span className="shrink-0 text-primary tabular">
+                {planBalance(
+                  balance.amount,
+                  balance.currency,
+                  balance.currency === 'credits'
+                    ? t('usage:limits.units.credits')
+                    : balance.currency === 'requests'
+                      ? t('usage:limits.units.premiumRequests')
+                      : balance.currency,
+                )}
+              </span>
+            </span>
+          ))}
+        </span>
+      )}
     </>
   )
 }
