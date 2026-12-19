@@ -242,6 +242,50 @@ describe('AgentOptionsStore degraded Antigravity config guard (#6524)', () => {
       codebuddyModels.choices,
     )
   })
+
+  it('preserves cached Devin models against empty-choice started() and opened() updates (#6684)', async () => {
+    const root = await tempFolder('kettu-devin-options-')
+    let changedCalls = 0
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(root, () => {}),
+      changed: () => {
+        changedCalls++
+      },
+    })
+
+    const devinModels: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'swe-2-1-max',
+      choices: [
+        { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+        { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+      ],
+    }
+    const emptyModels: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: '',
+      choices: [],
+    }
+
+    store.started('devin', [MODE_OPTION, devinModels], '/repo')
+    const callsAfterSeed = changedCalls
+
+    expect(store.started('devin', [MODE_OPTION, emptyModels], '/repo')).toEqual([])
+    expect(store.started('devin', [MODE_OPTION], '/repo')).toEqual([])
+    store.opened('devin', [MODE_OPTION, emptyModels])
+    store.opened('devin', [MODE_OPTION])
+
+    expect(changedCalls).toBe(callsAfterSeed)
+    expect(store.get('devin')?.config.find((o) => o.category === 'model')?.choices).toEqual(
+      devinModels.choices,
+    )
+  })
 })
 
 describe('start option normalization, wanted deduplication, and pre-start validation (#6624)', () => {
@@ -400,5 +444,155 @@ describe('start option normalization, wanted deduplication, and pre-start valida
     expect(
       preValidateStartValues('claude-code', 'Claude Code', { model: 'anything' }, null),
     ).toBeNull()
+  })
+
+  it('preserves started default speed values in speeds map across chose, seen, and opened (#6953)', async () => {
+    const root = await tempFolder('kettu-agent-options-speed-')
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(root, () => {}),
+      changed: () => {},
+      now: () => 1_700_000_000_000,
+    })
+
+    const modelOpt: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gpt-5.4',
+      choices: [
+        { value: 'gpt-5.4', name: '5.4' },
+        { value: 'gpt-6.3-astra', name: '6.3 Astra' },
+      ],
+    }
+    const fastOn: ConfigOption = {
+      id: 'fast-mode',
+      name: 'Fast mode',
+      category: 'model_config',
+      type: 'boolean',
+      value: true,
+    }
+    const fastOff: ConfigOption = { ...fastOn, value: false }
+
+    store.started('codex', [modelOpt, fastOn], '/repo', undefined, {
+      'gpt-5.4': fastOn,
+      'gpt-6.3-astra': fastOn,
+    })
+    expect(store.get('codex')?.speeds?.['gpt-6.3-astra']?.value).toBe(true)
+
+    // Choosing fast-mode=false in a session remembers false without overwriting cached default.
+    store.chose('codex', fastOn, false, [{ ...modelOpt, value: 'gpt-6.3-astra' }, fastOff])
+    expect(store.rememberedOf('codex')).toEqual({ 'fast-mode': false })
+    expect(store.get('codex')?.speeds?.['gpt-6.3-astra']?.value).toBe(true)
+
+    // seen() and opened() from a session with fast-mode=false keep the started default intact.
+    store.seen('codex', [{ ...modelOpt, value: 'gpt-6.3-astra' }, fastOff])
+    expect(store.get('codex')?.speeds?.['gpt-6.3-astra']?.value).toBe(true)
+    store.opened('codex', [{ ...modelOpt, value: 'gpt-6.3-astra' }, fastOff], undefined, {
+      'gpt-5.4': fastOff,
+      'gpt-6.3-astra': fastOff,
+    })
+    expect(store.get('codex')?.speeds?.['gpt-5.4']?.value).toBe(true)
+    expect(store.get('codex')?.speeds?.['gpt-6.3-astra']?.value).toBe(true)
+  })
+
+  it('drops stale remembered speed options across peer ids, no-speed default models, and external config changes (#7270)', async () => {
+    const root = await tempFolder('kettu-agent-options-speed-sync-')
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(root, () => {}),
+      changed: () => {},
+      now: () => 1_700_000_000_000,
+    })
+
+    const modelOpt: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gpt-6.3-astra',
+      choices: [
+        { value: 'gpt-6-luna', name: '6 Luna' },
+        { value: 'gpt-6.3-astra', name: '6.3 Astra' },
+        { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+      ],
+    }
+    const fastOff: ConfigOption = {
+      id: 'fast-mode',
+      name: 'Fast mode',
+      category: 'model_config',
+      type: 'boolean',
+      value: false,
+    }
+    const fastOn: ConfigOption = { ...fastOff, value: true }
+    const speedStd: ConfigOption = {
+      id: 'service-tier',
+      name: 'Speed',
+      category: 'model_config',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Standard' },
+        { value: 'priority', name: 'Fast' },
+        { value: 'ultrafast', name: 'Ultrafast' },
+      ],
+    }
+    const speedFast: ConfigOption = { ...speedStd, value: 'priority' }
+
+    // 1. Cross-id peer remembered speed ('service-tier': 'default') is cleared when default 'fast-mode' turns on.
+    store.started('codex', [modelOpt, fastOff], '/repo-a', undefined, {
+      'gpt-6-luna': null,
+      'gpt-6.3-astra': fastOff,
+      'gpt-6.2-sol': speedStd,
+    })
+    store.chose('codex', speedStd, 'default', [{ ...modelOpt, value: 'gpt-6.2-sol' }, speedStd])
+    expect(store.rememberedOf('codex')).toEqual({ 'service-tier': 'default' })
+
+    const replacedCross = store.started('codex', [modelOpt, fastOn], '/repo-a', undefined, {
+      'gpt-6-luna': null,
+      'gpt-6.3-astra': fastOn,
+      'gpt-6.2-sol': speedFast,
+    })
+    expect(store.rememberedOf('codex')).toEqual({})
+    expect(replacedCross).toHaveLength(1)
+    expect(replacedCross[0]?.option.value).toBe('priority')
+
+    // 2. When default model has no speed option (only modelSpeeds changed) and config changes externally
+    // in a previously unseen folder, stale remembered 'fast-mode': false is still dropped.
+    const noSpeedModelOpt: ConfigOption = { ...modelOpt, value: 'gpt-6-luna' }
+    store.started('codex', [noSpeedModelOpt], '/repo-a', undefined, {
+      'gpt-6-luna': null,
+      'gpt-6.3-astra': fastOff,
+      'gpt-6.2-sol': speedStd,
+    })
+    store.chose('codex', fastOff, false, [modelOpt, fastOff])
+    expect(store.rememberedOf('codex')).toEqual({ 'fast-mode': false })
+
+    const replacedUnseen = store.started(
+      'codex',
+      [noSpeedModelOpt],
+      '/reports-dir',
+      undefined,
+      {
+        'gpt-6-luna': null,
+        'gpt-6.3-astra': fastOn,
+        'gpt-6.2-sol': speedFast,
+      },
+      { externalConfigChanged: true },
+    )
+    expect(store.rememberedOf('codex')).toEqual({})
+    expect(replacedUnseen).toHaveLength(1)
+    expect(replacedUnseen[0]?.option.id).toBe('fast-mode')
+    expect(replacedUnseen[0]?.option.value).toBe(true)
+
+    // 3. Explicit user pick made AFTER fast turned on is preserved on subsequent starts when config does not change.
+    store.chose('codex', fastOn, false, [modelOpt, fastOff])
+    expect(store.rememberedOf('codex')).toEqual({ 'fast-mode': false })
+    const kept = store.started('codex', [noSpeedModelOpt], '/reports-dir', undefined, {
+      'gpt-6-luna': null,
+      'gpt-6.3-astra': fastOn,
+      'gpt-6.2-sol': speedFast,
+    })
+    expect(kept).toEqual([])
+    expect(store.rememberedOf('codex')).toEqual({ 'fast-mode': false })
   })
 })

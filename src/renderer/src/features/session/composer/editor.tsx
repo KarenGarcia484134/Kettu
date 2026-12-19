@@ -21,7 +21,8 @@ import {
   type Extension,
 } from '@codemirror/state'
 import { EditorView, keymap, placeholder as placeholderText } from '@codemirror/view'
-import { composerBoxHeightValue, useComposerHeight } from '@renderer/stores/composer-height'
+import { COMPOSER_PLACEHOLDER_THEME } from '@shared/composer-placeholder-style'
+import { composerBoxHeightStyle, useComposerHeight } from '@renderer/stores/composer-height'
 import { cjkWordKeymap, cjkWordMouseSelection } from './cjk-words'
 import { ARTIFACT_DRAG_TYPE } from './artifact-attachments'
 import { chipHooks, chips, keepLinkAsTextSpec, type ChipHooks } from './editor-chips'
@@ -143,9 +144,11 @@ const theme = EditorView.theme({
   },
   '.cm-content': {
     padding: 'var(--box-padding)',
-    // Fills a fixed box, so a press anywhere in it lands in the text.
-    minHeight: 'var(--box-min-height)',
-    alignSelf: 'stretch',
+    // Fill a fixed box via `--box-content-min-height: 100%` while preserving `.cm-scroller`'s
+    // `align-items: flex-start` so `.cm-content` grows to full document height on long scrolls.
+    // `align-self: stretch` clamps `.cm-content` to the scroller height, causing CodeMirror's
+    // IntersectionObserver to treat scrolled content as off-screen and stop updating the viewport.
+    minHeight: 'var(--box-content-min-height, var(--box-min-height))',
     fontSize: 'var(--thread-prose-size, 14px)',
     caretColor: 'var(--control-on)',
     // Otherwise the content grows to its longest line, and the placeholder's 100% would be its
@@ -153,43 +156,7 @@ const theme = EditorView.theme({
     width: '100%',
   },
   '.cm-line': { padding: '0' },
-  // Cap wrapped empty-box suggestions to 4 lines so an unusually long guess never blows out the
-  // composer height while the inline placeholder keeps the empty editor's caret one line tall.
-  '.cm-line:has(.cm-suggestion)': {
-    display: '-webkit-box',
-    WebkitBoxOrient: 'vertical',
-    WebkitLineClamp: '4',
-    overflow: 'hidden',
-  },
-  // One line, cut with an ellipsis, so a long placeholder does not make the caret two lines tall.
-  '.cm-placeholder': {
-    maxWidth: '100%',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    color: 'var(--text-placeholder)',
-    // Let right-clicks on the placeholder hit the editable `.cm-content` underneath so an empty
-    // composer stays editable for the native context menu.
-    pointerEvents: 'none',
-  },
-  // Inline flow lets long Tab suggestions wrap naturally across lines with the Tab keycap trailing
-  // at the end of the text, without making the placeholder an inline-block box that stretches the
-  // empty editor's native caret to multiple lines tall.
-  '.cm-placeholder:has(.cm-suggestion)': {
-    display: 'inline',
-    overflow: 'visible',
-    textOverflow: 'clip',
-    whiteSpace: 'normal',
-    overflowWrap: 'anywhere',
-  },
-  '.cm-suggestion': {
-    display: 'inline',
-  },
-  '.cm-suggestion-text': {
-    display: 'inline',
-    whiteSpace: 'pre-wrap',
-    overflowWrap: 'anywhere',
-  },
+  ...COMPOSER_PLACEHOLDER_THEME,
   // The command as marks, colored text as a sent message shows it, so the caret moves through it.
   '.cm-chip-command': { color: 'var(--control-on)', fontWeight: 'var(--font-weight-medium)' },
   '.cm-chip-slash': { color: 'color-mix(in srgb, var(--control-on) 55%, transparent)' },
@@ -552,7 +519,7 @@ export function ComposerEditor({
           '--box-min-height': size.minHeight,
           '--box-line-height': size.lineHeight,
           // Capped for a window shorter than when it was dragged.
-          ...(fixed === null ? {} : { '--box-height': composerBoxHeightValue(fixed) }),
+          ...composerBoxHeightStyle(fixed),
         } as CSSProperties
       }
     />

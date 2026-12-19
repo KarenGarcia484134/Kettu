@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type ReactElement,
   type ReactNode,
 } from 'react'
@@ -18,14 +19,12 @@ import {
   MoreHorizontalIcon,
   PinIcon,
   PinOffIcon,
-  RoboticIcon,
   UserIcon,
 } from '@hugeicons/core-free-icons'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionPullRequest, SessionSummary } from '@shared/agent-host'
-import { resolveTaskBotOwner } from '@shared/bot-sidebar-state'
 import { nodeHasDraft } from '@shared/sidebar-drafts'
 import type { TaskSummary, TaskView } from '@shared/workflow'
 import { allTaskStepSessionIds } from '@shared/workflow-step-rows'
@@ -69,11 +68,14 @@ import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
-import { useBotsStore } from '@renderer/stores/bots'
 import { sessionTitle, useSessionsStore, type SessionNode } from '@renderer/stores/sessions'
 import { startedSteps, type StepRow } from '@renderer/stores/tasks'
 import { useTaskDragSource } from '@renderer/features/split/session-drag-model'
-import { useSidebarRowSortState } from '@renderer/features/split/sidebar-reorder'
+import {
+  SIDEBAR_SORT_LAYOUT_TRANSITION,
+  SIDEBAR_SORT_LAYOUT_TRANSITION_INSTANT,
+  useSidebarRowSortState,
+} from '@renderer/features/split/sidebar-reorder'
 import { openSession, openTask, useViewStore } from '@renderer/stores/view'
 import { useDraftedSelector, useHasSessionDraft } from '@renderer/features/session/composer/drafts'
 import { RemoteHostPill } from './host-pill'
@@ -88,7 +90,8 @@ import { RowBody, RowEnd, SessionIndicator } from './session-indicator'
 import { DeleteSessionDialog, SessionMenuItems } from './session-menu'
 import { runSessionMenuAccelerator } from './session-menu-model'
 import { sessionPullRequests } from './session-prs'
-import { INDENT_PAD, NESTED_STEP, ROW_PAD, TreeLine } from './session-row'
+import { INDENT_PAD, NESTED_STEP, ROW_PAD, TREE_LINE_OFFSET } from '@shared/sidebar-tree'
+import { TreeLine } from './tree-line'
 import { PullRequestsBadge } from './pr-badge'
 import { useIsSessionTabStop } from './tab-stop-store'
 import { useHoverOutputsPrefetch } from './use-hover-prefetch'
@@ -129,6 +132,7 @@ export const TaskRow = memo(function TaskRow({
   indent = false,
   flat = false,
   sortGroupKey,
+  pastLimit = false,
 }: {
   task: TaskSummary
   origin?: SessionNode
@@ -146,6 +150,8 @@ export const TaskRow = memo(function TaskRow({
   flat?: boolean
   /** Sortable sidebar group key when this task row can be reordered by dragging. */
   sortGroupKey?: string
+  /** True when rendered past a collapsed group's 5-row limit (excluded from drag shifts). */
+  pastLimit?: boolean
 }) {
   const { t } = useTranslation(['tasks', 'sidebar'])
   const hostId = hostOfPath(task.projectPath)
@@ -207,7 +213,8 @@ export const TaskRow = memo(function TaskRow({
   const rename = useRenaming(() => row.current?.querySelector<HTMLElement>('[data-sidebar-row]'))
   const reorderGroup = flat ? undefined : sortGroupKey
   const drag = useTaskDragSource(task.id, reorderGroup, rename.renaming)
-  const sortState = useSidebarRowSortState(reorderGroup, task.id)
+  const sortState = useSidebarRowSortState(reorderGroup, task.id, drag.draggableId)
+  const reduceMotion = useReducedMotionConfig()
   const ownHints = useRenameHints(rename.renaming)
   const base = indent ? INDENT_PAD : ROW_PAD
   const status = withOrigin(
@@ -217,21 +224,6 @@ export const TaskRow = memo(function TaskRow({
   const { prs, sessionByUrl } = useMemo(() => pullRequestsOf(sessions), [sessions])
   const hasBadges = prs.length > 0
   const activeBadgeOpen = hasBadges && badgeOpen
-  const fromSessionId = !context ? (task.from?.sessionId ?? null) : null
-  const fromSessionBot = useSessionsStore((s) =>
-    fromSessionId ? s.byId[fromSessionId]?.bot : undefined,
-  )
-  const botBadgeLabel = useBotsStore((s) => {
-    if (!fromSessionId) return null
-    const owner = resolveTaskBotOwner(
-      task,
-      fromSessionBot ? { [fromSessionId]: { bot: fromSessionBot } as SessionSummary } : {},
-      s.byId,
-      s.requestsById,
-    )
-    if (!owner) return null
-    return owner.botName || t('sidebar:row.botBadgeFallback')
-  })
   const folded = hasSteps && !expanded
   const hasDraft = useDraftedSelector(
     (ids) =>
@@ -242,10 +234,7 @@ export const TaskRow = memo(function TaskRow({
     false,
   )
   const hasEndContent =
-    hasDraft ||
-    Boolean(botBadgeLabel) ||
-    Boolean(remoteHostPill) ||
-    (!away && hasSessionIndicator(status, null))
+    hasDraft || Boolean(remoteHostPill) || (!away && hasSessionIndicator(status, null))
   const stepCount = steps.length + (originId !== undefined ? 1 : 0)
   const progress =
     folded && task.status === 'running' && task.at !== null
@@ -262,11 +251,13 @@ export const TaskRow = memo(function TaskRow({
       role="button"
       tabIndex={-1}
       aria-label={expanded ? t('row.collapse') : t('row.expand')}
+      onMouseDown={(event) => event.preventDefault()}
       onClick={(event) => {
         event.stopPropagation()
         setExpanded(!expanded)
       }}
-      className="-mr-1.5 -ml-4 grid size-3.5 shrink-0 place-items-center rounded-sm text-(--faint) hover:text-(--ink)"
+      onDoubleClick={(event) => event.stopPropagation()}
+      className="kettu-row-fold-toggle -mr-1.5 -ml-4 grid size-3.5 shrink-0 place-items-center rounded-sm text-(--faint) outline-none hover:text-(--ink)"
     >
       <Glyph icon={expanded ? ArrowDown01Icon : ArrowRight01Icon} size={12} />
     </span>
@@ -305,11 +296,13 @@ export const TaskRow = memo(function TaskRow({
                 ? t('row.collapse')
                 : t('row.expand')
           }
+          onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
             event.stopPropagation()
             setExpanded(!expanded)
           }}
-          className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] font-normal text-(--faint) tabular-nums hover:bg-(--hover) hover:text-(--ink)"
+          onDoubleClick={(event) => event.stopPropagation()}
+          className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] font-normal text-(--faint) tabular-nums outline-none hover:bg-(--hover) hover:text-(--ink)"
         >
           <span>{progress ? t('progress', progress) : stepCount}</span>
           <Glyph icon={expanded ? ArrowDown01Icon : ArrowRight01Icon} size={11} />
@@ -325,27 +318,12 @@ export const TaskRow = memo(function TaskRow({
         )
       )}
       <RowEnd empty={!hasEndContent}>
-        {botBadgeLabel && (
-          <span
-            data-task-bot-tag=""
-            title={t('sidebar:row.botWorkTooltip', { bot: botBadgeLabel })}
-            className={cn(
-              'kettu-bot-tag inline-flex h-4.25 max-w-20 shrink-0 items-center gap-0.75 rounded px-1.25 text-caption leading-none text-tertiary',
-              current ? 'bg-surface' : 'bg-subtle',
-            )}
-          >
-            <Glyph icon={RoboticIcon} size={10} className="shrink-0 opacity-75" />
-            <span className="truncate">{botBadgeLabel}</span>
-          </span>
-        )}
         {hasDraft && (
           <span
             data-session-draft-tag=""
+            data-surface={current ? '' : undefined}
             title={t('sidebar:row.draftTooltip')}
-            className={cn(
-              'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
-              current ? 'bg-surface' : 'bg-subtle',
-            )}
+            className="kettu-draft-tag"
           >
             {t('sidebar:row.draft')}
           </span>
@@ -429,13 +407,32 @@ export const TaskRow = memo(function TaskRow({
       />
     ) : null
 
+  const layoutActive =
+    Boolean(reorderGroup) &&
+    (sortState.groupSorting || sortState.groupSettling) &&
+    !sortState.settlingSelf
+
   return (
     <motion.li
       className={cn('flex flex-col', reorderGroup && 'kettu-sort-row')}
       data-sort-row-id={reorderGroup ? task.id : undefined}
-      data-indent={reorderGroup && indent ? '' : undefined}
-      data-dragging={sortState.dragging ? '' : undefined}
-      data-drop={sortState.drop ?? undefined}
+      data-sort-past-limit={reorderGroup && pastLimit ? '' : undefined}
+      data-sort-active={sortState.groupSorting ? '' : undefined}
+      data-sort-slot={sortState.slotHidden ? '' : undefined}
+      data-shift={sortState.shift !== 0 ? (sortState.shift < 0 ? 'up' : 'down') : undefined}
+      style={
+        sortState.shift !== 0
+          ? ({ '--kettu-sort-shift': `${sortState.shift}px` } as CSSProperties)
+          : undefined
+      }
+      layout={layoutActive ? 'position' : false}
+      transition={
+        layoutActive
+          ? reduceMotion
+            ? SIDEBAR_SORT_LAYOUT_TRANSITION_INSTANT
+            : SIDEBAR_SORT_LAYOUT_TRANSITION
+          : undefined
+      }
       variants={variants}
       initial={isReturning(task.id) ? 'hidden' : false}
       animate="shown"
@@ -631,14 +628,14 @@ const OriginRowItem = memo(function OriginRowItem({
   const cache = useSessionCache(summary)
   const gone = useGoneLabel(cache)
   const expiring = cache?.state === 'ending' ? cache.cache : null
-  const status = rowStatus(node, true)
+  const status = rowStatus(node, false)
   const hasDraft = useHasSessionDraft(summary.id)
   const hasEndContent = hasDraft || (!away && hasSessionIndicator(status, expiring))
   const open = () => openSession(summary.id, summary.projectPath)
 
   return (
     <motion.li
-      className="flex flex-col"
+      className="relative flex flex-col"
       variants={variants}
       initial={false}
       animate="shown"
@@ -652,9 +649,7 @@ const OriginRowItem = memo(function OriginRowItem({
         label={sessionTitle(summary)}
         subagents={away ? undefined : node.subagents}
         onOpen={open}
-        base={base}
         indent={indent}
-        last={last && children.length === 0}
         renderButton={({ onOpenMenu, onBeforeClick }) => (
           <button
             type="button"
@@ -690,11 +685,9 @@ const OriginRowItem = memo(function OriginRowItem({
                 {hasDraft && (
                   <span
                     data-session-draft-tag=""
+                    data-surface={current ? '' : undefined}
                     title={t('sidebar:row.draftTooltip')}
-                    className={cn(
-                      'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
-                      current ? 'bg-surface' : 'bg-subtle',
-                    )}
+                    className="kettu-draft-tag"
                   >
                     {t('sidebar:row.draft')}
                   </span>
@@ -707,7 +700,7 @@ const OriginRowItem = memo(function OriginRowItem({
       />
       {/* 修复 #4157：递归展示从 Started here 原对话派生出的嵌套子会话，避免侧栏不可见。 */}
       {children.length > 0 && (
-        <ul className="flex flex-col" style={{ paddingLeft: NESTED_STEP }}>
+        <ul className="flex flex-col">
           <AnimatePresence initial={false}>
             {children.map((child, i) => (
               <SessionRow
@@ -716,12 +709,14 @@ const OriginRowItem = memo(function OriginRowItem({
                 tabStopDisabled={tabStopDisabled}
                 onOpen={openNestedSession}
                 indent={indent}
+                depth={2}
                 branch={i === children.length - 1 ? 'last' : 'middle'}
               />
             ))}
           </AnimatePresence>
         </ul>
       )}
+      <TreeLine last={last} left={base + TREE_LINE_OFFSET} />
     </motion.li>
   )
 })
@@ -822,7 +817,7 @@ const StepRowItem = memo(function StepRowItem({
 
   return (
     <motion.li
-      className="flex flex-col"
+      className="relative flex flex-col"
       variants={variants}
       initial={false}
       animate="shown"
@@ -835,9 +830,7 @@ const StepRowItem = memo(function StepRowItem({
         status={status}
         label={name}
         onOpen={open}
-        base={base}
         indent={indent}
-        last={last}
         renderButton={({ onOpenMenu, onBeforeClick }) => (
           <button
             type="button"
@@ -892,11 +885,9 @@ const StepRowItem = memo(function StepRowItem({
                 {hasDraft && (
                   <span
                     data-session-draft-tag=""
+                    data-surface={current ? '' : undefined}
                     title={t('sidebar:row.draftTooltip')}
-                    className={cn(
-                      'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
-                      current ? 'bg-surface' : 'bg-subtle',
-                    )}
+                    className="kettu-draft-tag"
                   >
                     {t('sidebar:row.draft')}
                   </span>
@@ -912,6 +903,7 @@ const StepRowItem = memo(function StepRowItem({
           </button>
         )}
       />
+      <TreeLine last={last} left={base + TREE_LINE_OFFSET} />
     </motion.li>
   )
 })
@@ -929,9 +921,7 @@ function NestedSessionRow({
   label,
   subagents,
   onOpen,
-  base,
   indent,
-  last,
   renderButton,
 }: {
   summary: SessionSummary | undefined
@@ -941,9 +931,7 @@ function NestedSessionRow({
   label: string
   subagents?: readonly SessionSummary[]
   onOpen: () => void
-  base: number
   indent: boolean
-  last: boolean
   renderButton: (controls: { onOpenMenu: () => void; onBeforeClick: () => void }) => ReactElement
 }) {
   const { t } = useTranslation('sidebar')
@@ -979,7 +967,6 @@ function NestedSessionRow({
   if (!sessionId) {
     return (
       <div className="ui-as-chat-row" data-indent={indent || undefined}>
-        <TreeLine last={last} left={base + 7} />
         {button}
       </div>
     )
@@ -1012,7 +999,6 @@ function NestedSessionRow({
         data-menu={menuOpen || moreOpen || undefined}
         data-has-tools="1"
       >
-        <TreeLine last={last} left={base + 7} />
         <ContextMenu
           open={menuOpen}
           onOpenChange={(open) => {

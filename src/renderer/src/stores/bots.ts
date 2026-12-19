@@ -47,6 +47,7 @@ import {
 } from '@shared/bots'
 import { sortBotsByPriority } from '@shared/bot-sidebar-dedupe'
 import type { BotDeliveryAction } from '@shared/bot-delivery'
+import type { OverviewLoadResult } from '@shared/home-inbox'
 import {
   botEmptyPromptStashScopeKey,
   planBotPromptStashReconciliation,
@@ -337,9 +338,11 @@ interface BotsStore {
   /** This computer's read, as the rest of the window waits for it. */
   loaded: boolean
   error: string | null
+  /** Last load error per remote host id (cleared on list receipt or host close). */
+  remoteErrors: Record<string, string>
 
   /** Reads the Bots of the host named, null being this computer. */
-  load(hostId?: string | null): Promise<void>
+  load(hostId?: string | null): Promise<OverviewLoadResult>
   /** Reads the computers a Bot can work on, as the home host named sees them. */
   refreshTargets(home?: string | null, options?: { force?: boolean }): Promise<BotHostTarget[]>
   /** Updates cached target display names in place when the matching home host's names change. */
@@ -711,13 +714,25 @@ function resolveLegacyGrants(raw: BotView): BotGrant[] {
  * fields (such as `grants` from pre-grant daemons, legacy avatar presets, or partial `limits`)
  * never crash the renderer. Returns `raw` unchanged when already well-formed.
  */
-/** The session of the chat a Bot's page shows: the picked one while open, else the main chat's. */
+/** Resolves the session ID of the chat shown on `bot`'s page, matching `BotWorkbench`. */
+export function resolveShownBotChatSession(
+  bot: Pick<BotView, 'id' | 'chats' | 'mainSessionId' | 'defaultChatId' | 'createdAt'> | undefined,
+  chatShown: Readonly<Record<string, string>> | undefined,
+): string | null {
+  if (!bot) return null
+  const openChats = botChats(bot).filter((item) => !item.archived)
+  const shownId = chatShown?.[bot.id]
+  if (shownId) {
+    const matched = openChats.find((item) => item.id === shownId)
+    if (matched) return matched.sessionId
+  }
+  return (openChats[0] ? openChats[0].sessionId : bot.mainSessionId) ?? null
+}
+
+/** The session of the chat a Bot's page shows: the picked one while open, else the first open chat. */
 export function shownBotChatSession(botId: string): string | null {
   const state = useBotsStore.getState()
-  const bot = state.byId[botId]
-  if (!bot) return null
-  const chat = botChats(bot).find((item) => !item.archived && item.id === state.chatShown?.[botId])
-  return (chat ? chat.sessionId : bot.mainSessionId) ?? null
+  return resolveShownBotChatSession(state.byId[botId], state.chatShown)
 }
 
 /** Stable signature of Bot IDs whose project work sessions default to shown in the project sidebar. */
@@ -883,13 +898,23 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
   chatShown: {},
   loaded: false,
   error: null,
+  remoteErrors: {},
 
   async load(hostId = null) {
     try {
       const list = await hostAt(hostId, 'bots.list', undefined)
       get().receiveBotList(list, hostId)
+      return { ok: true }
     } catch (error) {
-      if (hostId === null) set({ error: errorMessage(error), loaded: true })
+      const message = errorMessage(error)
+      if (hostId === null) {
+        set({ error: message, loaded: true })
+      } else {
+        set((state) => ({
+          remoteErrors: { ...state.remoteErrors, [hostId]: message },
+        }))
+      }
+      return { ok: false, error: message }
     }
   },
 
@@ -952,23 +977,28 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
         }
       }
       const syncedAt = { ...state.syncedAt, [hostId ?? '']: Date.now() }
-      return hostId === null
-        ? {
-            byId,
-            homes,
-            requestsById,
-            syncedAt,
-            ...(emptyStartChanged ? { emptyStart } : {}),
-            loaded: true,
-            error: null,
-          }
-        : {
-            byId,
-            homes,
-            requestsById,
-            syncedAt,
-            ...(emptyStartChanged ? { emptyStart } : {}),
-          }
+      if (hostId === null) {
+        return {
+          byId,
+          homes,
+          requestsById,
+          syncedAt,
+          ...(emptyStartChanged ? { emptyStart } : {}),
+          loaded: true,
+          error: null,
+        }
+      }
+      const hasRemoteError = hostId in state.remoteErrors
+      const remoteErrors = hasRemoteError ? { ...state.remoteErrors } : state.remoteErrors
+      if (hasRemoteError) delete remoteErrors[hostId]
+      return {
+        byId,
+        homes,
+        requestsById,
+        syncedAt,
+        ...(hasRemoteError ? { remoteErrors } : {}),
+        ...(emptyStartChanged ? { emptyStart } : {}),
+      }
     })
     for (const id of droppedIds) {
       forgetBotHost(id, hostId)
@@ -1613,6 +1643,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
 
   async uploadAvatar(botId, mimeType, dataBase64, crop) {
     const home = get().homes[botId] ?? botHost(botId)
+    if (home !== null && !hasBotOnHost(botId, home)) learnBotHost(botId, home)
     const bot = scopeBotView(
       home,
       await hostAt(home, 'bots.uploadAvatar', { botId, mimeType, dataBase64, crop }),
@@ -1963,7 +1994,9 @@ export function botsHostClosed(hostId: string): void {
   useBotsStore.setState((state) => {
     const gone = new Set(Object.keys(state.homes).filter((id) => state.homes[id] === hostId))
     const hasChannels = hostId in state.remoteChannels
-    if (gone.size === 0 && !hasChannels) return state
+    const hasSynced = hostId in state.syncedAt
+    const hasRemoteError = hostId in state.remoteErrors
+    if (gone.size === 0 && !hasChannels && !hasSynced && !hasRemoteError) return state
     const byId = { ...state.byId }
     const homes = { ...state.homes }
     const pendingMain = { ...state.pendingMain }
@@ -1986,6 +2019,10 @@ export function botsHostClosed(hostId: string): void {
     )
     const remoteChannels = hasChannels ? { ...state.remoteChannels } : state.remoteChannels
     if (hasChannels) delete remoteChannels[hostId]
+    const syncedAt = hasSynced ? { ...state.syncedAt } : state.syncedAt
+    if (hasSynced) delete syncedAt[hostId]
+    const remoteErrors = hasRemoteError ? { ...state.remoteErrors } : state.remoteErrors
+    if (hasRemoteError) delete remoteErrors[hostId]
     return {
       byId,
       homes,
@@ -1993,6 +2030,8 @@ export function botsHostClosed(hostId: string): void {
       memoryProposals,
       requestsById,
       ...(hasChannels ? { remoteChannels } : {}),
+      ...(hasSynced ? { syncedAt } : {}),
+      ...(hasRemoteError ? { remoteErrors } : {}),
       ...(emptyStartChanged ? { emptyStart } : {}),
     }
   })

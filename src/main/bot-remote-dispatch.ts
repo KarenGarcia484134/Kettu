@@ -13,6 +13,7 @@ import {
   lastTurnError,
   type BotAccountContextData,
   type BotCheckFolderResult,
+  type BotGrantLevel,
   type BotHostTarget,
   type BotRemoteAnswer,
   type BotRemoteCall,
@@ -23,9 +24,12 @@ import {
   botWorktreeForLevel,
   grantLevelOfScope,
   grantLevelOfWorkflowPermission,
-  scopeOfLevel,
+  minGrantLevel,
+  requestedModeGrantLevel,
+  scopeLevelOf,
+  workflowPermissionOfGrantLevel,
 } from '@shared/bot-grants'
-import { isReadOnlyModeValue } from '@shared/permission-modes'
+import { resolveToolAgentStatus } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
 import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import type { PathCompletion } from '@shared/remote/host-admin'
@@ -167,7 +171,9 @@ export async function listRemoteBotTargets(params: {
               .map((a) => ({
                 id: a.id,
                 name: a.name,
-                ready: a.state === 'ready' || a.state === 'available',
+                ready:
+                  (a.state === 'ready' || a.state === 'available') &&
+                  resolveToolAgentStatus(a) === 'ready',
                 mcp: a.kettuServer?.runs !== false && a.capabilities?.mcpHttp !== false,
               }))
           : []
@@ -229,17 +235,38 @@ export async function dispatchRemoteBotSession(params: {
   const { call, host, callHost } = params
   const hostLabel = host ? hostDisplayName(host) : call.hostId
 
-  const explicitReadOnly =
-    (call.bot.sourceKind === 'main' || call.bot.sourceKind === 'handoff') &&
-    isReadOnlyModeValue(call.mode)
-  const ownerTier = explicitReadOnly
+  const modeLevel =
+    call.bot.sourceKind === 'main' || call.bot.sourceKind === 'handoff'
+      ? requestedModeGrantLevel(call.agentId, call.mode)
+      : null
+  const explicitReadOnly = modeLevel === 'read'
+  const rawOwnerTier = explicitReadOnly
     ? null
     : call.bot.sourceKind === 'main'
       ? (call.permissionMode ?? null)
       : call.bot.sourceKind === 'handoff' && call.permissionMode === 'full-access'
         ? 'full-access'
         : null
-  const effectiveScope = explicitReadOnly ? scopeOfLevel('read') : call.scope
+  const ownerTier =
+    rawOwnerTier !== null && modeLevel !== null
+      ? workflowPermissionOfGrantLevel(
+          minGrantLevel(grantLevelOfWorkflowPermission(rawOwnerTier), modeLevel),
+        )
+      : rawOwnerTier
+  const narrowedScopeLevel =
+    modeLevel !== null
+      ? minGrantLevel(
+          grantLevelOfScope(call.scope.level),
+          modeLevel === 'full' ? 'commands' : modeLevel,
+        )
+      : null
+  const effectiveScope =
+    narrowedScopeLevel !== null
+      ? {
+          level: scopeLevelOf(narrowedScopeLevel as Exclude<BotGrantLevel, 'full'>),
+          web: explicitReadOnly ? true : call.scope.web,
+        }
+      : call.scope
   const needsScopeGuard = ownerTier !== 'full-access' && isRestrictedBotScope(effectiveScope)
   if (needsScopeGuard && !remoteHostSupportsSessionScope(host)) {
     return {

@@ -493,6 +493,25 @@ describe('upstream English title localization setting (#3630)', () => {
     delete olderPart.general.localizeUpstreamTitles
     expect(withHostSettings(next, olderPart).general.localizeUpstreamTitles).toBe(true)
   })
+
+  it('preserves stored localizeUpstreamTitles value when toggling sessionTitles off and back on (#6630)', async () => {
+    const store = await SettingsStore.load(dir)
+    await store.update({ general: { sessionTitles: true, localizeUpstreamTitles: true } })
+    await store.update({ general: { sessionTitles: false } })
+    expect(store.get().general.sessionTitles).toBe(false)
+    expect(store.get().general.localizeUpstreamTitles).toBe(true)
+
+    await store.update({ general: { sessionTitles: true } })
+    expect(store.get().general.sessionTitles).toBe(true)
+    expect(store.get().general.localizeUpstreamTitles).toBe(true)
+
+    await store.update({ general: { localizeUpstreamTitles: false } })
+    await store.update({ general: { sessionTitles: false } })
+    expect(store.get().general.localizeUpstreamTitles).toBe(false)
+
+    await store.update({ general: { sessionTitles: true } })
+    expect(store.get().general.localizeUpstreamTitles).toBe(false)
+  })
 })
 
 describe('autoArchiveFinishedSessions setting', () => {
@@ -2210,6 +2229,42 @@ describe('auto-following the active session in the sidebar', () => {
   })
 })
 
+describe('showing compact activity time on sidebar session rows', () => {
+  it('defaults to true and keeps a stored boolean on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarActivityTime).toBe(true)
+    await save({ version: 1, appearance: { sidebarActivityTime: false } })
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarActivityTime).toBe(false)
+    await save({ version: 1, appearance: { sidebarActivityTime: true } })
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarActivityTime).toBe(true)
+    for (const bad of ['yes', 1, null, {}]) {
+      await save({ version: 1, appearance: { sidebarActivityTime: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.sidebarActivityTime).toBe(true)
+    }
+  })
+
+  it('validates, merges, persists, catalogs and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { sidebarActivityTime: false } })
+    expect(patch).toEqual({ appearance: { sidebarActivityTime: false } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.sidebarActivityTime).toBe(false)
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(
+      withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.sidebarActivityTime,
+    ).toBe(false)
+    expect(CATALOG['appearance.sidebar-activity-time'].get?.(DEFAULT_SETTINGS, null)).toBe(true)
+    expect(CATALOG['appearance.sidebar-activity-time'].get?.(next, null)).toBe(false)
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.sidebarActivityTime).toBe(false)
+
+    for (const bad of ['false', 0, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { sidebarActivityTime: bad } })).toThrow()
+    }
+  })
+})
+
 describe('closing the side panel with its last tab', () => {
   it('defaults to false and keeps a stored boolean on load', async () => {
     expect((await SettingsStore.load(dir)).get().appearance.closeSidePanelWithLastTab).toBe(false)
@@ -2307,6 +2362,44 @@ describe('multi-computer sidebar pin placement', () => {
 
     for (const bad of ['top', 1, null, []]) {
       expect(() => validateSettingsPatch({ appearance: { sidebarPins: bad } })).toThrow()
+    }
+  })
+})
+
+describe('sidebar project sort preference', () => {
+  it('defaults to manual and keeps a stored choice on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    await save({ version: 1, appearance: { projectSort: 'activity' } })
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('activity')
+    await save({ version: 1, appearance: { projectSort: 'manual' } })
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    for (const bad of ['recent', true, null, {}]) {
+      await save({ version: 1, appearance: { projectSort: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { projectSort: 'activity' } })
+    expect(patch).toEqual({ appearance: { projectSort: 'activity' } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.projectSort).toBe('activity')
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.projectSort).toBe(
+      'activity',
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('activity')
+
+    store.update(validateSettingsPatch({ appearance: { projectSort: 'manual' } }))
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+
+    for (const bad of ['recent', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { projectSort: bad } })).toThrow()
     }
   })
 })

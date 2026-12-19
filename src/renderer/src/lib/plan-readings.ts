@@ -3,11 +3,14 @@
 
 import type { AgentStatus, PlanLimit, PlanResets, ResetsError } from '@shared/agent-host'
 import { planAccountCardKey, planAccountKey, planOwnKey } from '@shared/plan-accounts'
-import { summarizeAgentPlanLimits } from '@shared/plan-limits'
+import { isLimitExhausted, summarizeAgentPlanLimits } from '@shared/plan-limits'
 import type { AgentId } from '@shared/thread'
 
 /** What picking an account's newest plan limit reading inspects on each agent. */
-export type PlanReadingAgent = Pick<AgentStatus, 'harnessId' | 'account' | 'limits'>
+export type PlanReadingAgent = Pick<
+  AgentStatus,
+  'harnessId' | 'account' | 'limits' | 'officialDisabled'
+>
 
 /** A computer's agents, null being this computer. */
 export interface HostAgentList {
@@ -50,6 +53,7 @@ export function newestReadings(hosts: readonly HostPlanList[]): Map<string, Plan
   const readings = new Map<string, PlanReading>()
   for (const { hostId, agents } of hosts) {
     for (const agent of agents) {
+      if (agent.officialDisabled === true) continue
       const key = accountKey(agent)
       const readAt = readAtOf(agent.limits)
       if (key === null || readAt === null) continue
@@ -66,6 +70,7 @@ export function newestLimits(
   readings: ReadonlyMap<string, PlanReading>,
   agent: PlanReadingAgent,
 ): PlanLimit[] {
+  if (agent.officialDisabled === true) return []
   const key = accountKey(agent)
   return (key === null ? undefined : readings.get(key)?.limits) ?? agent.limits
 }
@@ -91,6 +96,7 @@ export interface CardResets {
 
 /** What an agent read of its account's reset credits; null when it holds and reports none. */
 export function resetsOf(agent: AgentStatus, hostId: string | null): CardResets | null {
+  if (agent.officialDisabled === true) return null
   const held = agent.resets && agent.resets.count > 0 ? agent.resets : null
   if (!held && !agent.resetsError) return null
   return {
@@ -120,8 +126,9 @@ export interface AccountAgent {
   /** The agent's name, or the account's email when its agents go by different names. */
   name: string
   /**
-   * True when multiple shown hosts report unidentified entries for the same harness and a compact
-   * surface focused onto this host's entry.
+   * True when compact surfaces should display this entry's source computer: either because
+   * unidentified entries for the same harness spanned multiple hosts and focused onto this host,
+   * or because an unidentified entry appears alongside another host's card for the same harness.
    */
   hostScoped?: boolean
 }
@@ -138,6 +145,7 @@ export function accountAgents(
   const names = new Map<string, Set<string>>()
   for (const { hostId, agents } of hosts) {
     for (const agent of agents) {
+      if (agent.officialDisabled === true) continue
       const account = accountKey(agent)
       const key = account === null ? ownKey(hostId, agent.id) : accountCardKey(account)
       names.set(key, (names.get(key) ?? new Set()).add(agent.name))
@@ -171,28 +179,43 @@ export function accountAgents(
  *
  * Identified accounts (`accountKey !== null`) remain merged across hosts as-is. For any harness
  * whose unidentified (`accountKey === null`) entries appear on multiple hosts, keeps only the
- * entries of one host—`activeHostId` when present, else this computer (`null`) when present, else
- * the host with the newest limit reading (earliest in order on a tie)—and marks them `hostScoped`.
+ * entries of one host (`activeHostId` when present, else this computer `null` when present, else
+ * the host with the newest limit reading, earliest in order on a tie) and marks them `hostScoped`.
+ * When an unidentified entry only exists on one host but another shown host also reports a card
+ * for the same harness, keeps it and marks it `hostScoped` so its source computer is shown.
  * Never merges or guesses account identity across hosts.
  */
 export function focusUnidentifiedAccounts(
   accounts: readonly AccountAgent[],
   activeHostId: string | null | undefined,
 ): AccountAgent[] {
+  const hostsByHarness = new Map<string, Set<string | null>>()
   const groups = new Map<string, AccountAgent[]>()
   for (const entry of accounts) {
+    let harnessHosts = hostsByHarness.get(entry.agent.harnessId)
+    if (!harnessHosts) {
+      harnessHosts = new Set()
+      hostsByHarness.set(entry.agent.harnessId, harnessHosts)
+    }
+    for (const hostId of entry.hostIds) harnessHosts.add(hostId)
     if (accountKey(entry.agent) !== null) continue
     const list = groups.get(entry.agent.harnessId)
     if (list) list.push(entry)
     else groups.set(entry.agent.harnessId, [entry])
   }
   const focusedHost = new Map<string, string | null>()
+  const multiHostUnidentified = new Set<string>()
   for (const [harnessId, entries] of groups) {
     const hosts: (string | null)[] = []
     for (const entry of entries) {
       if (!hosts.includes(entry.hostId)) hosts.push(entry.hostId)
     }
-    if (hosts.length <= 1) continue
+    if (hosts.length <= 1) {
+      if ((hostsByHarness.get(harnessId)?.size ?? 0) > 1) {
+        multiHostUnidentified.add(harnessId)
+      }
+      continue
+    }
     let chosen: string | null
     if (activeHostId !== undefined && hosts.includes(activeHostId)) {
       chosen = activeHostId
@@ -213,7 +236,7 @@ export function focusUnidentifiedAccounts(
     }
     focusedHost.set(harnessId, chosen)
   }
-  if (focusedHost.size === 0) return [...accounts]
+  if (focusedHost.size === 0 && multiHostUnidentified.size === 0) return [...accounts]
   const out: AccountAgent[] = []
   for (const entry of accounts) {
     if (accountKey(entry.agent) !== null) {
@@ -221,10 +244,14 @@ export function focusUnidentifiedAccounts(
       continue
     }
     const target = focusedHost.get(entry.agent.harnessId)
-    if (target === undefined) {
-      out.push(entry)
-    } else if (entry.hostId === target) {
+    if (target !== undefined) {
+      if (entry.hostId === target) {
+        out.push({ ...entry, hostScoped: true })
+      }
+    } else if (multiHostUnidentified.has(entry.agent.harnessId)) {
       out.push({ ...entry, hostScoped: true })
+    } else {
+      out.push(entry)
     }
   }
   return out
@@ -254,7 +281,8 @@ export function tightestAccountOf(
   for (const account of focused) {
     const limit = summaryOf(account)
     if (!limit || limit.usedPercent === null) continue
-    const rank = (l: PlanLimit) => (l.state === 'reached' ? 1000 : 0) + (l.usedPercent ?? 0)
+    const rank = (l: PlanLimit) =>
+      (isLimitExhausted(l, now) ? 1000 : 0) + (l.extraUsage ? 0 : (l.usedPercent ?? 0))
     if (!best || rank(limit) > rank(best.limit)) best = { account, limit }
   }
   return best
@@ -279,7 +307,7 @@ export function limitWays(
   for (const { hostId, agents } of hosts) {
     if (!reachable(hostId)) continue
     for (const agent of agents) {
-      if (agent.disabled || agent.registered === false) continue
+      if (agent.disabled || agent.registered === false || agent.officialDisabled === true) continue
       const running = agent.state === 'ready'
       const account = accountKey(agent)
       if (agent.providers !== undefined) {

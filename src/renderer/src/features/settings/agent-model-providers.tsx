@@ -30,6 +30,7 @@ import {
   type AgentProvidersConfig,
   type DiscoveredConfigProvider,
 } from '@shared/agent-providers'
+import { createAndBindAgentProvider } from '@shared/provider-agent-bind'
 import type {
   ModelProvider,
   ProviderModel,
@@ -53,6 +54,7 @@ import {
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage } from '@renderer/lib/host'
 import {
+  getAgentProviderConfig,
   refreshHostProviderModels,
   reloadAgentProviderConfig,
   reloadHostProvidersList,
@@ -67,6 +69,7 @@ import {
   useHostProviders,
   useProvidersActions,
 } from '@renderer/stores/providers'
+import { VENDORS } from './agent-helpers'
 import { ProtocolBridgeRowStatus } from './agent-protocol-bridge-status'
 import { ControlError, Pill, SetButton, SettingSelect, SettingSwitch } from './controls'
 import { openHostSettingsItem } from './host-sections'
@@ -86,6 +89,7 @@ import {
   UpdateKeyDialog,
 } from './providers/provider-detail-dialogs'
 import { ProviderStatusDot } from './providers/providers-rows'
+import { GroupLabel } from './rows'
 import {
   DIALOG_FIELD,
   SettingsDialogBody,
@@ -136,6 +140,26 @@ function selectableModelsFor(provider: ModelProvider, currentModel?: string | nu
     list.unshift(currentModel)
   }
   return list
+}
+
+/** The line in place of the card for a harness that cannot take a model API, with its reason. */
+function ModelApiReasonLine({ status }: { status: AgentStatus }) {
+  const { t } = useTranslation('settings')
+  if (!status.modelApiReason) return null
+  return (
+    <section className="k-group" aria-label={t('agents.modelProviders.title')}>
+      <GroupLabel group={{ id: 'model-api', label: t('agents.modelProviders.title') }} />
+      <p className="k-reading">
+        {t(
+          `agents.modelApiReasons.${status.modelApiReason}` as 'agents.modelApiReasons.vendor-gateway',
+          {
+            name: status.name,
+            vendor: VENDORS[status.harnessId] ?? status.harnessName,
+          },
+        )}
+      </p>
+    </section>
+  )
 }
 
 export function AgentModelProvidersSection({ status }: { status: AgentStatus }) {
@@ -415,7 +439,7 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
   const agentNativeProtocols = supportedProtocolsForHarness(status.harnessId)
   const agentNativeLabel = formatNameList(agentNativeProtocols.map(protocolDisplayName))
 
-  if (!supported) return null
+  if (!supported) return status.modelApiReason ? <ModelApiReasonLine status={status} /> : null
 
   const showFastModel = status.harnessId === 'claude-code'
   const terminalWrite = supportsTerminalProviderConfig(status.harnessId)
@@ -1028,32 +1052,27 @@ export function AgentModelProvidersSection({ status }: { status: AgentStatus }) 
         onOpenChange={(next) => setAddState((prev) => ({ ...prev, open: next }))}
         onTest={providerActions.test}
         onCreate={async (input, opts) => {
-          const added = await providerActions.createProvider(input)
-          await reloadHostProvidersList(hostId)
-          try {
-            const selections = [
-              ...config.bindings.map((b) => ({
-                providerId: b.providerId,
-                ...(b.mainModel ? { mainModel: b.mainModel } : {}),
-                fastModel: b.fastModel ?? null,
-                subagentModel: b.subagentModel ?? null,
-                contextWindow: b.contextWindow ?? null,
-                ...(b.convert !== undefined ? { convert: b.convert } : {}),
-              })),
-              { providerId: added.id },
-            ]
-            const nextCfg = await request('agentProviders.setSelected', {
-              agentId: status.id,
-              selections,
-            })
-            setAgentProviderConfig(hostId, status.id, nextCfg)
-            ensureBridgeFor(added, nextCfg)
-            if (opts?.disableOfficial === true) {
-              await setAgentOfficialDisabled(hostId, status.id, true)
-            }
-          } catch {
-            await reloadAgentProviderConfig(hostId, status.id)
-          }
+          const added = await createAndBindAgentProvider(
+            {
+              createProvider: providerActions.createProvider,
+              reloadProviders: () => reloadHostProvidersList(hostId),
+              getBindings: () => getAgentProviderConfig(hostId, status.id).bindings,
+              setSelected: (selections) =>
+                request('agentProviders.setSelected', {
+                  agentId: status.id,
+                  selections,
+                }),
+              applyAgentConfig: (nextCfg) => setAgentProviderConfig(hostId, status.id, nextCfg),
+              ensureBridge: ensureBridgeFor,
+              disableOfficial: () => setAgentOfficialDisabled(hostId, status.id, true),
+              reloadAgentConfig: () => reloadAgentProviderConfig(hostId, status.id),
+            },
+            {
+              input,
+              disableOfficial: opts?.disableOfficial === true,
+              createdProvider: opts?.createdProvider ?? null,
+            },
+          )
           toast(t('providers.toast.providerAdded'))
           void providerActions
             .test({

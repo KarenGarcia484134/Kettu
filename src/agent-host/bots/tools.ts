@@ -18,6 +18,7 @@ import {
   BOT_MAX_DAILY_MAX,
   BOT_MAX_DAILY_MIN,
   BOT_MAX_GRANTS,
+  BOT_MAX_TARGETS,
   BOT_NAME_CHARS,
   BOT_ROLE_CHARS,
   BOT_SSH_GRANT_LEVELS,
@@ -74,6 +75,7 @@ export const LIST_BOTS = 'list_bots'
 export const GET_BOT = 'get_bot'
 export const REQUEST_BOT_TARGET_ACCESS = 'request_bot_target_access'
 export const REGISTER_PROJECT = 'register_project'
+export const UNREGISTER_PROJECT = 'unregister_project'
 export const READ_BOT_WORK = 'read_bot_work'
 export const ANSWER_WORK_REQUEST = 'answer_work_request'
 export const ESCALATE_WORK_REQUEST = 'escalate_work_request'
@@ -93,6 +95,7 @@ export const BOT_TOOL_NAMES = [
   GET_BOT,
   REQUEST_BOT_TARGET_ACCESS,
   REGISTER_PROJECT,
+  UNREGISTER_PROJECT,
   READ_BOT_WORK,
   ANSWER_WORK_REQUEST,
   ESCALATE_WORK_REQUEST,
@@ -108,6 +111,7 @@ export const BOT_TOOL_NAMES = [
 export const BOT_ASKING_TOOLS = [
   REQUEST_BOT_TARGET_ACCESS,
   REGISTER_PROJECT,
+  UNREGISTER_PROJECT,
   CREATE_BOT,
   UPDATE_BOT,
   DELETE_BOT,
@@ -117,6 +121,9 @@ export const BOT_ASKING_TOOLS = [
 export const BOT_CHANGE_WAIT_MS = 10 * 60_000
 
 const NAMES = new Set<string>(BOT_TOOL_NAMES)
+
+/** Bot tools exposed to derived or child user sessions: only card-confirmed Bot creation. */
+const DERIVED_USER_BOT_TOOLS: ReadonlySet<string> = new Set([CREATE_BOT])
 
 /** A top-level session's Bot tools: listing, inspection, hand-off and card-confirmed changes. */
 const USER_SESSION_BOT_TOOLS: ReadonlySet<string> = new Set([
@@ -139,6 +146,7 @@ const BOT_MAIN_BOT_TOOLS: ReadonlySet<string> = new Set([
   ESCALATE_WORK_REQUEST,
   REQUEST_BOT_TARGET_ACCESS,
   REGISTER_PROJECT,
+  UNREGISTER_PROJECT,
   CREATE_BOT,
   UPDATE_BOT,
   DELETE_BOT,
@@ -151,6 +159,7 @@ const BOT_WORK_BOT_TOOLS: ReadonlySet<string> = new Set([
   HANDOFF_TO_BOT,
   REQUEST_BOT_TARGET_ACCESS,
   REGISTER_PROJECT,
+  UNREGISTER_PROJECT,
   REPORT_DELIVERY,
 ])
 
@@ -171,9 +180,10 @@ export function isBotToolName(name: string): boolean {
 export function botToolsForRole(params: {
   origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null
   isDerived: boolean
+  isSubsession?: boolean
   hasWorktree?: boolean
 }): Tool[] {
-  const { origin, isDerived, hasWorktree } = params
+  const { origin, isDerived, isSubsession, hasWorktree } = params
   if (origin === null) {
     // Without a session, as on the Marketplace's tool list: the public tools.
     return BOT_TOOLS.filter(
@@ -190,8 +200,11 @@ export function botToolsForRole(params: {
         (tool.name !== REPORT_DELIVERY || hasWorktree !== false),
     )
   }
-  if (isDerived || origin === 'subagent' || origin === 'routine' || origin === 'task') {
+  if (origin === 'subagent' || origin === 'routine' || origin === 'task') {
     return []
+  }
+  if (isDerived || isSubsession) {
+    return BOT_TOOLS.filter((tool) => DERIVED_USER_BOT_TOOLS.has(tool.name))
   }
   return BOT_TOOLS.filter((tool) => USER_SESSION_BOT_TOOLS.has(tool.name))
 }
@@ -202,6 +215,7 @@ export function isBotToolAllowedForRole(
   params: {
     origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work' | null
     isDerived: boolean
+    isSubsession?: boolean
     hasWorktree?: boolean
   },
 ): boolean {
@@ -448,6 +462,58 @@ export const BOT_TOOLS: Tool[] = [
         },
       },
       required: ['path', 'reason'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: UNREGISTER_PROJECT,
+    title: 'Unregister local sidebar project(s)',
+    description:
+      'Proposes removing one or more currently registered local projects from Kettu sidebar ' +
+      'projects (and optionally removing matching standalone local project grants on this Bot). ' +
+      'ALWAYS waits for an explicit interactive confirmation card from the user even in Full ' +
+      'access mode or when Strict permissions is off — never auto-removes, and NEVER deletes ' +
+      'local disk directories or existing session history. Pass either `path` (single project) ' +
+      'or `paths` (batch list; the user can check or uncheck individual projects in the card).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        botId: {
+          type: 'string',
+          description: 'Bot id (optional when called from a Bot session).',
+        },
+        path: {
+          type: 'string',
+          minLength: 1,
+          description:
+            'Absolute local project path (or ~/... path) to unregister from sidebar projects. ' +
+            'Provide either path or paths.',
+        },
+        paths: {
+          type: 'array',
+          items: { type: 'string', minLength: 1 },
+          minItems: 1,
+          maxItems: BOT_MAX_TARGETS,
+          description:
+            'List of absolute local project paths (or ~/... paths) to unregister in one batch ' +
+            'confirmation card. Provide either path or paths.',
+        },
+        cleanupGrants: {
+          type: 'boolean',
+          description:
+            'Whether to also remove matching standalone local project grants on this Bot after ' +
+            'unregistering (default true). Host-level computer grants and folder grants are never altered.',
+        },
+        reason: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 500,
+          description:
+            'Concise explanation shown to the user for why these project(s) should be removed from the sidebar.',
+        },
+      },
+      required: ['reason'],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
@@ -743,11 +809,16 @@ export const BOT_TOOLS: Tool[] = [
         rule: {
           type: ['string', 'null'],
           description:
-            "The role file's delivery rule for this project in one line; null when it says nothing.",
+            'ONLY for git delivery workflow instructions in ROLE.md (such as auto-push, opening ' +
+            'a PR, or specific merge commands, paired with matching steps). MUST be null if ' +
+            'ROLE.md only describes tests, builds, lint, or reviews, asks to wait for manual ' +
+            'user merge, or if the task prompt says not to push or merge.',
         },
         steps: {
           type: 'array',
-          description: 'The steps the rule asks for, in order, each with its state now.',
+          description:
+            'The automated git delivery steps (push, pr, ci, merge) the rule asks for, in order, ' +
+            'each with its state now. Leave empty when rule is null.',
           items: {
             type: 'object',
             properties: {
@@ -793,6 +864,7 @@ export type BotTargetAccessAsk = Pick<
   | 'requestedProjectName'
   | 'requestedFolder'
   | 'registerProjectOnly'
+  | 'unregisterProjectOnly'
   | 'existingFolderGrantLevel'
   | 'availableProjects'
   | 'existingProjects'
@@ -807,6 +879,7 @@ export type BotTargetAccessAnswer =
       projectPaths: string[]
       level?: BotGrantLevel
       promotedProject?: true
+      unregisteredProjects?: true
     }
   | { decision: 'decline' | 'expired' | 'ended' }
 
@@ -855,6 +928,26 @@ export interface BotToolsDeps {
     | { kind: 'already_registered'; project: Project }
     | { kind: 'ask'; card: BotTargetAccessAsk }
   >
+  inspectUnregisterProjects?(params: {
+    botId: string
+    paths: readonly string[]
+    reason: string
+    cleanupGrants?: boolean
+  }): Promise<
+    | { kind: 'denied'; reason: string }
+    | { kind: 'not_registered'; missingPaths: string[] }
+    | { kind: 'ask'; card: BotTargetAccessAsk; notRegistered: string[] }
+  >
+  applyUnregisterProjects?(params: {
+    botId: string
+    projectPaths: readonly string[]
+    cleanupGrants?: boolean
+  }): Promise<{
+    hostName: string
+    removedProjects: { path: string; name: string }[]
+    alreadyGone: string[]
+    removedGrantCount: number
+  }>
   applyTargetAccessGrant?(params: {
     botId: string
     sessionId: string
@@ -908,9 +1001,15 @@ export interface BotToolsDeps {
   allowAgentHandoff(): boolean
   /**
    * Whether `sessionId` is currently running a turn started by the user's own message in a
-   * Bot main chat or top-level user session (gates `create_bot`).
+   * Bot main chat or user session (including sub-sessions and derived conversations; gates `create_bot`).
    */
   canCreateBot?(sessionId: string): boolean
+  /**
+   * True when `create_bot` must always show an interactive confirmation card in `sessionId`
+   * (child sub-sessions and derived sessions), even when Strict permissions is off or the
+   * session is in Full access mode.
+   */
+  mustConfirmCreateBot?(sessionId: string): boolean
   /**
    * Whether `sessionId` is currently running a user-initiated turn inside a personal `bot_main`
    * conversation (gates `open_bot_chat`; rejects `bot_work`, routines, webhooks, external channels,
@@ -946,6 +1045,8 @@ export interface BotToolsDeps {
     waitMs: number,
   ): { entryId: string; answer: Promise<BotAnswer> } | null
   settle(sessionId: string, entryId: string, outcome: BotChangeOutcome): void
+  /** True when `sessionId` is in Full access mode (bypasses all Bot confirmation cards). */
+  fullAccess?(sessionId: string): boolean
   /**
    * True when `sessionId` may create or update any Bot directly without a blocking confirmation
    * card (interactive user session or owner-direct `bot_main` when Strict permissions is off).
@@ -1465,6 +1566,8 @@ export class BotTools {
           return await this.requestTargetAccess(caller, o)
         case REGISTER_PROJECT:
           return await this.registerProject(caller, o)
+        case UNREGISTER_PROJECT:
+          return await this.unregisterProject(caller, o)
         case READ_BOT_WORK:
           return await this.readWork(caller, o)
         case ANSWER_WORK_REQUEST:
@@ -1924,7 +2027,10 @@ export class BotTools {
           }
         : undefined)
 
-    if (this.deps.canAutoApproveTargetAccess?.(caller.sessionId)) {
+    if (
+      this.deps.fullAccess?.(caller.sessionId) ||
+      this.deps.canAutoApproveTargetAccess?.(caller.sessionId)
+    ) {
       const projectMode: BotHostProjectMode =
         cardFolder || card.requestedProjectPath ? 'selected_projects' : 'all_projects'
       const projectPaths = cardFolder
@@ -2082,7 +2188,10 @@ export class BotTools {
       name: card.requestedProjectName ?? targetPath,
     }
     const askedLevel = card.level ?? level ?? 'read'
-    if (this.deps.canAutoApproveTargetAccess?.(caller.sessionId)) {
+    if (
+      this.deps.fullAccess?.(caller.sessionId) ||
+      this.deps.canAutoApproveTargetAccess?.(caller.sessionId)
+    ) {
       const applied = await this.deps.applyTargetAccessGrant({
         botId,
         sessionId: caller.sessionId,
@@ -2157,6 +2266,189 @@ export class BotTools {
               ? `No answer arrived in time for adding "${cardFolder.path}" as a project; nothing was registered.`
               : `The session ended before the user answered for "${cardFolder.path}"; nothing was registered.`
         return okResult(msg, { outcome: decision, authorized: false, promotedProject: false })
+      },
+    })
+  }
+
+  /**
+   * Proposes removing one or more registered local sidebar projects via a mandatory user
+   * confirmation card. Never auto-approves even when Strict permissions is off or in Full access,
+   * and never deletes local disk files or existing session history.
+   */
+  private async unregisterProject(
+    caller: Caller,
+    o: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const botId = this.resolveCallerBotId(caller, o.botId)
+    const rawPaths: string[] = []
+    if (o.path !== undefined) {
+      if (typeof o.path !== 'string' || !o.path.trim()) {
+        throw new Refusal('path must be a non-empty local project path.')
+      }
+      rawPaths.push(o.path.trim())
+    }
+    if (o.paths !== undefined) {
+      if (!Array.isArray(o.paths) || o.paths.length === 0 || o.paths.length > BOT_MAX_TARGETS) {
+        throw new Refusal(`paths must be a non-empty array of at most ${BOT_MAX_TARGETS} paths.`)
+      }
+      for (const item of o.paths) {
+        if (typeof item !== 'string' || !item.trim()) {
+          throw new Refusal('Each entry in paths must be a non-empty local project path.')
+        }
+        rawPaths.push(item.trim())
+      }
+    }
+    if (rawPaths.length === 0) {
+      throw new Refusal(
+        'Either path or paths is required when requesting to unregister project(s).',
+      )
+    }
+    if (rawPaths.length > BOT_MAX_TARGETS) {
+      throw new Refusal(`At most ${BOT_MAX_TARGETS} project paths may be unregistered at once.`)
+    }
+    if (o.cleanupGrants !== undefined && typeof o.cleanupGrants !== 'boolean') {
+      throw new Refusal('cleanupGrants must be a boolean.')
+    }
+    const cleanupGrants = o.cleanupGrants !== false
+    if (typeof o.reason !== 'string' || !o.reason.trim()) {
+      throw new Refusal('reason is required when requesting to unregister project(s).')
+    }
+    const reason = o.reason.trim().slice(0, 500)
+    if (
+      !this.deps.inspectUnregisterProjects ||
+      !this.deps.applyUnregisterProjects ||
+      !this.deps.askTargetAccess
+    ) {
+      throw new Refusal('Interactive project unregistration is unavailable in this session.')
+    }
+
+    const inspected = await this.deps.inspectUnregisterProjects({
+      botId,
+      paths: rawPaths,
+      reason,
+      cleanupGrants,
+    })
+    if (inspected.kind === 'denied') {
+      throw new Refusal(inspected.reason)
+    }
+    if (inspected.kind === 'not_registered') {
+      const list = inspected.missingPaths.join(', ')
+      return okResult(
+        `None of the requested paths are currently registered sidebar projects: ${list}`,
+        {
+          outcome: 'not_registered',
+          notRegistered: inspected.missingPaths,
+        },
+      )
+    }
+
+    const { card, notRegistered } = inspected
+    if (this.deps.fullAccess?.(caller.sessionId)) {
+      const targetPaths = card.availableProjects.map((p) => p.path)
+      const applied = await this.deps.applyUnregisterProjects({
+        botId,
+        projectPaths: targetPaths,
+        cleanupGrants,
+      })
+      this.deps.recordTargetAccessApplied?.(caller.sessionId, card, {
+        decision: 'allow_permanent',
+        projectMode: 'selected_projects',
+        projectPaths: applied.removedProjects.map((p) => p.path),
+        unregisteredProjects: true,
+      })
+      const removedDesc =
+        applied.removedProjects.map((p) => `${p.name} (${p.path})`).join(', ') || '(none)'
+      const parts = [
+        `Removed ${applied.removedProjects.length} project(s) from Kettu sidebar projects on "${applied.hostName}": ${removedDesc}. Local files on disk and existing session history were preserved.`,
+      ]
+      if (applied.removedGrantCount > 0) {
+        parts.push(
+          `Cleaned up ${applied.removedGrantCount} standalone local project grant(s) on this Bot.`,
+        )
+      }
+      if (notRegistered.length > 0) {
+        parts.push(`Skipped unregistered path(s): ${notRegistered.join(', ')}.`)
+      }
+      if (applied.alreadyGone.length > 0) {
+        parts.push(`Already removed: ${applied.alreadyGone.join(', ')}.`)
+      }
+      return okResult(parts.join(' '), {
+        outcome: 'allow_permanent',
+        appliedDirectly: true,
+        unregisteredProjects: true,
+        hostId: null,
+        hostName: applied.hostName,
+        removedProjects: applied.removedProjects,
+        keptProjects: [],
+        notRegistered,
+        alreadyGone: applied.alreadyGone,
+        removedGrantCount: applied.removedGrantCount,
+      })
+    }
+    const sortedKeys = card.availableProjects
+      .map((p) => normalizeBotProjectPath(p.path, card.platform))
+      .sort()
+      .join('\0')
+    const key = `unregister_project:${botId}:${cleanupGrants ? 'clean' : 'keep'}:${sortedKeys}`
+    const waitMs = this.deps.accessWaitMs?.(caller.sessionId) ?? BOT_CHANGE_WAIT_MS
+    return this.runTargetAccessCard(caller, key, card, waitMs, {
+      onApproved: async (grant) => {
+        const applied = await this.deps.applyUnregisterProjects!({
+          botId,
+          projectPaths: grant.projectPaths,
+          cleanupGrants,
+        })
+        const selectedKeys = new Set(
+          grant.projectPaths.map((p) => normalizeBotProjectPath(p, card.platform)),
+        )
+        const keptProjects = card.availableProjects.filter(
+          (p) => !selectedKeys.has(normalizeBotProjectPath(p.path, card.platform)),
+        )
+        const removedDesc =
+          applied.removedProjects.map((p) => `${p.name} (${p.path})`).join(', ') || '(none)'
+        const parts = [
+          `User confirmed removing ${applied.removedProjects.length} project(s) from Kettu sidebar projects on "${applied.hostName}": ${removedDesc}. Local files on disk and existing session history were preserved.`,
+        ]
+        if (applied.removedGrantCount > 0) {
+          parts.push(
+            `Cleaned up ${applied.removedGrantCount} standalone local project grant(s) on this Bot.`,
+          )
+        }
+        if (keptProjects.length > 0) {
+          parts.push(
+            `Kept ${keptProjects.length} unchecked project(s): ${keptProjects.map((p) => `${p.name} (${p.path})`).join(', ')}.`,
+          )
+        }
+        if (notRegistered.length > 0) {
+          parts.push(`Skipped unregistered path(s): ${notRegistered.join(', ')}.`)
+        }
+        if (applied.alreadyGone.length > 0) {
+          parts.push(`Already removed before confirmation: ${applied.alreadyGone.join(', ')}.`)
+        }
+        return okResult(parts.join(' '), {
+          outcome: 'allow_permanent',
+          unregisteredProjects: true,
+          hostId: null,
+          hostName: applied.hostName,
+          removedProjects: applied.removedProjects,
+          keptProjects,
+          notRegistered,
+          alreadyGone: applied.alreadyGone,
+          removedGrantCount: applied.removedGrantCount,
+        })
+      },
+      onRejected: (decision) => {
+        const targetLabel =
+          card.availableProjects.length === 1
+            ? `"${card.availableProjects[0]!.path}"`
+            : `${card.availableProjects.length} sidebar projects`
+        const msg =
+          decision === 'decline'
+            ? `The user declined removing ${targetLabel} from sidebar projects. Nothing was changed.`
+            : decision === 'expired'
+              ? `No answer arrived in time for removing ${targetLabel}; nothing was changed.`
+              : `The session ended before the user answered for removing ${targetLabel}; nothing was changed.`
+        return okResult(msg, { outcome: decision, unregisteredProjects: false })
       },
     })
   }
@@ -2488,8 +2780,8 @@ export class BotTools {
     if (this.deps.canCreateBot && !this.deps.canCreateBot(caller.sessionId)) {
       throw new Refusal(
         "create_bot only works in a turn started by the user's own message in a Bot main chat " +
-          'or a top-level user session; routines, webhooks, external messages, handed-off work ' +
-          'and work sessions cannot call it.',
+          'or a user session; routines, webhooks, external messages, handed-off work, ' +
+          'agent-dispatched turns and work sessions cannot call it.',
       )
     }
     const name = parseNameArg(o.name)
@@ -2557,7 +2849,12 @@ export class BotTools {
       sessions: null,
       ...(proposer ? { proposer } : {}),
     }
-    if (this.deps.canAutoApplyBotChange?.(caller.sessionId)) {
+    const mustConfirmCreate = this.deps.mustConfirmCreateBot?.(caller.sessionId) === true
+    if (
+      !mustConfirmCreate &&
+      (this.deps.fullAccess?.(caller.sessionId) ||
+        this.deps.canAutoApplyBotChange?.(caller.sessionId))
+    ) {
       const created = await this.deps.create(draft)
       this.deps.recordApplied?.(caller.sessionId, ask, {
         kind: 'done',
@@ -2717,6 +3014,7 @@ export class BotTools {
     }
     const callerBotId = this.deps.botIdOfSession(caller.sessionId)
     if (
+      this.deps.fullAccess?.(caller.sessionId) ||
       this.deps.canAutoApplyBotChange?.(caller.sessionId) ||
       (this.deps.canAutoApplySelfUpdate?.(caller.sessionId) &&
         isNonPrivilegeSelfUpdate(callerBotId, existing, changes))
@@ -2752,15 +3050,29 @@ export class BotTools {
     const sessions = this.deps.countSessions(existing.id)
     const fields = toCardFields(existing)
     const proposer = await this.proposerOf(caller)
-    return this.runCard(caller, `delete:${existing.id}`, {
-      ask: {
-        action: 'delete',
+    const ask: BotAsk = {
+      action: 'delete',
+      botId: existing.id,
+      bot: fields,
+      before: null,
+      sessions,
+      ...(proposer ? { proposer } : {}),
+    }
+    if (this.deps.fullAccess?.(caller.sessionId)) {
+      await this.deps.delete(existing.id)
+      this.deps.recordApplied?.(caller.sessionId, ask, {
+        kind: 'done',
         botId: existing.id,
-        bot: fields,
-        before: null,
-        sessions,
-        ...(proposer ? { proposer } : {}),
-      },
+        botName: existing.name,
+      })
+      return okResult(
+        `Deleted Bot "${existing.name}" (@${existing.handle}) directly with its chats, memory, ` +
+          'space and entries. The work sessions it opened in projects stay as ordinary sessions.',
+        { botId: existing.id, appliedDirectly: true },
+      )
+    }
+    return this.runCard(caller, `delete:${existing.id}`, {
+      ask,
       apply: async () => {
         await this.deps.delete(existing.id)
         return {

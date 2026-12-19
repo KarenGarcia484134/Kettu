@@ -1993,8 +1993,15 @@ describe('DualAcpConnection protocol negotiation', () => {
     conn.close()
   })
 
-  it('advertises elicitation.form in v2ClientCapabilities for antigravity and omp profiles only (#6419)', () => {
-    for (const id of ['antigravity', 'antigravity~work', 'omp', 'omp~work'] as const) {
+  it('advertises elicitation.form in v2ClientCapabilities for antigravity, omp, and droid profiles only (#6419)', () => {
+    for (const id of [
+      'antigravity',
+      'antigravity~work',
+      'omp',
+      'omp~work',
+      'droid',
+      'droid~work',
+    ] as const) {
       expect(v2ClientCapabilities(id)).toMatchObject({
         elicitation: { form: {}, url: {} },
       })
@@ -2490,6 +2497,448 @@ describe('DualAcpConnection protocol negotiation', () => {
       expect(newSessionMetas[1]).toBeUndefined()
     } finally {
       conn.close()
+    }
+  })
+
+  it('enables unprompted option probing for Devin over ACP v2 when session.delete is advertised (#6684)', async () => {
+    const deletedSessions: string[] = []
+    const closedSessions: string[] = []
+    let seq = 0
+
+    const app = v2Agent({ name: 'affogato-v2' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'affogato', title: 'Devin Agent', version: '3000.17.21' },
+        capabilities: {
+          session: { delete: {} },
+        },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({
+        sessionId: `devin-v2-${++seq}`,
+        configOptions: [
+          {
+            configId: 'model',
+            name: 'Model',
+            category: 'model' as const,
+            type: 'select' as const,
+            currentValue: 'swe-2-1-max',
+            options: [
+              { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+              { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+            ],
+          },
+        ],
+      }))
+      .onRequest(v2Methods.agent.session.delete, (ctx) => {
+        deletedSessions.push(ctx.params.sessionId)
+        return {}
+      })
+      .onRequest(v2Methods.agent.session.close, (ctx) => {
+        closedSessions.push(ctx.params.sessionId)
+        return {}
+      })
+
+    const conn = AcpV2Connection.connect(inProcessTransport(app), {
+      agentId: 'devin',
+      name: 'Devin',
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+    })
+    try {
+      await conn.initialize('0.1.82')
+      expect(conn.unpromptedSessions).toBe(true)
+      expect(conn.hiddenSessions).toBe(false)
+
+      const hidden = await conn.newSession('/tmp/reports', { hidden: 'options' })
+      expect(hidden.config.find((o) => o.category === 'model')?.choices).toEqual([
+        { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+        { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+      ])
+      await conn.removeHidden(hidden.sessionId, () => {})
+      expect(deletedSessions).toEqual([hidden.sessionId])
+      expect(closedSessions).toEqual([])
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('syncs CodeBuddy initial model once before prompt and context_window over ACP v2 (#6629)', async () => {
+    const events: string[] = []
+    const runtimeModels = new Map<string, string>()
+    let seq = 0
+
+    const modelConfig = (value: string, cw = '300000') => [
+      {
+        configId: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: value,
+        options: [
+          { value: 'hy4std', name: 'Hy4' },
+          { value: 'glm-5.3-flash', name: 'GLM-5.3 Flash' },
+        ],
+      },
+      {
+        configId: 'context_window',
+        name: 'Context',
+        category: 'context_window',
+        type: 'select' as const,
+        currentValue: cw,
+        options: [
+          { value: '300000', name: '300K' },
+          { value: '1000000', name: '1M' },
+        ],
+      },
+    ]
+
+    const app = v2Agent({ name: 'codebuddy-v2-hy4' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'CodeBuddy', version: '2.191.3' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => {
+        const sessionId = `cb-v2-hy4-${++seq}`
+        runtimeModels.delete(sessionId)
+        return { sessionId, configOptions: modelConfig('hy4std') }
+      })
+      .onRequest(v2Methods.agent.session.resume, (ctx) => {
+        runtimeModels.delete(ctx.params.sessionId)
+        return { configOptions: modelConfig('hy4std') }
+      })
+      .onRequest(v2Methods.agent.session.setConfigOption, (ctx) => {
+        events.push(
+          `set:${ctx.params.sessionId}:${ctx.params.configId}=${String(ctx.params.value)}`,
+        )
+        if (ctx.params.configId === 'model') {
+          runtimeModels.set(ctx.params.sessionId, String(ctx.params.value))
+        }
+        return {
+          configOptions: modelConfig(
+            runtimeModels.get(ctx.params.sessionId) ?? 'hy4std',
+            ctx.params.configId === 'context_window' ? String(ctx.params.value) : '300000',
+          ),
+        }
+      })
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        const sid = ctx.params.sessionId
+        const resolved = runtimeModels.get(sid) ?? 'hy4flash-free'
+        events.push(`prompt:${sid}:${resolved}`)
+        queueMicrotask(() => {
+          void (async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        })
+        return { messageId: `u-cb-${events.length}` }
+      })
+
+    const conn = AcpV2Connection.connect(inProcessTransport(app), {
+      agentId: 'codebuddy',
+      name: 'Codebuddy Code',
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+    })
+    try {
+      await conn.initialize('0.1.82')
+
+      // New session: syncs once before first prompt, does not repeat on second prompt.
+      const created = await conn.newSession('/repo')
+      await conn.prompt(created.sessionId, [{ type: 'text', text: 'first' }])
+      await conn.prompt(created.sessionId, [{ type: 'text', text: 'second' }])
+      expect(events).toEqual([
+        `set:${created.sessionId}:model=hy4std`,
+        `prompt:${created.sessionId}:hy4std`,
+        `prompt:${created.sessionId}:hy4std`,
+      ])
+
+      // Resumed session: re-syncs once before next prompt.
+      events.length = 0
+      await conn.resumeSession(created.sessionId, '/repo')
+      await conn.prompt(created.sessionId, [{ type: 'text', text: 'resumed' }])
+      expect(events).toEqual([
+        `set:${created.sessionId}:model=hy4std`,
+        `prompt:${created.sessionId}:hy4std`,
+      ])
+
+      // Model-dependent option before first prompt pins model first, then avoids duplicate on prompt.
+      events.length = 0
+      const withWindow = await conn.newSession('/repo')
+      await conn.setConfigOption(withWindow.sessionId, 'context_window', '1000000')
+      await conn.prompt(withWindow.sessionId, [{ type: 'text', text: 'after window' }])
+      expect(events).toEqual([
+        `set:${withWindow.sessionId}:model=hy4std`,
+        `set:${withWindow.sessionId}:context_window=1000000`,
+        `prompt:${withWindow.sessionId}:hy4std`,
+      ])
+
+      // Explicit model switch before first prompt skips any extra initial model sync.
+      events.length = 0
+      const switched = await conn.newSession('/repo')
+      await conn.setConfigOption(switched.sessionId, 'model', 'glm-5.3-flash')
+      await conn.prompt(switched.sessionId, [{ type: 'text', text: 'switched' }])
+      expect(events).toEqual([
+        `set:${switched.sessionId}:model=glm-5.3-flash`,
+        `prompt:${switched.sessionId}:glm-5.3-flash`,
+      ])
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('retries transient CodeBuddy model sync once, fails prompt on persistent RPC error, and proceeds on -32601 over ACP v2 (#6970)', async () => {
+    const modelConfig = (value: string) => [
+      {
+        configId: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: value,
+        options: [
+          { value: 'hy4std', name: 'Hy4' },
+          { value: 'hy4flash-free', name: 'Hy4 Flash' },
+        ],
+      },
+    ]
+
+    const emitPromptDone = (
+      ctx: {
+        params: { sessionId: string }
+        client: { notify: (method: string, params: unknown) => Promise<void> }
+      },
+      msgId: string,
+    ) => {
+      queueMicrotask(() => {
+        void (async () => {
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: { sessionUpdate: 'state_update', state: 'running' },
+          })
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+          })
+        })()
+      })
+      return { messageId: msgId }
+    }
+
+    // 1. Transient failure succeeds on automatic single retry.
+    {
+      let setAttempts = 0
+      const runtimeModels = new Map<string, string>()
+      const prompts: string[] = []
+      const app = v2Agent({ name: 'codebuddy-v2-retry' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'CodeBuddy', version: '2.191.3' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({
+          sessionId: 'cb-v2-retry-1',
+          configOptions: modelConfig('hy4std'),
+        }))
+        .onRequest(v2Methods.agent.session.setConfigOption, (ctx) => {
+          setAttempts++
+          if (setAttempts === 1) {
+            throw new V2RequestError(-32603, 'transient v2 model sync error')
+          }
+          runtimeModels.set(ctx.params.sessionId, String(ctx.params.value))
+          return { configOptions: modelConfig(String(ctx.params.value)) }
+        })
+        .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+          prompts.push(runtimeModels.get(ctx.params.sessionId) ?? 'hy4flash-free')
+          return emitPromptDone(ctx, 'u-retry-1')
+        })
+
+      const conn = AcpV2Connection.connect(inProcessTransport(app), {
+        agentId: 'codebuddy',
+        name: 'Codebuddy Code',
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+      })
+      try {
+        await conn.initialize('0.1.83')
+        const opened = await conn.newSession('/repo')
+        const res = await conn.prompt(opened.sessionId, [{ type: 'text', text: 'first' }])
+        expect(res.stopReason).toBe('end_turn')
+        expect(setAttempts).toBe(2)
+        expect(prompts).toEqual(['hy4std'])
+      } finally {
+        conn.close()
+      }
+    }
+
+    // 2. Persistent RPC error fails first prompt after one retry without calling session/prompt;
+    // manual retry succeeds once sync recovers.
+    {
+      let setAttempts = 0
+      const runtimeModels = new Map<string, string>()
+      const prompts: string[] = []
+      const app = v2Agent({ name: 'codebuddy-v2-fail' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'CodeBuddy', version: '2.191.3' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({
+          sessionId: 'cb-v2-fail-1',
+          configOptions: modelConfig('hy4std'),
+        }))
+        .onRequest(v2Methods.agent.session.setConfigOption, (ctx) => {
+          setAttempts++
+          if (setAttempts <= 2) {
+            throw new V2RequestError(-32603, 'persistent v2 model sync error')
+          }
+          runtimeModels.set(ctx.params.sessionId, String(ctx.params.value))
+          return { configOptions: modelConfig(String(ctx.params.value)) }
+        })
+        .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+          prompts.push(runtimeModels.get(ctx.params.sessionId) ?? 'hy4flash-free')
+          return emitPromptDone(ctx, 'u-fail-retry-1')
+        })
+
+      const conn = AcpV2Connection.connect(inProcessTransport(app), {
+        agentId: 'codebuddy',
+        name: 'Codebuddy Code',
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+      })
+      try {
+        await conn.initialize('0.1.83')
+        const opened = await conn.newSession('/repo')
+        await expect(
+          conn.prompt(opened.sessionId, [{ type: 'text', text: 'first' }]),
+        ).rejects.toMatchObject({
+          kind: 'agent_error',
+          message: expect.stringContaining('hy4std'),
+        })
+        expect(setAttempts).toBe(2)
+        expect(prompts).toEqual([])
+
+        const retried = await conn.prompt(opened.sessionId, [{ type: 'text', text: 'first' }])
+        expect(retried.stopReason).toBe('end_turn')
+        expect(setAttempts).toBe(3)
+        expect(prompts).toEqual(['hy4std'])
+      } finally {
+        conn.close()
+      }
+    }
+
+    // 3. Method not found (-32601) does not retry and allows prompt to proceed, and cancel during sync aborts cleanly.
+    {
+      let setAttempts = 0
+      const prompts: string[] = []
+      const app = v2Agent({ name: 'codebuddy-v2-unsupported' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'CodeBuddy', version: '2.191.3' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({
+          sessionId: 'cb-v2-unsup-1',
+          configOptions: modelConfig('hy4std'),
+        }))
+        .onRequest(v2Methods.agent.session.setConfigOption, () => {
+          setAttempts++
+          throw new V2RequestError(-32601, 'Method not found')
+        })
+        .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+          prompts.push(ctx.params.sessionId)
+          return emitPromptDone(ctx, `u-unsup-${prompts.length}`)
+        })
+
+      const conn = AcpV2Connection.connect(inProcessTransport(app), {
+        agentId: 'codebuddy',
+        name: 'Codebuddy Code',
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+      })
+      try {
+        await conn.initialize('0.1.83')
+        const opened = await conn.newSession('/repo')
+        await conn.prompt(opened.sessionId, [{ type: 'text', text: 'first' }])
+        await conn.prompt(opened.sessionId, [{ type: 'text', text: 'second' }])
+        expect(setAttempts).toBe(1)
+        expect(prompts).toEqual(['cb-v2-unsup-1', 'cb-v2-unsup-1'])
+      } finally {
+        conn.close()
+      }
+    }
+
+    // 4. Cancel during CodeBuddy model sync aborts cleanly without retrying or sending session/prompt.
+    {
+      let enteredSync!: () => void
+      const syncEntered = new Promise<void>((resolve) => {
+        enteredSync = resolve
+      })
+      let releaseSync!: () => void
+      const syncGate = new Promise<void>((resolve) => {
+        releaseSync = resolve
+      })
+      let setAttempts = 0
+      const prompts: string[] = []
+      const app = v2Agent({ name: 'codebuddy-v2-cancel-sync' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'CodeBuddy', version: '2.191.3' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({
+          sessionId: 'cb-v2-cancel-1',
+          configOptions: modelConfig('hy4std'),
+        }))
+        .onRequest(v2Methods.agent.session.setConfigOption, async () => {
+          setAttempts++
+          enteredSync()
+          await syncGate
+          throw new V2RequestError(-32603, 'late failure after cancel')
+        })
+        .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+          prompts.push(ctx.params.sessionId)
+          return emitPromptDone(ctx, 'u-cancel-1')
+        })
+
+      const conn = AcpV2Connection.connect(inProcessTransport(app), {
+        agentId: 'codebuddy',
+        name: 'Codebuddy Code',
+        traffic: () => {},
+        account: () => {},
+        ignored: () => {},
+        log: () => {},
+      })
+      try {
+        await conn.initialize('0.1.83')
+        const opened = await conn.newSession('/repo')
+        const prompting = conn.prompt(opened.sessionId, [{ type: 'text', text: 'cancel me' }])
+        await syncEntered
+        await conn.cancel(opened.sessionId)
+        expect((await prompting).stopReason).toBe('cancelled')
+        releaseSync()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(setAttempts).toBe(1)
+        expect(prompts).toEqual([])
+      } finally {
+        releaseSync()
+        conn.close()
+      }
     }
   })
 })

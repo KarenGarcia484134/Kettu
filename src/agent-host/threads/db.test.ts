@@ -205,6 +205,102 @@ describe('the thread database', () => {
     db.close()
   })
 
+  it('caps page(..., reach) at PAGE_LIMIT so jumping across thousands of entries never skips pagination', () => {
+    const db = open()
+    // 180 turns * 8 entries = 1440 entries.
+    const all = turns(180, 5)
+    db.write('s1', { head, entries: all })
+
+    const latest = db.page('s1', null)!
+    expect(latest.older).not.toBeNull()
+
+    // Requesting reach = 0 from latest.older must stay bounded by PAGE_LIMIT and preserve cursor continuity.
+    const chunk = db.page('s1', latest.older, 0)!
+    expect(chunk.entries).toHaveLength(PAGE_LIMIT)
+    expect(chunk.from).toBe(latest.older! - PAGE_LIMIT)
+    expect(chunk.older).toBe(latest.older! - PAGE_LIMIT)
+    expect(chunk.entries.at(-1)!.id).toBe(all[latest.older! - 1]!.entry.id)
+
+    // Walking backward with reach = 0 covers every entry before latest.older without loss.
+    const seen: ThreadEntry[] = [...chunk.entries]
+    let cursor = chunk.older
+    while (cursor !== null) {
+      const next = db.page('s1', cursor, 0)!
+      expect(next.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+      seen.unshift(...next.entries)
+      cursor = next.older
+    }
+    expect(ids(seen)).toEqual(ids(all.slice(0, latest.older!).map((p) => p.entry)))
+    db.close()
+  })
+
+  it('pageWindow loads a bounded window around early, mid-thread, giant-turn, and entryId targets and advances gaps cleanly', () => {
+    const db = open()
+    // 180 turns * 8 entries = 1440 entries.
+    const all = turns(180, 5)
+    db.write('s1', { head, entries: all })
+    const latest = db.page('s1', null)!
+    const bound = latest.older!
+
+    // 1. Jumping to pos 0 loads a bounded prefix around turn 0 with older=null and newer pointing to the gap.
+    const atStart = db.pageWindow('s1', bound, { from: 0, alignTurn: true })!
+    expect(atStart.entries[0]!.id).toBe('u0')
+    expect(atStart.entries.length).toBeGreaterThanOrEqual(PAGE_ENTRIES)
+    expect(atStart.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+    expect(atStart.older).toBeNull()
+    expect(atStart.newer).toBe(atStart.entries.length)
+
+    // 2. Advancing forward through the gap with alignTurn=false covers the entire intervening span in order.
+    const collected: ThreadEntry[] = [...atStart.entries]
+    let newer = atStart.newer
+    while (newer !== null) {
+      const step = db.pageWindow('s1', bound, { from: newer, alignTurn: false })!
+      expect(step.entries.length).toBeGreaterThan(0)
+      expect(step.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+      collected.push(...step.entries)
+      newer = step.newer
+    }
+    expect(ids(collected)).toEqual(ids(all.slice(0, bound).map((p) => p.entry)))
+
+    // 3. Jumping by entryId to an entry mid-turn aligns to its turn start and returns both older and newer cursors.
+    const midWindow = db.pageWindow('s1', bound, { entryId: 'a50', alignTurn: true })!
+    expect(midWindow.entries[0]!.id).toBe('u50')
+    expect(midWindow.entries.some((e) => e.id === 'a50')).toBe(true)
+    expect(midWindow.older).toBe(50 * 8)
+    expect(midWindow.newer).not.toBeNull()
+
+    // 4. Target deep inside a giant turn (> PAGE_LIMIT) clamps turn start so the target stays inside the window.
+    const giant = turns(1, PAGE_LIMIT + 300)
+    db.write('s-giant', { head, entries: giant })
+    const deepPos = PAGE_LIMIT + 150
+    const deepId = giant[deepPos]!.entry.id
+    const giantWin = db.pageWindow('s-giant', giant.length, { from: deepPos, alignTurn: true })!
+    expect(giantWin.entries.length).toBeLessThanOrEqual(PAGE_LIMIT)
+    expect(giantWin.entries.some((e) => e.id === deepId)).toBe(true)
+    expect(giantWin.older).not.toBeNull()
+    expect(giantWin.newer).not.toBeNull()
+
+    // 5. Missing entryId or out-of-range position returns an empty window without failing.
+    const missing = db.pageWindow('s1', bound, { entryId: 'no-such-entry', alignTurn: true })!
+    expect(missing.entries).toEqual([])
+    expect(missing.newer).toBeNull()
+
+    // 6. Sparse positions (gaps in pos numbering) still skip directly to existing rows.
+    const sparse = [
+      { pos: 0, entry: user('su0') },
+      { pos: 1, entry: agent('sa0') },
+      { pos: 500, entry: user('su1') },
+      { pos: 501, entry: agent('sa1') },
+    ]
+    db.write('s-sparse', { head, entries: sparse })
+    const sparseWin = db.pageWindow('s-sparse', 502, { from: 0, alignTurn: true })!
+    expect(ids(sparseWin.entries)).toEqual(['su0', 'sa0', 'su1', 'sa1'])
+    expect(sparseWin.older).toBeNull()
+    expect(sparseWin.newer).toBeNull()
+
+    db.close()
+  })
+
   it('starts turns at prompts of their own and after a turn ends', () => {
     const db = open()
     const notice: ThreadEntry = { kind: 'notice', id: 'n', severity: 'info', title: 'n' }
@@ -1052,6 +1148,98 @@ describe('the thread database', () => {
       replace: true,
     })
     expect(db.blob('s1', hash)?.data).toEqual(data)
+
+    // Full replace that omits `session` still keeps blobs named by the prior stored sideChat.
+    db.write('s1', {
+      head,
+      entries: turns(1, 0),
+      replace: true,
+    })
+    expect(db.blob('s1', hash)?.data).toEqual(data)
+    db.close()
+  })
+
+  it('keeps side-chat image blobs when clearing set-aside entries that shared the same blob', () => {
+    const db = open()
+    const sharedData = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+    const sharedHash = 'c'.repeat(64)
+    const asideOnlyData = new Uint8Array([1, 2, 3, 4])
+    const asideOnlyHash = 'd'.repeat(64)
+    const sideSession = {
+      ...EMPTY_SESSION,
+      sideChat: {
+        answerAgent: null,
+        entries: [
+          {
+            id: 'sc-shared',
+            question: 'Check shared image',
+            quote: null,
+            images: [
+              {
+                id: 'img-shared',
+                name: 'shared.png',
+                mimeType: 'image/png',
+                size: sharedData.byteLength,
+                thumb: null,
+                blob: sharedHash,
+              },
+            ],
+            agentId: 'codex' as const,
+            route: 'codex' as const,
+            status: 'answered' as const,
+            answer: 'Looks good.',
+            steps: [],
+            saw: null,
+            error: null,
+            askedAt: 1_000,
+            answeredAt: 2_000,
+          },
+        ],
+      },
+    }
+    const attachmentEntry = (id: string, hash: string, size: number): ThreadEntry => ({
+      kind: 'user',
+      id,
+      content: [
+        { type: 'text', text: 'Look' },
+        {
+          type: 'ref',
+          ref: {
+            kind: 'attachment',
+            attachment: {
+              id: `att-${id}`,
+              type: 'image',
+              name: 'shot.png',
+              uri: null,
+              mimeType: 'image/png',
+              size,
+              sent: 'image',
+              thumb: null,
+              blob: hash,
+            },
+          },
+        },
+      ],
+    })
+    const kept = turns(1, 0)
+    const aside: PositionedEntry[] = [
+      { pos: 3, entry: attachmentEntry('u-shared', sharedHash, sharedData.byteLength) },
+      { pos: 4, entry: attachmentEntry('u-only', asideOnlyHash, asideOnlyData.byteLength) },
+    ]
+    db.write('s1', {
+      head,
+      session: sideSession,
+      entries: [...kept, ...aside],
+      blobs: [
+        { hash: sharedHash, mime: 'image/png', data: sharedData },
+        { hash: asideOnlyHash, mime: 'image/png', data: asideOnlyData },
+      ],
+    })
+    db.write('s1', { head, entries: [], cut: 3, setAside: aside })
+    db.write('s1', { head, entries: [{ pos: 5, entry: user('u2') }], setAside: [] })
+
+    expect(db.blob('s1', sharedHash)?.data).toEqual(sharedData)
+    expect(db.blob('s1', asideOnlyHash)).toBeNull()
     db.close()
   })
 

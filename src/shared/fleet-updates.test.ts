@@ -2,11 +2,15 @@ import { describe, expect, it } from 'vitest'
 import type { HostInfo } from './remote/host-admin'
 import type { UpdateStatus } from './updates'
 import {
+  canAnswerUpdateConfirmation,
   deriveFleetNode,
   deriveFleetSummary,
+  FLEET_CONFIRM_TIMEOUT_ERROR,
   FLEET_REMOTE_CHECK_STALE_MS,
   fleetLatestForChannel,
+  isConfirmationOutcomeSatisfied,
   isFleetChannelCompatible,
+  isStaleRemoteUpdateStatus,
   needsRemoteUpdateCheck,
   type FleetNodeInput,
 } from './fleet-updates'
@@ -398,5 +402,269 @@ describe('multi-host beta/stable channel isolation (#6490)', () => {
     expect(newerRelease.phase).toBe('available')
     expect(newerRelease.targetVersion).toBe('0.1.79')
     expect(newerRelease.canTrigger).toBe(true)
+  })
+})
+
+describe('remote confirmation ownership, error preservation, and post-upgrade staleness (#6719)', () => {
+  const confirmation = {
+    requestId: 'req-bg-1',
+    version: '0.1.80',
+    initiator: {
+      kind: 'remote' as const,
+      deviceId: 'device-mac-1',
+      deviceName: 'MacBook Pro',
+    },
+    busy: {
+      sessions: 0,
+      waitableSessions: 0,
+      terminals: 2,
+      backgroundTerminals: 2,
+      terminalDetails: [
+        { title: 'ssh-agent', pid: 101, background: true },
+        { title: 'java', pid: 202, background: true },
+      ],
+      systemdCgroupKill: true,
+      unsavedFiles: 0,
+    },
+    choices: ['now', 'cancel'] as ('now' | 'whenIdle' | 'cancel')[],
+    requestedAt: NOW - 5_000,
+  }
+
+  it('restricts confirmation answering to the initiating device when both deviceIds are known', () => {
+    expect(canAnswerUpdateConfirmation(confirmation, 'device-mac-1')).toBe(true)
+    expect(canAnswerUpdateConfirmation(confirmation, 'device-other-2')).toBe(false)
+    expect(canAnswerUpdateConfirmation(confirmation, null)).toBe(true)
+    expect(
+      canAnswerUpdateConfirmation(
+        {
+          ...confirmation,
+          initiator: { kind: 'local', deviceId: null, deviceName: null },
+        },
+        'device-mac-1',
+      ),
+    ).toBe(false)
+  })
+
+  it('evaluates confirmation outcome satisfaction accurately across daemon and desktop transitions', () => {
+    const awaiting = makeStatus({
+      current: '0.1.77',
+      phase: 'awaiting_confirmation',
+      state: { kind: 'ready', version: '0.1.80' },
+      confirmation,
+    })
+    const restarting = makeStatus({
+      current: '0.1.77',
+      phase: 'restarting',
+      state: { kind: 'ready', version: '0.1.80' },
+      confirmation: null,
+    })
+    const acceptedDesktop = makeStatus({
+      current: '0.1.77',
+      phase: 'accepted',
+      state: { kind: 'ready', version: '0.1.80' },
+      confirmation: null,
+    })
+    const waitingIdle = makeStatus({
+      current: '0.1.77',
+      phase: 'waiting_for_idle',
+      state: { kind: 'ready', version: '0.1.80' },
+      restartWhenIdle: { sessions: 1 },
+      confirmation: null,
+    })
+    const cancelled = makeStatus({
+      current: '0.1.77',
+      phase: 'cancelled',
+      state: { kind: 'ready', version: '0.1.80' },
+      confirmation: null,
+    })
+
+    expect(isConfirmationOutcomeSatisfied('now', awaiting, false)).toBe(false)
+    expect(isConfirmationOutcomeSatisfied('now', restarting, false)).toBe(true)
+    expect(isConfirmationOutcomeSatisfied('now', acceptedDesktop, false)).toBe(true)
+    expect(isConfirmationOutcomeSatisfied('now', awaiting, true)).toBe(true)
+    expect(isConfirmationOutcomeSatisfied('whenIdle', waitingIdle, false)).toBe(true)
+    expect(isConfirmationOutcomeSatisfied('whenIdle', awaiting, false)).toBe(false)
+    expect(isConfirmationOutcomeSatisfied('cancel', cancelled, false)).toBe(true)
+    expect(isConfirmationOutcomeSatisfied('cancel', awaiting, false)).toBe(false)
+  })
+
+  it('retains local confirmation error on awaiting_confirmation and clears stale confirmation once the host reconnects on a newer version', () => {
+    const awaitingStatus = makeStatus({
+      current: '0.1.77',
+      phase: 'awaiting_confirmation',
+      state: { kind: 'ready', version: '0.1.80' },
+      confirmation,
+    })
+
+    // While still on 0.1.77, confirmation errors stay attached to the awaiting_confirmation snapshot.
+    const failedConfirmNode = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.77',
+        hostInfo: makeHostInfo({ version: '0.1.77' }),
+        status: awaitingStatus,
+        localError: FLEET_CONFIRM_TIMEOUT_ERROR,
+        fleetLatestVersion: '0.1.80',
+      }),
+    )
+    expect(failedConfirmNode.phase).toBe('awaiting_confirmation')
+    expect(failedConfirmNode.error).toBe(FLEET_CONFIRM_TIMEOUT_ERROR)
+    expect(failedConfirmNode.backgroundTerminals).toBe(2)
+    expect(failedConfirmNode.systemdCgroupKill).toBe(true)
+
+    // Once upgraded out-of-band (e.g. via CLI) to 0.1.80, the stale 0.1.77 confirmation and error drop.
+    expect(isStaleRemoteUpdateStatus(awaitingStatus, '0.1.80')).toBe(true)
+    expect(isStaleRemoteUpdateStatus(awaitingStatus, '0.1.77')).toBe(false)
+    const reconnectedNode = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.80',
+        hostInfo: makeHostInfo({ version: '0.1.77' }),
+        status: awaitingStatus,
+        localError: FLEET_CONFIRM_TIMEOUT_ERROR,
+        fleetLatestVersion: '0.1.80',
+      }),
+    )
+    expect(reconnectedNode.currentVersion).toBe('0.1.80')
+    expect(reconnectedNode.phase).toBe('unknown')
+    expect(reconnectedNode.confirmation).toBeNull()
+    expect(reconnectedNode.error).toBeNull()
+  })
+})
+
+describe('daemon update unavailability reasons and manual upgrade convergence (#6971)', () => {
+  it('classifies container, foreground, development, and package_manager hosts without falling back to old_daemon or SSH', () => {
+    const containerNode = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.80',
+        hasSsh: true,
+        hostInfo: makeHostInfo({
+          version: '0.1.80',
+          updates: false,
+          updatesUnavailableReason: 'container',
+        }),
+        status: null,
+        fleetLatestVersion: '0.1.83',
+        selfVersion: '0.1.83',
+      }),
+    )
+    expect(containerNode.channel).toBe('manual-daemon')
+    expect(containerNode.phase).toBe('skipped')
+    expect(containerNode.skipReason).toBe('container')
+    expect(containerNode.manualCommand).toBe('docker pull ghcr.io/kettuai/kettu:0.1.83')
+    expect(containerNode.canTrigger).toBe(false)
+
+    const foregroundNode = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.80',
+        hasSsh: true,
+        hostInfo: makeHostInfo({
+          version: '0.1.80',
+          updates: false,
+          updatesUnavailableReason: 'foreground',
+        }),
+        status: null,
+        fleetLatestVersion: '0.1.83',
+        selfVersion: '0.1.83',
+      }),
+    )
+    expect(foregroundNode.channel).toBe('manual-daemon')
+    expect(foregroundNode.phase).toBe('skipped')
+    expect(foregroundNode.skipReason).toBe('foreground')
+    expect(foregroundNode.manualCommand).toBe('kettu update')
+    expect(foregroundNode.canTrigger).toBe(false)
+
+    const devNode = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.80',
+        hostInfo: makeHostInfo({
+          version: '0.1.80',
+          updates: false,
+          updatesUnavailableReason: 'development',
+        }),
+        status: null,
+        fleetLatestVersion: '0.1.83',
+      }),
+    )
+    expect(devNode.channel).toBe('unsupported')
+    expect(devNode.skipReason).toBe('development')
+    expect(devNode.manualCommand).toBeNull()
+
+    const pkgNode = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.80',
+        hostInfo: makeHostInfo({
+          version: '0.1.80',
+          updates: false,
+          updatesUnavailableReason: 'package_manager',
+        }),
+        status: null,
+        fleetLatestVersion: '0.1.83',
+      }),
+    )
+    expect(pkgNode.channel).toBe('unsupported')
+    expect(pkgNode.skipReason).toBe('package_manager')
+
+    // Older daemons omitting updatesUnavailableReason stay compatible with legacy old_daemon guidance.
+    const legacyNode = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.80',
+        hasSsh: false,
+        hostInfo: makeHostInfo({ version: '0.1.80', updates: false }),
+        status: null,
+        fleetLatestVersion: '0.1.83',
+      }),
+    )
+    expect(legacyNode.skipReason).toBe('old_daemon')
+    expect(legacyNode.manualCommand).toBe('kettu update')
+
+    const summary = deriveFleetSummary([containerNode, foregroundNode, legacyNode], {
+      checkingAll: false,
+      batchActive: false,
+    })
+    expect(summary.counts.manual).toBe(3)
+  })
+
+  it('clears manual notices, stale sshUpdate failures, stale localErrors, and old completedToVersion after manual upgrade', () => {
+    const upgradedContainer = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.83',
+        hostInfo: makeHostInfo({
+          version: '0.1.83',
+          updates: false,
+          updatesUnavailableReason: 'container',
+        }),
+        status: null,
+        completedFromVersion: '0.1.78',
+        completedToVersion: '0.1.80',
+        fleetLatestVersion: '0.1.83',
+      }),
+    )
+    expect(upgradedContainer.phase).toBe('uptodate')
+    expect(upgradedContainer.currentVersion).toBe('0.1.83')
+    expect(upgradedContainer.targetVersion).toBeNull()
+    expect(upgradedContainer.skipReason).toBe('uptodate')
+    expect(upgradedContainer.manualCommand).toBeNull()
+
+    // Legacy SSH host whose previous update failed with update_foreground converges to uptodate
+    // once manually upgraded and reconnected on 0.1.83.
+    const upgradedLegacySsh = deriveFleetNode(
+      makeRemoteInput({
+        currentVersion: '0.1.83',
+        hasSsh: true,
+        hostInfo: makeHostInfo({ version: '0.1.80', updates: false }),
+        status: null,
+        sshUpdate: {
+          state: 'failed',
+          version: '0.1.83',
+          result: { ok: false, reason: 'update_foreground' },
+        },
+        localError: 'update_foreground',
+        fleetLatestVersion: '0.1.83',
+        selfVersion: '0.1.83',
+      }),
+    )
+    expect(upgradedLegacySsh.phase).toBe('uptodate')
+    expect(upgradedLegacySsh.currentVersion).toBe('0.1.83')
+    expect(upgradedLegacySsh.error).toBeNull()
+    expect(upgradedLegacySsh.targetVersion).toBeNull()
   })
 })

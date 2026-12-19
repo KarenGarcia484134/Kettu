@@ -1,12 +1,19 @@
 // Google Antigravity 隔离环境净化、版本门禁、只读本地令牌摘要、目录探测、日志身份识别与错误分类单元测试。
 
-import { mkdir, stat, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   AGY_FILE_TOKEN_ENV,
   AGY_ISOLATION_MIN_VERSION,
+  AGY_LEGACY_TOKEN_FILENAME,
+  AGY_LEGACY_UNIFIED_SESSION_FILENAME,
+  AGY_TOKEN_FILENAME,
+  AGY_UNIFIED_SESSION_FILENAME,
+  AGY_UNIFIED_TOKEN_FILENAME,
+  AgyLocalSignInRemovalError,
   antigravityTokenFile,
+  antigravityUnifiedTokenFile,
   antigravityUsageProbeHome,
   detectAgyRecentAcpTransientNetworkError,
   isAgyExplicitAuthRejection,
@@ -14,6 +21,7 @@ import {
   isAgyTransientNetworkError,
   parseAgyLogIdentity,
   probeAntigravityFolder,
+  readAgyHomeTokenSummary,
   readAgyLogIdentity,
   readAgyTokenSummary,
   readDefaultAgyObservedIdentity,
@@ -165,6 +173,115 @@ describe('antigravity native token summary inspection', () => {
       expired: false,
     })
   })
+
+  it('parses unified Enterprise OAuth tokens and prioritizes antigravity-oauth-token-unified over legacy tokens (#6795)', async () => {
+    const unifiedJson = JSON.stringify({
+      token: {
+        access_token: 'ya29.enterprise-access',
+        refresh_token: '1//enterprise-refresh',
+        token_type: 'Bearer',
+        expiry: '2099-01-01T00:00:00Z',
+      },
+      auth_method: 'gcp',
+      unified: true,
+      id_token_email: 'user@org.edu',
+      project_id: 'my-ge-project',
+      region: 'us',
+      user_tier: 'gcp-ge-standard-tier',
+      tier_display_name: 'Gemini Enterprise Standard',
+      license_type: 1,
+    })
+
+    // 1. Unified token alone is recognized with GCP / Enterprise metadata.
+    const unifiedOnlyDir = await tempFolder('kettu-agy-unified-only-')
+    const unifiedPath = await writeAgyTokenFile(
+      unifiedOnlyDir,
+      unifiedJson,
+      process.platform as 'darwin' | 'linux' | 'win32',
+      AGY_UNIFIED_TOKEN_FILENAME,
+    )
+    expect(unifiedPath).toBe(antigravityUnifiedTokenFile(unifiedOnlyDir))
+    expect(await readAgyHomeTokenSummary(unifiedOnlyDir)).toEqual({
+      exists: true,
+      usable: true,
+      email: 'user@org.edu',
+      authMethod: 'gcp',
+      expired: false,
+      tierDisplayName: 'Gemini Enterprise Standard',
+      userTier: 'gcp-ge-standard-tier',
+      path: unifiedPath,
+      kind: 'unified',
+    })
+
+    // 2. When both unified and legacy tokens exist and are usable, unified wins (matching agy priority).
+    await writeAgyTokenFile(
+      unifiedOnlyDir,
+      makeStoredTokenJson({ id_token_email: 'consumer@example.com', auth_method: 'consumer' }),
+    )
+    const prioritized = await readAgyHomeTokenSummary(unifiedOnlyDir)
+    expect(prioritized.kind).toBe('unified')
+    expect(prioritized.email).toBe('user@org.edu')
+    expect(prioritized.authMethod).toBe('gcp')
+    expect(prioritized.tierDisplayName).toBe('Gemini Enterprise Standard')
+
+    // 3. Falls back to legacy token when unified is missing.
+    const legacyOnlyDir = await tempFolder('kettu-agy-legacy-fallback-')
+    const legacyPath = await writeAgyTokenFile(legacyOnlyDir, makeStoredTokenJson())
+    expect(await readAgyHomeTokenSummary(legacyOnlyDir)).toEqual({
+      exists: true,
+      usable: true,
+      email: 'alice@example.com',
+      authMethod: 'oauth-personal',
+      expired: false,
+      path: legacyPath,
+      kind: 'legacy',
+    })
+
+    // 4. Falls back to legacy token when unified exists but is invalid or expired without refresh token.
+    const invalidUnifiedDir = await tempFolder('kettu-agy-invalid-unified-')
+    await writeAgyTokenFile(
+      invalidUnifiedDir,
+      '{"token":{}}',
+      process.platform as 'darwin' | 'linux' | 'win32',
+      AGY_UNIFIED_TOKEN_FILENAME,
+    )
+    const validLegacyPath = await writeAgyTokenFile(
+      invalidUnifiedDir,
+      makeStoredTokenJson({ id_token_email: 'fallback@example.com' }),
+    )
+    const fallback = await readAgyHomeTokenSummary(invalidUnifiedDir)
+    expect(fallback.kind).toBe('legacy')
+    expect(fallback.path).toBe(validLegacyPath)
+    expect(fallback.usable).toBe(true)
+    expect(fallback.email).toBe('fallback@example.com')
+
+    // 5. Invalid unified token with no legacy token reports exists=true, usable=false.
+    const brokenUnifiedOnlyDir = await tempFolder('kettu-agy-broken-unified-')
+    const brokenUnifiedPath = await writeAgyTokenFile(
+      brokenUnifiedOnlyDir,
+      JSON.stringify({
+        token: { access_token: 'ya29.expired', expiry: '2020-01-01T00:00:00Z' },
+        auth_method: 'gcp',
+        unified: true,
+      }),
+      process.platform as 'darwin' | 'linux' | 'win32',
+      AGY_UNIFIED_TOKEN_FILENAME,
+    )
+    const broken = await readAgyHomeTokenSummary(
+      brokenUnifiedOnlyDir,
+      process.platform as 'darwin' | 'linux' | 'win32',
+      Date.parse('2026-01-01T00:00:00Z'),
+    )
+    expect(broken).toEqual({
+      exists: true,
+      usable: false,
+      email: null,
+      authMethod: 'gcp',
+      expired: true,
+      path: brokenUnifiedPath,
+      kind: 'unified',
+    })
+  })
 })
 
 describe('antigravity probe, log parsing, auth error classification and local sign-out', () => {
@@ -191,6 +308,202 @@ describe('antigravity probe, log parsing, auth error classification and local si
     const afterLogout = await probeAntigravityFolder(dir)
     expect(afterLogout.hasToken).toBe(false)
     expect(afterLogout.usable).toBe(false)
+  })
+
+  it('probes unified-token folders and cleans up unified token and companion session files on local sign-out (#6795)', async () => {
+    const dir = await tempFolder('kettu-agy-unified-signout-')
+    const platform = process.platform as 'darwin' | 'linux' | 'win32'
+    const unifiedPath = await writeAgyTokenFile(
+      dir,
+      JSON.stringify({
+        token: {
+          access_token: 'ya29.ent',
+          refresh_token: '1//ent',
+          expiry: '2099-01-01T00:00:00Z',
+        },
+        auth_method: 'gcp',
+        unified: true,
+        id_token_email: 'enterprise@org.edu',
+        user_tier: 'gcp-ge-standard-tier',
+        tier_display_name: 'Gemini Enterprise Standard',
+      }),
+      platform,
+      AGY_UNIFIED_TOKEN_FILENAME,
+    )
+    const legacyPath = await writeAgyTokenFile(
+      dir,
+      makeStoredTokenJson(),
+      platform,
+      AGY_TOKEN_FILENAME,
+    )
+    const unifiedSessionPath = path.join(
+      dir,
+      '.gemini',
+      'antigravity-cli',
+      AGY_UNIFIED_SESSION_FILENAME,
+    )
+    const cliLegacySessionPath = path.join(
+      dir,
+      '.gemini',
+      'antigravity-cli',
+      AGY_LEGACY_UNIFIED_SESSION_FILENAME,
+    )
+    const geminiLegacySessionPath = path.join(dir, '.gemini', AGY_LEGACY_UNIFIED_SESSION_FILENAME)
+    const standaloneLegacyPath = path.join(dir, '.gemini', AGY_LEGACY_TOKEN_FILENAME)
+    const authStatePath = path.join(
+      dir,
+      '.gemini',
+      'antigravity-cli',
+      'cache',
+      'acp-auth-state.json',
+    )
+    const settingsPath = path.join(dir, '.gemini', 'antigravity-cli', 'settings.json')
+    await mkdir(path.dirname(authStatePath), { recursive: true })
+    await writeFile(unifiedSessionPath, 'session-1', 'utf8')
+    await writeFile(cliLegacySessionPath, 'session-2', 'utf8')
+    await writeFile(geminiLegacySessionPath, 'session-3', 'utf8')
+    await writeFile(standaloneLegacyPath, 'legacy', 'utf8')
+    await writeFile(authStatePath, '{"methodId":"oauth-business"}', 'utf8')
+    await writeFile(settingsPath, '{"gcp":{"project":"my-ge-project"}}', 'utf8')
+
+    expect(await probeAntigravityFolder(dir, platform)).toEqual({
+      hasToken: true,
+      usable: true,
+      email: 'enterprise@org.edu',
+      hasConfig: false,
+      hasSessions: false,
+    })
+
+    // Default observed identity also resolves unified token email and tier display name on file-backed setups.
+    const observed = await readDefaultAgyObservedIdentity(dir, 'linux')
+    expect(observed.email).toBe('enterprise@org.edu')
+    expect(observed.tokenUsable).toBe(true)
+    expect(observed.usesFileStorage).toBe(true)
+    expect(observed.tierDisplayName).toBe('Gemini Enterprise Standard')
+    expect(observed.userTier).toBe('gcp-ge-standard-tier')
+    expect(observed.sourceKey).toMatch(/^token:unified:/)
+
+    await removeAgyLocalSignIn(dir, platform)
+    for (const removed of [
+      unifiedPath,
+      legacyPath,
+      unifiedSessionPath,
+      cliLegacySessionPath,
+      geminiLegacySessionPath,
+      standaloneLegacyPath,
+      authStatePath,
+    ]) {
+      await expect(stat(removed)).rejects.toThrow()
+    }
+    // User settings.json must not be deleted on logout.
+    expect((await stat(settingsPath)).isFile()).toBe(true)
+    expect(await probeAntigravityFolder(dir, platform)).toMatchObject({
+      hasToken: false,
+      usable: false,
+    })
+  })
+
+  it('ignores ENOENT but throws AgyLocalSignInRemovalError on non-ENOENT local removal failures (#7319)', async () => {
+    const dir = await tempFolder('kettu-agy-remove-errors-')
+    const platform = process.platform as 'darwin' | 'linux' | 'win32'
+    const unifiedPath = antigravityUnifiedTokenFile(dir, platform)
+    const legacyPath = antigravityTokenFile(dir, platform)
+    const probeHome = antigravityUsageProbeHome(dir, platform)
+
+    // Missing directory / files must resolve cleanly (ENOENT ignored).
+    await expect(removeAgyLocalSignIn(dir, platform)).resolves.toBeUndefined()
+
+    // Explicit ENOENT thrown by rm must also be ignored.
+    await expect(
+      removeAgyLocalSignIn(dir, platform, {
+        rm: async () => {
+          throw Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' })
+        },
+      }),
+    ).resolves.toBeUndefined()
+
+    // Non-ENOENT failure (e.g. EBUSY / EACCES / EPERM) must NOT be swallowed, while other
+    // targets still settle before throwing.
+    await writeAgyTokenFile(dir, makeStoredTokenJson(), platform, AGY_TOKEN_FILENAME)
+    await writeAgyTokenFile(dir, makeStoredTokenJson(), platform, AGY_UNIFIED_TOKEN_FILENAME)
+    await mkdir(probeHome, { recursive: true })
+    await writeFile(path.join(probeHome, 'cached.log'), 'probe', 'utf8')
+
+    let err: unknown
+    try {
+      await removeAgyLocalSignIn(dir, platform, {
+        rm: async (target, opts) => {
+          const targetPath = String(target)
+          if (targetPath === unifiedPath) {
+            throw Object.assign(
+              new Error(`EBUSY: resource busy or locked, unlink '${targetPath}'`),
+              {
+                code: 'EBUSY',
+              },
+            )
+          }
+          if (targetPath === probeHome) {
+            throw Object.assign(new Error(`EPERM: operation not permitted, rm '${targetPath}'`), {
+              code: 'EPERM',
+            })
+          }
+          await rm(target, opts)
+        },
+      })
+    } catch (caught) {
+      err = caught
+    }
+
+    expect(err).toBeInstanceOf(AgyLocalSignInRemovalError)
+    const removalErr = err as AgyLocalSignInRemovalError
+    expect(removalErr.failures.map((f) => ({ path: f.path, code: f.code }))).toEqual([
+      { path: unifiedPath, code: 'EBUSY' },
+      { path: probeHome, code: 'EPERM' },
+    ])
+    expect(removalErr.message).toContain(unifiedPath)
+    expect(removalErr.message).toContain('EBUSY')
+    expect(removalErr.message).toContain(probeHome)
+    expect(removalErr.message).toContain('EPERM')
+    // Sibling removable token file was still deleted during the same settled pass.
+    await expect(stat(legacyPath)).rejects.toThrow()
+    // Locked token file remains on disk.
+    expect((await stat(unifiedPath)).isFile()).toBe(true)
+
+    // Real filesystem failure on every platform (directory at token path -> ERR_FS_EISDIR).
+    const eisdirDir = await tempFolder('kettu-agy-remove-eisdir-')
+    const dirTokenPath = antigravityTokenFile(eisdirDir, platform)
+    await mkdir(dirTokenPath, { recursive: true })
+    await expect(removeAgyLocalSignIn(eisdirDir, platform)).rejects.toThrow(
+      AgyLocalSignInRemovalError,
+    )
+
+    // Real filesystem EACCES on POSIX non-root when parent directory is non-writable (0o500).
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const roDir = await tempFolder('kettu-agy-remove-eacces-')
+      const lockedToken = await writeAgyTokenFile(
+        roDir,
+        makeStoredTokenJson(),
+        platform,
+        AGY_TOKEN_FILENAME,
+      )
+      const cliDir = path.dirname(lockedToken)
+      await chmod(cliDir, 0o500)
+      try {
+        let fsErr: unknown
+        try {
+          await removeAgyLocalSignIn(roDir, platform)
+        } catch (caught) {
+          fsErr = caught
+        }
+        expect(fsErr).toBeInstanceOf(AgyLocalSignInRemovalError)
+        expect((fsErr as AgyLocalSignInRemovalError).failures).toEqual(
+          expect.arrayContaining([expect.objectContaining({ path: lockedToken, code: 'EACCES' })]),
+        )
+        expect((await stat(lockedToken)).isFile()).toBe(true)
+      } finally {
+        await chmod(cliDir, 0o700)
+      }
+    }
   })
 
   it('classifies OAuth refresh failures vs transient network errors accurately', () => {
@@ -562,6 +875,38 @@ describe('antigravity probe, log parsing, auth error classification and local si
         home: missingTokenDir,
         sinceMs: now - 500,
         fileTokenRequired: false,
+        now,
+      }),
+    ).toContain('token refresh failed due to network error')
+
+    // 7. Isolated ownHome with ONLY antigravity-oauth-token-unified also recognizes transient OAuth EOF (#6795).
+    const unifiedAccount = await tempFolder('kettu-agy-acp-unified-eof-')
+    await writeAgyTokenFile(
+      unifiedAccount,
+      JSON.stringify({
+        token: {
+          access_token: 'ya29.ent',
+          refresh_token: '1//ent',
+          expiry: '2099-01-01T00:00:00Z',
+        },
+        auth_method: 'gcp',
+        unified: true,
+        id_token_email: 'user@org.edu',
+      }),
+      process.platform as 'darwin' | 'linux' | 'win32',
+      AGY_UNIFIED_TOKEN_FILENAME,
+    )
+    const unifiedLogDir = path.join(unifiedAccount, '.gemini', 'antigravity-cli', 'log')
+    await mkdir(unifiedLogDir, { recursive: true })
+    await writeFile(
+      path.join(unifiedLogDir, 'acp-server-20261215_185400-99.log'),
+      `${formatGlogTs(now - 30)} token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF\n`,
+    )
+    expect(
+      await detectAgyRecentAcpTransientNetworkError({
+        home: unifiedAccount,
+        sinceMs: now - 500,
+        fileTokenRequired: true,
         now,
       }),
     ).toContain('token refresh failed due to network error')

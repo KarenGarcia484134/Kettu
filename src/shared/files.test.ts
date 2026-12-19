@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createUnsavedGuardController } from './unsaved-guard'
 import {
   collectVisibleExternalSymlinks,
   createHostFileBrowserState,
@@ -14,6 +15,7 @@ import {
   isMarkdownPath,
   isMarkdownRendered,
   nextFilesDrawerOpenOnWidthChange,
+  resolveOpenFileTarget,
   shouldReloadHostBrowserDir,
   type FileContent,
   type HostFsEntry,
@@ -674,5 +676,245 @@ describe('hostFileBrowserReducer & mutation reload guard (#6488)', () => {
         { hostId: 'host-a', dir: '/home/a/docs' },
       ),
     ).toBe(false)
+  })
+})
+
+describe('host file browser unsaved guard & normalized dirty state (#6202)', () => {
+  const writableFile: HostFsEntry = {
+    name: 'notes.md',
+    path: '/home/user/notes.md',
+    kind: 'file',
+    size: 16,
+    mtimeMs: 1,
+    hidden: false,
+    readable: true,
+    writable: true,
+  }
+  const readOnlyFile: HostFsEntry = {
+    ...writableFile,
+    name: 'readonly.conf',
+    path: '/home/user/readonly.conf',
+    writable: false,
+  }
+
+  it('clears dirty when edits are reverted, including CRLF files normalized to LF by textarea', () => {
+    let state = createHostFilePreviewState('host-win')
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 1,
+      hostId: 'host-win',
+      entry: writableFile,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 1,
+      hostId: 'host-win',
+      path: writableFile.path,
+      content: {
+        kind: 'text',
+        path: writableFile.path,
+        size: 14,
+        text: 'line 1\r\nline 2',
+        version: 'v1',
+        editable: true,
+      },
+    })
+    expect(isHostFilePreviewDirty(state)).toBe(false)
+
+    state = hostFilePreviewReducer(state, { type: 'editDraft', text: 'line 1\nline 2\nextra' })
+    expect(isHostFilePreviewDirty(state)).toBe(true)
+
+    // Reverting to LF-only textarea value clears dirty against the CRLF baseline.
+    state = hostFilePreviewReducer(state, { type: 'editDraft', text: 'line 1\nline 2' })
+    expect(isHostFilePreviewDirty(state)).toBe(false)
+  })
+
+  it('ignores draft edits and returns no save target for read-only files', () => {
+    let state = createHostFilePreviewState('host-1')
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 1,
+      hostId: 'host-1',
+      entry: readOnlyFile,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 1,
+      hostId: 'host-1',
+      path: readOnlyFile.path,
+      content: {
+        kind: 'text',
+        path: readOnlyFile.path,
+        size: 5,
+        text: 'hello',
+        version: 'v1',
+        editable: true,
+      },
+    })
+
+    const next = hostFilePreviewReducer(state, { type: 'editDraft', text: 'tampered' })
+    expect(next).toBe(state)
+    expect(isHostFilePreviewDirty(next)).toBe(false)
+    expect(getHostFileSaveTarget(next, 'host-1')).toBeNull()
+  })
+
+  it('guards file switch, dialog close, and host switch with Save / Discard / Cancel using file name', async () => {
+    const ctrl = createUnsavedGuardController()
+    let open = true
+    let state = createHostFilePreviewState('host-1')
+    state = hostFilePreviewReducer(state, {
+      type: 'startRead',
+      seq: 1,
+      hostId: 'host-1',
+      entry: writableFile,
+    })
+    state = hostFilePreviewReducer(state, {
+      type: 'finishRead',
+      seq: 1,
+      hostId: 'host-1',
+      path: writableFile.path,
+      content: {
+        kind: 'text',
+        path: writableFile.path,
+        size: 5,
+        text: 'hello',
+        version: 'v1',
+        editable: true,
+      },
+    })
+    state = hostFilePreviewReducer(state, { type: 'editDraft', text: 'hello world' })
+
+    const saveFile = vi.fn(async () => {
+      const target = getHostFileSaveTarget(state, 'host-1')
+      if (!target) return false
+      state = hostFilePreviewReducer(state, {
+        type: 'startSave',
+        seq: target.seq,
+        hostId: target.hostId,
+        path: target.path,
+      })
+      state = hostFilePreviewReducer(state, {
+        type: 'finishSave',
+        seq: target.seq,
+        hostId: target.hostId,
+        path: target.path,
+        savedText: target.text,
+        version: 'v2',
+      })
+      return !isHostFilePreviewDirty(state)
+    })
+
+    ctrl.register({
+      id: 'host-file-browser',
+      scope: 'settings',
+      isDirty: () => open && isHostFilePreviewDirty(state),
+      getName: () => state.selected?.name ?? 'Remote Host',
+      save: saveFile,
+    })
+
+    // 1. Clicking another file opens prompt with file name; Cancel keeps current edits.
+    const openOtherFile = vi.fn()
+    expect(ctrl.guard('settings', openOtherFile)).toBe(false)
+    expect(ctrl.getSnapshot().pending).toMatchObject({
+      name: 'notes.md',
+      validationError: null,
+    })
+    await ctrl.answer('cancel')
+    expect(openOtherFile).not.toHaveBeenCalled()
+    expect(state.draftText).toBe('hello world')
+
+    // 2. Switching host with Discard proceeds without saving.
+    const switchHost = vi.fn()
+    expect(ctrl.guard('settings', switchHost)).toBe(false)
+    await ctrl.answer('discard')
+    expect(saveFile).not.toHaveBeenCalled()
+    expect(switchHost).toHaveBeenCalledTimes(1)
+
+    // 3. Closing dialog with Save writes changes, clears dirty, then closes dialog.
+    const closeDialog = vi.fn(() => {
+      open = false
+    })
+    expect(ctrl.guard('settings', closeDialog)).toBe(false)
+    await ctrl.answer('save')
+    expect(saveFile).toHaveBeenCalledTimes(1)
+    expect(isHostFilePreviewDirty(state)).toBe(false)
+    expect(closeDialog).toHaveBeenCalledTimes(1)
+    expect(ctrl.hasDirty('settings')).toBe(false)
+  })
+})
+
+describe('resolveOpenFileTarget (#7326)', () => {
+  const primaryWin = 'remote:win-host:C:\\workspace\\project-a'
+  const attachedWin = 'remote:win-host:C:\\workspace\\folder-b'
+
+  it('keeps the primary project root and relative path for primary-root files', () => {
+    expect(resolveOpenFileTarget(primaryWin, { path: 'docs/large.docx' })).toEqual({
+      root: primaryWin,
+      path: 'docs/large.docx',
+      isAgent: false,
+    })
+  })
+
+  it('unwraps attached-folder root and relative path instead of primary root or NUL tab id', () => {
+    const resolved = resolveOpenFileTarget(primaryWin, {
+      path: `${attachedWin}\0docs/large.docx`,
+      root: attachedWin,
+      relativePath: 'docs/large.docx',
+    })
+    expect(resolved).toEqual({
+      root: attachedWin,
+      path: 'docs/large.docx',
+      isAgent: false,
+    })
+    expect(resolved.path).not.toContain('\0')
+
+    // Root-level file inside an attached folder.
+    expect(
+      resolveOpenFileTarget(primaryWin, {
+        path: `${attachedWin}\0oversized.docx`,
+        root: attachedWin,
+        relativePath: 'oversized.docx',
+      }),
+    ).toEqual({
+      root: attachedWin,
+      path: 'oversized.docx',
+      isAgent: false,
+    })
+  })
+
+  it('falls back to parsing NUL-encoded tab ids when root or relativePath is omitted', () => {
+    expect(
+      resolveOpenFileTarget(primaryWin, {
+        path: `${attachedWin}\0media/clip.mp4`,
+      }),
+    ).toEqual({
+      root: attachedWin,
+      path: 'media/clip.mp4',
+      isAgent: false,
+    })
+
+    expect(
+      resolveOpenFileTarget(primaryWin, {
+        path: `${attachedWin}\0media/clip.mp4`,
+        root: attachedWin,
+      }),
+    ).toEqual({
+      root: attachedWin,
+      path: 'media/clip.mp4',
+      isAgent: false,
+    })
+  })
+
+  it('preserves agent files with isAgent true and their absolute host path', () => {
+    expect(
+      resolveOpenFileTarget(primaryWin, {
+        path: 'C:\\Users\\dev\\.claude\\plans\\plan.md',
+        agent: { sessionId: 's1', agentId: 'claude' },
+      }),
+    ).toEqual({
+      root: primaryWin,
+      path: 'C:\\Users\\dev\\.claude\\plans\\plan.md',
+      isAgent: true,
+    })
   })
 })

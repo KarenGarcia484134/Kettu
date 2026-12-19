@@ -121,6 +121,7 @@ export class Projects {
   private readonly repositories: ProjectRepositoryIndex
   private readonly iconCache: ProjectIconCache | null
   private readonly iconDataUrls = new Map<string, string>()
+  private readonly inFlightResolve = new Map<string, Promise<string>>()
   private readonly activeDeepScans = new Map<
     string,
     { scanId: string; controller: AbortController }
@@ -937,31 +938,60 @@ export class Projects {
 
   /**
    * The canonical path of an existing folder, for any request that names one. Rejects
-   * relative paths, missing paths and files with `invalid_params`.
+   * relative paths, missing paths and files with `invalid_params`. Coalesces identical
+   * in-flight resolutions so bursts (such as `media.open`) do not flood libuv `realpath`/`stat`.
    */
-  async resolveDirectory(value: string): Promise<string> {
+  resolveDirectory(value: string): Promise<string> {
     if (!isAbsolutePath(value, this.deps.platform)) {
-      throw invalidParams(t('project.notAbsolute'))
+      return Promise.reject(invalidParams(t('project.notAbsolute')))
     }
-    let canonical: string
-    try {
-      canonical = await canonicalizePath(value, this.deps.platform, this.realpath)
-    } catch {
-      throw invalidParams(t('project.notExist', { path: value }))
-    }
-    if (!(await this.isDirectory(canonical)))
-      throw invalidParams(t('project.notFolder', { path: value }))
-    return canonical
+    const existing = this.inFlightResolve.get(value)
+    if (existing) return existing
+    const pending = (async (): Promise<string> => {
+      let canonical: string
+      try {
+        canonical = await canonicalizePath(value, this.deps.platform, this.realpath)
+      } catch {
+        throw invalidParams(t('project.notExist', { path: value }))
+      }
+      if (!(await this.isDirectory(canonical)))
+        throw invalidParams(t('project.notFolder', { path: value }))
+      return canonical
+    })().finally(() => {
+      if (this.inFlightResolve.get(value) === pending) {
+        this.inFlightResolve.delete(value)
+      }
+    })
+    this.inFlightResolve.set(value, pending)
+    return pending
   }
 
   /** Adds a folder, or marks an existing project (primary or additional folder) as opened now. */
-  async add(value: string): Promise<Project> {
+  async add(value: string, options?: { name?: string }): Promise<Project> {
+    let trimmedName: string | undefined
+    if (options?.name !== undefined) {
+      trimmedName = options.name.trim()
+      if (trimmedName.length > PROJECT_NAME_MAX) {
+        throw invalidParams(t('project.nameTooLong', { max: PROJECT_NAME_MAX }))
+      }
+    }
     const canonical = await this.resolveDirectory(value)
     const existing = this.find(canonical)
     if (existing) {
+      const wasArchived = existing.archivedAt !== undefined
       existing.lastOpenedAt = this.now()
       // Re-opening an archived project restores it to the sidebar while keeping its settings.
       delete existing.archivedAt
+      if (wasArchived && trimmedName !== undefined && trimmedName !== '') {
+        const fallback = folderName(existing.path, this.deps.platform)
+        if (trimmedName === fallback) {
+          existing.name = fallback
+          delete existing.customName
+        } else {
+          existing.name = trimmedName
+          existing.customName = true
+        }
+      }
       this.missing.set(this.key(canonical), false)
       await this.scan([existing])
       this.changed()
@@ -969,9 +999,12 @@ export class Projects {
     }
     const now = this.now()
     const places = this.records.flatMap((record) => record.order ?? [])
+    const fallback = folderName(canonical, this.deps.platform)
+    const useCustom = trimmedName !== undefined && trimmedName !== '' && trimmedName !== fallback
     const created: ProjectRecord = {
       path: canonical,
-      name: folderName(canonical, this.deps.platform),
+      name: useCustom ? trimmedName! : fallback,
+      ...(useCustom ? { customName: true } : {}),
       addedAt: now,
       lastOpenedAt: now,
       // Once the user has an order, a new project goes to its end.

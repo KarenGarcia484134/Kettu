@@ -237,7 +237,8 @@
     "escalate_work_request": "上报工作请求",
     "handoff_to_bot": "转交给 Bot",
     "open_bot_chat": "打开 Bot 对话",
-    "register_project": "将文件夹添加为项目"
+    "register_project": "将文件夹添加为项目",
+    "unregister_project": "从侧边栏移除项目"
   },
   "agyTool": {
     "invoke_subagent": "启动子智能体",
@@ -772,12 +773,15 @@
       "idle": "空闲"
     },
     "finished": {
-      "title": "已结束的子智能体",
-      "listLabel": "已结束的子智能体列表",
-      "filterPlaceholder": "筛选已结束的子智能体…",
-      "filterLabel": "筛选已结束的子智能体",
+      "title": "已结束",
+      "listLabel": "已结束的会话列表",
+      "archiveAll": "全部归档",
+      "archived_other": "已归档 {{count}} 个已结束会话",
+      "undo": "撤销",
+      "filterPlaceholder": "筛选已结束会话…",
+      "filterLabel": "筛选已结束会话",
       "clearFilter": "清除筛选",
-      "noMatches": "没有匹配的已结束子智能体",
+      "noMatches": "没有匹配的已结束会话",
       "showMore": "显示更多（还有 {{count}} 个更早的）"
     },
     "usage": {
@@ -1500,6 +1504,7 @@
       "worktreeHint": "需求在自己的工作树和分支上进行。",
       "worktreeNote": "需求在自己的工作树里进行，从 <base>{{base}}</base> 切出新分支，发出时由 Kettu 起名。",
       "textOnly": "需求只能是文字：去掉附件后再发出。",
+      "attachmentsDisabled": "工作流启动仅支持纯文本，暂不支持添加图片或文件附件。",
       "stepAgents": "请选择一个已启用的智能体来执行工作流步骤。",
       "previewFoot": "Auto 的步骤由智能体按需求复杂度与余量自动选模型",
       "previewFootAuto": "Auto 的步骤由智能体按需求复杂度与余量自动选模型",
@@ -1739,6 +1744,8 @@
     "label": "对话",
     "loadOlder": "加载更早的消息",
     "olderFailed": "无法加载更早的消息",
+    "loadMore": "加载更多消息",
+    "gapFailed": "无法加载更多消息",
     "tokens_other": "{{tokens}} token",
     "phase": {
       "thinking": "正在思考",
@@ -1752,7 +1759,14 @@
       "approval": "等待你的授权",
       "question": "等待你的回答",
       "waiting_background": "等待后台任务",
+      "waiting_model": "等待模型响应",
       "working": "处理中"
+    },
+    "modelWait": {
+      "retrying": "等待模型响应 · 第 {{attempt}} 次重试",
+      "retryingOf": "等待模型响应 · 第 {{attempt}}/{{max}} 次重试",
+      "waitedPrefix": "已等待 ",
+      "lastError": "最近错误：{{error}}"
     },
     "resume": "继续",
     "continuePrompt": "继续",
@@ -1818,7 +1832,8 @@
       "filterCount": "{{matched}}/{{total}}",
       "noMatch": "没有消息包含“{{query}}”",
       "running": "运行中",
-      "loading": "加载中"
+      "loading": "加载中",
+      "jumpFailed": "无法跳转到该消息"
     },
     "jump": {
       "label": "跳到最新",
@@ -2174,6 +2189,10 @@
     "branchInvalid": "Git 不接受这个分支名：不能有空格、..、~ ^ : ? * [ \\ 这些字符，也不能以 - 开头。",
     "templateReading": "正在读取项目的分支模板…",
     "templateFailed": "没能读到项目的分支模板：{{message}}",
+    "probeFailed": "启动工作树前没能确认 Git 状态，请重试发送。",
+    "probeFailedWithReason": "启动工作树前没能确认 Git 状态：{{message}}",
+    "fallbackNotRepo": "这个文件夹不是 Git 仓库，已在本地工作区启动会话。",
+    "fallbackUnborn": "这个仓库还没有提交，已在本地工作区启动会话。",
     "noteAuto": "从 <base/> 切出新分支，发出时由 Kettu 起名。",
     "noteAutoAt": "从 <base/> 的 <oid/> 切出新分支，发出时由 Kettu 起名。",
     "noteNamed": "从 <base/> 切出新分支 <branch/>。",
@@ -2839,7 +2858,7 @@
     "whoComputer": "{{agent}} 想修改这台电脑上 Kettu 的设置",
     "whoOther": "{{agent}} 想修改 {{computer}} 上 Kettu 的设置",
     "rows": "要修改的项",
-    "alwaysAsks": "这一项放宽权限，完全访问下也要你确认。",
+    "alwaysAsks": "这一项会放宽权限，非完全访问模式下需要你确认。",
     "view": "在设置中查看",
     "keep": "不改",
     "change": "修改",
@@ -3122,7 +3141,7 @@
       "cardLabel": "SSH 访问申请",
       "title": "{{agent}} 请求 SSH 访问",
       "subtitle_other": "{{host}} 上的 {{count}} 台服务器",
-      "prodNotice": "包含生产环境服务器。所有生产命令仍需逐条弹窗审批（即使处于 Full Access 模式）。",
+      "prodNotice": "包含生产环境服务器。非完全访问模式下，所有生产命令都需要逐条弹窗审批。",
       "durationLabel": "授权时长",
       "deny": "拒绝",
       "allowReadOnly": "仅允许只读",

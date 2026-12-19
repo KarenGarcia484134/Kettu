@@ -128,8 +128,9 @@ export interface UsageCard {
   /** Its reset credits; null for an account that holds none, which shows nothing of them. */
   resets: CardResets | null
   /**
-   * True when multiple shown hosts report unidentified (`accountKey === null`) cards for this
-   * harness (or OpenCode provider), so the card displays its computer name explicitly.
+   * True when an unidentified (`accountKey === null`) card shares its harness (or OpenCode
+   * provider) with at least one other shown host, so the card displays its computer name
+   * explicitly.
    */
   showHostLabel: boolean
 }
@@ -202,7 +203,7 @@ export function usageCards(
   const agentsByAccount = new Map<string, { hostId: string | null; agent: AgentStatus }[]>()
   for (const { hostId, agents } of hosts) {
     for (const agent of agents) {
-      if (agent.disabled || agent.registered === false) continue
+      if (agent.disabled || agent.registered === false || agent.officialDisabled === true) continue
       const account = accountKey(agent)
       if (account === null) continue
       const list = agentsByAccount.get(account)
@@ -213,6 +214,7 @@ export function usageCards(
   for (const { hostId, agents } of hosts) {
     const usedHere = used[hostId ?? ''] ?? []
     for (const agent of agents) {
+      if (agent.officialDisabled === true) continue
       const place = { hostId, agentId: agent.id, agentName: agent.name }
       // A provider with only a balance, such as DeepSeek's, shows it in Settings, not as a card.
       const providers = (agent.providers ?? []).filter(
@@ -291,7 +293,7 @@ export function usageCards(
         state:
           read === 'failed'
             ? 'failed'
-            : rings.length > 0
+            : rings.length > 0 || balances.length > 0
               ? 'ready'
               : read === 'reading'
                 ? 'reading'
@@ -306,18 +308,6 @@ export function usageCards(
       else accountByCardKey.set(card.key, account)
     }
   }
-  const hostsByGroup = new Map<string, Set<string | null>>()
-  for (const { card, group } of unidentifiedGroups) {
-    let set = hostsByGroup.get(group)
-    if (!set) {
-      set = new Set()
-      hostsByGroup.set(group, set)
-    }
-    set.add(card.hostId)
-  }
-  for (const { card, group } of unidentifiedGroups) {
-    if (hostsByGroup.get(group)!.size > 1) card.showHostLabel = true
-  }
   for (const card of cards) {
     const account = accountByCardKey.get(card.key)
     if (account !== undefined) {
@@ -331,6 +321,25 @@ export function usageCards(
       }
     }
     card.name = mergedAccountTitle(card.name, card.email, card.places)
+  }
+  const hostsByGroup = new Map<string, Set<string | null>>()
+  const addGroupHost = (group: string, hostId: string | null) => {
+    let set = hostsByGroup.get(group)
+    if (!set) {
+      set = new Set()
+      hostsByGroup.set(group, set)
+    }
+    set.add(hostId)
+  }
+  for (const { card, group } of unidentifiedGroups) {
+    addGroupHost(group, card.hostId)
+  }
+  for (const card of cards) {
+    if (!accountByCardKey.has(card.key)) continue
+    for (const place of card.places) addGroupHost(card.harnessId, place.hostId)
+  }
+  for (const { card, group } of unidentifiedGroups) {
+    if ((hostsByGroup.get(group)?.size ?? 0) > 1) card.showHostLabel = true
   }
   const limitsOff: AgentStatus[] = []
   for (const agent of limitsOffCandidates) {
@@ -484,11 +493,8 @@ export function planCardResetPlan(rings: readonly CardRing[], now: number): Plan
     .sort((a, b) => a.ring.limit.resetsAt! - b.ring.limit.resetsAt!)
 
   if (upcoming.length === 0) {
-    const allUnlimited = windows.every(
-      (slot) =>
-        slot.ring.limit.window === 'unlimited' || slot.ring.limit.window.endsWith('_unlimited'),
-    )
-    return { windows, footerReset: allUnlimited ? { kind: 'none' } : { kind: 'not-started' } }
+    const allUntimed = windows.every((slot) => windowLength(slot.ring.limit.window) === null)
+    return { windows, footerReset: allUntimed ? { kind: 'none' } : { kind: 'not-started' } }
   }
 
   const earliest = upcoming[0]!

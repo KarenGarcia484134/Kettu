@@ -4,7 +4,12 @@ import { execFile, type ChildProcess, type ExecFileException } from 'node:child_
 import { stat } from 'node:fs/promises'
 import type { Platform } from '@shared/platform'
 import { t, tEnglish } from '../i18n'
-import { descendantsOf, processControl, type ProcessControl } from '../process-tree'
+import {
+  descendantsOf,
+  processControl,
+  type ProcessControl,
+  type ToolOptions,
+} from '../process-tree'
 import { findWindowsExecutable } from './executable'
 
 export type ExecFailure =
@@ -18,13 +23,19 @@ export interface ExecResult {
   /** Why there is no exit code, or null when the process ran to its end. */
   failure: ExecFailure | null
   message: string
+  /** Wall-clock execution time of the child process in ms, excluding pool queue wait. */
+  durationMs?: number
 }
+
+export type ExecPriority = 'normal' | 'low'
 
 export interface ExecOptions {
   cwd?: string
   timeoutMs: number
-  /** Optional wait limit in the pool queue; when set (or for `gh`), kept separate from `timeoutMs`. */
+  /** Optional wait limit in the pool queue; when set (or for `gh` / `git status`), kept separate from `timeoutMs`. */
   queueTimeoutMs?: number
+  /** Queue scheduling priority; `'normal'` runs ahead of queued `'low'` background tasks. */
+  priority?: ExecPriority
   /** Merged over the base environment. */
   env?: NodeJS.ProcessEnv
   maxBuffer?: number
@@ -41,8 +52,8 @@ export type Exec = (
 
 export interface ExecRunner {
   exec: Exec
-  /** Terminates every running child and makes later results report `killed`. */
-  killAll(): void
+  /** Terminates every running child tree and makes later results report `killed`. */
+  killAll(): Promise<void>
 }
 
 // No locale: the few human-readable outputs that are matched (shortstat, error
@@ -59,32 +70,52 @@ export const CHILD_ENV: NodeJS.ProcessEnv = {
 }
 
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024
-/** 默认本地 git 并发上限，避免瞬时并发大量子进程争抢 CPU 与磁盘 IO。 */
+/** Default concurrency fallback when a single shared pool is requested. */
 export const DEFAULT_EXEC_MAX_CONCURRENCY = 8
-const LOCAL_GIT_POOL_LIMIT = 6
+export const LOCAL_GIT_POOL_LIMIT = 6
+/** Dedicated low-concurrency cap for heavy filesystem-scanning `git status` commands. */
+export const STATUS_GIT_POOL_LIMIT = 2
 const NETWORK_GIT_POOL_LIMIT = 2
 const GH_POOL_LIMIT = 3
 /** Multiplies `timeoutMs` for `gh` pool queue waiting so bursts do not expire before running. */
 export const GH_QUEUE_TIMEOUT_MULTIPLIER = 6
+/** Multiplies `timeoutMs` for `git status` queue waiting so queued scans do not starve behind a slow repo. */
+export const STATUS_QUEUE_TIMEOUT_MULTIPLIER = 6
 
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+])
 const NETWORK_GIT_SUBCOMMANDS = new Set(['fetch', 'pull', 'push', 'ls-remote', 'clone'])
 
-type ExecPoolKind = 'local' | 'network' | 'gh'
+export type ExecPoolKind = 'local' | 'status' | 'network' | 'gh'
 
-/** 按命令类别分池，防止慢速网络命令（gh / git fetch）占满槽位饿死本地 git status。 */
-function classifyExecPool(file: string, args: readonly string[]): ExecPoolKind {
+function gitSubcommand(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
+      i++
+      continue
+    }
+    if (arg.startsWith('-')) continue
+    return arg
+  }
+  return null
+}
+
+/** Separates heavy `git status`, network git, and `gh`/`glab` from fast local git commands. */
+export function classifyExecPool(file: string, args: readonly string[]): ExecPoolKind {
   const base = file.replace(/^.*[\\/]/, '').toLowerCase()
   if (base === 'gh' || base === 'gh.exe' || base === 'glab' || base === 'glab.exe') return 'gh'
   if (base === 'git' || base === 'git.exe') {
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i]!
-      if (arg === '-C' || arg === '-c' || arg === '--git-dir' || arg === '--work-tree') {
-        i++
-        continue
-      }
-      if (arg.startsWith('-')) continue
-      return NETWORK_GIT_SUBCOMMANDS.has(arg) ? 'network' : 'local'
-    }
+    const subcommand = gitSubcommand(args)
+    if (subcommand === 'status') return 'status'
+    if (subcommand !== null && NETWORK_GIT_SUBCOMMANDS.has(subcommand)) return 'network'
   }
   return 'local'
 }
@@ -115,18 +146,39 @@ export interface CreateExecOptions {
 }
 
 /**
- * Ends a command that ran out of time and what it started, such as the git push under
+ * Ends one or more commands and everything they started, such as the git push under
  * `gh repo create --push`, which would otherwise run on: `taskkill /T` on Windows; elsewhere
- * its descendants, listed while it still runs, since its children lose it as their parent once
- * it is gone. They share the agent host's process group, so the group is not signalled.
+ * their descendants, listed while they still run, since children lose their parent once it is
+ * gone. They share the agent host's process group, so the group is not signalled.
  */
-async function stopTree(control: ProcessControl, pid: number): Promise<void> {
+async function stopTree(
+  control: ProcessControl,
+  pids: number | readonly number[],
+  tools?: ToolOptions,
+): Promise<void> {
+  const roots = typeof pids === 'number' ? [pids] : pids
+  if (roots.length === 0) return
   if (control.platform === 'win32') {
-    await control.taskkill([pid]).catch(() => {})
-    return
+    try {
+      await control.taskkill([...roots], tools)
+      return
+    } catch {
+      for (const pid of roots) {
+        try {
+          control.kill(pid, 'SIGKILL')
+        } catch {
+          // Already gone.
+        }
+      }
+      return
+    }
   }
-  const rows = await control.list().catch(() => [])
-  for (const target of [pid, ...descendantsOf(rows, pid).map((row) => row.pid)]) {
+  const rows = await control.list(tools).catch(() => [])
+  const targets = new Set<number>(roots)
+  for (const pid of roots) {
+    for (const row of descendantsOf(rows, pid)) targets.add(row.pid)
+  }
+  for (const target of targets) {
     try {
       control.kill(target, 'SIGKILL')
     } catch {
@@ -152,8 +204,10 @@ export function createExec(
   const children = new Set<ChildProcess>()
   const resolved = new Map<string, string>()
   let stopped = false
+  let stopping: Promise<void> | null = null
 
   interface SlotWaiter {
+    priority: ExecPriority
     settled: boolean
     grant(): void
     cancel(result: ExecResult): void
@@ -169,10 +223,13 @@ export function createExec(
     explicitLimit !== null ? { limit: explicitLimit, active: 0, waiters: [] } : null
   const pools: Record<ExecPoolKind, ExecPool> = {
     local: singlePool ?? { limit: LOCAL_GIT_POOL_LIMIT, active: 0, waiters: [] },
+    status: singlePool ?? { limit: STATUS_GIT_POOL_LIMIT, active: 0, waiters: [] },
     network: singlePool ?? { limit: NETWORK_GIT_POOL_LIMIT, active: 0, waiters: [] },
     gh: singlePool ?? { limit: GH_POOL_LIMIT, active: 0, waiters: [] },
   }
-  const allPools: ExecPool[] = singlePool ? [singlePool] : [pools.local, pools.network, pools.gh]
+  const allPools: ExecPool[] = singlePool
+    ? [singlePool]
+    : [pools.local, pools.status, pools.network, pools.gh]
 
   function releaseSlot(pool: ExecPool): void {
     if (pool.active > 0) pool.active -= 1
@@ -194,6 +251,7 @@ export function createExec(
     timeoutMs: number,
     deadline: number,
     signal: AbortSignal | undefined,
+    priority: ExecPriority,
   ): Promise<{ granted: true; release(): void } | { granted: false; result: ExecResult }> {
     if (stopped) {
       return Promise.resolve({
@@ -241,6 +299,7 @@ export function createExec(
         if (idx >= 0) pool.waiters.splice(idx, 1)
       }
       const waiter: SlotWaiter = {
+        priority,
         settled: false,
         grant() {
           if (waiter.settled) {
@@ -267,7 +326,13 @@ export function createExec(
         waiter.cancel(failed('timeout', `timed out after ${timeoutMs} ms`))
       }, waitMs)
       timer.unref?.()
-      pool.waiters.push(waiter)
+      if (priority === 'low') {
+        pool.waiters.push(waiter)
+      } else {
+        const firstLow = pool.waiters.findIndex((entry) => entry.priority === 'low')
+        if (firstLow >= 0) pool.waiters.splice(firstLow, 0, waiter)
+        else pool.waiters.push(waiter)
+      }
     })
   }
 
@@ -295,15 +360,21 @@ export function createExec(
     if (options.signal?.aborted) return failed('killed', 'The command was aborted')
 
     const poolKind = classifyExecPool(file, args)
-    // Separate queue wait from per-command execution timeout for `gh` (or explicit `queueTimeoutMs`)
-    // so queued bursts behind GH_POOL_LIMIT do not consume their execution budget before starting.
-    const separateQueueTimeout = poolKind === 'gh' || options.queueTimeoutMs !== undefined
+    // Separate queue wait from per-command execution timeout for `gh` and `git status`
+    // (or explicit `queueTimeoutMs`) so queued bursts do not consume their execution budget.
+    const separateQueueTimeout =
+      poolKind === 'gh' || poolKind === 'status' || options.queueTimeoutMs !== undefined
     const queueTimeoutMs =
       options.queueTimeoutMs ??
-      (poolKind === 'gh' ? options.timeoutMs * GH_QUEUE_TIMEOUT_MULTIPLIER : options.timeoutMs)
+      (poolKind === 'gh'
+        ? options.timeoutMs * GH_QUEUE_TIMEOUT_MULTIPLIER
+        : poolKind === 'status'
+          ? options.timeoutMs * STATUS_QUEUE_TIMEOUT_MULTIPLIER
+          : options.timeoutMs)
     const queueDeadline = (separateQueueTimeout ? Date.now() : startedAt) + queueTimeoutMs
     const pool = pools[poolKind]
-    const slot = await acquireSlot(pool, queueTimeoutMs, queueDeadline, options.signal)
+    const priority: ExecPriority = options.priority ?? 'normal'
+    const slot = await acquireSlot(pool, queueTimeoutMs, queueDeadline, options.signal, priority)
     if (!slot.granted) return slot.result
 
     try {
@@ -324,7 +395,9 @@ export function createExec(
         )
       }
 
+      const execStartedAt = Date.now()
       return await new Promise<ExecResult>((resolve) => {
+        const elapsedMs = (): number => Math.max(0, Date.now() - execStartedAt)
         let child: ChildProcess
         let timer: ReturnType<typeof setTimeout> | undefined
         let timedOut = false
@@ -352,6 +425,7 @@ export function createExec(
               clearTimeout(timer)
               options.signal?.removeEventListener('abort', onAbort)
               children.delete(child)
+              const durationMs = elapsedMs()
               if (aborted) {
                 resolve({
                   code: null,
@@ -359,32 +433,54 @@ export function createExec(
                   stderr,
                   failure: 'killed',
                   message: 'The command was aborted',
+                  durationMs,
+                })
+                return
+              }
+              if (stopped) {
+                resolve({
+                  code: null,
+                  stdout,
+                  stderr,
+                  failure: 'killed',
+                  message: 'The git service was disposed',
+                  durationMs,
                 })
                 return
               }
               if (!error) {
-                resolve({ code: 0, stdout, stderr, failure: null, message: '' })
+                resolve({ code: 0, stdout, stderr, failure: null, message: '', durationMs })
                 return
               }
               if (timedOut) {
                 const message = `timed out after ${options.timeoutMs} ms`
-                resolve({ code: null, stdout, stderr, failure: 'timeout', message })
+                resolve({ code: null, stdout, stderr, failure: 'timeout', message, durationMs })
                 return
               }
               const code: unknown = error.code
               if (typeof code === 'number') {
-                resolve({ code, stdout, stderr, failure: null, message: error.message })
+                resolve({ code, stdout, stderr, failure: null, message: error.message, durationMs })
                 return
               }
               void classify(error, options.cwd).then((failure) => {
                 // The cached location may be stale, such as after an uninstall.
                 if (failure === 'not-found') resolved.clear()
-                resolve({ code: null, stdout, stderr, failure, message: error.message })
+                resolve({
+                  code: null,
+                  stdout,
+                  stderr,
+                  failure,
+                  message: error.message,
+                  durationMs,
+                })
               })
             },
           )
         } catch (error) {
-          resolve(failed('spawn', error instanceof Error ? error.message : String(error)))
+          resolve({
+            ...failed('spawn', error instanceof Error ? error.message : String(error)),
+            durationMs: elapsedMs(),
+          })
           return
         }
         children.add(child)
@@ -420,8 +516,16 @@ export function createExec(
           waiter.cancel(failed('killed', 'The git service was disposed'))
         }
       }
-      for (const child of children) child.kill()
+      const pids: number[] = []
+      for (const child of children) {
+        if (child.pid !== undefined) pids.push(child.pid)
+        else child.kill()
+      }
       children.clear()
+      if (pids.length === 0) return stopping ?? Promise.resolve()
+      const current = stopTree(control, pids, { quitting: true })
+      stopping = stopping ? Promise.all([stopping, current]).then(() => undefined) : current
+      return stopping
     },
   }
 }

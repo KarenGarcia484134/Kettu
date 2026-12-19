@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ANTIGRAVITY_FULL_ACCESS } from '@shared/agents'
-import type { Bot, BotGrantLevel } from '@shared/bots'
+import { DEFAULT_BOT_LIMITS, type Bot, type BotGrantLevel } from '@shared/bots'
+import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type {
   ConfigOption,
   FromSession,
@@ -18,6 +19,9 @@ import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
 import { SESSION_TIMINGS, SessionManager, type SessionEvents } from '../sessions'
 import { returnedFile, sessionsFile } from '../storage'
+import { BotManager } from './manager'
+import { BotStorage } from './storage'
+import { BotTools, HANDOFF_TO_BOT } from './tools'
 
 const ALLOW_AND_DENY: PermissionOption[] = [
   { id: 'allow-once', name: 'Allow once', kind: 'allow_once' },
@@ -111,6 +115,7 @@ describe("A Bot main chat's permissions in its workspace", () => {
     worktrees?: ConstructorParameters<typeof SessionManager>[0]['worktrees']
     releaseHiddenMs?: number
     strictPermissions?: () => boolean
+    onPrompt?: (acpSessionId: string) => void | Promise<void>
   }) {
     let target: SessionTarget | null = null
     let currentConfig: ConfigOption[] = options?.initialConfig
@@ -153,7 +158,10 @@ describe("A Bot main chat's permissions in its workspace", () => {
       setMode: async (_acpSessionId: string, mode: string) => {
         setConfigCalls.push({ optionId: 'mode', value: mode })
       },
-      prompt: async () => ({ stopReason: 'end_turn' as StopReason, tokens: null, models: [] }),
+      prompt: async (acpSessionId: string) => {
+        await options?.onPrompt?.(acpSessionId)
+        return { stopReason: 'end_turn' as StopReason, tokens: null, models: [] }
+      },
       cancel: async () => {},
       closeSession: async () => {},
     }
@@ -507,13 +515,33 @@ describe("A Bot main chat's permissions in its workspace", () => {
     await sessions.setConfigOption(userSession, 'mode', 'auto')
     expect(sessions.directConfigAccess(userSession)).toBe(true)
 
-    // Derived child sub-sessions always require confirmation cards.
+    // Derived and child sub-sessions (local, manual parentId, or cross-host remoteStartedBy)
+    // always require confirmation cards (#5226).
     const { id: childSession } = await sessions.create({
       agentId: 'claude-code',
       projectPath: workspaceDir,
       startedBy: userSession,
     })
     expect(sessions.directConfigAccess(childSession)).toBe(false)
+    expect(sessions.isSubOrDerivedSession(childSession)).toBe(true)
+
+    const { id: manualSubsession } = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: workspaceDir,
+      parentId: userSession,
+    })
+    expect(sessions.directConfigAccess(manualSubsession)).toBe(false)
+    expect(sessions.isSubOrDerivedSession(manualSubsession)).toBe(true)
+
+    const { id: remoteDerivedSession } = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: workspaceDir,
+      remoteStartedBy: { hostId: 'host-remote', hostName: 'Remote Mac', sessionId: 'remote-p1' },
+    })
+    expect(sessions.directConfigAccess(remoteDerivedSession)).toBe(false)
+    expect(sessions.isSubOrDerivedSession(remoteDerivedSession)).toBe(true)
+    expect(sessions.isSubOrDerivedSession(userSession)).toBe(false)
+    expect(sessions.isSubOrDerivedSession(ownerMain)).toBe(false)
 
     const { sessionId: channelMain } = await sessions.createBotMainSession({
       bot,
@@ -623,6 +651,170 @@ describe("A Bot main chat's permissions in its workspace", () => {
     expect(openCodeSessions.directConfigAccess(openCodeSession)).toBe(true)
     await openCodeSessions.setConfigOption(openCodeSession, 'agent_mode', 'plan')
     expect(openCodeSessions.directConfigAccess(openCodeSession)).toBe(false)
+  })
+
+  it('allows isUserMessageTurn only on user-initiated turns in user sub-sessions and derived sessions while blocking agent/inter-session turns (#5226)', async () => {
+    const claudeMode: ConfigOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Ask' },
+        { value: 'acceptEdits', name: 'Accept edits' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'bypassPermissions', name: 'Full access' },
+      ],
+    }
+    let observedSessionId: string | null = null
+    const observed: boolean[] = []
+    const { sessions } = createHarness({
+      initialConfig: [claudeMode],
+      onPrompt: () => {
+        if (observedSessionId) observed.push(sessions.isUserMessageTurn(observedSessionId))
+      },
+    })
+    await sessions.load()
+
+    const { id: topUser } = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: workspaceDir,
+    })
+
+    // 1. Manual child sub-session: user-sent prompt is allowed; inter-session send is blocked.
+    const { id: manualChild } = await sessions.create({
+      agentId: 'claude-code',
+      projectPath: workspaceDir,
+      parentId: topUser,
+    })
+    observedSessionId = manualChild
+    await sessions.prompt(manualChild, [{ type: 'text', text: 'Create a release Bot' }])
+    await vi.waitFor(() => expect(observed).toHaveLength(1))
+    expect(observed[0]).toBe(true)
+
+    await sessions.sendFromTool(
+      manualChild,
+      'Agent follow-up',
+      {
+        sessionId: topUser,
+        title: 'Parent',
+      },
+      false,
+    )
+    await vi.waitFor(() => expect(observed).toHaveLength(2))
+    expect(observed[1]).toBe(false)
+
+    // 2. Local derived session (startedBy): opening agent turn is blocked; subsequent user turn is allowed.
+    const localDerivedObserved: boolean[] = []
+    let localDerivedId: string | null = null
+    const { sessions: localSessions } = createHarness({
+      onPrompt: () => {
+        if (localDerivedId) {
+          localDerivedObserved.push(localSessions.isUserMessageTurn(localDerivedId))
+        }
+      },
+    })
+    await localSessions.load()
+    const { id: parentForLocal } = await localSessions.create({
+      agentId: 'claude-code',
+      projectPath: workspaceDir,
+    })
+    const localDerived = await localSessions.create({
+      agentId: 'claude-code',
+      projectPath: workspaceDir,
+      parentId: parentForLocal,
+      startedBy: parentForLocal,
+      prompt: [{ type: 'text', text: 'Delegated initial prompt' }],
+    })
+    localDerivedId = localDerived.id
+    // Verify userTurn was false on the delegated opening turn by checking a fresh inter-session send
+    // and then a direct user turn.
+    await vi.waitFor(async () => {
+      expect((await localSessions.snapshot(localDerived.id)).session.status).toBe('ready')
+    })
+    localDerivedObserved.length = 0
+    await localSessions.sendFromTool(
+      localDerived.id,
+      'Inter-session prompt',
+      {
+        sessionId: parentForLocal,
+        title: 'Parent',
+      },
+      false,
+    )
+    await vi.waitFor(() => expect(localDerivedObserved).toHaveLength(1))
+    expect(localDerivedObserved[0]).toBe(false)
+
+    await localSessions.prompt(localDerived.id, [{ type: 'text', text: 'Now make this a Bot' }])
+    await vi.waitFor(() => expect(localDerivedObserved).toHaveLength(2))
+    expect(localDerivedObserved[1]).toBe(true)
+
+    // 3. Cross-host derived session (remoteStartedBy): agent opening turn blocked; user follow-up allowed.
+    const remoteObserved: Array<{ id: string; allowed: boolean }> = []
+    let remoteId: string | null = null
+    let releaseRemoteOpening!: () => void
+    let remoteOpeningStarted = false
+    const { sessions: remoteSessions } = createHarness({
+      onPrompt: async () => {
+        if (!remoteOpeningStarted) {
+          remoteOpeningStarted = true
+          await new Promise<void>((resolve) => {
+            releaseRemoteOpening = resolve
+          })
+        }
+        if (remoteId) {
+          remoteObserved.push({
+            id: remoteId,
+            allowed: remoteSessions.isUserMessageTurn(remoteId),
+          })
+        }
+      },
+    })
+    await remoteSessions.load()
+    const remoteDerived = await remoteSessions.create({
+      agentId: 'claude-code',
+      projectPath: workspaceDir,
+      remoteStartedBy: { hostId: 'host-b', hostName: 'Host B', sessionId: 'remote-parent-1' },
+      prompt: [{ type: 'text', text: 'Remote delegated task' }],
+    })
+    remoteId = remoteDerived.id
+    await vi.waitFor(() => expect(remoteOpeningStarted).toBe(true))
+    expect(remoteSessions.isUserMessageTurn(remoteDerived.id)).toBe(false)
+    releaseRemoteOpening()
+    await vi.waitFor(() => expect(remoteObserved).toHaveLength(1))
+    expect(remoteObserved[0]?.allowed).toBe(false)
+
+    await remoteSessions.prompt(remoteDerived.id, [{ type: 'text', text: 'Create Bot from this' }])
+    await vi.waitFor(() => expect(remoteObserved).toHaveLength(2))
+    expect(remoteObserved[1]?.allowed).toBe(true)
+
+    // 4. Bot work session stays blocked even if user prompts directly.
+    const bot = makeBot({ agentId: 'claude-code' })
+    const { sessionId: workId } = await sessions.createBotWorkSession({
+      projectPath: workspaceDir,
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Work task',
+      title: 'Work',
+      level: 'full',
+      worktree: false,
+      bot: {
+        botId: bot.id,
+        role: 'work',
+        botName: bot.name,
+        botHandle: bot.handle,
+        sourceKind: 'main',
+      },
+    })
+    await vi.waitFor(async () => {
+      expect((await sessions.snapshot(workId)).session.status).toBe('ready')
+    })
+    observedSessionId = workId
+    const beforeWork = observed.length
+    await sessions.prompt(workId, [{ type: 'text', text: 'User follow-up in bot_work' }])
+    await vi.waitFor(() => expect(observed).toHaveLength(beforeWork + 1))
+    expect(observed[beforeWork]).toBe(false)
   })
 
   it('外部群聊 Bot 对话受入口权限上限强制约束，越权切换原生模式时被拒绝', async () => {
@@ -1591,6 +1783,50 @@ describe("A Bot main chat's permissions in its workspace", () => {
     expect(createDefault).not.toHaveBeenCalled()
     expect(h.newSessionCalls[1]?.fullAccess).not.toBe(true)
 
+    // Explicit plan/default modes also skip worktree allocation when passed with level: 'full' (#7424).
+    const localPlan = await h.sessions.createBotWorkSession({
+      projectPath: projectDir,
+      agentId: 'codex',
+      model: null,
+      prompt: 'Plan architecture',
+      title: 'Plan-only audit',
+      level: 'full',
+      mode: 'plan',
+      worktree: true,
+      bot: {
+        botId: 'bot-ro',
+        role: 'work',
+        requestId: 'req-plan-local',
+        homeHostId: null,
+        botName: 'Auditor',
+        botHandle: 'auditor',
+        sourceKind: 'main',
+      },
+    })
+    expect(localPlan.branch).toBeNull()
+    expect(createDefault).not.toHaveBeenCalled()
+
+    const remoteDefault = await h.sessions.create({
+      agentId: 'codex',
+      projectPath: projectDir,
+      prompt: [{ type: 'text', text: 'Inspect in default mode' }],
+      title: 'Remote default mode',
+      scope: { level: 'commands', web: true },
+      permissionMode: 'full-access',
+      options: { mode: 'default' },
+      bot: {
+        botId: 'bot-ro',
+        role: 'work',
+        requestId: 'req-default-remote',
+        homeHostId: null,
+        botName: 'Auditor',
+        botHandle: 'auditor',
+        sourceKind: 'main',
+      },
+    })
+    expect(remoteDefault.branch).toBeNull()
+    expect(createDefault).not.toHaveBeenCalled()
+
     // Writable Bot work without read-only mode still creates an isolated worktree.
     const writable = await h.sessions.createBotWorkSession({
       projectPath: projectDir,
@@ -2143,5 +2379,312 @@ describe('Bot report silent stall and idle release guards (#4714, #4723, #4604)'
       interval: 5,
     })
     expect(harness.sessions.summary(workId).status).toBe('closed')
+  })
+
+  it('persists full-access permissionPolicy and sessionAlwaysAllow on every concurrent Pi handoff_to_bot session (#6783)', async () => {
+    const targetsByAcpId = new Map<string, SessionTarget>()
+    let acpSeq = 0
+    const piMode: ConfigOption = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default' },
+        { value: 'plan', name: 'Plan' },
+        { value: 'auto', name: 'Auto' },
+        { value: 'full-access', name: 'Full access' },
+      ],
+    }
+    const settings: HostSettings = {
+      locale: 'en',
+      initialSetupDone: true,
+      agents: { pi: { permissionModes: true } },
+      addedAgents: [],
+      disabledAgents: [],
+      proxy: { mode: 'environment' },
+      git: { ...DEFAULT_SETTINGS.git },
+      mcp: { kettu: { off: [] } },
+      marketplace: { mcp: [], skills: [] },
+      startModes: { pi: 'full-access' },
+      idleSessions: DEFAULT_SETTINGS.idleSessions,
+      workflow: DEFAULT_SETTINGS.workflow,
+      startedSessions: DEFAULT_SETTINGS.startedSessions,
+      bots: { maxConcurrent: 6, allowAgentHandoff: true },
+      usage: { fromComputer: false },
+      sessionTitles: true,
+      promptSuggestions: true,
+      continueAfterLimit: true,
+      agentPasswords: false,
+      lightModel: { mode: 'small' },
+      defaultAgent: 'pi',
+      computerUse: DEFAULT_SETTINGS.computerUse,
+      downloadService: false,
+    }
+    const connection = {
+      isClosed: false,
+      closed: new Promise<void>(() => {}),
+      register: (acpId: string, t: SessionTarget) => {
+        targetsByAcpId.set(acpId, t)
+      },
+      unregister: () => {},
+      reopen: () => {},
+      newSession: async () => ({
+        sessionId: `acp-pi-${++acpSeq}`,
+        config: structuredClone([piMode]),
+        commands: [],
+      }),
+      loadSession: async () => ({
+        config: structuredClone([piMode]),
+        commands: [],
+      }),
+      setConfigOption: async (_acpId: string, optionId: string, value: string | boolean) =>
+        [piMode].map((opt) => (opt.id === optionId ? ({ ...opt, value } as ConfigOption) : opt)),
+      setMode: async () => {},
+      // Keep prompts running so we can inspect live permission gating on each work session.
+      prompt: () => new Promise<PromptResult>(() => {}),
+      cancel: async () => {},
+      closeSession: async () => {},
+    }
+    const runtime = {
+      agentId: 'pi' as const,
+      init: {
+        capabilities: {
+          loadSession: true,
+          closeSession: true,
+          prompt: { image: false, audio: false, embeddedContext: false },
+        },
+      },
+      connection,
+    }
+    const sessions = new SessionManager({
+      platform: 'darwin',
+      agents: {
+        has: () => true,
+        isDisabled: () => false,
+        assertEnabled: () => {},
+        runningConfig: () => null,
+        sessionsChanged: () => {},
+        restoreConfig: (_agentId: string, config: unknown[]) => config,
+        status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+        whileOpening: (_agentId: string, start: Promise<unknown>) => start,
+        runtime: () => runtime,
+        ensureReady: async () => runtime,
+        name: () => 'Pi',
+        signedIn: () => {},
+        authRequired: () => {},
+        hasContext: () => false,
+        refreshLimits: async () => {},
+      } as unknown as AgentManager,
+      projects: {
+        list: () => [],
+        resolveDirectory: async (folder: string) => folder,
+        add: async () => {},
+      } as unknown as Projects,
+      scratch: { contains: () => false } as unknown as ScratchFolders,
+      file: sessionsFile(tmpDir, () => {}),
+      returned: returnedFile(tmpDir, () => {}),
+      portOpen: () => false,
+      threads: null,
+      reportsDir: path.join(tmpDir, 'reports'),
+      diagnostics: new Diagnostics(),
+      git: () => null,
+      events: new Proxy({} as SessionEvents, {
+        get: () => () => {},
+      }),
+      settings: () => settings as never,
+    })
+    managers.push(sessions)
+    await sessions.load()
+
+    const botManager = new BotManager({
+      userDataPath: tmpDir,
+      platform: 'darwin',
+      hostName: () => 'Local Mac',
+      settings: () => settings,
+      projects: () => [],
+      agents: () => [
+        {
+          id: 'pi',
+          name: 'Pi',
+          harnessId: 'pi',
+          harnessName: 'Pi',
+          isDefault: true,
+          hidden: false,
+          disabled: false,
+          apiKey: null,
+          state: 'ready',
+          version: '1.0.0',
+          package: null,
+          signIn: 'signed-in',
+          authMethods: [],
+          canLogout: false,
+          account: null,
+          limits: [],
+          capabilities: {
+            mcp: true,
+            mcpHttp: true,
+            resumeSession: true,
+            forkSession: false,
+            image: false,
+            audio: false,
+            embeddedContext: false,
+            loadSession: true,
+          },
+          kettuServer: { runs: true, ready: true },
+          installed: true,
+          authenticated: true,
+          message: null,
+        } as unknown as ReturnType<ConstructorParameters<typeof BotManager>[0]['agents']>[number],
+      ],
+      sessions: {
+        createMainSession: (p) => sessions.createBotMainSession(p),
+        createWorkSession: (p) => sessions.createBotWorkSession(p),
+        sendMessage: async () => {},
+        readLatestReply: async () => null,
+        archiveSession: async () => {},
+        deleteSession: async () => {},
+        deleteBotSessions: async () => [],
+        countBotWorkSessions: () => 0,
+        isSessionRunning: () => false,
+        starterRank: (sid) => (sessions.has(sid) ? sessions.starterRank(sid) : null),
+        addHandoffEntry: () => 'entry-1',
+        updateHandoffEntry: () => {},
+        upsertReceiptJob: () => {},
+      },
+      emit: () => {},
+      log: () => {},
+    })
+
+    try {
+      await botManager.load()
+      const fullGrants = [{ kind: 'computer' as const, hostId: null, level: 'full' as const }]
+      const coordinator = await botManager.create({
+        name: 'Coordinator',
+        handle: 'coordinator',
+        agentId: 'pi',
+        grants: fullGrants,
+        limits: { ...DEFAULT_BOT_LIMITS, maxConcurrent: 6 },
+      })
+      const reviewer = await botManager.create({
+        name: 'Reviewer',
+        handle: 'reviewer',
+        agentId: 'pi',
+        grants: fullGrants,
+        limits: { ...DEFAULT_BOT_LIMITS, maxConcurrent: 6 },
+      })
+      const coordinatorMain = await botManager.ensureMainSession(coordinator.id)
+
+      const tools = new BotTools({
+        list: () => botManager.list(),
+        get: (id) => botManager.get(id),
+        findByHandle: async (handle) => {
+          const found = botManager.findByHandle(handle)
+          return found ? botManager.get(found.id) : null
+        },
+        create: (d) => botManager.create(d),
+        update: (id, c) => botManager.update(id, c),
+        delete: (id) => botManager.delete(id),
+        workOf: (id) => botManager.workOf(id),
+        handoff: (p) => botManager.handoff(p),
+        canSeeBot: (sid, botId) => botManager.canSeeBot(sid, botId),
+        countSessions: (id) => botManager.countSessions(id),
+        allowAgentHandoff: () => true,
+        botIdOfSession: (sid) => botManager.botIdOfMainSession(sid),
+        sessionAgent: () => 'pi',
+        agents: () => [],
+        ask: () => {
+          throw new Error('unexpected ask')
+        },
+        settle: () => {},
+      })
+
+      const origSaveHandoffs = BotStorage.prototype.saveHandoffs
+      let releaseFirstSave!: () => void
+      let firstSaveEntered!: () => void
+      const firstSaveReady = new Promise<void>((resolve) => {
+        firstSaveEntered = resolve
+      })
+      const firstSaveGate = new Promise<void>((resolve) => {
+        releaseFirstSave = resolve
+      })
+      let saveCalls = 0
+      const saveSpy = vi
+        .spyOn(BotStorage.prototype, 'saveHandoffs')
+        .mockImplementation(async function (this: BotStorage, ...args) {
+          saveCalls++
+          if (saveCalls === 1) {
+            firstSaveEntered()
+            await firstSaveGate
+          }
+          return origSaveHandoffs.apply(this, args)
+        })
+
+      let sessionIds: string[]
+      try {
+        const caller = { sessionId: coordinatorMain, project: workspaceDir }
+        const firstCall = tools.call(caller, HANDOFF_TO_BOT, {
+          bot: '@reviewer',
+          title: 'Pi concurrent job 1',
+          text: 'Run bash check 1',
+        })
+        await firstSaveReady
+        const siblingCalls = [2, 3].map((idx) =>
+          tools.call(caller, HANDOFF_TO_BOT, {
+            bot: '@reviewer',
+            title: `Pi concurrent job ${idx}`,
+            text: `Run bash check ${idx}`,
+          }),
+        )
+        await new Promise((r) => setTimeout(r, 15))
+        releaseFirstSave()
+        const results = await Promise.all([firstCall, ...siblingCalls])
+        for (const res of results) {
+          expect(res.isError).toBeUndefined()
+        }
+        const workReqs = await botManager.workOf(reviewer.id)
+        expect(workReqs).toHaveLength(3)
+        for (const req of workReqs) {
+          expect(req.level).toBe('full')
+          expect(req.scope).toEqual({ level: 'commands', web: true })
+        }
+        sessionIds = workReqs.map((r) => r.sessionId!).filter(Boolean)
+      } finally {
+        saveSpy.mockRestore()
+      }
+
+      await sessions.flush()
+      const persistedSessions = JSON.parse(
+        await readFile(path.join(tmpDir, 'state', 'sessions.json'), 'utf8'),
+      ) as {
+        sessions: Array<{
+          id: string
+          acpSessionId: string
+          permissionPolicy?: { source: string; level: string | null }
+          sessionAlwaysAllow?: boolean
+        }>
+      }
+
+      expect(sessionIds).toHaveLength(3)
+      for (const sid of sessionIds) {
+        const rec = persistedSessions.sessions.find((s) => s.id === sid)
+        expect(rec).toMatchObject({
+          permissionPolicy: { source: 'explicit', level: 'full-access' },
+          sessionAlwaysAllow: true,
+        })
+        const target = targetsByAcpId.get(rec!.acpSessionId)!
+        expect(target).toBeDefined()
+        // Ordinary command execution is auto-approved rather than blocking in awaiting_permission.
+        expect(
+          await target.requestPermission(
+            makeToolPermissionRequest(`bash-${sid}`, 'execute', []),
+            new AbortController().signal,
+          ),
+        ).toEqual({ optionId: 'allow-once' })
+      }
+    } finally {
+      await botManager.dispose()
+    }
   })
 })

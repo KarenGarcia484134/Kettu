@@ -30,12 +30,17 @@ import {
   findActiveToolEntryId,
   findMessageEntryId,
   findToolEntryId,
+  firstUserMessage,
+  isPreambleSummaryTitle,
   messageEntryId,
   rateLimitEffects,
   rawInputText,
+  repeatsFirstMessage,
   sessionMessageEntryId,
+  titleWithoutAhead,
   toLf,
   toolEffects,
+  sanitizeModelRetryError,
   toolEntryId,
   withoutAhead,
   type MapperContext,
@@ -1148,10 +1153,54 @@ export class ClaudeMapper {
   private system(message: SystemMessage): Delivery[] | null {
     const parent = this.sessionId
     switch (message.subtype) {
-      case 'api_retry':
+      case 'api_retry': {
         // The request goes out again, so it is timed from the retry.
-        this.lastSentAt = Date.now()
-        return []
+        const now = Date.now()
+        this.lastSentAt = now
+        const attempt =
+          typeof message.attempt === 'number' &&
+          Number.isInteger(message.attempt) &&
+          message.attempt > 0
+            ? message.attempt
+            : undefined
+        const maxAttempts =
+          typeof message.max_retries === 'number' &&
+          Number.isInteger(message.max_retries) &&
+          message.max_retries > 0
+            ? message.max_retries
+            : undefined
+        const rawError =
+          typeof message.error === 'string'
+            ? message.error
+            : typeof message.error_status === 'number'
+              ? `HTTP ${message.error_status}`
+              : undefined
+        const error = rawError ? sanitizeModelRetryError(rawError) || undefined : undefined
+        const retryDelayMs =
+          typeof message.retry_delay_ms === 'number' &&
+          Number.isFinite(message.retry_delay_ms) &&
+          message.retry_delay_ms > 0
+            ? Math.round(message.retry_delay_ms)
+            : undefined
+        return [
+          {
+            sessionId: parent,
+            map: () => ({
+              patches: [],
+              effects: [
+                {
+                  kind: 'modelRetry',
+                  ...(attempt !== undefined ? { attempt } : {}),
+                  ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+                  ...(error !== undefined ? { error } : {}),
+                  ...(retryDelayMs !== undefined ? { nextRetryAt: now + retryDelayMs } : {}),
+                  observedAt: now,
+                },
+              ],
+            }),
+          },
+        ]
+      }
       case 'init':
         // A process that just started sends its first request now, not when the turn began.
         this.lastSentAt = Date.now()
@@ -1244,12 +1293,46 @@ export class ClaudeMapper {
         return this.taskUpdated(message)
       case 'background_tasks_changed':
         return this.backgroundChanged(message)
+      case 'session_title_changed':
+        return this.sessionTitleChanged(message)
       case 'task_progress':
       case 'commands_changed':
         return []
       default:
         return null
     }
+  }
+
+  /** Syncs a title update pushed by Claude Code (hooks, `/rename`, or CLI auto-titling). */
+  private sessionTitleChanged(message: SystemMessage): Delivery[] {
+    const raw =
+      typeof message.title === 'string'
+        ? message.title
+        : typeof message.session_title === 'string'
+          ? message.session_title
+          : null
+    if (raw === null) return []
+    const title = titleWithoutAhead(raw).replace(/\s+/g, ' ').trim()
+    if (title === '') return []
+    return [
+      {
+        sessionId: this.sessionId,
+        map: (ctx) => {
+          const firstMessage = firstUserMessage(ctx.thread)
+          if (
+            repeatsFirstMessage(title, firstMessage) ||
+            isPreambleSummaryTitle(title, firstMessage)
+          ) {
+            return output()
+          }
+          if (ctx.thread.session.title === title) return output()
+          return {
+            patches: [{ op: 'session.update', changes: { title, updatedAt: ctx.now } }],
+            effects: [{ kind: 'title', title }],
+          }
+        },
+      },
+    ]
   }
 
   private taskStarted(message: SystemMessage): Delivery[] {

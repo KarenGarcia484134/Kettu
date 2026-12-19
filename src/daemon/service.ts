@@ -3,7 +3,8 @@
 // again whenever it exits.
 
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { DATA_ENV, logPath } from './paths'
 
@@ -13,7 +14,12 @@ const DEFAULT_LINGER_DIR = '/var/lib/systemd/linger'
 
 // launchd kills an agent 5 s after SIGTERM unless told otherwise; the daemon may take 6 s for a
 // host to stop and 2 s more to kill it, then lets the control socket go.
-const EXIT_TIMEOUT_S = 20
+export const LAUNCHD_EXIT_TIMEOUT_S = 20
+// Covers LAUNCHD_EXIT_TIMEOUT_S plus teardown headroom after `launchctl bootout` returns early.
+export const LAUNCHD_BOOTSTRAP_RETRY_DELAYS_MS = [
+  500, 1000, 1500, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000,
+] as const
+const LAUNCHD_SHORT_BOOTSTRAP_RETRY_DELAYS_MS = [500, 1000, 1500, 2000] as const
 // systemd defaults to 90 s; 45 s gives a busy daemon and its cgroup time to stop cleanly without
 // stalling an upgrade for a minute and a half if a child wedges.
 export const SYSTEMD_STOP_TIMEOUT_S = 45
@@ -117,6 +123,8 @@ export interface ServiceDeps {
   runtimeRoot?: string
   /** Base folder for systemd linger marker files (/var/lib/systemd/linger by default), for tests. */
   lingerDir?: string
+  /** Delay helper for launchd bootstrap retries (setTimeout by default), for tests. */
+  sleep?(ms: number): Promise<void>
 }
 
 export class ServiceError extends Error {
@@ -220,7 +228,7 @@ ${env}
 \t<key>KeepAlive</key>
 \t<true/>
 \t<key>ExitTimeOut</key>
-\t<integer>${EXIT_TIMEOUT_S}</integer>
+\t<integer>${LAUNCHD_EXIT_TIMEOUT_S}</integer>
 \t<key>StandardOutPath</key>
 \t<string>${xml(log)}</string>
 \t<key>StandardErrorPath</key>
@@ -278,6 +286,33 @@ async function readOptionalFile(file: string): Promise<string | null> {
     return await readFile(file, 'utf8')
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function readOptionalBuffer(file: string): Promise<Buffer | null> {
+  try {
+    return await readFile(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+function stagedTempPath(file: string): string {
+  return path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
+  )
+}
+
+async function writeFileAtomic(file: string, content: string | Buffer): Promise<void> {
+  const tmp = stagedTempPath(file)
+  try {
+    await writeFile(tmp, content, { mode: 0o644 })
+    await rename(tmp, file)
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {})
     throw error
   }
 }
@@ -395,11 +430,216 @@ function systemdFailure(
   return new ServiceError(`${base.message}${extra}\n${hint}`)
 }
 
-async function createSystemctlRunner(deps: ServiceDeps): Promise<{
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+function unquoteSystemdEnvValue(raw: string): string {
+  if (raw.startsWith("$'") && raw.endsWith("'") && raw.length >= 3) {
+    const inner = raw.slice(2, -1)
+    let out = ''
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i]!
+      if (ch !== '\\' || i + 1 >= inner.length) {
+        out += ch
+        continue
+      }
+      const next = inner[++i]!
+      switch (next) {
+        case 'n':
+          out += '\n'
+          break
+        case 'r':
+          out += '\r'
+          break
+        case 't':
+          out += '\t'
+          break
+        case '\\':
+        case "'":
+        case '"':
+          out += next
+          break
+        case 'x': {
+          const hex = inner.slice(i + 1, i + 3)
+          if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+            out += String.fromCharCode(Number.parseInt(hex, 16))
+            i += 2
+          } else {
+            out += '\\x'
+          }
+          break
+        }
+        default:
+          out += `\\${next}`
+          break
+      }
+    }
+    return out
+  }
+  if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+    return raw.slice(1, -1).replaceAll("'\\''", "'")
+  }
+  if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+    const inner = raw.slice(1, -1)
+    let out = ''
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i]!
+      if (ch === '\\' && i + 1 < inner.length) {
+        const next = inner[i + 1]!
+        if (next === '\\' || next === '"' || next === '$' || next === '`') {
+          out += next
+          i++
+          continue
+        }
+      }
+      out += ch
+    }
+    return out
+  }
+  return raw
+}
+
+/** Parses `systemctl --user show-environment` output into an environment map. */
+export function parseSystemdEnvironment(stdout: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const line of stdout.split(/\r?\n/)) {
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    const key = line.slice(0, eq)
+    if (!ENV_KEY_RE.test(key)) continue
+    env[key] = unquoteSystemdEnvValue(line.slice(eq + 1))
+  }
+  return env
+}
+
+/** Parses a systemd unit `Environment=` property value (space-separated, optionally quoted). */
+export function parseSystemdUnitEnvironment(raw: string): NodeJS.ProcessEnv {
+  const tokens: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  let inToken = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (quote) {
+      if (quote === '"' && ch === '\\' && i + 1 < raw.length) {
+        const next = raw[i + 1]!
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next
+          i++
+          continue
+        }
+      }
+      if (ch === quote) {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      inToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current)
+        current = ''
+        inToken = false
+      }
+      continue
+    }
+    current += ch
+    inToken = true
+  }
+  if (inToken) tokens.push(current)
+
+  const env: NodeJS.ProcessEnv = {}
+  for (const token of tokens) {
+    const eq = token.indexOf('=')
+    if (eq <= 0) continue
+    const key = token.slice(0, eq)
+    if (!ENV_KEY_RE.test(key)) continue
+    env[key] = token.slice(eq + 1)
+  }
+  return env
+}
+
+function isSystemOrRuntimePath(target: string, normalizedRuntime: string): boolean {
+  if (
+    target.startsWith('/etc/') ||
+    target.startsWith('/run/') ||
+    target.startsWith('/usr/') ||
+    target.startsWith('/lib/')
+  ) {
+    return true
+  }
+  if (
+    normalizedRuntime &&
+    (target === normalizedRuntime || target.startsWith(`${normalizedRuntime}/`))
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Extracts the persistent user configuration unit directory (`<user_config>/systemd/user`) from
+ * `systemctl --user show -p UnitPath --value`.
+ */
+export function parseSystemdUnitDir(unitPathStdout: string, runtimeDir?: string): string | null {
+  const trimmed = unitPathStdout.trim()
+  if (!trimmed) return null
+  const normalizedRuntime = runtimeDir?.trim().replace(/\/+$/, '') ?? ''
+  // Split on whitespace preceding an absolute path so spaces inside a directory name stay intact.
+  const entries = trimmed.split(/\s+(?=\/)/)
+  for (const rawEntry of entries) {
+    const entry = rawEntry.trim().replace(/\/+$/, '')
+    if (!entry.startsWith('/')) continue
+    // systemd lists the user's persistent config unit dir before /etc/systemd/user and data dirs after.
+    if (entry === '/etc/systemd/user') break
+    if (!entry.endsWith('/systemd/user')) continue
+    if (isSystemOrRuntimePath(entry, normalizedRuntime)) continue
+    return entry
+  }
+  return null
+}
+
+function isUserUnitPath(filePath: string, runtimeDir?: string): boolean {
+  const normalized = filePath.replace(/\/+$/, '')
+  const normalizedRuntime = runtimeDir?.trim().replace(/\/+$/, '') ?? ''
+  return (
+    path.isAbsolute(normalized) &&
+    path.basename(normalized) === SYSTEMD_UNIT &&
+    !isSystemOrRuntimePath(normalized, normalizedRuntime)
+  )
+}
+
+interface SystemctlRunner {
+  runtimeDir: string | undefined
   run(subArgs: string[], timeoutMs?: number): Promise<void>
   tryRun(subArgs: string[], timeoutMs?: number): Promise<CommandResult>
-}> {
+}
+
+export interface SystemdServiceInspection {
+  /** Environment block of the systemd user manager (`show-environment`), or null if unreachable. */
+  managerEnv: NodeJS.ProcessEnv | null
+  /** True when a `kettu.service` unit file is loaded or present in the user manager's unit path. */
+  installed: boolean
+  /** `ActiveState` of `kettu.service` (e.g. `active`, `activating`, `inactive`), or null. */
+  activeState: string | null
+  /** `SubState` of `kettu.service` (e.g. `running`, `dead`), or null. */
+  subState: string | null
+  /** `MainPID` of `kettu.service` when > 0, or null. */
+  mainPid: number | null
+  /** `FragmentPath` of `kettu.service` when loaded by systemd, or null. */
+  fragmentPath: string | null
+  /** `Environment=` variables declared on `kettu.service`. */
+  unitEnv: NodeJS.ProcessEnv
+}
+
+async function createSystemctlRunner(deps: ServiceDeps): Promise<SystemctlRunner> {
   const env = await systemdUserEnv(deps)
+  const runtimeDir = env.XDG_RUNTIME_DIR?.trim() || undefined
   const user = systemdUserName(deps)
   let useMachine = false
 
@@ -448,10 +688,188 @@ async function createSystemctlRunner(deps: ServiceDeps): Promise<{
     throw systemdFailure(deps, directArgs, direct)
   }
 
-  return { run, tryRun }
+  return { runtimeDir, run, tryRun }
+}
+
+/** Reads the systemd user manager's environment block on Linux, or null when unreachable. */
+export async function systemdManagerEnvironment(
+  deps: ServiceDeps,
+  runner?: SystemctlRunner,
+): Promise<NodeJS.ProcessEnv | null> {
+  if (deps.platform === 'darwin') return null
+  const systemctl = runner ?? (await createSystemctlRunner(deps))
+  const result = await systemctl.tryRun(['show-environment'])
+  if (result.code !== 0) return null
+  return parseSystemdEnvironment(result.stdout)
+}
+
+async function resolveSystemdUnitDir(
+  deps: ServiceDeps,
+  systemctl: SystemctlRunner,
+): Promise<string> {
+  if (deps.dir) return deps.dir
+  const unitPath = await systemctl.tryRun(['show', '-p', 'UnitPath', '--value'])
+  if (unitPath.code === 0) {
+    const parsed = parseSystemdUnitDir(unitPath.stdout, systemctl.runtimeDir)
+    if (parsed) return parsed
+  }
+  const managerEnv = await systemdManagerEnvironment(deps, systemctl)
+  if (managerEnv !== null) {
+    const config = managerEnv.XDG_CONFIG_HOME?.trim()
+    const base = config && path.isAbsolute(config) ? config : path.join(deps.home, '.config')
+    return path.join(base, 'systemd', 'user')
+  }
+  return path.join(deps.home, '.config', 'systemd', 'user')
+}
+
+async function resolveInstalledSystemdUnitFile(
+  deps: ServiceDeps,
+  systemctl: SystemctlRunner,
+): Promise<string | null> {
+  if (deps.dir) {
+    const file = path.join(deps.dir, SYSTEMD_UNIT)
+    return (await exists(file)) ? file : null
+  }
+  const primary = path.join(await resolveSystemdUnitDir(deps, systemctl), SYSTEMD_UNIT)
+  if (await exists(primary)) return primary
+  const fragment = await systemctl.tryRun(['show', '-p', 'FragmentPath', '--value', SYSTEMD_UNIT])
+  if (fragment.code === 0) {
+    const loaded = fragment.stdout.trim()
+    if (loaded && isUserUnitPath(loaded, systemctl.runtimeDir) && (await exists(loaded))) {
+      return loaded
+    }
+  }
+  const fallbacks = [
+    path.join(deps.home, '.config', 'systemd', 'user', SYSTEMD_UNIT),
+    serviceFile(deps),
+  ]
+  for (const candidate of fallbacks) {
+    if (candidate !== primary && (await exists(candidate))) return candidate
+  }
+  return null
+}
+
+/** Resolves the target service file path, querying the systemd user manager on Linux. */
+export async function resolveServiceFile(deps: ServiceDeps): Promise<string> {
+  if (deps.dir || deps.platform === 'darwin') return serviceFile(deps)
+  const systemctl = await createSystemctlRunner(deps)
+  return path.join(await resolveSystemdUnitDir(deps, systemctl), SYSTEMD_UNIT)
+}
+
+/** Reports whether the Kettu daemon service file is installed for this user. */
+export async function isServiceInstalled(deps: ServiceDeps): Promise<boolean> {
+  if (deps.dir || deps.platform === 'darwin') return exists(serviceFile(deps))
+  const systemctl = await createSystemctlRunner(deps)
+  return (await resolveInstalledSystemdUnitFile(deps, systemctl)) !== null
+}
+
+/** Inspects the Linux systemd user manager environment and `kettu.service` unit state. */
+export async function inspectSystemdService(
+  deps: ServiceDeps,
+): Promise<SystemdServiceInspection | null> {
+  if (deps.platform === 'darwin') return null
+  const systemctl = await createSystemctlRunner(deps)
+  const managerEnv = await systemdManagerEnvironment(deps, systemctl)
+  const show = await systemctl.tryRun([
+    'show',
+    '-p',
+    'ActiveState',
+    '-p',
+    'SubState',
+    '-p',
+    'MainPID',
+    '-p',
+    'FragmentPath',
+    '-p',
+    'Environment',
+    SYSTEMD_UNIT,
+  ])
+  const props: Record<string, string> = {}
+  if (show.code === 0) {
+    for (const line of show.stdout.split(/\r?\n/)) {
+      const eq = line.indexOf('=')
+      if (eq <= 0) continue
+      props[line.slice(0, eq)] = line.slice(eq + 1)
+    }
+  }
+  const activeState = props.ActiveState?.trim() || null
+  const subState = props.SubState?.trim() || null
+  const pidNum = Number.parseInt(props.MainPID?.trim() || '', 10)
+  const mainPid = Number.isSafeInteger(pidNum) && pidNum > 0 ? pidNum : null
+  const fragmentPath = props.FragmentPath?.trim() || null
+  const unitEnv = parseSystemdUnitEnvironment(props.Environment ?? '')
+
+  const defaultConfig = managerEnv?.XDG_CONFIG_HOME?.trim()
+  const unitDir = deps.dir
+    ? deps.dir
+    : path.join(
+        defaultConfig && path.isAbsolute(defaultConfig)
+          ? defaultConfig
+          : path.join(deps.home, '.config'),
+        'systemd',
+        'user',
+      )
+  const defaultUnitFile = path.join(deps.home, '.config', 'systemd', 'user', SYSTEMD_UNIT)
+  const resolvedUnitFile = path.join(unitDir, SYSTEMD_UNIT)
+  const installed =
+    Boolean(fragmentPath && path.isAbsolute(fragmentPath) && (await exists(fragmentPath))) ||
+    (await exists(resolvedUnitFile)) ||
+    (!deps.dir && resolvedUnitFile !== defaultUnitFile && (await exists(defaultUnitFile)))
+
+  if (managerEnv === null && show.code !== 0 && !installed) return null
+  return {
+    managerEnv,
+    installed,
+    activeState,
+    subState,
+    mainPid,
+    fragmentPath,
+    unitEnv,
+  }
 }
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+function isAcceptableBootoutResult(result: CommandResult): boolean {
+  if (result.timedOut || result.signal) return false
+  // 0: unloaded, 3/113: not loaded, 36 (EINPROGRESS): teardown accepted and still draining.
+  return result.code === 0 || result.code === 3 || result.code === 36 || result.code === 113
+}
+
+function isRetryableLaunchctlBootstrapFailure(result: CommandResult): boolean {
+  if (result.timedOut || result.signal) return false
+  // 112: domain not found, 125: domain does not support action, 126/127: exec error / not found.
+  if (
+    result.code === null ||
+    result.code === 112 ||
+    result.code === 125 ||
+    result.code === 126 ||
+    result.code === 127
+  ) {
+    return false
+  }
+  return true
+}
+
+async function isLaunchAgentLoaded(deps: ServiceDeps, target: string): Promise<boolean> {
+  return (await deps.run('launchctl', ['print', target])).code === 0
+}
+
+async function bootstrapLaunchAgent(
+  deps: ServiceDeps,
+  domain: string,
+  file: string,
+  retryDelaysMs: readonly number[],
+): Promise<CommandResult> {
+  const sleep = deps.sleep ?? delay
+  let result = await deps.run('launchctl', ['bootstrap', domain, file])
+  for (const waitMs of retryDelaysMs) {
+    if (result.code === 0 || !isRetryableLaunchctlBootstrapFailure(result)) break
+    await sleep(waitMs)
+    result = await deps.run('launchctl', ['bootstrap', domain, file])
+  }
+  return result
+}
 
 export interface Installed {
   file: string
@@ -467,8 +885,8 @@ export async function installService(
   command: ServiceCommand,
   dataPath: string,
 ): Promise<Installed> {
-  const file = serviceFile(deps)
   if (deps.platform === 'darwin') {
+    const file = serviceFile(deps)
     const domain = `gui/${deps.uid}`
     // launchd runs a LaunchAgent in a desktop session; over SSH alone there is none to join.
     if ((await deps.run('launchctl', ['print', domain])).code !== 0) {
@@ -480,22 +898,71 @@ export async function installService(
     const log = logPath(dataPath)
     await mkdir(path.dirname(log), { recursive: true, mode: 0o700 })
     await mkdir(path.dirname(file), { recursive: true })
-    await writeFile(file, launchAgent(command, log))
     const target = `${domain}/${LAUNCH_AGENT_LABEL}`
-    // A service already running stops first, so it starts from the file just written.
-    await deps.run('launchctl', ['bootout', target], { timeoutMs: SERVICE_STOP_TIMEOUT_MS })
-    await must(deps, 'launchctl', ['enable', target])
-    // bootout can return before the old process is gone, which fails bootstrap for a moment.
-    let result = await deps.run('launchctl', ['bootstrap', domain, file])
-    for (let attempt = 1; result.code !== 0 && attempt < 5; attempt++) {
-      await delay(attempt * 500)
-      result = await deps.run('launchctl', ['bootstrap', domain, file])
+    const previousPlist = await readOptionalBuffer(file)
+    const wasLoaded = await isLaunchAgentLoaded(deps, target)
+    const stagedFile = stagedTempPath(file)
+    let stagedReplaced = false
+    let bootoutAttempted = false
+    let bootoutSucceeded = false
+    try {
+      await writeFile(stagedFile, launchAgent(command, log), { mode: 0o644 })
+      const lint = await deps.run('plutil', ['-lint', stagedFile])
+      if (lint.code !== 0 && lint.code !== 127) {
+        throw failure(`plutil -lint ${stagedFile}`, lint)
+      }
+      await must(deps, 'launchctl', ['enable', target])
+      if (wasLoaded) {
+        bootoutAttempted = true
+        // A service already running stops first, so it starts from the file just written.
+        const bootout = await deps.run('launchctl', ['bootout', target], {
+          timeoutMs: SERVICE_STOP_TIMEOUT_MS,
+        })
+        if (!isAcceptableBootoutResult(bootout)) {
+          throw failure(`launchctl bootout ${target}`, bootout)
+        }
+        bootoutSucceeded = true
+      }
+      await rename(stagedFile, file)
+      stagedReplaced = true
+      // bootout can return before the old process is gone, which fails bootstrap until it exits.
+      const retryDelays = wasLoaded
+        ? LAUNCHD_BOOTSTRAP_RETRY_DELAYS_MS
+        : LAUNCHD_SHORT_BOOTSTRAP_RETRY_DELAYS_MS
+      const result = await bootstrapLaunchAgent(deps, domain, file, retryDelays)
+      if (result.code !== 0) throw failure(`launchctl bootstrap ${domain} ${file}`, result)
+      return { file, log, warning: null }
+    } catch (error) {
+      // Restore the previous plist and LaunchAgent state if replacement failed after mutating
+      // disk or unloading the old service.
+      try {
+        if (stagedReplaced) {
+          if (previousPlist === null) {
+            await rm(file, { force: true })
+          } else {
+            await writeFileAtomic(file, previousPlist)
+          }
+        }
+        if (
+          wasLoaded &&
+          previousPlist !== null &&
+          (bootoutSucceeded || (bootoutAttempted && !(await isLaunchAgentLoaded(deps, target))))
+        ) {
+          await bootstrapLaunchAgent(deps, domain, file, LAUNCHD_SHORT_BOOTSTRAP_RETRY_DELAYS_MS)
+        }
+      } catch {
+        // Preserve the original launchd or filesystem failure.
+      }
+      throw error
+    } finally {
+      if (!stagedReplaced) {
+        await rm(stagedFile, { force: true }).catch(() => {})
+      }
     }
-    if (result.code !== 0) throw failure(`launchctl bootstrap ${domain} ${file}`, result)
-    return { file, log, warning: null }
   }
 
   const systemctl = await createSystemctlRunner(deps)
+  const file = path.join(await resolveSystemdUnitDir(deps, systemctl), SYSTEMD_UNIT)
   await mkdir(path.dirname(file), { recursive: true })
   const previousUnit = await readOptionalFile(file)
   let reloaded = false
@@ -503,7 +970,14 @@ export async function installService(
   try {
     await systemctl.run(['daemon-reload'])
     reloaded = true
-    await systemctl.run(['enable', SYSTEMD_UNIT])
+    try {
+      await systemctl.run(['enable', SYSTEMD_UNIT])
+    } catch (error) {
+      if (error instanceof ServiceError && !BUS_CONNECT_ERROR.test(error.message)) {
+        throw new ServiceError(`${error.message} (unit file: ${file})`)
+      }
+      throw error
+    }
     await systemctl.run(['restart', SYSTEMD_UNIT], SERVICE_STOP_TIMEOUT_MS)
   } catch (error) {
     // Keep the unit file on disk consistent with the running daemon if systemctl failed.
@@ -543,9 +1017,9 @@ export async function installService(
 
 /** Stops the service and removes its file; false when it was not installed. */
 export async function uninstallService(deps: ServiceDeps): Promise<boolean> {
-  const file = serviceFile(deps)
-  const installed = await exists(file)
   if (deps.platform === 'darwin') {
+    const file = serviceFile(deps)
+    const installed = await exists(file)
     const result = await deps.run(
       'launchctl',
       ['bootout', `gui/${deps.uid}/${LAUNCH_AGENT_LABEL}`],
@@ -558,8 +1032,9 @@ export async function uninstallService(deps: ServiceDeps): Promise<boolean> {
     await rm(file, { force: true })
     return installed
   }
-  if (!installed) return false
   const systemctl = await createSystemctlRunner(deps)
+  const file = await resolveInstalledSystemdUnitFile(deps, systemctl)
+  if (!file) return false
   // Linger stays on: other services of the user may need it.
   await systemctl.run(['disable', '--now', SYSTEMD_UNIT], SERVICE_STOP_TIMEOUT_MS)
   await rm(file, { force: true })
@@ -569,14 +1044,15 @@ export async function uninstallService(deps: ServiceDeps): Promise<boolean> {
 
 /** Stops the service's daemon and starts it again; false when no service is installed. */
 export async function restartService(deps: ServiceDeps): Promise<boolean> {
-  if (!(await exists(serviceFile(deps)))) return false
   if (deps.platform === 'darwin') {
+    if (!(await exists(serviceFile(deps)))) return false
     // -k stops the running daemon first; launchd waits for it as it does at logout.
     await must(deps, 'launchctl', ['kickstart', '-k', `gui/${deps.uid}/${LAUNCH_AGENT_LABEL}`], {
       timeoutMs: SERVICE_STOP_TIMEOUT_MS,
     })
   } else {
     const systemctl = await createSystemctlRunner(deps)
+    if (!(await resolveInstalledSystemdUnitFile(deps, systemctl))) return false
     await systemctl.run(['restart', SYSTEMD_UNIT], SERVICE_STOP_TIMEOUT_MS)
   }
   return true

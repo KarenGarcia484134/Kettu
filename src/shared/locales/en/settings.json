@@ -142,6 +142,7 @@
     "localizeUpstreamTitles": {
       "name": "Auto-localize upstream English titles",
       "description": "In non-English interfaces, uses the lightweight model on demand to localize English session titles pushed by agents such as Antigravity, Claude Code, or OpenCode without overriding manual renames.",
+      "descriptionDisabled": "Only applies when \"Generate titles for new sessions\" is on above.",
       "keywords": "title localize translate upstream English session light model Antigravity Claude Code OpenCode"
     },
     "sessionTitleConstraints": {
@@ -620,6 +621,11 @@
       "description": "Reveal and scroll to the active session in the sidebar when switching via search, history, or links. Turn off to keep your sidebar scroll and fold state.",
       "keywords": "sidebar auto follow reveal locate active session scroll expand sync"
     },
+    "sidebarActivityTime": {
+      "name": "Show last activity time on session rows",
+      "description": "Show compact times like 5m or 2h at the end of idle session rows; hidden when a status mark is shown.",
+      "keywords": "sidebar session last activity time relative timestamp compact ago row"
+    },
     "closeSidePanelWithLastTab": {
       "name": "Close the side panel with its last tab",
       "description": "Closing the last tab in the side panel collapses it instead of showing the panel list.",
@@ -923,10 +929,12 @@
       }
     },
     "alsoSent": {
-      "description": "Channels plugins add. Which notices each one gets is chosen on its plugin’s page in the Marketplace.",
+      "description": "Channels plugins add. Each channel picks its own notices on its plugin’s page in the Marketplace, independent of the switches above.",
       "keywords": "plugin channel webhook chat",
       "none": "No notices yet",
-      "open": "Open {{plugin}}, which sends to {{channel}}"
+      "open": "Open {{plugin}}, which sends to {{channel}}",
+      "mismatchBadge": "Extra notices on",
+      "mismatchNote": "Still sends {{kinds}}, which are off in system notifications above."
     },
     "footer": "Shows only while no Kettu window is in front. While one is, a session you are not looking at says in the window when its turn ends or it needs you.",
     "groups": {
@@ -1591,6 +1599,13 @@
       "model-provider-managed": "Your model provider manages this plan usage.",
       "not-yet-supported": "Kettu does not read this agent's plan usage yet.",
       "console-managed": "With this sign-in, its usage is in Google AI Studio or Google Cloud."
+    },
+    "modelApiReasons": {
+      "vendor-models-only": "{{name}} only runs {{vendor}}'s own models, so it cannot use a model API.",
+      "approved-partners": "{{name}} only takes custom models from partners its vendor has approved, so it cannot use a model API.",
+      "vendor-cloud": "{{name}} sends every request through its vendor's cloud and the account connected to it, so it cannot use a model API.",
+      "vendor-gateway": "{{name}} sends every request to its vendor's own gateway, so it cannot use a model API.",
+      "vendor-account": "{{name}} keeps your own keys on its vendor account and runs them on the vendor's servers, so it cannot use a model API here."
     },
     "verifyAccount": {
       "antigravityTitle": "Verify your Google account",
@@ -3403,7 +3418,9 @@
         "copied": "Copied {{url}}",
         "copyUrl": "Copy local URL",
         "openBrowser": "Open in browser",
-        "close": "Close tunnel"
+        "close": "Close tunnel",
+        "refreshFailed": "Could not refresh the tunnel list. Showing the last known tunnels, which may be out of date.",
+        "refreshFailedReason": "Could not refresh the tunnel list: {{error}}"
       }
     },
     "inbox": {
@@ -4089,6 +4106,8 @@
       "installed": "Installed",
       "notInstalled": "Not installed"
     },
+    "searchPlaceholder": "Search harnesses",
+    "noMatches": "No matching harnesses",
     "keywords": "install update program binary cli node npm",
     "methods": {
       "archive": "Download",
@@ -4240,7 +4259,15 @@
       "name": "Use memory",
       "on": "Every agent is handed memory when its session starts and can add to it. In Kettu’s sessions, each harness’s own memory is turned off.",
       "off": "Off: each agent goes back to its own memory, as its harness keeps it.",
+      "offBotOn": "Off: regular sessions go back to each harness’s own memory. Bot memory stays on below.",
       "keywords": "memory on off auto memory"
+    },
+    "botSwitch": {
+      "name": "Bot memory",
+      "on": "Bots receive their own memory layer across chats and CLIs, and can read and update it.",
+      "onIndependent": "On independently: Bot chats and work sessions keep their own memory layer and tools (scoped to layer bot), while regular sessions keep native CLI memory.",
+      "off": "Off: Bots do not receive or update their own memory layer.",
+      "keywords": "bot memory independent layer on off"
     },
     "providers": {
       "keywords": "memory backend provider storage routing plugin builtin markdown",
@@ -4600,6 +4627,13 @@
       "user": "User",
       "password": "Password",
       "saveAndCheck": "Save and check",
+      "retryBindAndCheck": "Retry binding",
+      "updateAndBind": "Update and bind",
+      "saveFailedTitle": "Couldn’t save credential",
+      "updateFailedTitle": "Couldn’t update saved credential “{{name}}”",
+      "bindFailedTitle": "Credential “{{name}}” was saved, but couldn’t be bound to this server",
+      "savedReuseNote": "Credential “{{name}}” is already saved. Retrying will bind it without creating a duplicate.",
+      "savedUpdateNote": "Credential “{{name}}” is already saved. Submitting will update it in place and retry binding.",
       "keepMacKeychain": "Kept in the macOS Keychain on this Mac. Agents never see it.",
       "keepKeychain": "Kept in this computer’s keychain. Agents never see it.",
       "keepFile": "Kept in a private 0600 file in Kettu’s data folder. Agents never see it."
@@ -4794,9 +4828,9 @@
     },
     "tier": {
       "standard": "Standard",
-      "standardDesc": "Dev, test, or staging. Small batches (≤3) can run under an exec lease in Auto / Full Access.",
+      "standardDesc": "Dev, test, or staging. Small batches (≤3) run directly under an exec lease in Auto; Full access runs everything directly.",
       "production": "Production",
-      "productionDesc": "Always requires explicit command approval — even in Full Access mode — with canary rollout support."
+      "productionDesc": "Requires explicit command approval with canary rollout support outside Full access mode."
     },
     "fields": {
       "alias": "Alias",
@@ -5246,6 +5280,10 @@
       "disableOfficialSignedOutDesc": "Official account is not signed in. Hides all official native models and runs only with Model APIs (your terminal sign-in stays intact and can be turned back on anytime).",
       "disableNativeDesc": "Hide all CLI native models and run only with Model APIs. Your terminal configuration stays intact and can be turned back on anytime.",
       "submitNamed": "Add {{name}}",
+      "retryBind": "Retry binding",
+      "bindFailed": "{{provider}} was created, but binding it to {{agent}} failed: {{error}}. Click Retry binding to finish without creating a duplicate.",
+      "disableOfficialFailed": "{{provider}} was created and enabled for {{agent}}, but turning off {{agent}}’s official account failed: {{error}}. Retry or close this dialog.",
+      "disableNativeFailed": "{{provider}} was created and enabled for {{agent}}, but turning off {{agent}}’s CLI native models failed: {{error}}. Retry or close this dialog.",
       "importLink": {
         "placeholder": "Paste a kettu://provider/import?... link",
         "action": "Import",
@@ -5385,7 +5423,10 @@
       "group": "Cloud sync status",
       "masterName": "End-to-end encrypted cloud sync",
       "syncNow": "Sync now",
+      "syncNowPausedHint": "Turn on cloud sync to sync now",
       "syncing": "Syncing encrypted workspace…",
+      "paused": "Paused · Local settings and sync master key are kept; turn back on anytime",
+      "generationMismatch": "Cloud vault was reset on another device · Open “View recovery code” to replace this computer’s key",
       "neverSynced": "Not synced yet",
       "syncedWithRelay": "Synced · {{age}} · Live push over relay · Official cloud for offline",
       "syncedCloudOnly": "Synced · {{age}} · Synced via encrypted cloud vault",
@@ -5535,7 +5576,10 @@
       "ownRelayStorageDescStateful": "Encrypted vault is bound to {{relay}}. Changing relay routing order or failing over never moves your sync vault.",
       "ownRelayStatefulNote": "E2EE Cloud Sync stays bound to the specific self-hosted relay you choose and will not drift automatically during relay failover.",
       "syncSupportedBadge": "Sync supported",
-      "syncUnsupportedBadge": "Sync unavailable"
+      "syncUnsupportedBadge": "Sync unavailable",
+      "pluginUnavailableBadge": "Plugin unavailable",
+      "pluginUnavailableDesc": "The configured storage backend plugin is no longer installed or enabled. Choose another backend or re-enable the plugin.",
+      "selectBackendPlaceholder": "Choose a backend"
     },
     "danger": {
       "group": "Danger zone",
@@ -5551,6 +5595,7 @@
       "title": "Enable end-to-end encrypted workspace sync",
       "description": "Bring your preferences, themes, skills, memories, E2EE credentials vault, MCP definitions, workflows, slash commands, agent roles, hosts and plugins automatically across devices.",
       "startFresh": "Start new cloud sync",
+      "masterKeyExistsToast": "A sync master key already exists on this computer. Refreshed to the sync management page.",
       "handoffFromPeer": "Transfer key from online computer",
       "restoreWithCode": "Restore with recovery code",
       "webHostOnlyNote": "To create a brand-new master key or restore a recovery code, run `kettu sync init` on the host or open Settings on the desktop app.",
@@ -5620,6 +5665,12 @@
         "copied": "Copied",
         "loadingCode": "Reading recovery code from your OS keychain…",
         "zeroKnowledgeWarn": "Save this in your password manager. Kettu stores ciphertext only and can never recover this code; if all synced devices and this code are lost, you must reset the cloud vault.",
+        "replaceWithRecoveryCode": "Replace local key with another recovery code",
+        "replaceLabel": "Replace this computer’s master key with another recovery code",
+        "replaceWarn": "If another device reset the cloud vault with a new key, enter the new 256-bit recovery code here to replace this computer’s old key and resume syncing. Local files will not be deleted.",
+        "replaceSubmit": "Verify & replace key",
+        "backToRecovery": "Back to recovery code",
+        "replaceSuccessToast": "Replaced local sync master key and resumed syncing.",
         "restoreLabel": "Enter 256-bit sync recovery code",
         "restorePlaceholder": "e.g. KTSK-7N4P-9W2K-...",
         "restoreSubmit": "Verify & restore sync",
@@ -5857,9 +5908,11 @@
       "copySubtitle": "Prefilled from plugin “{{plugin}}”. Saving creates an editable custom copy.",
       "titleLabel": "Name",
       "titlePlaceholder": "e.g. Code Reviewer",
+      "titleRequired": "Enter a role name.",
       "slugLabel": "Slug",
       "slugPlaceholder": "e.g. code-reviewer",
       "slugHint": "File: marketplace/roles/{{file}}",
+      "slugRequired": "Enter a role slug.",
       "slugInvalid": "Use 1–64 lowercase letters, digits, dots, underscores, or hyphens (no “..”).",
       "slugExists": "A custom role with this slug already exists.",
       "descriptionLabel": "Short description",
@@ -5878,6 +5931,7 @@
       "needsHint": "Comma-separated identifiers; verified before starting or switching to this role.",
       "instructionsLabel": "Role instructions",
       "instructionsPlaceholder": "Describe the persona, review criteria, workflow, and output style…",
+      "instructionsRequired": "Enter role instructions.",
       "byteCount": "{{used}} / {{limit}} KiB",
       "tooLarge": "Role file exceeds the 32 KiB size limit.",
       "previewTitle": "Markdown frontmatter preview",

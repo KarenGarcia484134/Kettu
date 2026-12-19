@@ -6,7 +6,10 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   AGY_FILE_TOKEN_ENV,
+  AGY_UNIFIED_SESSION_FILENAME,
+  AGY_UNIFIED_TOKEN_FILENAME,
   antigravityTokenFile,
+  antigravityUnifiedTokenFile,
   antigravityUsageProbeHome,
   writeAgyTokenFile,
 } from './antigravity-token'
@@ -20,13 +23,20 @@ import {
 } from './antigravity-usage'
 import {
   antigravityLimitsExpectMultipleModels,
+  antigravityLimitsRead,
   antigravityQuotaGroupKey,
   antigravityQuotaGroupsChanged,
   antigravityQuotaGroupsShrank,
   antigravityQuotaSignature,
+  antigravityTierMultiple,
+  antigravityTierSignIn,
+  classifyAntigravityTier,
   parseAntigravityAcpResetTime,
   parseAntigravityAcpUsage,
+  parseAntigravityUsage,
+  type AntigravityTierCategory,
 } from './vendor-usage/antigravity'
+import { windowParts } from '@shared/plan-limits'
 import { AgentRequestError } from './connection'
 import { TextRing } from './ring'
 import { tempFolder } from './testing/temp'
@@ -449,6 +459,187 @@ describe('readAntigravityUsage isolated probe home environment and token write-b
     expect(seenEnv?.[AGY_FILE_TOKEN_ENV]).toBe('1')
     expect(await readFile(antigravityTokenFile(home, platform), 'utf8')).toBe(externalToken)
   })
+
+  it('copies antigravity-oauth-token-unified, settings.json, and cache/onboarding.json into probe home and writes back refreshed unified tokens (#6795)', async () => {
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const home = await tempFolder('kettu-agy-probe-unified-')
+    const initialUnified = JSON.stringify({
+      token: {
+        access_token: 'ya29.enterprise-initial',
+        refresh_token: '1//enterprise-refresh',
+        token_type: 'Bearer',
+        expiry: '2099-01-01T00:00:00Z',
+      },
+      auth_method: 'gcp',
+      unified: true,
+      id_token_email: 'user@org.edu',
+      project_id: 'my-ge-project',
+      region: 'us',
+      user_tier: 'gcp-ge-standard-tier',
+      tier_display_name: 'Gemini Enterprise Standard',
+      license_type: 1,
+    })
+    const refreshedUnified = JSON.stringify({
+      token: {
+        access_token: 'ya29.enterprise-refreshed',
+        refresh_token: '1//enterprise-refresh',
+        token_type: 'Bearer',
+        expiry: '2099-06-01T00:00:00Z',
+      },
+      auth_method: 'gcp',
+      unified: true,
+      id_token_email: 'user@org.edu',
+      project_id: 'my-ge-project',
+      region: 'us',
+      user_tier: 'gcp-ge-standard-tier',
+      tier_display_name: 'Gemini Enterprise Standard',
+      license_type: 1,
+    })
+    const cliSettings = JSON.stringify({ gcp: { project: 'my-ge-project', location: 'us' } })
+    const geminiSettings = JSON.stringify({ selectedAuthType: 'oauth-business' })
+    const onboarding = JSON.stringify({
+      consumerOnboardingComplete: false,
+      enterpriseOnboardingComplete: true,
+      onboardingComplete: true,
+    })
+
+    await writeAgyTokenFile(home, initialUnified, platform, AGY_UNIFIED_TOKEN_FILENAME)
+    await mkdir(path.join(home, '.gemini', 'antigravity-cli', 'cache'), { recursive: true })
+    await writeFile(
+      path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
+      cliSettings,
+      'utf8',
+    )
+    await writeFile(path.join(home, '.gemini', 'settings.json'), geminiSettings, 'utf8')
+    await writeFile(
+      path.join(home, '.gemini', 'antigravity-cli', 'cache', 'onboarding.json'),
+      onboarding,
+      'utf8',
+    )
+
+    const probeHome = antigravityUsageProbeHome(home, platform)
+    const probeUnifiedPath = antigravityUnifiedTokenFile(probeHome, platform)
+    const probeLegacyPath = antigravityTokenFile(probeHome, platform)
+    const probeSessionPath = path.join(
+      probeHome,
+      '.gemini',
+      'antigravity-cli',
+      AGY_UNIFIED_SESSION_FILENAME,
+    )
+    // Pre-create a stale legacy token in probeHome to verify it gets removed when absent in ownHome.
+    await mkdir(path.dirname(probeLegacyPath), { recursive: true })
+    await writeFile(probeLegacyPath, makeStoredToken(), 'utf8')
+
+    const homeEnvKey = platform === 'win32' ? 'USERPROFILE' : 'HOME'
+    const usage = await readAntigravityUsage(
+      {
+        name: 'Enterprise Antigravity',
+        program: '/usr/local/bin/agy',
+        args: [],
+        env: { [homeEnvKey]: home },
+        cwd: home,
+        platform,
+        timeoutMs: 5_000,
+        version: '1.5.32',
+        isolatedTokenHome: home,
+        run: async () => {
+          expect(await readFile(probeUnifiedPath, 'utf8')).toBe(initialUnified)
+          await expect(readFile(probeLegacyPath, 'utf8')).rejects.toThrow()
+          expect(
+            await readFile(
+              path.join(probeHome, '.gemini', 'antigravity-cli', 'settings.json'),
+              'utf8',
+            ),
+          ).toBe(cliSettings)
+          expect(await readFile(path.join(probeHome, '.gemini', 'settings.json'), 'utf8')).toBe(
+            geminiSettings,
+          )
+          expect(
+            await readFile(
+              path.join(probeHome, '.gemini', 'antigravity-cli', 'cache', 'onboarding.json'),
+              'utf8',
+            ),
+          ).toBe(onboarding)
+          // Simulate agy refreshing the unified token and writing a companion session file.
+          await writeFile(probeUnifiedPath, refreshedUnified, 'utf8')
+          await writeFile(probeSessionPath, 'probe-session', 'utf8')
+          return makeProgramRun(VALID_USAGE_JSON, VALID_USAGE_JSON, 0)
+        },
+      },
+      Date.now(),
+    )
+
+    expect(usage.limits).toHaveLength(1)
+    // Probe copies of unified token and session file are always removed.
+    await expect(readFile(probeUnifiedPath, 'utf8')).rejects.toThrow()
+    await expect(readFile(probeSessionPath, 'utf8')).rejects.toThrow()
+    // Source unified token receives the atomic refresh write-back; legacy file is not created.
+    expect(await readFile(antigravityUnifiedTokenFile(home, platform), 'utf8')).toBe(
+      refreshedUnified,
+    )
+    await expect(readFile(antigravityTokenFile(home, platform), 'utf8')).rejects.toThrow()
+  })
+
+  it('copies both unified and legacy tokens when both exist and writes back only the refreshed file (#6795)', async () => {
+    const platform = process.platform === 'win32' ? 'win32' : process.platform
+    const home = await tempFolder('kettu-agy-probe-both-')
+    const initialUnified = JSON.stringify({
+      token: {
+        access_token: 'ya29.unified-1',
+        refresh_token: '1//unified',
+        expiry: '2099-01-01T00:00:00Z',
+      },
+      auth_method: 'gcp',
+      unified: true,
+      id_token_email: 'user@org.edu',
+    })
+    const refreshedUnified = JSON.stringify({
+      token: {
+        access_token: 'ya29.unified-2',
+        refresh_token: '1//unified',
+        expiry: '2099-07-01T00:00:00Z',
+      },
+      auth_method: 'gcp',
+      unified: true,
+      id_token_email: 'user@org.edu',
+    })
+    const initialLegacy = makeStoredToken()
+    await writeAgyTokenFile(home, initialUnified, platform, AGY_UNIFIED_TOKEN_FILENAME)
+    await writeAgyTokenFile(home, initialLegacy, platform)
+
+    const probeHome = antigravityUsageProbeHome(home, platform)
+    const probeUnifiedPath = antigravityUnifiedTokenFile(probeHome, platform)
+    const probeLegacyPath = antigravityTokenFile(probeHome, platform)
+    const homeEnvKey = platform === 'win32' ? 'USERPROFILE' : 'HOME'
+
+    await readAntigravityUsage(
+      {
+        name: 'Enterprise Antigravity',
+        program: '/usr/local/bin/agy',
+        args: [],
+        env: { [homeEnvKey]: home },
+        cwd: home,
+        platform,
+        timeoutMs: 5_000,
+        version: '1.5.32',
+        isolatedTokenHome: home,
+        run: async () => {
+          expect(await readFile(probeUnifiedPath, 'utf8')).toBe(initialUnified)
+          expect(await readFile(probeLegacyPath, 'utf8')).toBe(initialLegacy)
+          await writeFile(probeUnifiedPath, refreshedUnified, 'utf8')
+          return makeProgramRun(VALID_USAGE_JSON, VALID_USAGE_JSON, 0)
+        },
+      },
+      Date.now(),
+    )
+
+    await expect(readFile(probeUnifiedPath, 'utf8')).rejects.toThrow()
+    await expect(readFile(probeLegacyPath, 'utf8')).rejects.toThrow()
+    expect(await readFile(antigravityUnifiedTokenFile(home, platform), 'utf8')).toBe(
+      refreshedUnified,
+    )
+    expect(await readFile(antigravityTokenFile(home, platform), 'utf8')).toBe(initialLegacy)
+  })
 })
 
 describe('parseAntigravityAcpUsage', () => {
@@ -532,12 +723,24 @@ describe('parseAntigravityAcpUsage', () => {
     ].join('\n')
 
     const parsed = parseAntigravityAcpUsage(unavailable, now)
+    expect(parsed?.hasQuotaSection).toBe(true)
     expect(parsed?.usage.limits).toHaveLength(1)
     expect(parsed?.usage.limits[0]).toMatchObject({
       window: 'five_hour_gemini_models',
       usedPercent: 20,
       resetsAt: Date.UTC(2026, 11, 15, 14, 0, 0),
     })
+
+    const sessionOnly = [
+      '### Session',
+      '- Context: 4,096 / 1,048,576 tokens (0%)',
+      '- Total tokens: 4,096 (input: 4,000, output: 96)',
+    ].join('\n')
+    const parsedSessionOnly = parseAntigravityAcpUsage(sessionOnly, now)
+    expect(parsedSessionOnly).not.toBeNull()
+    expect(parsedSessionOnly?.hasQuotaSection).toBe(false)
+    expect(parsedSessionOnly?.usage.limits).toEqual([])
+    expect(parsedSessionOnly?.context).toEqual({ used: 4096, size: 1048576 })
 
     expect(parseAntigravityAcpUsage('Here is a normal answer.', now)).toBeNull()
     expect(parseAntigravityAcpResetTime('2026-12-22T16:22:04Z')).toBe(
@@ -747,6 +950,8 @@ describe('Antigravity quota group catalog change detection (#6339)', () => {
     expect(antigravityQuotaGroupKey('seven_day_claude_and_gpt_models')).toBe(
       'claude_and_gpt_models',
     )
+    expect(antigravityQuotaGroupKey('gemini_teams_quota_usage')).toBe('gemini_teams_quota')
+    expect(antigravityQuotaGroupKey('workspace_ai_credits_usage')).toBe('workspace_ai_credits')
 
     expect(antigravityQuotaGroupsChanged([], upgradedMultiGroup)).toBe(false)
     expect(antigravityQuotaGroupsChanged(freeGemini, freeGemini)).toBe(false)
@@ -768,5 +973,502 @@ describe('Antigravity quota group catalog change detection (#6339)', () => {
     expect(antigravityQuotaSignature(freeGemini)).not.toBe(
       antigravityQuotaSignature(upgradedMultiGroup),
     )
+  })
+})
+
+describe('Antigravity tier classification and Workspace Team plan support (#7264)', () => {
+  const TIER_CASES: ReadonlyArray<
+    readonly [
+      id: string,
+      category: AntigravityTierCategory | null,
+      signIn: 'oauth-personal' | 'oauth-business' | null,
+    ]
+  > = [
+    // Personal Google Accounts
+    ['free-tier', 'personal', 'oauth-personal'],
+    ['g1-plus-tier', 'personal', 'oauth-personal'],
+    ['g1-pro-tier', 'personal', 'oauth-personal'],
+    ['g1-ultra-tier', 'personal', 'oauth-personal'],
+    ['g1-ultra-lite-tier', 'personal', 'oauth-personal'],
+    ['gdp-premium-tier', 'personal', 'oauth-personal'],
+    ['standard-tier', 'personal', 'oauth-personal'],
+    ['legacy-tier', 'personal', 'oauth-personal'],
+    ['g1-future-plan-tier', 'personal', 'oauth-personal'],
+    ['gdp-future-tier', 'personal', 'oauth-personal'],
+
+    // Google Workspace (Team Standard/Premium, Ultra for Business, Workspace editions,
+    // Gemini Business, PAYG, unlicensed Starter Quota, and tolerant prefix fallbacks)
+    ['ws-gemini-teams-standard-tier', 'workspace', 'oauth-personal'],
+    ['ws-gemini-teams-premium-tier', 'workspace', 'oauth-personal'],
+    ['ws-ai-ultra-business-tier', 'workspace', 'oauth-personal'],
+    ['ws-future-team-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-business-starter-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-business-standard-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-business-plus-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-enterprise-starter-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-enterprise-standard-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-enterprise-plus-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-ai-expanded-access-tier', 'workspace', 'oauth-personal'],
+    ['ge-workspace-future-edition-tier', 'workspace', 'oauth-personal'],
+    ['ge-business-tier', 'workspace', 'oauth-personal'],
+    ['ge-business-premium-tier', 'workspace', 'oauth-personal'],
+    ['ge-business-trial-tier', 'workspace', 'oauth-personal'],
+    ['ge-business-future-tier', 'workspace', 'oauth-personal'],
+    ['agy-business-paygo-tier', 'workspace', 'oauth-personal'],
+    ['agy-business-future-tier', 'workspace', 'oauth-personal'],
+    ['unlicensed-tier', 'workspace', 'oauth-personal'],
+
+    // Gemini Enterprise & Google Cloud
+    ['gcp-enterprise-tier', 'enterprise', 'oauth-business'],
+    ['gcp-standard-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-paygo-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-plus-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-standard-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-standard-emerging-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-ultra-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-edu-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-edu-pro-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-edu-emerging-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-edu-pro-emerging-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-edu-gov-emerging-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-frontline-worker-tier', 'enterprise', 'oauth-business'],
+    ['gcp-ge-frontline-starter-tier', 'enterprise', 'oauth-business'],
+    ['gcp-future-enterprise-tier', 'enterprise', 'oauth-business'],
+    ['business-enterprise-tier', 'enterprise', 'oauth-business'],
+    ['enterprise-agent-tier', 'enterprise', 'oauth-business'],
+
+    // Unknown / missing ids
+    ['unknown-tier', null, null],
+    ['custom-plan', null, null],
+    ['', null, null],
+  ]
+
+  it.each(TIER_CASES)(
+    'classifies tier %j as %j and resolves sign-in %j',
+    (id, expectedCategory, expectedSignIn) => {
+      const meta = { antigravity: { tier: { id, name: 'Plan Name' } } }
+      expect(classifyAntigravityTier(id)).toBe(expectedCategory)
+      expect(classifyAntigravityTier(id.toUpperCase())).toBe(expectedCategory)
+      expect(classifyAntigravityTier(meta)).toBe(expectedCategory)
+      expect(antigravityTierSignIn(meta)).toBe(expectedSignIn)
+      expect(antigravityLimitsRead(antigravityTierSignIn(meta))).toBe(
+        expectedSignIn ? 'read' : 'unknown',
+      )
+    },
+  )
+
+  it('never labels Workspace or Team plans with consumer 5x/20x Ultra badges', () => {
+    const teamCases = [
+      {
+        id: 'ws-gemini-teams-standard-tier',
+        name: 'Team Standard',
+        description: 'Per-seat baseline Gemini quota (~1x Google AI Pro)',
+      },
+      {
+        id: 'ws-gemini-teams-premium-tier',
+        name: 'Team Premium',
+        description: 'Per-seat baseline Gemini quota (5x Team Standard)',
+      },
+      {
+        id: 'ws-gemini-teams-premium-tier',
+        name: 'Team Premium 5x',
+        description: '20x higher capacity',
+      },
+      {
+        id: 'ws-ai-ultra-business-tier',
+        name: 'Google AI Ultra for Business',
+        description: 'Ultra tier for Workspace',
+      },
+      {
+        id: 'ge-workspace-business-standard-tier',
+        name: 'Workspace Business Standard',
+        description: '5x included quota',
+      },
+      {
+        id: 'agy-business-paygo-tier',
+        name: 'Workspace Pay-As-You-Go',
+        description: 'Workspace AI Credits',
+      },
+      {
+        id: 'unlicensed-tier',
+        name: 'Antigravity Starter Quota',
+        description: 'Starter quota',
+      },
+      // Display-name-only metadata without a tier id must also avoid badging Team plans.
+      {
+        name: 'Team Premium',
+        description: '5x Team Standard',
+      },
+    ]
+
+    for (const tier of teamCases) {
+      expect(antigravityTierMultiple({ antigravity: { tier } })).toBeNull()
+    }
+
+    // Consumer Google One Ultra multipliers remain unchanged.
+    expect(
+      antigravityTierMultiple({
+        antigravity: { tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' } },
+      }),
+    ).toBe('20x')
+    expect(
+      antigravityTierMultiple({
+        antigravity: { tier: { id: 'g1-ultra-lite-tier', name: 'Google AI Ultra Lite' } },
+      }),
+    ).toBe('5x')
+    expect(
+      antigravityTierMultiple({
+        antigravity: { tier: { id: 'g1-pro-tier', name: 'Google AI Pro' } },
+      }),
+    ).toBeNull()
+  })
+
+  it('parses Workspace Team quota and Workspace AI Credits JSON replies without 5h/weekly windows', () => {
+    const now = Date.UTC(2026, 11, 18, 12, 0, 0)
+
+    const teamSummary = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Teams Quota',
+                description: "Your usage draws from your organization's shared quota pool.",
+                buckets: [],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+    expect(teamSummary).toEqual({
+      limits: [
+        {
+          window: 'gemini_teams_quota_usage',
+          label: 'Usage · Gemini Teams Quota',
+          usedPercent: 0,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: now,
+        },
+      ],
+      balances: [],
+    })
+    expect(windowParts(teamSummary!.limits[0]!)).toEqual({
+      provider: null,
+      kind: 'usage',
+      count: null,
+      scope: 'Gemini Teams Quota',
+    })
+
+    const teamUntimedFraction = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Teams Quota',
+                description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+                buckets: [{ name: 'Shared Quota', remaining_fraction: 0.75 }],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+    expect(teamUntimedFraction).toEqual({
+      limits: [
+        {
+          window: 'gemini_teams_quota_usage',
+          label: 'Usage · Gemini Teams Quota',
+          usedPercent: 25,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: now,
+          models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+        },
+      ],
+      balances: [],
+    })
+
+    const workspaceCreditsInfo = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Workspace AI Credits',
+                description:
+                  "Usage is billed through your organization's pay-as-you-go AI credits.",
+                buckets: [],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+    expect(workspaceCreditsInfo).toEqual({
+      limits: [
+        {
+          window: 'workspace_ai_credits_usage',
+          label: 'Usage · Workspace AI Credits',
+          usedPercent: 0,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: now,
+        },
+      ],
+      balances: [],
+    })
+
+    const workspaceCreditsExhausted = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Workspace AI Credits',
+                description: 'Your organization is out of prepaid AI credits.',
+                buckets: [],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+    expect(workspaceCreditsExhausted?.limits[0]).toMatchObject({
+      window: 'workspace_ai_credits_usage',
+      usedPercent: 100,
+      resetsAt: null,
+      state: 'reached',
+    })
+
+    const workspaceCreditsAmount = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Workspace AI Credits',
+                buckets: [{ name: 'Remaining', remaining_amount: 500 }],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+    expect(workspaceCreditsAmount).toEqual({
+      limits: [],
+      balances: [{ label: 'Workspace AI Credits', amount: 500, currency: 'credits' }],
+    })
+
+    // Top-level quota description fallback when groups is empty, and unavailable text stays empty.
+    const topDescription = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            description: 'Gemini Teams Quota is managed by your workspace administrator.',
+            groups: [],
+          },
+        },
+      },
+      now,
+    )
+    expect(topDescription?.limits).toEqual([
+      {
+        window: 'gemini_teams_quota_usage',
+        label: 'Usage · Gemini Teams Quota',
+        usedPercent: 0,
+        resetsAt: null,
+        state: 'ok',
+        observedAt: now,
+      },
+    ])
+
+    const emptyPersonalGroup = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                description: 'Models within this group: Gemini 4 Neon',
+                buckets: [],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+    expect(emptyPersonalGroup).toEqual({ limits: [], balances: [] })
+
+    // Personal and Enterprise timed replies remain unchanged.
+    const timed = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+                buckets: [
+                  {
+                    window: '5h',
+                    remaining_fraction: 0.8,
+                    reset_time: '2026-12-18T16:00:00Z',
+                  },
+                  {
+                    window: 'weekly',
+                    remaining_fraction: 1,
+                    reset_time: '1970-01-01T00:00:00Z',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+    expect(timed).toEqual({
+      limits: [
+        {
+          window: 'five_hour_gemini_models',
+          label: '5-hour · Gemini Models',
+          usedPercent: 20,
+          resetsAt: Date.UTC(2026, 11, 18, 16, 0, 0),
+          state: 'ok',
+          observedAt: now,
+          models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+        },
+        {
+          window: 'seven_day_gemini_models',
+          label: 'Weekly · Gemini Models',
+          usedPercent: 0,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: now,
+          models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+        },
+      ],
+      balances: [],
+    })
+  })
+
+  it('parses Workspace Team quota and Workspace AI Credits from agy acp /usage markdown', () => {
+    const now = Date.UTC(2026, 11, 18, 12, 0, 0)
+
+    const teamMarkdown = [
+      '### Session',
+      '- Context: 1,200 / 1,048,576 tokens (0%)',
+      '- Total tokens: 1,200 (input: 1,000, output: 200)',
+      '',
+      '### Quota',
+      "- **Gemini Teams Quota**: Your usage draws from your organization's shared quota pool.",
+    ].join('\n')
+    const teamParsed = parseAntigravityAcpUsage(teamMarkdown, now)
+    expect(teamParsed).toEqual({
+      usage: {
+        limits: [
+          {
+            window: 'gemini_teams_quota_usage',
+            label: 'Usage · Gemini Teams Quota',
+            usedPercent: 0,
+            resetsAt: null,
+            state: 'ok',
+            observedAt: now,
+          },
+        ],
+        balances: [],
+      },
+      context: { used: 1200, size: 1048576 },
+      totalTokens: 1200,
+      hasQuotaSection: true,
+    })
+
+    const creditsMarkdown = [
+      '### Quota',
+      "- **Workspace AI Credits**: Usage is billed through your organization's pay-as-you-go AI credits.",
+    ].join('\n')
+    const creditsParsed = parseAntigravityAcpUsage(creditsMarkdown, now)
+    expect(creditsParsed?.usage).toEqual({
+      limits: [
+        {
+          window: 'workspace_ai_credits_usage',
+          label: 'Usage · Workspace AI Credits',
+          usedPercent: 0,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: now,
+        },
+      ],
+      balances: [],
+    })
+
+    const creditsAmountMarkdown = [
+      '### Quota',
+      '- **Workspace AI Credits**',
+      '  - Remaining: 500',
+    ].join('\n')
+    expect(parseAntigravityAcpUsage(creditsAmountMarkdown, now)?.usage).toEqual({
+      limits: [],
+      balances: [{ label: 'Workspace AI Credits', amount: 500, currency: 'credits' }],
+    })
+
+    const untimedPercentMarkdown = [
+      '### Quota',
+      '- **Gemini Teams Quota**',
+      '  - Shared Quota: 80%',
+    ].join('\n')
+    expect(parseAntigravityAcpUsage(untimedPercentMarkdown, now)?.usage).toEqual({
+      limits: [
+        {
+          window: 'gemini_teams_quota_usage',
+          label: 'Usage · Gemini Teams Quota',
+          usedPercent: 20,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: now,
+        },
+      ],
+      balances: [],
+    })
+
+    // agy ACP error messages under ### Quota remain filtered out so they are not treated as data.
+    for (const msg of [
+      'Account quota is unavailable.',
+      'No account quota summary is available for this account.',
+      'Unable to retrieve account quota: permission denied',
+    ]) {
+      const errParsed = parseAntigravityAcpUsage(
+        ['### Session', '- Context: 100 / 1,000 tokens (10%)', '', '### Quota', `- ${msg}`].join(
+          '\n',
+        ),
+        now,
+      )
+      expect(errParsed?.usage).toEqual({ limits: [], balances: [] })
+    }
   })
 })

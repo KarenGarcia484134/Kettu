@@ -106,6 +106,8 @@
     },
     "notFound": "This session no longer exists",
     "subSessionProject": "A sub-session belongs to the project of its parent",
+    "subSessionNested": "Only a top-level session can have sub-sessions",
+    "subSessionNotUser": "Only a user session can have sub-sessions",
     "worktreeNeedsRepo": "A worktree needs a project in a Git repository",
     "noWorktree": "This session has no worktree",
     "noWorktreeToRemove": "This session has no worktree to remove",
@@ -520,6 +522,10 @@
     "closeSessionsFirst": "Close the sessions that use {{agent}} first",
     "stillRunning": "{{agent}} did not stop and is still running; try again once it has exited",
     "noLogout": "{{agent}} does not support signing out",
+    "agyLocalLogoutFailed": "Could not remove {{agent}}'s local sign-in files ({{detail}}). Your local credentials may still be on disk; resolve the file error and try signing out again.",
+    "agyLocalLogoutFailedAfterRemote": "{{agent}} signed out remotely, but Kettu could not remove its local sign-in files ({{detail}}). Your local credentials may still be on disk; resolve the file error and try signing out again.",
+    "agyLocalLogoutFailedWithRemote": "{{agent}} failed to sign out ({{remoteError}}) and Kettu could not remove its local sign-in files ({{detail}}). Your local credentials may still be on disk; resolve the file error and try signing out again.",
+    "agyRemoteLogoutFailedAfterLocal": "Kettu removed {{agent}}'s local sign-in files, but the running process failed to sign out ({{remoteError}}).",
     "noClearCredentials": "{{agent}} does not support clearing local credentials from Kettu",
     "credentialsNotExpired": "{{agent}}'s credentials are not marked as expired",
     "agyIsolationTooOld": "Google Antigravity {{version}} is too old for isolated multi-account sign-in (requires agy {{minVersion}} or newer). Update agy to prevent cross-account token sharing.",
@@ -908,6 +914,11 @@
     "unknownTool": "Unknown tool content",
     "toolCall": "Tool call"
   },
+  "codebuddy": {
+    "model": {
+      "syncFailed": "Could not sync the selected model ({{model}}) with {{agent}} before sending ({{error}}). Try sending again."
+    }
+  },
   "antigravity": {
     "model": {
       "invalid": "Invalid model \"{{model}}\" for Google Antigravity: empty or unresolved placeholder model IDs cannot be used.",
@@ -1008,6 +1019,14 @@
         "name": "Full access",
         "description": "Never asks. Use it in a sandbox or a worktree"
       }
+    }
+  },
+  "trae": {
+    "auth": {
+      "personal": "Sign in with a TRAE account",
+      "personalDescription": "Runs `traecli login --personal` in a terminal",
+      "fromApp": "Use the TRAE app's sign-in",
+      "fromAppDescription": "Runs `traecli login --from-app` in a terminal, which takes the account the TRAE app is signed in with"
     }
   },
   "claude": {

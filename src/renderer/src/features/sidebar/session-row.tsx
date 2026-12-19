@@ -6,34 +6,51 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from 'react'
 import {
+  Archive01Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   MoreHorizontalIcon,
   PinIcon,
   PinOffIcon,
-  RoboticIcon,
 } from '@hugeicons/core-free-icons'
-import { AnimatePresence, motion, useIsPresent } from 'motion/react'
+import { AnimatePresence, motion, useIsPresent, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
-import { botSessionTitle } from '@shared/bots'
+import { botSessionTitle, isActiveBotRequest } from '@shared/bots'
+import { canArchiveSession } from '@shared/session-archive'
 import { subagentRunning } from '@shared/session-groups'
 import { sessionPinScope, supportsProjectPin } from '@shared/session-pin'
+import { shouldShowSessionRowTime } from '@shared/sidebar-activity-time'
 import { resolveParentRowExpansion } from '@shared/sidebar-collapsed'
+import {
+  INDENT_PAD,
+  NESTED_STEP,
+  nestedChildTreeLeft,
+  ROW_PAD,
+  sidebarRowLayout,
+  TREE_TICK_END,
+  usesInlineChildToggle,
+  type SidebarTreeBranch,
+} from '@shared/sidebar-tree'
 import { pinSession } from '@renderer/app/actions'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { DropdownMenu, DropdownMenuContent } from '@renderer/components/ui/dropdown-menu'
 import { HoverCard, HoverCardContent } from '@renderer/components/ui/hover-card'
+import { RingSpinner } from '@renderer/components/ui/spinner'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { SwarmSidebarMemberRows } from '@renderer/features/swarm/swarm-sidebar-rows'
 import { useSwarmSidebarMembers } from '@renderer/features/swarm/use-swarm-sidebar-members'
+import { findBotWorkRequest } from '@renderer/lib/bot-ui-state'
+import { compactAgo } from '@renderer/lib/format'
 import { isMac, isMod } from '@renderer/lib/platform'
+import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { awayHosts, isAway, sidebarHosts, useOtherHost } from '@renderer/stores/hosts'
 import { sessionDirectoryTag } from '@renderer/stores/project-repos'
@@ -53,15 +70,21 @@ import {
   type SessionNode,
 } from '@renderer/stores/sessions'
 import { useSessionDragSource } from '@renderer/features/split/session-drag-model'
-import { useSidebarRowSortState } from '@renderer/features/split/sidebar-reorder'
+import {
+  SIDEBAR_SORT_LAYOUT_TRANSITION,
+  SIDEBAR_SORT_LAYOUT_TRANSITION_INSTANT,
+  useSidebarRowSortState,
+} from '@renderer/features/split/sidebar-reorder'
 import { allPanes, paneWithSession } from '@renderer/features/split/layout'
 import { shownProjectBotIdsKey, parseShownProjectBotIds, useBotsStore } from '@renderer/stores/bots'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { openSession, useViewStore } from '@renderer/stores/view'
-import { useDraftedSelector } from '@renderer/features/session/composer/drafts'
+import { openNewSubSession, openSession, useViewStore } from '@renderer/stores/view'
+import { newSessionDraftId, useDraftedSelector } from '@renderer/features/session/composer/drafts'
 import { firstWaiting } from '@renderer/features/session/waiting-card'
 import { shownBotChatSessionId } from './activity-sessions'
+import { useArchivePending } from './archive-confirm-model'
+import { quickArchiveSession } from './archive-with-undo'
 import { RemoteHostPill } from './host-pill'
 import { resolveRemoteHostPill } from './host-pill-model'
 import { RenameHints } from './rename-hints'
@@ -86,18 +109,11 @@ import { useStepTitleParts } from '@renderer/features/tasks/use-step-title'
 import { PrBadge } from './pr-badge'
 import { SubagentBadge } from './subagent-badge'
 import { useIsSessionTabStop } from './tab-stop-store'
+import { TreeLine } from './tree-line'
 import { useHoverOutputsPrefetch } from './use-hover-prefetch'
 import { useRenaming } from './use-renaming'
 
-/**
- * A row's padding before its mark, as App Shell's chat rows: a session in a project's folder lines
- * up with the folder's name; a sub-session's row starts past its parent's tree line.
- */
-export const ROW_PAD = 6
-export const INDENT_PAD = 30
-export const NESTED_STEP = 22
-// Where TreeLine's tick ends past the row's base padding: it sits at base + 7 and is 9px wide.
-const TREE_TICK_END = 16
+export { INDENT_PAD, NESTED_STEP, ROW_PAD, TreeLine }
 
 // Window to swallow the synthesized click WebKit/mobile browsers emit after touch long-press opens
 // the row context menu.
@@ -121,6 +137,17 @@ const BADGE_WORKTREE = 1
 const BADGE_PR = 2
 const BADGE_SUBAGENT = 4
 
+// Isolated leaf component so the shared 30 s clock tick never re-renders the whole session row.
+export const SessionRowTime = memo(function SessionRowTime({ updatedAt }: { updatedAt: number }) {
+  useTranslation('common')
+  const now = useNow()
+  return (
+    <span data-session-row-time="" className="kettu-row-time">
+      {compactAgo(updatedAt, now)}
+    </span>
+  )
+})
+
 export const SessionRow = memo(function SessionRow({
   node,
   tabStopDisabled = false,
@@ -133,8 +160,10 @@ export const SessionRow = memo(function SessionRow({
   onOpen,
   indent = false,
   branch,
+  depth = 0,
   asBot = false,
   sortGroupKey,
+  pastLimit = false,
 }: {
   node: SessionNode
   /** Prevents this duplicate row (e.g. Needs you) from claiming the list's single Tab stop. */
@@ -156,11 +185,15 @@ export const SessionRow = memo(function SessionRow({
   /** In a project's folder, so the row lines up with the folder's name. */
   indent?: boolean
   /** A sub-session's place under its parent, which the tree line follows. */
-  branch?: 'middle' | 'last'
+  branch?: SidebarTreeBranch
+  /** Nesting depth (1 for direct sub-sessions, 2 for children under Started here or sub-sessions). */
+  depth?: number
   /** A Bot's session shows as the Bot's, its avatar and "Dev · title", in a list across Bots. */
   asBot?: boolean
   /** Sortable sidebar group key when this top-level row can be reordered by dragging. */
   sortGroupKey?: string
+  /** True when rendered past a collapsed group's 5-row limit (excluded from drag shifts). */
+  pastLimit?: boolean
 }) {
   const { t } = useTranslation('sidebar')
   const { summary, children } = node
@@ -303,7 +336,8 @@ export const SessionRow = memo(function SessionRow({
     },
     [dragRef],
   )
-  const sortState = useSidebarRowSortState(reorderGroup, summary.id)
+  const sortState = useSidebarRowSortState(reorderGroup, summary.id, drag.draggableId)
+  const reduceMotion = useReducedMotionConfig()
   if (sortState.dragging && cardOpen) setCardOpen(false)
   if (sortState.dragging && !cardOpen && cardMounted) setCardMounted(false)
 
@@ -466,8 +500,7 @@ export const SessionRow = memo(function SessionRow({
 
   const menuFinalFocus = () => (rename.menu.finalFocus() ? (buttonRef.current ?? true) : false)
   const ownHints = useRenameHints(rename.renaming)
-  const base = indent ? INDENT_PAD : ROW_PAD
-  const pad = branch ? base + NESTED_STEP : base
+  const { level, pad, treeBase, treeLeft } = sidebarRowLayout({ indent, branch, depth })
   const cache = useSessionCache(summary)
   const gone = useGoneLabel(cache)
   const expiring = cache?.state === 'ending' ? cache.cache : null
@@ -511,14 +544,12 @@ export const SessionRow = memo(function SessionRow({
             running: baseStatus.running || baseStatus.waiting > 0,
           }
         : baseStatus
-  const showBotBadge = !context && !asBot && summary.origin === 'bot_work'
-  const botOwner = useBotsStore((s) =>
-    summary.bot && (asBot || showBotBadge) ? s.byId[summary.bot.botId] : undefined,
+  // A Bot's work session that stands alone in a project, not under its Bot's folded row, leads with
+  // the Bot's avatar, as it does in Needs you; under that row the agent's mark does.
+  const soloBotWork = !context && !asBot && !branch && summary.origin === 'bot_work'
+  const owner = useBotsStore((s) =>
+    summary.bot && (asBot || soloBotWork) ? s.byId[summary.bot.botId] : undefined,
   )
-  const owner = asBot ? botOwner : undefined
-  const botBadgeLabel = showBotBadge
-    ? botOwner?.name?.trim() || summary.bot?.botName?.trim() || t('row.botBadgeFallback')
-    : null
   const regeneratingTitle = useSessionsStore((s) => Boolean(s.regeneratingTitles?.[summary.id]))
   const stepTitleParts = useStepTitleParts({
     density: 'flat',
@@ -555,7 +586,12 @@ export const SessionRow = memo(function SessionRow({
   const projectPinned = pinScope === 'project'
   const projectPinnable = supportsProjectPin(summary)
   const showProjectPinMark = Boolean(indent) && !context && !branch && projectPinned
-  const hasDraft = useDraftedSelector(
+  const subDraftKey = newSessionDraftId({ parentId: summary.id })
+  const hasSubDraft = useDraftedSelector(
+    (ids) => summary.archivedAt == null && ids.has(subDraftKey),
+    false,
+  )
+  const hasSessionDraft = useDraftedSelector(
     (ids) =>
       summary.archivedAt == null &&
       (ids.has(summary.id) ||
@@ -564,13 +600,33 @@ export const SessionRow = memo(function SessionRow({
           children.some((child) => child.summary.archivedAt == null && ids.has(child.summary.id)))),
     false,
   )
+  const hasDraft = hasSessionDraft || hasSubDraft
+  const showSidebarActivityTime = useSettingsStore((s) => s.settings.appearance.sidebarActivityTime)
+  const archivePending = useArchivePending(summary.id)
+  // The Archive tool shows where the menu's Archive acts: not on a Bot's running work, which it greys.
+  const botWorkActive = useBotsStore((s) =>
+    summary.origin === 'bot_work'
+      ? isActiveBotRequest(findBotWorkRequest(s.requestsById, summary))
+      : false,
+  )
+  const canQuickArchive = canArchiveSession(
+    botWorkActive ? { ...summary, activeBotRequest: true } : summary,
+  )
+  const hasIndicator = !away && hasSessionIndicator(status, expiring)
+  const showActivityTime = shouldShowSessionRowTime({
+    enabled: showSidebarActivityTime,
+    away,
+    hasIndicator: hasIndicator || archivePending,
+    updatedAt: summary.updatedAt,
+  })
   const hasEndContent =
     hasDraft ||
-    Boolean(botBadgeLabel) ||
     Boolean(dirTag) ||
     Boolean(remoteHostPill) ||
     showProjectPinMark ||
-    (!away && hasSessionIndicator(status, expiring))
+    archivePending ||
+    hasIndicator ||
+    showActivityTime
 
   // Mod-click and Shift-click pick rows for a menu that acts on all of them; a plain click opens
   // the session and lets go of the picked ones.
@@ -605,19 +661,21 @@ export const SessionRow = memo(function SessionRow({
     return false
   }
 
-  // 无项目文件夹缩进的顶层行（paddingLeft 仅 6px，如置顶分组与活动视图）左伸的折角箭头会被侧栏滚动盒裁切，
-  // 因此将子会话折叠入口改为标题右侧的轻折叠标（N ⌄ / N ›），保持左侧图标槽垂直对齐且不溢出左边界。
-  const inlineChildToggle = !indent && !branch && hasChildren
+  // 无项目文件夹缩进的顶层行（paddingLeft 仅 6px）左伸的折角箭头会被侧栏裁切，带树线的子会话行左伸的折角箭头会与
+  // 父级树线重叠；两者均改为标题右侧的「N ⌄」计数展开/收起开关，避免裁切与重叠。
+  const inlineChildToggle = usesInlineChildToggle({ indent, branch, hasChildren })
   const caret = hasChildren && !inlineChildToggle && (
     <span
       role="button"
       tabIndex={-1}
       aria-label={expanded ? t('row.collapse') : t('row.expand')}
+      onMouseDown={(event) => event.preventDefault()}
       onClick={(event) => {
         event.stopPropagation()
         setExpanded(!expanded)
       }}
-      className="-mr-1.5 -ml-4 grid size-3.5 shrink-0 place-items-center rounded-sm text-(--faint) hover:text-(--ink)"
+      onDoubleClick={(event) => event.stopPropagation()}
+      className="kettu-row-fold-toggle -mr-1.5 -ml-4 grid size-3.5 shrink-0 place-items-center rounded-sm text-(--faint) outline-none hover:text-(--ink)"
     >
       <Glyph icon={expanded ? ArrowDown01Icon : ArrowRight01Icon} size={12} />
     </span>
@@ -695,11 +753,13 @@ export const SessionRow = memo(function SessionRow({
           role="button"
           tabIndex={-1}
           aria-label={expanded ? t('row.collapse') : t('row.expand')}
+          onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
             event.stopPropagation()
             setExpanded(!expanded)
           }}
-          className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] font-normal text-(--faint) tabular-nums hover:bg-(--hover) hover:text-(--ink)"
+          onDoubleClick={(event) => event.stopPropagation()}
+          className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] font-normal text-(--faint) tabular-nums outline-none hover:bg-(--hover) hover:text-(--ink)"
         >
           <span>{nestedCount}</span>
           <Glyph icon={expanded ? ArrowDown01Icon : ArrowRight01Icon} size={11} />
@@ -728,19 +788,6 @@ export const SessionRow = memo(function SessionRow({
         />
       )}
       <RowEnd empty={!hasEndContent}>
-        {botBadgeLabel && (
-          <span
-            data-session-bot-tag=""
-            title={t('row.botWorkTooltip', { bot: botBadgeLabel })}
-            className={cn(
-              'kettu-bot-tag inline-flex h-4.25 max-w-20 shrink-0 items-center gap-0.75 rounded px-1.25 text-caption leading-none text-tertiary',
-              current ? 'bg-surface' : 'bg-subtle',
-            )}
-          >
-            <Glyph icon={RoboticIcon} size={10} className="shrink-0 opacity-75" />
-            <span className="truncate">{botBadgeLabel}</span>
-          </span>
-        )}
         {dirTag && (
           <span
             data-session-dir-tag=""
@@ -753,18 +800,40 @@ export const SessionRow = memo(function SessionRow({
             <span className="truncate">{dirTag.label}</span>
           </span>
         )}
-        {hasDraft && (
-          <span
-            data-session-draft-tag=""
-            title={t('row.draftTooltip')}
-            className={cn(
-              'kettu-draft-tag inline-flex h-4.25 shrink-0 items-center rounded px-1.25 text-caption leading-none text-tertiary',
-              current ? 'bg-surface' : 'bg-subtle',
-            )}
-          >
-            {t('row.draft')}
-          </span>
-        )}
+        {hasDraft &&
+          (hasSubDraft && !away ? (
+            <span
+              role="button"
+              tabIndex={-1}
+              data-session-draft-tag=""
+              data-sub-session-draft-cue=""
+              data-surface={current ? '' : undefined}
+              aria-label={`${t('row.newSubSession')} — ${t('row.draftTooltip')}`}
+              title={t('row.draftTooltip')}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                event.stopPropagation()
+                outputsPrefetch.cancel()
+                cancelCardTimers()
+                setCardOpen(false)
+                openNewSubSession(summary, summary.agentId)
+              }}
+              onDoubleClick={(event) => event.stopPropagation()}
+              className="kettu-draft-tag kettu-draft-tag--interactive"
+            >
+              {t('row.draft')}
+            </span>
+          ) : (
+            <span
+              data-session-draft-tag=""
+              data-sub-session-draft-cue={hasSubDraft ? '' : undefined}
+              data-surface={current ? '' : undefined}
+              title={t('row.draftTooltip')}
+              className="kettu-draft-tag"
+            >
+              {t('row.draft')}
+            </span>
+          ))}
         {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
         {showProjectPinMark && (
           <span
@@ -777,7 +846,30 @@ export const SessionRow = memo(function SessionRow({
             <Glyph icon={PinIcon} size={11.5} />
           </span>
         )}
-        {!away && <SessionIndicator status={status} expiring={expiring} collapseEmpty />}
+        {archivePending ? (
+          <span
+            data-archive-pending=""
+            className="ml-auto grid size-4 shrink-0 place-items-center"
+            title={t('row.archive')}
+          >
+            <RingSpinner />
+          </span>
+        ) : hasIndicator ? (
+          <SessionIndicator
+            status={status}
+            expiring={expiring}
+            label={
+              status.running && node.summary.phase === 'waiting_model'
+                ? node.summary.modelWait?.attempt !== undefined
+                  ? t('indicator.retryingModel', { attempt: node.summary.modelWait.attempt })
+                  : t('indicator.waitingModel')
+                : undefined
+            }
+            collapseEmpty
+          />
+        ) : showActivityTime ? (
+          <SessionRowTime updatedAt={summary.updatedAt} />
+        ) : null}
       </RowEnd>
     </RowBody>
   )
@@ -988,6 +1080,10 @@ export const SessionRow = memo(function SessionRow({
       : t('row.pin')
   const isPresent = useIsPresent()
   const returning = isReturning(summary.id)
+  const layoutActive =
+    Boolean(reorderGroup) &&
+    (sortState.groupSorting || sortState.groupSettling) &&
+    !sortState.settlingSelf
   const deferPaint =
     !branch &&
     !expanded &&
@@ -1000,9 +1096,12 @@ export const SessionRow = memo(function SessionRow({
     !cardMounted &&
     !badgeOpen &&
     !deleting &&
+    !archivePending &&
     !rename.renaming &&
     !sortState.dragging &&
-    sortState.drop === null &&
+    !sortState.slotHidden &&
+    !sortState.groupSorting &&
+    !sortState.groupSettling &&
     !dragActive &&
     !current &&
     !tabStop &&
@@ -1013,7 +1112,7 @@ export const SessionRow = memo(function SessionRow({
   return (
     <motion.li
       className={cn(
-        'flex shrink-0 flex-col',
+        'relative flex shrink-0 flex-col',
         reorderGroup && 'kettu-sort-row',
         deferPaint && [
           '[content-visibility:auto] focus-within:[content-visibility:visible] hover:[content-visibility:visible]',
@@ -1024,9 +1123,23 @@ export const SessionRow = memo(function SessionRow({
       )}
       data-sort-row-id={reorderGroup ? summary.id : undefined}
       data-sort-section={reorderGroup && projectPinned ? 'project-pinned' : undefined}
-      data-indent={reorderGroup && indent ? '' : undefined}
-      data-dragging={sortState.dragging ? '' : undefined}
-      data-drop={sortState.drop ?? undefined}
+      data-sort-past-limit={reorderGroup && pastLimit ? '' : undefined}
+      data-sort-active={sortState.groupSorting ? '' : undefined}
+      data-sort-slot={sortState.slotHidden ? '' : undefined}
+      data-shift={sortState.shift !== 0 ? (sortState.shift < 0 ? 'up' : 'down') : undefined}
+      style={
+        sortState.shift !== 0
+          ? ({ '--kettu-sort-shift': `${sortState.shift}px` } as CSSProperties)
+          : undefined
+      }
+      layout={layoutActive ? 'position' : false}
+      transition={
+        layoutActive
+          ? reduceMotion
+            ? SIDEBAR_SORT_LAYOUT_TRANSITION_INSTANT
+            : SIDEBAR_SORT_LAYOUT_TRANSITION
+          : undefined
+      }
       variants={variants}
       initial={returning ? 'hidden' : false}
       animate="shown"
@@ -1037,23 +1150,22 @@ export const SessionRow = memo(function SessionRow({
         className="ui-as-chat-row"
         data-indent={indent || undefined}
         data-menu={menuOpen || moreOpen || undefined}
-        data-has-tools={!rename.renaming ? (canPin ? '2' : '1') : undefined}
+        data-has-tools={!rename.renaming ? 1 + Number(canQuickArchive) + Number(canPin) : undefined}
         data-has-badges={hasBadges || inlineChildToggle ? '' : undefined}
         data-badge-open={badgeOpen ? '' : undefined}
       >
-        {branch && <TreeLine last={branch === 'last'} left={base + 7} />}
         {rename.renaming ? (
           <>
             {/* A field cannot sit inside the row's button, so the row is a plain box while renaming. */}
             <div
               className="ui-as-chat-row__rename flex items-center gap-2"
               style={
-                branch
+                treeBase !== null
                   ? {
                       // A sub-session's field starts where its tree line's tick ends, so the
                       // line and the parent's indent stay uncovered; the title does not move.
-                      marginLeft: base + TREE_TICK_END,
-                      width: `calc(100% - ${base + TREE_TICK_END}px)`,
+                      marginLeft: treeBase + TREE_TICK_END,
+                      width: `calc(100% - ${treeBase + TREE_TICK_END}px)`,
                       paddingLeft: NESTED_STEP - TREE_TICK_END - 1,
                     }
                   : { paddingLeft: pad - 1 }
@@ -1132,7 +1244,7 @@ export const SessionRow = memo(function SessionRow({
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            {/* App Shell's row tools: the More menu and the pin, shown on hover. */}
+            {/* App Shell's row tools: the More menu, Archive and the pin, shown on hover. */}
             <span className="ui-as-chat-row__tools">
               <button
                 ref={moreButtonRef}
@@ -1158,7 +1270,11 @@ export const SessionRow = memo(function SessionRow({
                   setMoreOpen(true)
                 }}
               >
-                <Glyph icon={MoreHorizontalIcon} size={15} />
+                {archivePending && !canQuickArchive ? (
+                  <RingSpinner aria-hidden />
+                ) : (
+                  <Glyph icon={MoreHorizontalIcon} size={15} />
+                )}
               </button>
               {moreMounted && (
                 <DropdownMenu
@@ -1181,6 +1297,28 @@ export const SessionRow = memo(function SessionRow({
                     {menuItems}
                   </DropdownMenuContent>
                 </DropdownMenu>
+              )}
+              {canQuickArchive && (
+                <button
+                  type="button"
+                  // One stop per row for the keyboard: archiving is also in the More menu.
+                  tabIndex={-1}
+                  aria-label={t('row.archive')}
+                  title={t('row.archive')}
+                  onClick={() => {
+                    outputsPrefetch.cancel()
+                    cancelCardTimers()
+                    setCardOpen(false)
+                    quickArchiveSession(summary)
+                  }}
+                  className="ui-as-chat-row__tool ui-as-chat-row__archive"
+                >
+                  {archivePending ? (
+                    <RingSpinner aria-hidden />
+                  ) : (
+                    <Glyph icon={Archive01Icon} size={14} />
+                  )}
+                </button>
               )}
               {canPin && (
                 <button
@@ -1215,6 +1353,8 @@ export const SessionRow = memo(function SessionRow({
               swarmId={swarmSnapshot?.swarmId ?? summary.id}
               members={swarmMembers}
               pad={pad + NESTED_STEP}
+              treeLeft={nestedChildTreeLeft(pad)}
+              hasFollowingSiblings={children.length > 0}
               onOpen={onOpen}
             />
           )}
@@ -1227,12 +1367,14 @@ export const SessionRow = memo(function SessionRow({
                 tabStopInRunning={tabStopInRunning}
                 onOpen={onOpen}
                 indent={indent}
+                depth={level + 1}
                 branch={i === children.length - 1 ? 'last' : 'middle'}
               />
             ))}
           </AnimatePresence>
         </ul>
       )}
+      {treeLeft !== null && <TreeLine last={branch === 'last'} left={treeLeft} />}
       <DeleteSessionDialog
         sessionId={summary.id}
         title={title}
@@ -1243,23 +1385,3 @@ export const SessionRow = memo(function SessionRow({
     </motion.li>
   )
 })
-
-/**
- * The line from a parent down along its sub-sessions, with a tick to each; on the last it turns
- * with a short curve and stops.
- */
-export function TreeLine({ last, left }: { last: boolean; left: number }) {
-  return (
-    <span
-      aria-hidden
-      data-last={last ? '' : undefined}
-      style={{ left }}
-      className={cn(
-        'kettu-tree-line pointer-events-none absolute w-[9px] border-l border-(--line-strong)',
-        last
-          ? 'rounded-bl-[4px] border-b'
-          : 'before:absolute before:-left-px before:w-[9px] before:border-t before:border-(--line-strong)',
-      )}
-    />
-  )
-}

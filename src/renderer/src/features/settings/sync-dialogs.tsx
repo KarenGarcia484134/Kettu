@@ -33,6 +33,8 @@ import {
 } from '@renderer/components/ui/alert-dialog'
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Dialog } from '@renderer/components/ui/dialog'
+import { toast } from '@renderer/components/ui/toast'
+import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import {
   buildGateSubmitInput,
@@ -41,11 +43,13 @@ import {
   formatKeyFingerprint,
   isHighRiskPermission,
   resolveKeyDialogMode,
+  resolveSyncHandoffDialogView,
   splitRecoverySegments,
   toggleGateSelection,
   useConfigSyncStore,
   useSyncDialogStore,
   type KeyDialogMode,
+  type SyncHandoffDialogRole,
 } from '@renderer/stores/config-sync'
 import { formatStorageBytes } from '@renderer/stores/remote-data-services'
 import { CONFIRM, ControlError, Pill, SetButton } from './controls'
@@ -124,8 +128,12 @@ function SyncGateDialogBody({
   const submit = async (action: 'approve' | 'reject') => {
     const input = buildGateSubmitInput(items, selected, action)
     if (input.approveIds.length === 0 && input.rejectIds.length === 0) return
-    await resolveGateItems(input)
-    if (useConfigSyncStore.getState().state?.pendingApprovals.length === 0) onClose()
+    try {
+      await resolveGateItems(input)
+      if (useConfigSyncStore.getState().state?.pendingApprovals.length === 0) onClose()
+    } catch {
+      // Error is stored in actionError and displayed inside the dialog.
+    }
   }
 
   return (
@@ -263,9 +271,11 @@ function SyncGateDialog({ open, onClose }: { open: boolean; onClose: () => void 
 /** 3.2 S5 端到端加密同步主密钥弹窗内容（仅在打开时挂载以自动初始化表单与读取恢复码）。 */
 function SyncKeyDialogBody({
   initialMode,
+  initialHandoffRole,
   onClose,
 }: {
   initialMode: KeyDialogMode
+  initialHandoffRole?: SyncHandoffDialogRole
   onClose: () => void
 }) {
   const { t } = useTranslation('settings')
@@ -279,8 +289,12 @@ function SyncKeyDialogBody({
   const approveKeyHandoff = useConfigSyncStore((s) => s.approveKeyHandoff)
   const rejectKeyHandoff = useConfigSyncStore((s) => s.rejectKeyHandoff)
   const setActionError = useConfigSyncStore((s) => s.setActionError)
+  const openKey = useSyncDialogStore((s) => s.openKey)
 
   const [mode, setMode] = useState<KeyDialogMode>(() => resolveKeyDialogMode(state, initialMode))
+  const [handoffRole, setHandoffRole] = useState<SyncHandoffDialogRole | undefined>(
+    initialHandoffRole,
+  )
   const [restoreInput, setRestoreInput] = useState('')
   const [copied, setCopied] = useState(false)
 
@@ -303,21 +317,36 @@ function SyncKeyDialogBody({
   const fingerprint = formatKeyFingerprint(
     latestRecovery?.fingerprint ?? state?.keyFingerprint ?? null,
   )
-  const handoff = state?.handoff ?? null
+  const handoffView = resolveSyncHandoffDialogView(state, handoffRole)
+  const pendingIncoming = handoffView.pendingIncomingHandoff
+  const outgoingHandoff = handoffView.outgoingHandoff
   const onlinePeers = state?.onlinePeers ?? []
 
   const copyRecovery = async () => {
     if (!latestRecovery?.recoveryCode) return
-    await navigator.clipboard.writeText(latestRecovery.recoveryCode)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1800)
+    try {
+      await navigator.clipboard.writeText(latestRecovery.recoveryCode)
+      setActionError(null)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error))
+    }
   }
 
   const handleRestoreSubmit = async () => {
     const trimmed = restoreInput.trim()
     if (!trimmed) return
-    await restoreWithRecoveryCode(trimmed)
-    onClose()
+    const replacingExistingKey = keyInitialized
+    try {
+      await restoreWithRecoveryCode(trimmed)
+      if (replacingExistingKey) {
+        toast(t('sync.dialogs.key.replaceSuccessToast'), undefined, { tone: 'success' })
+      }
+      onClose()
+    } catch {
+      // Error is stored in actionError and displayed inside the dialog.
+    }
   }
 
   return (
@@ -326,7 +355,7 @@ function SyncKeyDialogBody({
         {t('sync.dialogs.key.description')}
       </SettingsDialogHeader>
       <SettingsDialogBody>
-        {/* 模式一：查看 256-bit 恢复码（已初始化主密钥时显示） */}
+        {/* Mode 1: view 256-bit recovery code (only when a master key is initialized). */}
         {mode === 'recovery' && keyInitialized && (
           <div className="ks-key-box">
             <div className="ks-key-head">
@@ -356,24 +385,67 @@ function SyncKeyDialogBody({
               <Icon icon={Alert02Icon} size={15} />
               <span>{t('sync.dialogs.key.zeroKnowledgeWarn')}</span>
             </div>
+            {!isWeb && (
+              <div className="ks-handoff-actions">
+                <SetButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setActionError(null)
+                    setRestoreInput('')
+                    setMode('restore')
+                  }}
+                >
+                  {t('sync.dialogs.key.replaceWithRecoveryCode')}
+                </SetButton>
+              </div>
+            )}
           </div>
         )}
 
-        {/* 模式二：手动输入恢复码解锁恢复 */}
+        {/* Mode 2: enter a 256-bit recovery code to restore or replace the local master key. */}
         {mode === 'restore' && (
           <div className="ks-key-box">
             <div className="ks-key-head">
-              <span className="ks-key-head__label">{t('sync.dialogs.key.restoreLabel')}</span>
+              <span className="ks-key-head__label">
+                {keyInitialized
+                  ? t('sync.dialogs.key.replaceLabel')
+                  : t('sync.dialogs.key.restoreLabel')}
+              </span>
             </div>
+            {keyInitialized && (
+              <div className="ks-key-warn">
+                <Icon icon={Alert02Icon} size={15} />
+                <span>{t('sync.dialogs.key.replaceWarn')}</span>
+              </div>
+            )}
             <textarea
               className="ks-key-input"
               value={restoreInput}
               placeholder={t('sync.dialogs.key.restorePlaceholder')}
-              aria-label={t('sync.dialogs.key.restoreLabel')}
+              aria-label={
+                keyInitialized
+                  ? t('sync.dialogs.key.replaceLabel')
+                  : t('sync.dialogs.key.restoreLabel')
+              }
               spellCheck={false}
               onChange={(e) => setRestoreInput(e.target.value)}
             />
             <div className="ks-handoff-actions">
+              {keyInitialized && (
+                <SetButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy === 'restore-code'}
+                  onClick={() => {
+                    setActionError(null)
+                    setRestoreInput('')
+                    setMode('recovery')
+                  }}
+                >
+                  {t('sync.dialogs.key.backToRecovery')}
+                </SetButton>
+              )}
               <SetButton
                 variant="primary"
                 size="sm"
@@ -381,22 +453,24 @@ function SyncKeyDialogBody({
                 disabled={restoreInput.trim().length < 16}
                 onClick={() => void handleRestoreSubmit()}
               >
-                {t('sync.dialogs.key.restoreSubmit')}
+                {keyInitialized
+                  ? t('sync.dialogs.key.replaceSubmit')
+                  : t('sync.dialogs.key.restoreSubmit')}
               </SetButton>
             </div>
           </div>
         )}
 
-        {/* 入站 Noise 6 位安全码转交请求确认卡片 */}
-        {handoff && handoff.direction === 'incoming' && handoff.status === 'pending' && (
+        {/* Incoming Noise 6-digit SAS confirmation card. */}
+        {pendingIncoming && (
           <div className="ks-handoff-box">
             <div className="ks-handoff-top">
               <div>
                 <div className="ks-handoff-title">{t('sync.dialogs.key.incomingTitle')}</div>
                 <div className="ks-handoff-sub">
                   {t('sync.dialogs.key.incomingSubtitle', {
-                    device: handoff.peerDeviceName,
-                    via: handoff.viaLabel,
+                    device: pendingIncoming.peerDeviceName,
+                    via: pendingIncoming.viaLabel,
                   })}
                 </div>
               </div>
@@ -405,7 +479,7 @@ function SyncKeyDialogBody({
             <div className="ks-handoff-sas-row">
               <span className="ks-handoff-sas-hint">{t('sync.dialogs.key.sasHintIncoming')}</span>
               <span className="ks-sas-code" data-selectable="">
-                {handoff.sasCode}
+                {pendingIncoming.sasCode}
               </span>
             </div>
             <div className="ks-handoff-actions">
@@ -413,7 +487,7 @@ function SyncKeyDialogBody({
                 variant="ghost"
                 size="sm"
                 loading={busy === 'reject-handoff'}
-                onClick={() => void rejectKeyHandoff(handoff.requestId)}
+                onClick={() => void rejectKeyHandoff(pendingIncoming.requestId).catch(() => {})}
               >
                 {t('sync.dialogs.key.rejectHandoff')}
               </SetButton>
@@ -421,7 +495,7 @@ function SyncKeyDialogBody({
                 variant="primary"
                 size="sm"
                 loading={busy === 'approve-handoff'}
-                onClick={() => void approveKeyHandoff(handoff.requestId)}
+                onClick={() => void approveKeyHandoff(pendingIncoming.requestId).catch(() => {})}
               >
                 {t('sync.dialogs.key.approveHandoff')}
               </SetButton>
@@ -429,43 +503,45 @@ function SyncKeyDialogBody({
           </div>
         )}
 
-        {/* 模式三：在线设备 Noise 转交发起或等待新设备连接 */}
+        {/* Mode 3: online paired-device Noise handoff (source send or target receive). */}
         {mode === 'handoff' && (
           <div className="ks-handoff-box">
             <div className="ks-handoff-top">
               <div>
                 <div className="ks-handoff-title">
-                  {keyInitialized
+                  {handoffView.role === 'send'
                     ? t('sync.dialogs.key.handoffToNewTitle')
                     : t('sync.dialogs.key.handoffFromPeerTitle')}
                 </div>
                 <div className="ks-handoff-sub">
-                  {keyInitialized
+                  {handoffView.role === 'send'
                     ? t('sync.dialogs.key.handoffToNewDesc')
                     : t('sync.dialogs.key.handoffFromPeerDesc')}
                 </div>
               </div>
-              {handoff?.direction === 'outgoing' && handoff.status === 'pending' && (
+              {outgoingHandoff?.status === 'pending' && (
                 <Pill className="ks-badge-warn">{t('sync.dialogs.key.waitingConfirm')}</Pill>
               )}
             </div>
 
-            {handoff && handoff.direction === 'outgoing' && (
+            {outgoingHandoff && (
               <div className="ks-handoff-sas-row">
                 <span className="ks-handoff-sas-hint">
-                  {handoff.status === 'pending'
-                    ? t('sync.dialogs.key.sasHintOutgoing', { device: handoff.peerDeviceName })
-                    : handoff.status === 'completed'
+                  {outgoingHandoff.status === 'pending'
+                    ? t('sync.dialogs.key.sasHintOutgoing', {
+                        device: outgoingHandoff.peerDeviceName,
+                      })
+                    : outgoingHandoff.status === 'completed'
                       ? t('sync.dialogs.key.handoffDone')
-                      : (handoff.error ?? t('sync.dialogs.key.handoffFailed'))}
+                      : (outgoingHandoff.error ?? t('sync.dialogs.key.handoffFailed'))}
                 </span>
                 <span className="ks-sas-code" data-selectable="">
-                  {handoff.sasCode}
+                  {outgoingHandoff.sasCode}
                 </span>
               </div>
             )}
 
-            {!keyInitialized &&
+            {handoffView.showPeerList &&
               (onlinePeers.length === 0 ? (
                 <div className="ks-empty-note">{t('sync.dialogs.key.noOnlinePeers')}</div>
               ) : (
@@ -480,7 +556,7 @@ function SyncKeyDialogBody({
                         variant="secondary"
                         size="sm"
                         loading={busy === 'request-handoff'}
-                        onClick={() => void requestKeyHandoff(peer.hostId)}
+                        onClick={() => void requestKeyHandoff(peer.hostId).catch(() => {})}
                       >
                         {t('sync.dialogs.key.requestFromPeer')}
                       </SetButton>
@@ -489,7 +565,7 @@ function SyncKeyDialogBody({
                 </div>
               ))}
 
-            {keyInitialized && !handoff && (
+            {handoffView.showWaitingNewDeviceHint && (
               <div className="ks-empty-note">{t('sync.dialogs.key.waitingNewDeviceHint')}</div>
             )}
           </div>
@@ -507,7 +583,16 @@ function SyncKeyDialogBody({
             <SetButton
               variant="ghost"
               size="sm"
-              onClick={() => setMode(mode === 'restore' ? 'handoff' : 'restore')}
+              onClick={() => {
+                if (mode === 'restore') {
+                  openKey('handoff', 'receive')
+                  setHandoffRole('receive')
+                  setMode('handoff')
+                } else {
+                  openKey('restore')
+                  setMode('restore')
+                }
+              }}
             >
               {mode === 'restore'
                 ? t('sync.dialogs.key.switchToHandoff')
@@ -528,10 +613,12 @@ function SyncKeyDialogBody({
 function SyncKeyDialog({
   open,
   initialMode,
+  initialHandoffRole,
   onClose,
 }: {
   open: boolean
   initialMode: KeyDialogMode
+  initialHandoffRole?: SyncHandoffDialogRole
   onClose: () => void
 }) {
   return (
@@ -541,7 +628,13 @@ function SyncKeyDialog({
       open={open}
       onOpenChange={(next) => !next && onClose()}
     >
-      {open && <SyncKeyDialogBody initialMode={initialMode} onClose={onClose} />}
+      {open && (
+        <SyncKeyDialogBody
+          initialMode={initialMode}
+          initialHandoffRole={initialHandoffRole}
+          onClose={onClose}
+        />
+      )}
     </Dialog>
   )
 }
@@ -562,7 +655,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
   const maxSnapshots = state?.maxSnapshots ?? 10
 
   const handleResolve = (id: string, strategy: ConfigSyncConflictStrategy) => {
-    void resolveConflict(id, strategy)
+    void resolveConflict(id, strategy).catch(() => {})
   }
 
   return (
@@ -732,7 +825,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                 if (!confirmSnapshot) return
                 const targetId = confirmSnapshot.id
                 setConfirmSnapshot(null)
-                void restoreSnapshot(targetId)
+                void restoreSnapshot(targetId).catch(() => {})
               }}
             >
               {t('sync.dialogs.conflict.confirmRestoreAction')}
@@ -749,21 +842,39 @@ function SyncResetVaultDialog({ open, onClose }: { open: boolean; onClose: () =>
   const { t } = useTranslation('settings')
   const resetCloudVault = useConfigSyncStore((s) => s.resetCloudVault)
   const busy = useConfigSyncStore((s) => s.busy)
+  const actionError = useConfigSyncStore((s) => s.actionError)
+  const resetting = busy === 'reset-vault'
+
+  const handleConfirm = async () => {
+    try {
+      await resetCloudVault()
+      onClose()
+    } catch {
+      // Error is stored in actionError and displayed inside the dialog.
+    }
+  }
 
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !next && onClose()}>
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !resetting) onClose()
+      }}
+    >
       <AlertDialogContent className={CONFIRM}>
         <AlertDialogHeader>
           <AlertDialogTitle>{t('sync.danger.confirmTitle')}</AlertDialogTitle>
           <AlertDialogDescription>{t('sync.danger.confirmDescription')}</AlertDialogDescription>
         </AlertDialogHeader>
+        <ControlError error={actionError} wrap />
         <AlertDialogFooter>
-          <AlertDialogCancel>{t('sync.dialogs.cancel')}</AlertDialogCancel>
+          <AlertDialogCancel disabled={resetting}>{t('sync.dialogs.cancel')}</AlertDialogCancel>
           <AlertDialogAction
             variant="destructive"
-            disabled={busy === 'reset-vault'}
-            onClick={() => {
-              void resetCloudVault().finally(() => onClose())
+            disabled={resetting}
+            onClick={(event) => {
+              event.preventDefault()
+              void handleConfirm()
             }}
           >
             {t('sync.danger.confirmAction')}
@@ -785,6 +896,7 @@ export function SyncDialogsHost() {
       <SyncKeyDialog
         open={dialog?.kind === 'key'}
         initialMode={dialog?.kind === 'key' ? dialog.mode : 'recovery'}
+        initialHandoffRole={dialog?.kind === 'key' ? dialog.handoffRole : undefined}
         onClose={close}
       />
       <SyncConflictSnapshotDialog open={dialog?.kind === 'conflict'} onClose={close} />

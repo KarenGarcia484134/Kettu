@@ -6,7 +6,9 @@ import { Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { FLEET_UPDATE_ROW } from '@shared/fleet-harness-updates'
 import {
-  FLEET_RESTART_INCOMPLETE_ERROR,
+  canAnswerUpdateConfirmation,
+  containerManualUpdateCommand,
+  isManualDaemonSkipReason,
   needsRemoteUpdateCheck,
   type FleetNodeSnapshot,
 } from '@shared/fleet-updates'
@@ -33,6 +35,7 @@ import {
 } from '@renderer/stores/fleet-updates'
 import { useHostsStore } from '@renderer/stores/hosts'
 import { FleetTaskDialog, type ActiveFleetDialog } from './fleet-update-card'
+import { fleetErrorCause } from './fleet-view-model'
 
 const MINUTE = 60_000
 
@@ -49,7 +52,9 @@ export function PairedHostKettuRow({
   standalone?: boolean
 }) {
   const { t } = useTranslation(['updates', 'settings', 'common'])
+  const { t: tUpdates } = useTranslation('updates')
   const summary = useFleetSummary()
+  const selfDeviceId = useHostsStore((s) => s.status?.self.deviceId ?? null)
   const hostInfo = useFleetUpdatesStore((s) => s.hostInfos[host.id] ?? null)
   const remoteStatus = useFleetUpdatesStore((s) => s.remoteStatuses[host.id] ?? null)
   const pendingActions = useFleetUpdatesStore((s) => s.pendingActions)
@@ -81,15 +86,19 @@ export function PairedHostKettuRow({
   const isDownloading = phase === 'downloading'
   const isWaitingIdle = phase === 'waiting_idle'
   const isRestarting = phase === 'restarting'
-  const isOldDaemon = skipReason === 'old_daemon'
+  const isManualDaemon = isManualDaemonSkipReason(skipReason)
   const isForeground = phase === 'failed' && node?.error === 'update_foreground'
-  const inlineCommand = isOldDaemon || isForeground ? (node?.manualCommand ?? 'kettu update') : null
+  const inlineCommand =
+    isManualDaemon || isForeground
+      ? (node?.manualCommand ??
+        (skipReason === 'container' ? containerManualUpdateCommand(targetVersion) : 'kettu update'))
+      : null
   const canCheckRemote =
     online &&
     !isDownloading &&
     !isRestarting &&
     !isWaitingIdle &&
-    !isOldDaemon &&
+    !isManualDaemon &&
     skipReason !== 'development' &&
     skipReason !== 'package_manager'
 
@@ -135,21 +144,19 @@ export function PairedHostKettuRow({
   } else if (phase === 'ready') {
     description = t('fleet.nodeReady', { version: targetVersion ?? '' })
   } else if (phase === 'awaiting_confirmation') {
-    description = node?.unsavedFiles
-      ? t('fleet.taskUnsavedSub')
-      : node?.backgroundTerminals
-        ? node.systemdCgroupKill
-          ? t('fleet.taskBackgroundCgroupSub')
-          : t('fleet.taskBackgroundSub')
-        : t('fleet.taskBusySub')
+    description = node?.error
+      ? fleetErrorCause(node.error, tUpdates)
+      : node?.unsavedFiles
+        ? t('fleet.taskUnsavedSub')
+        : node?.backgroundTerminals
+          ? node.systemdCgroupKill
+            ? t('fleet.taskBackgroundCgroupSub')
+            : t('fleet.taskBackgroundSub')
+          : t('fleet.taskBusySub')
   } else if (phase === 'awaiting_host') {
     description = t('fleet.taskAuthGeneric', { host: hostName })
   } else if (phase === 'failed') {
-    const cause = isForeground
-      ? t('fleet.failedCauseForeground')
-      : node?.error === FLEET_RESTART_INCOMPLETE_ERROR
-        ? t('fleet.failedCauseRestartIncomplete')
-        : node?.error || t('fleet.failedCauseGeneric')
+    const cause = fleetErrorCause(node?.error, tUpdates)
     description = currentVersion ? `${currentVersion} · ${cause}` : cause
   } else if (phase === 'available' && targetVersion) {
     description = t('fleet.remoteOlderLine', {
@@ -160,7 +167,15 @@ export function PairedHostKettuRow({
     description = node?.updatedFrom
       ? t('fleet.nodeUpdatedFrom', { from: node.updatedFrom, to: currentVersion })
       : t('fleet.nodeUpdated', { version: currentVersion })
-  } else if (isOldDaemon) {
+  } else if (skipReason === 'container') {
+    description = targetVersion
+      ? `${currentVersion} → ${targetVersion} · ${t('fleet.nodeContainer')}`
+      : `${currentVersion} · ${t('fleet.nodeContainer')}`
+  } else if (skipReason === 'foreground') {
+    description = targetVersion
+      ? `${currentVersion} → ${targetVersion} · ${t('fleet.nodeForeground')}`
+      : `${currentVersion} · ${t('fleet.nodeForeground')}`
+  } else if (skipReason === 'old_daemon') {
     description = targetVersion
       ? `${currentVersion} → ${targetVersion} · ${t('fleet.nodeOldDaemon')}`
       : `${currentVersion} · ${t('fleet.nodeOldDaemon')}`
@@ -185,12 +200,12 @@ export function PairedHostKettuRow({
   }
 
   const tone =
-    phase === 'failed'
+    phase === 'failed' || (phase === 'awaiting_confirmation' && Boolean(node?.error))
       ? 'bad'
       : phase === 'awaiting_confirmation' ||
           phase === 'awaiting_host' ||
           (isRestarting && node?.restartTimedOut) ||
-          isOldDaemon ||
+          isManualDaemon ||
           skipReason === 'link_only'
         ? 'warn'
         : phase === 'ready'
@@ -287,16 +302,28 @@ export function PairedHostKettuRow({
                 ) : (
                   <TurnDots phase="working" className="size-3" />
                 ))}
-              {online && phase === 'awaiting_confirmation' && node && (
-                <SetButton
-                  variant="primary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => setDialog({ kind: 'confirm', node })}
-                >
-                  {t('fleet.resolve')}
-                </SetButton>
-              )}
+              {online &&
+                phase === 'awaiting_confirmation' &&
+                node &&
+                (canAnswerUpdateConfirmation(node.confirmation, selfDeviceId) ? (
+                  <SetButton
+                    variant="primary"
+                    size="sm"
+                    loading={busy}
+                    onClick={() => setDialog({ kind: 'confirm', node })}
+                  >
+                    {t('fleet.resolve')}
+                  </SetButton>
+                ) : (
+                  <SetButton
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void syncRemoteHostUpdates(host.id)}
+                  >
+                    {t('fleet.checkStatus')}
+                  </SetButton>
+                ))}
               {online && phase === 'awaiting_host' && (
                 <SetButton
                   variant="secondary"
@@ -328,7 +355,7 @@ export function PairedHostKettuRow({
                     {t('harness.retry')}
                   </SetButton>
                 ))}
-              {online && isOldDaemon && inlineCommand && (
+              {online && isManualDaemon && inlineCommand && (
                 <SetButton
                   variant="secondary"
                   size="sm"

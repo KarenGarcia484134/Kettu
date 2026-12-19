@@ -13,7 +13,14 @@ export interface PlanAccountPlace {
 /** Fields inspected when grouping configured agents by subscription account. */
 export type PlanAccountAgent = Pick<
   AgentStatus,
-  'id' | 'name' | 'harnessId' | 'account' | 'disabled' | 'registered' | 'providers'
+  | 'id'
+  | 'name'
+  | 'harnessId'
+  | 'account'
+  | 'disabled'
+  | 'registered'
+  | 'providers'
+  | 'officialDisabled'
 >
 
 /** One host's configured agents, null being this computer. */
@@ -59,15 +66,17 @@ function hasOpenCodeProviderCard(agent: Pick<AgentStatus, 'harnessId' | 'provide
 
 /**
  * What tells one subscription account on any computer: the harness, lowercased email, trimmed
- * plan label and trimmed tier. Null when the agent signs in some other way or reports no email,
- * so its account cannot be merged.
+ * plan label and (except for Antigravity, where plan labels already distinguish subscriptions and
+ * `tier` is optional multiplier metadata) trimmed tier. Null when the agent signs in some other
+ * way or reports no email, so its account cannot be merged.
  */
 export function planAccountKey(agent: Pick<AgentStatus, 'harnessId' | 'account'>): string | null {
   const account = agent.account
   if (account?.kind !== 'account') return null
   const email = account.email?.trim().toLowerCase()
   if (!email) return null
-  return [agent.harnessId, email, account.label.trim(), account.tier?.trim() ?? ''].join('\n')
+  const tier = agent.harnessId === 'antigravity' ? '' : (account.tier?.trim() ?? '')
+  return [agent.harnessId, email, account.label.trim(), tier].join('\n')
 }
 
 /**
@@ -82,7 +91,7 @@ export function collectAccountPlaces(
   const seen = new Map<string, Set<string>>()
   for (const { hostId, agents } of hosts) {
     for (const agent of agents) {
-      if (agent.disabled || agent.registered === false) continue
+      if (agent.disabled || agent.registered === false || agent.officialDisabled === true) continue
       if (hasOpenCodeProviderCard(agent)) continue
       const key = planAccountKey(agent)
       if (key === null) continue
@@ -177,6 +186,7 @@ export type PlanLimitReadAgent = Pick<
   | 'state'
   | 'disabled'
   | 'registered'
+  | 'officialDisabled'
   | 'account'
   | 'limits'
   | 'balances'
@@ -236,6 +246,7 @@ export function selectPlanLimitReads(input: {
   for (const { hostId, agents } of input.shownHosts) {
     const usedHere = input.used[hostId ?? ''] ?? []
     for (const agent of agents) {
+      if (agent.officialDisabled === true) continue
       if (
         agent.harnessId === 'opencode' &&
         agent.registered !== false &&

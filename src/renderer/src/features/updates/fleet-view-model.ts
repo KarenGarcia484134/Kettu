@@ -13,8 +13,13 @@ import {
   type FleetHarnessRoute,
 } from '@shared/fleet-harness-updates'
 import {
+  canAnswerUpdateConfirmation,
   compareFleetVersions,
+  containerManualUpdateCommand,
+  FLEET_CONFIRM_NOT_APPLIED_ERROR,
+  FLEET_CONFIRM_TIMEOUT_ERROR,
   FLEET_RESTART_INCOMPLETE_ERROR,
+  isActionableManualSkipReason,
   type FleetNodeSnapshot,
 } from '@shared/fleet-updates'
 import type { AgentId, HarnessId } from '@shared/thread'
@@ -47,7 +52,7 @@ export type FleetTaskAction =
   | {
       kind: 'manual-command-dialog'
       node: FleetNodeSnapshot
-      variant: 'old_daemon' | 'foreground'
+      variant: 'old_daemon' | 'foreground' | 'container'
     }
   | { kind: 'download-self' }
   | { kind: 'link-only-dialog'; node: FleetNodeSnapshot }
@@ -114,6 +119,16 @@ function cleanCause(text: string | null | undefined): string {
   return (text ?? '').trim().replace(/[\u3002.]+$/, '')
 }
 
+/** Resolves a machine-readable or raw fleet node error into localized user-facing text. */
+export function fleetErrorCause(error: string | null | undefined, t: TFunction<'updates'>): string {
+  if (!error) return t('fleet.failedCauseGeneric')
+  if (error === 'update_foreground') return t('fleet.failedCauseForeground')
+  if (error === FLEET_RESTART_INCOMPLETE_ERROR) return t('fleet.failedCauseRestartIncomplete')
+  if (error === FLEET_CONFIRM_TIMEOUT_ERROR) return t('fleet.failedCauseConfirmTimeout')
+  if (error === FLEET_CONFIRM_NOT_APPLIED_ERROR) return t('fleet.failedCauseConfirmNotApplied')
+  return error
+}
+
 function formatFailedSub(
   cause: string,
   version: string | null | undefined,
@@ -147,7 +162,7 @@ function collectPrograms(
   const kettuNodes = [
     ...summary.primaryNodes.filter((n) => includeUpdated || n.phase !== 'updated'),
     ...summary.skippedNodes.filter(
-      (n) => (n.skipReason === 'old_daemon' || n.skipReason === 'link_only') && n.targetVersion,
+      (n) => isActionableManualSkipReason(n.skipReason) && n.targetVersion,
     ),
   ]
 
@@ -278,11 +293,7 @@ function buildTasks(
     if (node.phase !== 'failed') continue
     const host = hostLabelOf(node.isSelf, node.name, t)
     const isForeground = node.error === 'update_foreground'
-    const cause = isForeground
-      ? t('fleet.failedCauseForeground')
-      : node.error === FLEET_RESTART_INCOMPLETE_ERROR
-        ? t('fleet.failedCauseRestartIncomplete')
-        : node.error || t('fleet.failedCauseGeneric')
+    const cause = fleetErrorCause(node.error, t)
     const id = `fail-client:${hostKeyOf(node.id)}`
     badTasks.push({
       id,
@@ -410,16 +421,20 @@ function buildTasks(
 
     if (node.phase === 'awaiting_confirmation') {
       const conf = node.confirmation
-      const canAnswer = Boolean(conf && conf.initiator.kind === 'remote')
+      const canAnswer = canAnswerUpdateConfirmation(conf, fleet.selfDeviceId)
+      const confirmError = node.error ? cleanCause(fleetErrorCause(node.error, t)) : null
+      const taskTone: 'bad' | 'warn' = confirmError ? 'bad' : 'warn'
       if (!canAnswer) {
         const id = `confirm-other:${node.id}`
-        const sub = t('fleet.taskOtherInitiatorSub', {
-          initiator: conf?.initiator.deviceName || host,
-          host,
-        })
+        const sub =
+          confirmError ??
+          t('fleet.taskOtherInitiatorSub', {
+            initiator: conf?.initiator.deviceName || host,
+            host,
+          })
         warnTasks.push({
           id,
-          tone: 'warn',
+          tone: taskTone,
           hostLabel: host,
           hostId: node.id,
           title: t('fleet.taskOtherInitiatorTitle', { host }),
@@ -437,13 +452,13 @@ function buildTasks(
         const id = `confirm-unsaved:${node.id}`
         warnTasks.push({
           id,
-          tone: 'warn',
+          tone: taskTone,
           hostLabel: host,
           hostId: node.id,
           title: t('fleet.taskUnsavedTitle', { host, count: node.unsavedFiles }),
-          sub: t('fleet.taskUnsavedSub'),
+          sub: confirmError ?? t('fleet.taskUnsavedSub'),
           cardTitle: t('fleet.cardSingleUnsavedTitle', { host }),
-          cardSub: t('fleet.cardSingleUnsavedSub', { count: node.unsavedFiles }),
+          cardSub: confirmError ?? t('fleet.cardSingleUnsavedSub', { count: node.unsavedFiles }),
           cardActionLabel: t('fleet.cardSingleActionResolve'),
           directOnCard: false,
           focusRow: fleetTaskRowId(id),
@@ -456,15 +471,18 @@ function buildTasks(
         const id = `confirm-bg:${node.id}`
         warnTasks.push({
           id,
-          tone: 'warn',
+          tone: taskTone,
           hostLabel: host,
           hostId: node.id,
           title: t('fleet.taskBackgroundTitle', { host, count: node.backgroundTerminals }),
-          sub: node.systemdCgroupKill
-            ? t('fleet.taskBackgroundCgroupSub')
-            : t('fleet.taskBackgroundSub'),
+          sub:
+            confirmError ??
+            (node.systemdCgroupKill
+              ? t('fleet.taskBackgroundCgroupSub')
+              : t('fleet.taskBackgroundSub')),
           cardTitle: t('fleet.cardSingleBackgroundTitle', { host }),
-          cardSub: t('fleet.cardSingleBackgroundSub', { count: node.backgroundTerminals }),
+          cardSub:
+            confirmError ?? t('fleet.cardSingleBackgroundSub', { count: node.backgroundTerminals }),
           cardActionLabel: t('fleet.cardSingleActionResolve'),
           directOnCard: false,
           focusRow: fleetTaskRowId(id),
@@ -478,13 +496,15 @@ function buildTasks(
         const id = `confirm-busy:${node.id}`
         warnTasks.push({
           id,
-          tone: 'warn',
+          tone: taskTone,
           hostLabel: host,
           hostId: node.id,
           title: t('fleet.taskBusyTitle', { host }),
-          sub: hasTerminals ? t('fleet.taskBusyTerminalsSub') : t('fleet.taskBusySub'),
+          sub:
+            confirmError ??
+            (hasTerminals ? t('fleet.taskBusyTerminalsSub') : t('fleet.taskBusySub')),
           cardTitle: t('fleet.cardSingleBusyTitle', { host }),
-          cardSub: t('fleet.cardSingleBusySub'),
+          cardSub: confirmError ?? t('fleet.cardSingleBusySub'),
           cardActionLabel: t('fleet.cardSingleActionResolve'),
           directOnCard: false,
           focusRow: fleetTaskRowId(id),
@@ -592,7 +612,47 @@ function buildTasks(
   // Always surface manual updates so they are never hidden behind automatic updates; top "Update all"
   // remains visible whenever `canUpdateAll` is true.
   for (const node of summary.skippedNodes) {
-    if (node.skipReason === 'old_daemon' && node.targetVersion) {
+    if (node.skipReason === 'container' && node.targetVersion) {
+      const host = hostLabelOf(node.isSelf, node.name, t)
+      const id = `container-daemon:${hostKeyOf(node.id)}`
+      warnTasks.push({
+        id,
+        tone: 'warn',
+        hostLabel: host,
+        hostId: node.id,
+        title: t('fleet.taskOldDaemonTitle', { host }),
+        sub: t('fleet.taskContainerDaemonSub'),
+        cardTitle: t('fleet.cardSingleOldDaemonTitle', { host }),
+        cardSub: t('fleet.cardSingleContainerSub', { version: node.targetVersion }),
+        cardActionLabel: t('fleet.viewCommand'),
+        directOnCard: false,
+        focusRow: fleetTaskRowId(id),
+        actionLabel: t('fleet.viewCommand'),
+        manualCommand: node.manualCommand ?? containerManualUpdateCommand(node.targetVersion),
+        action: { kind: 'manual-command-dialog', node, variant: 'container' },
+        skipAction: { kind: 'skip-client', hostId: node.id },
+      })
+    } else if (node.skipReason === 'foreground' && node.targetVersion) {
+      const host = hostLabelOf(node.isSelf, node.name, t)
+      const id = `foreground-daemon:${hostKeyOf(node.id)}`
+      warnTasks.push({
+        id,
+        tone: 'warn',
+        hostLabel: host,
+        hostId: node.id,
+        title: t('fleet.dialogForegroundTitle', { host }),
+        sub: t('fleet.taskForegroundDaemonSub'),
+        cardTitle: t('fleet.cardSingleOldDaemonTitle', { host }),
+        cardSub: t('fleet.cardSingleForegroundSub', { version: node.targetVersion }),
+        cardActionLabel: t('fleet.viewCommand'),
+        directOnCard: false,
+        focusRow: fleetTaskRowId(id),
+        actionLabel: t('fleet.viewCommand'),
+        manualCommand: node.manualCommand ?? 'kettu update',
+        action: { kind: 'manual-command-dialog', node, variant: 'foreground' },
+        skipAction: { kind: 'skip-client', hostId: node.id },
+      })
+    } else if (node.skipReason === 'old_daemon' && node.targetVersion) {
       const host = hostLabelOf(node.isSelf, node.name, t)
       const id = `old-daemon:${hostKeyOf(node.id)}`
       warnTasks.push({

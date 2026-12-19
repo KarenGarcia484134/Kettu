@@ -1,6 +1,6 @@
 // Wide 720px document reader & editor for Bot memory entries.
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert02Icon,
   AlertCircleIcon,
@@ -17,6 +17,14 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import {
+  canSubmitBotMemory,
+  isBotMemoryDraftDirty,
+  isBotMemoryDraftEqual,
+  isBotMemoryLoading,
+  shouldHydrateBotMemory,
+  validateBotMemoryDraft,
+} from '@shared/bot-memory-draft'
 import { defaultBotMemoryDocMode, type BotMemoryDocViewMode } from '@shared/bot-open-targets'
 import { botChatOfSession, botChats, botRequestChatSession, type BotView } from '@shared/bots'
 import {
@@ -31,6 +39,7 @@ import {
   BUILTIN_MEMORY_CAPABILITIES,
   isValidExternalMemoryUrl,
 } from '@shared/plugin-memory'
+import { layerOpen } from '@renderer/lib/overlay-layers'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import {
@@ -46,8 +55,10 @@ import {
 import { Badge } from '@renderer/components/ui/badge'
 import { Button } from '@renderer/components/ui/button'
 import { Kbd } from '@renderer/components/ui/kbd'
+import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { UnsavedDot } from '@renderer/components/unsaved-prompt'
 import { Markdown } from '@renderer/features/session/markdown'
 import { CONFIRM } from '@renderer/features/settings/controls'
 import { openHostSettingsRow } from '@renderer/features/settings/host-sections'
@@ -64,14 +75,21 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { fullTime, mediumAgo } from '@renderer/lib/format'
 import { host, hostAt } from '@renderer/lib/host'
 import { memoryErrorText } from '@renderer/lib/memory-errors'
-import { modLabel } from '@renderer/lib/platform'
+import { isMod, modLabel } from '@renderer/lib/platform'
+import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
 import { useNow } from '@renderer/lib/use-now'
 import { agentName } from '@renderer/stores/agents'
 import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
+import { useBackLayer } from '@renderer/stores/back-layers'
 import { closeBotMemoryDoc, type BotMemoryDocTarget } from '@renderer/stores/bot-panel'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useMemoryChanges } from '@renderer/stores/memory'
 import { useSessionsStore } from '@renderer/stores/sessions'
+import {
+  guardMainNavigation,
+  runWithoutUnsavedGuard,
+  useUnsavedGuard,
+} from '@renderer/stores/unsaved-guard'
 import { openBotManage, openSession } from '@renderer/stores/view'
 import { refreshBotMemoryOverview, useBotMemoryStore } from './bot-memory-store'
 import { openBotChat } from './open-bot-chat'
@@ -85,7 +103,7 @@ function formatMemoryMarkdown(entry: { title: string; description: string; body:
  * deleting Bot memory entries across built-in and pluggable external backends.
  */
 export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMemoryDocTarget }) {
-  const { t } = useTranslation(['bots', 'settings'])
+  const { t } = useTranslation(['bots', 'settings', 'common'])
   const home = useBotsStore((s) => s.homes?.[bot.id] ?? null)
   const memoryChanges = useMemoryChanges(home)
   const botRequests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
@@ -113,14 +131,19 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [body, setBody] = useState('')
+  const titleInputRef = useRef<HTMLInputElement>(null)
   const hydratedRef = useRef<string | null>(target.mode === 'create' ? '__create__' : null)
+  const userEditedRef = useRef(false)
+  const draftRef = useRef({ title: '', description: '', body: '' })
   const defaultMode = defaultBotMemoryDocMode(target.mode)
+  const [createdEntry, setCreatedEntry] = useState<MemoryEntry | null>(null)
   const targetKey = `${bot.id}:${target.mode === 'edit' ? `edit:${target.entryId}` : 'create'}`
   const [modeTargetKey, setModeTargetKey] = useState(targetKey)
   const [mode, setMode] = useState<BotMemoryDocViewMode>(() => defaultMode)
   if (modeTargetKey !== targetKey) {
     setModeTargetKey(targetKey)
     setMode(defaultMode)
+    setCreatedEntry(null)
   }
   const [busy, setBusy] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -147,9 +170,22 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
       .then((found) => {
         if (stale) return
         setEntryState({ key: entryKey, entry: found })
-        // Hydrate draft once per entry so in-progress user edits are preserved across reloads.
-        if (found && hydratedRef.current !== found.id) {
-          hydratedRef.current = found.id
+        // Hydrate draft once per entry and never overwrite in-progress user input.
+        if (
+          found &&
+          shouldHydrateBotMemory({
+            entryKey,
+            hydratedKey: hydratedRef.current,
+            userEdited: userEditedRef.current,
+            found: true,
+          })
+        ) {
+          hydratedRef.current = entryKey
+          draftRef.current = {
+            title: found.title,
+            description: found.description,
+            body: found.body,
+          }
           setTitle(found.title)
           setDescription(found.description)
           setBody(found.body)
@@ -172,49 +208,185 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
   const isReadOnly = target.mode === 'edit' ? Boolean(entry?.readOnly) || !canUpdate : !canWrite
   const hasExternalUrl = isValidExternalMemoryUrl(entry?.externalUrl)
   const degraded = isExternal && !isReady
+  const loadingEntry = isBotMemoryLoading({ mode: target.mode, loadedEntry, degraded })
 
-  const goBack = () => {
-    closeBotMemoryDoc()
-    if (target.from === 'settings') {
-      openBotManage(bot.id, 'brain')
+  const goBack = useCallback(
+    (force = false) => {
+      const leave = () => {
+        closeBotMemoryDoc()
+        if (target.from === 'settings') {
+          openBotManage(bot.id, 'brain')
+        }
+      }
+      if (force) runWithoutUnsavedGuard(leave)
+      else guardMainNavigation(leave)
+    },
+    [bot.id, target.from],
+  )
+
+  const activeEntryId = targetEntryId ?? createdEntry?.id ?? null
+  const baselineEntry = target.mode === 'edit' ? entry : createdEntry
+  const effectiveLoadedEntry = target.mode === 'edit' ? loadedEntry : createdEntry !== null
+  const effectiveMode: 'create' | 'edit' = activeEntryId !== null ? 'edit' : 'create'
+
+  const draft = useMemo(() => ({ title, description, body }), [title, description, body])
+  const baselineRef = useRef({
+    mode: effectiveMode,
+    loadedEntry: effectiveLoadedEntry,
+    entry: baselineEntry,
+    isReadOnly,
+    degraded,
+  })
+  const mountedRef = useRef(true)
+  const submittingRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
-  }
+  }, [])
 
-  const changed =
-    target.mode === 'create' ||
-    !entry ||
-    title !== entry.title ||
-    description !== entry.description ||
-    body !== entry.body
-  const ready = !isReadOnly && !degraded && title.trim().length > 0 && changed
+  useLayoutEffect(() => {
+    draftRef.current = draft
+  }, [draft])
+
+  useLayoutEffect(() => {
+    baselineRef.current = {
+      mode: effectiveMode,
+      loadedEntry: effectiveLoadedEntry,
+      entry: baselineEntry,
+      isReadOnly,
+      degraded,
+    }
+  }, [effectiveMode, effectiveLoadedEntry, baselineEntry, isReadOnly, degraded])
+
+  const isLiveDirty = useCallback(
+    () => isBotMemoryDraftDirty({ ...baselineRef.current, draft: draftRef.current }),
+    [],
+  )
+
+  const dirty = useMemo(
+    () =>
+      isBotMemoryDraftDirty({
+        mode: effectiveMode,
+        loadedEntry: effectiveLoadedEntry,
+        entry: baselineEntry,
+        draft,
+        isReadOnly,
+        degraded,
+      }),
+    [effectiveMode, effectiveLoadedEntry, baselineEntry, draft, isReadOnly, degraded],
+  )
+  const validationErrorCode = validateBotMemoryDraft(draft)
+  const validationError = validationErrorCode ? t(`memory.${validationErrorCode}`) : null
+  const ready = canSubmitBotMemory({
+    mode: effectiveMode,
+    loadedEntry: effectiveLoadedEntry,
+    entry: baselineEntry,
+    draft,
+    isReadOnly,
+    degraded,
+    busy,
+  })
   const bodyCount = Array.from(body).length
   const bodyNearLimit = bodyCount >= Math.floor(MEMORY_BODY_CHARS * 0.9)
 
-  const submit = async () => {
-    if (!ready || busy) return
-    setBusy(true)
-    setError(null)
-    try {
-      await host('memory.save', {
-        scope,
-        id: target.mode === 'edit' ? target.entryId : null,
-        draft: {
-          title: title.trim(),
-          description: description.trim(),
-          body: body.trim(),
-        },
-      })
-      await useBotsStore
-        .getState()
-        .load(home)
-        .catch(() => {})
-      toast(target.mode === 'edit' ? t('memory.savedToast') : t('memory.createdToast'))
-      goBack()
-    } catch (caught) {
-      setError(memoryErrorText(caught))
-      setBusy(false)
-    }
-  }
+  const submit = useCallback(
+    async ({ exitOnSuccess = true }: { exitOnSuccess?: boolean } = {}): Promise<boolean> => {
+      // Never submit an edit before the existing memory entry has finished loading.
+      if (target.mode === 'edit' && (!loadedEntry || !entry)) return false
+      if (submittingRef.current || !ready || busy) return false
+      submittingRef.current = true
+      setBusy(true)
+      setError(null)
+      const trimmedTitle = title.trim()
+      const trimmedDescription = description.trim()
+      const trimmedBody = body.trim()
+      const savedSnapshot = {
+        title: trimmedTitle,
+        description: trimmedDescription,
+        body: trimmedBody,
+      }
+      const wasExisting = activeEntryId !== null
+      try {
+        const saved = await host('memory.save', {
+          scope,
+          id: activeEntryId,
+          draft: savedSnapshot,
+        })
+        const savedBaseline: MemoryEntry = {
+          ...saved,
+          title: trimmedTitle,
+          description: trimmedDescription,
+          body: trimmedBody,
+        }
+        if (mountedRef.current) {
+          if (target.mode === 'edit' && entryKey) {
+            setEntryState({ key: entryKey, entry: savedBaseline })
+          } else {
+            setCreatedEntry(savedBaseline)
+          }
+          baselineRef.current = {
+            mode: 'edit',
+            loadedEntry: true,
+            entry: savedBaseline,
+            isReadOnly,
+            degraded,
+          }
+        }
+        await useBotsStore
+          .getState()
+          .load(home)
+          .catch(() => {})
+        if (!mountedRef.current) return false
+        // Compare the live draft to the saved snapshot so edits typed during save are never lost.
+        const stillDirty = !isBotMemoryDraftEqual(draftRef.current, savedSnapshot)
+        if (!stillDirty) {
+          baselineRef.current = {
+            mode: 'edit',
+            loadedEntry: true,
+            entry: savedBaseline,
+            isReadOnly,
+            degraded,
+          }
+        }
+        toast(wasExisting ? t('memory.savedToast') : t('memory.createdToast'))
+        if (exitOnSuccess && !stillDirty) {
+          goBack(true)
+        } else {
+          setBusy(false)
+        }
+        return !stillDirty
+      } catch (caught) {
+        if (mountedRef.current) {
+          setError(memoryErrorText(caught))
+          setBusy(false)
+        }
+        return false
+      } finally {
+        submittingRef.current = false
+      }
+    },
+    [
+      activeEntryId,
+      body,
+      busy,
+      degraded,
+      description,
+      entry,
+      entryKey,
+      goBack,
+      home,
+      isReadOnly,
+      loadedEntry,
+      ready,
+      scope,
+      t,
+      target.mode,
+      title,
+    ],
+  )
 
   const copyDoc = async () => {
     try {
@@ -245,7 +417,7 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
         .catch(() => {})
       toast(t('memory.removed'))
       setRemoving(false)
-      goBack()
+      goBack(true)
     } catch (caught) {
       toast(memoryErrorText(caught), undefined, { tone: 'warning' })
       setBusy(false)
@@ -300,13 +472,17 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
     if (!sourceSessionId) return
     const chat = botChatOfSession(bot, sourceSessionId)
     if (chat && !chat.archived) {
-      closeBotMemoryDoc()
-      openBotChat(bot.id, chat.sessionId)
+      guardMainNavigation(() => {
+        closeBotMemoryDoc()
+        openBotChat(bot.id, chat.sessionId)
+      })
       return
     }
     if (sourceSummary) {
-      closeBotMemoryDoc()
-      openSession(sourceSummary.id, sourceSummary.projectPath)
+      guardMainNavigation(() => {
+        closeBotMemoryDoc()
+        openSession(sourceSummary.id, sourceSummary.projectPath)
+      })
     }
   }
 
@@ -327,6 +503,50 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
       ? agentName(entry.source.agentId, home)
       : t('memory.byYou')
 
+  const promptName =
+    title.trim() ||
+    entry?.title.trim() ||
+    (target.mode === 'edit' ? t('memory.editingTitle') : t('memory.newTitle'))
+
+  useUnsavedGuard({
+    scope: 'main',
+    dirty,
+    isDirty: isLiveDirty,
+    name: promptName,
+    validationError,
+    onSave: () => submit({ exitOnSuccess: false }),
+  })
+
+  useBackLayer(true, () => goBack(false))
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (isShortcutRecordingActive() || layerOpen()) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        goBack(false)
+        return
+      }
+      if (!isMod(event) || event.altKey || event.shiftKey) return
+      const key = event.key.toLowerCase()
+      if (key === 's') {
+        event.preventDefault()
+        if (isReadOnly || degraded || loadingEntry || missing) return
+        void submit({ exitOnSuccess: true })
+        return
+      }
+      if (event.key === 'Enter') {
+        if (isReadOnly || degraded || loadingEntry || missing) return
+        event.preventDefault()
+        void submit({ exitOnSuccess: true })
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [degraded, goBack, isReadOnly, loadingEntry, missing, submit])
+
   const degradedTitleKey =
     botStatus.state === 'needs_setup'
       ? 'settings:memory.degraded.needsSetupTitle'
@@ -345,24 +565,10 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
           : 'settings:memory.degraded.errorBody'
 
   return (
-    <div
-      className="kbmd-scroll"
-      onKeyDown={(event) => {
-        if (event.nativeEvent.isComposing) return
-        if (event.key === 'Escape') {
-          event.stopPropagation()
-          goBack()
-        }
-        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-          if (isReadOnly || degraded) return
-          event.preventDefault()
-          void submit()
-        }
-      }}
-    >
+    <div className="kbmd-scroll">
       <div className="kbmd-page">
         <div className="kbmd-topbar">
-          <button type="button" className="kbmd-back" onClick={goBack}>
+          <button type="button" className="kbmd-back" onClick={() => goBack(false)}>
             <Glyph icon={ArrowLeft01Icon} size={14} />
             <span>
               {target.from === 'settings' ? t('memory.backToBrain') : t('manage.backToChat')}
@@ -423,14 +629,14 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
             )}
             {!isReadOnly && !degraded && (
               <>
-                <Button type="button" variant="ghost" size="sm" onClick={goBack}>
+                <Button type="button" variant="ghost" size="sm" onClick={() => goBack(true)}>
                   {t('work.cancel')}
                 </Button>
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!ready || busy || missing}
-                  onClick={() => void submit()}
+                  disabled={!ready || busy || missing || loadingEntry}
+                  onClick={() => void submit({ exitOnSuccess: true })}
                 >
                   <span>{target.mode === 'edit' ? t('memory.save') : t('memory.remember')}</span>
                   <Kbd className="h-4.5 min-w-4.5 rounded-sm bg-[color-mix(in_srgb,var(--primary-foreground)_14%,transparent)] px-1 text-key text-[color-mix(in_srgb,var(--primary-foreground)_70%,transparent)] shadow-none">
@@ -485,6 +691,56 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
           <div className="kbp-none">{t('memory.gone')}</div>
         ) : target.mode === 'create' && !canWrite ? (
           <div className="kbp-none">{t('settings:memory.errors.readOnly')}</div>
+        ) : loadingEntry ? (
+          <article
+            className="kbmd-sheet"
+            role="status"
+            aria-busy="true"
+            aria-label={t('common:loading')}
+          >
+            <div className="kbmd-layer-row">
+              <Badge variant="neutral" className="gap-1.25 font-medium">
+                <Glyph icon={RoboticIcon} size={12} />
+                <span>{t('memory.docLayerBadge', { name: bot.name })}</span>
+              </Badge>
+              {isExternal && (
+                <Badge
+                  variant="outline"
+                  className="max-w-55 cursor-pointer gap-1.25 font-medium text-secondary hover:border-strong hover:bg-hover hover:text-primary"
+                  render={<button type="button" onClick={openProviderSource} />}
+                >
+                  <span
+                    className="ks-dot"
+                    data-tone={backendDotTone(botStatus.state)}
+                    aria-hidden
+                  />
+                  <span className="truncate">{providerName}</span>
+                  <Glyph icon={ArrowUpRight01Icon} size={11} />
+                </Badge>
+              )}
+              <span className="kbmd-layer-hint">
+                {t('memory.docLayerHint', { name: bot.name })}
+              </span>
+            </div>
+            <Skeleton
+              className="my-1 h-[32px] w-3/5 max-w-full rounded-md"
+              data-memory-skeleton="title"
+            />
+            <Skeleton
+              className="mt-1.5 h-[22px] w-4/5 max-w-full rounded-md"
+              data-memory-skeleton="summary"
+            />
+            <div className="kbmd-meta" aria-hidden>
+              <Skeleton className="h-3.5 w-24 rounded-sm" />
+              <Skeleton className="h-3.5 w-16 rounded-sm" />
+            </div>
+            <div className="kbmd-body-box kbmd-skeleton-body mt-4" data-memory-skeleton="body">
+              <Skeleton className="h-4 w-full rounded-sm" />
+              <Skeleton className="h-4 w-11/12 rounded-sm" />
+              <Skeleton className="h-4 w-4/5 rounded-sm" />
+              <Skeleton className="h-4 w-3/5 rounded-sm" />
+            </div>
+          </article>
         ) : (
           <article className="kbmd-sheet">
             <div className="kbmd-layer-row">
@@ -522,19 +778,33 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
               </>
             ) : (
               <>
-                <input
-                  autoFocus={target.mode === 'create'}
-                  autoComplete="off"
-                  maxLength={MEMORY_TITLE_CHARS}
-                  aria-label={t('memory.fieldTitle')}
-                  placeholder={t('memory.fieldTitlePlaceholder')}
-                  className="kbmd-title"
-                  value={title}
-                  onChange={(event) => {
-                    setTitle(event.target.value)
-                    if (error) setError(null)
+                <div
+                  className="kbmd-title-row"
+                  onClick={(event) => {
+                    if (event.target !== titleInputRef.current) {
+                      titleInputRef.current?.focus()
+                    }
                   }}
-                />
+                >
+                  <input
+                    ref={titleInputRef}
+                    autoFocus={target.mode === 'create'}
+                    autoComplete="off"
+                    maxLength={MEMORY_TITLE_CHARS}
+                    aria-label={t('memory.fieldTitle')}
+                    placeholder={t('memory.fieldTitlePlaceholder')}
+                    className="kbmd-title"
+                    value={title}
+                    onChange={(event) => {
+                      const next = event.target.value
+                      userEditedRef.current = true
+                      draftRef.current = { ...draftRef.current, title: next }
+                      setTitle(next)
+                      if (error) setError(null)
+                    }}
+                  />
+                  {dirty && <UnsavedDot />}
+                </div>
 
                 <input
                   autoComplete="off"
@@ -544,7 +814,10 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
                   className="kbmd-summary"
                   value={description}
                   onChange={(event) => {
-                    setDescription(event.target.value.replace(/\s*\n\s*/g, ' '))
+                    const next = event.target.value.replace(/\s*\n\s*/g, ' ')
+                    userEditedRef.current = true
+                    draftRef.current = { ...draftRef.current, description: next }
+                    setDescription(next)
                     if (error) setError(null)
                   }}
                 />
@@ -617,7 +890,10 @@ export function BotMemoryDocPage({ bot, target }: { bot: BotView; target: BotMem
                   className="kbmd-textarea"
                   value={body}
                   onChange={(event) => {
-                    setBody(event.target.value)
+                    const next = event.target.value
+                    userEditedRef.current = true
+                    draftRef.current = { ...draftRef.current, body: next }
+                    setBody(next)
                     if (error) setError(null)
                   }}
                 />

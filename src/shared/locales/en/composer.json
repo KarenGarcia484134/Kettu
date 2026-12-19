@@ -35,6 +35,7 @@
   },
   "controls": {
     "model": "Model",
+    "modelTriggerTitle": "{{model}} · Effort {{effort}}",
     "modelOutOfCredit": "Model, out of credit",
     "options": "Options",
     "changesBetweenTurns": "Changes between turns",
@@ -94,7 +95,10 @@
     "undo": "Undo",
     "stopTitle": "Stop background work and switch to {{agent}}?",
     "stopBody": "These run in {{current}} and stop when the session switches:",
-    "stopConfirm": "Stop and switch"
+    "stopConfirm": "Stop and switch",
+    "stopUnknownTitle": "Switch to {{agent}} without checking background work?",
+    "stopUnknownBody": "Kettu couldn’t check whether {{current}} still has background work running. Switching stops any running work.",
+    "stopUnknownConfirm": "Switch anyway"
   },
   "agentPicker": {
     "label": "Agent and model: {{agent}}, {{model}}",
@@ -378,6 +382,7 @@
     "announceAdded": "{{name}} attached",
     "announceRemoved": "{{name}} removed",
     "add": "Add files, photos or a folder",
+    "addTextOnly": "Add to prompt",
     "addFiles": "Add files or photos…",
     "uploadFromThisComputer": "Upload from this computer…",
     "addFilesFromHost": "Select files from {{host}}…",
@@ -713,6 +718,13 @@
     "empty": "No agents available to delegate to",
     "noMatch": "No matching agents",
     "loadFailed": "Couldn’t load available agents",
+    "unavailable": {
+      "nestedSession": "A child session cannot delegate tasks to another agent",
+      "notUserSession": "Only a user session can delegate tasks to another agent",
+      "archived": "Restore this session before delegating tasks",
+      "projectArchived": "Restore this project before delegating tasks",
+      "generic": "Delegation isn’t available in this session"
+    },
     "current": "Current",
     "statusSignIn": "Needs sign-in",
     "statusInstalling": "Installing…",

@@ -106,6 +106,8 @@
     },
     "notFound": "这个会话已经不存在了",
     "subSessionProject": "子会话要和它的父会话在同一个项目里",
+    "subSessionNested": "只有顶层会话可以创建子会话",
+    "subSessionNotUser": "只有普通用户会话可以创建子会话",
     "worktreeNeedsRepo": "工作树需要项目在 Git 仓库里",
     "noWorktree": "这个会话没有工作树",
     "noWorktreeToRemove": "这个会话没有可以删除的工作树",
@@ -513,6 +515,10 @@
     "closeSessionsFirst": "请先关闭使用 {{agent}} 的会话",
     "stillRunning": "{{agent}} 未能停止，仍在运行，请等它退出后再试",
     "noLogout": "{{agent}} 不支持退出登录",
+    "agyLocalLogoutFailed": "无法删除 {{agent}} 的本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyLocalLogoutFailedAfterRemote": "{{agent}} 已完成远端退出，但 Kettu 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyLocalLogoutFailedWithRemote": "{{agent}} 退出登录失败（{{remoteError}}），且 Kettu 无法删除本地登录凭据文件（{{detail}}）。本地凭据可能仍留在磁盘上，请解决文件权限或占用问题后重试退出登录。",
+    "agyRemoteLogoutFailedAfterLocal": "Kettu 已删除 {{agent}} 的本地登录凭据文件，但运行中的进程退出登录失败（{{remoteError}}）。",
     "noClearCredentials": "{{agent}} 不支持通过 Kettu 清除本地凭据",
     "credentialsNotExpired": "{{agent}} 当前未处于凭据失效状态，无法执行清理",
     "agyIsolationTooOld": "当前 Google Antigravity 版本（{{version}}）不支持多账号隔离登录（需要 agy {{minVersion}} 或更高版本）。请先升级 agy，避免串号写入系统钥匙串。",
@@ -899,6 +905,11 @@
     "unknownTool": "未知工具内容",
     "toolCall": "工具调用"
   },
+  "codebuddy": {
+    "model": {
+      "syncFailed": "发送前未能将所选模型（{{model}}）同步到 {{agent}}（{{error}}）。请重试发送。"
+    }
+  },
   "antigravity": {
     "model": {
       "invalid": "Google Antigravity 模型参数无效（\"{{model}}\"）：不允许传入空字符串或未解析的占位模型 ID。",
@@ -999,6 +1010,14 @@
         "name": "完全访问",
         "description": "从不询问。请在沙箱或工作树里使用"
       }
+    }
+  },
+  "trae": {
+    "auth": {
+      "personal": "使用 TRAE 账号登录",
+      "personalDescription": "在终端运行 `traecli login --personal`",
+      "fromApp": "沿用 TRAE App 的登录",
+      "fromAppDescription": "在终端运行 `traecli login --from-app`，使用 TRAE App 当前登录的账号"
     }
   },
   "claude": {

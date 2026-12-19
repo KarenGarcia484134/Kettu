@@ -19,12 +19,14 @@ import {
   type PluginMemoryScope,
 } from '@shared/plugin-memory'
 import type { InstalledMemoryBackend } from '../plugins/service'
+import { sha256 } from './builtin-driver'
 import { ClaudeMemoryCache, claudeMemoryDir, readClaudeMemory } from './claude-import'
 import { INDEX_BYTES } from './index-text'
 import { MemoryError, MemoryService, projectDirName, type MemoryServiceDeps } from './service'
 import {
   FORGET_MEMORY_TOOL,
   LIST_MEMORIES_TOOL,
+  memoryToolsFor,
   MemoryTools,
   READ_MEMORY_TOOL,
   REMEMBER_TOOL,
@@ -257,22 +259,138 @@ describe('MemoryService store', () => {
     const memory = service()
     await memory.load()
     expect(memory.enabled).toBe(true)
+    expect(memory.botEnabled).toBe(true)
     let changes = 0
     memory.onChange(() => changes++)
     await memory.setEnabled(false)
     expect(changes).toBe(1)
+    expect(memory.enabled).toBe(false)
+    expect(memory.botEnabled).toBe(true)
     expect(JSON.parse(await readFile(path.join(root, 'settings.json'), 'utf8'))).toEqual({
       version: 2,
       enabled: false,
+      botEnabled: true,
       defaultBackend: 'builtin',
     })
     const again = service()
     await again.load()
     expect(again.enabled).toBe(false)
+    expect(again.botEnabled).toBe(true)
+
+    await again.setBotEnabled(false)
+    expect(again.botEnabled).toBe(false)
+    expect((await again.overview()).botEnabled).toBe(false)
+    const reloadedOff = service()
+    await reloadedOff.load()
+    expect(reloadedOff.enabled).toBe(false)
+    expect(reloadedOff.botEnabled).toBe(false)
+
     await writeFile(path.join(root, 'settings.json'), 'not json')
     const broken = service()
     await broken.load()
     expect(broken.enabled).toBe(true)
+    expect(broken.botEnabled).toBe(true)
+  })
+
+  it('keeps enabled and botEnabled unchanged when persisting settings fails (#7003)', async () => {
+    const memory = service()
+    await memory.load()
+    await memory.setEnabled(true)
+    await memory.setBotEnabled(true)
+
+    let changes = 0
+    memory.onChange(() => changes++)
+
+    const settingsTmp = path.join(root, 'settings.json.tmp')
+    await mkdir(settingsTmp, { recursive: true })
+    try {
+      await expect(memory.setEnabled(false)).rejects.toThrow()
+      expect(memory.enabled).toBe(true)
+      expect(memory.botEnabled).toBe(true)
+      expect(memory.isLayerEnabled('global')).toBe(true)
+      expect(memory.isLayerEnabled('project')).toBe(true)
+      expect(changes).toBe(0)
+
+      await expect(memory.setBotEnabled(false)).rejects.toThrow()
+      expect(memory.enabled).toBe(true)
+      expect(memory.botEnabled).toBe(true)
+      expect(memory.isLayerEnabled('bot')).toBe(true)
+      expect(changes).toBe(0)
+    } finally {
+      await rm(settingsTmp, { recursive: true, force: true })
+    }
+
+    // A later successful write for botEnabled must not leak the earlier failed enabled toggle.
+    await memory.setBotEnabled(false)
+    expect(changes).toBe(1)
+    expect(memory.enabled).toBe(true)
+    expect(memory.botEnabled).toBe(false)
+    expect(JSON.parse(await readFile(path.join(root, 'settings.json'), 'utf8'))).toMatchObject({
+      enabled: true,
+      botEnabled: false,
+    })
+
+    // Retrying the earlier failed toggle now persists and notifies cleanly.
+    await memory.setEnabled(false)
+    expect(changes).toBe(2)
+    expect(memory.enabled).toBe(false)
+    expect(JSON.parse(await readFile(path.join(root, 'settings.json'), 'utf8'))).toMatchObject({
+      enabled: false,
+      botEnabled: false,
+    })
+  })
+
+  it('inherits botEnabled from enabled when loading legacy settings.json without botEnabled', async () => {
+    await mkdir(root, { recursive: true })
+    await writeFile(
+      path.join(root, 'settings.json'),
+      JSON.stringify({ version: 2, enabled: false, defaultBackend: 'builtin' }),
+    )
+    const memory = service()
+    await memory.load()
+    expect(memory.enabled).toBe(false)
+    expect(memory.botEnabled).toBe(false)
+    expect(memory.isLayerEnabled('global')).toBe(false)
+    expect(memory.isLayerEnabled('project')).toBe(false)
+    expect(memory.isLayerEnabled('bot')).toBe(false)
+
+    await memory.setBotEnabled(true)
+    expect(memory.enabled).toBe(false)
+    expect(memory.botEnabled).toBe(true)
+    expect(memory.isLayerEnabled('global')).toBe(false)
+    expect(memory.isLayerEnabled('project')).toBe(false)
+    expect(memory.isLayerEnabled('bot')).toBe(true)
+    expect((await memory.overview()).enabled).toBe(false)
+    expect((await memory.overview()).botEnabled).toBe(true)
+  })
+
+  it('builds bot-only index instructions honoring per-tool access and layer capabilities (#6496)', () => {
+    const memory = service()
+    const full = memory.botOnlyIndex(true)
+    expect(full.startsWith('<kettu-memory>\n')).toBe(true)
+    expect(full.endsWith('\n</kettu-memory>')).toBe(true)
+    expect(full).toContain('global and project memory are turned off')
+    expect(full).toContain('layer ("bot")')
+    expect(full).toContain('Only layer "bot" is enabled in this session.')
+    expect(full).not.toContain('Project memory')
+    expect(full).not.toContain('Global memory')
+
+    const readOnly = memory.botOnlyIndex({
+      read: true,
+      list: true,
+      write: false,
+      update: false,
+      forget: false,
+    })
+    expect(readOnly).toContain('read_memory')
+    expect(readOnly).toContain('list_memories')
+    expect(readOnly).not.toContain('remember')
+    expect(readOnly).not.toContain('update_memory')
+    expect(readOnly).not.toContain('forget_memory')
+    expect(readOnly).toContain('read-only')
+
+    const noTools = memory.botOnlyIndex(false)
+    expect(noTools).toContain('read this index only')
   })
 
   it('passes the affected scope to onChange listeners for save, remove, undo, and switch changes', async () => {
@@ -810,6 +928,8 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
       | { ok: false; code: 'timeout' | 'failed'; message: string }
     >
     failDeleteOnce?: boolean
+    returnFalseDeleteOnce?: boolean
+    beforeCreate?: () => Promise<void>
   }
 
   function makeBackendStore(
@@ -930,6 +1050,7 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
         },
         create: async (backendId, payload) => {
           const s = byFullId.get(backendId)!
+          if (s.beforeCreate) await s.beforeCreate()
           s.scopesSeen.push(payload.scope)
           s.createCalls++
           const entry: PluginMemoryEntry = {
@@ -970,6 +1091,10 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
             s.failDeleteOnce = false
             return { ok: false, code: 'failed', message: 'simulated delete failure' }
           }
+          if (s.returnFalseDeleteOnce) {
+            s.returnFalseDeleteOnce = false
+            return { ok: true, result: { deleted: false } }
+          }
           const deleted = s.entries.delete(payload.id)
           return { ok: true, result: { deleted } }
         },
@@ -990,6 +1115,7 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
     const { memory } = serviceWithPlugins([store])
     await memory.load()
     expect(memory.enabled).toBe(false)
+    expect(memory.botEnabled).toBe(false)
     expect(memory.providersConfig()).toEqual({ defaultBackend: 'builtin' })
 
     await memory.setEnabled(true)
@@ -1006,6 +1132,7 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
     expect(rawSettings).toEqual({
       version: 2,
       enabled: true,
+      botEnabled: false,
       defaultBackend: 'builtin',
       layerOverrides: { global: BACKEND_A },
     })
@@ -1364,5 +1491,595 @@ describe('Pluggable memoryBackend routing, governance, undo, and degradation', (
         }),
       ),
     ).toBe('invalid')
+  })
+
+  it('keeps memory routing unchanged when persisting settings fails in setProviders, syncApplyProviders, and onPluginUninstalled (#7123)', async () => {
+    const storeA = makeBackendStore(PLUGIN_A, 'mem0')
+    const storeB = makeBackendStore(PLUGIN_B, 'readonly-kb')
+    const { memory } = serviceWithPlugins([storeA, storeB])
+
+    const initialConfig = {
+      defaultBackend: 'builtin' as const,
+      layerOverrides: { global: BACKEND_A },
+    }
+    await memory.setProviders(initialConfig)
+
+    let changes = 0
+    memory.onChange(() => changes++)
+
+    const settingsTmp = path.join(root, 'settings.json.tmp')
+    await mkdir(settingsTmp, { recursive: true })
+    try {
+      await expect(
+        memory.setProviders({
+          defaultBackend: BACKEND_B,
+          layerOverrides: { project: BACKEND_A },
+        }),
+      ).rejects.toThrow()
+      expect(memory.providersConfig()).toEqual(initialConfig)
+      expect(memory.layerStatus('global').backendId).toBe(BACKEND_A)
+      expect(memory.layerStatus('project').backendId).toBe('builtin')
+      expect(changes).toBe(0)
+
+      await expect(memory.syncApplyProviders({ defaultBackend: BACKEND_B })).rejects.toThrow()
+      expect(memory.providersConfig()).toEqual(initialConfig)
+      expect(changes).toBe(0)
+
+      await expect(memory.onPluginUninstalled(PLUGIN_A)).rejects.toThrow()
+      expect(memory.providersConfig()).toEqual(initialConfig)
+      expect(changes).toBe(0)
+    } finally {
+      await rm(settingsTmp, { recursive: true, force: true })
+    }
+
+    // A later successful settings write must not leak any earlier failed routing mutation.
+    await memory.setEnabled(false)
+    expect(changes).toBe(1)
+    expect(memory.providersConfig()).toEqual(initialConfig)
+    expect(JSON.parse(await readFile(path.join(root, 'settings.json'), 'utf8'))).toMatchObject({
+      enabled: false,
+      defaultBackend: 'builtin',
+      layerOverrides: { global: BACKEND_A },
+    })
+
+    // Retrying syncApplyProviders now persists instead of short-circuiting as equal.
+    await memory.syncApplyProviders({ defaultBackend: BACKEND_B })
+    expect(changes).toBe(2)
+    expect(memory.providersConfig()).toEqual({ defaultBackend: BACKEND_B })
+    expect(JSON.parse(await readFile(path.join(root, 'settings.json'), 'utf8'))).toMatchObject({
+      defaultBackend: BACKEND_B,
+    })
+
+    // Retrying setProviders and onPluginUninstalled now persist and notify cleanly.
+    await memory.setProviders({
+      defaultBackend: BACKEND_A,
+      layerOverrides: { project: BACKEND_B },
+    })
+    expect(changes).toBe(3)
+    expect(memory.providersConfig()).toEqual({
+      defaultBackend: BACKEND_A,
+      layerOverrides: { project: BACKEND_B },
+    })
+
+    expect(await memory.onPluginUninstalled(PLUGIN_A)).toBe(true)
+    expect(changes).toBe(4)
+    expect(memory.providersConfig()).toEqual({
+      defaultBackend: 'builtin',
+      layerOverrides: { project: BACKEND_B },
+    })
+    expect(JSON.parse(await readFile(path.join(root, 'settings.json'), 'utf8'))).toMatchObject({
+      defaultBackend: 'builtin',
+      layerOverrides: { project: BACKEND_B },
+    })
+  })
+
+  it('rolls back target entry in moveToGlobal when source driver.delete returns false (#6890)', async () => {
+    const storeA = makeBackendStore(PLUGIN_A, 'mem0')
+    const storeB = makeBackendStore(PLUGIN_B, 'readonly-kb')
+    const { memory } = serviceWithPlugins([storeA, storeB])
+
+    // 1. Plugin project -> Builtin global when source delete returns false.
+    await memory.setProviders({ defaultBackend: 'builtin', layerOverrides: { project: BACKEND_A } })
+    const saved = await memory.save(
+      scopeOf(),
+      null,
+      draft('Prefer tabs', 'Use tabs everywhere.'),
+      USER,
+    )
+    let changes = 0
+    memory.onChange(() => changes++)
+
+    storeA.returnFalseDeleteOnce = true
+    expect(await code(memory.moveToGlobal(project, saved.entry.id))).toBe('not_found')
+    expect(await memory.list(GLOBAL)).toEqual([])
+    expect(changes).toBe(0)
+    expect(storeA.entries.has(saved.entry.id)).toBe(true)
+
+    // 2. Plugin project -> Plugin global when source delete returns false.
+    await memory.setProviders({
+      defaultBackend: 'builtin',
+      layerOverrides: { project: BACKEND_A, global: BACKEND_B },
+    })
+    changes = 0
+    storeA.returnFalseDeleteOnce = true
+    expect(await code(memory.moveToGlobal(project, saved.entry.id))).toBe('not_found')
+    expect(storeB.entries.size).toBe(0)
+    expect(storeB.deleteCalls).toBe(1)
+    expect(changes).toBe(0)
+  })
+
+  it('returns changed and keeps undo record in undoPluginRecord when driver.delete returns false (#6890)', async () => {
+    const store = makeBackendStore(PLUGIN_A, 'mem0')
+    const { memory } = serviceWithPlugins([store])
+    await memory.setProviders({ defaultBackend: BACKEND_A })
+
+    const created = await memory.save(GLOBAL, null, draft('Plugin item', 'Original body.'), BY)
+    expect(created.undo).toBeTruthy()
+
+    let changes = 0
+    memory.onChange(() => changes++)
+
+    store.returnFalseDeleteOnce = true
+    expect(await memory.undo(created.undo)).toBe('changed')
+    expect(changes).toBe(0)
+    expect(await memory.get(GLOBAL, created.entry.id)).not.toBeNull()
+    const undoFile = path.join(root, 'undo', `${created.undo}.json`)
+    expect(await readFile(undoFile, 'utf8')).toContain(created.entry.id)
+
+    // Retry once delete succeeds normally -> completes undo cleanly.
+    expect(await memory.undo(created.undo)).toBe('undone')
+    expect(changes).toBe(1)
+    expect(await memory.get(GLOBAL, created.entry.id)).toBeNull()
+  })
+
+  it('guards builtin undo against inactive backend, capacity overflow, and duplicate titles (#6890)', async () => {
+    const store = makeBackendStore(PLUGIN_A, 'mem0')
+    const { memory } = serviceWithPlugins([store])
+
+    // 1. Builtin undo must return 'gone' without touching disk or notifying when layer switched to plugin.
+    const savedGlobal = await memory.save(GLOBAL, null, draft('Local fact', 'Keep intact.'), USER)
+    await memory.setProviders({ defaultBackend: 'builtin', layerOverrides: { global: BACKEND_A } })
+    let changes = 0
+    memory.onChange(() => changes++)
+
+    expect(await memory.undo(savedGlobal.undo)).toBe('gone')
+    expect(changes).toBe(0)
+    expect(
+      await readFile(path.join(root, 'global', `${savedGlobal.entry.id}.md`), 'utf8'),
+    ).toContain('Keep intact.')
+
+    // 2. Builtin update/delete undo must enforce duplicate-title check.
+    await memory.setProviders({ defaultBackend: 'builtin' })
+    const initial = await memory.save(scopeOf(), null, draft('Ports', 'Port 3000.'), BY)
+    const updated = await memory.save(
+      scopeOf(),
+      initial.entry.id,
+      draft('New Ports', 'Port 4000.'),
+      BY,
+    )
+    const twin = await memory.save(scopeOf(), null, draft('Ports', 'Other ports.'), BY)
+
+    changes = 0
+    expect(await code(memory.undo(updated.undo))).toBe('conflict')
+    expect(changes).toBe(0)
+    expect((await memory.get(scopeOf(), initial.entry.id))?.title).toBe('New Ports')
+
+    await memory.remove(scopeOf(), twin.entry.id, BY)
+    expect(await memory.undo(updated.undo)).toBe('undone')
+    expect((await memory.get(scopeOf(), initial.entry.id))?.title).toBe('Ports')
+
+    const removed = await memory.remove(scopeOf(), initial.entry.id, BY)
+    const other = await memory.save(scopeOf(), null, draft('Hosts', 'Localhost.'), BY)
+    await memory.save(scopeOf(), other.entry.id, draft('Ports', 'Taken title.'), BY)
+    changes = 0
+    expect(await code(memory.undo(removed.undo))).toBe('conflict')
+    expect(changes).toBe(0)
+    expect(await memory.get(scopeOf(), initial.entry.id)).toBeNull()
+
+    // 3. Builtin delete undo must enforce layer capacity limit.
+    const botScope: MemoryScope = { layer: 'bot', botId: 'bot-capacity' }
+    const botFirst = await memory.save(botScope, null, draft('First bot note', 'Body.'), USER)
+    const botRemoved = await memory.remove(botScope, botFirst.entry.id, USER)
+    const botDir = memory.botFolder('bot-capacity')
+    await mkdir(botDir, { recursive: true })
+    await Promise.all(
+      Array.from({ length: MEMORY_ENTRIES_PER_LAYER }, (_, i) =>
+        writeFile(path.join(botDir, `e-${i + 1}.md`), `---\ntitle: E${i + 1}\n---\nBody\n`),
+      ),
+    )
+    changes = 0
+    expect(await code(memory.undo(botRemoved.undo))).toBe('full')
+    expect(changes).toBe(0)
+    expect(await memory.get(botScope, botFirst.entry.id)).toBeNull()
+  })
+
+  it('rejects undo records with empty, whitespace, or invalid botId/project and never falls back to global (#6890)', async () => {
+    const store = makeBackendStore(PLUGIN_A, 'mem0')
+    const { memory } = serviceWithPlugins([store])
+
+    const saved = await memory.save(GLOBAL, null, draft('Ports', 'Keep global safe.'), USER)
+    const globalFile = path.join(root, 'global', `${saved.entry.id}.md`)
+    const globalHash = sha256(await readFile(globalFile, 'utf8'))
+
+    let changes = 0
+    memory.onChange(() => changes++)
+
+    const undoFolder = path.join(root, 'undo')
+    await mkdir(undoFolder, { recursive: true })
+    const badRecords: Record<string, unknown>[] = [
+      {
+        version: 1,
+        layer: 'bot',
+        project: null,
+        botId: '',
+        memoryId: saved.entry.id,
+        before: null,
+        after: globalHash,
+      },
+      {
+        version: 1,
+        layer: 'bot',
+        project: null,
+        botId: '   ',
+        memoryId: saved.entry.id,
+        before: null,
+        after: globalHash,
+      },
+      {
+        version: 1,
+        layer: 'bot',
+        project: null,
+        botId: '../global',
+        memoryId: saved.entry.id,
+        before: null,
+        after: globalHash,
+      },
+      {
+        version: 1,
+        layer: 'project',
+        project: '',
+        memoryId: saved.entry.id,
+        before: null,
+        after: globalHash,
+      },
+      {
+        version: 1,
+        layer: 'project',
+        project: '   ',
+        memoryId: saved.entry.id,
+        before: null,
+        after: globalHash,
+      },
+      {
+        version: 1,
+        layer: 'global',
+        project,
+        memoryId: saved.entry.id,
+        before: null,
+        after: globalHash,
+      },
+      {
+        version: 2,
+        backend: BACKEND_A,
+        layer: 'bot',
+        project: null,
+        botId: '',
+        memoryId: saved.entry.id,
+        op: 'create',
+        beforeEntry: null,
+        afterHash: 'abc',
+      },
+    ]
+
+    for (let i = 0; i < badRecords.length; i++) {
+      const undoId = `000000001-0000000${i}`
+      await writeFile(path.join(undoFolder, `${undoId}.json`), JSON.stringify(badRecords[i]))
+      expect(await memory.undo(undoId)).toBe('gone')
+    }
+
+    expect(changes).toBe(0)
+    expect((await memory.get(GLOBAL, saved.entry.id))?.body).toBe('Keep global safe.')
+  })
+
+  it('resolves drivers and scopes inside exclusive() during concurrent provider switches (#6890)', async () => {
+    const storeA = makeBackendStore(PLUGIN_A, 'mem0')
+    const storeB = makeBackendStore(PLUGIN_B, 'readonly-kb', {
+      write: false,
+      update: false,
+      delete: false,
+    })
+
+    let releaseRepoId!: () => void
+    let repoIdEntered!: () => void
+    const repoIdEnteredPromise = new Promise<void>((resolve) => {
+      repoIdEntered = resolve
+    })
+    let gateRepoId = false
+
+    const { memory } = serviceWithPlugins([storeA, storeB], {
+      resolveProjectRepoId: async () => {
+        if (gateRepoId) {
+          gateRepoId = false
+          repoIdEntered()
+          await new Promise<void>((resolve) => {
+            releaseRepoId = resolve
+          })
+        }
+        return 'github.com/kettu/shop'
+      },
+    })
+
+    // Seed builtin entries before switching to plugin A.
+    const localGlobal = await memory.save(
+      GLOBAL,
+      null,
+      draft('Local item', 'Builtin global.'),
+      USER,
+    )
+    const localProj = await memory.save(scopeOf(), null, draft('Proj item', 'Builtin proj.'), USER)
+
+    await memory.setProviders({ defaultBackend: BACKEND_A })
+
+    // 1. Hold exclusive() inside storeA.create, then queue uninstall + save/remove/move/setProviders/check.
+    let releaseCreate!: () => void
+    let createEntered!: () => void
+    const createEnteredPromise = new Promise<void>((resolve) => {
+      createEntered = resolve
+    })
+    storeA.beforeCreate = async () => {
+      storeA.beforeCreate = undefined
+      createEntered()
+      await new Promise<void>((resolve) => {
+        releaseCreate = resolve
+      })
+    }
+
+    const inFlight = memory.save(GLOBAL, null, draft('In flight', 'Plugin write.'), USER)
+    await createEnteredPromise
+
+    const uninstallP = memory.onPluginUninstalled(PLUGIN_A)
+    const saveAfterP = memory.save(GLOBAL, null, draft('After uninstall', 'Hits builtin.'), USER)
+    const removeAfterP = memory.remove(GLOBAL, localGlobal.entry.id, USER)
+    const moveAfterP = memory.moveToGlobal(project, localProj.entry.id)
+    const switchRoP = memory.setProviders({ defaultBackend: BACKEND_B })
+    const checkRoP = memory.check(GLOBAL, null, draft('Blocked write', 'Must see read-only.'))
+
+    releaseCreate()
+
+    expect((await inFlight).entry.id).toBe('Mem0:item_1')
+    expect(await uninstallP).toBe(true)
+    const savedAfter = await saveAfterP
+    expect(savedAfter.entry.id).toBe('after-uninstall')
+    expect(storeA.createCalls).toBe(1)
+
+    const removedAfter = await removeAfterP
+    expect(removedAfter.title).toBe('Local item')
+    expect(storeA.deleteCalls).toBe(0)
+
+    const movedAfter = await moveAfterP
+    expect(movedAfter.id).toBe('proj-item')
+
+    await switchRoP
+    expect(await code(checkRoP)).toBe('read_only')
+
+    // 2. Slow toDriverScope() runs inside exclusive(), so concurrent setProviders() waits for it.
+    await memory.setProviders({ defaultBackend: 'builtin', layerOverrides: { project: BACKEND_A } })
+    gateRepoId = true
+    const slowSaveP = memory.save(scopeOf(), null, draft('Slow scope', 'Still on plugin A.'), BY)
+    await repoIdEnteredPromise
+
+    let switchDone = false
+    const switchBackP = memory.setProviders({ defaultBackend: 'builtin' }).then((cfg) => {
+      switchDone = true
+      return cfg
+    })
+
+    // Flush microtasks/macrotasks: setProviders must remain queued while slowSaveP holds exclusive().
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(switchDone).toBe(false)
+
+    releaseRepoId()
+    const slowSaved = await slowSaveP
+    await switchBackP
+    expect(slowSaved.entry.id).toBe('Mem0:item_2')
+    expect(memory.providersConfig()).toEqual({ defaultBackend: 'builtin' })
+  })
+
+  it('degrades undo persistence failures to warn + undo null while still emitting onChange (#6890)', async () => {
+    const store = makeBackendStore(PLUGIN_A, 'mem0')
+    const { memory, logs } = serviceWithPlugins([store])
+
+    // Block `<root>/undo` with a regular file so writeFileAtomic fails for every undo record.
+    await mkdir(root, { recursive: true })
+    await writeFile(path.join(root, 'undo'), 'blocking file')
+
+    const observed: Array<MemoryScope | undefined> = []
+    memory.onChange((scope) => observed.push(scope))
+
+    // Builtin save (create), save (update), and remove must all succeed, return undo: null, and notify.
+    const bCreated = await memory.save(scopeOf(), null, draft('Builtin note', 'V1.'), USER)
+    expect(bCreated.undo).toBeNull()
+    expect((await memory.get(scopeOf(), bCreated.entry.id))?.body).toBe('V1.')
+    expect(observed.at(-1)).toEqual(scopeOf())
+
+    const bUpdated = await memory.save(
+      scopeOf(),
+      bCreated.entry.id,
+      draft('Builtin note', 'V2.'),
+      USER,
+    )
+    expect(bUpdated.undo).toBeNull()
+    expect((await memory.get(scopeOf(), bCreated.entry.id))?.body).toBe('V2.')
+    expect(observed.at(-1)).toEqual(scopeOf())
+
+    const bRemoved = await memory.remove(scopeOf(), bCreated.entry.id, USER)
+    expect(bRemoved).toEqual({ undo: null, title: 'Builtin note' })
+    expect(await memory.get(scopeOf(), bCreated.entry.id)).toBeNull()
+    expect(observed.at(-1)).toEqual(scopeOf())
+
+    // Plugin save (create), save (update), and remove must likewise succeed, return undo: null, and notify.
+    await memory.setProviders({ defaultBackend: BACKEND_A })
+    observed.length = 0
+
+    const pCreated = await memory.save(GLOBAL, null, draft('Plugin note', 'P1.'), BY)
+    expect(pCreated.undo).toBeNull()
+    expect((await memory.get(GLOBAL, pCreated.entry.id))?.body).toBe('P1.')
+    expect(observed).toEqual([GLOBAL])
+
+    const pUpdated = await memory.save(GLOBAL, pCreated.entry.id, draft('Plugin note', 'P2.'), BY)
+    expect(pUpdated.undo).toBeNull()
+    expect((await memory.get(GLOBAL, pCreated.entry.id))?.body).toBe('P2.')
+    expect(observed).toEqual([GLOBAL, GLOBAL])
+
+    const pRemoved = await memory.remove(GLOBAL, pCreated.entry.id, BY)
+    expect(pRemoved).toEqual({ undo: null, title: 'Plugin note' })
+    expect(await memory.get(GLOBAL, pCreated.entry.id)).toBeNull()
+    expect(observed).toEqual([GLOBAL, GLOBAL, GLOBAL])
+
+    const undoWarns = logs.filter(
+      (entry) => entry.level === 'warn' && entry.message.includes('Could not record memory undo'),
+    )
+    expect(undoWarns).toHaveLength(6)
+  })
+})
+
+describe('MemoryTools independent Bot memory enablement (#6496)', () => {
+  const regularCaller = { sessionId: 'regular-1', project }
+  const botCaller = { sessionId: 'bot-main-1', project }
+  const externalCaller = {
+    sessionId: 'ext-1',
+    project,
+    external: { starterId: 'external:mcp', label: 'External', transport: 'http' as const },
+  }
+  const botId = 'bot-aabbcc112233'
+  const botScope: MemoryScope = { layer: 'bot', botId }
+
+  function makeTools(memory: MemoryService) {
+    const written: Parameters<MemoryToolsDeps['written']>[1][] = []
+    const proposed: Parameters<MemoryToolsDeps['proposed']>[1][] = []
+    const tools = new MemoryTools({
+      service: memory,
+      projectOf: () => project,
+      botOf: (caller) => (caller.sessionId === 'bot-main-1' ? botId : null),
+      directGlobal: () => true,
+      written: (_sessionId, write) => written.push(write),
+      proposed: (_sessionId, proposal) => {
+        proposed.push(proposal)
+        return 'added'
+      },
+      agentOf: () => AGENT,
+    })
+    return { tools, written, proposed }
+  }
+
+  it('scopes Bot memory tools strictly to layer bot when enabled is false and botEnabled is true', async () => {
+    const memory = service()
+    await memory.save(GLOBAL, null, draft('Global user fact', 'User global pref'), USER)
+    await memory.save(scopeOf(), null, draft('Project fact', 'Repo note'), USER)
+    await memory.save(botScope, null, draft('Bot workflow', 'Bot rule'), USER)
+    await memory.setEnabled(false)
+    await memory.setBotEnabled(true)
+
+    const { tools, written } = makeTools(memory)
+
+    // Regular and external callers are refused completely.
+    const regularList = await tools.call(regularCaller, LIST_MEMORIES_TOOL, {})
+    expect(regularList.isError).toBe(true)
+    expect(regularList.structuredContent).toMatchObject({ code: 'off' })
+
+    const extList = await tools.call(externalCaller, LIST_MEMORIES_TOOL, {})
+    expect(extList.isError).toBe(true)
+    expect(extList.structuredContent).toMatchObject({ code: 'off' })
+
+    // Bot caller: list_memories with no layer returns ONLY Bot memory (never leaks global/project).
+    const botList = await tools.call(botCaller, LIST_MEMORIES_TOOL, {})
+    expect(botList.isError).not.toBe(true)
+    const botListText = (botList.content[0] as { text: string }).text
+    expect(botListText).toContain('Bot memory')
+    expect(botListText).toContain('Bot workflow')
+    expect(botListText).not.toContain('Project fact')
+    expect(botListText).not.toContain('Global user fact')
+
+    // Bot caller: explicit project/global calls are refused with code 'off'.
+    for (const forbiddenLayer of ['project', 'global'] as const) {
+      const listRes = await tools.call(botCaller, LIST_MEMORIES_TOOL, { layer: forbiddenLayer })
+      expect(listRes.isError).toBe(true)
+      expect(listRes.structuredContent).toMatchObject({ code: 'off' })
+
+      const saveRes = await tools.call(botCaller, REMEMBER_TOOL, {
+        layer: forbiddenLayer,
+        title: 'Nope',
+        description: 'Nope',
+        body: 'Should not save.',
+      })
+      expect(saveRes.isError).toBe(true)
+      expect(saveRes.structuredContent).toMatchObject({ code: 'off' })
+    }
+
+    // Bot caller: omitting layer in remember defaults to 'bot' even when project is registered.
+    const saved = await tools.call(botCaller, REMEMBER_TOOL, {
+      title: 'Release cadence',
+      description: 'Bump patch weekly',
+      body: 'Follow weekly patch releases.',
+    })
+    expect(saved.isError).not.toBe(true)
+    expect(written).toHaveLength(1)
+    expect(written[0]).toMatchObject({ layer: 'bot', action: 'remember' })
+
+    const savedId = written[0]!.memoryId
+    const readRes = await tools.call(botCaller, READ_MEMORY_TOOL, { layer: 'bot', id: savedId })
+    expect(readRes.isError).not.toBe(true)
+    expect((readRes.content[0] as { text: string }).text).toContain('Follow weekly patch releases.')
+
+    const updateRes = await tools.call(botCaller, UPDATE_MEMORY_TOOL, {
+      layer: 'bot',
+      id: savedId,
+      body: 'Follow bi-weekly patch releases.',
+    })
+    expect(updateRes.isError).not.toBe(true)
+
+    const forgetRes = await tools.call(botCaller, FORGET_MEMORY_TOOL, {
+      layer: 'bot',
+      id: savedId,
+    })
+    expect(forgetRes.isError).not.toBe(true)
+  })
+
+  it('refuses layer bot when enabled is true and botEnabled is false while keeping project/global', async () => {
+    const memory = service()
+    await memory.save(scopeOf(), null, draft('Project fact', 'Repo note'), USER)
+    await memory.save(botScope, null, draft('Bot workflow', 'Bot rule'), USER)
+    await memory.setEnabled(true)
+    await memory.setBotEnabled(false)
+
+    const { tools } = makeTools(memory)
+
+    const listAll = await tools.call(botCaller, LIST_MEMORIES_TOOL, {})
+    expect(listAll.isError).not.toBe(true)
+    const text = (listAll.content[0] as { text: string }).text
+    expect(text).toContain('Project fact')
+    expect(text).not.toContain('Bot workflow')
+
+    const botWrite = await tools.call(botCaller, REMEMBER_TOOL, {
+      layer: 'bot',
+      title: 'Blocked',
+      description: 'Blocked',
+      body: 'Blocked.',
+    })
+    expect(botWrite.isError).toBe(true)
+    expect(botWrite.structuredContent).toMatchObject({ code: 'off' })
+  })
+
+  it('narrows tool schemas to layer bot in bot-only mode via memoryToolsFor', () => {
+    expect(memoryToolsFor({ globalProject: false, bot: false })).toEqual([])
+    const botOnly = memoryToolsFor({ globalProject: false, bot: true })
+    expect(botOnly).toHaveLength(5)
+    for (const tool of botOnly) {
+      const layer = (tool.inputSchema.properties as Record<string, Record<string, unknown>>).layer
+      expect(layer?.enum).toEqual(['bot'])
+      if (tool.name === REMEMBER_TOOL) {
+        expect(layer?.default).toBe('bot')
+      }
+    }
   })
 })

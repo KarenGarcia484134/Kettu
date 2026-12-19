@@ -3,6 +3,7 @@ import type { BaseUIEvent } from '@base-ui/react/types'
 import { isDefaultAgent } from '@shared/agents'
 import type { SessionPinScope, SessionSummary } from '@shared/agent-host'
 import type { BotWorkVisibility } from '@shared/bots'
+import { canCreateChildSession } from '@shared/delegation'
 import {
   archiveWavesForAlone,
   canArchiveSession,
@@ -10,8 +11,15 @@ import {
   rootSessionIds,
 } from '@shared/session-archive'
 import { sessionPinScope, supportsProjectPin } from '@shared/session-pin'
+import type { WorkAtStake } from './running-work'
 
-export { archiveWavesForAlone, canArchiveSession, isBotWorkSessionActive, rootSessionIds }
+export {
+  archiveWavesForAlone,
+  canArchiveSession,
+  canCreateChildSession,
+  isBotWorkSessionActive,
+  rootSessionIds,
+}
 
 export type SessionMenuItem =
   | 'stop'
@@ -269,6 +277,7 @@ export function sessionMenuGroups(
   const { status } = summary
   const forks: SessionMenuItem[] =
     topLevel && canFork ? (worktree ? ['fork', 'forkSame'] : ['fork']) : []
+  const newSubSession: SessionMenuItem[] = canCreateChildSession(summary) ? ['newSubSession'] : []
   const ending: SessionMenuItem[] = [
     ...(place === 'row' ? (['closeTerminals'] as const) : []),
     ...(place === 'more' && leave ? (['leave'] as const) : []),
@@ -297,7 +306,7 @@ export function sessionMenuGroups(
       : [
           recovery,
           [...pinItems, 'unread', 'rename', 'regenerateTitle'],
-          [...forks, 'newSubSession', ...(subagents ? (['subagents'] as const) : [])],
+          [...forks, ...newSubSession, ...(subagents ? (['subagents'] as const) : [])],
           [
             ...(shown ? [] : (['openInSplit'] as const)),
             ...((summary.prs?.length ?? (summary.pr ? 1 : 0)) > 0
@@ -420,11 +429,16 @@ export async function settle(
 }
 
 /**
- * Whether the Delete item's second key deletes at once: no sub-session goes with them and their
- * folders hold no uncommitted file. A folder the host could not read (null) is not known to hold
- * none.
+ * Whether the Delete item's second key deletes at once: no sub-session goes with them, their
+ * folders hold no uncommitted file, and every host confirmed no running work. A folder the host
+ * could not read (`null`) or an unverified running-work check blocks quick delete.
  */
-export function canDeleteAtOnce(files: readonly (number | null)[], withChildren: boolean): boolean {
+export function canDeleteAtOnce(
+  files: readonly (number | null)[],
+  withChildren: boolean,
+  work: Pick<WorkAtStake, 'items' | 'unverified'> | null,
+): boolean {
+  if (!work || work.unverified || work.items.length > 0) return false
   return !withChildren && files.every((count) => count === 0)
 }
 

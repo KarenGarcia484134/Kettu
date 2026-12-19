@@ -1,12 +1,23 @@
 // In-place editor for Settings › Roles (create, starter template, edit custom role, or copy plugin role).
 
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { UserStar01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { EditableKettuRole, SaveKettuRoleParams } from '@shared/agent-host'
-import { PLUGIN_ITEM_NAME } from '@shared/plugins'
+import { resolveModelDisambiguators } from '@shared/provider-model-display'
+import {
+  ROLE_FILE_BYTES,
+  buildRolePreviewMarkdown,
+  isRoleDraftDirty,
+  parseRoleListInput,
+  slugifyRoleTitle,
+  validRoleSlug,
+  validateRoleDraft,
+  type RoleDraftFields,
+} from '@shared/role-editor-draft'
 import type { AgentId } from '@shared/thread'
+import { dialogOpen } from '@renderer/lib/overlay-layers'
 import { Icon } from '@renderer/components/affect/app-shell'
 import {
   AlertDialog,
@@ -19,13 +30,18 @@ import {
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
 import { toast } from '@renderer/components/ui/toast'
+import { UnsavedDot } from '@renderer/components/unsaved-prompt'
+import { rawChoiceModelId } from '@renderer/features/session/composer/model-list'
 import { isSelect } from '@renderer/features/session/composer/options'
 import { menuAgents } from '@renderer/features/session/new-session/start-options'
 import { errorMessage } from '@renderer/lib/host'
+import { isMod } from '@renderer/lib/platform'
+import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentsOn, usableAgents, useAgentsStore } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
+import { runWithoutUnsavedGuard, useUnsavedGuard } from '@renderer/stores/unsaved-guard'
 import { settingsBack } from '@renderer/stores/view'
 import {
   CONFIRM,
@@ -44,86 +60,42 @@ import {
   type RoleStarterTemplateKey,
 } from './role-templates'
 
-const ROLE_FILE_BYTES = 32 * 1024
 const FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
-function slugifyTitle(input: string): string {
-  return input
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .replace(/\.{2,}/g, '.')
-    .slice(0, 64)
-    .replace(/[^a-z0-9]+$/g, '')
-}
-
-function validSlug(slug: string): boolean {
-  return PLUGIN_ITEM_NAME.test(slug) && !slug.includes('..')
-}
-
-function parseListInput(raw: string): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const part of raw.split(/[,，\n]+/)) {
-    const item = part.trim()
-    if (!item || seen.has(item)) continue
-    seen.add(item)
-    out.push(item)
+function pickUniqueCopySlug(base: string, taken: ReadonlySet<string>): string {
+  const cleaned = validRoleSlug(base) ? base : 'custom-role'
+  if (!taken.has(cleaned)) return cleaned
+  const withCustom = `${cleaned}-custom`.slice(0, 64)
+  if (validRoleSlug(withCustom) && !taken.has(withCustom)) return withCustom
+  for (let i = 2; i < 100; i++) {
+    const candidate = `${cleaned}-${i}`.slice(0, 64)
+    if (validRoleSlug(candidate) && !taken.has(candidate)) return candidate
   }
-  return out
+  return cleaned
 }
 
-function yamlScalar(value: string): string {
-  if (
-    value === '' ||
-    /^[\s"'#&*!|>%@`?,-]|[:\n\r]|[\s]$/.test(value) ||
-    /^(?:true|false|null|yes|no|on|off|~|-?\d+(?:\.\d+)?)$/i.test(value)
-  ) {
-    return JSON.stringify(value)
-  }
-  return value
-}
-
-function buildPreviewMarkdown(fields: {
+function toRoleDraftFields(draft: {
   title: string
+  slug: string
   description: string
   agent: string
   model: string
   effort: string
-  skills: readonly string[]
-  mcp: readonly string[]
+  skills: string
+  mcp: string
   instructions: string
-}): string {
-  const lines: string[] = []
-  if (fields.title.trim()) lines.push(`name: ${yamlScalar(fields.title.trim())}`)
-  if (fields.description.trim()) lines.push(`description: ${yamlScalar(fields.description.trim())}`)
-  if (fields.agent.trim()) lines.push(`agent: ${yamlScalar(fields.agent.trim())}`)
-  if (fields.model.trim()) lines.push(`model: ${yamlScalar(fields.model.trim())}`)
-  if (fields.effort.trim()) lines.push(`effort: ${yamlScalar(fields.effort.trim())}`)
-  if (fields.skills.length > 0) {
-    lines.push('skills:')
-    for (const item of fields.skills) lines.push(`  - ${yamlScalar(item)}`)
+}): RoleDraftFields {
+  return {
+    title: draft.title,
+    slug: draft.slug,
+    description: draft.description,
+    agent: draft.agent,
+    model: draft.model,
+    effort: draft.effort,
+    skills: draft.skills,
+    mcp: draft.mcp,
+    instructions: draft.instructions,
   }
-  if (fields.mcp.length > 0) {
-    lines.push('mcp:')
-    for (const item of fields.mcp) lines.push(`  - ${yamlScalar(item)}`)
-  }
-  const body = fields.instructions.replace(/\r\n?/g, '\n').trim()
-  if (lines.length === 0) return body ? `${body}\n` : ''
-  return `---\n${lines.join('\n')}\n---\n\n${body}\n`
-}
-
-function pickUniqueCopySlug(base: string, taken: ReadonlySet<string>): string {
-  const cleaned = validSlug(base) ? base : 'custom-role'
-  if (!taken.has(cleaned)) return cleaned
-  const withCustom = `${cleaned}-custom`.slice(0, 64)
-  if (validSlug(withCustom) && !taken.has(withCustom)) return withCustom
-  for (let i = 2; i < 100; i++) {
-    const candidate = `${cleaned}-${i}`.slice(0, 64)
-    if (validSlug(candidate) && !taken.has(candidate)) return candidate
-  }
-  return cleaned
 }
 
 interface InitialDraft {
@@ -238,7 +210,11 @@ export function RoleEditorPage({
     }
   }, [item, roles, existingUserSlugs, t])
 
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [itemKey, setItemKey] = useState(item)
+  const [persistedSlug, setPersistedSlug] = useState<string | null>(null)
   const [draftKey, setDraftKey] = useState(`${item}:${initial.previousSlug ?? ''}:${initial.mode}`)
+  const [baseline, setBaseline] = useState<RoleDraftFields>(() => toRoleDraftFields(initial))
   const [title, setTitle] = useState(initial.title)
   const [slug, setSlug] = useState(initial.slug)
   const [slugTouched, setSlugTouched] = useState(initial.slugTouched)
@@ -254,9 +230,15 @@ export function RoleEditorPage({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const itemChanged = itemKey !== item
   const currentKey = `${item}:${initial.previousSlug ?? ''}:${initial.mode}`
-  if (draftKey !== currentKey) {
+  if (itemChanged || (persistedSlug === null && draftKey !== currentKey)) {
+    if (itemChanged) {
+      setItemKey(item)
+      setPersistedSlug(null)
+    }
     setDraftKey(currentKey)
+    setBaseline(toRoleDraftFields(initial))
     setTitle(initial.title)
     setSlug(initial.slug)
     setSlugTouched(initial.slugTouched)
@@ -269,6 +251,7 @@ export function RoleEditorPage({
     setInstructions(initial.instructions)
     setError(null)
   }
+  const effectivePreviousSlug = persistedSlug ?? initial.previousSlug
 
   const agents = useAgentsStore(
     useShallow((s) => {
@@ -284,6 +267,20 @@ export function RoleEditorPage({
     return opt?.choices ?? []
   }, [selectedAgentOptions])
 
+  const modelDisambiguators = useMemo(
+    () =>
+      resolveModelDisambiguators(
+        modelChoices.map((choice) => ({
+          key: choice.value,
+          displayName: choice.name,
+          modelId: rawChoiceModelId(choice),
+          sourceId: choice.group ?? '',
+          sourceName: choice.group ?? '',
+        })),
+      ),
+    [modelChoices],
+  )
+
   const effortChoices = useMemo<readonly { value: string; name: string }[]>(() => {
     const byModel = model ? selectedAgentOptions?.levels?.[model] : undefined
     if (isSelect(byModel) && byModel.choices.length > 0) return byModel.choices
@@ -294,12 +291,12 @@ export function RoleEditorPage({
     return FALLBACK_EFFORTS.map((value) => ({ value, name: value }))
   }, [selectedAgentOptions, model])
 
-  const parsedSkills = useMemo(() => parseListInput(skillsText), [skillsText])
-  const parsedMcp = useMemo(() => parseListInput(mcpText), [mcpText])
+  const parsedSkills = useMemo(() => parseRoleListInput(skillsText), [skillsText])
+  const parsedMcp = useMemo(() => parseRoleListInput(mcpText), [mcpText])
 
   const preview = useMemo(
     () =>
-      buildPreviewMarkdown({
+      buildRolePreviewMarkdown({
         title,
         description,
         agent,
@@ -315,84 +312,176 @@ export function RoleEditorPage({
   const previewBytes = useMemo(() => new TextEncoder().encode(preview).length, [preview])
   const trimmedSlug = slug.trim()
   const slugConflict =
-    trimmedSlug !== '' && trimmedSlug !== initial.previousSlug && existingUserSlugs.has(trimmedSlug)
+    trimmedSlug !== '' &&
+    trimmedSlug !== effectivePreviousSlug &&
+    existingUserSlugs.has(trimmedSlug)
   const slugError = !trimmedSlug
     ? null
-    : !validSlug(trimmedSlug)
+    : !validRoleSlug(trimmedSlug)
       ? t('roles.editor.slugInvalid')
       : slugConflict
         ? t('roles.editor.slugExists')
         : null
   const tooLarge = previewBytes > ROLE_FILE_BYTES
-  const canSubmit =
-    !saving &&
-    !deleting &&
-    title.trim().length > 0 &&
-    trimmedSlug.length > 0 &&
-    !slugError &&
-    instructions.trim().length > 0 &&
-    !tooLarge
+  const validationErrorCode = validateRoleDraft({
+    title,
+    slug,
+    instructions,
+    previousSlug: effectivePreviousSlug,
+    existingUserSlugs,
+    previewBytes,
+  })
+  const validationError = validationErrorCode ? t(`roles.editor.${validationErrorCode}`) : null
+  const canSubmit = !saving && !deleting && validationErrorCode === null
 
-  const refreshHostRoles = async () => {
+  const currentDraft = useMemo<RoleDraftFields>(
+    () => ({
+      title,
+      slug,
+      description,
+      agent,
+      model,
+      effort,
+      skills: skillsText,
+      mcp: mcpText,
+      instructions,
+    }),
+    [title, slug, description, agent, model, effort, skillsText, mcpText, instructions],
+  )
+  const draftRef = useRef<RoleDraftFields>(currentDraft)
+  const baselineRef = useRef<RoleDraftFields>(baseline)
+  const mountedRef = useRef(true)
+  const savingRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    draftRef.current = currentDraft
+  }, [currentDraft])
+
+  useLayoutEffect(() => {
+    baselineRef.current = baseline
+  }, [baseline])
+
+  const patchDraftRef = useCallback((patch: Partial<RoleDraftFields>) => {
+    draftRef.current = { ...draftRef.current, ...patch }
+  }, [])
+
+  const isLiveDirty = useCallback(() => isRoleDraftDirty(draftRef.current, baselineRef.current), [])
+  const dirty = useMemo(() => isRoleDraftDirty(currentDraft, baseline), [currentDraft, baseline])
+
+  const refreshHostRoles = useCallback(async () => {
     await onChanged()
     await Promise.allSettled([
       loadKettuRoles(hostId),
       scope.useMarketplaceStore.getState().loadCommandsAndRoles(),
     ])
-  }
+  }, [hostId, onChanged, scope.useMarketplaceStore])
 
-  const handleSave = async () => {
-    if (!canSubmit) return
-    setSaving(true)
-    setError(null)
-    const suggests = {
-      ...(agent.trim() ? { agent: agent.trim() } : {}),
-      ...(model.trim() ? { model: model.trim() } : {}),
-      ...(effort.trim() ? { effort: effort.trim() } : {}),
-    }
-    const needs = {
-      ...(parsedSkills.length > 0 ? { skills: parsedSkills } : {}),
-      ...(parsedMcp.length > 0 ? { mcp: parsedMcp } : {}),
-    }
-    const params: SaveKettuRoleParams = {
-      slug: trimmedSlug,
-      ...(initial.previousSlug && initial.previousSlug !== trimmedSlug
-        ? { previousSlug: initial.previousSlug }
-        : {}),
-      title: title.trim(),
-      ...(description.trim() ? { description: description.trim() } : {}),
-      ...(Object.keys(suggests).length > 0 ? { suggests } : {}),
-      ...(parsedSkills.length > 0 || parsedMcp.length > 0
-        ? { needs: { skills: needs.skills ?? [], mcp: needs.mcp ?? [] } }
-        : {}),
-      body: instructions.trim(),
-    }
-    try {
-      await request('roles.save', params)
-      await refreshHostRoles()
-      toast(
-        initial.mode === 'edit' ? t('roles.toast.updated') : t('roles.toast.created'),
-        undefined,
-        { tone: 'success' },
-      )
-      settingsBack()
-    } catch (err: unknown) {
-      setError(errorMessage(err))
-    } finally {
-      setSaving(false)
-    }
+  const saveDraft = useCallback(
+    async ({ exitOnSuccess }: { exitOnSuccess: boolean }): Promise<boolean> => {
+      if (savingRef.current || !canSubmit) return false
+      savingRef.current = true
+      setSaving(true)
+      setError(null)
+      const savedSnapshot = currentDraft
+      const savedSlug = trimmedSlug
+      const wasExisting = initial.mode === 'edit' || persistedSlug !== null
+      const suggests = {
+        ...(agent.trim() ? { agent: agent.trim() } : {}),
+        ...(model.trim() ? { model: model.trim() } : {}),
+        ...(effort.trim() ? { effort: effort.trim() } : {}),
+      }
+      const needs = {
+        ...(parsedSkills.length > 0 ? { skills: parsedSkills } : {}),
+        ...(parsedMcp.length > 0 ? { mcp: parsedMcp } : {}),
+      }
+      const params: SaveKettuRoleParams = {
+        slug: savedSlug,
+        ...(effectivePreviousSlug && effectivePreviousSlug !== savedSlug
+          ? { previousSlug: effectivePreviousSlug }
+          : {}),
+        title: title.trim(),
+        ...(description.trim() ? { description: description.trim() } : {}),
+        ...(Object.keys(suggests).length > 0 ? { suggests } : {}),
+        ...(parsedSkills.length > 0 || parsedMcp.length > 0
+          ? { needs: { skills: needs.skills ?? [], mcp: needs.mcp ?? [] } }
+          : {}),
+        body: instructions.trim(),
+      }
+      try {
+        await request('roles.save', params)
+        if (mountedRef.current) {
+          setPersistedSlug(savedSlug)
+          setBaseline(savedSnapshot)
+          baselineRef.current = savedSnapshot
+        }
+        await refreshHostRoles()
+        if (!mountedRef.current) return false
+        // Compare the live draft to the saved snapshot so edits typed during save are never lost.
+        const stillDirty = isRoleDraftDirty(draftRef.current, savedSnapshot)
+        if (!stillDirty) {
+          baselineRef.current = savedSnapshot
+        }
+        toast(wasExisting ? t('roles.toast.updated') : t('roles.toast.created'), undefined, {
+          tone: 'success',
+        })
+        if (exitOnSuccess && !stillDirty) {
+          runWithoutUnsavedGuard(settingsBack)
+        }
+        return !stillDirty
+      } catch (err: unknown) {
+        if (mountedRef.current) {
+          setError(errorMessage(err))
+        }
+        return false
+      } finally {
+        savingRef.current = false
+        if (mountedRef.current) {
+          setSaving(false)
+        }
+      }
+    },
+    [
+      agent,
+      canSubmit,
+      currentDraft,
+      description,
+      effectivePreviousSlug,
+      effort,
+      initial.mode,
+      instructions,
+      model,
+      parsedMcp,
+      parsedSkills,
+      persistedSlug,
+      refreshHostRoles,
+      request,
+      t,
+      title,
+      trimmedSlug,
+    ],
+  )
+
+  const handleSave = () => {
+    void saveDraft({ exitOnSuccess: true })
   }
 
   const handleDelete = async () => {
-    if (!initial.previousSlug || deleting) return
+    if (!effectivePreviousSlug || deleting) return
     setDeleting(true)
     setError(null)
     try {
-      await request('roles.delete', { slug: initial.previousSlug })
+      await request('roles.delete', { slug: effectivePreviousSlug })
       await refreshHostRoles()
       toast(t('roles.toast.deleted'))
       setConfirmDelete(false)
-      settingsBack()
+      runWithoutUnsavedGuard(settingsBack)
     } catch (err: unknown) {
       setError(errorMessage(err))
       setConfirmDelete(false)
@@ -413,14 +502,47 @@ export function RoleEditorPage({
       ? t('roles.editor.copySubtitle', { plugin: initial.sourcePluginTitle })
       : t('roles.editor.subtitle')
 
+  const promptName = title.trim() || baseline.title.trim() || pageTitle
+
+  useUnsavedGuard({
+    scope: 'settings',
+    dirty,
+    isDirty: isLiveDirty,
+    name: promptName,
+    validationError,
+    onSave: () => saveDraft({ exitOnSuccess: false }),
+  })
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (isShortcutRecordingActive() || dialogOpen()) return
+      // Ignore shortcuts while Settings search hides the editor.
+      if (rootRef.current?.closest('[hidden]')) return
+      if (!isMod(event) || event.altKey || event.shiftKey) return
+      const key = event.key.toLowerCase()
+      if (key === 's' || key === 'enter') {
+        event.preventDefault()
+        if (canSubmit) void saveDraft({ exitOnSuccess: true })
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [canSubmit, saveDraft])
+
   return (
-    <div className="kro-editor">
+    <div ref={rootRef} className="kro-editor">
       <ItemPageHeader
         back={t('sections.roles')}
         onBack={settingsBack}
         item={item}
         icon={<Icon icon={UserStar01Icon} size={22} />}
-        title={pageTitle}
+        title={
+          <span className="inline-flex items-center gap-2">
+            <span>{pageTitle}</span>
+            {dirty && <UnsavedDot />}
+          </span>
+        }
         subtitle={pageSubtitle}
       />
 
@@ -439,9 +561,14 @@ export function RoleEditorPage({
                   const next = e.target.value
                   setTitle(next)
                   if (!slugTouched) {
-                    const generated = slugifyTitle(next)
-                    if (generated) setSlug(generated)
+                    const generated = slugifyRoleTitle(next)
+                    if (generated) {
+                      setSlug(generated)
+                      patchDraftRef({ title: next, slug: generated })
+                      return
+                    }
                   }
+                  patchDraftRef({ title: next })
                 }}
               />
             </label>
@@ -456,8 +583,10 @@ export function RoleEditorPage({
                 aria-invalid={slugError ? 'true' : undefined}
                 placeholder={t('roles.editor.slugPlaceholder')}
                 onChange={(e) => {
+                  const next = e.target.value.toLowerCase()
                   setSlugTouched(true)
-                  setSlug(e.target.value.toLowerCase())
+                  setSlug(next)
+                  patchDraftRef({ slug: next })
                 }}
               />
               {slugError ? (
@@ -480,7 +609,11 @@ export function RoleEditorPage({
               maxLength={200}
               value={description}
               placeholder={t('roles.editor.descriptionPlaceholder')}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value
+                setDescription(next)
+                patchDraftRef({ description: next })
+              }}
             />
           </label>
 
@@ -502,6 +635,7 @@ export function RoleEditorPage({
                   setAgent(next)
                   setModel('')
                   setEffort('')
+                  patchDraftRef({ agent: next, model: '', effort: '' })
                 }}
               />
             </div>
@@ -515,15 +649,22 @@ export function RoleEditorPage({
                   fullWidth
                   options={[
                     { value: '', label: t('roles.editor.followAgentDefault') },
-                    ...modelChoices.map((choice) => ({
-                      value: choice.value,
-                      label: choice.name,
-                    })),
+                    ...modelChoices.map((choice) => {
+                      const detail = modelDisambiguators.get(choice.value)
+                      return {
+                        value: choice.value,
+                        label: choice.name,
+                        ...(detail ? { meta: detail, hint: detail } : {}),
+                      }
+                    }),
                     ...(model && !modelChoices.some((c) => c.value === model)
                       ? [{ value: model, label: model }]
                       : []),
                   ]}
-                  onChange={setModel}
+                  onChange={(next) => {
+                    setModel(next)
+                    patchDraftRef({ model: next })
+                  }}
                 />
               </div>
             ) : (
@@ -535,7 +676,11 @@ export function RoleEditorPage({
                   maxLength={120}
                   value={model}
                   placeholder={t('roles.editor.modelPlaceholder')}
-                  onChange={(e) => setModel(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value
+                    setModel(next)
+                    patchDraftRef({ model: next })
+                  }}
                 />
               </label>
             )}
@@ -556,7 +701,10 @@ export function RoleEditorPage({
                     ? [{ value: effort, label: effort }]
                     : []),
                 ]}
-                onChange={setEffort}
+                onChange={(next) => {
+                  setEffort(next)
+                  patchDraftRef({ effort: next })
+                }}
               />
             </div>
           </div>
@@ -569,7 +717,11 @@ export function RoleEditorPage({
                 className="k-input--full k-mono"
                 value={skillsText}
                 placeholder={t('roles.editor.skillsPlaceholder')}
-                onChange={(e) => setSkillsText(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setSkillsText(next)
+                  patchDraftRef({ skills: next })
+                }}
               />
               <span className="kro-field__hint">{t('roles.editor.needsHint')}</span>
             </label>
@@ -581,7 +733,11 @@ export function RoleEditorPage({
                 className="k-input--full k-mono"
                 value={mcpText}
                 placeholder={t('roles.editor.mcpPlaceholder')}
-                onChange={(e) => setMcpText(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setMcpText(next)
+                  patchDraftRef({ mcp: next })
+                }}
               />
               <span className="kro-field__hint">{t('roles.editor.needsHint')}</span>
             </label>
@@ -603,7 +759,11 @@ export function RoleEditorPage({
               value={instructions}
               aria-invalid={tooLarge ? 'true' : undefined}
               placeholder={t('roles.editor.instructionsPlaceholder')}
-              onChange={(e) => setInstructions(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value
+                setInstructions(next)
+                patchDraftRef({ instructions: next })
+              }}
             />
             {tooLarge && <span className="kro-field__error">{t('roles.editor.tooLarge')}</span>}
           </label>
@@ -624,7 +784,7 @@ export function RoleEditorPage({
       <ControlError error={error} wrap />
 
       <div className="kro-footer">
-        {initial.mode === 'edit' && initial.previousSlug && (
+        {initial.mode === 'edit' && effectivePreviousSlug && (
           <DangerButton
             busy={deleting}
             disabled={saving || deleting}
@@ -634,10 +794,14 @@ export function RoleEditorPage({
           </DangerButton>
         )}
         <div className="kro-footer__end">
-          <SetButton variant="secondary" disabled={saving || deleting} onClick={settingsBack}>
+          <SetButton
+            variant="secondary"
+            disabled={saving || deleting}
+            onClick={() => runWithoutUnsavedGuard(settingsBack)}
+          >
             {t('common:actions.cancel')}
           </SetButton>
-          <SetButton variant="primary" disabled={!canSubmit} onClick={() => void handleSave()}>
+          <SetButton variant="primary" disabled={!canSubmit} onClick={handleSave}>
             {saving ? t('roles.editor.saving') : t('roles.editor.save')}
           </SetButton>
         </div>
@@ -647,7 +811,7 @@ export function RoleEditorPage({
         <AlertDialogContent className={CONFIRM}>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {t('roles.deleteConfirm.title', { title: title.trim() || initial.previousSlug })}
+              {t('roles.deleteConfirm.title', { title: title.trim() || effectivePreviousSlug })}
             </AlertDialogTitle>
             <AlertDialogDescription>{t('roles.deleteConfirm.description')}</AlertDialogDescription>
           </AlertDialogHeader>

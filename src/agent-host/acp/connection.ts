@@ -36,10 +36,13 @@ import {
   harnessOf,
   parseAgyInlineWarning,
   type AgentId,
+  type BackgroundTaskView,
   type ConfigOption,
+  type Patch,
   type PendingConfig,
   type PermissionOption,
   type TokenTotals,
+  type ToolEntry,
 } from '@shared/thread'
 import {
   AgentRequestError,
@@ -76,6 +79,7 @@ import { getEnv, type Env } from '../find-command'
 import {
   findCommandRoots,
   findUniqueDirectChild,
+  isProcess,
   processControl,
   stopCommandInTree,
   type ProcessControl,
@@ -156,6 +160,7 @@ import {
   findAgyTaskLogFromTranscript,
   readFileLogSlice,
   resolveSafeAgyTaskLogFile,
+  type AgyTaskTranscriptCompletion,
 } from './agy-task-log'
 import {
   agyModelOptionOf,
@@ -275,6 +280,7 @@ import {
   describeAgyForm,
   OpenAsks,
 } from './agy-questions'
+import { DROID_ELICITATION, askDroidInCard, describeDroidForm } from './droid-questions'
 import {
   AgySubagents,
   agyStore,
@@ -301,6 +307,12 @@ import {
   AgyNotFoundRetryState,
   isAgyTransientNotFound,
 } from './agy-not-found-retry'
+import {
+  AgyStreamRetryWatcher,
+  parseAcpRetryUpdate,
+  sanitizeModelRetryError,
+  type ModelRetryEffect,
+} from './agy-stream-retry'
 import { addModels, PromptChain, steersAgy, type ChainAnswer } from './agy-steering'
 import {
   agyAutoAllowed,
@@ -313,7 +325,14 @@ import {
   type AgyAutoAllow,
 } from './agy-tools'
 import { fromCodeMode } from './code-mode'
-import { fromCodebuddy, parseCodebuddyContextBreakdown } from './codebuddy-tools'
+import {
+  codebuddyModelSelection,
+  fromCodebuddy,
+  isCodebuddyModelDependentOption,
+  parseCodebuddyContextBreakdown,
+  type CodebuddyInitialModel,
+  type CodebuddyModelSyncResult,
+} from './codebuddy-tools'
 import {
   CURSOR_PARAMETERIZED_MODEL_PICKER_META,
   encodeCursorConfigValue,
@@ -347,6 +366,7 @@ import {
 import { askedCall, mcpNaming, ownCall, streamedWrite, type McpNaming } from './kettu-calls'
 import { OmpBackgroundWait } from './omp-background-wait'
 import { ownTitles } from './own-titles'
+import { providerModelRefusal } from './provider-model'
 import { formatRpcErrorMessage } from './rpc-error'
 import { DELEGATED_SIGN_IN, delegatedSignInStart, requestUrlElicitation } from './sign-in'
 
@@ -446,6 +466,8 @@ const SESSION_PROCESS_META = 'sh.kettu/session-process'
 const REUSE_CHILD_META = 'sh.kettu/reuse-child'
 /** Timeout for in-process `agy acp` `/usage` quota reads. */
 const AGY_ACP_USAGE_TIMEOUT_MS = 15_000
+/** Default interval (ms) for reconciling running agy background commands against process/transcript state. */
+const DEFAULT_AGY_COMMAND_RECONCILE_MS = 5_000
 
 /** Whether a user prompt is a standalone `/usage` slash command for `agy acp`. */
 function isAgyUsagePrompt(prompt: readonly PromptBlock[]): boolean {
@@ -531,6 +553,10 @@ export interface AcpOptions {
   agySwarmDebounceMs?: number
   /** 可选的 agy Swarm 磁盘轮询兜底毫秒数，便于单元测试注入。 */
   agySwarmPollMs?: number
+  /** Optional poll interval (ms) for reconciling exited agy background commands; 0 disables. */
+  agyCommandReconcileMs?: number
+  /** Optional poll interval (ms) for watching agy acp-server logs for model stream retries; 0 disables. */
+  agyStreamRetryPollMs?: number
   /** ACP protocol selection for dual-stack negotiation: auto-negotiate (default), v1, or v2. */
   protocol?: 'auto' | 1 | 2
 }
@@ -572,6 +598,7 @@ export function v1ClientCapabilities(agentId?: AgentId): Record<string, unknown>
   const harness = agentId ? harnessOf(agentId) : undefined
   if (harness === 'antigravity') return { ...CLIENT_CAPABILITIES, elicitation: AGY_ELICITATION }
   if (harness === 'omp') return { ...CLIENT_CAPABILITIES, elicitation: OMP_ELICITATION }
+  if (harness === 'droid') return { ...CLIENT_CAPABILITIES, elicitation: DROID_ELICITATION }
   if (harness === 'goose') return GOOSE_CLIENT_CAPABILITIES
   if (harness === 'cursor') return CURSOR_CLIENT_CAPABILITIES
   return CLIENT_CAPABILITIES
@@ -1008,6 +1035,8 @@ export class AcpConnection implements AgentConnection {
   private readonly ompAccess = new Map<string, OmpAccess>()
   /** Monotonic counter for synthetic tool call IDs on OMP form elicitations. */
   private ompElicitationSeq = 0
+  /** Monotonic counter for synthetic tool call IDs on Factory Droid form elicitations. */
+  private droidElicitationSeq = 0
   /** Cursor 被规范化为布尔开关的字符串下拉选项编码表，供 `setConfigOption` 还原线上字符串值。 */
   private readonly cursorBooleanSelects = new Map<string, CursorBooleanSelectEncoding>()
   /** Sessions whose model selector came from legacy ACP `models` (`SessionModelState`) or Hermes config fallback. */
@@ -1034,6 +1063,10 @@ export class AcpConnection implements AgentConnection {
   private readonly sessionProcesses = new Map<string, ProcessId>()
   /** 已执行过一次性 OS 进程绑定探测的 agy 后台命令 toolCallId（按 sessionId 分组防重复）。 */
   private readonly agyBoundProbed = new Map<string, Set<string>>()
+  /** Periodic liveness reconciler timers per agy session while background commands are running. */
+  private readonly agyCommandReconcilers = new Map<string, ReturnType<typeof setInterval>>()
+  /** Single-flight guard preventing overlapping background-command reconciliations per session. */
+  private readonly agyReconciling = new Set<string>()
   /** agy's sub-agents, once `initialize` named a version they were measured on. */
   private subagents: AgySubagents | null = null
   /** Antigravity Swarm 只读监听与无盘降级引擎。 */
@@ -1060,6 +1093,8 @@ export class AcpConnection implements AgentConnection {
   private readonly acpMetrics: AcpMetrics | null = null
   /** Detects when agy finished replying and is idle waiting on background work. */
   private agyWait: AgyBackgroundWait | null = null
+  /** Watches active agy prompts' acp-server logs for upstream stream timeout/retry events. */
+  private agyStreamRetry: AgyStreamRetryWatcher | null = null
   /** Detects when OMP finished replying and is held open waiting on async background jobs. */
   private ompWait: OmpBackgroundWait | null = null
   /** Per-session streaming strippers for agy's hidden `<!--kettu-next: ...-->` marker. */
@@ -1089,6 +1124,16 @@ export class AcpConnection implements AgentConnection {
   >()
   /** CodeBuddy 2.188+ 通过 `usage_update._meta['codebuddy.ai/usageByCategory']` 推送的最新上下文明细缓存。 */
   private readonly codebuddyContext = new Map<string, ContextBreakdown>()
+  /**
+   * CodeBuddy sessions whose reported initial model has not yet been sent back explicitly.
+   * CodeBuddy CLI reports a resolved `currentModelId` on `session/new`, `load`, `resume`, and
+   * `fork` while leaving its runtime `requestOptions.model` and `options.model` empty until the
+   * client explicitly sets the model; without an explicit sync, prompts fall back to the CLI's
+   * default free model.
+   */
+  private readonly codebuddyUnsyncedModels = new Map<string, CodebuddyInitialModel>()
+  /** CodeBuddy sessions whose runtime model has already been explicitly synced in this attachment. */
+  private readonly codebuddySyncedModels = new Set<string>()
   /** 仅在 Antigravity 连接上挂载：从本地轨迹库只读获取官方精确上下文分类构成。 */
   readonly readContext?: (
     sessionId: string,
@@ -1531,6 +1576,29 @@ export class AcpConnection implements AgentConnection {
             throw RequestError.invalidParams(undefined, detail)
           }
         }
+        if (this.droid && asked && typeof sessionId === 'string') {
+          const answer = await this.openAsks.run(ctx.params, ctx.signal, (signal) =>
+            askDroidInCard(ctx.params, {
+              fallbackToolCallId: `droid-elicit-${++this.droidElicitationSeq}`,
+              target: asked,
+              signal,
+              agentName: this.hooks.name,
+              log: (message) => hooks.log('info', message, { sessionId }),
+            }),
+          )
+          if (answer) return answer
+          if (ctx.params.mode === 'form') {
+            const info = describeDroidForm(ctx.params)
+            const detail = `unrecognized droid form elicitation (toolCallId=${info.toolCallId ?? 'none'}, keys=${info.keys.join(',') || 'none'})`
+            hooks.ignored(sessionId, detail)
+            hooks.log('warn', detail, {
+              sessionId,
+              toolCallId: info.toolCallId,
+              keys: info.keys,
+            })
+            return { action: 'decline' }
+          }
+        }
         // Otherwise only a sign-in's page is taken, on the client that asked for that sign-in.
         const page = requestUrlElicitation(ctx.params)
         const signIn = page ? this.signInRequests.get(page.requestId) : undefined
@@ -1680,63 +1748,68 @@ export class AcpConnection implements AgentConnection {
             }),
           )
         }
+        const finalizeEnded = (
+          status: Exclude<BackgroundTaskView['status'], 'running'>,
+          summary: string | null,
+        ): void => {
+          commands.markEnded(taskId, status, summary)
+          const target = this.targets.get(sessionId)
+          if (target) this.showCommands(target, commands)
+          this.syncAgyCommandReconciler(sessionId, commands)
+          if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
+            this.triggerSwitchPending(sessionId)
+          }
+        }
         const root = this.sessionProcessRoot(sessionId)
         if (!root) {
-          throw new AgentRequestError('agent_error', t('session.backgroundTaskProcessMissing'))
+          const completed = await this.resolveAgyTaskCompletion(sessionId, taskId, task, commands)
+          this.hooks.log(
+            'warn',
+            `Background agy command ${taskId} has no live session process root; reconciling board state`,
+          )
+          finalizeEnded(
+            completed?.status ?? 'stopped',
+            completed?.summary ?? t('session.backgroundTaskAlreadyExited'),
+          )
+          return
         }
         const control = this.hooks.processControl ?? processControl(this.hooks.platform ?? platform)
         const outcome = await stopCommandInTree(control, root, task.command, task.startedAt, {
           boundProcess: task.boundProcess,
         })
         if (outcome.status === 'exited') {
+          const completed = await this.resolveAgyTaskCompletion(sessionId, taskId, task, commands)
           this.hooks.log(
             'info',
             `Background agy command ${taskId} (pid: ${outcome.pid}) had already exited; reconciling board state`,
           )
-          commands.markEnded(taskId, 'completed', t('session.backgroundTaskAlreadyExited'))
-          const target = this.targets.get(sessionId)
-          if (target) this.showCommands(target, commands)
-          if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-            this.triggerSwitchPending(sessionId)
-          }
+          finalizeEnded(
+            completed?.status ?? 'completed',
+            completed?.summary ?? t('session.backgroundTaskAlreadyExited'),
+          )
           return
         }
         if (outcome.status === 'missing') {
-          // 若进程树中未匹配且此前未绑定过 PID，检查同会话 transcript 是否已明确记录该任务结束，
-          // 仅在有确凿结束证据时收口状态，绝不把独立进程中仍在运行的任务误判为已退出。
-          if (task.taskId || task.logPath) {
-            const appDataDir =
-              this.agyAppDataDirOf(sessionId) ??
-              (this.hooks.agyAppDataDir
-                ? await this.hooks.agyAppDataDir(sessionId)
-                : await resolveAgyAppDataDir(sessionId, hooks.home)) ??
-              DEFAULT_AGY_APP_DATA_DIR
-            const completed = await findAgyTaskCompletionFromTranscript(
-              sessionId,
-              task.taskId,
-              task.logPath,
-              hooks.home,
-              appDataDir,
+          const completed = await this.resolveAgyTaskCompletion(sessionId, taskId, task, commands)
+          if (completed) {
+            this.hooks.log(
+              'info',
+              `Background agy command ${taskId} confirmed finished via transcript (${completed.status}); reconciling board state`,
             )
-            if (completed) {
-              this.hooks.log(
-                'info',
-                `Background agy command ${taskId} confirmed finished via transcript (${completed.status}); reconciling board state`,
-              )
-              commands.markEnded(
-                taskId,
-                completed.status,
-                completed.summary ?? t('session.backgroundTaskAlreadyExited'),
-              )
-              const target = this.targets.get(sessionId)
-              if (target) this.showCommands(target, commands)
-              if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-                this.triggerSwitchPending(sessionId)
-              }
-              return
-            }
+            finalizeEnded(
+              completed.status,
+              completed.summary ?? t('session.backgroundTaskAlreadyExited'),
+            )
+            return
           }
-          throw new AgentRequestError('agent_error', t('session.backgroundTaskProcessMissing'))
+          // Process is absent from the agent process tree; converge stale running state instead
+          // of trapping the entry in a permanent running state on Stop.
+          this.hooks.log(
+            'warn',
+            `Background agy command ${taskId} was not found in the agent process tree; reconciling stale running state`,
+          )
+          finalizeEnded('stopped', t('session.backgroundTaskAlreadyExited'))
+          return
         }
         if (outcome.status === 'ambiguous') {
           throw new AgentRequestError('agent_error', t('session.backgroundTaskProcessAmbiguous'))
@@ -1751,12 +1824,7 @@ export class AcpConnection implements AgentConnection {
           'info',
           `Stopped agy background command ${taskId} (pids: ${outcome.pids.join(', ')})`,
         )
-        commands.markStopped(taskId, t('session.backgroundTaskStoppedByUser'))
-        const target = this.targets.get(sessionId)
-        if (target) this.showCommands(target, commands)
-        if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-          this.triggerSwitchPending(sessionId)
-        }
+        finalizeEnded('stopped', t('session.backgroundTaskStoppedByUser'))
       }
       this.taskLog = async (sessionId, taskId, options) => {
         const commands = this.agyCommands.get(sessionId)
@@ -1789,7 +1857,14 @@ export class AcpConnection implements AgentConnection {
             hooks.home,
             appDataDir,
           )
-          if (logFile) commands.setResolvedLogPath(taskId, logFile)
+          if (logFile && commands.setResolvedLogPath(taskId, logFile)) {
+            const target = this.targets.get(sessionId)
+            if (target) this.showCommands(target, commands)
+            this.syncAgyCommandReconciler(sessionId, commands)
+            if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
+              this.triggerSwitchPending(sessionId)
+            }
+          }
         }
         if (!logFile) {
           return {
@@ -1890,11 +1965,14 @@ export class AcpConnection implements AgentConnection {
           hooks.traffic('in', message)
           const variant = unknownVariant(message)
           if (variant) {
-            const sessionId = (message as { params: { sessionId?: unknown } }).params.sessionId
-            hooks.ignored(
-              typeof sessionId === 'string' ? sessionId : null,
-              `session update ${variant}`,
-            )
+            const params = (message as { params: { sessionId?: unknown; update?: unknown } }).params
+            const sessionId = typeof params.sessionId === 'string' ? params.sessionId : null
+            const retry = parseAcpRetryUpdate(params.update)
+            if (retry && sessionId) {
+              this.deliverModelRetry(sessionId, retry)
+              return
+            }
+            hooks.ignored(sessionId, `session update ${variant}`)
             return
           }
           controller.enqueue(this.normalizeIncomingMessage(message))
@@ -1976,6 +2054,11 @@ export class AcpConnection implements AgentConnection {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'omp'
   }
 
+  /** Whether this connection belongs to Factory Droid, including its added agents. */
+  private get droid(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'droid'
+  }
+
   private get grok(): boolean {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'grok'
   }
@@ -1994,6 +2077,14 @@ export class AcpConnection implements AgentConnection {
 
   private map(sessionId: string, update: SessionUpdate, ctx: MapperContext): MapperOutput {
     if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') {
+      if (
+        this.codebuddy &&
+        update.sessionUpdate === 'config_option_update' &&
+        !this.codebuddySyncedModels.has(sessionId)
+      ) {
+        const selection = codebuddyModelSelection(this.config(update.configOptions, null))
+        if (selection) this.codebuddyUnsyncedModels.set(sessionId, selection)
+      }
       if (
         (this.cursor || this.agy || this.hermes || this.legacyModelSessions.has(sessionId)) &&
         update.sessionUpdate === 'config_option_update'
@@ -2316,8 +2407,11 @@ export class AcpConnection implements AgentConnection {
     }
     if (this.shouldSuppressAgyRestartUpdate(sessionId, update)) return
     if (!target.context().replaying && matchesAgyServerRestartUpdate(update)) {
-      // agy stopped all subagents when its server restarted; converge tracked running children.
-      void this.subagents?.reconcileRestarted(this.agyRootOf(sessionId))
+      // agy stopped all subagents and background tasks when its server restarted; converge both.
+      const rootId = this.agyRootOf(sessionId)
+      void this.subagents?.reconcileRestarted(rootId)
+      this.stopSessionCommandsForRestart(sessionId)
+      if (rootId !== sessionId) this.stopSessionCommandsForRestart(rootId)
     }
     if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
       const replaying = target.context().replaying
@@ -2457,6 +2551,17 @@ export class AcpConnection implements AgentConnection {
       }
       this.ompWait?.onUpdate(sessionId, update, replaying)
       this.applyUpdate(sessionId, update, target)
+      if (
+        !replaying &&
+        (update.sessionUpdate === 'agent_message_chunk' ||
+          update.sessionUpdate === 'agent_thought_chunk' ||
+          update.sessionUpdate === 'tool_call' ||
+          update.sessionUpdate === 'tool_call_update' ||
+          update.sessionUpdate === 'compaction_update' ||
+          update.sessionUpdate === 'compaction_summary_chunk')
+      ) {
+        this.agyStreamRetry?.onActivity(sessionId)
+      }
       this.noteCommand(sessionId, update, target)
       this.subagents?.noted(sessionId, update, replaying)
       this.agySwarm?.noted(sessionId, update, replaying)
@@ -2648,6 +2753,7 @@ export class AcpConnection implements AgentConnection {
     if (access) access.pending = null
     this.agyPlans.delete(sessionId)
     this.agyBuildModes.delete(sessionId)
+    this.stopAgyCommandReconciler(sessionId)
     this.agyCommands.get(sessionId)?.dispose()
     this.agyCommands.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
@@ -2662,11 +2768,14 @@ export class AcpConnection implements AgentConnection {
     this.agyMetrics?.forget(sessionId)
     this.acpMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
+    this.agyStreamRetry?.forget(sessionId)
     this.ompWait?.forget(sessionId)
     this.agySwarm?.forget(sessionId)
     this.clearLoadedSubagentsOf(sessionId)
     this.agyWindows.delete(sessionId)
     this.codebuddyContext.delete(sessionId)
+    this.codebuddyUnsyncedModels.delete(sessionId)
+    this.codebuddySyncedModels.delete(sessionId)
     this.agySuggestions.delete(sessionId)
     this.agyPendingCompact.delete(sessionId)
     this.clearAgyCleanResume(sessionId)
@@ -2702,6 +2811,9 @@ export class AcpConnection implements AgentConnection {
     this.cancelAllPromptConfigWaiters()
     this.cancelTraces.clear()
     this.prompting.clear()
+    for (const timer of this.agyCommandReconcilers.values()) clearInterval(timer)
+    this.agyCommandReconcilers.clear()
+    this.agyReconciling.clear()
     for (const commands of this.agyCommands.values()) commands.dispose()
     this.agyCommands.clear()
     this.sessionProcesses.clear()
@@ -2711,6 +2823,7 @@ export class AcpConnection implements AgentConnection {
     this.agyMetrics?.stop()
     this.acpMetrics?.stop()
     this.agyWait?.stop()
+    this.agyStreamRetry?.stop()
     this.ompWait?.stop()
     this.agySwarm?.stop()
     this.loadedSubagents.clear()
@@ -2730,6 +2843,8 @@ export class AcpConnection implements AgentConnection {
     this.cursorBooleanSelects.clear()
     this.legacyModelSessions.clear()
     this.sessionModelConfigs.clear()
+    this.codebuddyUnsyncedModels.clear()
+    this.codebuddySyncedModels.clear()
     this.hermesConfigOption = null
     this.connection.close()
     this.transport.close()
@@ -2793,6 +2908,33 @@ export class AcpConnection implements AgentConnection {
 
   private async toAsyncError(error: unknown, sinceMs: number): Promise<AgentRequestError> {
     return this.verifyAgyAuthError(this.toError(error), sinceMs)
+  }
+
+  private agyHomeDir(): string | null {
+    const platform = this.hooks.platform ?? (process.platform as Platform)
+    return (
+      this.hooks.home ??
+      (this.hooks.env
+        ? (getEnv(this.hooks.env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? null)
+        : null)
+    )
+  }
+
+  private hasConcurrentAgySession(sessionId: string, pid: number): boolean {
+    if (this.subagents?.running(sessionId) === true) return true
+    for (const otherId of this.prompting.keys()) {
+      if (otherId === sessionId) continue
+      if (this.agyWait?.isWaiting(otherId) === true) continue
+      if (this.sessionProcessRoot(otherId)?.pid === pid) return true
+    }
+    return false
+  }
+
+  private deliverModelRetry(sessionId: string, effect: ModelRetryEffect): void {
+    if (this.muted.has(sessionId) || this.isClosed) return
+    const target = this.targets.get(sessionId)
+    if (!target || target.context().replaying) return
+    target.apply({ patches: [], effects: [effect] })
   }
 
   private async verifyAgyAuthError(
@@ -3021,7 +3163,8 @@ export class AcpConnection implements AgentConnection {
                 void this.agySwarm?.refresh(this.agyRootOf(parentId))
               },
               swarmMemberFor: (childId, parentId, agentName) => {
-                const snap = this.agySwarm?.snapshotOf(this.agyRootOf(parentId))
+                const rootId = this.agyRootOf(parentId)
+                const snap = this.agySwarm?.snapshotOf(rootId)
                 if (!snap) return null
                 const matched =
                   snap.members.find(
@@ -3031,13 +3174,18 @@ export class AcpConnection implements AgentConnection {
                     ? snap.members.find((m) => m.role !== 'coordinator' && m.name === agentName)
                     : undefined)
                 if (!matched) return null
+                const diskState = this.agySwarm?.diskMemberStateOf(
+                  rootId,
+                  matched.conversationId || childId,
+                  matched.name,
+                )
                 return {
                   name: matched.name,
                   role: inferSwarmWorkerRole(matched.name, matched.role),
                   model: matched.model,
                   workspaceMode: matched.workspaceMode,
-                  killed: matched.state === 'killed',
-                  state: matched.state,
+                  killed: matched.state === 'killed' || diskState === 'killed',
+                  state: diskState ?? matched.state,
                 }
               },
               log: (level, message) => this.hooks.log(level, message),
@@ -3070,7 +3218,16 @@ export class AcpConnection implements AgentConnection {
               patches: [{ op: 'session.update', changes: { swarm: snapshot } }],
               effects: [],
             })
-            this.subagents?.syncSwarmSnapshot(coordinatorId, snapshot)
+            this.subagents?.syncSwarmSnapshot(
+              coordinatorId,
+              snapshot,
+              this.agySwarm?.diskMemberStatesOf(coordinatorId) ?? undefined,
+            )
+          },
+          onMemberDiskWake: (_coordinatorId, conversationIds) => {
+            for (const convId of conversationIds) {
+              this.subagents?.noteSwarmMemberDiskWake(convId)
+            }
           },
           log: (level, message) => this.hooks.log(level, message),
           debounceMs: this.hooks.agySwarmDebounceMs,
@@ -3114,6 +3271,7 @@ export class AcpConnection implements AgentConnection {
                     : commands.setWaiting(false, now)
                 if (waiting) this.bindBackgroundCommands(sessionId, commands)
                 if (changed) this.showCommands(target, commands)
+                this.syncAgyCommandReconciler(sessionId, commands)
               }
               target.apply({
                 patches: [],
@@ -3129,6 +3287,23 @@ export class AcpConnection implements AgentConnection {
     if (this.agyWait) {
       const wait = this.agyWait
       void this.connection.closed.then(() => wait.stop())
+    }
+    this.agyStreamRetry?.stop()
+    this.agyStreamRetry = this.agy
+      ? new AgyStreamRetryWatcher({
+          home: () => this.agyHomeDir(),
+          platform: this.hooks.platform,
+          processOf: (sessionId) => this.sessionProcessRoot(sessionId),
+          appDataDirOf: (sessionId) => this.agyAppDataDirOf(sessionId),
+          isWaitingBackground: (sessionId) => this.agyWait?.isWaiting(sessionId) === true,
+          hasConcurrentSession: (sessionId, pid) => this.hasConcurrentAgySession(sessionId, pid),
+          emit: (sessionId, effect) => this.deliverModelRetry(sessionId, effect),
+          pollMs: this.hooks.agyStreamRetryPollMs,
+        })
+      : null
+    if (this.agyStreamRetry) {
+      const retryWatcher = this.agyStreamRetry
+      void this.connection.closed.then(() => retryWatcher.stop())
     }
     this.ompWait?.stop()
     this.ompWait = this.omp
@@ -3344,11 +3519,7 @@ export class AcpConnection implements AgentConnection {
       this.openedAgy(response.sessionId, cwd, options)
       this.agyMetrics?.onNewSession(response.sessionId)
     }
-    const hasNativeModelOption = (response.configOptions ?? []).some(
-      (option) =>
-        option.category === 'model' &&
-        (option.type !== 'select' || (option.options?.length ?? 0) > 0),
-    )
+    const hasNativeModelOption = this.hasNativeModelOption(response.configOptions)
     const ensuredConfig = await this.ensureAgyModelForSession(
       response.sessionId,
       this.config(response.configOptions, response.modes, response._meta),
@@ -3358,22 +3529,24 @@ export class AcpConnection implements AgentConnection {
       },
     )
     const openedConfig = this.opened(response.sessionId, cwd, options, ensuredConfig, full)
-    return {
-      sessionId: response.sessionId,
-      config: await this.openedHermes(
+    const config = await this.openedHermes(
+      response.sessionId,
+      await this.openedProviderModel(
         response.sessionId,
-        await this.openedGemini(
+        await this.openedOmp(
           response.sessionId,
-          await this.openedOmp(
-            response.sessionId,
-            cwd,
-            await this.openedGrok(response.sessionId, openedConfig, options),
-            options,
-          ),
+          cwd,
+          await this.openedGrok(response.sessionId, openedConfig, options),
           options,
         ),
-        hasNativeModelOption,
+        options,
       ),
+      hasNativeModelOption,
+    )
+    this.noteCodebuddyUnsyncedModel(response.sessionId, config, options)
+    return {
+      sessionId: response.sessionId,
+      config,
     }
   }
 
@@ -3391,7 +3564,8 @@ export class AcpConnection implements AgentConnection {
       await this.agySessionArgsMeta(sessionId),
       grokMeta,
     )
-    // The replay shows its sub-agents again, below.
+    // The replay shows its sub-agents again, below; drop stale background commands from any prior run.
+    this.clearSessionCommands(sessionId)
     this.subagents?.forget(sessionId)
     this.agySwarm?.forget(sessionId)
     this.clearLoadedSubagentsOf(sessionId)
@@ -3444,30 +3618,30 @@ export class AcpConnection implements AgentConnection {
     if (this.agySwarm?.snapshotOf(sessionId)) {
       await this.agySwarm.refresh(sessionId)
     }
-    const hasNativeModelOption = (response.configOptions ?? []).some(
-      (option) => option.category === 'model',
-    )
+    const hasNativeModelOption = this.hasNativeModelOption(response.configOptions)
     const ensuredConfig = await this.ensureAgyModelForSession(
       sessionId,
       this.config(response.configOptions, response.modes, response._meta),
       { applyRemote: options.hidden !== 'options' && options.hidden !== 'limits' },
     )
     const openedConfig = this.opened(sessionId, cwd, options, ensuredConfig)
-    return {
-      config: await this.openedHermes(
+    const config = await this.openedHermes(
+      sessionId,
+      await this.openedProviderModel(
         sessionId,
-        await this.openedGemini(
+        await this.openedOmp(
           sessionId,
-          await this.openedOmp(
-            sessionId,
-            cwd,
-            await this.openedGrok(sessionId, openedConfig, options),
-            options,
-          ),
+          cwd,
+          await this.openedGrok(sessionId, openedConfig, options),
           options,
         ),
-        hasNativeModelOption,
+        options,
       ),
+      hasNativeModelOption,
+    )
+    this.noteCodebuddyUnsyncedModel(sessionId, config, options)
+    return {
+      config,
       ...(modelFallback ? { modelFallback } : {}),
     }
   }
@@ -3496,9 +3670,7 @@ export class AcpConnection implements AgentConnection {
     } finally {
       this.finishAgySuggestion(sessionId, this.targets.get(sessionId), 'replay')
     }
-    const hasNativeModelOption = (response.configOptions ?? []).some(
-      (option) => option.category === 'model',
-    )
+    const hasNativeModelOption = this.hasNativeModelOption(response.configOptions)
     return {
       config: await this.openedHermes(
         sessionId,
@@ -3592,14 +3764,13 @@ export class AcpConnection implements AgentConnection {
     this.allowWithoutAsking(sessionId, options)
     this.openedAgy(sessionId, cwd, options)
     this.agyMetrics?.onExistingSession(sessionId)
-    // Its process started again, without the sub-agents it ran.
+    // Its process started again, without the sub-agents or background commands it ran.
+    this.clearSessionCommands(sessionId)
     this.clearLoadedSubagentsOf(sessionId)
     await this.subagents?.reconcileRestarted(sessionId)
     void this.agySwarm?.refresh(sessionId)
     const previousAccess = this.agy ? this.agyAccess.get(sessionId) : undefined
-    const hasNativeModelOption = (response.configOptions ?? []).some(
-      (option) => option.category === 'model',
-    )
+    const hasNativeModelOption = this.hasNativeModelOption(response.configOptions)
     const resumedConfig = this.config(response.configOptions, response.modes, response._meta)
     const preserved = previousAccess
       ? mergePreservedConfig(
@@ -3614,21 +3785,23 @@ export class AcpConnection implements AgentConnection {
       preferredModel: previousAccess ? agyModelOptionOf(previousAccess.config)?.value : undefined,
     })
     const openedConfig = this.opened(sessionId, cwd, options, ensuredConfig, full)
-    return {
-      config: await this.openedHermes(
+    const config = await this.openedHermes(
+      sessionId,
+      await this.openedProviderModel(
         sessionId,
-        await this.openedGemini(
+        await this.openedOmp(
           sessionId,
-          await this.openedOmp(
-            sessionId,
-            cwd,
-            await this.openedGrok(sessionId, openedConfig, options),
-            options,
-          ),
+          cwd,
+          await this.openedGrok(sessionId, openedConfig, options),
           options,
         ),
-        hasNativeModelOption,
+        options,
       ),
+      hasNativeModelOption,
+    )
+    this.noteCodebuddyUnsyncedModel(sessionId, config, options)
+    return {
+      config,
       ...(modelFallback ? { modelFallback } : {}),
     }
   }
@@ -3827,9 +4000,7 @@ export class AcpConnection implements AgentConnection {
     const sourceModel = this.agy
       ? agyModelOptionOf(this.agyKnownConfig(sessionId))?.value
       : undefined
-    const hasNativeModelOption = (response.configOptions ?? []).some(
-      (option) => option.category === 'model',
-    )
+    const hasNativeModelOption = this.hasNativeModelOption(response.configOptions)
     let baseConfig = await this.ensureAgyModelForSession(
       response.sessionId,
       this.config(response.configOptions, response.modes, response._meta),
@@ -3852,22 +4023,24 @@ export class AcpConnection implements AgentConnection {
       this.agy && !options.hidden
         ? this.opened(response.sessionId, cwd, options, baseConfig, full)
         : baseConfig
-    return {
-      sessionId: response.sessionId,
-      config: await this.openedHermes(
+    const config = await this.openedHermes(
+      response.sessionId,
+      await this.openedProviderModel(
         response.sessionId,
-        await this.openedGemini(
+        await this.openedOmp(
           response.sessionId,
-          await this.openedOmp(
-            response.sessionId,
-            cwd,
-            await this.openedGrok(response.sessionId, forkedConfig, options),
-            options,
-          ),
+          cwd,
+          await this.openedGrok(response.sessionId, forkedConfig, options),
           options,
         ),
-        hasNativeModelOption,
+        options,
       ),
+      hasNativeModelOption,
+    )
+    this.noteCodebuddyUnsyncedModel(response.sessionId, config, options)
+    return {
+      sessionId: response.sessionId,
+      config,
     }
   }
 
@@ -3951,6 +4124,8 @@ export class AcpConnection implements AgentConnection {
     this.agyBuildModes.delete(sessionId)
     this.agyWindows.delete(sessionId)
     this.codebuddyContext.delete(sessionId)
+    this.codebuddyUnsyncedModels.delete(sessionId)
+    this.codebuddySyncedModels.delete(sessionId)
     this.configQueues.delete(sessionId)
     this.cancelPromptConfigWaiters(sessionId)
     this.cancelTraces.delete(sessionId)
@@ -3958,6 +4133,7 @@ export class AcpConnection implements AgentConnection {
     this.agyHidden.delete(sessionId)
     this.agyDirtyHidden.delete(sessionId)
     this.agySessionGrants.delete(sessionId)
+    this.stopAgyCommandReconciler(sessionId)
     this.agyCommands.get(sessionId)?.dispose()
     this.agyCommands.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
@@ -3979,6 +4155,7 @@ export class AcpConnection implements AgentConnection {
     this.agyMetrics?.forget(sessionId)
     this.acpMetrics?.forget(sessionId)
     this.agyWait?.forget(sessionId)
+    this.agyStreamRetry?.forget(sessionId)
     this.ompWait?.forget(sessionId)
     this.agySuggestions.delete(sessionId)
     this.agyTurnNotice.delete(sessionId)
@@ -4077,6 +4254,19 @@ export class AcpConnection implements AgentConnection {
       return { stopReason: 'cancelled', tokens: null, models: [] }
     }
     await this.ensureAgyModelBeforePrompt(sessionId)
+    if (
+      this.codebuddy &&
+      this.codebuddyUnsyncedModels.has(sessionId) &&
+      !(await this.ensureCodebuddyModelBeforePrompt(sessionId))
+    ) {
+      this.logCancelTiming(sessionId, {
+        stopReason: 'cancelled',
+        failed: false,
+        pendingSwitch: false,
+        cancelledWhileWaitingConfig: true,
+      })
+      return { stopReason: 'cancelled', tokens: null, models: [] }
+    }
     this.cancelTraces.delete(sessionId)
     const planning = this.agy && plansAgy(this.version) && this.targets.has(sessionId)
     if (planning) {
@@ -4114,6 +4304,7 @@ export class AcpConnection implements AgentConnection {
       sessionId,
       this.targets.get(sessionId)?.context().thread.session.usage?.used ?? null,
     )
+    this.agyStreamRetry?.onPromptStart(sessionId)
     this.ompWait?.onPromptStart(sessionId)
     this.chunkUsage.delete(sessionId)
     this.gooseCalls.delete(sessionId)
@@ -4182,6 +4373,15 @@ export class AcpConnection implements AgentConnection {
                 'warn',
                 `agy session ${sessionId}: transient 404 (${attemptError.message}), retrying in ${delay}ms`,
               )
+              const observedAt = Date.now()
+              this.deliverModelRetry(sessionId, {
+                kind: 'modelRetry',
+                attempt: agyRetry.attempts,
+                maxAttempts: agyRetry.maxConsecutive,
+                error: sanitizeModelRetryError(attemptError.message),
+                nextRetryAt: observedAt + delay,
+                observedAt,
+              })
               this.agyWait?.onSteered(sessionId)
               const proceed = await agyRetry.wait(delay)
               if (!proceed) {
@@ -4222,6 +4422,15 @@ export class AcpConnection implements AgentConnection {
                 'warn',
                 `agy session ${sessionId}: transient 404 (${trailingNotice.message}), retrying in ${delay}ms`,
               )
+              const observedAt = Date.now()
+              this.deliverModelRetry(sessionId, {
+                kind: 'modelRetry',
+                attempt: agyRetry.attempts,
+                maxAttempts: agyRetry.maxConsecutive,
+                error: sanitizeModelRetryError(trailingNotice.message),
+                nextRetryAt: observedAt + delay,
+                observedAt,
+              })
               this.agyWait?.onSteered(sessionId)
               const proceed = await agyRetry.wait(delay)
               if (!proceed) {
@@ -4299,6 +4508,7 @@ export class AcpConnection implements AgentConnection {
         this.clearAgyCleanResume(sessionId)
         this.prompting.delete(sessionId)
         this.agyWait?.onPromptEnd(sessionId)
+        this.agyStreamRetry?.onPromptEnd(sessionId)
         this.ompWait?.onPromptEnd(sessionId)
         chunked = this.chunkUsage.get(sessionId) ?? null
         this.chunkUsage.delete(sessionId)
@@ -4338,6 +4548,9 @@ export class AcpConnection implements AgentConnection {
       const observedAt = Date.now()
       const parsed = parseAntigravityAcpUsage(capturedUsageText, observedAt)
       if (parsed) {
+        if (parsed.usage.balances.length > 0) {
+          this.hooks.balances?.(parsed.usage.balances)
+        }
         if (parsed.usage.limits.length > 0) {
           this.hooks.limitsObserved?.(parsed.usage.limits, observedAt)
         }
@@ -4383,13 +4596,29 @@ export class AcpConnection implements AgentConnection {
    */
   private noteCommand(sessionId: string, update: SessionUpdate, target: SessionTarget): void {
     if (!this.agy) return
-    if (update.sessionUpdate === 'session_message' && update.senderSessionId) {
+    if (
+      update.sessionUpdate === 'session_message' ||
+      update.sessionUpdate === 'session_message_chunk'
+    ) {
+      if (target.context().replaying) return
       const commands = this.agyCommands.get(sessionId)
-      if (commands?.onSenderEvent(update.senderSessionId, Date.now())) {
-        this.showCommands(target, commands)
-        if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
-          this.triggerSwitchPending(sessionId)
-        }
+      if (!commands) return
+      const result = commands.followSessionMessage(update, Date.now())
+      if (result.boardChanged) {
+        this.showCommands(target, commands, result.settled)
+      } else if (result.settled.length > 0) {
+        this.settleCommandEntries(target, result.settled)
+      }
+      this.syncAgyCommandReconciler(sessionId, commands)
+      if (result.unmatchedCompletion) {
+        void this.reconcileBackgroundCommands(sessionId, commands, { checkTranscript: true })
+      }
+      if (
+        (result.boardChanged || result.settled.length > 0) &&
+        !this.prompting.has(sessionId) &&
+        !this.runsCommands(sessionId)
+      ) {
+        this.triggerSwitchPending(sessionId)
       }
       return
     }
@@ -4405,6 +4634,7 @@ export class AcpConnection implements AgentConnection {
           const tracked = this.agyCommands.get(sessionId)
           if (!current || !tracked || tracked !== commands) return
           this.showCommands(current, tracked)
+          this.syncAgyCommandReconciler(sessionId, tracked)
           if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
             this.triggerSwitchPending(sessionId)
           }
@@ -4414,6 +4644,7 @@ export class AcpConnection implements AgentConnection {
     }
     const changed = commands.follow(update, inTurn, Date.now())
     this.bindBackgroundCommands(sessionId, commands)
+    this.syncAgyCommandReconciler(sessionId, commands)
     if (!changed) return
     this.showCommands(target, commands)
     if (!inTurn && !this.runsCommands(sessionId)) this.triggerSwitchPending(sessionId)
@@ -4423,9 +4654,304 @@ export class AcpConnection implements AgentConnection {
   private carryCommands(sessionId: string, aborted = false): void {
     const commands = this.agyCommands.get(sessionId)
     const target = this.targets.get(sessionId)
-    if (!commands || !target || !commands.turnEnded(aborted)) return
+    if (!commands || !target) return
+    const changed = commands.turnEnded(aborted)
+    this.syncAgyCommandReconciler(sessionId, commands)
+    if (!changed) return
     this.bindBackgroundCommands(sessionId, commands)
     this.showCommands(target, commands)
+  }
+
+  private stopAgyCommandReconciler(sessionId: string): void {
+    const timer = this.agyCommandReconcilers.get(sessionId)
+    if (timer) {
+      clearInterval(timer)
+      this.agyCommandReconcilers.delete(sessionId)
+    }
+    this.agyReconciling.delete(sessionId)
+  }
+
+  /** Clears stale background command tracking when a session process reloads or restarts. */
+  private clearSessionCommands(sessionId: string): void {
+    this.stopAgyCommandReconciler(sessionId)
+    this.agyBoundProbed.delete(sessionId)
+    const prev = this.agyCommands.get(sessionId)
+    if (!prev) return
+    const hadVisible = prev.tasks().length > 0 || prev.running || prev.scheduledCount > 0
+    prev.dispose()
+    this.agyCommands.delete(sessionId)
+    if (!hadVisible) return
+    const target = this.targets.get(sessionId)
+    if (!target) return
+    target.apply({
+      patches: [],
+      effects: [
+        { kind: 'tasks', tasks: [] },
+        { kind: 'backgroundRunning', running: false, listed: false },
+        { kind: 'scheduled', jobs: 0 },
+      ],
+    })
+  }
+
+  /** Marks all tracked background tasks stopped after agy reports an internal server restart. */
+  private stopSessionCommandsForRestart(sessionId: string): void {
+    const commands = this.agyCommands.get(sessionId)
+    if (!commands) return
+    const changed = commands.markAllStopped(t('session.backgroundTaskAlreadyExited'), Date.now())
+    this.syncAgyCommandReconciler(sessionId, commands)
+    if (!changed) return
+    const target = this.targets.get(sessionId)
+    if (target) this.showCommands(target, commands)
+    if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
+      this.triggerSwitchPending(sessionId)
+    }
+  }
+
+  /** Arms or disarms the periodic liveness reconciler while agy has running background commands. */
+  private syncAgyCommandReconciler(sessionId: string, commands: AgyCommands): void {
+    if (this.isClosed || this.agyCommands.get(sessionId) !== commands) {
+      this.stopAgyCommandReconciler(sessionId)
+      return
+    }
+    const intervalMs = this.hooks.agyCommandReconcileMs ?? DEFAULT_AGY_COMMAND_RECONCILE_MS
+    if (!commands.hasRunningBackgroundCommands || intervalMs <= 0) {
+      this.stopAgyCommandReconciler(sessionId)
+      return
+    }
+    if (this.agyCommandReconcilers.has(sessionId)) return
+    const timer = setInterval(() => {
+      const current = this.agyCommands.get(sessionId)
+      if (
+        this.isClosed ||
+        !current ||
+        current !== commands ||
+        !current.hasRunningBackgroundCommands
+      ) {
+        this.stopAgyCommandReconciler(sessionId)
+        return
+      }
+      void this.reconcileBackgroundCommands(sessionId, current, { checkTranscript: true })
+    }, intervalMs)
+    timer.unref?.()
+    this.agyCommandReconcilers.set(sessionId, timer)
+  }
+
+  /** Resolves a task's transcript completion record, discovering its log path first if missing. */
+  private async resolveAgyTaskCompletion(
+    sessionId: string,
+    toolCallId: string,
+    task: { command: string; startedAt: number; taskId: string | null; logPath: string | null },
+    commands: AgyCommands,
+  ): Promise<AgyTaskTranscriptCompletion | null> {
+    const appDataDir =
+      this.agyAppDataDirOf(sessionId) ??
+      (this.hooks.agyAppDataDir
+        ? await this.hooks.agyAppDataDir(sessionId)
+        : await resolveAgyAppDataDir(sessionId, this.hooks.home)) ??
+      DEFAULT_AGY_APP_DATA_DIR
+    let logPath = task.logPath
+    if (!task.taskId && !logPath) {
+      const discovered = await findAgyTaskLogFromTranscript(
+        sessionId,
+        task.command,
+        task.startedAt,
+        this.hooks.home,
+        appDataDir,
+      )
+      if (discovered) {
+        commands.setResolvedLogPath(toolCallId, discovered)
+        logPath = discovered
+      }
+    }
+    if (!task.taskId && !logPath) return null
+    return await findAgyTaskCompletionFromTranscript(
+      sessionId,
+      task.taskId,
+      logPath,
+      this.hooks.home,
+      appDataDir,
+    )
+  }
+
+  /**
+   * Reconciles running agy background commands against the OS process tree and `transcript.jsonl`.
+   * Converges tasks whose bound process exited, whose session root died, or whose transcript
+   * confirms completion/cancellation so exited commands never remain stuck in running state.
+   */
+  private async reconcileBackgroundCommands(
+    sessionId: string,
+    commands: AgyCommands,
+    options: { checkTranscript: boolean },
+  ): Promise<void> {
+    if (this.isClosed || this.agyCommands.get(sessionId) !== commands) return
+    if (this.agyReconciling.has(sessionId)) return
+    const active = commands.activeBackgroundCommands()
+    if (active.length === 0) {
+      this.stopAgyCommandReconciler(sessionId)
+      return
+    }
+    this.agyReconciling.add(sessionId)
+    try {
+      const root = this.sessionProcessRoot(sessionId)
+      const platform = this.hooks.platform ?? (process.platform as Platform)
+      const control = this.hooks.processControl ?? processControl(platform)
+      let changed = false
+      let transcriptCandidates: typeof active = []
+
+      if (root && control.listWithCommand) {
+        const rows = await control.listWithCommand().catch(() => null)
+        if (this.isClosed || this.agyCommands.get(sessionId) !== commands) return
+        if (rows) {
+          const rootGone = rows.length > 0 && !rows.some((row) => isProcess(row, root))
+          if (rootGone) {
+            for (const item of active) {
+              const completed = options.checkTranscript
+                ? await this.resolveAgyTaskCompletion(sessionId, item.toolCallId, item, commands)
+                : null
+              if (this.isClosed || this.agyCommands.get(sessionId) !== commands) return
+              if (
+                commands.markEnded(
+                  item.toolCallId,
+                  completed?.status ?? 'stopped',
+                  completed?.summary ?? t('session.backgroundTaskAlreadyExited'),
+                )
+              ) {
+                changed = true
+              }
+            }
+          } else {
+            const unresolved: typeof active = []
+            for (const item of active) {
+              if (item.boundProcess) {
+                const stillAlive = rows.some(
+                  (row) =>
+                    row.pid > 1 &&
+                    row.pid !== root.pid &&
+                    row.pid !== process.pid &&
+                    isProcess(row, item.boundProcess!),
+                )
+                if (stillAlive) continue
+                const fallbackRoots = findCommandRoots(
+                  rows,
+                  root,
+                  control.platform,
+                  item.command,
+                  item.startedAt,
+                )
+                if (fallbackRoots.length > 0) continue
+                const completed = options.checkTranscript
+                  ? await this.resolveAgyTaskCompletion(sessionId, item.toolCallId, item, commands)
+                  : null
+                if (this.isClosed || this.agyCommands.get(sessionId) !== commands) return
+                if (
+                  commands.markEnded(
+                    item.toolCallId,
+                    completed?.status ?? 'completed',
+                    completed?.summary ?? t('session.backgroundTaskAlreadyExited'),
+                  )
+                ) {
+                  changed = true
+                }
+                continue
+              }
+              const roots = findCommandRoots(
+                rows,
+                root,
+                control.platform,
+                item.command,
+                item.startedAt,
+              )
+              if (roots.length === 1) {
+                commands.setBoundProcess(item.toolCallId, {
+                  pid: roots[0]!.pid,
+                  startedAt: roots[0]!.startedAt,
+                })
+              } else {
+                unresolved.push(item)
+              }
+            }
+            if (unresolved.length === 1 && commands.unboundBackgroundCommands().length === 1) {
+              const item = unresolved[0]!
+              const uniqueChild = findUniqueDirectChild(
+                rows,
+                root,
+                control.platform,
+                item.startedAt,
+                commands.boundProcesses(),
+              )
+              if (uniqueChild) {
+                commands.setBoundProcess(item.toolCallId, {
+                  pid: uniqueChild.pid,
+                  startedAt: uniqueChild.startedAt,
+                })
+                unresolved.length = 0
+              }
+            }
+            transcriptCandidates = unresolved
+          }
+        } else {
+          transcriptCandidates = active.filter((item) => !item.boundProcess)
+        }
+      } else {
+        transcriptCandidates = active
+      }
+
+      if (options.checkTranscript) {
+        for (const item of transcriptCandidates) {
+          if (this.isClosed || this.agyCommands.get(sessionId) !== commands) return
+          const completed = await this.resolveAgyTaskCompletion(
+            sessionId,
+            item.toolCallId,
+            item,
+            commands,
+          )
+          if (this.isClosed || this.agyCommands.get(sessionId) !== commands) return
+          if (!completed) continue
+          if (
+            commands.markEnded(
+              item.toolCallId,
+              completed.status,
+              completed.summary ?? t('session.backgroundTaskAlreadyExited'),
+            )
+          ) {
+            changed = true
+          }
+        }
+      }
+
+      if (changed) {
+        const target = this.targets.get(sessionId)
+        if (target) this.showCommands(target, commands)
+        if (!this.prompting.has(sessionId) && !this.runsCommands(sessionId)) {
+          this.triggerSwitchPending(sessionId)
+        }
+      }
+      this.syncAgyCommandReconciler(sessionId, commands)
+    } finally {
+      this.agyReconciling.delete(sessionId)
+    }
+  }
+
+  /** Patches linked tool entries to their terminal status when background tasks settle or refine. */
+  private settleCommandEntries(
+    target: SessionTarget,
+    settled: readonly {
+      toolCallId: string
+      status: Exclude<BackgroundTaskView['status'], 'running'>
+    }[],
+  ): void {
+    const ctx = target.context()
+    const patches: Patch[] = []
+    for (const item of settled) {
+      const entryId = findToolEntryId(ctx, item.toolCallId) ?? `t:${item.toolCallId}`
+      const entry = ctx.thread.byId[entryId]
+      if (entry?.kind !== 'tool') continue
+      const nextStatus: ToolEntry['status'] =
+        item.status === 'failed' ? 'failed' : item.status === 'stopped' ? 'cancelled' : 'completed'
+      if (entry.status === nextStatus) continue
+      patches.push({ op: 'entry.update', id: entryId, changes: { status: nextStatus } })
+    }
+    if (patches.length > 0) target.apply({ patches, effects: [] })
   }
 
   /** 记录 `session-router` 回传的当前会话专属子进程身份。 */
@@ -4505,15 +5031,43 @@ export class AcpConnection implements AgentConnection {
       .catch(() => {})
   }
 
-  private showCommands(target: SessionTarget, commands: AgyCommands): void {
+  private showCommands(
+    target: SessionTarget,
+    commands: AgyCommands,
+    settled?: readonly {
+      toolCallId: string
+      status: Exclude<BackgroundTaskView['status'], 'running'>
+    }[],
+  ): void {
     const ctx = target.context()
+    const refinedIds = settled?.length ? new Set(settled.map((item) => item.toolCallId)) : null
+    const patches: Patch[] = []
     const tasks = commands.tasks().map((task) => {
       if (!task.entryId) return task
       const entryId = findToolEntryId(ctx, task.id)
+      const resolvedId = entryId ?? task.entryId
+      if (task.status !== 'running') {
+        const entry = ctx.thread.byId[resolvedId]
+        const nextStatus: ToolEntry['status'] =
+          task.status === 'failed'
+            ? 'failed'
+            : task.status === 'stopped'
+              ? 'cancelled'
+              : 'completed'
+        if (
+          entry?.kind === 'tool' &&
+          entry.status !== nextStatus &&
+          (entry.status === 'pending' ||
+            entry.status === 'in_progress' ||
+            refinedIds?.has(task.id) === true)
+        ) {
+          patches.push({ op: 'entry.update', id: resolvedId, changes: { status: nextStatus } })
+        }
+      }
       return entryId && entryId !== task.entryId ? { ...task, entryId } : task
     })
     target.apply({
-      patches: [],
+      patches,
       effects: [
         { kind: 'tasks', tasks },
         { kind: 'backgroundRunning', running: commands.running, listed: false },
@@ -4871,7 +5425,14 @@ export class AcpConnection implements AgentConnection {
           const text = await queryGuest(guestId)
           const now = Date.now()
           const parsed = parseAntigravityAcpUsage(text, now, existingLimits)
-          if (!parsed || parsed.usage.limits.length === 0) return null
+          if (!parsed) return null
+          if (parsed.usage.balances.length > 0) {
+            this.hooks.balances?.(parsed.usage.balances)
+          }
+          if (parsed.usage.limits.length === 0) {
+            if (parsed.usage.balances.length > 0) return []
+            return parsed.hasQuotaSection ? null : []
+          }
           return parsed.usage.limits
         } catch (error) {
           this.agyUsageGuest = null
@@ -4909,9 +5470,11 @@ export class AcpConnection implements AgentConnection {
       if (outcome === 'injected') {
         this.agyTurnNotice.delete(sessionId)
         this.agyNotFoundRetry.get(sessionId)?.noteProgress()
-        this.agyWait?.onSteered(sessionId, before)
+        const isCompact = sentCompact(prompt)
+        this.agyWait?.onSteered(sessionId, before, { compact: isCompact })
+        this.agyStreamRetry?.onActivity(sessionId)
         const state = this.agySuggestions.get(sessionId)
-        if (sentCompact(prompt)) {
+        if (isCompact) {
           this.agyPendingCompact.add(sessionId)
           if (state) state.isCompact = true
         } else {
@@ -5157,6 +5720,19 @@ export class AcpConnection implements AgentConnection {
         }
         access.managedAuto = false
       }
+      if (
+        this.codebuddy &&
+        this.codebuddyUnsyncedModels.has(sessionId) &&
+        !this.isModelOption(sessionId, optionId) &&
+        isCodebuddyModelDependentOption(
+          optionId,
+          this.targets.get(sessionId)?.context().thread.session.config ??
+            this.sessionModelConfigs.get(sessionId) ??
+            [],
+        )
+      ) {
+        await this.syncCodebuddyModel(sessionId)
+      }
       const config = await this.requestConfig(sessionId, optionId, value)
       if (!access) {
         const pendingSync = this.syncAgyWindowModel(sessionId, config, true)
@@ -5196,7 +5772,9 @@ export class AcpConnection implements AgentConnection {
     const isModelSwitch = typeof wireValue === 'string' && this.isModelOption(sessionId, optionId)
     if (isModelSwitch && this.legacyModelSessions.has(sessionId)) {
       try {
-        return await this.requestSessionModel(sessionId, optionId, wireValue)
+        const updated = await this.requestSessionModel(sessionId, optionId, wireValue)
+        if (this.codebuddy) this.markCodebuddyModelSynced(sessionId)
+        return updated
       } catch (error) {
         if (!(error instanceof AgentRequestError && error.code === -32601)) throw error
         // Agent did not accept legacy `session/set_model`; fall back to `session/set_config_option`.
@@ -5216,12 +5794,14 @@ export class AcpConnection implements AgentConnection {
     } catch (error) {
       if (
         isModelSwitch &&
-        (this.hermes || optionId === 'model') &&
+        (this.hermes || this.codebuddy || optionId === 'model') &&
         error instanceof AgentRequestError &&
         error.code === -32601
       ) {
         this.legacyModelSessions.add(sessionId)
-        return await this.requestSessionModel(sessionId, optionId, wireValue)
+        const updated = await this.requestSessionModel(sessionId, optionId, wireValue)
+        if (this.codebuddy) this.markCodebuddyModelSynced(sessionId)
+        return updated
       }
       if (
         this.agy &&
@@ -5231,6 +5811,9 @@ export class AcpConnection implements AgentConnection {
         this.agyPoisonedSessions.add(sessionId)
       }
       throw error
+    }
+    if (this.codebuddy && isModelSwitch) {
+      this.markCodebuddyModelSynced(sessionId)
     }
     let mapped = this.config(response.configOptions, null)
     if (this.hermes) {
@@ -5270,13 +5853,136 @@ export class AcpConnection implements AgentConnection {
     return mapped
   }
 
+  private hasNativeModelOption(configOptions: Parameters<typeof mapConfig>[0]): boolean {
+    return (configOptions ?? []).some(
+      (option) =>
+        option.category === 'model' &&
+        (option.type !== 'select' || (option.options?.length ?? 0) > 0),
+    )
+  }
+
   private isModelOption(sessionId: string, optionId: string): boolean {
     if (optionId === 'model') return true
+    if (this.codebuddyUnsyncedModels.get(sessionId)?.optionId === optionId) return true
     const known =
       this.targets.get(sessionId)?.context().thread.session.config ??
       this.sessionModelConfigs.get(sessionId) ??
       []
     return known.some((option) => option.id === optionId && option.category === 'model')
+  }
+
+  private noteCodebuddyUnsyncedModel(
+    sessionId: string,
+    config: readonly ConfigOption[],
+    options: SessionOptions,
+  ): void {
+    if (!this.codebuddy) return
+    if (options.hidden === 'options' || options.hidden === 'limits') {
+      this.codebuddyUnsyncedModels.delete(sessionId)
+      this.codebuddySyncedModels.add(sessionId)
+      return
+    }
+    this.codebuddySyncedModels.delete(sessionId)
+    const selection = codebuddyModelSelection(config)
+    if (selection) this.codebuddyUnsyncedModels.set(sessionId, selection)
+    else this.codebuddyUnsyncedModels.delete(sessionId)
+  }
+
+  private markCodebuddyModelSynced(sessionId: string): void {
+    this.codebuddySyncedModels.add(sessionId)
+    this.codebuddyUnsyncedModels.delete(sessionId)
+  }
+
+  private async syncCodebuddyModel(sessionId: string): Promise<CodebuddyModelSyncResult> {
+    if (!this.codebuddy || this.isClosed) return { status: 'synced', config: null }
+    const pending = this.codebuddyUnsyncedModels.get(sessionId)
+    if (!pending) return { status: 'synced', config: null }
+    try {
+      const updated = await this.requestConfig(sessionId, pending.optionId, pending.value)
+      return { status: 'synced', config: updated }
+    } catch (error) {
+      if (this.isClosed || (error instanceof AgentRequestError && error.kind === 'closed')) {
+        return { status: 'synced', config: null }
+      }
+      if (error instanceof AgentRequestError && error.code === -32601) {
+        this.markCodebuddyModelSynced(sessionId)
+        this.hooks.log(
+          'warn',
+          `CodeBuddy session ${sessionId} does not support syncing initial model ${pending.value}: ${error.message}`,
+        )
+        return { status: 'unsupported' }
+      }
+      this.hooks.log(
+        'warn',
+        `CodeBuddy session ${sessionId} failed to sync initial model ${pending.value}: ${(error as Error).message}`,
+      )
+      return { status: 'failed', model: pending.value, error }
+    }
+  }
+
+  private codebuddySyncError(model: string, error: unknown): AgentRequestError {
+    if (
+      error instanceof AgentRequestError &&
+      (error.kind === 'closed' || error.kind === 'auth_required')
+    ) {
+      return error
+    }
+    const detail = error instanceof Error ? error.message : String(error)
+    return new AgentRequestError(
+      'agent_error',
+      t('codebuddy.model.syncFailed', {
+        agent: this.hooks.name ?? 'Codebuddy Code',
+        model,
+        error: detail,
+      }),
+      error instanceof AgentRequestError ? error.code : null,
+      error instanceof AgentRequestError ? error.data : undefined,
+    )
+  }
+
+  private async ensureCodebuddyModelBeforePrompt(sessionId: string): Promise<boolean> {
+    if (!this.codebuddy || !this.codebuddyUnsyncedModels.has(sessionId)) return true
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!this.codebuddyUnsyncedModels.has(sessionId)) return true
+      const box: { result: CodebuddyModelSyncResult | null } = { result: null }
+      // Queue each attempt on the per-session config tail so prompt cancellation interrupts
+      // waiting via `waitForPendingConfig` and concurrent config calls stay strictly ordered.
+      void this.serializeConfig(sessionId, async () => {
+        const outcome = await this.syncCodebuddyModel(sessionId)
+        box.result = outcome
+        if (
+          outcome.status !== 'synced' ||
+          !outcome.config ||
+          outcome.config.length === 0 ||
+          this.isClosed
+        ) {
+          return
+        }
+        const target = this.targets.get(sessionId)
+        if (!target) return
+        const current = target.context().thread.session.config
+        const merged = mergeConfig(current, outcome.config)
+        if (JSON.stringify(current) !== JSON.stringify(merged)) {
+          target.apply({
+            patches: [{ op: 'session.update', changes: { config: merged } }],
+            effects: [],
+          })
+        }
+      })
+      if (!(await this.waitForPendingConfig(sessionId))) return false
+      if (this.isClosed) return true
+      if (!this.codebuddyUnsyncedModels.has(sessionId)) return true
+      const settled = box.result
+      if (!settled || settled.status === 'synced' || settled.status === 'unsupported') return true
+      if (
+        attempt === 0 &&
+        !(settled.error instanceof AgentRequestError && settled.error.kind === 'auth_required')
+      ) {
+        continue
+      }
+      throw this.codebuddySyncError(settled.model, settled.error)
+    }
+    return true
   }
 
   /**
@@ -5349,32 +6055,43 @@ export class AcpConnection implements AgentConnection {
   }
 
   /**
-   * Aligns a Gemini CLI provider session's ACP model config option with `GEMINI_MODEL` when the
-   * harness reports a different default model after `session/new` / `load` / `resume` / `fork`.
+   * Aligns a provider session's ACP model config option with the model its launch names
+   * (`acpModel`, and `GEMINI_MODEL` for Gemini CLI) when the harness reports a different default
+   * after `session/new` / `load` / `resume` / `fork`. A launch that names `acpModel` is held to
+   * it: a harness that stays on another model would send the prompt to that model's vendor, so
+   * the session fails instead.
    */
-  private async openedGemini(
+  private async openedProviderModel(
     sessionId: string,
     config: ConfigOption[],
     options: SessionOptions,
   ): Promise<ConfigOption[]> {
-    if (!this.gemini || options.hidden) return config
-    const wanted = options.providerLaunch?.env.GEMINI_MODEL?.trim()
+    if (options.hidden) return config
+    const launch = options.providerLaunch
+    const required = launch?.acpModel?.trim()
+    const wanted = required || (this.gemini ? launch?.env.GEMINI_MODEL?.trim() : undefined)
     if (!wanted) return config
-    const modelOption = config.find(
-      (option) =>
-        option.type === 'select' && (option.category === 'model' || option.id === 'model'),
-    )
+    const isModelOption = (option: ConfigOption): boolean =>
+      option.type === 'select' && (option.category === 'model' || option.id === 'model')
+    const modelOption = config.find(isModelOption)
     if (!modelOption || modelOption.value === wanted) return config
+    let merged: ConfigOption[]
     try {
-      const updated = await this.requestConfig(sessionId, modelOption.id, wanted)
-      return mergeConfig(config, updated)
+      merged = mergeConfig(config, await this.requestConfig(sessionId, modelOption.id, wanted))
     } catch (error) {
       this.hooks.log(
         'warn',
-        `Gemini CLI session ${sessionId} did not accept ACP model ${wanted}: ${(error as Error).message}`,
+        `Session ${sessionId} did not accept ACP model ${wanted}: ${(error as Error).message}`,
       )
+      if (required) {
+        throw new Error(providerModelRefusal(wanted, (error as Error).message), { cause: error })
+      }
       return config
     }
+    if (required && merged.find(isModelOption)?.value !== wanted) {
+      throw new Error(providerModelRefusal(wanted, null))
+    }
+    return merged
   }
 
   isAgySessionPoisoned(sessionId: string): boolean {

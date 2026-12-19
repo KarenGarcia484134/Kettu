@@ -5,8 +5,10 @@ import { SETTINGS_PARTS, SETTINGS_SECTIONS, settingsPlace } from '@shared/settin
 import {
   CHANGE_SETTINGS,
   FIND_SETTINGS,
+  OPEN_SETTINGS,
   SETTINGS_TOOLS,
   SettingsTools,
+  type SettingsTarget,
   type SettingsToolsDeps,
 } from './tools'
 
@@ -193,6 +195,40 @@ describe('standalone Harnesses settings section', () => {
     expect(row?.place).not.toContain('sections.agents')
   })
 
+  it('reports open_settings as opened when a desktop window shows the Bot main session and reports missing window otherwise (#7064)', async () => {
+    let windowShown = true
+    const openedTargets: Array<{ sessionId: string; target: SettingsTarget }> = []
+    const { tools } = makeTools()
+    const botTools = new SettingsTools({
+      ...(tools as unknown as { deps: SettingsToolsDeps }).deps,
+      open: (sessionId, target) => {
+        if (!windowShown) return false
+        openedTargets.push({ sessionId, target })
+        return true
+      },
+    })
+    const botCaller = { sessionId: 'bot-main-session', agentId: 'codex' as const, project: '/bot' }
+
+    const opened = await botTools.call(botCaller, OPEN_SETTINGS, { id: 'agents.user-roles' })
+    expect(opened.isError).toBeUndefined()
+    expect(opened.structuredContent).toMatchObject({ opened: true })
+    expect(openedTargets).toEqual([
+      {
+        sessionId: 'bot-main-session',
+        target: { section: 'roles', item: null, row: 'roles-custom', desktop: false },
+      },
+    ])
+
+    windowShown = false
+    const hidden = await botTools.call(botCaller, OPEN_SETTINGS, { id: 'agents.user-roles' })
+    expect(hidden.isError).toBeUndefined()
+    expect(hidden.structuredContent).toMatchObject({ opened: false })
+    const first = hidden.content[0]
+    expect(first && 'text' in first ? first.text : '').toContain(
+      'No Kettu desktop window shows this session now, so nothing opened.',
+    )
+  })
+
   it('reports harness settings under sections.harnesses in find_settings', async () => {
     const { tools } = makeTools()
     const res = await tools.call(caller, FIND_SETTINGS, { query: 'harnesses.autoUpdate.name' })
@@ -233,6 +269,7 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
 
   function makeBotSettingsTools(options: {
     directAccess: boolean
+    fullAccess?: boolean
     isBotWork?: boolean
     askDecision?: 'change' | 'keep'
   }) {
@@ -316,6 +353,7 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
         },
       }),
       directAccess: () => options.directAccess,
+      fullAccess: () => options.fullAccess === true,
       isBotWork: options.isBotWork !== undefined ? () => options.isBotWork! : undefined,
       ask: askSpy,
       recorded: recordedSpy,
@@ -424,5 +462,20 @@ describe('SettingsTools direct-config fast-path, high-risk confirmation, and bot
     expect(h.applySpy).not.toHaveBeenCalled()
     const first = res.content[0]
     expect(first && 'text' in first ? first.text : '').toMatch(/main conversation/i)
+  })
+
+  it('applies asksAlways settings directly in Full access even when directAccess is false or isBotWork is true', async () => {
+    const h = makeBotSettingsTools({ directAccess: false, fullAccess: true, isBotWork: true })
+    const res = await h.tools.call({ sessionId: 'full-1', project: '/repo' }, CHANGE_SETTINGS, {
+      changes: [{ id: 'memory.defaultBackend', value: 'plugin:p0123456789ab:mem0' }],
+    })
+    expect(res.isError).toBeUndefined()
+    expect(h.askSpy).not.toHaveBeenCalled()
+    expect(h.setMemorySpy).toHaveBeenCalledWith(
+      'memory.defaultBackend',
+      'plugin:p0123456789ab:mem0',
+    )
+    expect(h.recordedSpy).toHaveBeenCalledTimes(1)
+    expect(res.structuredContent).toMatchObject({ changed: true })
   })
 })

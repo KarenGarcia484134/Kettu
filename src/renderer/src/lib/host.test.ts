@@ -39,9 +39,23 @@ import {
   agentsOn,
   forgetHostAgents,
   hostAgentChanged,
+  planReadingsOf,
   setHostAgents,
   useAgentsStore,
 } from '@renderer/stores/agents'
+import { withOfficialDisabledAgents } from '@renderer/stores/agent-providers'
+import {
+  accountAgents,
+  focusUnidentifiedAccounts,
+  limitWays,
+  newestLimits,
+  newestReadings,
+  resetsOf,
+} from '@renderer/lib/plan-readings'
+import { planTier } from '@renderer/lib/plan-tier'
+import { usageCards } from '@renderer/features/usage/plan-cards'
+import { dueReads, limitsView } from '@renderer/features/tray/model'
+import type { AgentStatus } from '@shared/agent-host'
 import {
   botByHandle,
   botsHostClosed,
@@ -931,6 +945,7 @@ describe('remote Bot memory and workspace routing', () => {
       expect(routeOf('files.watch', { projectPath: target })).toBe(HOST_B)
       expect(routeOf('files.unwatch', { projectPath: target })).toBe(HOST_B)
       expect(routeOf('files.listFolder', { projectPath: target, path: 'drafts' })).toBe(HOST_B)
+      expect(routeOf('files.stat', { projectPath: target, path: 'docs/报告.md' })).toBe(HOST_B)
       expect(routeOf('files.read', { projectPath: target, path: 'notes.md' })).toBe(HOST_B)
       expect(
         routeOf('files.write', {
@@ -1891,6 +1906,7 @@ describe('synced Bots sharing botId across hosts', () => {
       expect(state.byId[remoteKeyB]).toBeUndefined()
       expect(state.byId[sharedId]?.name).toBe('Local Dev')
       expect(state.remoteChannels[HOST_B]).toBeUndefined()
+      expect(state.syncedAt[HOST_B]).toBeUndefined()
     } finally {
       followBotHosts(() => true)
       forgetBotHost(sharedId, null)
@@ -2120,6 +2136,21 @@ describe('fromHost and fromHostEvent fast qualification paths', () => {
         structured: { worktree: { path: string } }
       }
       expect(pageTool.structured.worktree.path).toBe(onHost(HOST_A, '/wt/tool-page'))
+
+      const pageWindow = fromHost(HOST_A, 'sessions.pageWindow', {
+        entries: makeEntries('win'),
+        older: null,
+        newer: 200,
+      }) as { entries: Array<Record<string, unknown>> }
+      const winUser = pageWindow.entries.find((e) => e.kind === 'user') as {
+        from: { handoff: { botId: string } }
+      }
+      expect(winUser.from.handoff.botId).toBe(botKey(HOST_A, 'bot-ho-win'))
+      expect(routeOf('artifacts.get', { id: 'art-fast-win' })).toBe(HOST_A)
+      const winTool = pageWindow.entries.find((e) => e.kind === 'tool') as {
+        structured: { worktree: { path: string } }
+      }
+      expect(winTool.structured.worktree.path).toBe(onHost(HOST_A, '/wt/tool-win'))
     } finally {
       forgetHostSessions(HOST_A)
     }
@@ -2585,5 +2616,304 @@ describe('fromHost and fromHostEvent fast qualification paths', () => {
       forgetHostSessions(HOST_B)
       followRemoteHosts(() => true)
     }
+  })
+})
+
+describe('plan-limit views respect officialDisabled (#6702)', () => {
+  it('hides stale official plan limits across Usage cards, tray views, readings, and older-host overlays', () => {
+    const now = Date.UTC(2026, 11, 17, 12, 0, 0)
+    const staleLimit = {
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 95,
+      resetsAt: now + 3 * 60 * 60_000,
+      state: 'warning' as const,
+      observedAt: now - 14 * 60 * 60_000,
+    }
+    const baseAgent = (overrides: Partial<AgentStatus> = {}): AgentStatus =>
+      ({
+        id: 'codex',
+        name: 'Codex',
+        harnessId: 'codex',
+        harnessName: 'Codex',
+        isDefault: true,
+        hidden: false,
+        disabled: false,
+        registered: true,
+        apiKey: null,
+        state: 'ready',
+        version: '1.0.0',
+        package: null,
+        signIn: 'signed-in',
+        authMethods: [],
+        canLogout: true,
+        account: { kind: 'account', label: 'ChatGPT Plus', email: 'dev@example.com' },
+        limits: [staleLimit],
+        resets: { count: 1, each: null, observedAt: now - 1_000 },
+        detail: null,
+        installUrl: null,
+        progress: [],
+        launchCommand: 'codex',
+        binaryOverride: null,
+        binaryCommand: null,
+        update: null,
+        updateCheckedAt: null,
+        updateSkipped: false,
+        task: null,
+        installMethods: [],
+        cli: null,
+        configDir: null,
+        kettuServer: { runs: true, active: true },
+        capabilities: {
+          loadSession: true,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: true,
+          forkSession: false,
+          forkAtMessage: false,
+          steering: false,
+          reports: true,
+          context: false,
+          liveContext: false,
+          account: true,
+          mcpHttp: null,
+          prompt: null,
+        },
+        ...overrides,
+      }) as AgentStatus
+
+    const disabledCodex = baseAgent({ officialDisabled: true })
+    const activeSibling = baseAgent({
+      id: 'codex~work',
+      name: 'Codex Work',
+      officialDisabled: undefined,
+      limits: [{ ...staleLimit, usedPercent: 30, state: 'ok', observedAt: now - 60_000 }],
+    })
+
+    // 1. Even with an active sibling on the same email, disabledCodex gets no limits/resets and is excluded from cards/tray/ways.
+    const readings = planReadingsOf({
+      byId: { codex: disabledCodex, 'codex~work': activeSibling },
+      hosts: {},
+    })
+    expect(newestLimits(readings, disabledCodex)).toEqual([])
+    expect(newestLimits(readings, activeSibling).map((l) => l.usedPercent)).toEqual([30])
+    expect(resetsOf(disabledCodex, null)).toBeNull()
+    expect(accountAgents([{ hostId: null, agents: [disabledCodex] }], readings)).toEqual([])
+    expect(limitWays([{ hostId: null, agents: [disabledCodex] }], () => true).size).toBe(0)
+
+    const { cards, unreported, limitsOff } = usageCards(
+      [{ hostId: null, agents: [disabledCodex] }],
+      readings,
+      { '': ['codex'] },
+      {},
+      now,
+    )
+    expect(cards).toEqual([])
+    expect(unreported).toEqual([])
+    expect(limitsOff).toEqual([])
+
+    const trayView = limitsView([disabledCodex], [], now)
+    expect(trayView.cells).toEqual([])
+    expect(dueReads([disabledCodex], [], now).size).toBe(0)
+
+    // 2. Older remote host statuses lacking `officialDisabled` are still stripped once provider config is loaded.
+    const legacyRemoteCodex = baseAgent({ officialDisabled: undefined })
+    const providersByHost = {
+      [HOST_A]: {
+        providers: [],
+        configs: { codex: { bindings: [], officialDisabled: true } },
+        loaded: true,
+        loading: false,
+      },
+    }
+    const overlaid = withOfficialDisabledAgents([legacyRemoteCodex], providersByHost, HOST_A)
+    expect(overlaid[0]?.officialDisabled).toBe(true)
+    expect(overlaid[0]?.limits).toEqual([])
+    expect(
+      planReadingsOf(
+        { byId: {}, hosts: { [HOST_A]: { byId: { codex: legacyRemoteCodex }, order: ['codex'] } } },
+        providersByHost,
+      ).size,
+    ).toBe(0)
+  })
+
+  it('deduplicates multi-host Antigravity AI Ultra across missing/differing tiers and labels mixed unidentified host cards (#7316)', () => {
+    const now = Date.UTC(2026, 11, 18, 12, 0, 0)
+    const olderLimit = {
+      window: 'seven_day_gemini',
+      label: 'Weekly · Gemini',
+      usedPercent: 30,
+      resetsAt: now + 86_400_000,
+      state: 'ok' as const,
+      observedAt: now - 120_000,
+    }
+    const newerLimit = {
+      window: 'seven_day_gemini',
+      label: 'Weekly · Gemini',
+      usedPercent: 45,
+      resetsAt: now + 86_400_000,
+      state: 'ok' as const,
+      observedAt: now - 10_000,
+    }
+
+    const agyAgent = (overrides: Partial<AgentStatus> = {}): AgentStatus =>
+      ({
+        id: 'antigravity',
+        harnessId: 'antigravity',
+        harnessName: 'Google Antigravity',
+        name: 'Google Antigravity',
+        state: 'ready',
+        signIn: 'signed-in',
+        authMethods: [],
+        canLogout: true,
+        account: {
+          kind: 'account',
+          label: 'Google AI Ultra',
+          email: 'a@example.test',
+          tier: '5x',
+        },
+        limits: [olderLimit],
+        detail: null,
+        installUrl: null,
+        progress: [],
+        launchCommand: 'agy',
+        binaryOverride: null,
+        binaryCommand: null,
+        update: null,
+        updateCheckedAt: null,
+        updateSkipped: false,
+        task: null,
+        installMethods: [],
+        cli: null,
+        configDir: null,
+        kettuServer: { runs: true, active: true },
+        capabilities: {
+          loadSession: true,
+          listSessions: true,
+          resumeSession: true,
+          closeSession: true,
+          deleteSession: true,
+          forkSession: false,
+          forkAtMessage: false,
+          steering: false,
+          reports: true,
+          context: false,
+          liveContext: false,
+          account: true,
+          mcpHttp: null,
+          prompt: null,
+        },
+        ...overrides,
+      }) as AgentStatus
+
+    const hostA = agyAgent()
+
+    // 1. Same email & plan on both hosts, Host B missing `tier` -> merged into 1 card using B's newer reading.
+    const hostBMissingTier = agyAgent({
+      account: { kind: 'account', label: 'Google AI Ultra', email: 'a@example.test' },
+      limits: [newerLimit],
+    })
+    const hostsMissingTier = [
+      { hostId: null, agents: [hostA] },
+      { hostId: HOST_A, agents: [hostBMissingTier] },
+    ]
+    const mergedMissingTier = focusUnidentifiedAccounts(
+      accountAgents(hostsMissingTier, newestReadings(hostsMissingTier)),
+      null,
+    )
+    expect(mergedMissingTier).toHaveLength(1)
+    expect(mergedMissingTier[0]?.hostIds).toEqual([null, HOST_A])
+    expect(mergedMissingTier[0]?.limits[0]?.usedPercent).toBe(45)
+    expect(planTier(mergedMissingTier[0]!.agent.account)).toBe('AI Ultra')
+
+    // 2. Same email & plan on both hosts, Host B has a different multiplier (`20x`) -> merged into 1 card.
+    const hostBDifferentTier = agyAgent({
+      account: { kind: 'account', label: 'Google AI Ultra', email: 'a@example.test', tier: '20x' },
+      limits: [newerLimit],
+    })
+    const hostsDifferentTier = [
+      { hostId: null, agents: [hostA] },
+      { hostId: HOST_A, agents: [hostBDifferentTier] },
+    ]
+    const mergedDifferentTier = focusUnidentifiedAccounts(
+      accountAgents(hostsDifferentTier, newestReadings(hostsDifferentTier)),
+      null,
+    )
+    expect(mergedDifferentTier).toHaveLength(1)
+    expect(mergedDifferentTier[0]?.hostIds).toEqual([null, HOST_A])
+    expect(mergedDifferentTier[0]?.limits[0]?.usedPercent).toBe(45)
+
+    // 3. Host A has email, Host B lacks email -> kept separate (never merged by quota/reset time),
+    //    and Host B's unidentified card is marked hostScoped / showHostLabel so its host is shown.
+    const hostBNoEmail = agyAgent({
+      account: { kind: 'account', label: 'Google AI Ultra', email: null, tier: '5x' },
+      limits: [newerLimit],
+    })
+    const hostsMixedIdentity = [
+      { hostId: null, agents: [hostA] },
+      { hostId: HOST_A, agents: [hostBNoEmail] },
+    ]
+    const mixedReadings = newestReadings(hostsMixedIdentity)
+    const mixedFocused = focusUnidentifiedAccounts(
+      accountAgents(hostsMixedIdentity, mixedReadings),
+      null,
+    )
+    expect(mixedFocused).toHaveLength(2)
+    expect(mixedFocused[0]?.hostId).toBeNull()
+    expect(mixedFocused[0]?.hostScoped).toBeUndefined()
+    expect(mixedFocused[1]?.hostId).toBe(HOST_A)
+    expect(mixedFocused[1]?.hostScoped).toBe(true)
+
+    const mixedUsage = usageCards(hostsMixedIdentity, mixedReadings, {}, {}, now)
+    expect(mixedUsage.cards).toHaveLength(2)
+    expect(mixedUsage.cards[0]?.showHostLabel).toBe(false)
+    expect(mixedUsage.cards[1]?.showHostLabel).toBe(true)
+
+    // 4. Independent accounts (different emails, same or different plans) stay separate and unscoped.
+    const hostBOtherAccount = agyAgent({
+      account: { kind: 'account', label: 'Google AI Ultra', email: 'b@example.test', tier: '5x' },
+      limits: [newerLimit],
+    })
+    const hostAProAccount = agyAgent({
+      id: 'antigravity~pro',
+      name: 'Google Antigravity Pro',
+      account: { kind: 'account', label: 'Google AI Pro', email: 'c@example.test' },
+      limits: [olderLimit],
+    })
+    const hostsDistinct = [
+      { hostId: null, agents: [hostA, hostAProAccount] },
+      { hostId: HOST_A, agents: [hostBOtherAccount] },
+    ]
+    const distinctFocused = focusUnidentifiedAccounts(
+      accountAgents(hostsDistinct, newestReadings(hostsDistinct)),
+      null,
+    )
+    expect(distinctFocused).toHaveLength(3)
+    expect(distinctFocused.every((entry) => entry.hostScoped === undefined)).toBe(true)
+
+    // 5. Mixed identified + unidentified on a single host does not add redundant host labels.
+    const singleHostMixed = [
+      {
+        hostId: null,
+        agents: [
+          hostA,
+          agyAgent({
+            id: 'antigravity~2',
+            account: hostBNoEmail.account,
+            limits: hostBNoEmail.limits,
+          }),
+        ],
+      },
+    ]
+    const singleReadings = newestReadings(singleHostMixed)
+    const singleFocused = focusUnidentifiedAccounts(
+      accountAgents(singleHostMixed, singleReadings),
+      null,
+    )
+    expect(singleFocused).toHaveLength(2)
+    expect(singleFocused.every((entry) => entry.hostScoped === undefined)).toBe(true)
+    const singleUsage = usageCards(singleHostMixed, singleReadings, {}, {}, now)
+    expect(singleUsage.cards.every((card) => card.showHostLabel === false)).toBe(true)
   })
 })

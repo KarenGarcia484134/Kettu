@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { useTranslation } from 'react-i18next'
+import type { ToastId } from '@renderer/components/affect/toaster'
 import { useMessageScroller } from '@renderer/components/ui/message-scroller'
+import { dismissToast, showToast } from '@renderer/components/ui/toast'
 import { prefersReducedMotion } from '@renderer/stores/settings'
-import { loadThrough, useThreadsStore } from '@renderer/stores/threads'
+import { loadForJump, useThreadsStore } from '@renderer/stores/threads'
 import type { ThreadJumps } from '../thread'
 
 // A jump shows its spinner only when it waits this long for its pages.
@@ -51,14 +54,34 @@ export function useJumpToMessage(
   /** The message whose pages a jump has waited for long enough to say so. */
   waiting: string | null
 } {
+  const { t } = useTranslation(['session', 'common'])
   const { scrollToMessage } = useMessageScroller()
   const [waiting, setWaiting] = useState<string | null>(null)
   const jumping = useRef(0)
+  const activeHold = useRef<(() => void) | null>(null)
+  const failureToast = useRef<ToastId | null>(null)
+  const jumpRef = useRef<(target: JumpTarget, options?: JumpOptions) => Promise<boolean>>(
+    async () => false,
+  )
+  const releaseHold = useCallback(() => {
+    const release = activeHold.current
+    if (!release) return
+    activeHold.current = null
+    release()
+  }, [])
+  const dismissFailure = useCallback(() => {
+    if (failureToast.current !== null) {
+      dismissToast(failureToast.current)
+      failureToast.current = null
+    }
+  }, [])
   useEffect(
     () => () => {
       jumping.current++
+      releaseHold()
+      dismissFailure()
     },
-    [],
+    [sessionId, dismissFailure, releaseHold],
   )
 
   /**
@@ -111,43 +134,63 @@ export function useJumpToMessage(
       const view = viewport.current
       const column = content.current
       if (!view || !column) return false
+      dismissFailure()
       const id = ++jumping.current
+      releaseHold()
       const current = (): boolean => jumping.current === id
       const timer = setTimeout(() => {
         if (current()) setWaiting(target.entryId)
       }, SPINNER_AFTER_MS)
-      let resolvedKey: string
+      let resolvedKey: string | undefined
       try {
         const hasEntry = (): boolean =>
           useThreadsStore.getState().replicas[sessionId]?.state?.byId[target.entryId] !== undefined
         if (!hasEntry()) {
-          if (!(await loadThrough(sessionId, target.pos ?? 0))) return false
+          const loaded = await loadForJump(sessionId, {
+            pos: target.pos,
+            entryId: target.entryId,
+          })
           if (!current()) return false
-          if (!hasEntry()) {
-            const after = useThreadsStore.getState().replicas[sessionId]
-            if (after?.older !== null && after?.older !== undefined && (target.pos ?? 0) > 0) {
-              if (!(await loadThrough(sessionId, 0))) return false
-              if (!current()) return false
+          if (!loaded.ok) {
+            if (loaded.error) {
+              failureToast.current = showToast(
+                t('thread.outline.jumpFailed'),
+                {
+                  label: t('common:actions.retry'),
+                  onClick: () => {
+                    void jumpRef.current(target, options)
+                  },
+                },
+                { tone: 'warning', description: loaded.error },
+              )
             }
+            return false
           }
         }
         if (!hasEntry()) return false
-        resolvedKey = (await jumps.reveal(target.entryId)) ?? target.entryId
+        resolvedKey = (await jumps.reveal(target.entryId)) ?? undefined
       } finally {
         clearTimeout(timer)
         if (current()) setWaiting(null)
       }
-      if (!current()) return false
+      if (!current() || !resolvedKey) return false
       options.onRevealed?.()
-      jumps.hold(true)
+      if (!current()) return false
+      const release = jumps.hold()
+      activeHold.current = release
       try {
         return await settle(view, column, resolvedKey, options.instant ?? false, current)
       } finally {
-        if (current()) jumps.hold(false)
+        if (activeHold.current === release) activeHold.current = null
+        release()
       }
     },
-    [sessionId, viewport, content, jumps, settle],
+    [sessionId, viewport, content, jumps, settle, dismissFailure, releaseHold, t],
   )
+
+  useEffect(() => {
+    jumpRef.current = jumpTo
+  }, [jumpTo])
 
   return { jumpTo, waiting }
 }

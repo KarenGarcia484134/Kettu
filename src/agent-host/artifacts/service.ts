@@ -227,6 +227,7 @@ import {
   LIST_MEMORIES_TOOL,
   MEMORY_TOOL_NAMES,
   MEMORY_TOOLS,
+  memoryToolsFor,
   MemoryTools,
   READ_MEMORY_TOOL,
   REMEMBER_TOOL,
@@ -1140,6 +1141,15 @@ export class ArtifactService {
     await this.notifyToolsChanged()
   }
 
+  /** Refreshes grant tool revisions and cached memory-empty checks after memory switches change. */
+  async notifyMemoryConfigChanged(): Promise<void> {
+    for (const grant of this.grants.values()) {
+      grant.toolsRevision++
+      if ('sessionId' in grant) delete grant.memoryEmpty
+    }
+    await this.notifyToolsChanged()
+  }
+
   /**
    * 通知指定 Kettu 会话所关联授权下的所有活跃有状态 MCP 会话刷新工具列表（例如工作流步骤绑定或状态切换时）。
    */
@@ -1206,9 +1216,49 @@ export class ArtifactService {
     return this.startError
   }
 
-  /** Whether Kettu's memory is on, which lists its tools and their instructions. */
+  /** Whether Kettu's global/project memory is on. */
   private get memoryOn(): boolean {
     return this.memoryTools !== null && this.deps.memory?.service.enabled === true
+  }
+
+  /** Whether Kettu's Bot memory layer is enabled independently (defaults to `enabled` on stubs). */
+  private get botMemoryOn(): boolean {
+    const service = this.deps.memory?.service
+    if (this.memoryTools === null || !service) return false
+    return (service.botEnabled ?? service.enabled) === true
+  }
+
+  /** Whether `sessionId` belongs to a Bot (main/sibling/channel chat, work session, or Bot routine). */
+  private isBotSession(sessionId: string | null): boolean {
+    if (sessionId === null) return false
+    const role = this.sessionRoleOf(sessionId)
+    if (role.origin === 'bot_main' || role.origin === 'bot_work' || role.isBotRoutine === true) {
+      return true
+    }
+    const key = this.sessions.get(sessionId)
+    const grant = key === undefined ? undefined : this.grants.get(key)
+    const project = grant && 'project' in grant ? grant.project : ''
+    return Boolean(this.deps.memory?.botOf?.({ sessionId, project }))
+  }
+
+  /** Whether Kettu memory tools and guide hints are active for `sessionId`. */
+  private memoryEnabledFor(sessionId: string | null): boolean {
+    if (this.memoryOn) return true
+    if (!this.botMemoryOn) return false
+    return this.isBotSession(sessionId)
+  }
+
+  /** Whether any session attached to `grant` has Kettu memory active. */
+  private memoryEnabledForGrant(grant: Grant, sessionId: string | null): boolean {
+    if (sessionId !== null) return this.memoryEnabledFor(sessionId)
+    if (this.memoryOn) return true
+    if (!this.botMemoryOn) return false
+    if ('sessions' in grant) {
+      for (const id of grant.sessions) {
+        if (this.isBotSession(id)) return true
+      }
+    }
+    return false
   }
 
   /** Whether the host's Kettu account is signed in with Kettu's services on, for the Marketplace. */
@@ -1296,7 +1346,7 @@ export class ArtifactService {
 
   /** 返回指定会话当前有效的记忆 MCP 工具集合；记忆总开关关闭或全部记忆工具禁用时返回 null。 */
   memoryAccessFor(sessionId: string | null = null): MemoryToolAccess | null {
-    if (!this.memoryOn) return null
+    if (!this.memoryEnabledFor(sessionId)) return null
     const access: MemoryToolAccess = {
       read: !this.isToolDisabledForSession(READ_MEMORY_TOOL, sessionId),
       list: !this.isToolDisabledForSession(LIST_MEMORIES_TOOL, sessionId),
@@ -1327,7 +1377,7 @@ export class ArtifactService {
       ...(this.deps.extensions !== undefined ? { extensions: true } : {}),
       suggest: this.workflowTools?.suggests ?? false,
       workflows: this.workflowTools?.enabled ?? true,
-      memory: this.memoryOn,
+      memory: this.memoryEnabledFor(sessionId),
       passwords: this.deps.terminals?.passwords?.() === true,
       ssh: (this.deps.ssh?.listed().length ?? 0) > 0,
       devices: this.devicesOn,
@@ -1417,7 +1467,7 @@ export class ArtifactService {
   private async answeredTools(grant: Grant): Promise<Tool[]> {
     const listed = this.listedTools(grant)
     const tools =
-      'sessionId' in grant && (await grant.memoryEmpty)
+      'sessionId' in grant && (await (grant.memoryEmpty ??= this.memoryListsNothing(grant)))
         ? listed.map((tool) => {
             if (!ENTRY_MEMORY_TOOLS.has(tool.name)) return tool
             // 这几个工具的 _meta 只用来标记预先加载。
@@ -1454,11 +1504,16 @@ export class ArtifactService {
    */
   private async memoryListsNothing(grant: SessionGrant): Promise<boolean> {
     const memory = this.deps.memory
-    if (!memory || !this.memoryOn) return false
+    if (!memory || !this.memoryEnabledFor(grant.sessionId)) return false
     try {
       const caller = { sessionId: grant.sessionId, project: grant.project }
-      const { origin } = this.sessionRoleOf(grant.sessionId)
-      if (origin === 'bot_main' || origin === 'bot_work' || memory.botOf?.(caller)) return false
+      if (
+        (memory.service.botEnabled ?? memory.service.enabled) &&
+        this.isBotSession(grant.sessionId)
+      ) {
+        return false
+      }
+      if (!memory.service.enabled) return false
       return await memory.service.listsNothing(memory.projectOf(caller))
     } catch {
       return false
@@ -1495,6 +1550,7 @@ export class ArtifactService {
   private sessionRoleOf(sessionId: string | null): {
     origin: ToolSessionOrigin | null
     isDerived: boolean
+    isSubsession?: boolean
     hasWorktree?: boolean
     routineAllowSubsessions?: boolean
     isBotRoutine?: boolean
@@ -1505,7 +1561,8 @@ export class ArtifactService {
     if (!info) return { origin: null, isDerived: false }
     return {
       origin: info.origin ?? 'user',
-      isDerived: info.startedBy !== null,
+      isDerived: info.startedBy != null,
+      ...(info.parentId != null ? { isSubsession: true } : {}),
       ...(info.origin === 'bot_work'
         ? { hasWorktree: typeof info.worktreePath === 'string' && info.worktreePath !== '' }
         : {}),
@@ -1564,6 +1621,24 @@ export class ArtifactService {
       folderSessions !== null
         ? (this.workflowTools?.listedForSessions(folderSessions) ?? [])
         : (this.workflowTools?.listed(sessionId) ?? [])
+    const memoryTools =
+      grant === undefined && callerSessionId === undefined
+        ? this.memoryOn || this.botMemoryOn
+          ? MEMORY_TOOLS
+          : []
+        : sessionId !== null
+          ? memoryToolsFor({
+              globalProject: this.memoryOn,
+              bot: this.botMemoryOn && this.isBotSession(sessionId),
+            })
+          : folderSessions !== null
+            ? memoryToolsFor({
+                globalProject: this.memoryOn,
+                bot: this.botMemoryOn && [...folderSessions].some((id) => this.isBotSession(id)),
+              })
+            : this.memoryOn
+              ? MEMORY_TOOLS
+              : []
     const guide = includeGuide ? [guideTool(this.guideFlagsFor(sessionId))] : []
     return [
       ...guide,
@@ -1571,7 +1646,7 @@ export class ArtifactService {
       ...serviceTools,
       // Without a session, as for the Marketplace's page, while some agent may get it.
       ...(this.suggestTools && (grant ? grant.suggests : true) ? SUGGEST_TOOLS : []),
-      ...(this.memoryOn ? MEMORY_TOOLS : []),
+      ...memoryTools,
       ...(this.marketOn ? MARKET_TOOLS : []),
       ...(this.deps.extensions ? EXTENSION_TOOLS : []),
       ...workflowTools,
@@ -1721,6 +1796,9 @@ export class ArtifactService {
       (name) =>
         (!hasGuideTopics && name === GUIDE_TOOL) ||
         (this.deps.computer?.enabled?.() === false && isComputerToolName(name)) ||
+        (this.memoryTools !== null &&
+          !this.memoryEnabledForGrant(grant, grantSessionId) &&
+          isMemoryToolName(name)) ||
         (grantSessionId !== null
           ? this.isToolDisabledForSession(name, grantSessionId)
           : !STEP_TOOL_NAMES.includes(name) && this.isToolDisabledForSession(name, null)),
@@ -1860,6 +1938,10 @@ export class ArtifactService {
     }
     const folderGrant = grant as FolderGrant
     const prevExposure = folderGrant.workflowExposure
+    const prevBotMemory =
+      !this.memoryOn &&
+      this.botMemoryOn &&
+      [...folderGrant.sessions].some((id) => this.isBotSession(id))
     if (this.sessions.get(sessionId) !== key) {
       this.leave(sessionId)
       folderGrant.sessions.add(sessionId)
@@ -1867,8 +1949,12 @@ export class ArtifactService {
     }
     if (own) folderGrant.own = true
     const nextExposure = this.workflowExposureOf(folderGrant)
+    const nextBotMemory =
+      !this.memoryOn &&
+      this.botMemoryOn &&
+      [...folderGrant.sessions].some((id) => this.isBotSession(id))
     folderGrant.workflowExposure = nextExposure
-    if (!created && nextExposure !== prevExposure) {
+    if (!created && (nextExposure !== prevExposure || nextBotMemory !== prevBotMemory)) {
       folderGrant.toolsRevision++
       void this.notifyGrantToolsChanged(key!)
     }
@@ -1908,9 +1994,13 @@ export class ArtifactService {
       this.deps.router?.forget(key)
       return
     }
+    const prevBotMemory =
+      !this.memoryOn && this.botMemoryOn && [...grant.sessions].some((id) => this.isBotSession(id))
     grant.sessions.delete(sessionId)
     const nextExposure = this.workflowExposureOf(grant)
-    if (nextExposure !== grant.workflowExposure) {
+    const nextBotMemory =
+      !this.memoryOn && this.botMemoryOn && [...grant.sessions].some((id) => this.isBotSession(id))
+    if (nextExposure !== grant.workflowExposure || nextBotMemory !== prevBotMemory) {
       grant.workflowExposure = nextExposure
       grant.toolsRevision++
       void this.notifyGrantToolsChanged(key)
@@ -2122,6 +2212,7 @@ export class ArtifactService {
     agent: string | null,
     cwd: string | null,
   ): Promise<void> {
+    let cleanup: (() => void) | null = null
     try {
       this.sdk ??= loadSdk().catch((error: unknown) => {
         this.sdk = null
@@ -2134,7 +2225,6 @@ export class ArtifactService {
       }
       const connId = `${EXTERNAL_MCP_CONN_PREFIX}${randomUUID()}`
       const context = this.resolveExternalContext(cwd)
-      this.externalContexts.set(connId, context)
       const label = agent && agent.trim() !== '' ? agent.trim() : 'External MCP'
       const caller: Caller = {
         sessionId: connId,
@@ -2149,15 +2239,17 @@ export class ArtifactService {
       const transport = new LineTransport(socket)
       const server = this.externalMcpServer(sdk, caller)
       const connection: ExternalBridgeConnection = { connId, server, transport }
-      this.externalBridges.set(connId, connection)
       let cleaned = false
-      const cleanup = (): void => {
+      cleanup = (): void => {
         if (cleaned) return
         cleaned = true
         this.externalBridges.delete(connId)
+        void transport.close().catch(() => {})
         void server.close().catch(() => {})
         this.cleanupExternalConnection(connId)
       }
+      this.externalContexts.set(connId, context)
+      this.externalBridges.set(connId, connection)
       transport.onclose = cleanup
       transport.onerror = (error) => {
         this.deps.log('warn', `External MCP bridge stream error: ${error.message}`)
@@ -2168,6 +2260,7 @@ export class ArtifactService {
       )
       transport.push(head)
     } catch (error) {
+      cleanup?.()
       this.deps.log('error', `External MCP bridge failed: ${(error as Error).message}`)
       if (!socket.destroyed) socket.destroy()
     }
@@ -2259,10 +2352,9 @@ export class ArtifactService {
       await this.openExternalHttpSession(sdk, req, res, rawProject, clientLabel, parsed)
       return
     }
-    // 无状态单次 POST 回退（不持久化连接上下文，完成后自动清理）。
+    // Stateless single-POST fallback; does not persist session state and cleans up when done.
     const connId = `${EXTERNAL_MCP_CONN_PREFIX}${randomUUID()}`
     const context = this.resolveExternalContext(rawProject)
-    this.externalContexts.set(connId, context)
     const caller: Caller = {
       sessionId: connId,
       project: context.project,
@@ -2284,25 +2376,25 @@ export class ArtifactService {
     const finishStateless = () => {
       if (finished) return
       finished = true
-      this.externalContexts.delete(connId)
-      this.tools.forget(connId)
-      this.dataTools?.forget(connId)
-      this.deviceTools?.forget(connId)
+      this.cleanupExternalConnection(connId)
       void transport.close().catch(() => {})
       void server.close().catch(() => {})
     }
-    res.once('close', () => {
+    const onClose = () => {
       if (!res.writableEnded && !httpAbort.signal.aborted) {
         httpAbort.abort(new Error('HTTP client disconnected'))
       }
       finishStateless()
-    })
-    await server.connect(transport)
+    }
+    this.externalContexts.set(connId, context)
+    res.once('close', onClose)
     try {
+      await server.connect(transport)
       await this.requestAbortStorage.run(httpAbort.signal, () =>
         transport.handleRequest(req, res, parsed),
       )
     } finally {
+      res.off('close', onClose)
       finishStateless()
     }
   }
@@ -2327,7 +2419,6 @@ export class ArtifactService {
     }
     const connId = `${EXTERNAL_MCP_CONN_PREFIX}${randomUUID()}`
     const context = this.resolveExternalContext(rawProject)
-    this.externalContexts.set(connId, context)
     const caller: Caller = {
       sessionId: connId,
       project: context.project,
@@ -2340,6 +2431,7 @@ export class ArtifactService {
     }
     let opened: string | null = null
     let cleaned = false
+    const server = this.externalMcpServer(sdk, caller)
     const cleanup = (): void => {
       if (cleaned) return
       cleaned = true
@@ -2347,7 +2439,6 @@ export class ArtifactService {
       void server.close().catch(() => {})
       this.cleanupExternalConnection(connId)
     }
-    const server = this.externalMcpServer(sdk, caller)
     const transport = new sdk.StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableJsonResponse: true,
@@ -2368,8 +2459,15 @@ export class ArtifactService {
       },
     })
     transport.onclose = cleanup
-    await server.connect(transport)
-    await transport.handleRequest(req, res, parsed)
+    this.externalContexts.set(connId, context)
+    try {
+      await server.connect(transport)
+      await transport.handleRequest(req, res, parsed)
+    } catch (error) {
+      await transport.close().catch(() => {})
+      cleanup()
+      throw error
+    }
     if (opened === null) {
       await transport.close().catch(() => {})
       cleanup()

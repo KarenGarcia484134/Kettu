@@ -13,6 +13,7 @@ import type { IdleSessionsSettings } from './idle-release'
 import type { KettuBuiltinGroup } from './kettu-builtin'
 import type { LanguageSetting, Locale } from './locale'
 import type { MarketServer, MarketSkill } from './marketplace'
+import type { ProjectSortMode } from './project-sort'
 import {
   DEFAULT_NOTIFICATION_SOUND_TIMING,
   DEFAULT_NOTIFICATION_SOUNDS,
@@ -313,8 +314,10 @@ export interface SettingsFile {
     alwaysOnTop: boolean // 主窗口是否始终置顶于其他应用窗口之上
     sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
     sidebarAutoFollow: boolean // reveal and scroll to the active session in the sidebar on navigation
+    sidebarActivityTime: boolean // show compact last-activity time on idle session rows
     closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
     sidebarPins: SidebarPinsMode // where pinned items appear in the all-computers sidebar
+    projectSort: ProjectSortMode // how each host orders its non-pinned projects in the sidebar
     thisComputerName: ThisComputerName // this computer's label without a custom name: "This computer" or its system name
     sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
     sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
@@ -753,6 +756,8 @@ export const CONFIG_VARIABLES: Partial<Record<HarnessId, string>> = {
   deepseek: 'DSH_HOME',
   codebuddy: 'CODEBUDDY_CONFIG_DIR',
   zcode: 'ZCODE_DATA_BASE_DIR',
+  kiro: 'KIRO_HOME',
+  trae: 'TRAE_HOME',
 }
 
 /** The six classic selectable desktop app icons, in picker order. */
@@ -1124,8 +1129,10 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     alwaysOnTop: false,
     sidebarHover: true,
     sidebarAutoFollow: true,
+    sidebarActivityTime: true,
     closeSidePanelWithLastTab: false,
     sidebarPins: 'byHost',
+    projectSort: 'manual',
     thisComputerName: 'thisComputer',
     sidebarOrder: [...SIDEBAR_PAGES],
     sidebarHidden: [],

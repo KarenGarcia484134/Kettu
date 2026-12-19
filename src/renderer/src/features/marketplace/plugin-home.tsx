@@ -69,6 +69,7 @@ import {
   type MarketplaceTab,
 } from '@renderer/stores/view'
 import { useHostName, useNamesHosts } from '@renderer/stores/window-host'
+import { cleanItemCopy } from '@shared/marketplace-item'
 import { PluginToolAgentsDialog } from './dialogs'
 import { useAgentName, useBusy } from './hooks'
 import { homeShort, itemKey, keptItemKey } from './model'
@@ -77,7 +78,6 @@ import { useInstalledPlugins, usePluginPublisher } from './plugin-hooks'
 import { Line, PermissionLine, PluginUpdateDialog } from './plugin-install'
 import { takePluginLanding, usePluginLanding, type PluginLanding } from './plugin-landing'
 import {
-  channelText,
   contentsRows,
   mergeTemplateRows,
   missingWords,
@@ -87,13 +87,14 @@ import {
   SCRIPT_ICON,
   settingRow,
 } from './plugin-model'
-import { ChannelRows, PluginSettingRow } from './plugin-settings'
+import { PluginChannelSection, PluginSettingRow } from './plugin-settings'
 import {
   PluginControls,
   PluginInstalledSide,
   PluginItemsSection,
   PluginUninstallDialog,
 } from './plugin-ui'
+import { backLabelForTab } from './item-page-model'
 import { ListingFrame, ListingSkeleton, Missing } from './parts'
 import { KindTag } from './rows'
 import { kettuPluginSubject } from './tile-art'
@@ -806,21 +807,9 @@ function PluginBody({
             )}
           </section>
         )}
-        {(contents.channels ?? []).map((channel) => {
-          const text = channelText(channel)
-          return (
-            <section key={channel.id} className="k-plug-sec">
-              <h3>
-                {t('plugin.page.notices')}
-                <span className="k-plug-sec__note">{text.title}</span>
-              </h3>
-              <div className="ui-sg-card">
-                <ChannelRows plugin={plugin} channel={channel} />
-              </div>
-              <p className="k-plug-sec__hint">{text.description ?? t('plugin.page.noticesHint')}</p>
-            </section>
-          )
-        })}
+        {(contents.channels ?? []).map((channel) => (
+          <PluginChannelSection key={channel.id} plugin={plugin} channel={channel} />
+        ))}
         <StatusSection plugin={plugin} />
         <WhereSection plugin={plugin} />
         <PluginCommandsAndRolesSection pluginId={plugin.id} fallbackRows={manifestCmdRoleRows} />
@@ -1047,6 +1036,7 @@ function useLanding(
 /** An installed plugin's page, from the Installed tab, its listing or anywhere that opens it. */
 export function PluginHome({
   id,
+  tab,
   back,
   backLabel,
 }: {
@@ -1078,11 +1068,23 @@ export function PluginHome({
   const locale = currentLocale()
   const { contents } = plugin
   const title = pluginTitle(contents, locale)
-  const description = pluginDescription(contents, locale)
+  const description = cleanItemCopy(pluginDescription(contents, locale))
   const state = pluginState(plugin)
   const crashSummary = state === 'error' ? latestErrorSummary(logsHandle.logs) : null
+  const pluginsCrumb = t('page.tabs.plugins')
+  const openPluginsCrumb = () =>
+    openMarketplace({
+      tab: tab === 'installed' ? 'installed' : 'plugins',
+      ...(tab === 'installed' ? { subtab: 'plugins' as const } : {}),
+    })
   return (
-    <ListingFrame back={back} label={backLabel} rise>
+    <ListingFrame
+      back={back}
+      label={backLabel ?? backLabelForTab(tab, t)}
+      crumb={pluginsCrumb}
+      onCrumb={openPluginsCrumb}
+      rise
+    >
       <header className="k-mkt-head">
         <ItemTile
           subject={kettuPluginSubject({ name: contents.name, icon: contents.icon })}

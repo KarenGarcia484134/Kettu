@@ -69,7 +69,35 @@ export type FleetNodePhase =
   | 'skipped'
 
 export type FleetSkipReason =
-  'offline' | 'uptodate' | 'development' | 'package_manager' | 'link_only' | 'old_daemon'
+  | 'offline'
+  | 'uptodate'
+  | 'development'
+  | 'package_manager'
+  | 'link_only'
+  | 'old_daemon'
+  | 'foreground'
+  | 'container'
+
+/** Whether a skip reason represents a daemon/container requiring manual CLI update guidance. */
+export function isManualDaemonSkipReason(
+  reason: FleetSkipReason | null | undefined,
+): reason is 'old_daemon' | 'foreground' | 'container' {
+  return reason === 'old_daemon' || reason === 'foreground' || reason === 'container'
+}
+
+/** Whether a skip reason surfaces as an actionable manual update task when trailing a release. */
+export function isActionableManualSkipReason(
+  reason: FleetSkipReason | null | undefined,
+): reason is 'old_daemon' | 'foreground' | 'container' | 'link_only' {
+  return isManualDaemonSkipReason(reason) || reason === 'link_only'
+}
+
+/** Manual image pull command suggested for a containerized daemon trailing `targetVersion`. */
+export function containerManualUpdateCommand(targetVersion: string | null | undefined): string {
+  return targetVersion
+    ? `docker pull ghcr.io/kettuai/kettu:${targetVersion}`
+    : 'docker pull ghcr.io/kettuai/kettu'
+}
 
 export interface FleetRestartSession {
   fromVersion: string
@@ -203,6 +231,75 @@ export const FLEET_REMOTE_CHECK_STALE_MS = 60 * 60 * 1000
 
 /** Machine-readable error code when a remote restart finishes or times out without advancing version. */
 export const FLEET_RESTART_INCOMPLETE_ERROR = 'restart_incomplete'
+
+/** Machine-readable error code when an `updates.confirm` RPC times out without a response. */
+export const FLEET_CONFIRM_TIMEOUT_ERROR = 'confirm_timeout'
+
+/** Machine-readable error code when the remote host stays on the same confirmation after confirm. */
+export const FLEET_CONFIRM_NOT_APPLIED_ERROR = 'confirm_not_applied'
+
+/**
+ * Whether this client device is allowed to answer a remote host's pending confirmation prompt.
+ * When both `selfDeviceId` and `confirmation.initiator.deviceId` are known, they must match so
+ * another paired device never renders action buttons that HostAdmin will reject as `forbidden`.
+ */
+export function canAnswerUpdateConfirmation(
+  confirmation: UpdateConfirmationRequest | null | undefined,
+  selfDeviceId?: string | null,
+): boolean {
+  if (!confirmation || confirmation.initiator.kind !== 'remote') return false
+  if (selfDeviceId && confirmation.initiator.deviceId) {
+    return confirmation.initiator.deviceId === selfDeviceId
+  }
+  return true
+}
+
+/** Whether a remote host's live state satisfies the user's requested confirmation action. */
+export function isConfirmationOutcomeSatisfied(
+  action: UpdateConfirmationAction,
+  status: UpdateStatus | null | undefined,
+  hasActiveRestartOrCompleted: boolean,
+): boolean {
+  if (action === 'now') {
+    return (
+      hasActiveRestartOrCompleted ||
+      status?.phase === 'restarting' ||
+      status?.phase === 'awaiting_host_confirmation' ||
+      (status?.phase === 'accepted' && !status.confirmation)
+    )
+  }
+  if (action === 'whenIdle') {
+    return (
+      hasActiveRestartOrCompleted ||
+      status?.phase === 'waiting_for_idle' ||
+      (status?.restartWhenIdle ?? null) !== null ||
+      status?.phase === 'restarting' ||
+      status?.phase === 'awaiting_host_confirmation'
+    )
+  }
+  return (
+    !hasActiveRestartOrCompleted &&
+    status !== undefined &&
+    status !== null &&
+    !status.confirmation &&
+    status.phase !== 'waiting_for_idle' &&
+    status.restartWhenIdle === null &&
+    status.phase !== 'restarting' &&
+    status.phase !== 'awaiting_host_confirmation'
+  )
+}
+
+/**
+ * Whether a cached remote `UpdateStatus` snapshot predates a newer live daemon/host version
+ * (for example after an out-of-band CLI upgrade and reconnect), so its pending confirmation or
+ * ready state must not linger in the UI.
+ */
+export function isStaleRemoteUpdateStatus(
+  status: UpdateStatus | null | undefined,
+  liveVersion: string | null | undefined,
+): boolean {
+  return Boolean(status && liveVersion && compareFleetVersions(liveVersion, status.current) > 0)
+}
 
 /**
  * Whether a paired remote host whose daemon supports `updates.*` RPC should be asked to run
@@ -479,7 +576,18 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
     now,
   } = input
 
-  const nodeUpdateChannel = updateChannelOf(status)
+  const liveVersion =
+    !isSelf && hostInfo?.version && compareFleetVersions(hostInfo.version, currentVersion) > 0
+      ? hostInfo.version
+      : currentVersion
+  const staleStatus = !isSelf && isStaleRemoteUpdateStatus(status, liveVersion)
+  const staleHostInfo = Boolean(
+    !isSelf && hostInfo?.version && compareFleetVersions(liveVersion, hostInfo.version) > 0,
+  )
+  const effectiveStatus = staleStatus ? null : status
+  const effectiveLocalError = staleStatus || staleHostInfo ? null : localError
+
+  const nodeUpdateChannel = updateChannelOf(effectiveStatus)
   const effectiveFleetLatest =
     fleetLatestVersion && isFleetChannelCompatible(nodeUpdateChannel, fleetLatestChannel)
       ? fleetLatestVersion
@@ -492,28 +600,32 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
     compareFleetVersions(confirmedIdleVersion, effectiveFleetLatest) >= 0,
   )
 
-  const effectiveCurrent = status?.current || hostInfo?.version || currentVersion
+  const effectiveCurrent =
+    effectiveStatus?.current || liveVersion || hostInfo?.version || currentVersion
   const base: Omit<FleetNodeSnapshot, 'channel' | 'phase' | 'canTrigger' | 'inPrimaryList'> = {
     id,
     name,
     platform,
     isSelf,
     currentVersion: effectiveCurrent,
-    targetVersion: targetVersionOf(status),
+    targetVersion: targetVersionOf(effectiveStatus),
     progress: null,
-    status,
+    status: effectiveStatus,
     hostInfo,
     busySessions,
-    busyTerminals: status?.confirmation?.busy.terminals ?? status?.restartWhenIdle?.terminals ?? 0,
-    backgroundTerminals: status?.confirmation?.busy.backgroundTerminals ?? 0,
-    terminalDetails: status?.confirmation?.busy.terminalDetails ?? [],
-    systemdCgroupKill: status?.confirmation?.busy.systemdCgroupKill === true,
-    unsavedFiles: status?.confirmation?.busy.unsavedFiles ?? 0,
-    confirmation: status?.confirmation ?? null,
-    hostConfirmation: status?.hostConfirmation ?? null,
+    busyTerminals:
+      effectiveStatus?.confirmation?.busy.terminals ??
+      effectiveStatus?.restartWhenIdle?.terminals ??
+      0,
+    backgroundTerminals: effectiveStatus?.confirmation?.busy.backgroundTerminals ?? 0,
+    terminalDetails: effectiveStatus?.confirmation?.busy.terminalDetails ?? [],
+    systemdCgroupKill: effectiveStatus?.confirmation?.busy.systemdCgroupKill === true,
+    unsavedFiles: effectiveStatus?.confirmation?.busy.unsavedFiles ?? 0,
+    confirmation: effectiveStatus?.confirmation ?? null,
+    hostConfirmation: effectiveStatus?.hostConfirmation ?? null,
     restartStartedAt: null,
     restartTimedOut: false,
-    error: localError,
+    error: effectiveLocalError,
     logDetail: null,
     skipReason: null,
     manualCommand: null,
@@ -573,7 +685,11 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
   }
 
   // 2. Recently completed batch update (verified after reconnect or self-restart).
-  if (completedToVersion) {
+  // Drop stale completion snapshots once the host advances to a newer version out-of-band.
+  if (
+    completedToVersion &&
+    (!liveVersion || compareFleetVersions(liveVersion, completedToVersion) <= 0)
+  ) {
     return {
       ...base,
       channel: isSelf ? 'local' : hasSsh && hostInfo?.updates === false ? 'ssh' : 'remote-admin',
@@ -594,6 +710,49 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
       channel: 'offline',
       phase: 'skipped',
       skipReason: 'offline',
+      canTrigger: false,
+      inPrimaryList: false,
+    }
+  }
+
+  // 3b. Newer hosts that explicitly report why remote self-update is unavailable
+  //     (container, foreground daemon, development build, or package-manager install) must not
+  //     fall through to legacy SSH fallback or the "old daemon" classification.
+  if (!isSelf && hostInfo && hostInfo.updates === false && hostInfo.updatesUnavailableReason) {
+    const reason = hostInfo.updatesUnavailableReason
+    const trails = Boolean(
+      effectiveFleetLatest && compareFleetVersions(effectiveFleetLatest, effectiveCurrent) > 0,
+    )
+    if (reason === 'container') {
+      return {
+        ...base,
+        channel: 'manual-daemon',
+        phase: trails ? 'skipped' : 'uptodate',
+        targetVersion: trails ? effectiveFleetLatest : null,
+        skipReason: trails ? (batchSkipped ? null : 'container') : 'uptodate',
+        manualCommand: trails ? containerManualUpdateCommand(effectiveFleetLatest) : null,
+        canTrigger: false,
+        inPrimaryList: false,
+      }
+    }
+    if (reason === 'foreground') {
+      return {
+        ...base,
+        channel: 'manual-daemon',
+        phase: trails ? 'skipped' : 'uptodate',
+        targetVersion: trails ? effectiveFleetLatest : null,
+        skipReason: trails ? (batchSkipped ? null : 'foreground') : 'uptodate',
+        manualCommand: trails ? 'kettu update' : null,
+        canTrigger: false,
+        inPrimaryList: false,
+      }
+    }
+    return {
+      ...base,
+      channel: 'unsupported',
+      phase: 'skipped',
+      targetVersion: trails ? effectiveFleetLatest : null,
+      skipReason: reason === 'development' ? 'development' : 'package_manager',
       canTrigger: false,
       inPrimaryList: false,
     }
@@ -624,13 +783,17 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         inPrimaryList: true,
       }
     }
-    if (sshUpdate?.state === 'failed') {
+    const activeSshFailure =
+      sshUpdate?.state === 'failed' && compareFleetVersions(effectiveCurrent, sshUpdate.version) < 0
+        ? sshUpdate
+        : null
+    if (activeSshFailure) {
       if (batchSkipped) {
         return {
           ...base,
           channel: 'ssh',
           phase: 'skipped',
-          targetVersion: sshUpdate.version,
+          targetVersion: activeSshFailure.version,
           canTrigger: false,
           inPrimaryList: false,
         }
@@ -639,15 +802,15 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         ...base,
         channel: 'ssh',
         phase: 'failed',
-        targetVersion: sshUpdate.version,
-        error: sshUpdate.result?.reason ?? 'ssh_failed',
-        logDetail: sshUpdate.result?.detail ?? null,
+        targetVersion: activeSshFailure.version,
+        error: activeSshFailure.result?.reason ?? 'ssh_failed',
+        logDetail: activeSshFailure.result?.detail ?? null,
         canTrigger: true,
         inPrimaryList: true,
       }
     }
     const sshTarget = effectiveSelfVersion ?? effectiveFleetLatest
-    if (localError) {
+    if (effectiveLocalError) {
       if (batchSkipped) {
         return {
           ...base,
@@ -675,7 +838,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         channel: 'ssh',
         phase: 'failed',
         targetVersion: target,
-        error: localError,
+        error: effectiveLocalError,
         canTrigger: true,
         inPrimaryList: true,
       }
@@ -731,9 +894,9 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
 
   const channel: FleetNodeChannel = isSelf ? 'local' : 'remote-admin'
 
-  // 6. Status not yet loaded from host.
-  if (!status) {
-    if (localError) {
+  // 6. Status not yet loaded from host (or stale pre-upgrade snapshot dropped).
+  if (!effectiveStatus) {
+    if (effectiveLocalError) {
       const trailsFleet = Boolean(
         effectiveFleetLatest && compareFleetVersions(effectiveFleetLatest, effectiveCurrent) > 0,
       )
@@ -742,7 +905,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         channel,
         phase: 'failed',
         targetVersion: base.targetVersion ?? (trailsFleet ? effectiveFleetLatest : null),
-        error: localError,
+        error: effectiveLocalError,
         canTrigger: false,
         inPrimaryList: true,
       }
@@ -757,7 +920,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
   }
 
   // 7. Development / package-manager / link-only builds cannot be auto-installed.
-  if (status.state.kind === 'off') {
+  if (effectiveStatus.state.kind === 'off') {
     const trails = Boolean(
       !isSelf &&
       effectiveFleetLatest &&
@@ -768,16 +931,17 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
       channel: 'unsupported',
       phase: 'skipped',
       targetVersion: trails ? effectiveFleetLatest : null,
-      skipReason: status.state.reason === 'development' ? 'development' : 'package_manager',
+      skipReason:
+        effectiveStatus.state.reason === 'development' ? 'development' : 'package_manager',
       canTrigger: false,
       inPrimaryList: false,
     }
   }
   if (
-    status.mode === 'link' ||
-    (status.state.kind === 'available' && status.state.mode === 'link')
+    effectiveStatus.mode === 'link' ||
+    (effectiveStatus.state.kind === 'available' && effectiveStatus.state.mode === 'link')
   ) {
-    const ver = targetVersionOf(status)
+    const ver = targetVersionOf(effectiveStatus)
     const trails = Boolean(ver && compareFleetVersions(ver, effectiveCurrent) > 0)
     return {
       ...base,
@@ -791,7 +955,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
   }
 
   // 8. Rich lifecycle phases (taking precedence over base state).
-  const phase = status.phase
+  const phase = effectiveStatus.phase
   if (phase === 'awaiting_host_confirmation') {
     return {
       ...base,
@@ -802,30 +966,30 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
       inPrimaryList: true,
     }
   }
-  if (phase === 'awaiting_confirmation' && status.confirmation) {
+  if (phase === 'awaiting_confirmation' && effectiveStatus.confirmation) {
     return {
       ...base,
       channel,
       phase: 'awaiting_confirmation',
       progress: 100,
-      busySessions: status.confirmation.busy.sessions,
-      busyTerminals: status.confirmation.busy.terminals,
-      backgroundTerminals: status.confirmation.busy.backgroundTerminals ?? 0,
-      terminalDetails: status.confirmation.busy.terminalDetails ?? [],
-      systemdCgroupKill: status.confirmation.busy.systemdCgroupKill === true,
-      unsavedFiles: status.confirmation.busy.unsavedFiles,
+      busySessions: effectiveStatus.confirmation.busy.sessions,
+      busyTerminals: effectiveStatus.confirmation.busy.terminals,
+      backgroundTerminals: effectiveStatus.confirmation.busy.backgroundTerminals ?? 0,
+      terminalDetails: effectiveStatus.confirmation.busy.terminalDetails ?? [],
+      systemdCgroupKill: effectiveStatus.confirmation.busy.systemdCgroupKill === true,
+      unsavedFiles: effectiveStatus.confirmation.busy.unsavedFiles,
       canTrigger: false,
       inPrimaryList: true,
     }
   }
-  if (phase === 'waiting_for_idle' || status.restartWhenIdle !== null) {
+  if (phase === 'waiting_for_idle' || effectiveStatus.restartWhenIdle !== null) {
     return {
       ...base,
       channel,
       phase: 'waiting_idle',
       progress: 100,
-      busySessions: status.restartWhenIdle?.sessions ?? busySessions,
-      busyTerminals: status.restartWhenIdle?.terminals ?? 0,
+      busySessions: effectiveStatus.restartWhenIdle?.sessions ?? busySessions,
+      busyTerminals: effectiveStatus.restartWhenIdle?.terminals ?? 0,
       canTrigger: false,
       inPrimaryList: true,
     }
@@ -852,7 +1016,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
   }
 
   // 9. Base updater states.
-  switch (status.state.kind) {
+  switch (effectiveStatus.state.kind) {
     case 'checking':
       return {
         ...base,
@@ -871,7 +1035,10 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         inPrimaryList: true,
       }
     case 'downloading': {
-      const pct = Math.max(0, Math.min(100, Math.round(status.progress ?? status.state.percent)))
+      const pct = Math.max(
+        0,
+        Math.min(100, Math.round(effectiveStatus.progress ?? effectiveStatus.state.percent)),
+      )
       return {
         ...base,
         channel,
@@ -882,7 +1049,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
       }
     }
     case 'ready': {
-      const failedOutcome = phase === 'failed' && status.outcome?.kind === 'failed'
+      const failedOutcome = phase === 'failed' && effectiveStatus.outcome?.kind === 'failed'
       if (batchSkipped) {
         return {
           ...base,
@@ -899,7 +1066,8 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
           channel,
           phase: 'failed',
           progress: 100,
-          error: status.outcome?.message ?? status.outcome?.code ?? 'Update failed',
+          error:
+            effectiveStatus.outcome?.message ?? effectiveStatus.outcome?.code ?? 'Update failed',
           canTrigger: true,
           inPrimaryList: true,
         }
@@ -981,7 +1149,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
         channel,
         phase: 'failed',
         targetVersion: fallbackTarget,
-        error: status.state.message || localError || 'Update failed',
+        error: effectiveStatus.state.message || localError || 'Update failed',
         canTrigger: true,
         inPrimaryList: true,
       }
@@ -1004,13 +1172,13 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
           inPrimaryList: true,
         }
       }
-      if (status.updatedFrom && inBatch) {
+      if (effectiveStatus.updatedFrom && inBatch) {
         return {
           ...base,
           channel,
           phase: 'updated',
           progress: 100,
-          updatedFrom: status.updatedFrom,
+          updatedFrom: effectiveStatus.updatedFrom,
           canTrigger: false,
           inPrimaryList: true,
         }
@@ -1025,7 +1193,7 @@ export function deriveFleetNode(input: FleetNodeInput): FleetNodeSnapshot {
           inPrimaryList: !batchSkipped,
         }
       }
-      if (!isSelf && status.state.checkedAt === null) {
+      if (!isSelf && effectiveStatus.state.checkedAt === null) {
         return {
           ...base,
           channel,
@@ -1098,8 +1266,7 @@ export function deriveFleetSummary(
   const uptodate = skippedNodes.filter((n) => n.skipReason === 'uptodate').length
   const manual = skippedNodes.filter(
     (n) =>
-      n.skipReason === 'old_daemon' ||
-      n.skipReason === 'link_only' ||
+      isActionableManualSkipReason(n.skipReason) ||
       n.skipReason === 'development' ||
       n.skipReason === 'package_manager',
   ).length

@@ -62,10 +62,12 @@ export function AttachmentTile({
             data-attachment-tile={image ? 'image' : 'file'}
             className={cn(
               'group/tile relative shrink-0 cursor-default rounded-2xl outline-none select-none focus-ring',
+              // Pure-length max-w-56 (no %) caps intrinsic width in auto-width flex items; narrow
+              // columns still shrink via the listitem max-w-full wrapper and img max-w-full.
               image
                 ? picture === 'large'
                   ? view.thumb
-                    ? 'inline-flex max-w-[min(calc(var(--spacing)*56),100%)] overflow-hidden rounded-code align-top'
+                    ? 'inline-flex max-w-56 overflow-hidden rounded-code align-top'
                     : 'h-16 w-23 rounded-code'
                   : view.thumb
                     ? 'inline-flex'
@@ -78,16 +80,27 @@ export function AttachmentTile({
       >
         {image ? (
           view.thumb ? (
-            <img
-              src={view.thumb}
-              alt=""
-              draggable={false}
-              className={
-                picture === 'large'
-                  ? 'block max-h-40 max-w-[min(calc(var(--spacing)*56),100%)] min-h-12 min-w-12 rounded-[inherit] object-cover'
-                  : 'block max-h-28 max-w-[min(calc(var(--spacing)*56),100%)] rounded-[inherit]'
-              }
-            />
+            <>
+              <img
+                src={view.thumb}
+                alt=""
+                draggable={false}
+                className={
+                  picture === 'large'
+                    ? 'block max-h-40 max-w-full min-h-12 min-w-12 rounded-[inherit] object-cover'
+                    : 'block max-h-28 max-w-[min(calc(var(--spacing)*56),100%)] rounded-[inherit]'
+                }
+              />
+              {adding && (
+                // Shown only when host upload takes a while, so quick local pastes never flash.
+                <span
+                  data-attachment-uploading=""
+                  className="pointer-events-none absolute inset-0 grid place-items-center rounded-[inherit] bg-surface/55 text-primary animate-in fade-in fill-mode-both delay-200 duration-(--duration-fast)"
+                >
+                  <Spinner className="size-4" aria-label={t('attachments.adding')} />
+                </span>
+              )}
+            </>
           ) : (
             // Shown only when reading takes a while, so a quick one never flashes.
             <div className="absolute inset-0 animate-in rounded-[inherit] fade-in fill-mode-both delay-200 duration-(--duration-fast)">

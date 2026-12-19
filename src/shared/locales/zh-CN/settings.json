@@ -141,6 +141,7 @@
     "localizeUpstreamTitles": {
       "name": "自动本地化上游英文标题",
       "description": "中文界面下，对 Antigravity / Claude Code / OpenCode 等推送的英文会话标题按需调用轻量模型本地化，不覆盖用户手动重命名。",
+      "descriptionDisabled": "仅在上方开启「为新会话生成标题」时生效。",
       "keywords": "标题 本地化 翻译 英文 上游 会话 轻量模型 Antigravity Claude Code OpenCode title localize translate upstream English session"
     },
     "sessionTitleConstraints": {
@@ -619,6 +620,11 @@
       "description": "通过搜索、前进/后退或关联入口切换会话时，自动在侧边栏展开并滚动到对应项；关闭后保持手动浏览与折叠位置。",
       "keywords": "侧边栏 自动跟随 跟随 当前会话 定位 展开 滚动 sidebar auto follow reveal locate"
     },
+    "sidebarActivityTime": {
+      "name": "在会话行显示最近活动时间",
+      "description": "空闲会话在行尾显示 5m、2h 这样的简写；有状态标记时不显示。",
+      "keywords": "侧边栏 会话 最近活动时间 活动时间 活跃时间 相对时间 时间 简写 sidebar activity time last active relative timestamp"
+    },
     "closeSidePanelWithLastTab": {
       "name": "关闭最后一个标签页时收起侧边栏",
       "description": "关掉侧边栏最后一个标签页时直接收起侧边栏，不再停留在面板列表。",
@@ -922,10 +928,12 @@
       }
     },
     "alsoSent": {
-      "description": "插件加的渠道。每个渠道收哪几种，在市场里插件的页上选。",
+      "description": "插件加的渠道。每个渠道收哪几种，在市场里插件的页上单独选，与上面的系统通知开关相互独立。",
       "keywords": "插件 渠道 webhook 群聊 机器人",
       "none": "还没选要发的通知",
-      "open": "打开 {{plugin}}，它发到 {{channel}}"
+      "open": "打开 {{plugin}}，它发到 {{channel}}",
+      "mismatchBadge": "包含系统已关闭项",
+      "mismatchNote": "仍会发送系统通知已关闭的：{{kinds}}。"
     },
     "footer": "只在没有 Kettu 窗口位于前台时显示。窗口在前台时，你没在看的会话结束一轮或需要你时，在窗口里提示。",
     "groups": {
@@ -1586,6 +1594,13 @@
       "model-provider-managed": "套餐用量由你的模型 API 管理。",
       "not-yet-supported": "Kettu 暂时还不能读取这个智能体的套餐用量。",
       "console-managed": "用这种方式登录时，用量在 Google AI Studio 或 Google Cloud 里查看。"
+    },
+    "modelApiReasons": {
+      "vendor-models-only": "{{name}} 只能用 {{vendor}} 账号自带的模型，接不了模型 API。",
+      "approved-partners": "{{name}} 只接受其厂商审核过的合作方自定义模型，接不了模型 API。",
+      "vendor-cloud": "{{name}} 的每个请求都经厂商的云端和你连接的账号发出，接不了模型 API。",
+      "vendor-gateway": "{{name}} 的每个请求都发往厂商自己的网关，接不了模型 API。",
+      "vendor-account": "{{name}} 的自备密钥配在厂商账号上，由厂商的服务器运行，接不了模型 API。"
     },
     "verifyAccount": {
       "antigravityTitle": "需要先验证 Google 账号",
@@ -3372,7 +3387,9 @@
         "copied": "已复制 {{url}}",
         "copyUrl": "复制本地地址",
         "openBrowser": "在浏览器中打开",
-        "close": "关闭隧道"
+        "close": "关闭隧道",
+        "refreshFailed": "无法刷新隧道列表，当前保留上次已知隧道，可能与主机状态不一致。",
+        "refreshFailedReason": "无法刷新隧道列表：{{error}}"
       }
     },
     "inbox": {
@@ -4037,6 +4054,8 @@
       "installed": "已安装",
       "notInstalled": "未安装"
     },
+    "searchPlaceholder": "搜索 Harness",
+    "noMatches": "没有匹配的 Harness",
     "keywords": "安装 更新 程序 可执行文件 cli node npm",
     "methods": {
       "archive": "下载",
@@ -4187,7 +4206,15 @@
       "name": "使用记忆",
       "on": "打开时，每个智能体开会话都会拿到记忆，也能往里记。在 Kettu 的会话里，Harness 自己的记忆会关掉。",
       "off": "已关上：各智能体回到自己原来的记忆，由各自的 Harness 保存。",
+      "offBotOn": "已关上：普通会话回到各 Harness 自己的记忆；下方 Bot 记忆仍保持开启。",
       "keywords": "记忆 打开 关闭 自动记忆 memory auto memory"
+    },
+    "botSwitch": {
+      "name": "Bot 记忆",
+      "on": "Bot 在各对话与不同 CLI 间保留并读写自己独立的 Bot 记忆层。",
+      "onIndependent": "已独立开启：Bot 对话与工作会话仍保留 Bot 记忆层及记忆工具（仅限 bot 层），普通项目会话继续使用原生 CLI 记忆。",
+      "off": "已关上：Bot 不再读取或写入自己的 Bot 记忆层。",
+      "keywords": "bot 记忆 独立 开关 bot memory independent"
     },
     "providers": {
       "keywords": "记忆 后端 存储 路由 插件 内置 memory backend provider routing",
@@ -4532,6 +4559,13 @@
       "user": "用户名",
       "password": "密码",
       "saveAndCheck": "保存并检测",
+      "retryBindAndCheck": "重试绑定",
+      "updateAndBind": "更新并绑定",
+      "saveFailedTitle": "凭据创建失败",
+      "updateFailedTitle": "已保存的凭据“{{name}}”更新失败",
+      "bindFailedTitle": "凭据“{{name}}”已保存，但未能绑定到该服务器",
+      "savedReuseNote": "凭据“{{name}}”已保存，重试会直接复用该凭据完成绑定，不会重复创建。",
+      "savedUpdateNote": "凭据“{{name}}”已保存，提交会原地更新该凭据并重试绑定，不会重复创建。",
       "keepMacKeychain": "保存在这台 Mac 的钥匙串中，智能体看不到。",
       "keepKeychain": "保存在这台电脑的系统钥匙串中，智能体看不到。",
       "keepFile": "以 0600 权限保存在 Kettu 数据目录中，智能体看不到。"
@@ -4721,9 +4755,9 @@
     },
     "tier": {
       "standard": "普通（Standard）",
-      "standardDesc": "开发、测试或预发环境。在 Auto / Full Access 下，持有执行租约且 ≤3 台非高危命令可自动执行。",
+      "standardDesc": "开发、测试或预发环境。在 Auto 下持有执行租约且 ≤3 台非高危命令可自动执行；完全访问下全部直接执行。",
       "production": "生产（Production）",
-      "productionDesc": "任何命令一律强制弹窗审批（Full Access 也不豁免），批量时默认开启单台试跑。"
+      "productionDesc": "非完全访问模式下任何命令都需要弹窗审批，批量时默认开启单台试跑。"
     },
     "fields": {
       "alias": "别名",
@@ -5163,6 +5197,10 @@
       "disableOfficialSignedOutDesc": "当前官方账号未登录；勾选后将隐藏全部官方原生模型，仅使用模型 API 运行（不清除终端登录，可随时在详情页重新开启）。",
       "disableNativeDesc": "隐藏全部 CLI 原生模型，仅使用模型 API 运行（不清除终端配置，可随时在详情页重新开启）。",
       "submitNamed": "添加 {{name}}",
+      "retryBind": "重试绑定",
+      "bindFailed": "{{provider}} 已创建，但绑定到 {{agent}} 失败：{{error}}。点击「重试绑定」可继续绑定，不会重复创建。",
+      "disableOfficialFailed": "{{provider}} 已创建并绑定到 {{agent}}，但关闭 {{agent}} 的官方账号失败：{{error}}。可重试或关闭弹窗。",
+      "disableNativeFailed": "{{provider}} 已创建并绑定到 {{agent}}，但关闭 {{agent}} 的 CLI 原生模型失败：{{error}}。可重试或关闭弹窗。",
       "importLink": {
         "placeholder": "粘贴 kettu://provider/import?... 链接",
         "action": "导入",
@@ -5302,7 +5340,10 @@
       "group": "云同步状态",
       "masterName": "端到端加密云同步",
       "syncNow": "立即同步",
+      "syncNowPausedHint": "请先开启云同步总开关后再立即同步",
       "syncing": "正在端到端加密同步…",
+      "paused": "已暂停 · 本机配置与同步主密钥已保留，随时可重新开启",
+      "generationMismatch": "云端加密库已由其他设备重置 · 请在「查看恢复码」中使用新恢复码替换本机密钥",
       "neverSynced": "尚未同步",
       "syncedWithRelay": "已同步 · {{age}} · 在线设备实时经中继热推 · 离线走官方云端",
       "syncedCloudOnly": "已同步 · {{age}} · 离线经云端密文库同步",
@@ -5451,7 +5492,10 @@
       "ownRelayStorageDescStateful": "端到端加密库固定绑定在「{{relay}}」，中继优先级调整或故障切换不会迁移或漂移同步库。",
       "ownRelayStatefulNote": "配置同步是有状态的加密存储库，将固定绑定在你选定的自建中继上，不会随中继故障切换自动漂移。",
       "syncSupportedBadge": "支持同步",
-      "syncUnsupportedBadge": "暂不支持同步"
+      "syncUnsupportedBadge": "暂不支持同步",
+      "pluginUnavailableBadge": "插件不可用",
+      "pluginUnavailableDesc": "当前配置的存储后端插件已禁用或卸载。请更换其他存储后端，或重新启用该插件。",
+      "selectBackendPlaceholder": "选择存储后端"
     },
     "danger": {
       "group": "危险操作",
@@ -5467,6 +5511,7 @@
       "title": "开启端到端加密工作环境同步",
       "description": "偏好设置、主题、Skills、全局/项目/Bot 记忆、E2EE 凭据库、MCP、Workflows、斜杠命令、角色、主机偏好与插件清单在你的所有设备间自动同步。",
       "startFresh": "开启全新云同步",
+      "masterKeyExistsToast": "本机已存在同步主密钥，已刷新状态并切回管理页。",
       "handoffFromPeer": "从在线电脑转交密钥",
       "restoreWithCode": "输入恢复码恢复",
       "webHostOnlyNote": "全新生成主密钥或用恢复码恢复需在主机本机执行（桌面端设置页或执行 `kettu sync init`）。",
@@ -5535,6 +5580,12 @@
         "copied": "已复制",
         "loadingCode": "正在从本机系统钥匙串读取恢复码…",
         "zeroKnowledgeWarn": "请保存到你的密码管理器。Kettu 服务端只保存密文，绝无法为你找回此恢复码；若所有已开启同步的设备丢失且忘记恢复码，只能重置云端加密库。",
+        "replaceWithRecoveryCode": "使用其他恢复码替换本机密钥",
+        "replaceLabel": "使用其他恢复码替换本机主密钥",
+        "replaceWarn": "如果其他设备重置了云端加密库并生成了新密钥，在此输入新的 256-bit 恢复码即可替换本机旧密钥并重新同步；不会删除本机现有配置。",
+        "replaceSubmit": "验证并替换密钥",
+        "backToRecovery": "返回查看恢复码",
+        "replaceSuccessToast": "已替换本机同步主密钥并重新同步。",
         "restoreLabel": "输入 256-bit 同步恢复码",
         "restorePlaceholder": "例如：KTSK-7N4P-9W2K-...",
         "restoreSubmit": "验证并恢复同步",
@@ -5771,9 +5822,11 @@
       "copySubtitle": "已从插件「{{plugin}}」预填内容，保存后将创建独立的自定义角色。",
       "titleLabel": "角色名称",
       "titlePlaceholder": "例如：代码审查员",
+      "titleRequired": "请填写角色名称。",
       "slugLabel": "标识（slug）",
       "slugPlaceholder": "例如：code-reviewer",
       "slugHint": "保存路径：marketplace/roles/{{file}}",
+      "slugRequired": "请填写角色标识（slug）。",
       "slugInvalid": "仅支持 1–64 位字母、数字、点、下划线或连字符，且不能包含“..”。",
       "slugExists": "已存在同名 slug 的自定义角色。",
       "descriptionLabel": "简介",
@@ -5792,6 +5845,7 @@
       "needsHint": "逗号分隔；启用或切换至该角色前会校验依赖是否已安装。",
       "instructionsLabel": "角色说明（系统提示词）",
       "instructionsPlaceholder": "填写角色的职责定位、审查标准、输出格式与注意事项…",
+      "instructionsRequired": "请填写角色说明（系统提示词）。",
       "byteCount": "{{used}} / {{limit}} KiB",
       "tooLarge": "角色文件大小超过 32 KiB 上限。",
       "previewTitle": "Markdown frontmatter 实时预览",

@@ -16,8 +16,9 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { BotDeliveryAction } from '@shared/bot-delivery'
-import { botDeliveryStuck, botDeliveryWaits } from '@shared/bot-delivery'
+import { botDeliveryHasSteps, botDeliveryStuck, botDeliveryWaits } from '@shared/bot-delivery'
 import type { BotRequest } from '@shared/bots'
+import type { OverviewUndoableHold } from '@shared/home-inbox'
 import {
   KETTU_ALLOW_BOT_MCP_OPTION_ID,
   KETTU_ALLOW_SESSION_OPTION_ID,
@@ -70,11 +71,10 @@ import {
 } from './inbox-model'
 import { useRowFacts } from './use-row-facts'
 
-export interface AnsweredHold {
+export interface AnsweredHold extends OverviewUndoableHold {
   key: string
   item: InboxEntryItem | InboxSuggestionItem | null
   index: number
-  sessionIds: string[]
   outcome: SettledOutcome
   batchCount?: number
   nextKey: string | null
@@ -988,7 +988,7 @@ export function NativeBotDeliveryDetail({
 
           {delivery.held && !waits ? (
             <p className="k-ov-nonblocking-hint">{t('workbench.stage.botDeliveryHeld')}</p>
-          ) : !delivery.rule ? (
+          ) : !delivery.rule || !botDeliveryHasSteps(delivery) ? (
             <p className="k-ov-nonblocking-hint">{t('workbench.stage.botDeliveryNoRule')}</p>
           ) : null}
 

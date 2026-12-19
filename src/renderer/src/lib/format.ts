@@ -7,6 +7,8 @@ import {
   type WindowParts,
 } from '@shared/plan-limits'
 import type { TokenUnit } from '@shared/settings'
+import { formatCompactAgo } from '@shared/sidebar-activity-time'
+import { formatCostAxis } from '@shared/usage-trend-layout'
 import { useSettingsStore } from '@renderer/stores/settings-store'
 import { currentLocale, i18n } from './i18n'
 import { hostPath } from './host-paths'
@@ -100,6 +102,11 @@ export function shortAgo(at: number, now = Date.now()): string {
   if (delta < WEEK) return i18n.t('time.daysShort', { count: Math.floor(delta / DAY) })
   if (delta < 4 * WEEK) return i18n.t('time.weeksShort', { count: Math.floor(delta / WEEK) })
   return format().monthDay.format(at)
+}
+
+/** Ultra-compact relative time for sidebar rows: localized "now", then "5m", "2h", "3d", "2w", "1y". */
+export function compactAgo(at: number, now = Date.now()): string {
+  return formatCompactAgo(at, now, i18n.t('time.now'))
 }
 
 /**
@@ -372,6 +379,11 @@ export function usd(amount: number): string {
   return (amount < 100 ? format().usdCents : format().usdWhole).format(amount)
 }
 
+/** Axis-only USD formatter with narrow currency symbol and trimmed trailing zeros: "$10", "$2.5", "$0.05". */
+export function usdAxis(amount: number): string {
+  return formatCostAxis(amount, currentLocale())
+}
+
 /**
  * Single-turn USD cost with adaptive precision so sub-cent turns never round misleadingly to "$0.00":
  * "$123", "$1.25", "$0.042", "$0.0042", "<$0.0001", or "$0.00" when genuinely zero.
@@ -515,6 +527,7 @@ const BALANCE_LABELS = {
   'Prepaid balance': 'usage:limits.prepaidBalance',
   'Extra usage': 'usage:limits.extraUsage',
   'Add-on credits': 'usage:limits.addOnCredits',
+  'Workspace AI Credits': 'usage:limits.workspaceAiCredits',
   'Recharge balance': 'usage:limits.rechargeBalance',
   'Bonus balance': 'usage:limits.bonusBalance',
 } as const

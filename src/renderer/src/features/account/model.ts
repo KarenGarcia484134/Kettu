@@ -114,8 +114,9 @@ export interface PlanCard {
   /** The account's reset credits; null when it holds none or none could be read. */
   resets: CardResets | null
   /**
-   * True when multiple shown hosts report unidentified cards for this harness and the compact
-   * surface focused onto this host's card.
+   * True when compact surfaces should display this card's source computer: either because
+   * unidentified cards for this harness spanned multiple hosts and focused onto this host, or
+   * because an unidentified card appears alongside another host's card for the same harness.
    */
   hostScoped: boolean
 }
@@ -123,16 +124,17 @@ export interface PlanCard {
 function cardWindows(limits: readonly PlanLimit[], now: number): CardWindow[] {
   const rings: CardWindow[] = []
   for (const limit of limits) {
-    const scoped = /^(seven_day|five_hour)_/.exec(limit.window)?.[1] as RingWindow | undefined
-    const window = scoped ?? RING_OF[limit.window]
+    const parts = windowParts(limit)
+    const window =
+      (parts.kind && Object.hasOwn(RING_OF, parts.kind) ? RING_OF[parts.kind] : undefined) ??
+      RING_OF[limit.window]
     if (!window || limit.usedPercent === null) continue
+    const scoped = parts.scope !== null || /^(seven_day|five_hour)_/.test(limit.window)
     const id = scoped ? limit.window : window
     if (rings.some((ring) => ring.id === id)) continue
     const stale = limit.resetsAt !== null && limit.resetsAt <= now
     const model = scoped
-      ? (windowParts(limit).scope ??
-        /^(?:Weekly|5-hour) · (.+)$/.exec(limit.label)?.[1] ??
-        limit.label)
+      ? (parts.scope ?? /^(?:Weekly|5-hour) · (.+)$/.exec(limit.label)?.[1] ?? limit.label)
       : null
     rings.push({
       id,

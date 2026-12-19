@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type MouseEvent,
   type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -54,10 +55,13 @@ export interface ToastOptions {
   duration?: number
   /** A line under the title, such as what went wrong for each of several items. */
   description?: string
+  /** Optional second action button shown beside the primary action. */
+  secondaryAction?: ToastActionSpec
 }
 
 // The toasts on screen, so the layer can tell the browser pane it is covered.
 const open = new Set<ToastId>()
+const closeTimers = new Map<ToastId, ReturnType<typeof setTimeout>>()
 const listeners = new Set<() => void>()
 const changed = () => listeners.forEach((listener) => listener())
 const subscribe = (listener: () => void) => {
@@ -69,18 +73,33 @@ const anyOpen = () => open.size > 0
 // As long as the toaster keeps a closed toast on screen while it fades.
 const EXIT_MS = 420
 
+const markOpen = (id: ToastId) => {
+  const timer = closeTimers.get(id)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    closeTimers.delete(id)
+  }
+  open.add(id)
+  changed()
+}
+
 // A closed toast still covers the page while it fades, so the page stays a still until it is gone.
 const onDismiss = (closed: ToastId) => {
-  setTimeout(() => {
-    open.delete(closed)
-    changed()
-  }, EXIT_MS)
+  const existing = closeTimers.get(closed)
+  if (existing !== undefined) clearTimeout(existing)
+  closeTimers.set(
+    closed,
+    setTimeout(() => {
+      closeTimers.delete(closed)
+      open.delete(closed)
+      changed()
+    }, EXIT_MS),
+  )
 }
 
 function track(show: (options: AffectToastOptions) => ToastId, options: AffectToastOptions) {
   const id = show({ ...options, onDismiss })
-  open.add(id)
-  changed()
+  markOpen(id)
   return id
 }
 
@@ -88,6 +107,8 @@ export interface ToastActionSpec {
   label: string
   icon?: IconSvgElement
   onClick: () => void
+  /** Keeps the toast open after the action is clicked so the caller controls dismissal. */
+  keepOpen?: boolean
 }
 
 const actionOf = (action: ToastActionSpec) => ({
@@ -95,7 +116,10 @@ const actionOf = (action: ToastActionSpec) => ({
   ...(action.icon && {
     icon: <HugeiconsIcon icon={action.icon} strokeWidth={1.9} aria-hidden className="size-3.5" />,
   }),
-  onClick: () => action.onClick(),
+  onClick: (event: MouseEvent<HTMLButtonElement>) => {
+    if (action.keepOpen) event.preventDefault()
+    action.onClick()
+  },
 })
 
 /** 显示一条 Toast 并返回其 ID，供调用方按需调用 `dismissToast` 提前关闭。 */
@@ -104,7 +128,7 @@ export function showToast(
   action?: ToastActionSpec,
   options: ToastOptions = {},
 ): ToastId {
-  const { tone, icon, duration, description } = options
+  const { tone, icon, duration, description, secondaryAction } = options
   const show =
     tone === 'success' ? affectToast.success : tone === 'info' ? affectToast.info : affectToast
   const mark =
@@ -122,7 +146,8 @@ export function showToast(
     icon: mark,
     ...(description !== undefined && { description }),
     ...(action && { action: actionOf(action) }),
-    ...((duration !== undefined || action) && { duration: duration ?? 6000 }),
+    ...(secondaryAction && { secondaryAction: actionOf(secondaryAction) }),
+    ...((duration !== undefined || action || secondaryAction) && { duration: duration ?? 6000 }),
   })
 }
 
@@ -142,10 +167,37 @@ export function toast(title: string, action?: ToastActionSpec, options: ToastOpt
 export function undoToast(
   content: { title: string; description?: string },
   action: ToastActionSpec,
-  options: { id?: ToastId; duration?: number; onDismiss?: () => void } = {},
+  options: {
+    id?: ToastId
+    duration?: number
+    tone?: ToastTone
+    /** The icon of a toast without a tone, as `toast` takes it. */
+    icon?: IconSvgElement
+    onDismiss?: () => void
+  } = {},
 ): ToastId {
-  const id = affectToast(content.title, {
+  const { tone } = options
+  const show =
+    tone === 'success' ? affectToast.success : tone === 'info' ? affectToast.info : affectToast
+  const icon =
+    tone === 'warning' ? (
+      <HugeiconsIcon
+        icon={Alert02Icon}
+        strokeWidth={1.9}
+        aria-hidden
+        className="size-3.75 text-warning"
+      />
+    ) : options.icon ? (
+      <HugeiconsIcon
+        icon={options.icon}
+        strokeWidth={1.9}
+        aria-hidden
+        className="size-3.75 text-icon"
+      />
+    ) : undefined
+  const id = show(content.title, {
     ...(options.id !== undefined && { id: options.id }),
+    icon,
     description: content.description,
     action: actionOf(action),
     duration: options.duration ?? 8000,
@@ -154,8 +206,7 @@ export function undoToast(
       options.onDismiss?.()
     },
   })
-  open.add(id)
-  changed()
+  markOpen(id)
   return id
 }
 
@@ -240,8 +291,7 @@ export function eventToast(
       options.onClose?.()
     },
   })
-  open.add(id)
-  changed()
+  markOpen(id)
   return id
 }
 
@@ -271,8 +321,7 @@ export function noticeToast(
       onClose()
     },
   })
-  open.add(id)
-  changed()
+  markOpen(id)
 }
 
 // What toasts are centred over: the main area, or its part beside the side panel while one shows.

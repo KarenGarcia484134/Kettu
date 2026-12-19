@@ -8,6 +8,7 @@ import { Cancel01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
   BETA_VOTE_REASON_MAX,
+  DEFAULT_BETA_PROMPT_SNOOZE_MINUTES,
   isBetaPromptEligible,
   isBetaVotingClosedError,
   type BetaVerdict,
@@ -20,19 +21,24 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui
 import { Glyph } from '@renderer/features/shell/glyph'
 import { errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
-import { dismissBetaPrompt, submitBetaVote, useUpdatesStore } from '@renderer/stores/updates'
+import {
+  dismissBetaPrompt,
+  snoozeBetaPrompt,
+  submitBetaVote,
+  useUpdatesStore,
+} from '@renderer/stores/updates'
 
 const THANKS_HOLD_MS = 2600
 
 type CardPhase = 'prompt' | 'report-form' | 'thanks' | 'closed'
 
-export function BetaVerifyCard() {
+export function BetaVerifyCard({ onHoldChange }: { onHoldChange?: (holding: boolean) => void }) {
   const { t } = useTranslation(['updates', 'common'])
   const beta = useUpdatesStore((s) => s.beta)
   const [phase, setPhase] = useState<CardPhase>('prompt')
   const [trackedVersion, setTrackedVersion] = useState<string | null>(beta?.version ?? null)
   const [reason, setReason] = useState('')
-  const [submitting, setSubmitting] = useState<BetaVerdict | null>(null)
+  const [submitting, setSubmitting] = useState<BetaVerdict | 'snooze' | 'dismiss' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [thanksMeta, setThanksMeta] = useState<{ verdict: BetaVerdict; points: number } | null>(
     null,
@@ -56,6 +62,14 @@ export function BetaVerifyCard() {
   }, [phase])
 
   useEffect(() => {
+    const holding = phase === 'thanks'
+    onHoldChange?.(holding)
+    return () => {
+      if (holding) onHoldChange?.(false)
+    }
+  }, [phase, onHoldChange])
+
+  useEffect(() => {
     if (phase !== 'thanks') return
     const timer = setTimeout(() => setPhase('closed'), THANKS_HOLD_MS)
     return () => clearTimeout(timer)
@@ -72,11 +86,40 @@ export function BetaVerifyCard() {
   const approvePoints = status?.rewards.approveAccuratePoints ?? 2
   const blockPoints = status?.rewards.blockAccuratePoints ?? 3
   const maxPoints = Math.max(approvePoints, blockPoints)
+  const canSnooze = beta?.snoozedUntilMinutes == null || activeMinutes >= beta.snoozedUntilMinutes
 
-  const handleDismiss = (): void => {
-    setPhase('closed')
-    void dismissBetaPrompt()
-    toast(t('updates:beta.dismissedToast'), undefined, { tone: 'info' })
+  const handleDismiss = async (): Promise<void> => {
+    if (submitting) return
+    setError(null)
+    setSubmitting('dismiss')
+    try {
+      await dismissBetaPrompt()
+      setPhase('closed')
+      toast(t('updates:beta.dismissedToast'), undefined, { tone: 'info' })
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setSubmitting(null)
+    }
+  }
+
+  const handleSnooze = async (): Promise<void> => {
+    if (submitting) return
+    setError(null)
+    setSubmitting('snooze')
+    try {
+      await snoozeBetaPrompt()
+      setPhase('prompt')
+      toast(
+        t('updates:beta.snoozedToast', { minutes: DEFAULT_BETA_PROMPT_SNOOZE_MINUTES }),
+        undefined,
+        { tone: 'info' },
+      )
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setSubmitting(null)
+    }
   }
 
   const handleApprove = async (): Promise<void> => {
@@ -146,8 +189,9 @@ export function BetaVerifyCard() {
                 <button
                   type="button"
                   aria-label={t('updates:close')}
-                  onClick={handleDismiss}
-                  className="absolute top-1.75 right-1.75 grid size-5 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-(--shell-faint) transition-colors duration-(--duration-fast) hover:bg-(--shell-hover) hover:text-(--shell-ink) focus-visible:focus-ring"
+                  disabled={submitting !== null}
+                  onClick={() => void handleDismiss()}
+                  className="absolute top-1.75 right-1.75 grid size-5 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-(--shell-faint) transition-colors duration-(--duration-fast) hover:bg-(--shell-hover) hover:text-(--shell-ink) focus-visible:focus-ring disabled:opacity-50"
                 />
               }
             >
@@ -214,7 +258,11 @@ export function BetaVerifyCard() {
                   if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                     event.preventDefault()
                     void handleSubmitReport()
-                  } else if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+                  } else if (
+                    event.key === 'Escape' &&
+                    !event.nativeEvent.isComposing &&
+                    !submitting
+                  ) {
                     event.preventDefault()
                     setError(null)
                     setPhase('prompt')
@@ -293,6 +341,16 @@ export function BetaVerifyCard() {
                 {t('updates:beta.reportIssue')}
               </Button>
             </div>
+            {canSnooze && (
+              <button
+                type="button"
+                disabled={submitting !== null}
+                onClick={() => void handleSnooze()}
+                className="mt-1.25 w-full cursor-pointer rounded-md border-0 bg-transparent py-1 text-center text-[11px] font-medium text-(--shell-muted) transition-colors duration-(--duration-fast) hover:bg-(--shell-hover) hover:text-(--shell-ink) focus-visible:focus-ring disabled:opacity-50"
+              >
+                {t('updates:beta.snoozeButton', { minutes: DEFAULT_BETA_PROMPT_SNOOZE_MINUTES })}
+              </button>
+            )}
           </>
         )}
       </div>

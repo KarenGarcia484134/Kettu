@@ -36,6 +36,13 @@ export interface FolderList {
   truncated: boolean
 }
 
+/** Lightweight existence and kind check for a relative path strictly inside a project root. */
+export interface ProjectPathStat {
+  kind: 'file' | 'folder'
+  /** Normalized project-relative path with `/` separators. */
+  path: string
+}
+
 export type FileContent =
   // `version` is the SHA-256 of the bytes; `editable` is false when they are not valid UTF-8, or
   // the file is one an agent keeps for itself.
@@ -105,6 +112,53 @@ export function isMarkdownRendered(
 }
 
 export type FilePreviewSelection = readonly [number, number] | 'text' | null
+
+export interface OpenFileTargetInput {
+  /** Tab key / relative path, NUL-encoded `root\0relativePath` for an attached root, or absolute host path for an agent file. */
+  path: string
+  /** Attached workspace root folder when different from the panel's primary `projectPath`. */
+  root?: string
+  /** Path relative to `root` when `root` is set. */
+  relativePath?: string
+  /** Present when the file belongs to an agent's own folder (downloaded by absolute host path). */
+  agent?: unknown
+}
+
+export interface ResolvedOpenFileTarget {
+  /** Workspace root owning the file (primary project path or attached folder root). */
+  root: string
+  /** Path relative to `root`, or absolute host path when `isAgent` is true. */
+  path: string
+  /** True when the file is an agent-owned file rather than a project-relative file. */
+  isAgent: boolean
+}
+
+/**
+ * Resolves the workspace root and transfer/file path for an open file tab.
+ * Attached-folder tabs encode their tab id as `root\0relativePath`; unwrapping `root` and
+ * `relativePath` (with a NUL-delimited fallback) ensures downloads and preview fallbacks never
+ * pass the primary project path or a NUL-delimited tab id.
+ */
+export function resolveOpenFileTarget(
+  projectPath: string,
+  file: OpenFileTargetInput,
+): ResolvedOpenFileTarget {
+  if (file.agent) {
+    return {
+      root: file.root || projectPath,
+      path: file.relativePath ?? file.path,
+      isAgent: true,
+    }
+  }
+  const sep = file.path.indexOf('\0')
+  const encodedRoot = sep > 0 ? file.path.slice(0, sep) : null
+  const encodedPath = sep > 0 ? file.path.slice(sep + 1) : null
+  return {
+    root: file.root || encodedRoot || projectPath,
+    path: file.relativePath ?? encodedPath ?? file.path,
+    isAgent: false,
+  }
+}
 
 export interface FilePreviewHeaderNoteState {
   mounted: boolean
@@ -441,7 +495,9 @@ export function hostFilePreviewReducer(
     case 'editDraft':
       if (
         !state.selected ||
+        !state.selected.writable ||
         state.preview?.kind !== 'text' ||
+        !state.preview.editable ||
         state.preview.path !== state.selected.path
       ) {
         return state
@@ -488,13 +544,20 @@ export function hostFilePreviewReducer(
   }
 }
 
+function normalizeHostFileLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+}
+
 export function isHostFilePreviewDirty(state: HostFilePreviewState): boolean {
   return (
     state.selected !== null &&
+    state.selected.writable &&
     state.preview?.kind === 'text' &&
+    state.preview.editable &&
     state.preview.path === state.selected.path &&
     state.draftText !== null &&
-    state.draftText !== state.preview.text
+    normalizeHostFileLineEndings(state.draftText) !==
+      normalizeHostFileLineEndings(state.preview.text)
   )
 }
 
@@ -507,7 +570,9 @@ export function getHostFileSaveTarget(
     state.loading ||
     state.hostId !== hostId ||
     !state.selected ||
+    !state.selected.writable ||
     state.preview?.kind !== 'text' ||
+    !state.preview.editable ||
     state.preview.path !== state.selected.path ||
     state.draftText === null
   ) {
