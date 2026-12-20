@@ -164,8 +164,8 @@ const UPGRADE_3 = `
   ALTER TABLE buckets_v4 RENAME TO buckets;
 `
 
-const INSERT_PRICE = `
-  INSERT OR IGNORE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
+const PUT_PRICE = `
+  INSERT OR REPLACE INTO temp.prices (model, input, output, cache_read, cache_write, cache_write_1h)
   VALUES (?, ?, ?, ?, ?, ?)`
 
 function insertPrice(insert: StatementSync, model: string, price: ModelPrice): void {
@@ -177,12 +177,6 @@ function insertPrice(insert: StatementSync, model: string, price: ModelPrice): v
     price.cacheWrite,
     price.cacheWrite1h ?? null,
   )
-}
-
-function insertVariant(insert: StatementSync, model: string, models: PriceList['models']): void {
-  if (Object.hasOwn(models, model)) return
-  const price = priceFor(model, models)
-  if (price) insertPrice(insert, model, price)
 }
 
 /**
@@ -497,7 +491,7 @@ function upgradeToV8(db: DatabaseSync): void {
 }
 
 /** The price list the queries join, in a temporary table of this connection. */
-function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
+function fillPrices(db: DatabaseSync, models: PriceList['models']): Set<string> {
   db.exec(`CREATE TEMP TABLE IF NOT EXISTS prices (
     model TEXT PRIMARY KEY,
     input REAL NOT NULL,
@@ -506,14 +500,25 @@ function fillPrices(db: DatabaseSync, models: PriceList['models']): void {
     cache_write REAL NOT NULL,
     cache_write_1h REAL
   )`)
+  const known = new Set<string>()
   transaction(db, () => {
     db.exec('DELETE FROM temp.prices')
-    const insert = db.prepare(INSERT_PRICE)
-    for (const [model, price] of Object.entries(models)) insertPrice(insert, model, price)
-    for (const { model } of db.prepare('SELECT DISTINCT model FROM buckets').iterate()) {
-      insertVariant(insert, String(model), models)
+    const insert = db.prepare(PUT_PRICE)
+    for (const [model, price] of Object.entries(models)) {
+      known.add(model)
+      insertPrice(insert, model, price)
+    }
+    // Resolve stored variant model names (e.g. -medium, -high, -tiered-high, -preview) via priceFor.
+    const storedModels = db.prepare('SELECT DISTINCT model FROM buckets').all() as Row[]
+    for (const row of storedModels) {
+      const model = String(row.model)
+      if (!model || known.has(model)) continue
+      known.add(model)
+      const resolved = priceFor(model, models)
+      if (resolved) insertPrice(insert, model, resolved)
     }
   })
+  return known
 }
 
 // SQLite's primary result codes, the low byte of node:sqlite's `errcode`.
@@ -655,6 +660,7 @@ function prepareAll(db: DatabaseSync) {
       WHERE quarter = ? AND source = ? AND agent_id = ? AND model = ? AND project = ? AND reported = ?
         AND rows <= 0`,
     ),
+    putPrice: sql(PUT_PRICE),
     putCursor: sql(`
       INSERT INTO cursors (id, agent_id, size, mtime_ns, offset, tail, state, seen_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -666,7 +672,6 @@ function prepareAll(db: DatabaseSync) {
         tail = excluded.tail,
         state = excluded.state,
         seen_at = excluded.seen_at`),
-    insertPrice: sql(INSERT_PRICE),
     dayBuckets: sql(`
       SELECT b.quarter, b.agent_id, b.source, b.model, ${SUMS} FROM buckets b ${PRICE_JOIN}
       WHERE b.quarter >= ? AND b.quarter < ?
@@ -744,6 +749,7 @@ export class UsageDb {
   private sql: Statements | null = null
   private appliedPrices = BUNDLED_PRICES
   private readonly priceFiles: PriceFiles
+  private knownModels = new Set<string>()
   private writesSinceReclaim = 0
   status: UsageDbStatus = 'ok'
 
@@ -800,11 +806,11 @@ export class UsageDb {
       let next: AppliedPrices
       try {
         next = this.readPrices()
-        fillPrices(db, next.models)
+        this.knownModels = fillPrices(db, next.models)
       } catch (error) {
         this.log('warn', `Could not load external model prices: ${(error as Error).message}`)
         next = BUNDLED_PRICES
-        fillPrices(db, next.models)
+        this.knownModels = fillPrices(db, next.models)
       }
       this.sql = prepareAll(db)
       commitPrices(next)
@@ -892,7 +898,7 @@ export class UsageDb {
   applyPrices(next: AppliedPrices): boolean {
     if (!this.db || next === this.appliedPrices) return false
     const ratesChanged = !samePriceRates(this.appliedPrices.models, next.models)
-    if (ratesChanged) fillPrices(this.db, next.models)
+    if (ratesChanged) this.knownModels = fillPrices(this.db, next.models)
     this.appliedPrices = next
     commitPrices(next)
     return ratesChanged
@@ -928,6 +934,14 @@ export class UsageDb {
     }
   }
 
+  private ensureModelPrice(sql: Statements, model: string, pendingKnown: Set<string>): void {
+    if (!model || this.knownModels.has(model) || pendingKnown.has(model)) return
+    pendingKnown.add(model)
+    const resolved = priceFor(model, this.appliedPrices.models)
+    if (!resolved) return
+    insertPrice(sql.putPrice, model, resolved)
+  }
+
   /**
    * Stores rows, adding each new one to its bucket and moving a grown one by the difference,
    * and the cursor they were read up to, in one transaction. Returns how many rows changed.
@@ -935,11 +949,10 @@ export class UsageDb {
   write(rows: readonly UsageRow[], cursor: FileCursor | null = null): number {
     return this.guard((sql, db) => {
       let changed = 0
+      const pendingKnown = new Set<string>()
       this.transaction(db, () => {
-        for (const model of new Set(rows.map((row) => row.model))) {
-          insertVariant(sql.insertPrice, model, this.appliedPrices.models)
-        }
         for (const row of rows) {
+          this.ensureModelPrice(sql, row.model, pendingKnown)
           const cost = rowCost(row.cost)
           const stored = sql.row.get(row.key)
           if (!stored) {
@@ -1003,6 +1016,7 @@ export class UsageDb {
           )
         }
       })
+      for (const model of pendingKnown) this.knownModels.add(model)
       if (changed > 0) {
         this.writesSinceReclaim += changed
         if (this.writesSinceReclaim >= WRITE_RECLAIM_ROW_INTERVAL) {
@@ -1256,6 +1270,33 @@ export class UsageDb {
       }
       return result
     }, {})
+  }
+
+  /**
+   * Returns aggregated Kettu-recorded usage for an Antigravity subagent stored under
+   * `ob-sub:<agentId>:<acpSessionId>:` keys, enabling cost estimation in `sessions.usages()`.
+   */
+  subagentTurnUsage(agentId: AgentId, acpSessionId: string): TurnUsage | null {
+    const norm = acpSessionId.trim().toLowerCase()
+    if (!agentId || !norm) return null
+    return this.guard((sql) => {
+      const from = `ob-sub:${agentId}:${norm}:`
+      const to = `ob-sub:${agentId}:${norm};`
+      const rows = sql.sessionKettuRows.all(from, to)
+      if (rows.length === 0) return null
+      return buildTurnUsage(
+        rows.map((row) => ({
+          model: String(row.model),
+          input: num(row.input),
+          output: num(row.output),
+          reasoning: row.reasoning === null ? null : num(row.reasoning),
+          cacheRead: num(row.cache_read),
+          cacheWrite: num(row.cache_write),
+          cacheWrite1h: num(row.cache_write_1h),
+          cost: row.cost === null || row.cost === undefined ? null : num(row.cost),
+        })),
+      )
+    }, null)
   }
 
   /** Forgets an agent's imported rows and cursors, so the next scan reads its logs afresh. */

@@ -61,6 +61,8 @@ export interface ScanContext {
   readonly home: string
   readonly platform: Platform
   readonly signal: AbortSignal
+  /** Optional user-configured custom log directories or files to scan alongside default paths. */
+  readonly extraPaths?: readonly string[]
   cursor(id: string): FileCursor | null
   /** Stores a file's new rows and its cursor in one transaction. */
   commit(rows: UsageRow[], cursor: FileCursor): void
@@ -74,7 +76,12 @@ export interface ScanContext {
 export interface LogReader {
   readonly agentId: AgentId
   /** The folders or files it reads, for Settings. */
-  locations(env: ScanContext['env'], home: string, platform?: Platform): string[]
+  locations(
+    env: ScanContext['env'],
+    home: string,
+    platform?: Platform,
+    extraPaths?: readonly string[],
+  ): string[]
   /** Reads what changed since the cursors; resolves false when the agent's logs were not found. */
   scan(context: ScanContext): Promise<boolean>
   /** Creates an independent reader bound to an added instance of this harness. */
@@ -88,15 +95,35 @@ export function rowTotal(
   return row.input + row.output + (row.reasoning ?? 0) + row.cacheRead + row.cacheWrite
 }
 
-const EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'none'])
+const EFFORTS = new Set([
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'x-high',
+  'extra-high',
+  'max',
+  'persistent',
+  'none',
+  'off',
+])
+
+const TRAILING_TAG =
+  /(?:\s*\[[^\]]*\]|\s*\((?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off)\))$/
 
 /**
  * One name per model across agents: lower-cased, without a provider prefix (`openai/`), a
- * reasoning effort (`/high`), a context tag (`[1m]`) or a date suffix (`-20250929`, `-2026-03-05`).
+ * reasoning effort (`/high`, `(persistent)`), a context tag (`[1m]`) or a date suffix
+ * (`-20250929`, `-2026-03-05`).
  */
 export function normalizeModel(name: string | null | undefined): string {
   let model = (name ?? '').trim().toLowerCase()
-  model = model.replace(/\[[^\]]*\]$/, '')
+  for (let i = 0; i < 3; i++) {
+    const next = model.replace(TRAILING_TAG, '').trim()
+    if (next === model) break
+    model = next
+  }
   const parts = model.split('/').filter(Boolean)
   if (parts.length > 1 && EFFORTS.has(parts[parts.length - 1]!)) parts.pop()
   model = parts[parts.length - 1] ?? ''
@@ -337,33 +364,43 @@ export function getPriceStatus(): UsagePriceStatus {
 }
 
 const TRAILING_VARIANT =
-  /-(?:extra-high|minimal|low|medium|high|xhigh|max|thinking|tiered|fast|[a-z])$/
+  /(?:[-:](?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|fast|none|off)|-[a-z]|-\d{8}|-\d{4}-\d{2}-\d{2})$/
 
-/** Finds a public list price using the exact name, then its documented variant fallbacks. */
+function lookupPrice(candidate: string, models: PriceList['models']): ModelPrice | null {
+  if (!candidate) return null
+  if (Object.hasOwn(models, candidate)) return models[candidate]!
+  const dotted = candidate.replace(/(?<=\d)-(?=\d)/g, '.')
+  if (dotted !== candidate && Object.hasOwn(models, dotted)) return models[dotted]!
+  const dashed = candidate.replace(/(?<=\d)\.(?=\d)/g, '-')
+  if (dashed !== candidate && Object.hasOwn(models, dashed)) return models[dashed]!
+  return null
+}
+
+/**
+ * Finds the public API pricing for a model name: tries exact match, normalizes provider/tag
+ * wrappers, matches hyphen/dot version spelling, strips trailing reasoning effort / thinking /
+ * routing / date suffixes, and finally falls back to `-preview`.
+ * Returns null for any model not listed in `models`.
+ */
 export function priceFor(model: string, models = PRICES.models): ModelPrice | null {
-  const listed = (name: string): ModelPrice | null =>
-    Object.hasOwn(models, name) ? models[name]! : null
-  const version = (name: string): ModelPrice | null =>
-    listed(name.replace(VERSION_SEPARATOR, '-')) ?? listed(name.replace(VERSION_SEPARATOR, '.'))
-
   if (!model) return null
-  const exact = listed(model)
-  if (exact) return exact
+  if (Object.hasOwn(models, model)) return models[model]!
 
-  const dated = model.replace(/-\d{8}$/, '')
-  const names = [dated]
-  let base = dated
-  for (let i = 0; i < 3; i++) {
+  const normalized = normalizeModel(model)
+  const direct = lookupPrice(normalized, models)
+  if (direct) return direct
+
+  // Strip trailing reasoning effort, thinking, routing, or date suffixes (e.g. -persistent, -high, -n).
+  let base = normalized
+  for (let i = 0; i < 4; i++) {
     const next = base.replace(TRAILING_VARIANT, '')
     if (next === base) break
-    names.push(next)
     base = next
+    const matched = lookupPrice(base, models)
+    if (matched) return matched
   }
-  for (const name of names) {
-    const price = listed(name) ?? version(name)
-    if (price) return price
-  }
-  return listed(`${base}-preview`) ?? version(`${base}-preview`)
+
+  return lookupPrice(`${base}-preview`, models)
 }
 
 /**
