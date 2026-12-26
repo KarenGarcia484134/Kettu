@@ -2001,7 +2001,7 @@ describe('the pages the sidebar lists', () => {
     const order = ['usage', page, 'marketplace', 'overview', 'routines', 'artifacts']
     await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: [page] } })
     const { appearance } = (await SettingsStore.load(dir)).get()
-    const all = ['usage', 'remoteDesktop', ...order.slice(1)]
+    const all = ['usage', 'remoteDesktop', 'accounts', ...order.slice(1)]
     expect(appearance.sidebarOrder).toEqual(all)
     expect(appearance.sidebarHidden).toEqual([page])
     const change = { appearance: { sidebarOrder: all, sidebarHidden: [page] } }
